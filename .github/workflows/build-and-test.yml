@@ -297,6 +297,35 @@ jobs:
         sccache: 'true'
         manylinux: auto
 
+  musllinux-wheels:
+    # Build and import actual wheels on Alpine, where static TLS in an allocator
+    # can fail when Python dynamically loads the extension.
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - target: x86_64-unknown-linux-musl
+          runner: ubuntu-latest
+        - target: aarch64-unknown-linux-musl
+          runner: ubuntu-24.04-arm
+    steps:
+    - uses: actions/checkout@v6
+    - name: Build musllinux wheel
+      uses: PyO3/maturin-action@v1
+      with:
+        target: ${{ matrix.target }}
+        args: --release --locked --out dist --find-interpreter
+        manylinux: musllinux_1_2
+        sccache: 'true'
+    - name: Install and exercise wheel on Alpine
+      run: |
+        docker run --rm -v "$PWD/dist:/wheels:ro" python:3.12-alpine sh -ec '
+          python -m pip install /wheels/*.whl
+          cd /tmp
+          python -c "import hier_config._hier_config_rust; from hier_config import HConfig, Platform; assert HConfig.from_text(Platform.GENERIC, \"hostname test\").to_lines() == (\"hostname test\",)"
+        '
+
   performance-gate:
     # Guards against silent performance regressions. Divides each operation by a
     # pure-Python calibration workload timed on the same machine in the same
