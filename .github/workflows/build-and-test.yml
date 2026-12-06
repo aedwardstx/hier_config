@@ -323,7 +323,20 @@ jobs:
         docker run --rm -v "$PWD/dist:/wheels:ro" python:3.12-alpine sh -ec '
           python -m pip install /wheels/*.whl
           cd /tmp
-          python -c "import hier_config._hier_config_rust; from hier_config import HConfig, Platform; assert HConfig.from_text(Platform.GENERIC, \"hostname test\").to_lines() == (\"hostname test\",)"
+          python -c "
+          from concurrent.futures import ThreadPoolExecutor
+          from threading import Barrier
+          from hier_config import HConfig, Platform
+
+          barrier = Barrier(4)
+          def parse(n):
+              barrier.wait()
+              return HConfig.from_text(Platform.GENERIC, f\"hostname test{n}\").to_lines()
+
+          with ThreadPoolExecutor(max_workers=4) as executor:
+              results = list(executor.map(parse, range(4)))
+          assert results == [(f\"hostname test{n}\",) for n in range(4)]
+          "
         '
 
   performance-gate:

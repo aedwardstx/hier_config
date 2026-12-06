@@ -20,13 +20,11 @@ workspace = true
 
 [dependencies]
 hier_config_core.workspace = true
+mimalloc = { version = "0.1.52", features = ["local_dynamic_tls"] }
 pyo3.workspace = true
 pyo3-stub-gen = { version = "=0.23.0", default-features = false, features = ["infer_signature"] }
 serde.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(not(target_env = "musl"))'.dependencies]
-mimalloc = "0.1.52"
 
 [dev-dependencies]
 tempfile = "3"

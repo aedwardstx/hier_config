@@ -76,9 +76,8 @@ pyo3_stub_gen::module_variable!("hier_config._hier_config_rust", "__version__", 
 // allocator sits squarely on the hot path. The platform allocator — macOS's in
 // particular — is markedly slower than mimalloc under that pattern. This only
 // governs allocations made by this extension's Rust code; CPython keeps using
-// its own allocators. On musl, use the system allocator because mimalloc's TLS
-// is incompatible with dynamically loading the extension.
-#[cfg(not(target_env = "musl"))]
+// its own allocators. Mimalloc's local-dynamic TLS allows the extension to be
+// dynamically loaded on musl.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
