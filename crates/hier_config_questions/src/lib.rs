@@ -1,0 +1,23 @@
+//! Batfish-analogous network verification questions, deterministic tabular
+//! [`AnswerTable`] outputs, and composable [`Assertion`] evaluators for
+//! `hier_config`.
+
+#![forbid(unsafe_code)]
+
+pub mod answer;
+pub mod assertions;
+pub mod questions;
+
+pub use answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+pub use assertions::{
+    Assertion, AssertionResult, assert_all_flows_accepted, assert_disposition_equals,
+    assert_no_flows_accepted, assert_no_shadowed_filter_lines, assert_row_count,
+    assert_zero_undefined_references,
+};
+pub use questions::{
+    BidirectionalTrace, BidirectionalTracerouteQuestion, DifferentialReachabilityQuestion,
+    EdgeType, EdgesQuestion, FilterLineReachabilityQuestion, HeaderConstraint,
+    InterfacePropertiesQuestion, IpVersion, QuestionError, ReachabilityQuestion, RoutesQuestion,
+    SearchFiltersQuestion, TestFiltersQuestion, TracerouteQuestion, UndefinedReferencesQuestion,
+    UnusedStructuresQuestion, disposition_name,
+};
