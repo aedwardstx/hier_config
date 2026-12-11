@@ -6,12 +6,21 @@ from typing_extensions import assert_type
 
 from _hier_config_rust import HConfig as LegacyHConfig
 from hier_config import (
+    AnswerTable,
+    AssertionResult,
+    Flow,
     HConfig,
     HConfigChild,
+    NetworkSnapshot,
     NeutralConfig,
     Platform,
     RemediationPlugin,
+    Trace,
     UnmodeledResidualError,
+    assert_all_flows_accepted,
+    assert_no_flows_accepted,
+    assert_no_shadowed_filter_lines,
+    assert_zero_undefined_references,
 )
 from hier_config import WorkflowRemediation
 from hier_config._hier_config_rust import HConfig as NativeHConfig
@@ -21,8 +30,13 @@ from hier_config.children import HConfigChildren
 from hier_config.neutral import NeutralConfig as NeutralFacade
 from hier_config.platforms.models import Vlan
 from hier_config.platforms.view_base import ConfigViewInterfaceBase, HConfigViewBase
+from hier_config.questions import AnswerTable as QuestionsAnswerTable
+from hier_config.questions import AssertionResult as QuestionsAssertionResult
+from hier_config.questions import Flow as QuestionsFlow
+from hier_config.questions import Trace as QuestionsTrace
 from hier_config.registry import get_hconfig_driver
 from hier_config.root import HConfig as RootFacade
+from hier_config.topology import NetworkSnapshot as TopologyNetworkSnapshot
 from hier_config.workflows import RemediationTransform
 from hier_config.workflows import WorkflowRemediation as WorkflowFacade
 
@@ -83,3 +97,62 @@ assert_type(neutral.to_hconfig_with_audit(Platform.ARISTA_EOS), tuple[HConfig, H
 assert_type(neutral.to_json(), str)
 assert_type(neutral.to_json(include_secrets=True), str)
 _residual_err: type[UnmodeledResidualError] = UnmodeledResidualError
+
+snap = NetworkSnapshot()
+assert_type(snap, TopologyNetworkSnapshot)
+snap.add_device("r1", neutral)
+snap.add_hconfig("r2", config)
+snap.add_layer1_edge("r1", "GigabitEthernet0/0", "r2", "GigabitEthernet0/0")
+snap.add_host("h1", ipv4_addresses=["192.0.2.10/24"], gateway_ipv4="192.0.2.1")
+assert_type(snap.device_names(), list[str])
+assert_type(snap.host_names(), list[str])
+assert_type(snap.layer1_edges(), list[tuple[str, str, str, str]])
+assert_type(snap.layer2_edges(), list[tuple[str, str, int | None, str, str, int | None]])
+assert_type(snap.layer3_edges(), list[tuple[str, str, str, str, str, str, str, str]])
+
+flow = Flow("10.0.0.1", "10.0.0.2", ip_protocol=6, src_port=1024, dst_port=443)
+assert_type(flow, QuestionsFlow)
+assert_type(flow.src_ip, str)
+assert_type(flow.dst_ip, str)
+assert_type(flow.ip_protocol, int)
+assert_type(flow.src_port, int)
+assert_type(flow.dst_port, int)
+assert_type(flow.icmp_type, int)
+assert_type(flow.icmp_code, int)
+assert_type(flow.tcp_flags, int)
+
+traces = snap.traceroute("r1", flow)
+assert_type(traces, list[QuestionsTrace])
+if traces:
+    assert_type(traces[0].disposition, str)
+    assert_type(traces[0].hops, list[str])
+    assert_type(traces[0].hop_count, int)
+    assert_type(traces[0].is_accepted, bool)
+    assert_type(traces[0].is_successful, bool)
+    assert_type(traces[0].to_json(), str)
+
+tr_table = snap.traceroute_table("r1", flow)
+assert_type(tr_table, QuestionsAnswerTable)
+assert_type(tr_table.question, str)
+assert_type(tr_table.columns(), list[str])
+assert_type(tr_table.rows(), list[dict[str, object]])
+assert_type(tr_table.to_json(), str)
+assert_type(snap.reachability(start_node="r1"), AnswerTable)
+assert_type(snap.differential_reachability(snap), AnswerTable)
+assert_type(snap.test_filters(flow), AnswerTable)
+assert_type(snap.filter_line_reachability(), AnswerTable)
+assert_type(snap.routes(), AnswerTable)
+assert_type(snap.edges("layer3"), AnswerTable)
+assert_type(snap.undefined_references(), AnswerTable)
+assert_type(snap.unused_structures(), AnswerTable)
+
+res_all = assert_all_flows_accepted(tr_table)
+assert_type(res_all, QuestionsAssertionResult)
+assert_type(res_all.passed, bool)
+assert_type(res_all.assertion, str)
+assert_type(res_all.message, str)
+assert_type(res_all.failing_rows(), list[dict[str, object]])
+assert_type(assert_no_flows_accepted(tr_table), AssertionResult)
+assert_type(assert_no_shadowed_filter_lines(tr_table), AssertionResult)
+assert_type(assert_zero_undefined_references(tr_table), AssertionResult)
+assert_type(WorkflowRemediation(config, config).differential_reachability(), AnswerTable)

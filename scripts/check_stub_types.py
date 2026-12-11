@@ -388,13 +388,18 @@ def build_probes() -> dict[str, list[object]]:
     probes: dict[str, list[object]] = {
         name: []
         for name in (
+            "AnswerTable",
+            "AssertionResult",
             "ConfigViewInterface",
+            "Flow",
             "HConfig",
             "HConfigBase",
             "HConfigChild",
             "HConfigChildren",
             "HConfigView",
+            "NetworkSnapshot",
             "NeutralConfig",
+            "Trace",
             "WorkflowRemediation",
         )
     }
@@ -424,7 +429,67 @@ def build_probes() -> dict[str, list[object]]:
     ]
     probes["NeutralConfig"] = _neutral_probes(by_platform)
     probes["WorkflowRemediation"] = _workflow_probes(by_platform)
+    _populate_analysis_probes(probes)
     return probes
+
+
+def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
+    """Populate live probes for topology, dataplane, and question bindings."""
+    from hier_config import (
+        Flow,
+        HConfig,
+        NetworkSnapshot,
+        Platform,
+        assert_all_flows_accepted,
+    )
+
+    r1 = HConfig.from_lines(
+        Platform.CISCO_IOS,
+        (
+            "hostname r1",
+            "interface Loopback0",
+            " ip address 10.255.0.1 255.255.255.255",
+            " no shutdown",
+            "interface GigabitEthernet0/0",
+            " ip address 10.0.12.1 255.255.255.252",
+            " no shutdown",
+            "ip route 10.255.0.2 255.255.255.255 10.0.12.2",
+        ),
+    )
+    r2 = HConfig.from_lines(
+        Platform.CISCO_IOS,
+        (
+            "hostname r2",
+            "interface Loopback0",
+            " ip address 10.255.0.2 255.255.255.255",
+            " no shutdown",
+            "interface GigabitEthernet0/0",
+            " ip address 10.0.12.2 255.255.255.252",
+            " no shutdown",
+        ),
+    )
+    snap = NetworkSnapshot()
+    snap.add_hconfig("r1", r1)
+    snap.add_hconfig("r2", r2)
+    snap.add_layer1_edge("r1", "GigabitEthernet0/0", "r2", "GigabitEthernet0/0")
+    flow = Flow(
+        "10.255.0.1",
+        "10.255.0.2",
+        ip_protocol=6,
+        src_port=12345,
+        dst_port=443,
+        icmp_type=8,
+        icmp_code=0,
+        tcp_flags=2,
+    )
+    traces = snap.traceroute("r1", flow)
+    table = snap.traceroute_table("r1", flow)
+    assertion_res = assert_all_flows_accepted(table)
+    probes["NetworkSnapshot"].append(snap)
+    probes["Flow"].append(flow)
+    probes["Trace"].extend(traces)
+    probes["AnswerTable"].append(table)
+    probes["AssertionResult"].append(assertion_res)
 
 
 def _neutral_probes(by_platform: dict[str, list[HConfig]]) -> list[object]:

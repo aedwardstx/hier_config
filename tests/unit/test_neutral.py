@@ -178,20 +178,19 @@ def test_neutral_to_json_and_repr() -> None:
     assert "cisco_ios" in rendered_repr
 
 
-def test_neutral_invalid_platforms_and_types() -> None:
-    """Unsupported platforms and invalid platform arguments raise clear errors."""
+def test_neutral_generic_roundtrip_and_invalid_args() -> None:
+    """Platform.GENERIC round-trips cleanly while invalid arguments raise errors."""
     generic = HConfig.from_lines(Platform.GENERIC, ("hostname gen1",))
-    with pytest.raises(ValueError, match="no IR platform codec"):
-        NeutralConfig.from_hconfig(generic)
+    generic_neutral = NeutralConfig.from_hconfig(generic)
+    assert generic_neutral.source_platform is Platform.GENERIC
+    rendered_generic = generic_neutral.to_hconfig(Platform.GENERIC)
+    assert "hostname gen1" in rendered_generic.to_lines()
 
     ios = HConfig.from_lines(Platform.CISCO_IOS, ("hostname rtr1",))
     neutral = NeutralConfig.from_hconfig(ios)
 
     with pytest.raises(ValueError, match="unknown platform"):
         neutral.to_hconfig("not_a_real_platform")
-
-    with pytest.raises(ValueError, match="no IR platform codec"):
-        neutral.to_hconfig(Platform.GENERIC)
 
     bad_to_hconfig = cast("Callable[[object], object]", neutral.to_hconfig)
     with pytest.raises(TypeError, match="expected Platform enum or str"):

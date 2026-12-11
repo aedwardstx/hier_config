@@ -38,6 +38,16 @@ from .platforms.view_base import (
     InterfaceVlanViewMixin,
 )
 from .plugins import RemediationPlugin
+from .questions import (
+    AnswerTable,
+    AssertionResult,
+    Flow,
+    Trace,
+    assert_all_flows_accepted,
+    assert_no_flows_accepted,
+    assert_no_shadowed_filter_lines,
+    assert_zero_undefined_references,
+)
 from .registry import (
     get_hconfig_driver,
     get_registered_platforms,
@@ -46,14 +56,18 @@ from .registry import (
 )
 from .reporting import RemediationReporter
 from .root import HConfig
+from .topology import NetworkSnapshot
 from .tree_algorithms import FutureReport
 from .workflows import WorkflowRemediation
 
 __all__ = (
+    "AnswerTable",
+    "AssertionResult",
     "ChangeDetail",
     "ConfigViewInterfaceBase",
     "DriverNotFoundError",
     "DuplicateChildError",
+    "Flow",
     "FutureReport",
     "HConfig",
     "HConfigChild",
@@ -73,6 +87,7 @@ __all__ = (
     "NegationRule",
     "NegationStrategy",
     "NegationSubRule",
+    "NetworkSnapshot",
     "NeutralConfig",
     "Platform",
     "RemediationPlugin",
@@ -80,8 +95,13 @@ __all__ = (
     "ReportSummary",
     "TagRule",
     "TextStyle",
+    "Trace",
     "UnmodeledResidualError",
     "WorkflowRemediation",
+    "assert_all_flows_accepted",
+    "assert_no_flows_accepted",
+    "assert_no_shadowed_filter_lines",
+    "assert_zero_undefined_references",
     "get_hconfig",
     "get_hconfig_driver",
     "get_hconfig_fast_generic_load",

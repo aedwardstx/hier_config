@@ -1,11 +1,14 @@
 """Each marked misuse must produce the matching diagnostic on that exact line."""
 
 from hier_config import (
+    Flow,
     HConfig,
     HConfigChild,
+    NetworkSnapshot,
     NeutralConfig,
     Platform,
     WorkflowRemediation,
+    assert_all_flows_accepted,
 )
 from hier_config.platforms.models import Vlan
 from hier_config.platforms.view_base import HConfigViewBase
@@ -52,3 +55,14 @@ neutral.to_hconfig(Platform.ARISTA_EOS, strict="yes")  # error: mypy=arg-type py
 bad_has_residuals: str = neutral.has_residuals  # error: mypy=assignment pyright=reportAssignmentType
 bad_residual_cfg: str = neutral.residual_config  # error: mypy=assignment pyright=reportAssignmentType
 bad_audit: HConfig = neutral.to_hconfig_with_audit(Platform.ARISTA_EOS)  # error: mypy=assignment pyright=reportAssignmentType
+
+snap = NetworkSnapshot()
+snap.add_device("r1", "not a neutral")  # error: mypy=arg-type pyright=reportArgumentType
+snap.add_hconfig("r1", "not an hconfig")  # error: mypy=arg-type pyright=reportArgumentType
+bad_names: tuple[str, ...] = snap.device_names()  # error: mypy=assignment pyright=reportAssignmentType
+flow = Flow("10.0.0.1", "10.0.0.2")
+bad_port: str = flow.dst_port  # error: mypy=assignment pyright=reportAssignmentType
+table = snap.routes()
+bad_rows: str = table.rows()  # error: mypy=assignment pyright=reportAssignmentType
+assert_all_flows_accepted("not a table")  # error: mypy=arg-type pyright=reportArgumentType
+bad_passed: str = assert_all_flows_accepted(table).passed  # error: mypy=assignment pyright=reportAssignmentType

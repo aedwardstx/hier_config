@@ -1,0 +1,315 @@
+"""Unit tests for `NetworkSnapshot`, `Flow`, `Trace`, `AnswerTable`, and assertions."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+import hier_config
+from hier_config import (
+    AnswerTable,
+    AssertionResult,
+    Flow,
+    HConfig,
+    NetworkSnapshot,
+    NeutralConfig,
+    Platform,
+    Trace,
+    WorkflowRemediation,
+    assert_all_flows_accepted,
+    assert_no_flows_accepted,
+    assert_no_shadowed_filter_lines,
+    assert_zero_undefined_references,
+)
+from hier_config.questions import AnswerTable as QuestionsAnswerTable
+from hier_config.questions import AssertionResult as QuestionsAssertionResult
+from hier_config.questions import Flow as QuestionsFlow
+from hier_config.questions import Trace as QuestionsTrace
+from hier_config.topology import NetworkSnapshot as TopologyNetworkSnapshot
+
+
+def _two_router_snapshot() -> NetworkSnapshot:
+    """Build a two-router IOS topology with static routes and L1 wiring."""
+    r1 = HConfig.from_lines(
+        Platform.CISCO_IOS,
+        (
+            "hostname r1",
+            "interface Loopback0",
+            " ip address 10.255.0.1 255.255.255.255",
+            " no shutdown",
+            "interface GigabitEthernet0/0",
+            " ip address 10.0.12.1 255.255.255.252",
+            " no shutdown",
+            "ip route 10.255.0.2 255.255.255.255 10.0.12.2",
+        ),
+    )
+    r2 = HConfig.from_lines(
+        Platform.CISCO_IOS,
+        (
+            "hostname r2",
+            "interface Loopback0",
+            " ip address 10.255.0.2 255.255.255.255",
+            " no shutdown",
+            "interface GigabitEthernet0/0",
+            " ip address 10.0.12.2 255.255.255.252",
+            " no shutdown",
+            "ip route 10.255.0.1 255.255.255.255 10.0.12.1",
+        ),
+    )
+    snap = NetworkSnapshot()
+    snap.add_hconfig("r1", r1)
+    snap.add_device("r2", NeutralConfig.from_hconfig(r2))
+    snap.add_layer1_edge("r1", "GigabitEthernet0/0", "r2", "GigabitEthernet0/0")
+    return snap
+
+
+def test_topology_and_questions_exports_share_native_identity() -> None:
+    """Public re-exports resolve to the exact native extension classes."""
+    assert hier_config.NetworkSnapshot is TopologyNetworkSnapshot
+    assert hier_config.Flow is QuestionsFlow
+    assert hier_config.Trace is QuestionsTrace
+    assert hier_config.AnswerTable is QuestionsAnswerTable
+    assert hier_config.AssertionResult is QuestionsAssertionResult
+
+
+def test_snapshot_topology_edges_and_hosts() -> None:
+    """NetworkSnapshot synthesizes L1, L2, and L3 edges and registers hosts."""
+    snap = _two_router_snapshot()
+    snap.add_host(
+        "h1",
+        interface="eth0",
+        ipv4_addresses=["192.0.2.10/24"],
+        gateway_ipv4="192.0.2.1",
+    )
+
+    assert snap.device_names() == ["r1", "r2"]
+    assert snap.host_names() == ["h1"]
+    assert "NetworkSnapshot(devices=2, hosts=1)" in repr(snap)
+
+    l1 = snap.layer1_edges()
+    assert ("r1", "GigabitEthernet0/0", "r2", "GigabitEthernet0/0") in l1
+    assert ("r2", "GigabitEthernet0/0", "r1", "GigabitEthernet0/0") in l1
+
+    l2 = snap.layer2_edges()
+    assert len(l2) >= 2
+
+    l3 = snap.layer3_edges()
+    assert any(
+        edge[0] == "r1" and edge[3] == "r2" and edge[6] == "10.0.12.0/30" for edge in l3
+    )
+
+    edges_l3 = snap.edges("layer3")
+    assert edges_l3.question == "edges_layer3"
+    assert "node1" in edges_l3.columns()
+    assert len(edges_l3) == len(l3)
+    assert len(snap.edges("layer1")) == len(l1)
+    assert len(snap.edges("layer2")) == len(l2)
+
+    with pytest.raises(ValueError, match="unknown edge_type"):
+        snap.edges("layer9")
+
+    with pytest.raises(ValueError, match="invalid IPv4 prefix"):
+        snap.add_host("bad-host", ipv4_addresses=["not-a-prefix"])
+
+
+def test_flow_traceroute_and_assertions() -> None:
+    """Concrete Flow tracing and flow disposition assertions work end-to-end."""
+    snap = _two_router_snapshot()
+    flow = Flow(
+        "10.255.0.1",
+        "10.255.0.2",
+        ip_protocol=6,
+        src_port=12345,
+        dst_port=443,
+        tcp_flags=2,
+    )
+    assert flow.src_ip == "10.255.0.1"
+    assert flow.dst_ip == "10.255.0.2"
+    assert flow.ip_protocol == 6
+    assert flow.src_port == 12345
+    assert flow.dst_port == 443
+    assert flow.icmp_type == 0
+    assert flow.icmp_code == 0
+    assert flow.tcp_flags == 2
+    assert flow == Flow(
+        "10.255.0.1",
+        "10.255.0.2",
+        ip_protocol=6,
+        src_port=12345,
+        dst_port=443,
+        tcp_flags=2,
+    )
+    assert "Flow(" in repr(flow)
+
+    traces = snap.traceroute("r1", flow)
+    assert len(traces) == 1
+    trace = traces[0]
+    assert isinstance(trace, Trace)
+    assert trace.disposition == "accepted"
+    assert trace.is_accepted is True
+    assert trace.is_successful is True
+    assert trace.hop_count == 2
+    assert trace.hops == ["r1(default)", "r2(default)"]
+    assert "Trace(" in repr(trace)
+    trace_payload = json.loads(trace.to_json())
+    assert trace_payload["disposition"] == "accepted"
+
+    table = snap.traceroute_table("r1", flow)
+    assert isinstance(table, AnswerTable)
+    assert table.question == "traceroute"
+    assert bool(table) is True
+    assert len(table) == 1
+    rows = table.rows()
+    assert rows[0]["disposition"] == "accepted"
+    table_payload = json.loads(table.to_json())
+    assert table_payload["question"] == "traceroute"
+
+    with pytest.raises(ValueError, match="invalid src_ip"):
+        Flow("not-an-ip", "10.0.0.1")
+
+
+def test_flow_disposition_assertions() -> None:
+    """Flow disposition assertions report pass/fail status and raise on failure."""
+    snap = _two_router_snapshot()
+    flow = Flow("10.255.0.1", "10.255.0.2", ip_protocol=6, src_port=12345, dst_port=443)
+    table = snap.traceroute_table("r1", flow)
+
+    all_ok = assert_all_flows_accepted(table)
+    assert isinstance(all_ok, AssertionResult)
+    assert all_ok.passed is True
+    assert bool(all_ok) is True
+    assert all_ok.assertion == "assert_all_flows_accepted"
+    assert "accepted" in all_ok.message
+    assert all_ok.failing_rows() == []
+    all_ok.raise_for_failure()
+    assert "AssertionResult(" in repr(all_ok)
+
+    no_ok = assert_no_flows_accepted(table)
+    assert no_ok.passed is False
+    assert bool(no_ok) is False
+    assert len(no_ok.failing_rows()) == 1
+    with pytest.raises(AssertionError, match="assert_no_flows_accepted"):
+        no_ok.raise_for_failure()
+
+
+def test_symbolic_reachability_routes_and_differential_reachability() -> None:
+    """Symbolic reachability, routes, and two-snapshot differential reachability work."""
+    before = _two_router_snapshot()
+    reach = before.reachability(
+        start_node="r1",
+        dst_ips=["10.255.0.2/32"],
+        ip_version=4,
+    )
+    assert reach.question == "reachability"
+    assert assert_all_flows_accepted(reach).passed is True
+
+    routes = before.routes(nodes=["r1"], protocols=["static"])
+    assert routes.question == "routes"
+    assert any(row["network"] == "10.255.0.2/32" for row in routes.rows())
+
+    # Remove the static route on r1 in the candidate snapshot to trigger a regression.
+    r1_broken = HConfig.from_lines(
+        Platform.CISCO_IOS,
+        (
+            "hostname r1",
+            "interface Loopback0",
+            " ip address 10.255.0.1 255.255.255.255",
+            " no shutdown",
+            "interface GigabitEthernet0/0",
+            " ip address 10.0.12.1 255.255.255.252",
+            " no shutdown",
+        ),
+    )
+    after = _two_router_snapshot()
+    after.add_hconfig("r1", r1_broken)
+
+    diff = before.differential_reachability(
+        after,
+        start_node="r1",
+        dst_ips=["10.255.0.2/32"],
+        ip_version=4,
+    )
+    assert diff.question == "differential_reachability"
+    assert len(diff) >= 1
+    assert any(row["change"] == "decreased" for row in diff.rows())
+
+
+def test_acl_questions_and_structure_checks() -> None:
+    """ACL test_filters, filter_line_reachability, undefined_references, and unused_structures."""
+    cfg = HConfig.from_lines(
+        Platform.CISCO_IOS,
+        (
+            "hostname fw1",
+            "ip access-list extended WEB_IN",
+            " 10 permit tcp any any eq 443",
+            " 20 permit tcp 10.0.0.0 0.0.0.255 any eq 443",
+            " 30 deny ip any any",
+            "ip access-list extended UNUSED_ACL",
+            " 10 permit ip any any",
+            "interface GigabitEthernet0/0",
+            " ip address 10.0.0.1 255.255.255.0",
+            " ip access-group WEB_IN in",
+            " ip access-group MISSING_ACL out",
+            " no shutdown",
+        ),
+    )
+    snap = NetworkSnapshot()
+    snap.add_hconfig("fw1", cfg)
+
+    https_flow = Flow(
+        "10.0.0.10", "192.0.2.1", ip_protocol=6, src_port=50000, dst_port=443
+    )
+    tested = snap.test_filters(https_flow, nodes=["fw1"], filters=["WEB_IN"])
+    assert len(tested) == 1
+    assert tested.rows()[0]["action"] == "permit"
+
+    shadowed = snap.filter_line_reachability(nodes=["fw1"], filters=["WEB_IN"])
+    assert len(shadowed) >= 1
+    assert assert_no_shadowed_filter_lines(shadowed).passed is False
+
+    undef = snap.undefined_references(nodes=["fw1"])
+    assert any(row["structure_name"] == "MISSING_ACL" for row in undef.rows())
+    assert assert_zero_undefined_references(undef).passed is False
+
+    unused = snap.unused_structures(nodes=["fw1"])
+    assert any(row["structure_name"] == "UNUSED_ACL" for row in unused.rows())
+
+
+def test_workflow_remediation_differential_reachability() -> None:
+    """WorkflowRemediation.differential_reachability previews remediation blast radius."""
+    running = HConfig.from_lines(
+        Platform.CISCO_IOS,
+        (
+            "hostname r1",
+            "interface Loopback0",
+            " ip address 10.255.0.1 255.255.255.255",
+            " no shutdown",
+            "interface GigabitEthernet0/0",
+            " ip address 10.0.12.1 255.255.255.252",
+            " no shutdown",
+            "ip route 10.255.0.2 255.255.255.255 10.0.12.2",
+        ),
+    )
+    generated = HConfig.from_lines(
+        Platform.CISCO_IOS,
+        (
+            "hostname r1",
+            "interface Loopback0",
+            " ip address 10.255.0.1 255.255.255.255",
+            " no shutdown",
+            "interface GigabitEthernet0/0",
+            " ip address 10.0.12.1 255.255.255.252",
+            " no shutdown",
+        ),
+    )
+    context = _two_router_snapshot()
+    workflow = WorkflowRemediation(running, generated)
+    diff = workflow.differential_reachability(
+        "r1",
+        context_snapshot=context,
+        dst_ips=["10.255.0.2/32"],
+        ip_version=4,
+    )
+    assert diff.question == "differential_reachability"
+    assert any(row["change"] == "decreased" for row in diff.rows())

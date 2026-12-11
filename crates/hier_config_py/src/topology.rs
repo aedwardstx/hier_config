@@ -1,0 +1,682 @@
+//! `PyO3` bindings for multi-device network topology snapshots (`hier_config_topology`)
+//! and snapshot-scoped verification questions (`hier_config_questions`).
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, RwLock};
+
+use hier_config_dataplane::{Dataplane, StartLocation};
+use hier_config_ir::{Ipv4Prefix, Ipv6Prefix};
+use hier_config_questions::{
+    DifferentialReachabilityQuestion, EdgesQuestion, FilterLineReachabilityQuestion,
+    ReachabilityQuestion, RoutesQuestion, TestFiltersQuestion, TracerouteQuestion,
+    UndefinedReferencesQuestion, UnusedStructuresQuestion,
+};
+use hier_config_topology::{
+    HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
+};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+
+use crate::base::PyHConfigBase;
+use crate::errors::lower_err_to_py;
+use crate::neutral::PyNeutralConfig;
+use crate::questions::{
+    PyAnswerTable, PyFlow, PyTrace, build_header_constraint, parse_disposition, parse_edge_type,
+    parse_ir_prefix, parse_route_protocol, question_err_to_py,
+};
+use crate::root::PyHConfig;
+use crate::tree::PyRwLockExt;
+
+type L1EdgeTuple = (String, String, String, String);
+type L2EdgeTuple = (String, String, Option<u16>, String, String, Option<u16>);
+type L3EdgeTuple = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
+fn build_start_location(node: String, vrf: String, interface: Option<String>) -> StartLocation {
+    match interface {
+        Some(iface) => StartLocation::interface(node, iface),
+        None => StartLocation::node_vrf(node, vrf),
+    }
+}
+
+/// Multi-device network snapshot holding vendor-neutral device configurations,
+/// end-host definitions, and optional explicit Layer 1 physical wiring.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(module = "hier_config._hier_config_rust", name = "NetworkSnapshot")]
+#[derive(Debug)]
+pub struct PyNetworkSnapshot {
+    inner: RwLock<NetworkSnapshot>,
+}
+
+impl PyNetworkSnapshot {
+    pub(crate) fn snapshot_clone(&self) -> PyResult<NetworkSnapshot> {
+        self.inner.read_py().map(|guard| guard.clone())
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyNetworkSnapshot {
+    /// Creates an empty `NetworkSnapshot`.
+    #[new]
+    const fn new() -> Self {
+        Self {
+            inner: RwLock::new(NetworkSnapshot::new()),
+        }
+    }
+
+    /// Inserts a named `NeutralConfig` device into this snapshot.
+    #[pyo3(signature = (name, neutral_config))]
+    #[gen_stub(override_return_type(type_repr="None", imports=()))]
+    fn add_device(
+        &self,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="NeutralConfig", imports=()))]
+        neutral_config: &PyNeutralConfig,
+    ) -> PyResult<()> {
+        let mut guard = self.inner.write_py()?;
+        let updated =
+            std::mem::take(&mut *guard).with_device(name, (*neutral_config.inner).clone());
+        *guard = updated;
+        Ok(())
+    }
+
+    /// Lowers a vendor `HConfig` to `NeutralConfig` and inserts it under `name`.
+    #[pyo3(signature = (name, hconfig))]
+    #[gen_stub(override_return_type(type_repr="None", imports=()))]
+    fn add_hconfig(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="HConfig", imports=()))] hconfig: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let hconfig_ref = hconfig.extract::<PyRef<'_, PyHConfig>>()?;
+        let base: &PyHConfigBase = hconfig_ref.as_ref();
+        base.tree.sync_rules(py)?;
+        let shared = Arc::clone(&base.tree);
+        let device = py.detach(move || {
+            let tree = shared.tree.read_py()?;
+            hier_config_ir::lower_tree(&tree).map_err(lower_err_to_py)
+        })?;
+        let mut guard = self.inner.write_py()?;
+        let updated = std::mem::take(&mut *guard).with_device(name, device);
+        *guard = updated;
+        Ok(())
+    }
+
+    /// Adds an explicit Layer 1 physical link between `(node1, interface1)` and
+    /// `(node2, interface2)`.
+    #[pyo3(signature = (node1, interface1, node2, interface2, *, bidirectional = true))]
+    #[gen_stub(override_return_type(type_repr="None", imports=()))]
+    fn add_layer1_edge(
+        &self,
+        #[gen_stub(override_type(type_repr="str", imports=()))] node1: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] interface1: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] node2: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] interface2: &str,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] bidirectional: bool,
+    ) -> PyResult<()> {
+        let ep1 = NodeInterface::new(node1, interface1);
+        let ep2 = NodeInterface::new(node2, interface2);
+        let mut guard = self.inner.write_py()?;
+        let mut l1 = guard
+            .raw_layer1()
+            .cloned()
+            .unwrap_or_else(Layer1Topology::new);
+        if bidirectional {
+            l1.add_bidirectional_edge(ep1, ep2);
+        } else {
+            l1.add_edge(Layer1Edge::new(ep1, ep2));
+        }
+        let updated = std::mem::take(&mut *guard).with_layer1(l1);
+        *guard = updated;
+        Ok(())
+    }
+
+    /// Adds an end-host endpoint (analogous to Batfish `hosts/*.json`) to this snapshot.
+    #[pyo3(signature = (
+        name,
+        *,
+        interface = "eth0",
+        ipv4_addresses = None,
+        ipv6_addresses = None,
+        gateway_ipv4 = None,
+        gateway_ipv6 = None,
+        vrf = None,
+        enabled = true,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="None", imports=()))]
+    fn add_host(
+        &self,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] interface: &str,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] ipv4_addresses: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] ipv6_addresses: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] gateway_ipv4: Option<String>,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] gateway_ipv6: Option<String>,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] vrf: Option<String>,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] enabled: bool,
+    ) -> PyResult<()> {
+        let mut host = HostEndpoint::new(name, interface).with_enabled(enabled);
+        if let Some(v4s) = ipv4_addresses {
+            for raw in v4s {
+                let prefix: Ipv4Prefix = raw.trim().parse().map_err(|e| {
+                    PyValueError::new_err(format!("invalid IPv4 prefix '{raw}': {e}"))
+                })?;
+                host = host.with_ipv4(prefix);
+            }
+        }
+        if let Some(v6s) = ipv6_addresses {
+            for raw in v6s {
+                let prefix: Ipv6Prefix = raw.trim().parse().map_err(|e| {
+                    PyValueError::new_err(format!("invalid IPv6 prefix '{raw}': {e}"))
+                })?;
+                host = host.with_ipv6(prefix);
+            }
+        }
+        if let Some(gw4) = gateway_ipv4 {
+            let addr: Ipv4Addr = gw4
+                .trim()
+                .parse()
+                .map_err(|e| PyValueError::new_err(format!("invalid gateway_ipv4 '{gw4}': {e}")))?;
+            host = host.with_gateway_ipv4(addr);
+        }
+        if let Some(gw6) = gateway_ipv6 {
+            let addr: Ipv6Addr = gw6
+                .trim()
+                .parse()
+                .map_err(|e| PyValueError::new_err(format!("invalid gateway_ipv6 '{gw6}': {e}")))?;
+            host = host.with_gateway_ipv6(addr);
+        }
+        if let Some(vrf_name) = vrf {
+            host = host.with_vrf(vrf_name);
+        }
+        let mut guard = self.inner.write_py()?;
+        let updated = std::mem::take(&mut *guard).with_host(host);
+        *guard = updated;
+        Ok(())
+    }
+
+    /// Returns the sorted list of device names registered in this snapshot.
+    #[gen_stub(override_return_type(type_repr="list[str]", imports=()))]
+    fn device_names(&self) -> PyResult<Vec<String>> {
+        let guard = self.inner.read_py()?;
+        Ok(guard.devices().keys().cloned().collect())
+    }
+
+    /// Returns the sorted list of host endpoint names registered in this snapshot.
+    #[gen_stub(override_return_type(type_repr="list[str]", imports=()))]
+    fn host_names(&self) -> PyResult<Vec<String>> {
+        let guard = self.inner.read_py()?;
+        Ok(guard.hosts().keys().cloned().collect())
+    }
+
+    /// Synthesizes active Layer 1 edges as `(node1, interface1, node2, interface2)` tuples.
+    #[gen_stub(override_return_type(type_repr="list[tuple[str, str, str, str]]", imports=()))]
+    fn layer1_edges(&self, py: Python<'_>) -> PyResult<Vec<L1EdgeTuple>> {
+        let snapshot = self.snapshot_clone()?;
+        Ok(py.detach(move || {
+            snapshot.synthesize_layer1().map_or_default(|l1| {
+                l1.edges()
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.node1.node.clone(),
+                            e.node1.interface.clone(),
+                            e.node2.node.clone(),
+                            e.node2.interface.clone(),
+                        )
+                    })
+                    .collect()
+            })
+        }))
+    }
+
+    /// Synthesizes Layer 2 edges as `(node1, interface1, vlan1, node2, interface2, vlan2)` tuples.
+    #[gen_stub(override_return_type(type_repr="list[tuple[str, str, int | None, str, str, int | None]]", imports=()))]
+    fn layer2_edges(&self, py: Python<'_>) -> PyResult<Vec<L2EdgeTuple>> {
+        let snapshot = self.snapshot_clone()?;
+        Ok(py.detach(move || {
+            snapshot
+                .synthesize_layer2()
+                .edges()
+                .iter()
+                .map(|e| {
+                    (
+                        e.node1.node.clone(),
+                        e.node1.interface.clone(),
+                        e.node1.vlan,
+                        e.node2.node.clone(),
+                        e.node2.interface.clone(),
+                        e.node2.vlan,
+                    )
+                })
+                .collect()
+        }))
+    }
+
+    /// Synthesizes Layer 3 edges as `(node1, interface1, ip1, node2, interface2, ip2, prefix, vrf)` tuples.
+    #[gen_stub(override_return_type(type_repr="list[tuple[str, str, str, str, str, str, str, str]]", imports=()))]
+    fn layer3_edges(&self, py: Python<'_>) -> PyResult<Vec<L3EdgeTuple>> {
+        let snapshot = self.snapshot_clone()?;
+        Ok(py.detach(move || {
+            snapshot
+                .synthesize_layer3()
+                .edges()
+                .iter()
+                .map(|e| {
+                    (
+                        e.node1.node.clone(),
+                        e.node1.interface.clone(),
+                        e.ip1.to_string(),
+                        e.node2.node.clone(),
+                        e.node2.interface.clone(),
+                        e.ip2.to_string(),
+                        e.prefix.to_string(),
+                        e.vrf.clone(),
+                    )
+                })
+                .collect()
+        }))
+    }
+
+    /// Traces a concrete `Flow` hop-by-hop from `start_node` and returns all ECMP `Trace` branches.
+    #[pyo3(signature = (start_node, flow, *, start_vrf = "default", start_interface = None, max_hops = None))]
+    #[gen_stub(override_return_type(type_repr="list[Trace]", imports=()))]
+    fn traceroute(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_node: &str,
+        #[gen_stub(override_type(type_repr="Flow", imports=()))] flow: &PyFlow,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_vrf: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] start_interface: Option<
+            String,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
+    ) -> PyResult<Vec<PyTrace>> {
+        let snapshot = self.snapshot_clone()?;
+        let start =
+            build_start_location(start_node.to_owned(), start_vrf.to_owned(), start_interface);
+        let mut question = TracerouteQuestion::new(start, flow.inner);
+        if let Some(hops) = max_hops {
+            question = question.with_max_hops(hops);
+        }
+        let traces = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute_traces(&dp)
+        });
+        Ok(traces.into_iter().map(PyTrace::from_trace).collect())
+    }
+
+    /// Traces a concrete `Flow` and returns the tabular `AnswerTable` suitable for assertions.
+    #[pyo3(signature = (start_node, flow, *, start_vrf = "default", start_interface = None, max_hops = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn traceroute_table(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_node: &str,
+        #[gen_stub(override_type(type_repr="Flow", imports=()))] flow: &PyFlow,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_vrf: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] start_interface: Option<
+            String,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
+    ) -> PyResult<PyAnswerTable> {
+        let snapshot = self.snapshot_clone()?;
+        let start =
+            build_start_location(start_node.to_owned(), start_vrf.to_owned(), start_interface);
+        let mut question = TracerouteQuestion::new(start, flow.inner);
+        if let Some(hops) = max_hops {
+            question = question.with_max_hops(hops);
+        }
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Runs symbolic BDD all-packets reachability over this snapshot.
+    #[pyo3(signature = (
+        *,
+        start_node = None,
+        start_vrf = "default",
+        start_interface = None,
+        src_ips = None,
+        dst_ips = None,
+        ip_protocols = None,
+        src_ports = None,
+        dst_ports = None,
+        ip_version = None,
+        actions = None,
+        max_hops = None,
+        max_bdd_nodes = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn reachability(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] start_node: Option<String>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_vrf: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] start_interface: Option<
+            String,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] src_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] dst_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] ip_protocols: Option<
+            Vec<u8>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] src_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] dst_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] ip_version: Option<u8>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] actions: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_bdd_nodes: Option<usize>,
+    ) -> PyResult<PyAnswerTable> {
+        let headers = build_header_constraint(
+            src_ips,
+            dst_ips,
+            ip_protocols,
+            src_ports,
+            dst_ports,
+            ip_version,
+        )?;
+        let mut question = ReachabilityQuestion::new().with_headers(headers);
+        if let Some(node) = start_node {
+            question = question.with_start_location(build_start_location(
+                node,
+                start_vrf.to_owned(),
+                start_interface,
+            ));
+        }
+        if let Some(action_names) = actions {
+            let parsed = action_names
+                .iter()
+                .map(|a| parse_disposition(a))
+                .collect::<PyResult<Vec<_>>>()?;
+            question = question.with_actions(parsed);
+        }
+        if let Some(hops) = max_hops {
+            question = question.with_max_hops(hops);
+        }
+        if let Some(limit) = max_bdd_nodes {
+            question = question.with_max_bdd_nodes(limit);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py
+            .detach(move || {
+                let dp = Dataplane::from_snapshot(&snapshot);
+                question.execute(&dp)
+            })
+            .map_err(question_err_to_py)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Compares symbolic reachability between `self` (reference) and `other_snapshot` (candidate).
+    #[pyo3(signature = (
+        other_snapshot,
+        *,
+        start_node = None,
+        start_vrf = "default",
+        start_interface = None,
+        src_ips = None,
+        dst_ips = None,
+        ip_protocols = None,
+        src_ports = None,
+        dst_ports = None,
+        ip_version = None,
+        max_hops = None,
+        max_bdd_nodes = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn differential_reachability(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="NetworkSnapshot", imports=()))] other_snapshot: &Self,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] start_node: Option<String>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_vrf: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] start_interface: Option<
+            String,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] src_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] dst_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] ip_protocols: Option<
+            Vec<u8>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] src_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] dst_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] ip_version: Option<u8>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_bdd_nodes: Option<usize>,
+    ) -> PyResult<PyAnswerTable> {
+        let headers = build_header_constraint(
+            src_ips,
+            dst_ips,
+            ip_protocols,
+            src_ports,
+            dst_ports,
+            ip_version,
+        )?;
+        let mut question = DifferentialReachabilityQuestion::new().with_headers(headers);
+        if let Some(node) = start_node {
+            question = question.with_start_location(build_start_location(
+                node,
+                start_vrf.to_owned(),
+                start_interface,
+            ));
+        }
+        if let Some(hops) = max_hops {
+            question = question.with_max_hops(hops);
+        }
+        if let Some(limit) = max_bdd_nodes {
+            question = question.with_max_bdd_nodes(limit);
+        }
+        let ref_snap = self.snapshot_clone()?;
+        let cand_snap = other_snapshot.snapshot_clone()?;
+        let table = py
+            .detach(move || question.execute_snapshots(&ref_snap, &cand_snap))
+            .map_err(question_err_to_py)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Evaluates matching IPv4/IPv6 ACLs across this snapshot against a concrete `Flow`.
+    #[pyo3(signature = (flow, *, nodes = None, filters = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn test_filters(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="Flow", imports=()))] flow: &PyFlow,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] filters: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = TestFiltersQuestion::new(flow.inner);
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        if let Some(f) = filters {
+            question = question.with_filters(f);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Detects shadowed or independently unmatchable ACL lines via BDD analysis.
+    #[pyo3(signature = (*, nodes = None, filters = None, max_bdd_nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn filter_line_reachability(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] filters: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_bdd_nodes: Option<usize>,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = FilterLineReachabilityQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        if let Some(f) = filters {
+            question = question.with_filters(f);
+        }
+        if let Some(limit) = max_bdd_nodes {
+            question = question.with_max_bdd_nodes(limit);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py
+            .detach(move || question.execute(&snapshot))
+            .map_err(question_err_to_py)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Queries compiled per-VRF RIB entries across this snapshot.
+    #[pyo3(signature = (*, nodes = None, vrfs = None, prefix = None, protocols = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn routes(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] vrfs: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] prefix: Option<String>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] protocols: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = RoutesQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        if let Some(v) = vrfs {
+            question = question.with_vrfs(v);
+        }
+        if let Some(raw_prefix) = prefix {
+            question = question.with_prefix(parse_ir_prefix(&raw_prefix)?);
+        }
+        if let Some(protos) = protocols {
+            let parsed = protos
+                .iter()
+                .map(|p| parse_route_protocol(p))
+                .collect::<PyResult<Vec<_>>>()?;
+            question = question.with_protocols(parsed);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns Layer 1, Layer 2, or Layer 3 topology edges as a sorted `AnswerTable`.
+    #[pyo3(signature = (edge_type = "layer3", *, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn edges(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] edge_type: &str,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let parsed = parse_edge_type(edge_type)?;
+        let mut question = EdgesQuestion::new(parsed);
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Scans devices in this snapshot for undefined structure references.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn undefined_references(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = UndefinedReferencesQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Scans devices in this snapshot for defined structures that are never referenced.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn unused_structures(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = UnusedStructuresQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> PyResult<String> {
+        let guard = self.inner.read_py()?;
+        Ok(format!(
+            "NetworkSnapshot(devices={}, hosts={})",
+            guard.devices().len(),
+            guard.hosts().len(),
+        ))
+    }
+}

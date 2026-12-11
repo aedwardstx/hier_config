@@ -17,7 +17,9 @@ pub(crate) mod comments;
 pub(crate) mod errors;
 pub(crate) mod formats;
 pub(crate) mod neutral;
+pub(crate) mod questions;
 pub(crate) mod root;
+pub(crate) mod topology;
 pub(crate) mod tree;
 pub(crate) mod view;
 pub(crate) mod workflow;
@@ -29,7 +31,9 @@ use child::PyHConfigChild;
 use children::{PyHConfigChildren, PyHConfigChildrenIter};
 use errors::{DuplicateChildError, HierConfigError, InvalidConfigError, UnmodeledResidualError};
 use neutral::PyNeutralConfig;
+use questions::{PyAnswerTable, PyAssertionResult, PyFlow, PyTrace};
 use root::PyHConfig;
+use topology::PyNetworkSnapshot;
 
 /// Gather the stub metadata registered alongside the native Python bindings.
 ///
@@ -177,6 +181,19 @@ fn _hier_config_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(formats::formats_to_xml, m)?)?;
     m.add_function(wrap_pyfunction!(formats::formats_to_netconf_xml, m)?)?;
     m.add_function(wrap_pyfunction!(formats::formats_to_gnmi_json, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        questions::py_assert_all_flows_accepted,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(questions::py_assert_no_flows_accepted, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        questions::py_assert_no_shadowed_filter_lines,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        questions::py_assert_zero_undefined_references,
+        m
+    )?)?;
     m.add_class::<PyHConfigBase>()?;
     m.add_class::<PyHConfigChild>()?;
     m.add_class::<PyHConfig>()?;
@@ -184,6 +201,11 @@ fn _hier_config_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHConfigChildrenIter>()?;
     m.add_class::<comments::PyNodeComments>()?;
     m.add_class::<PyNeutralConfig>()?;
+    m.add_class::<PyNetworkSnapshot>()?;
+    m.add_class::<PyFlow>()?;
+    m.add_class::<PyTrace>()?;
+    m.add_class::<PyAnswerTable>()?;
+    m.add_class::<PyAssertionResult>()?;
     m.add_class::<workflow::PyWorkflowRemediation>()?;
     view::register(m)?;
     Ok(())

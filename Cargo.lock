@@ -241,7 +241,10 @@ name = "hier_config"
 version = "4.0.0"
 dependencies = [
  "hier_config_core",
+ "hier_config_dataplane",
  "hier_config_ir",
+ "hier_config_questions",
+ "hier_config_topology",
  "mimalloc",
  "pyo3",
  "pyo3-stub-gen",

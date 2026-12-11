@@ -23,6 +23,8 @@ modules = (
     "hier_config.exceptions",
     "hier_config.neutral",
     "hier_config.platforms.view_base",
+    "hier_config.questions",
+    "hier_config.topology",
     "hier_config.workflows",
 )
 for name in modules:
@@ -72,3 +74,17 @@ neutral = hier_config.NeutralConfig.from_hconfig(config)
 assert neutral.hostname == "wheel-consumer"
 assert neutral.source_platform is Platform.CISCO_IOS
 assert neutral.has_residuals is False
+
+assert hier_config.NetworkSnapshot is native.NetworkSnapshot
+assert hier_config.Flow is native.Flow
+assert hier_config.Trace is native.Trace
+assert hier_config.AnswerTable is native.AnswerTable
+assert hier_config.AssertionResult is native.AssertionResult
+snap = hier_config.NetworkSnapshot()
+snap.add_device("r1", neutral)
+assert snap.device_names() == ["r1"]
+flow = hier_config.Flow("10.0.0.1", "10.0.0.2")
+assert flow.src_ip == "10.0.0.1"
+routes = snap.routes()
+assert routes.question == "routes"
+assert hier_config.assert_zero_undefined_references(snap.undefined_references()).passed is True

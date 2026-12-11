@@ -59,7 +59,7 @@ fn platform_to_py_enum(py: Python<'_>, platform: Platform) -> PyResult<Py<PyAny>
 #[pyclass(module = "hier_config._hier_config_rust", name = "NeutralConfig")]
 #[derive(Debug)]
 pub struct PyNeutralConfig {
-    inner: Arc<NeutralDeviceConfig>,
+    pub(crate) inner: Arc<NeutralDeviceConfig>,
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]

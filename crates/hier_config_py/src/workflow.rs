@@ -5,13 +5,17 @@ use std::sync::{Arc, OnceLock};
 
 use hier_config_core::models::{Platform, TagRule};
 use hier_config_core::tree::Tree;
+use hier_config_questions::DifferentialReachabilityQuestion;
+use hier_config_topology::NetworkSnapshot;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple, PyType};
 
 use crate::base::{PyHConfigBase, extract_strings, parse_match_rules_seq};
-use crate::errors::to_py_err;
+use crate::errors::{lower_err_to_py, to_py_err};
+use crate::questions::{PyAnswerTable, build_header_constraint, question_err_to_py};
 use crate::root::{PyHConfig, create_py_hconfig};
+use crate::topology::PyNetworkSnapshot;
 use crate::tree::PyRwLockExt;
 
 pub(crate) fn parse_tag_rules_seq(
@@ -559,6 +563,105 @@ impl PyWorkflowRemediation {
         exclude_tags: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<String> {
         self.rollback_text(py, include_tags, exclude_tags)
+    }
+
+    /// Computes symbolic differential reachability between `running_config` and
+    /// `running_config.future(remediation_config)` to preview the blast radius of
+    /// applying this workflow's remediation.
+    ///
+    /// When `context_snapshot` is provided, its peer devices, hosts, and Layer 1
+    /// links are cloned into both reference and candidate snapshots with
+    /// `device_name` replaced by the before/after configurations.
+    #[pyo3(signature = (
+        device_name = "device",
+        *,
+        context_snapshot = None,
+        src_ips = None,
+        dst_ips = None,
+        ip_protocols = None,
+        src_ports = None,
+        dst_ports = None,
+        ip_version = None,
+        max_hops = None,
+        max_bdd_nodes = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    pub fn differential_reachability(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_name: &str,
+        #[gen_stub(override_type(type_repr="NetworkSnapshot | None", imports=()))]
+        context_snapshot: Option<&PyNetworkSnapshot>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] src_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] dst_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] ip_protocols: Option<
+            Vec<u8>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] src_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] dst_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] ip_version: Option<u8>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_bdd_nodes: Option<usize>,
+    ) -> PyResult<PyAnswerTable> {
+        let headers = build_header_constraint(
+            src_ips,
+            dst_ips,
+            ip_protocols,
+            src_ports,
+            dst_ports,
+            ip_version,
+        )?;
+        let mut question = DifferentialReachabilityQuestion::new().with_headers(headers);
+        if let Some(hops) = max_hops {
+            question = question.with_max_hops(hops);
+        }
+        if let Some(limit) = max_bdd_nodes {
+            question = question.with_max_bdd_nodes(limit);
+        }
+
+        let rem_hconfig = self.remediation_config(py)?;
+        let running_bound = self.running_config.bind(py);
+        let rem_bound = rem_hconfig.bind(py);
+        let running_base = running_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
+        let rem_base = rem_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
+        running_base.tree.sync_rules(py)?;
+        rem_base.tree.sync_rules(py)?;
+
+        let running_tree = Arc::clone(&running_base.tree);
+        let rem_tree = Arc::clone(&rem_base.tree);
+        let base_snapshot = match context_snapshot {
+            Some(ctx) => ctx.snapshot_clone()?,
+            None => NetworkSnapshot::new(),
+        };
+        let device_key = device_name.to_owned();
+
+        let table = py.detach(move || {
+            let r_tree = running_tree.tree.read_py()?;
+            let delta_tree = rem_tree.tree.read_py()?;
+            let (future_tree, _) =
+                hier_config_core::remediation::future_with_report(&r_tree, &delta_tree, false)
+                    .map_err(to_py_err)?;
+            let ref_device = hier_config_ir::lower_tree(&r_tree).map_err(lower_err_to_py)?;
+            let cand_device = hier_config_ir::lower_tree(&future_tree).map_err(lower_err_to_py)?;
+            let ref_snap = base_snapshot
+                .clone()
+                .with_device(device_key.clone(), ref_device);
+            let cand_snap = base_snapshot.with_device(device_key, cand_device);
+            question
+                .execute_snapshots(&ref_snap, &cand_snap)
+                .map_err(question_err_to_py)
+        })?;
+
+        Ok(PyAnswerTable::from_table(table))
     }
 
     #[gen_stub(skip)]

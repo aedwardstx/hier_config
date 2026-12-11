@@ -16,8 +16,11 @@ import hier_config.platforms.models
 import hier_config.tree_algorithms
 
 __all__ = [
+    "AnswerTable",
+    "AssertionResult",
     "ConfigViewInterface",
     "DuplicateChildError",
+    "Flow",
     "HConfig",
     "HConfigBase",
     "HConfigChild",
@@ -26,11 +29,17 @@ __all__ = [
     "HConfigView",
     "HierConfigError",
     "InvalidConfigError",
+    "NetworkSnapshot",
     "NeutralConfig",
     "NodeComments",
+    "Trace",
     "UnmodeledResidualError",
     "WorkflowRemediation",
     "__version__",
+    "assert_all_flows_accepted",
+    "assert_no_flows_accepted",
+    "assert_no_shadowed_filter_lines",
+    "assert_zero_undefined_references",
     "config_preprocessor",
     "convert_to_set_commands",
     "driver_swap_negation",
@@ -44,6 +53,61 @@ __all__ = [
 ]
 
 __version__: builtins.str
+
+@typing.final
+class AnswerTable:
+    r"""
+    Deterministic tabular result returned by network verification questions.
+    """
+    @property
+    def question(self) -> str:
+        r"""
+        Canonical question name that produced this table.
+        """
+    def columns(self) -> list[str]:
+        r"""
+        Ordered column names in the table schema.
+        """
+    def rows(self) -> list[dict[str, builtins.object]]:
+        r"""
+        Deterministically sorted rows as a list of dictionaries keyed by column name.
+        """
+    def to_json(self) -> str:
+        r"""
+        Serializes this answer table to pretty-printed JSON.
+        """
+    def __len__(self) -> int: ...
+    def __bool__(self) -> bool: ...
+
+@typing.final
+class AssertionResult:
+    r"""
+    Outcome of evaluating a verification assertion against an `AnswerTable`.
+    """
+    @property
+    def passed(self) -> bool:
+        r"""
+        Whether the assertion passed.
+        """
+    @property
+    def assertion(self) -> str:
+        r"""
+        Canonical assertion identifier (e.g. `"assert_all_flows_accepted"`).
+        """
+    @property
+    def message(self) -> str:
+        r"""
+        Human-readable diagnostic summary of the assertion outcome.
+        """
+    def failing_rows(self) -> list[dict[str, builtins.object]]:
+        r"""
+        Rows from the evaluated `AnswerTable` that violated the assertion, if any.
+        """
+    def raise_for_failure(self) -> None:
+        r"""
+        Raises `AssertionError` if the assertion failed; otherwise returns `None`.
+        """
+    def __bool__(self) -> bool: ...
 
 class ConfigViewInterface:
     r"""
@@ -227,6 +291,68 @@ class ConfigViewInterface:
         Mirrors the mixins the pure-Python views used to inherit, so
         `isinstance(view, InterfaceVlanViewMixin)` still answers correctly.
         """
+
+@typing.final
+class Flow:
+    r"""
+    Concrete packet header used for traceroute and ACL evaluation.
+    """
+    @property
+    def src_ip(self) -> str:
+        r"""
+        Source IP address string.
+        """
+    @property
+    def dst_ip(self) -> str:
+        r"""
+        Destination IP address string.
+        """
+    @property
+    def ip_protocol(self) -> int:
+        r"""
+        IP protocol number (e.g. `1` = ICMP, `6` = TCP, `17` = UDP).
+        """
+    @property
+    def src_port(self) -> int:
+        r"""
+        Source Layer 4 port.
+        """
+    @property
+    def dst_port(self) -> int:
+        r"""
+        Destination Layer 4 port.
+        """
+    @property
+    def icmp_type(self) -> int:
+        r"""
+        ICMP or `ICMPv6` message type.
+        """
+    @property
+    def icmp_code(self) -> int:
+        r"""
+        ICMP or `ICMPv6` message code.
+        """
+    @property
+    def tcp_flags(self) -> int:
+        r"""
+        Raw 8-bit TCP header flags value.
+        """
+    def __new__(
+        cls,
+        src_ip: str,
+        dst_ip: str,
+        *,
+        ip_protocol: int = 6,
+        src_port: int = 0,
+        dst_port: int = 0,
+        icmp_type: int = 0,
+        icmp_code: int = 0,
+        tcp_flags: int = 0,
+    ) -> Flow:
+        r"""
+        Constructs a concrete packet [`Flow`] from IPv4/IPv6 addresses and L4 header fields.
+        """
+    def __eq__(self, other: builtins.object, /) -> bool: ...
 
 class HConfigBase:
     r"""
@@ -622,6 +748,180 @@ class HierConfigError(builtins.Exception):
     """
 
 @typing.final
+class NetworkSnapshot:
+    r"""
+    Multi-device network snapshot holding vendor-neutral device configurations,
+    end-host definitions, and optional explicit Layer 1 physical wiring.
+    """
+    def __new__(cls) -> NetworkSnapshot:
+        r"""
+        Creates an empty `NetworkSnapshot`.
+        """
+    def add_device(self, name: str, neutral_config: NeutralConfig) -> None:
+        r"""
+        Inserts a named `NeutralConfig` device into this snapshot.
+        """
+    def add_hconfig(self, name: str, hconfig: HConfig) -> None:
+        r"""
+        Lowers a vendor `HConfig` to `NeutralConfig` and inserts it under `name`.
+        """
+    def add_layer1_edge(
+        self,
+        node1: str,
+        interface1: str,
+        node2: str,
+        interface2: str,
+        *,
+        bidirectional: bool = True,
+    ) -> None:
+        r"""
+        Adds an explicit Layer 1 physical link between `(node1, interface1)` and
+        `(node2, interface2)`.
+        """
+    def add_host(
+        self,
+        name: str,
+        *,
+        interface: str = "eth0",
+        ipv4_addresses: list[str] | None = None,
+        ipv6_addresses: list[str] | None = None,
+        gateway_ipv4: str | None = None,
+        gateway_ipv6: str | None = None,
+        vrf: str | None = None,
+        enabled: bool = True,
+    ) -> None:
+        r"""
+        Adds an end-host endpoint (analogous to Batfish `hosts/*.json`) to this snapshot.
+        """
+    def device_names(self) -> list[str]:
+        r"""
+        Returns the sorted list of device names registered in this snapshot.
+        """
+    def host_names(self) -> list[str]:
+        r"""
+        Returns the sorted list of host endpoint names registered in this snapshot.
+        """
+    def layer1_edges(self) -> list[tuple[str, str, str, str]]:
+        r"""
+        Synthesizes active Layer 1 edges as `(node1, interface1, node2, interface2)` tuples.
+        """
+    def layer2_edges(self) -> list[tuple[str, str, int | None, str, str, int | None]]:
+        r"""
+        Synthesizes Layer 2 edges as `(node1, interface1, vlan1, node2, interface2, vlan2)` tuples.
+        """
+    def layer3_edges(self) -> list[tuple[str, str, str, str, str, str, str, str]]:
+        r"""
+        Synthesizes Layer 3 edges as `(node1, interface1, ip1, node2, interface2, ip2, prefix, vrf)` tuples.
+        """
+    def traceroute(
+        self,
+        start_node: str,
+        flow: Flow,
+        *,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        max_hops: int | None = None,
+    ) -> list[Trace]:
+        r"""
+        Traces a concrete `Flow` hop-by-hop from `start_node` and returns all ECMP `Trace` branches.
+        """
+    def traceroute_table(
+        self,
+        start_node: str,
+        flow: Flow,
+        *,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        max_hops: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Traces a concrete `Flow` and returns the tabular `AnswerTable` suitable for assertions.
+        """
+    def reachability(
+        self,
+        *,
+        start_node: str | None = None,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+        actions: list[str] | None = None,
+        max_hops: int | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Runs symbolic BDD all-packets reachability over this snapshot.
+        """
+    def differential_reachability(
+        self,
+        other_snapshot: NetworkSnapshot,
+        *,
+        start_node: str | None = None,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+        max_hops: int | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Compares symbolic reachability between `self` (reference) and `other_snapshot` (candidate).
+        """
+    def test_filters(
+        self,
+        flow: Flow,
+        *,
+        nodes: list[str] | None = None,
+        filters: list[str] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Evaluates matching IPv4/IPv6 ACLs across this snapshot against a concrete `Flow`.
+        """
+    def filter_line_reachability(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        filters: list[str] | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Detects shadowed or independently unmatchable ACL lines via BDD analysis.
+        """
+    def routes(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        vrfs: list[str] | None = None,
+        prefix: str | None = None,
+        protocols: list[str] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Queries compiled per-VRF RIB entries across this snapshot.
+        """
+    def edges(
+        self, edge_type: str = "layer3", *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Returns Layer 1, Layer 2, or Layer 3 topology edges as a sorted `AnswerTable`.
+        """
+    def undefined_references(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Scans devices in this snapshot for undefined structure references.
+        """
+    def unused_structures(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Scans devices in this snapshot for defined structures that are never referenced.
+        """
+
+@typing.final
 class NeutralConfig:
     r"""
     Vendor-neutral intermediate representation of a network device configuration,
@@ -787,6 +1087,41 @@ class NodeComments:
         self, other: collections.abc.Iterable[builtins.object]
     ) -> builtins.bool: ...
 
+@typing.final
+class Trace:
+    r"""
+    Single-path packet trace returned by `NetworkSnapshot.traceroute()`.
+    """
+    @property
+    def disposition(self) -> str:
+        r"""
+        Final packet disposition (`"accepted"`, `"denied_in"`, `"no_route"`, etc.).
+        """
+    @property
+    def hops(self) -> list[str]:
+        r"""
+        Ordered hop labels formatted as `"<node>(<vrf>)"`.
+        """
+    @property
+    def hop_count(self) -> int:
+        r"""
+        Number of hops traversed along this trace branch.
+        """
+    @property
+    def is_accepted(self) -> bool:
+        r"""
+        Whether the final disposition is `"accepted"`.
+        """
+    @property
+    def is_successful(self) -> bool:
+        r"""
+        Whether the final disposition represents successful delivery.
+        """
+    def to_json(self) -> str:
+        r"""
+        Serializes this trace (including detailed hop steps) to JSON.
+        """
+
 class WorkflowRemediation:
     r"""
     Native implementation of remediation and rollback workflow.
@@ -942,6 +1277,29 @@ class WorkflowRemediation:
     ) -> str:
         r"""
         Rollback configuration as text, filtered by included and excluded tags.
+        """
+    def differential_reachability(
+        self,
+        device_name: str = "device",
+        *,
+        context_snapshot: NetworkSnapshot | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+        max_hops: int | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Computes symbolic differential reachability between `running_config` and
+        `running_config.future(remediation_config)` to preview the blast radius of
+        applying this workflow's remediation.
+
+        When `context_snapshot` is provided, its peer devices, hosts, and Layer 1
+        links are cloned into both reference and candidate snapshots with
+        `device_name` replaced by the before/after configurations.
         """
 
 class DuplicateChildError(HierConfigError):
@@ -1400,6 +1758,26 @@ class InvalidConfigError(HierConfigError):
 class UnmodeledResidualError(HierConfigError):
     r"""
     Cross-vendor rendering failed because unmodeled vendor-specific residual commands remain.
+    """
+
+def assert_all_flows_accepted(table: AnswerTable) -> AssertionResult:
+    r"""
+    Asserts that `table` is non-empty and every flow row has disposition `"accepted"`.
+    """
+
+def assert_no_flows_accepted(table: AnswerTable) -> AssertionResult:
+    r"""
+    Asserts that zero rows in `table` have disposition `"accepted"`.
+    """
+
+def assert_no_shadowed_filter_lines(table: AnswerTable) -> AssertionResult:
+    r"""
+    Asserts that a `filter_line_reachability` table reports zero shadowed ACL lines.
+    """
+
+def assert_zero_undefined_references(table: AnswerTable) -> AssertionResult:
+    r"""
+    Asserts that an `undefined_references` table reports zero undefined structure references.
     """
 
 def config_preprocessor(platform_str: str, config_text: str) -> str:
