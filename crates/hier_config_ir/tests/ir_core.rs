@@ -602,14 +602,14 @@ fn neutral_config_full_schema_json_roundtrip_and_unregistered_entrypoints() {
     let decoded: NeutralDeviceConfig = serde_json::from_str(&revealed).expect("deserialize");
     assert_eq!(decoded, envelope);
 
-    let tree = Tree::for_platform(Platform::CiscoIos);
+    let tree = Tree::for_platform(Platform::Generic);
     assert_eq!(
         lower_tree(&tree),
-        Err(LowerError::UnsupportedPlatform(Platform::CiscoIos))
+        Err(LowerError::UnsupportedPlatform(Platform::Generic))
     );
     assert_eq!(
-        render_tree(&envelope, Platform::CiscoIos, RenderMode::Strict),
-        Err(RenderError::UnsupportedPlatform(Platform::CiscoIos))
+        render_tree(&envelope, Platform::Generic, RenderMode::Strict),
+        Err(RenderError::UnsupportedPlatform(Platform::Generic))
     );
 }
 

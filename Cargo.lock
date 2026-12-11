@@ -267,6 +267,7 @@ name = "hier_config_ir"
 version = "4.0.0"
 dependencies = [
  "hier_config_core",
+ "proptest",
  "regex",
  "serde",
  "serde_json",
