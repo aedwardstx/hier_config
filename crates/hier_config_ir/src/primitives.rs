@@ -1,0 +1,634 @@
+//! Core network primitives for vendor-neutral configuration modeling.
+//!
+//! Includes validated IPv4/IPv6 CIDR prefixes, L4 port ranges, IP protocol
+//! identifiers, and TCP flag masks.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+
+/// Error returned when parsing or constructing an IP prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixError {
+    /// Input string did not contain a `/` separator.
+    MissingPrefixLength,
+    /// IP address portion could not be parsed.
+    InvalidAddress,
+    /// Prefix length portion could not be parsed as `u8`.
+    InvalidPrefixLength,
+    /// Prefix length exceeded the address family maximum (32 for IPv4, 128 for IPv6).
+    PrefixLengthOutOfRange {
+        /// Supplied prefix length.
+        prefix_len: u8,
+        /// Maximum valid prefix length for the address family.
+        max_len: u8,
+    },
+}
+
+impl fmt::Display for PrefixError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPrefixLength => write!(f, "IP prefix must be formatted as <addr>/<len>"),
+            Self::InvalidAddress => write!(f, "invalid IP address in prefix"),
+            Self::InvalidPrefixLength => write!(f, "invalid prefix length"),
+            Self::PrefixLengthOutOfRange {
+                prefix_len,
+                max_len,
+            } => write!(
+                f,
+                "prefix length {prefix_len} exceeds maximum {max_len} for address family"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PrefixError {}
+
+/// An IPv4 address paired with a validated CIDR prefix length (`0..=32`).
+///
+/// Unlike a normalized network-only type, `Ipv4Prefix` preserves the host bits
+/// of `addr` so interface addresses (such as `192.0.2.1/24`) round-trip
+/// losslessly while [`Self::network`] computes the canonical masked network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ipv4Prefix {
+    addr: Ipv4Addr,
+    prefix_len: u8,
+}
+
+impl Ipv4Prefix {
+    /// Maximum valid CIDR prefix length for IPv4.
+    pub const MAX_PREFIX_LEN: u8 = 32;
+
+    /// Constructs a validated IPv4 prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrefixError::PrefixLengthOutOfRange`] when `prefix_len > 32`.
+    pub const fn new(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, PrefixError> {
+        if prefix_len > Self::MAX_PREFIX_LEN {
+            return Err(PrefixError::PrefixLengthOutOfRange {
+                prefix_len,
+                max_len: Self::MAX_PREFIX_LEN,
+            });
+        }
+        Ok(Self { addr, prefix_len })
+    }
+
+    /// Returns the stored IPv4 address (including any host bits).
+    pub const fn addr(self) -> Ipv4Addr {
+        self.addr
+    }
+
+    /// Returns the CIDR prefix length (`0..=32`).
+    pub const fn prefix_len(self) -> u8 {
+        self.prefix_len
+    }
+
+    /// Returns the IPv4 subnet mask as a `u32` bitmask.
+    pub const fn mask_bits(self) -> u32 {
+        if self.prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (Self::MAX_PREFIX_LEN - self.prefix_len)
+        }
+    }
+
+    /// Returns the subnet mask as an [`Ipv4Addr`].
+    pub const fn mask(self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(self.mask_bits())
+    }
+
+    /// Returns the wildcard (inverse) mask as an [`Ipv4Addr`].
+    pub const fn host_mask(self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(!self.mask_bits())
+    }
+
+    /// Returns the canonical network address with host bits cleared.
+    pub const fn network(self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(self.addr.to_bits() & self.mask_bits())
+    }
+
+    /// Returns a copy of this prefix with host bits cleared.
+    #[must_use]
+    pub const fn canonical(self) -> Self {
+        Self {
+            addr: self.network(),
+            prefix_len: self.prefix_len,
+        }
+    }
+
+    /// Returns the broadcast address of this subnet.
+    pub const fn broadcast(self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(self.addr.to_bits() | !self.mask_bits())
+    }
+
+    /// Returns `true` if `ip` falls inside this prefix.
+    pub const fn contains(self, ip: Ipv4Addr) -> bool {
+        (ip.to_bits() & self.mask_bits()) == (self.addr.to_bits() & self.mask_bits())
+    }
+}
+
+impl fmt::Display for Ipv4Prefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix_len)
+    }
+}
+
+impl FromStr for Ipv4Prefix {
+    type Err = PrefixError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (addr_str, len_str) = s
+            .trim()
+            .split_once('/')
+            .ok_or(PrefixError::MissingPrefixLength)?;
+        let addr = addr_str
+            .parse::<Ipv4Addr>()
+            .map_err(|_| PrefixError::InvalidAddress)?;
+        let prefix_len = len_str
+            .parse::<u8>()
+            .map_err(|_| PrefixError::InvalidPrefixLength)?;
+        Self::new(addr, prefix_len)
+    }
+}
+
+impl Serialize for Ipv4Prefix {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Ipv4Prefix {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(serde::de::Error::custom)
+    }
+}
+
+/// An IPv6 address paired with a validated CIDR prefix length (`0..=128`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ipv6Prefix {
+    addr: Ipv6Addr,
+    prefix_len: u8,
+}
+
+impl Ipv6Prefix {
+    /// Maximum valid CIDR prefix length for IPv6.
+    pub const MAX_PREFIX_LEN: u8 = 128;
+
+    /// Constructs a validated IPv6 prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrefixError::PrefixLengthOutOfRange`] when `prefix_len > 128`.
+    pub const fn new(addr: Ipv6Addr, prefix_len: u8) -> Result<Self, PrefixError> {
+        if prefix_len > Self::MAX_PREFIX_LEN {
+            return Err(PrefixError::PrefixLengthOutOfRange {
+                prefix_len,
+                max_len: Self::MAX_PREFIX_LEN,
+            });
+        }
+        Ok(Self { addr, prefix_len })
+    }
+
+    /// Returns the stored IPv6 address (including any host bits).
+    pub const fn addr(self) -> Ipv6Addr {
+        self.addr
+    }
+
+    /// Returns the CIDR prefix length (`0..=128`).
+    pub const fn prefix_len(self) -> u8 {
+        self.prefix_len
+    }
+
+    /// Returns the IPv6 subnet mask as a `u128` bitmask.
+    pub const fn mask_bits(self) -> u128 {
+        if self.prefix_len == 0 {
+            0
+        } else {
+            u128::MAX << (Self::MAX_PREFIX_LEN - self.prefix_len)
+        }
+    }
+
+    /// Returns the subnet mask as an [`Ipv6Addr`].
+    pub const fn mask(self) -> Ipv6Addr {
+        Ipv6Addr::from_bits(self.mask_bits())
+    }
+
+    /// Returns the canonical network address with host bits cleared.
+    pub const fn network(self) -> Ipv6Addr {
+        Ipv6Addr::from_bits(self.addr.to_bits() & self.mask_bits())
+    }
+
+    /// Returns a copy of this prefix with host bits cleared.
+    #[must_use]
+    pub const fn canonical(self) -> Self {
+        Self {
+            addr: self.network(),
+            prefix_len: self.prefix_len,
+        }
+    }
+
+    /// Returns `true` if `ip` falls inside this prefix.
+    pub const fn contains(self, ip: Ipv6Addr) -> bool {
+        (ip.to_bits() & self.mask_bits()) == (self.addr.to_bits() & self.mask_bits())
+    }
+}
+
+impl fmt::Display for Ipv6Prefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix_len)
+    }
+}
+
+impl FromStr for Ipv6Prefix {
+    type Err = PrefixError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (addr_str, len_str) = s
+            .trim()
+            .split_once('/')
+            .ok_or(PrefixError::MissingPrefixLength)?;
+        let addr = addr_str
+            .parse::<Ipv6Addr>()
+            .map_err(|_| PrefixError::InvalidAddress)?;
+        let prefix_len = len_str
+            .parse::<u8>()
+            .map_err(|_| PrefixError::InvalidPrefixLength)?;
+        Self::new(addr, prefix_len)
+    }
+}
+
+impl Serialize for Ipv6Prefix {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Ipv6Prefix {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Address-family agnostic IP prefix (IPv4 or IPv6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IpPrefix {
+    /// IPv4 CIDR prefix.
+    V4(Ipv4Prefix),
+    /// IPv6 CIDR prefix.
+    V6(Ipv6Prefix),
+}
+
+impl IpPrefix {
+    /// Returns the CIDR prefix length.
+    pub const fn prefix_len(self) -> u8 {
+        match self {
+            Self::V4(p) => p.prefix_len(),
+            Self::V6(p) => p.prefix_len(),
+        }
+    }
+
+    /// Returns the stored IP address.
+    pub const fn addr(self) -> IpAddr {
+        match self {
+            Self::V4(p) => IpAddr::V4(p.addr()),
+            Self::V6(p) => IpAddr::V6(p.addr()),
+        }
+    }
+
+    /// Returns `true` if this is an IPv4 prefix.
+    pub const fn is_ipv4(self) -> bool {
+        matches!(self, Self::V4(_))
+    }
+
+    /// Returns `true` if this is an IPv6 prefix.
+    pub const fn is_ipv6(self) -> bool {
+        matches!(self, Self::V6(_))
+    }
+}
+
+impl From<Ipv4Prefix> for IpPrefix {
+    fn from(value: Ipv4Prefix) -> Self {
+        Self::V4(value)
+    }
+}
+
+impl From<Ipv6Prefix> for IpPrefix {
+    fn from(value: Ipv6Prefix) -> Self {
+        Self::V6(value)
+    }
+}
+
+impl fmt::Display for IpPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::V4(p) => p.fmt(f),
+            Self::V6(p) => p.fmt(f),
+        }
+    }
+}
+
+impl FromStr for IpPrefix {
+    type Err = PrefixError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        let (addr_str, len_str) = trimmed
+            .split_once('/')
+            .ok_or(PrefixError::MissingPrefixLength)?;
+        let prefix_len = len_str
+            .parse::<u8>()
+            .map_err(|_| PrefixError::InvalidPrefixLength)?;
+        if let Ok(v4) = addr_str.parse::<Ipv4Addr>() {
+            return Ok(Self::V4(Ipv4Prefix::new(v4, prefix_len)?));
+        }
+        if let Ok(v6) = addr_str.parse::<Ipv6Addr>() {
+            return Ok(Self::V6(Ipv6Prefix::new(v6, prefix_len)?));
+        }
+        Err(PrefixError::InvalidAddress)
+    }
+}
+
+impl Serialize for IpPrefix {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for IpPrefix {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Error returned when constructing an invalid [`PortRange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortRangeError {
+    /// Range start port exceeded end port.
+    InvertedBounds {
+        /// Inclusive start port.
+        start: u16,
+        /// Inclusive end port.
+        end: u16,
+    },
+}
+
+impl fmt::Display for PortRangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvertedBounds { start, end } => {
+                write!(f, "port range start ({start}) exceeds end ({end})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PortRangeError {}
+
+/// Inclusive L4 port range (`start..=end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PortRange {
+    start: u16,
+    end: u16,
+}
+
+impl PortRange {
+    /// Constructs a validated inclusive port range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortRangeError::InvertedBounds`] if `start > end`.
+    pub const fn new(start: u16, end: u16) -> Result<Self, PortRangeError> {
+        if start > end {
+            return Err(PortRangeError::InvertedBounds { start, end });
+        }
+        Ok(Self { start, end })
+    }
+
+    /// Constructs a range matching a single port.
+    pub const fn single(port: u16) -> Self {
+        Self {
+            start: port,
+            end: port,
+        }
+    }
+
+    /// Constructs a range matching all possible L4 ports (`0..=65535`).
+    pub const fn any() -> Self {
+        Self {
+            start: 0,
+            end: u16::MAX,
+        }
+    }
+
+    /// Returns the inclusive start port.
+    pub const fn start(self) -> u16 {
+        self.start
+    }
+
+    /// Returns the inclusive end port.
+    pub const fn end(self) -> u16 {
+        self.end
+    }
+
+    /// Returns `true` if `port` falls inside this inclusive range.
+    pub const fn contains(self, port: u16) -> bool {
+        port >= self.start && port <= self.end
+    }
+}
+
+impl fmt::Display for PortRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.start == self.end {
+            write!(f, "{}", self.start)
+        } else {
+            write!(f, "{}-{}", self.start, self.end)
+        }
+    }
+}
+
+/// IP protocol identifier for ACL and flow matching.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IpProtocol {
+    /// Matches any IP protocol (`ip` / `ipv6`).
+    #[default]
+    Any,
+    /// ICMP (protocol 1).
+    Icmp,
+    /// IGMP (protocol 2).
+    Igmp,
+    /// TCP (protocol 6).
+    Tcp,
+    /// UDP (protocol 17).
+    Udp,
+    /// GRE (protocol 47).
+    Gre,
+    /// ESP (protocol 50).
+    Esp,
+    /// AH (protocol 51).
+    Ah,
+    /// `ICMPv6` (protocol 58).
+    Icmpv6,
+    /// OSPF (protocol 89).
+    Ospf,
+    /// Arbitrary IANA IP protocol number.
+    Number(u8),
+}
+
+impl IpProtocol {
+    /// Returns the IANA IP protocol number, or `None` for [`Self::Any`].
+    pub const fn to_number(self) -> Option<u8> {
+        match self {
+            Self::Any => None,
+            Self::Icmp => Some(1),
+            Self::Igmp => Some(2),
+            Self::Tcp => Some(6),
+            Self::Udp => Some(17),
+            Self::Gre => Some(47),
+            Self::Esp => Some(50),
+            Self::Ah => Some(51),
+            Self::Icmpv6 => Some(58),
+            Self::Ospf => Some(89),
+            Self::Number(n) => Some(n),
+        }
+    }
+
+    /// Converts an IANA IP protocol number into its canonical [`IpProtocol`] variant.
+    pub const fn from_number(number: u8) -> Self {
+        match number {
+            1 => Self::Icmp,
+            2 => Self::Igmp,
+            6 => Self::Tcp,
+            17 => Self::Udp,
+            47 => Self::Gre,
+            50 => Self::Esp,
+            51 => Self::Ah,
+            58 => Self::Icmpv6,
+            89 => Self::Ospf,
+            other => Self::Number(other),
+        }
+    }
+}
+
+impl fmt::Display for IpProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Any => write!(f, "any"),
+            Self::Icmp => write!(f, "icmp"),
+            Self::Igmp => write!(f, "igmp"),
+            Self::Tcp => write!(f, "tcp"),
+            Self::Udp => write!(f, "udp"),
+            Self::Gre => write!(f, "gre"),
+            Self::Esp => write!(f, "esp"),
+            Self::Ah => write!(f, "ah"),
+            Self::Icmpv6 => write!(f, "icmpv6"),
+            Self::Ospf => write!(f, "ospf"),
+            Self::Number(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl FromStr for IpProtocol {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let normalized = s.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "any" | "ip" | "ipv6" => Ok(Self::Any),
+            "icmp" => Ok(Self::Icmp),
+            "igmp" => Ok(Self::Igmp),
+            "tcp" => Ok(Self::Tcp),
+            "udp" => Ok(Self::Udp),
+            "gre" => Ok(Self::Gre),
+            "esp" => Ok(Self::Esp),
+            "ah" | "ahp" => Ok(Self::Ah),
+            "icmpv6" | "icmp6" => Ok(Self::Icmpv6),
+            "ospf" => Ok(Self::Ospf),
+            other => other
+                .parse::<u8>()
+                .map(Self::from_number)
+                .map_err(|_| format!("unknown IP protocol: {s}")),
+        }
+    }
+}
+
+/// Bitmask-based TCP header flag match (`(packet_flags & mask) == (value & mask)`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct TcpFlags {
+    /// Bits that are checked against `value`.
+    pub mask: u8,
+    /// Required values for bits set in `mask`.
+    pub value: u8,
+}
+
+impl TcpFlags {
+    /// FIN flag bit (`0x01`).
+    pub const FIN: u8 = 0x01;
+    /// SYN flag bit (`0x02`).
+    pub const SYN: u8 = 0x02;
+    /// RST flag bit (`0x04`).
+    pub const RST: u8 = 0x04;
+    /// PSH flag bit (`0x08`).
+    pub const PSH: u8 = 0x08;
+    /// ACK flag bit (`0x10`).
+    pub const ACK: u8 = 0x10;
+    /// URG flag bit (`0x20`).
+    pub const URG: u8 = 0x20;
+    /// ECE flag bit (`0x40`).
+    pub const ECE: u8 = 0x40;
+    /// CWR flag bit (`0x80`).
+    pub const CWR: u8 = 0x80;
+
+    /// Creates a new TCP flag matcher, normalizing `value` to `value & mask`.
+    pub const fn new(mask: u8, value: u8) -> Self {
+        Self {
+            mask,
+            value: value & mask,
+        }
+    }
+
+    /// Creates a matcher requiring all bits in `bits` to be set.
+    pub const fn require_all(bits: u8) -> Self {
+        Self {
+            mask: bits,
+            value: bits,
+        }
+    }
+
+    /// Returns `true` if no TCP flag bits are constrained.
+    pub const fn is_unconstrained(self) -> bool {
+        self.mask == 0
+    }
+
+    /// Evaluates whether a packet's raw TCP flags byte satisfies this matcher.
+    pub const fn matches(self, packet_flags: u8) -> bool {
+        (packet_flags & self.mask) == (self.value & self.mask)
+    }
+}

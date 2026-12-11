@@ -263,6 +263,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hier_config_ir"
+version = "4.0.0"
+dependencies = [
+ "hier_config_core",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"

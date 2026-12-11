@@ -1,0 +1,34 @@
+//! Vendor-neutral intermediate representation (IR) and residual tree envelope
+//! for `hier_config`.
+//!
+//! This crate pairs a strongly typed [`NeutralConfig`] model with a
+//! [`ResidualConfig`] backed by [`hier_config_core::Tree`] so same-vendor
+//! round-trips (`Platform X -> NeutralDeviceConfig -> Platform X`) preserve
+//! unmodeled vendor commands losslessly while cross-vendor rendering fails
+//! closed by default under [`RenderMode::Strict`].
+
+#![forbid(unsafe_code)]
+
+pub mod codec;
+pub mod primitives;
+pub mod residual;
+pub mod schema;
+pub mod secret;
+
+pub use codec::{
+    LowerError, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec, RenderError, RenderMode, RenderOutput,
+    codec_for_platform, lower_tree, lower_tree_with_codec, render_tree, render_tree_with_codec,
+};
+pub use primitives::{
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, PortRangeError, PrefixError, TcpFlags,
+};
+pub use residual::{ConsumedNodes, ResidualConfig};
+pub use schema::{
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
+    NeutralDeviceConfig, NeutralInterface, NeutralVlan, NeutralVrf, PrefixList, PrefixListEntry,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
+    StructureId, StructureKind, StructureRef, SwitchportMode,
+};
+pub use secret::{
+    REDACTION_PLACEHOLDER, SecretValue, redact_lineage, redact_secret_line, serialize_with_secrets,
+};

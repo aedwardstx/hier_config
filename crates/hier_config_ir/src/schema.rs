@@ -1,0 +1,527 @@
+//! Vendor-neutral device configuration schema (`NeutralConfig` and `NeutralDeviceConfig`).
+
+use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
+use crate::residual::ResidualConfig;
+use crate::secret::{SecretValue, serialize_with_secrets};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+
+/// Default VRF name used when a route or interface is in the global routing table.
+pub const DEFAULT_VRF: &str = "default";
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_vrf_name() -> String {
+    DEFAULT_VRF.to_string()
+}
+
+/// Vendor-neutral Virtual Routing and Forwarding (VRF) definition.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralVrf {
+    /// Canonical VRF name.
+    pub name: String,
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional route distinguisher (e.g. `65001:100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_distinguisher: Option<String>,
+    /// Import route targets.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub import_route_targets: BTreeSet<String>,
+    /// Export route targets.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub export_route_targets: BTreeSet<String>,
+}
+
+/// Vendor-neutral Layer 2 VLAN definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralVlan {
+    /// IEEE 802.1Q VLAN ID (`1..=4094`).
+    pub id: u16,
+    /// Optional VLAN name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whether the VLAN is administratively active (not shut down/suspended).
+    #[serde(default = "default_true")]
+    pub active: bool,
+}
+
+impl NeutralVlan {
+    /// Creates an active VLAN with the given numeric ID.
+    pub const fn new(id: u16) -> Self {
+        Self {
+            id,
+            name: None,
+            active: true,
+        }
+    }
+}
+
+/// Switchport encapsulation mode for Layer 2 / Layer 3 interfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchportMode {
+    /// Access port carrying a single untagged VLAN.
+    Access,
+    /// 802.1Q trunk carrying one or more tagged VLANs (and optional native VLAN).
+    Trunk,
+    /// Routed Layer 3 interface (`no switchport`).
+    Routed,
+}
+
+/// Vendor-neutral network interface definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralInterface {
+    /// Canonical interface name (e.g. `GigabitEthernet0/1`, `Ethernet1`, `ge-0/0/0.0`).
+    pub name: String,
+    /// Optional interface description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Administrative status (`true` = up, `false` = shutdown).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// VRF membership (`None` denotes the default/global VRF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
+    /// Optional Layer 3/interface MTU in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    /// Configured IPv4 interface addresses with prefix lengths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv4_addresses: Vec<Ipv4Prefix>,
+    /// Configured IPv6 interface addresses with prefix lengths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv6_addresses: Vec<Ipv6Prefix>,
+    /// Layer 2 / Layer 3 switchport mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switchport_mode: Option<SwitchportMode>,
+    /// Access VLAN when `switchport_mode == Some(SwitchportMode::Access)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_vlan: Option<u16>,
+    /// Native (untagged) VLAN on a trunk interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_vlan: Option<u16>,
+    /// Allowed VLAN IDs on a trunk interface.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub allowed_vlans: BTreeSet<u16>,
+    /// Parent LAG/bundle interface name (e.g. `Port-Channel1`, `ae0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    /// Inbound IPv4 ACL name applied on this interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_ipv4_acl: Option<String>,
+    /// Outbound IPv4 ACL name applied on this interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_ipv4_acl: Option<String>,
+    /// Inbound IPv6 ACL name applied on this interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_ipv6_acl: Option<String>,
+    /// Outbound IPv6 ACL name applied on this interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_ipv6_acl: Option<String>,
+}
+
+impl NeutralInterface {
+    /// Creates an administratively enabled interface with the given canonical name.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: None,
+            enabled: true,
+            vrf: None,
+            mtu: None,
+            ipv4_addresses: Vec::new(),
+            ipv6_addresses: Vec::new(),
+            switchport_mode: None,
+            access_vlan: None,
+            native_vlan: None,
+            allowed_vlans: BTreeSet::new(),
+            bundle_id: None,
+            ingress_ipv4_acl: None,
+            egress_ipv4_acl: None,
+            ingress_ipv6_acl: None,
+            egress_ipv6_acl: None,
+        }
+    }
+}
+
+/// Action taken by an ACL or prefix-list entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AclAction {
+    /// Permit matching traffic/prefixes.
+    Permit,
+    /// Deny/drop matching traffic/prefixes.
+    Deny,
+}
+
+/// Single ordered rule in an IPv4 access control list.
+///
+/// Supports both numbered IOS/EOS entries (`sequence`) and named Junos terms (`name`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AclLine {
+    /// Optional term/line name (used by Junos firewall filters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional explicit sequence number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u32>,
+    /// Permit or deny action.
+    pub action: AclAction,
+    /// IP protocol selector.
+    #[serde(default)]
+    pub protocol: IpProtocol,
+    /// Source IPv4 prefix (`None` matches any source).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_prefix: Option<Ipv4Prefix>,
+    /// Destination IPv4 prefix (`None` matches any destination).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_prefix: Option<Ipv4Prefix>,
+    /// Source L4 port ranges (empty matches any source port).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub src_ports: Vec<PortRange>,
+    /// Destination L4 port ranges (empty matches any destination port).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dst_ports: Vec<PortRange>,
+    /// Optional TCP flag bitmask match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_flags: Option<TcpFlags>,
+    /// Optional ICMP type selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_type: Option<u8>,
+    /// Optional ICMP code selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_code: Option<u8>,
+    /// Whether matches are logged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log: bool,
+}
+
+/// Named IPv4 access control list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpAccessList {
+    /// ACL or filter name.
+    pub name: String,
+    /// Ordered match/action entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<AclLine>,
+}
+
+/// Single ordered rule in an IPv6 access control list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ipv6AclLine {
+    /// Optional term/line name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional explicit sequence number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u32>,
+    /// Permit or deny action.
+    pub action: AclAction,
+    /// IP protocol selector.
+    #[serde(default)]
+    pub protocol: IpProtocol,
+    /// Source IPv6 prefix (`None` matches any source).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_prefix: Option<Ipv6Prefix>,
+    /// Destination IPv6 prefix (`None` matches any destination).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_prefix: Option<Ipv6Prefix>,
+    /// Source L4 port ranges (empty matches any source port).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub src_ports: Vec<PortRange>,
+    /// Destination L4 port ranges (empty matches any destination port).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dst_ports: Vec<PortRange>,
+    /// Optional TCP flag bitmask match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_flags: Option<TcpFlags>,
+    /// Optional `ICMPv6` type selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_type: Option<u8>,
+    /// Optional `ICMPv6` code selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_code: Option<u8>,
+    /// Whether matches are logged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log: bool,
+}
+
+/// Named IPv6 access control list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ipv6AccessList {
+    /// ACL or filter name.
+    pub name: String,
+    /// Ordered match/action entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<Ipv6AclLine>,
+}
+
+/// Single entry inside a [`PrefixList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixListEntry {
+    /// Optional sequence number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u32>,
+    /// Permit or deny action.
+    pub action: AclAction,
+    /// Base prefix to match.
+    pub prefix: IpPrefix,
+    /// Optional `ge` minimum prefix length bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_prefix_len: Option<u8>,
+    /// Optional `le` maximum prefix length bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prefix_len: Option<u8>,
+}
+
+/// Named IP prefix list used by route policies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixList {
+    /// Prefix-list name.
+    pub name: String,
+    /// Ordered prefix match entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<PrefixListEntry>,
+}
+
+/// Action taken by a [`RoutePolicyStatement`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutePolicyAction {
+    /// Accept/permit the route.
+    Permit,
+    /// Reject/deny the route.
+    Deny,
+}
+
+/// Single ordered statement/term in a [`RoutePolicy`] (route-map / policy-statement).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutePolicyStatement {
+    /// Optional term name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional sequence number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u32>,
+    /// Permit or deny decision.
+    pub action: RoutePolicyAction,
+    /// Prefix-list names matched by this statement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_prefix_lists: Vec<String>,
+    /// Optional BGP local-preference override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_local_preference: Option<u32>,
+    /// Optional metric/MED override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_metric: Option<u32>,
+    /// Optional next-hop IP override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_next_hop: Option<IpAddr>,
+}
+
+/// Named routing policy (`route-map`, Junos `policy-statement`, etc.).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutePolicy {
+    /// Policy name.
+    pub name: String,
+    /// Ordered policy statements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<RoutePolicyStatement>,
+}
+
+/// Next-hop target for a [`StaticRoute`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StaticRouteNextHop {
+    /// Forward to a next-hop IP address.
+    Ip {
+        /// Next-hop IP address.
+        address: IpAddr,
+    },
+    /// Forward out of an egress interface.
+    Interface {
+        /// Canonical egress interface name.
+        interface: String,
+    },
+    /// Forward to a next-hop IP via a specific egress interface.
+    InterfaceAndIp {
+        /// Canonical egress interface name.
+        interface: String,
+        /// Next-hop IP address.
+        address: IpAddr,
+    },
+    /// Drop matching packets (`Null0` / `discard` / `reject`).
+    Discard,
+    /// Leak/lookup in another VRF table.
+    NextVrf {
+        /// Target VRF name.
+        vrf: String,
+    },
+}
+
+/// Vendor-neutral static route entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticRoute {
+    /// VRF owning this static route (defaults to [`DEFAULT_VRF`]).
+    #[serde(default = "default_vrf_name")]
+    pub vrf: String,
+    /// Destination prefix.
+    pub prefix: IpPrefix,
+    /// Forwarding target.
+    pub next_hop: StaticRouteNextHop,
+    /// Optional administrative distance (preference).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_distance: Option<u8>,
+    /// Optional route tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<u32>,
+}
+
+/// Kind of named configuration structure tracked for reference analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructureKind {
+    /// IPv4 access control list.
+    Ipv4Acl,
+    /// IPv6 access control list.
+    Ipv6Acl,
+    /// IP prefix list.
+    PrefixList,
+    /// Routing policy / route-map.
+    RoutePolicy,
+    /// VRF instance.
+    Vrf,
+    /// Layer 2 VLAN.
+    Vlan,
+    /// Interface.
+    Interface,
+}
+
+/// Canonical identifier for a defined or referenced named structure.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StructureId {
+    /// Category of the structure.
+    pub kind: StructureKind,
+    /// Name of the structure.
+    pub name: String,
+}
+
+impl StructureId {
+    /// Creates a new [`StructureId`].
+    pub fn new(kind: StructureKind, name: impl Into<String>) -> Self {
+        Self {
+            kind,
+            name: name.into(),
+        }
+    }
+}
+
+/// Reference from a configuration context to a named [`StructureId`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StructureRef {
+    /// Target structure being referenced.
+    pub target: StructureId,
+    /// Human-readable location where the reference occurs (e.g. `interface GigabitEthernet0/1 ingress_ipv4_acl`).
+    pub context: String,
+    /// Optional source configuration line text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_text: Option<String>,
+}
+
+/// Vendor-neutral model of a single network device's configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralConfig {
+    /// Device hostname, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Defined VRF instances keyed by canonical VRF name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vrfs: BTreeMap<String, NeutralVrf>,
+    /// Defined VLANs keyed by VLAN ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vlans: BTreeMap<u16, NeutralVlan>,
+    /// Configured interfaces keyed by canonical interface name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interfaces: BTreeMap<String, NeutralInterface>,
+    /// Configured IPv4 ACLs keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ipv4_acls: BTreeMap<String, IpAccessList>,
+    /// Configured IPv6 ACLs keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ipv6_acls: BTreeMap<String, Ipv6AccessList>,
+    /// Configured prefix lists keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prefix_lists: BTreeMap<String, PrefixList>,
+    /// Configured route policies keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_policies: BTreeMap<String, RoutePolicy>,
+    /// Configured static routes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_routes: Vec<StaticRoute>,
+    /// Named structures defined in this configuration (for `unusedStructures`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub defined_structures: BTreeSet<StructureId>,
+    /// Named structure references (for `undefinedReferences`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structure_references: Vec<StructureRef>,
+    /// Modeled credentials/secrets keyed by logical identifier, redacted by default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, SecretValue>,
+}
+
+impl NeutralConfig {
+    /// Creates an empty [`NeutralConfig`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Serializes this model to JSON, redacting [`SecretValue`] fields unless
+    /// `include_secrets` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`serde_json::Error`] if JSON serialization fails.
+    pub fn to_json(&self, include_secrets: bool) -> Result<String, serde_json::Error> {
+        serialize_with_secrets(include_secrets, || serde_json::to_string_pretty(self))
+    }
+}
+
+/// Complete device configuration envelope pairing a typed [`NeutralConfig`]
+/// with its [`ResidualConfig`] tree of unmodeled vendor commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralDeviceConfig {
+    /// Modeled vendor-neutral configuration.
+    pub model: NeutralConfig,
+    /// Unmodeled vendor-specific commands preserved as a first-class `Tree`.
+    pub residual: ResidualConfig,
+}
+
+impl NeutralDeviceConfig {
+    /// Creates an envelope from an explicit model and residual tree.
+    pub const fn new(model: NeutralConfig, residual: ResidualConfig) -> Self {
+        Self { model, residual }
+    }
+
+    /// Creates a residual-free device configuration from a programmatic model.
+    pub fn from_model(model: NeutralConfig) -> Self {
+        Self {
+            model,
+            residual: ResidualConfig::empty(),
+        }
+    }
+
+    /// Serializes this device envelope to JSON, redacting [`SecretValue`] fields
+    /// unless `include_secrets` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`serde_json::Error`] if JSON serialization fails.
+    pub fn to_json(&self, include_secrets: bool) -> Result<String, serde_json::Error> {
+        serialize_with_secrets(include_secrets, || serde_json::to_string_pretty(self))
+    }
+}
