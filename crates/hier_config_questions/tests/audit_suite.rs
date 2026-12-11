@@ -16,15 +16,15 @@ fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
     lower_tree(&tree).expect("lower config")
 }
 
-/// Builds a two-router topology with Network A (`192.0.2.0/24`), Network Z (`198.51.100.0/24`),
-/// and isolated Network X (`203.0.113.0/24`) in a separate VRF (`ISOLATED`) or behind an ACL.
+/// Builds a two-router topology with Network A (`192.0.2.0/25`), Network Z (`198.51.100.0/24`),
+/// and isolated Network X (`203.0.113.0/24`) using RFC 5737 documentation prefixes.
 fn build_reachability_snapshot(acl_block_z: bool, leak_to_x: bool) -> NetworkSnapshot {
     let acl_lines = if acl_block_z {
-        " deny ip 192.0.2.0/24 203.0.113.0/24\n deny ip 192.0.2.0/24 198.51.100.0/24\n permit ip any any\n"
+        " deny ip 192.0.2.0/25 203.0.113.0/24\n deny ip 192.0.2.0/25 198.51.100.0/24\n permit ip any any\n"
     } else if leak_to_x {
-        " permit ip 192.0.2.0/24 203.0.113.0/24\n permit ip 192.0.2.0/24 198.51.100.0/24\n deny ip any any\n"
+        " permit ip 192.0.2.0/25 203.0.113.0/24\n permit ip 192.0.2.0/25 198.51.100.0/24\n deny ip any any\n"
     } else {
-        " deny ip 192.0.2.0/24 203.0.113.0/24\n permit ip 192.0.2.0/24 198.51.100.0/24\n deny ip any any\n"
+        " deny ip 192.0.2.0/25 203.0.113.0/24\n permit ip 192.0.2.0/25 198.51.100.0/24\n deny ip any any\n"
     };
 
     let r1 = format!(
@@ -32,14 +32,14 @@ fn build_reachability_snapshot(acl_block_z: bool, leak_to_x: bool) -> NetworkSna
 hostname r1
 interface Ethernet1
  no switchport
- ip address 192.0.2.1/24
+ ip address 192.0.2.1/25
  ip access-group EDGE_IN in
 interface Ethernet2
  no switchport
- ip address 10.0.12.1/30
+ ip address 192.0.2.129/30
 ip access-list EDGE_IN
-{acl_lines}ip route 198.51.100.0/24 10.0.12.2
-ip route 203.0.113.0/24 10.0.12.2
+{acl_lines}ip route 198.51.100.0/24 192.0.2.130
+ip route 203.0.113.0/24 192.0.2.130
 "
     );
 
@@ -47,18 +47,18 @@ ip route 203.0.113.0/24 10.0.12.2
 hostname r2
 interface Ethernet1
  no switchport
- ip address 10.0.12.2/30
+ ip address 192.0.2.130/30
 interface Ethernet2
  no switchport
  ip address 198.51.100.1/24
 interface Ethernet3
  no switchport
  ip address 203.0.113.1/24
-ip route 192.0.2.0/24 10.0.12.1
+ip route 192.0.2.0/25 192.0.2.129
 ";
 
     let host_a = HostEndpoint::new("host-a", "eth0")
-        .with_ipv4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 10), 24).expect("v4"))
+        .with_ipv4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 10), 25).expect("v4"))
         .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1));
     let host_z = HostEndpoint::new("host-z", "eth0")
         .with_ipv4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 10), 24).expect("v4"))
@@ -77,7 +77,7 @@ ip route 192.0.2.0/24 10.0.12.1
 
 #[test]
 fn network_can_reach_passes_with_proof_and_fails_with_diagnostics() {
-    let net_a = EndpointSelector::parse_network("192.0.2.0/24").expect("cidr");
+    let net_a = EndpointSelector::parse_network("192.0.2.0/25").expect("cidr");
     let net_z = EndpointSelector::parse_network("198.51.100.0/24").expect("cidr");
 
     let suite = NetworkAuditSuite::new()
@@ -128,7 +128,7 @@ fn network_can_reach_passes_with_proof_and_fails_with_diagnostics() {
 
 #[test]
 fn network_can_reach_fails_with_concrete_blocked_diagnostics() {
-    let net_a = EndpointSelector::parse_network("192.0.2.0/24").expect("cidr");
+    let net_a = EndpointSelector::parse_network("192.0.2.0/25").expect("cidr");
     let net_z = EndpointSelector::parse_network("198.51.100.0/24").expect("cidr");
     let suite = NetworkAuditSuite::new()
         .assert_network_can_reach("net_a_to_z_any", net_a.clone(), net_z.clone(), None, false)
@@ -207,7 +207,7 @@ ip access-list PARTIAL
 
 #[test]
 fn network_cannot_reach_passes_when_isolated_and_fails_with_counterexample_on_leak() {
-    let net_a = EndpointSelector::parse_network("192.0.2.0/24").expect("cidr");
+    let net_a = EndpointSelector::parse_network("192.0.2.0/25").expect("cidr");
     let net_x = EndpointSelector::parse_network("203.0.113.0/24").expect("cidr");
 
     // ACL isolation passes
@@ -250,7 +250,7 @@ interface Ethernet2
     let finding = rep_leak.finding("isolate_a_from_x").expect("finding");
     assert!(!finding.passed);
     let witness = finding.witness_flow.expect("leaked counterexample flow");
-    let src_net: IpPrefix = "192.0.2.0/24".parse().expect("cidr");
+    let src_net: IpPrefix = "192.0.2.0/25".parse().expect("cidr");
     let dst_net: IpPrefix = "203.0.113.0/24".parse().expect("cidr");
     match (src_net, witness.src_ip) {
         (IpPrefix::V4(p), std::net::IpAddr::V4(ip)) => assert!(p.contains(ip)),
@@ -275,59 +275,59 @@ fn bgp_ospf_l3_and_no_protocol_adjacency_assertions() {
 hostname r1
 interface Ethernet1
  no switchport
- ip address 10.0.12.1/30
+ ip address 192.0.2.1/30
  ip ospf area 0.0.0.0
 interface Ethernet2
  no switchport
- ip address 10.0.13.1/30
+ ip address 192.0.2.5/30
  ip ospf area 0.0.0.0
 interface Ethernet3
  no switchport
- ip address 10.0.14.1/30
+ ip address 192.0.2.9/30
  ip ospf area 0.0.0.0
 router ospf 1
- router-id 10.255.0.1
+ router-id 198.51.100.1
  passive-interface Ethernet3
 router bgp 65001
- router-id 10.255.0.1
- neighbor 10.0.12.2 remote-as 65002
- neighbor 10.0.13.2 remote-as 65999
+ router-id 198.51.100.1
+ neighbor 192.0.2.2 remote-as 65002
+ neighbor 192.0.2.6 remote-as 65999
 ";
 
     let r2 = "\
 hostname r2
 interface Ethernet1
  no switchport
- ip address 10.0.12.2/30
+ ip address 192.0.2.2/30
  ip ospf area 0.0.0.0
 router ospf 1
- router-id 10.255.0.2
+ router-id 198.51.100.2
 router bgp 65002
- router-id 10.255.0.2
- neighbor 10.0.12.1 remote-as 65001
+ router-id 198.51.100.2
+ neighbor 192.0.2.1 remote-as 65001
 ";
 
     let r3 = "\
 hostname r3
 interface Ethernet1
  no switchport
- ip address 10.0.13.2/30
+ ip address 192.0.2.6/30
  ip ospf area 0.0.0.1
 router ospf 1
- router-id 10.255.0.3
+ router-id 198.51.100.3
 router bgp 65003
- router-id 10.255.0.3
- neighbor 10.0.13.1 remote-as 65001
+ router-id 198.51.100.3
+ neighbor 192.0.2.5 remote-as 65001
 ";
 
     let r4 = "\
 hostname r4
 interface Ethernet1
  no switchport
- ip address 10.0.14.2/30
+ ip address 192.0.2.10/30
  ip ospf area 0.0.0.0
 router ospf 1
- router-id 10.255.0.4
+ router-id 198.51.100.4
 ";
 
     let snap = NetworkSnapshot::new()
@@ -438,31 +438,31 @@ router ospf 1
 
 #[test]
 fn multipath_consistency_detects_asymmetric_ecmp_acl() {
-    // r1 has ECMP paths to 10.99.0.0/24 via r2a and r2b.
+    // r1 has ECMP paths to 198.51.100.0/24 via r2a and r2b.
     // When `block_on_r2b` is true, r2b drops TCP/80 while r2a permits it -> inconsistent!
     let build_ecmp = |block_on_r2b: bool| -> (NetworkSnapshot, Dataplane) {
         let r1 = "\
 hostname r1
 interface Ethernet1
  no switchport
- ip address 10.0.1.1/30
+ ip address 192.0.2.1/30
 interface Ethernet2
  no switchport
- ip address 10.0.2.1/30
-ip route 10.99.0.0/24 10.0.1.2
-ip route 10.99.0.0/24 10.0.2.2
+ ip address 192.0.2.5/30
+ip route 198.51.100.0/24 192.0.2.2
+ip route 198.51.100.0/24 192.0.2.6
 ";
         let r2a = "\
 hostname r2a
 interface Ethernet1
  no switchport
- ip address 10.0.1.2/30
+ ip address 192.0.2.2/30
 interface Ethernet2
  no switchport
- ip address 10.99.0.1/24
+ ip address 198.51.100.1/24
 ";
         let r2b_acl = if block_on_r2b {
-            " ip access-group DROP_HTTP in\nip access-list DROP_HTTP\n deny tcp any 10.99.0.0/24 eq 80\n permit ip any any\n"
+            " ip access-group DROP_HTTP in\nip access-list DROP_HTTP\n deny tcp any 198.51.100.0/24 eq 80\n permit ip any any\n"
         } else {
             ""
         };
@@ -471,10 +471,10 @@ interface Ethernet2
 hostname r2b
 interface Ethernet1
  no switchport
- ip address 10.0.2.2/30
+ ip address 192.0.2.6/30
 {r2b_acl}interface Ethernet2
  no switchport
- ip address 10.99.0.2/24
+ ip address 198.51.100.2/24
 "
         );
         let snap = NetworkSnapshot::new()
@@ -488,7 +488,7 @@ interface Ethernet1
     let suite = NetworkAuditSuite::new().assert_multipath_consistency(
         "ecmp_consistency",
         EndpointSelector::device("r1"),
-        EndpointSelector::parse_network("10.99.0.0/24").expect("cidr"),
+        EndpointSelector::parse_network("198.51.100.0/24").expect("cidr"),
         Some(HeaderConstraint::ipv4()),
     );
 
@@ -523,26 +523,26 @@ fn no_forwarding_loops_shadowed_acls_and_undefined_references() {
     assert!(clean_report.all_passed(), "{clean_report}");
 
     // Broken snapshot with:
-    //  1) r1 <-> r2 static route forwarding loop for 172.16.0.0/24
+    //  1) r1 <-> r2 static route forwarding loop for 203.0.113.0/24
     //  2) Shadowed ACL line on r1 (`permit ip any any` followed by `deny tcp ...`)
     //  3) Undefined ACL reference (`MISSING_ACL`) on r2
     let r1 = "\
 hostname r1
 interface Ethernet1
  no switchport
- ip address 10.0.12.1/30
+ ip address 192.0.2.1/30
 ip access-list SHADOWED_ACL
  permit ip any any
  deny tcp any any eq 23
-ip route 172.16.0.0/24 10.0.12.2
+ip route 203.0.113.0/24 192.0.2.2
 ";
     let r2 = "\
 hostname r2
 interface Ethernet1
  no switchport
- ip address 10.0.12.2/30
+ ip address 192.0.2.2/30
  ip access-group MISSING_ACL in
-ip route 172.16.0.0/24 10.0.12.1
+ip route 203.0.113.0/24 192.0.2.1
 ";
     let broken_snap = NetworkSnapshot::new()
         .with_device("r1", parse_device(Platform::AristaEos, r1))
@@ -575,7 +575,7 @@ fn differential_no_connectivity_regression_audit() {
     let ref_snap = build_reachability_snapshot(false, false);
     let ref_dp = Dataplane::from_snapshot(&ref_snap);
 
-    let net_a = EndpointSelector::parse_network("192.0.2.0/24").expect("cidr");
+    let net_a = EndpointSelector::parse_network("192.0.2.0/25").expect("cidr");
     let net_z = EndpointSelector::parse_network("198.51.100.0/24").expect("cidr");
     let net_x = EndpointSelector::parse_network("203.0.113.0/24").expect("cidr");
 
