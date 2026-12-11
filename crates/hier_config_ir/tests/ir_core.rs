@@ -602,15 +602,15 @@ fn neutral_config_full_schema_json_roundtrip_and_unregistered_entrypoints() {
     let decoded: NeutralDeviceConfig = serde_json::from_str(&revealed).expect("deserialize");
     assert_eq!(decoded, envelope);
 
-    let tree = Tree::for_platform(Platform::Generic);
-    assert_eq!(
-        lower_tree(&tree),
-        Err(LowerError::UnsupportedPlatform(Platform::Generic))
-    );
-    assert_eq!(
-        render_tree(&envelope, Platform::Generic, RenderMode::Strict),
-        Err(RenderError::UnsupportedPlatform(Platform::Generic))
-    );
+    let tree = Tree::from_str(Platform::Generic, "hostname generic-1\n").expect("parse generic");
+    let lowered = lower_tree(&tree).expect("generic codec must be registered");
+    assert_eq!(lowered.model.hostname.as_deref(), Some("generic-1"));
+    assert!(lowered.residual.is_empty());
+
+    let rendered = render_tree(&envelope, Platform::Generic, RenderMode::Strict)
+        .expect("residual-free render to Generic must succeed");
+    assert_eq!(rendered.tree.driver.platform, Platform::Generic);
+    assert!(rendered.dropped_residual.is_none());
 }
 
 #[test]

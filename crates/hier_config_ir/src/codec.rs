@@ -206,24 +206,25 @@ pub trait PlatformCodec: Send + Sync {
     fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError>;
 }
 
-/// Looks up the built-in [`PlatformCodec`] for `platform`, if one is implemented.
+/// Looks up the built-in [`PlatformCodec`] for `platform`.
+///
+/// Exhaustively registered for all 14 [`Platform`] variants.
 pub const fn codec_for_platform(platform: Platform) -> Option<&'static dyn PlatformCodec> {
     match platform {
         Platform::AristaEos => Some(&crate::platforms::ARISTA_EOS_CODEC),
+        Platform::ArubaAoscx => Some(&crate::platforms::ARUBA_AOSCX_CODEC),
         Platform::CiscoIos => Some(&crate::platforms::CISCO_IOS_CODEC),
+        Platform::CiscoNxos => Some(&crate::platforms::CISCO_NXOS_CODEC),
+        Platform::CiscoXr => Some(&crate::platforms::CISCO_XR_CODEC),
+        Platform::FortinetFortios => Some(&crate::platforms::FORTINET_FORTIOS_CODEC),
+        Platform::Generic => Some(&crate::platforms::GENERIC_CODEC),
+        Platform::HpComware5 => Some(&crate::platforms::HP_COMWARE5_CODEC),
+        Platform::HpProcurve => Some(&crate::platforms::HP_PROCURVE_CODEC),
+        Platform::HuaweiVrp => Some(&crate::platforms::HUAWEI_VRP_CODEC),
         Platform::JuniperJunos => Some(&crate::platforms::JUNIPER_JUNOS_CODEC),
-        // Remaining platform codecs are registered in Phase 12.
-        Platform::ArubaAoscx
-        | Platform::CiscoNxos
-        | Platform::CiscoXr
-        | Platform::FortinetFortios
-        | Platform::Generic
-        | Platform::HpComware5
-        | Platform::HpProcurve
-        | Platform::HuaweiVrp
-        | Platform::NokiaSrl
-        | Platform::RuckusFastiron
-        | Platform::Vyos => None,
+        Platform::NokiaSrl => Some(&crate::platforms::NOKIA_SRL_CODEC),
+        Platform::RuckusFastiron => Some(&crate::platforms::RUCKUS_FASTIRON_CODEC),
+        Platform::Vyos => Some(&crate::platforms::VYOS_CODEC),
     }
 }
 
@@ -289,7 +290,7 @@ pub fn render_tree_with_codec(
     }
 
     if config.residual.source_platform == Some(target) {
-        emitted.merge(&config.residual.tree)?;
+        merge_residual_tree(&mut emitted, &config.residual.tree)?;
         emitted.set_order_weight();
         return Ok(RenderOutput {
             tree: emitted,
@@ -333,4 +334,34 @@ pub fn render_tree(
 ) -> Result<RenderOutput, RenderError> {
     let codec = codec_for_platform(target).ok_or(RenderError::UnsupportedPlatform(target))?;
     render_tree_with_codec(config, codec, mode)
+}
+
+/// Merges `residual` into `dest`, coalescing matching parent stanza headers
+/// even on platforms whose driver sets `parent_allows_duplicate_child` (such
+/// as Fortinet `FortiOS` `config` blocks).
+fn merge_residual_tree(dest: &mut Tree, residual: &Tree) -> Result<(), TreeError> {
+    merge_residual_children(dest, dest.root, residual, residual.root)
+}
+
+fn merge_residual_children(
+    dest: &mut Tree,
+    dst_parent: hier_config_core::NodeId,
+    residual: &Tree,
+    src_parent: hier_config_core::NodeId,
+) -> Result<(), TreeError> {
+    let src_children: Vec<_> = residual.arena[src_parent].children.iter().collect();
+    for src_id in src_children {
+        let Some(src_node) = residual.get(src_id) else {
+            continue;
+        };
+        let dst_id = if let Some(existing) = dest.get_child_by_text(dst_parent, &src_node.text) {
+            existing
+        } else {
+            dest.add_child(dst_parent, &src_node.text, false, false)?
+        };
+        if src_node.is_branch() {
+            merge_residual_children(dest, dst_id, residual, src_id)?;
+        }
+    }
+    Ok(())
 }
