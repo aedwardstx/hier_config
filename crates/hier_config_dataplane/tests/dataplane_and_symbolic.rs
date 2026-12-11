@@ -45,7 +45,7 @@ fn static_ip(vrf: &str, prefix: &str, ip: IpAddr) -> StaticRoute {
     static_route(vrf, prefix, StaticRouteNextHop::Ip { address: ip })
 }
 
-fn make_v4_flow(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, sport: u16, dport: u16) -> Flow {
+const fn make_v4_flow(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, sport: u16, dport: u16) -> Flow {
     Flow {
         src_ip: IpAddr::V4(src),
         dst_ip: IpAddr::V4(dst),
@@ -58,7 +58,7 @@ fn make_v4_flow(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, sport: u16, dport: u16)
     }
 }
 
-fn make_v6_flow(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, sport: u16, dport: u16) -> Flow {
+const fn make_v6_flow(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, sport: u16, dport: u16) -> Flow {
     Flow {
         src_ip: IpAddr::V6(src),
         dst_ip: IpAddr::V6(dst),

@@ -2,6 +2,7 @@
 
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
 use crate::residual::ResidualConfig;
+use crate::routing::{AsPathAccessList, BgpProcess, CommunityList, OspfProcess};
 use crate::secret::{SecretValue, serialize_with_secrets};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -313,6 +314,15 @@ pub struct RoutePolicyStatement {
     /// Prefix-list names matched by this statement.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_prefix_lists: Vec<String>,
+    /// Community-list names (or literal community values) matched by this statement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_communities: Vec<String>,
+    /// AS-path access-list names matched by this statement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_as_path_lists: Vec<String>,
+    /// Optional inline AS-path regular expression matched by this statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_as_path_regex: Option<String>,
     /// Optional BGP local-preference override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_local_preference: Option<u32>,
@@ -322,6 +332,15 @@ pub struct RoutePolicyStatement {
     /// Optional next-hop IP override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_next_hop: Option<IpAddr>,
+    /// AS numbers to prepend to the BGP AS path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_as_path_prepend: Vec<u32>,
+    /// Communities replacing the route's community set when non-empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_communities: Vec<String>,
+    /// Communities added to the route's community set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_communities: Vec<String>,
 }
 
 /// Named routing policy (`route-map`, Junos `policy-statement`, etc.).
@@ -457,9 +476,21 @@ pub struct NeutralConfig {
     /// Configured prefix lists keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prefix_lists: BTreeMap<String, PrefixList>,
+    /// Configured BGP community lists keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub community_lists: BTreeMap<String, CommunityList>,
+    /// Configured BGP AS-path access lists keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub as_path_lists: BTreeMap<String, AsPathAccessList>,
     /// Configured route policies keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub route_policies: BTreeMap<String, RoutePolicy>,
+    /// Configured OSPF routing processes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ospf_processes: Vec<OspfProcess>,
+    /// Configured BGP routing processes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bgp_processes: Vec<BgpProcess>,
     /// Configured static routes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub static_routes: Vec<StaticRoute>,

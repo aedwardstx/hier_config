@@ -4,14 +4,20 @@ use crate::codec::{LowerError, PlatformCodec, RenderError};
 use crate::platforms::arista_eos::canonicalize_port_token;
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
 use crate::residual::ConsumedNodes;
+use crate::routing::{
+    AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess, CommunityList,
+    CommunityListEntry, OspfArea, OspfProcess, format_ospf_area_dotted, parse_ospf_area,
+};
 use crate::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
-    NeutralInterface, NeutralVlan, NeutralVrf, StaticRoute, StaticRouteNextHop, StructureId,
+    NeutralInterface, NeutralVlan, NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy,
+    RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId,
     StructureKind, StructureRef, SwitchportMode,
 };
+use crate::secret::SecretValue;
 use hier_config_core::{NodeId, Platform, Tree};
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Bidirectional [`PlatformCodec`] implementation for set-style Juniper Junos configurations.
 #[derive(Debug, Clone, Copy, Default)]
@@ -101,8 +107,12 @@ impl PlatformCodec for JuniperJunosCodec {
 
         emit_interfaces(&mut tree, &model.interfaces)?;
         emit_vlans(&mut tree, &model.vlans)?;
+        emit_routing_options_globals(&mut tree, model)?;
         emit_global_static_routes(&mut tree, &model.static_routes)?;
         emit_routing_instances(&mut tree, model)?;
+        emit_policy_options(&mut tree, model)?;
+        emit_protocols_ospf(&mut tree, &model.ospf_processes)?;
+        emit_protocols_bgp(&mut tree, &model.bgp_processes)?;
         emit_ipv4_filters(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_filters(&mut tree, &model.ipv6_acls)?;
 
@@ -121,6 +131,48 @@ struct JunosLowerState {
     v4_filters: BTreeMap<String, FilterBuilder<Ipv4Prefix>>,
     /// Ordered IPv6 firewall filter builders.
     v6_filters: BTreeMap<String, FilterBuilder<Ipv6Prefix>>,
+    /// Global router-id (`set routing-options router-id <ip>`).
+    router_id: Option<(Ipv4Addr, NodeId)>,
+    /// Global autonomous-system (`set routing-options autonomous-system <asn>`).
+    autonomous_system: Option<(u32, NodeId)>,
+    /// Policy-statement builders keyed by policy name.
+    policies: BTreeMap<String, PolicyBuilder>,
+    /// OSPF process builder for default VRF.
+    ospf: Option<OspfProcess>,
+    /// BGP group builders keyed by group name.
+    bgp_groups: BTreeMap<String, JunosBgpGroup>,
+}
+
+#[derive(Default)]
+struct PolicyBuilder {
+    term_order: Vec<String>,
+    terms: BTreeMap<String, PolicyTermBuilder>,
+}
+
+#[derive(Default)]
+struct PolicyTermBuilder {
+    action: Option<RoutePolicyAction>,
+    match_prefix_lists: Vec<String>,
+    match_communities: Vec<String>,
+    match_as_path_lists: Vec<String>,
+    set_local_preference: Option<u32>,
+    set_metric: Option<u32>,
+    set_next_hop: Option<IpAddr>,
+    set_as_path_prepend: Vec<u32>,
+    set_communities: Vec<String>,
+    add_communities: Vec<String>,
+    node_ids: Vec<NodeId>,
+}
+
+#[derive(Default)]
+struct JunosBgpGroup {
+    peer_as: Option<u32>,
+    local_address: Option<IpAddr>,
+    ebgp_multihop: Option<u8>,
+    import_policy: Option<String>,
+    export_policy: Option<String>,
+    password: Option<SecretValue>,
+    neighbors: BTreeMap<IpAddr, BgpNeighbor>,
 }
 
 #[derive(Default)]
@@ -297,6 +349,11 @@ fn lower_set_tokens(
         ["routing-instances", vrf, rest @ ..] => {
             lower_routing_instance_tokens(vrf, rest, line_text, node_id, model, state)
         }
+        ["policy-options", rest @ ..] => {
+            lower_policy_options_tokens(rest, line_text, node_id, model, state)
+        }
+        ["protocols", "ospf", rest @ ..] => lower_ospf_tokens(rest, state),
+        ["protocols", "bgp", rest @ ..] => lower_bgp_tokens(rest, line_text, model, state),
         [
             "firewall",
             "family",
@@ -615,6 +672,25 @@ fn lower_routing_options_tokens(
     node_id: NodeId,
     state: &mut JunosLowerState,
 ) -> bool {
+    if vrf_name == DEFAULT_VRF {
+        match rest {
+            ["router-id", ip_s] => {
+                if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
+                    state.router_id = Some((ip, node_id));
+                    return false;
+                }
+                return false;
+            }
+            ["autonomous-system", asn_s] => {
+                if let Ok(asn) = asn_s.parse::<u32>() {
+                    state.autonomous_system = Some((asn, node_id));
+                    return false;
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
     let (prefix, tail) = match rest {
         ["static", "route", prefix_str, tail @ ..] => {
             let Ok(v4) = prefix_str.parse::<Ipv4Prefix>() else {
@@ -828,6 +904,15 @@ fn finalize_junos_state(
     finalize_static_routes(state.route_order, &state.routes, model, consumed);
     finalize_v4_filters(state.v4_filters, model, consumed);
     finalize_v6_filters(state.v6_filters, model, consumed);
+    finalize_policies(state.policies, model, consumed);
+    finalize_routing_protocols(
+        state.router_id,
+        state.autonomous_system,
+        state.ospf,
+        state.bgp_groups,
+        model,
+        consumed,
+    );
 }
 
 fn finalize_pending_iface_vlans(
@@ -1604,4 +1689,814 @@ fn extract_trailing_digits(s: &str) -> Option<&str> {
     let idx = s.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
     let digits = &s[idx..];
     (!digits.is_empty()).then_some(digits)
+}
+
+// ---------------------------------------------------------------------------
+// Junos Routing lowering, finalization, and emission (OSPF, BGP, Policies)
+// ---------------------------------------------------------------------------
+
+fn lower_policy_options_tokens(
+    rest: &[&str],
+    line_text: &str,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) -> bool {
+    match rest {
+        ["prefix-list", name, cidr] => {
+            let Ok(prefix) = cidr.parse::<IpPrefix>() else {
+                return false;
+            };
+            model
+                .defined_structures
+                .insert(StructureId::new(StructureKind::PrefixList, *name));
+            model
+                .prefix_lists
+                .entry((*name).to_string())
+                .or_insert_with(|| PrefixList {
+                    name: (*name).to_string(),
+                    entries: Vec::new(),
+                })
+                .entries
+                .push(PrefixListEntry {
+                    sequence: None,
+                    action: AclAction::Permit,
+                    prefix,
+                    min_prefix_len: None,
+                    max_prefix_len: None,
+                });
+            true
+        }
+        ["community", name, "members", comm] => {
+            model
+                .community_lists
+                .entry((*name).to_string())
+                .or_insert_with(|| CommunityList {
+                    name: (*name).to_string(),
+                    entries: Vec::new(),
+                })
+                .entries
+                .push(CommunityListEntry {
+                    action: AclAction::Permit,
+                    communities: vec![(*comm).to_string()],
+                });
+            true
+        }
+        ["as-path", name, regex] => {
+            model
+                .as_path_lists
+                .entry((*name).to_string())
+                .or_insert_with(|| AsPathAccessList {
+                    name: (*name).to_string(),
+                    entries: Vec::new(),
+                })
+                .entries
+                .push(AsPathAccessListEntry {
+                    action: AclAction::Permit,
+                    regex: (*regex).to_string(),
+                });
+            true
+        }
+        [
+            "policy-statement",
+            pol_name,
+            "term",
+            term_name,
+            term_rest @ ..,
+        ] => {
+            lower_policy_statement_term(
+                pol_name, term_name, term_rest, line_text, node_id, model, state,
+            );
+            // Consumed in finalize_policies once term action is verified.
+            false
+        }
+        _ => false,
+    }
+}
+
+fn lower_policy_statement_term(
+    pol_name: &str,
+    term_name: &str,
+    term_rest: &[&str],
+    line_text: &str,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) {
+    let pol = state.policies.entry(pol_name.to_string()).or_default();
+    if !pol.terms.contains_key(term_name) {
+        pol.term_order.push(term_name.to_string());
+    }
+    let term = pol.terms.entry(term_name.to_string()).or_default();
+    let matched = match term_rest {
+        ["from", "prefix-list", pl] => {
+            term.match_prefix_lists.push((*pl).to_string());
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::PrefixList, *pl),
+                context: format!("policy-statement {pol_name} term {term_name}"),
+                line_text: Some(line_text.to_string()),
+            });
+            true
+        }
+        ["from", "community", cl] => {
+            term.match_communities.push((*cl).to_string());
+            true
+        }
+        ["from", "as-path", ap] => {
+            term.match_as_path_lists.push((*ap).to_string());
+            true
+        }
+        ["then", "accept"] => {
+            term.action = Some(RoutePolicyAction::Permit);
+            true
+        }
+        ["then", "reject"] => {
+            term.action = Some(RoutePolicyAction::Deny);
+            true
+        }
+        ["then", "local-preference", lp_s] => {
+            if let Ok(lp) = lp_s.parse::<u32>() {
+                term.set_local_preference = Some(lp);
+                true
+            } else {
+                false
+            }
+        }
+        ["then", "metric", med_s] => {
+            if let Ok(med) = med_s.parse::<u32>() {
+                term.set_metric = Some(med);
+                true
+            } else {
+                false
+            }
+        }
+        ["then", "next-hop", nh_s] => {
+            if let Ok(nh) = nh_s.parse::<IpAddr>() {
+                term.set_next_hop = Some(nh);
+                true
+            } else {
+                false
+            }
+        }
+        ["then", "as-path-prepend", asns_s] => {
+            let parsed: Option<Vec<u32>> = asns_s
+                .split_whitespace()
+                .map(|t| t.parse::<u32>().ok())
+                .collect();
+            if let Some(list) = parsed
+                && !list.is_empty()
+            {
+                term.set_as_path_prepend = list;
+                true
+            } else {
+                false
+            }
+        }
+        ["then", "community", "add", comm] => {
+            term.add_communities.push((*comm).to_string());
+            true
+        }
+        ["then", "community", "set", comm] => {
+            term.set_communities.push((*comm).to_string());
+            true
+        }
+        _ => false,
+    };
+    if matched {
+        term.node_ids.push(node_id);
+    }
+}
+
+fn lower_ospf_tokens(rest: &[&str], state: &mut JunosLowerState) -> bool {
+    let ospf = state
+        .ospf
+        .get_or_insert_with(|| OspfProcess::new("default"));
+    match rest {
+        ["area", area_s, "interface", iface] => {
+            let Some(area) = parse_ospf_area(area_s) else {
+                return false;
+            };
+            ospf.interface_areas.insert((*iface).to_string(), area);
+            ospf.areas.entry(area).or_insert(OspfArea {
+                id: area,
+                stub: false,
+                nssa: false,
+            });
+            true
+        }
+        ["area", area_s, "interface", iface, "passive"] => {
+            let Some(area) = parse_ospf_area(area_s) else {
+                return false;
+            };
+            ospf.interface_areas.insert((*iface).to_string(), area);
+            ospf.areas.entry(area).or_insert(OspfArea {
+                id: area,
+                stub: false,
+                nssa: false,
+            });
+            ospf.passive_interfaces.insert((*iface).to_string());
+            true
+        }
+        ["area", area_s, "interface", iface, "metric", cost_s] => {
+            let (Some(area), Ok(cost)) = (parse_ospf_area(area_s), cost_s.parse::<u32>()) else {
+                return false;
+            };
+            ospf.interface_areas.insert((*iface).to_string(), area);
+            ospf.areas.entry(area).or_insert(OspfArea {
+                id: area,
+                stub: false,
+                nssa: false,
+            });
+            ospf.interface_costs.insert((*iface).to_string(), cost);
+            true
+        }
+        ["area", area_s, "stub"] => {
+            let Some(area) = parse_ospf_area(area_s) else {
+                return false;
+            };
+            ospf.areas
+                .entry(area)
+                .or_insert(OspfArea {
+                    id: area,
+                    stub: false,
+                    nssa: false,
+                })
+                .stub = true;
+            true
+        }
+        ["area", area_s, "nssa"] => {
+            let Some(area) = parse_ospf_area(area_s) else {
+                return false;
+            };
+            ospf.areas
+                .entry(area)
+                .or_insert(OspfArea {
+                    id: area,
+                    stub: false,
+                    nssa: false,
+                })
+                .nssa = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn lower_bgp_tokens(
+    rest: &[&str],
+    line_text: &str,
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) -> bool {
+    let ["group", group_name, tail @ ..] = rest else {
+        return false;
+    };
+    let group = state
+        .bgp_groups
+        .entry((*group_name).to_string())
+        .or_default();
+
+    match tail {
+        ["type", "external" | "internal"] => true,
+        ["peer-as", asn_s] => {
+            if let Ok(asn) = asn_s.parse::<u32>() {
+                group.peer_as = Some(asn);
+                true
+            } else {
+                false
+            }
+        }
+        ["local-address", ip_s] => {
+            if let Ok(ip) = ip_s.parse::<IpAddr>() {
+                group.local_address = Some(ip);
+                true
+            } else {
+                false
+            }
+        }
+        ["multihop", "ttl", ttl_s] => {
+            if let Ok(ttl) = ttl_s.parse::<u8>() {
+                group.ebgp_multihop = Some(ttl);
+                true
+            } else {
+                false
+            }
+        }
+        ["import", pol] => {
+            group.import_policy = Some((*pol).to_string());
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *pol),
+                context: format!("protocols bgp group {group_name} import"),
+                line_text: Some(line_text.to_string()),
+            });
+            true
+        }
+        ["export", pol] => {
+            group.export_policy = Some((*pol).to_string());
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *pol),
+                context: format!("protocols bgp group {group_name} export"),
+                line_text: Some(line_text.to_string()),
+            });
+            true
+        }
+        ["authentication-key", key] => {
+            group.password = Some(SecretValue::new(*key));
+            true
+        }
+        ["neighbor", ip_s, nbr_tail @ ..] => {
+            lower_bgp_neighbor_tokens(group_name, ip_s, nbr_tail, line_text, group, model)
+        }
+        _ => false,
+    }
+}
+
+fn lower_bgp_neighbor_tokens(
+    group_name: &str,
+    ip_s: &str,
+    nbr_tail: &[&str],
+    line_text: &str,
+    group: &mut JunosBgpGroup,
+    model: &mut NeutralConfig,
+) -> bool {
+    let Ok(peer_ip) = ip_s.parse::<IpAddr>() else {
+        return false;
+    };
+    let nbr = group.neighbors.entry(peer_ip).or_insert_with(|| {
+        let mut n = BgpNeighbor::new(peer_ip);
+        n.peer_group = Some(group_name.to_string());
+        n
+    });
+    match nbr_tail {
+        ["description", desc] => {
+            nbr.description = Some((*desc).to_string());
+            true
+        }
+        ["peer-as", asn_s] => {
+            if let Ok(asn) = asn_s.parse::<u32>() {
+                nbr.remote_as = Some(asn);
+                true
+            } else {
+                false
+            }
+        }
+        ["local-address", local_s] => {
+            if let Ok(ip) = local_s.parse::<IpAddr>() {
+                nbr.local_address = Some(ip);
+                true
+            } else {
+                false
+            }
+        }
+        ["multihop", "ttl", ttl_s] => {
+            if let Ok(ttl) = ttl_s.parse::<u8>() {
+                nbr.ebgp_multihop = Some(ttl);
+                true
+            } else {
+                false
+            }
+        }
+        ["import", pol] => {
+            nbr.import_policy = Some((*pol).to_string());
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *pol),
+                context: format!("protocols bgp group {group_name} neighbor {peer_ip} import"),
+                line_text: Some(line_text.to_string()),
+            });
+            true
+        }
+        ["export", pol] => {
+            nbr.export_policy = Some((*pol).to_string());
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *pol),
+                context: format!("protocols bgp group {group_name} neighbor {peer_ip} export"),
+                line_text: Some(line_text.to_string()),
+            });
+            true
+        }
+        ["authentication-key", key] => {
+            nbr.password = Some(SecretValue::new(*key));
+            true
+        }
+        ["shutdown"] => {
+            nbr.enabled = false;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn finalize_policies(
+    policies: BTreeMap<String, PolicyBuilder>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for (pol_name, builder) in policies {
+        let mut statements = Vec::new();
+        for term_name in builder.term_order {
+            let Some(term) = builder.terms.get(&term_name) else {
+                continue;
+            };
+            let Some(action) = term.action else {
+                continue;
+            };
+            for &nid in &term.node_ids {
+                consumed.mark(nid);
+            }
+            statements.push(RoutePolicyStatement {
+                name: Some(term_name),
+                sequence: None,
+                action,
+                match_prefix_lists: term.match_prefix_lists.clone(),
+                match_communities: term.match_communities.clone(),
+                match_as_path_lists: term.match_as_path_lists.clone(),
+                match_as_path_regex: None,
+                set_local_preference: term.set_local_preference,
+                set_metric: term.set_metric,
+                set_next_hop: term.set_next_hop,
+                set_as_path_prepend: term.set_as_path_prepend.clone(),
+                set_communities: term.set_communities.clone(),
+                add_communities: term.add_communities.clone(),
+            });
+        }
+        if !statements.is_empty() {
+            model
+                .defined_structures
+                .insert(StructureId::new(StructureKind::RoutePolicy, &pol_name));
+            model.route_policies.insert(
+                pol_name.clone(),
+                RoutePolicy {
+                    name: pol_name,
+                    statements,
+                },
+            );
+        }
+    }
+}
+
+fn finalize_routing_protocols(
+    router_id: Option<(Ipv4Addr, NodeId)>,
+    autonomous_system: Option<(u32, NodeId)>,
+    ospf_opt: Option<OspfProcess>,
+    bgp_groups: BTreeMap<String, JunosBgpGroup>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let rid_val = router_id.map(|(ip, _)| ip);
+    let mut rid_used = false;
+
+    if let Some(mut ospf) = ospf_opt {
+        if let Some(rid) = rid_val {
+            ospf.router_id = Some(rid);
+            rid_used = true;
+        }
+        model.ospf_processes.push(ospf);
+    }
+
+    if !bgp_groups.is_empty() || autonomous_system.is_some() {
+        let local_as = autonomous_system.map_or(0, |(asn, _)| asn);
+        if let Some((_, nid)) = autonomous_system {
+            consumed.mark(nid);
+        }
+        let mut bgp = BgpProcess::new(local_as);
+        if let Some(rid) = rid_val {
+            bgp.router_id = Some(rid);
+            rid_used = true;
+        }
+        for (group_name, group) in bgp_groups {
+            merge_bgp_group_into_process(&group_name, group, &mut bgp);
+        }
+        model.bgp_processes.push(bgp);
+    }
+
+    if rid_used && let Some((_, nid)) = router_id {
+        consumed.mark(nid);
+    }
+}
+
+fn merge_bgp_group_into_process(group_name: &str, group: JunosBgpGroup, bgp: &mut BgpProcess) {
+    for (peer_ip, mut nbr) in group.neighbors {
+        if nbr.remote_as.is_none() {
+            nbr.remote_as = group.peer_as;
+        }
+        if nbr.local_address.is_none() {
+            nbr.local_address = group.local_address;
+        }
+        if nbr.ebgp_multihop.is_none() {
+            nbr.ebgp_multihop = group.ebgp_multihop;
+        }
+        if nbr.import_policy.is_none() {
+            nbr.import_policy.clone_from(&group.import_policy);
+        }
+        if nbr.export_policy.is_none() {
+            nbr.export_policy.clone_from(&group.export_policy);
+        }
+        if nbr.password.is_none() {
+            nbr.password.clone_from(&group.password);
+        }
+        if nbr.peer_group.is_none() {
+            nbr.peer_group = Some(group_name.to_string());
+        }
+        bgp.neighbors.insert(peer_ip, nbr);
+    }
+}
+
+fn emit_routing_options_globals(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let router_id = model
+        .bgp_processes
+        .iter()
+        .find_map(|p| p.router_id)
+        .or_else(|| model.ospf_processes.iter().find_map(|p| p.router_id));
+    if let Some(rid) = router_id {
+        tree.add_child(
+            tree.root,
+            &format!("set routing-options router-id {rid}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(bgp) = model
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == DEFAULT_VRF && p.local_as != 0)
+    {
+        tree.add_child(
+            tree.root,
+            &format!("set routing-options autonomous-system {}", bgp.local_as),
+            false,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn emit_policy_options(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for pl in model.prefix_lists.values() {
+        for entry in &pl.entries {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set policy-options prefix-list {} {}",
+                    pl.name, entry.prefix
+                ),
+                false,
+                false,
+            )?;
+        }
+    }
+    for cl in model.community_lists.values() {
+        for entry in &cl.entries {
+            for comm in &entry.communities {
+                tree.add_child(
+                    tree.root,
+                    &format!("set policy-options community {} members {comm}", cl.name),
+                    false,
+                    false,
+                )?;
+            }
+        }
+    }
+    for ap in model.as_path_lists.values() {
+        for entry in &ap.entries {
+            let quoted = format_junos_token(&entry.regex);
+            tree.add_child(
+                tree.root,
+                &format!("set policy-options as-path {} {quoted}", ap.name),
+                false,
+                false,
+            )?;
+        }
+    }
+    for pol in model.route_policies.values() {
+        emit_policy_statement(tree, pol)?;
+    }
+    Ok(())
+}
+
+fn emit_policy_statement(tree: &mut Tree, pol: &RoutePolicy) -> Result<(), RenderError> {
+    for (idx, stmt) in pol.statements.iter().enumerate() {
+        let term = term_name_for_line(stmt.name.as_deref(), stmt.sequence, idx);
+        let base = format!(
+            "set policy-options policy-statement {} term {term}",
+            pol.name
+        );
+        emit_policy_statement_term(tree, &base, stmt)?;
+    }
+    Ok(())
+}
+
+fn emit_policy_statement_term(
+    tree: &mut Tree,
+    base: &str,
+    stmt: &RoutePolicyStatement,
+) -> Result<(), RenderError> {
+    for pl in &stmt.match_prefix_lists {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from prefix-list {pl}"),
+            false,
+            false,
+        )?;
+    }
+    for cl in &stmt.match_communities {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from community {cl}"),
+            false,
+            false,
+        )?;
+    }
+    for ap in &stmt.match_as_path_lists {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from as-path {ap}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(lp) = stmt.set_local_preference {
+        tree.add_child(
+            tree.root,
+            &format!("{base} then local-preference {lp}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(med) = stmt.set_metric {
+        tree.add_child(
+            tree.root,
+            &format!("{base} then metric {med}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(nh) = stmt.set_next_hop {
+        tree.add_child(
+            tree.root,
+            &format!("{base} then next-hop {nh}"),
+            false,
+            false,
+        )?;
+    }
+    if !stmt.set_as_path_prepend.is_empty() {
+        let asns = stmt
+            .set_as_path_prepend
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        tree.add_child(
+            tree.root,
+            &format!("{base} then as-path-prepend \"{asns}\""),
+            false,
+            false,
+        )?;
+    }
+    for comm in &stmt.set_communities {
+        tree.add_child(
+            tree.root,
+            &format!("{base} then community set {comm}"),
+            false,
+            false,
+        )?;
+    }
+    for comm in &stmt.add_communities {
+        tree.add_child(
+            tree.root,
+            &format!("{base} then community add {comm}"),
+            false,
+            false,
+        )?;
+    }
+    let act = match stmt.action {
+        RoutePolicyAction::Permit => "accept",
+        RoutePolicyAction::Deny => "reject",
+    };
+    tree.add_child(tree.root, &format!("{base} then {act}"), false, false)?;
+    Ok(())
+}
+
+fn emit_protocols_ospf(tree: &mut Tree, procs: &[OspfProcess]) -> Result<(), RenderError> {
+    for proc in procs {
+        if proc.vrf != DEFAULT_VRF {
+            continue;
+        }
+        for (iface, &area) in &proc.interface_areas {
+            let area_str = format_ospf_area_dotted(area);
+            let base = format!("set protocols ospf area {area_str} interface {iface}");
+            let is_passive = proc.passive_interfaces.contains(iface);
+            let cost = proc.interface_costs.get(iface).copied();
+            if !is_passive && cost.is_none() {
+                tree.add_child(tree.root, &base, false, false)?;
+            }
+            if is_passive {
+                tree.add_child(tree.root, &format!("{base} passive"), false, false)?;
+            }
+            if let Some(c) = cost {
+                tree.add_child(tree.root, &format!("{base} metric {c}"), false, false)?;
+            }
+        }
+        for area in proc.areas.values() {
+            let area_str = format_ospf_area_dotted(area.id);
+            if area.stub {
+                tree.add_child(
+                    tree.root,
+                    &format!("set protocols ospf area {area_str} stub"),
+                    false,
+                    false,
+                )?;
+            }
+            if area.nssa {
+                tree.add_child(
+                    tree.root,
+                    &format!("set protocols ospf area {area_str} nssa"),
+                    false,
+                    false,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_protocols_bgp(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), RenderError> {
+    for proc in procs {
+        if proc.vrf != DEFAULT_VRF {
+            continue;
+        }
+        let mut emitted_groups = std::collections::BTreeSet::new();
+        for nbr in proc.neighbors.values() {
+            let is_internal = nbr.remote_as == Some(proc.local_as) && proc.local_as != 0;
+            let group_name =
+                nbr.peer_group
+                    .as_deref()
+                    .unwrap_or(if is_internal { "IBGP" } else { "EBGP" });
+            if emitted_groups.insert(group_name.to_string()) {
+                let gtype = if is_internal { "internal" } else { "external" };
+                tree.add_child(
+                    tree.root,
+                    &format!("set protocols bgp group {group_name} type {gtype}"),
+                    false,
+                    false,
+                )?;
+            }
+            let base = format!(
+                "set protocols bgp group {group_name} neighbor {}",
+                nbr.peer_ip
+            );
+            if let Some(desc) = &nbr.description {
+                tree.add_child(
+                    tree.root,
+                    &format!("{base} description {}", format_junos_token(desc)),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(remote_as) = nbr.remote_as {
+                tree.add_child(
+                    tree.root,
+                    &format!("{base} peer-as {remote_as}"),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(local_ip) = nbr.local_address {
+                tree.add_child(
+                    tree.root,
+                    &format!("{base} local-address {local_ip}"),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(ttl) = nbr.ebgp_multihop {
+                tree.add_child(
+                    tree.root,
+                    &format!("{base} multihop ttl {ttl}"),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(pol) = &nbr.import_policy {
+                tree.add_child(tree.root, &format!("{base} import {pol}"), false, false)?;
+            }
+            if let Some(pol) = &nbr.export_policy {
+                tree.add_child(tree.root, &format!("{base} export {pol}"), false, false)?;
+            }
+            if let Some(pw) = &nbr.password {
+                tree.add_child(
+                    tree.root,
+                    &format!(
+                        "{base} authentication-key {}",
+                        format_junos_token(pw.reveal())
+                    ),
+                    false,
+                    false,
+                )?;
+            }
+            if !nbr.enabled {
+                tree.add_child(tree.root, &format!("{base} shutdown"), false, false)?;
+            }
+        }
+    }
+    Ok(())
 }

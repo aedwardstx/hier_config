@@ -147,7 +147,7 @@ fn load_batfish_testrig(name: &str) -> NetworkSnapshot {
     snapshot
 }
 
-fn tcp_v4_flow(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
+const fn tcp_v4_flow(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
     Flow {
         src_ip: IpAddr::V4(src),
         dst_ip: IpAddr::V4(dst),
@@ -160,7 +160,7 @@ fn tcp_v4_flow(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Fl
     }
 }
 
-fn tcp_v6_flow(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16) -> Flow {
+const fn tcp_v6_flow(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16) -> Flow {
     Flow {
         src_ip: IpAddr::V6(src),
         dst_ip: IpAddr::V6(dst),

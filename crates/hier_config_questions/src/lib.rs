@@ -7,6 +7,7 @@
 pub mod answer;
 pub mod assertions;
 pub mod questions;
+pub mod routing_sessions;
 
 pub use answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
 pub use assertions::{
@@ -20,4 +21,8 @@ pub use questions::{
     InterfacePropertiesQuestion, IpVersion, QuestionError, ReachabilityQuestion, RoutesQuestion,
     SearchFiltersQuestion, TestFiltersQuestion, TracerouteQuestion, UndefinedReferencesQuestion,
     UnusedStructuresQuestion, disposition_name,
+};
+pub use routing_sessions::{
+    BgpSessionCompatibilityQuestion, BgpSessionStatus, OspfSessionCompatibilityQuestion,
+    OspfSessionStatus,
 };

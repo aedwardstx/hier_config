@@ -95,7 +95,7 @@ fn arb_port_range() -> impl Strategy<Value = PortRange> {
     })
 }
 
-fn make_v4_flow(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, ip_protocol: u8) -> Flow {
+const fn make_v4_flow(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, ip_protocol: u8) -> Flow {
     Flow {
         src_ip: IpAddr::V4(src_ip),
         dst_ip: IpAddr::V4(dst_ip),

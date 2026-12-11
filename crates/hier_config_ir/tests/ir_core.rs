@@ -493,6 +493,7 @@ fn redact_secret_line_handles_vendor_patterns_and_leaves_normal_lines_intact() {
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn sample_full_neutral_config() -> NeutralConfig {
     let mut model = NeutralConfig {
         hostname: Some("rtr-1".to_string()),
@@ -566,9 +567,15 @@ fn sample_full_neutral_config() -> NeutralConfig {
                     sequence: Some(10),
                     action: RoutePolicyAction::Permit,
                     match_prefix_lists: vec!["RFC5737".to_string()],
+                    match_communities: Vec::new(),
+                    match_as_path_lists: Vec::new(),
+                    match_as_path_regex: None,
                     set_local_preference: Some(200),
                     set_metric: None,
                     set_next_hop: None,
+                    set_as_path_prepend: Vec::new(),
+                    set_communities: Vec::new(),
+                    add_communities: Vec::new(),
                 }],
             },
         )]),

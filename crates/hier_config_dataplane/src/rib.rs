@@ -23,6 +23,15 @@ pub const CONNECTED_ADMIN_DISTANCE: u8 = 0;
 /// Default administrative distance for static routes when not explicitly configured.
 pub const DEFAULT_STATIC_ADMIN_DISTANCE: u8 = 1;
 
+/// Administrative distance for external BGP (eBGP) routes.
+pub const EBGP_ADMIN_DISTANCE: u8 = 20;
+
+/// Administrative distance for OSPF routes.
+pub const OSPF_ADMIN_DISTANCE: u8 = 110;
+
+/// Administrative distance for internal BGP (iBGP) routes.
+pub const IBGP_ADMIN_DISTANCE: u8 = 200;
+
 /// Maximum recursive next-hop resolution depth to prevent unbounded recursion.
 pub const MAX_RECURSION_DEPTH: usize = 16;
 
@@ -34,6 +43,14 @@ pub enum RouteProtocol {
     Connected,
     /// Administratively configured static route.
     Static,
+    /// OSPF intra-area route.
+    Ospf,
+    /// OSPF inter-area summary route.
+    OspfInterArea,
+    /// External BGP (eBGP) route.
+    Ebgp,
+    /// Internal BGP (iBGP) route.
+    Ibgp,
 }
 
 /// Forwarding target stored in a [`RibRoute`].
@@ -292,6 +309,12 @@ pub fn compute_device_ribs(config: &NeutralConfig) -> BTreeMap<String, VrfRib> {
     for route in &config.static_routes {
         vrf_names.insert(route.vrf.clone());
     }
+    for ospf in &config.ospf_processes {
+        vrf_names.insert(ospf.vrf.clone());
+    }
+    for bgp in &config.bgp_processes {
+        vrf_names.insert(bgp.vrf.clone());
+    }
 
     let enabled_ifaces: BTreeSet<&str> = config
         .interfaces
@@ -443,24 +466,44 @@ fn build_vrf_rib(
     statics: &[&StaticRoute],
     enabled_ifaces: &BTreeSet<&str>,
 ) -> VrfRib {
+    build_vrf_rib_with_dynamic(vrf, connected, statics, &[], enabled_ifaces)
+}
+
+/// Builds a [`VrfRib`] combining connected, static, and dynamic (OSPF/BGP) routes,
+/// resolving recursive next-hops against all active candidates.
+pub(crate) fn build_vrf_rib_with_dynamic(
+    vrf: &str,
+    connected: Vec<RibRoute>,
+    statics: &[&StaticRoute],
+    dynamic: &[RibRoute],
+    enabled_ifaces: &BTreeSet<&str>,
+) -> VrfRib {
     let mut direct_candidates = connected;
-    let mut recursive_statics = Vec::new();
+    let mut recursive_candidates = Vec::new();
 
     for &sr in statics {
         let Some(route) = static_to_rib_route(sr, enabled_ifaces) else {
             continue;
         };
         if matches!(route.next_hop, RibNextHop::Ip { .. }) {
-            recursive_statics.push(route);
+            recursive_candidates.push(route);
         } else {
             direct_candidates.push(route);
+        }
+    }
+
+    for route in dynamic {
+        if matches!(route.next_hop, RibNextHop::Ip { .. }) {
+            recursive_candidates.push(route.clone());
+        } else {
+            direct_candidates.push(route.clone());
         }
     }
 
     let mut current_rib = rank_routes(vrf, &direct_candidates);
     for _ in 0..=MAX_RECURSION_DEPTH {
         let mut active_candidates = direct_candidates.clone();
-        for route in &recursive_statics {
+        for route in &recursive_candidates {
             if !current_rib.resolve_route(route).is_empty() {
                 active_candidates.push(route.clone());
             }
@@ -473,6 +516,66 @@ fn build_vrf_rib(
     }
 
     current_rib
+}
+
+/// Recomputes per-VRF RIBs for `config` with additional per-VRF dynamic routes.
+pub(crate) fn compute_device_ribs_with_dynamic(
+    config: &NeutralConfig,
+    dynamic_by_vrf: &BTreeMap<String, Vec<RibRoute>>,
+) -> BTreeMap<String, VrfRib> {
+    let mut vrf_names: BTreeSet<String> = BTreeSet::new();
+    vrf_names.insert(DEFAULT_VRF.to_string());
+    for vrf in config.vrfs.keys() {
+        vrf_names.insert(vrf.clone());
+    }
+    for iface in config.interfaces.values() {
+        if let Some(vrf) = &iface.vrf {
+            vrf_names.insert(vrf.clone());
+        }
+    }
+    for route in &config.static_routes {
+        vrf_names.insert(route.vrf.clone());
+    }
+    for ospf in &config.ospf_processes {
+        vrf_names.insert(ospf.vrf.clone());
+    }
+    for bgp in &config.bgp_processes {
+        vrf_names.insert(bgp.vrf.clone());
+    }
+    for vrf in dynamic_by_vrf.keys() {
+        vrf_names.insert(vrf.clone());
+    }
+
+    let enabled_ifaces: BTreeSet<&str> = config
+        .interfaces
+        .values()
+        .filter(|iface| iface.enabled)
+        .map(|iface| iface.name.as_str())
+        .collect();
+
+    let mut per_vrf_connected: BTreeMap<String, Vec<RibRoute>> = BTreeMap::new();
+    for vrf in &vrf_names {
+        per_vrf_connected.insert(vrf.clone(), Vec::new());
+    }
+    collect_connected_routes(config, &mut per_vrf_connected);
+
+    let mut per_vrf_statics: BTreeMap<String, Vec<&StaticRoute>> = BTreeMap::new();
+    for route in &config.static_routes {
+        per_vrf_statics
+            .entry(route.vrf.clone())
+            .or_default()
+            .push(route);
+    }
+
+    let mut ribs = BTreeMap::new();
+    for vrf in vrf_names {
+        let connected = per_vrf_connected.remove(&vrf).unwrap_or_default();
+        let statics = per_vrf_statics.remove(&vrf).unwrap_or_default();
+        let dynamic = dynamic_by_vrf.get(&vrf).map_or(&[][..], Vec::as_slice);
+        let rib = build_vrf_rib_with_dynamic(&vrf, connected, &statics, dynamic, &enabled_ifaces);
+        ribs.insert(vrf, rib);
+    }
+    ribs
 }
 
 fn static_to_rib_route(sr: &StaticRoute, enabled_ifaces: &BTreeSet<&str>) -> Option<RibRoute> {
@@ -521,6 +624,9 @@ fn rank_routes(vrf: &str, candidates: &[RibRoute]) -> VrfRib {
             continue;
         };
         routes.retain(|r| r.admin_distance == best_ad);
+        if routes.iter().any(|r| r.protocol == RouteProtocol::Ospf) {
+            routes.retain(|r| r.protocol != RouteProtocol::OspfInterArea);
+        }
         let Some(best_metric) = routes.iter().map(|r| r.metric).min() else {
             continue;
         };

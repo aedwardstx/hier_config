@@ -23,6 +23,7 @@ use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 
 pub mod acl;
 pub mod bdd;
+pub mod control_plane;
 pub mod fib;
 pub mod header_space;
 pub mod rib;
@@ -34,15 +35,20 @@ pub use acl::{
     filter_line_reachability, ipv6_filter_line_reachability, test_filter, test_ipv6_filter,
 };
 pub use bdd::{BddArena, BddId, BddLimitError, BddVar, DEFAULT_MAX_BDD_NODES};
+pub use control_plane::{
+    BgpOrigin, BgpRoute, DEFAULT_BGP_LOCAL_PREFERENCE, DataplaneReport,
+    MAX_CONTROL_PLANE_ITERATIONS, effective_bgp_router_id, resolve_local_bgp_ip,
+};
 pub use fib::{FibAction, VrfFib, compile_device_fibs, compile_host_fibs};
 pub use header_space::{
     Flow, HeaderError, HeaderSpace, IpPrefix, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
     TcpFlagsMatch,
 };
 pub use rib::{
-    CONNECTED_ADMIN_DISTANCE, DEFAULT_STATIC_ADMIN_DISTANCE, MAX_RECURSION_DEPTH, ResolvedNextHop,
-    RibNextHop, RibRoute, RouteProtocol, VrfRib, canonical_prefix, compute_device_ribs,
-    compute_host_ribs, prefix_contains,
+    CONNECTED_ADMIN_DISTANCE, DEFAULT_STATIC_ADMIN_DISTANCE, EBGP_ADMIN_DISTANCE,
+    IBGP_ADMIN_DISTANCE, MAX_RECURSION_DEPTH, OSPF_ADMIN_DISTANCE, ResolvedNextHop, RibNextHop,
+    RibRoute, RouteProtocol, VrfRib, canonical_prefix, compute_device_ribs, compute_host_ribs,
+    prefix_contains,
 };
 pub use symbolic::{
     DifferentialReachabilityResult, DispositionDiff, ReachabilityResult, SymbolicReachabilityEngine,
@@ -62,36 +68,64 @@ pub struct Dataplane {
     snapshot: NetworkSnapshot,
     topology: SynthesizedTopology,
     ribs: BTreeMap<String, BTreeMap<String, VrfRib>>,
+    bgp_loc_ribs: BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>,
     fibs: BTreeMap<String, BTreeMap<String, VrfFib>>,
+    report: DataplaneReport,
 }
 
 impl Dataplane {
-    /// Synthesizes topology, per-VRF RIBs, and LPM FIBs from `snapshot`.
+    /// Synthesizes topology, converged per-VRF RIBs (connected, static, OSPF, BGP),
+    /// and LPM FIBs from `snapshot` using [`MAX_CONTROL_PLANE_ITERATIONS`].
     pub fn from_snapshot(snapshot: &NetworkSnapshot) -> Self {
+        Self::from_snapshot_with_max_iterations(snapshot, MAX_CONTROL_PLANE_ITERATIONS)
+    }
+
+    /// Synthesizes topology, converged per-VRF RIBs, and LPM FIBs with an explicit
+    /// control-plane iteration bound.
+    pub fn from_snapshot_with_max_iterations(
+        snapshot: &NetworkSnapshot,
+        max_iterations: usize,
+    ) -> Self {
         let topology = snapshot.synthesize();
-        let mut ribs = BTreeMap::new();
+        let cp = control_plane::converge_control_plane(snapshot, &topology, max_iterations);
         let mut fibs = BTreeMap::new();
 
         for (device_name, device) in snapshot.devices() {
-            let routing_tables = compute_device_ribs(&device.model);
-            let forwarding_tables = compile_device_fibs(&device.model, &routing_tables);
-            ribs.insert(device_name.clone(), routing_tables);
-            fibs.insert(device_name.clone(), forwarding_tables);
+            if let Some(routing_tables) = cp.ribs.get(device_name) {
+                let forwarding_tables = compile_device_fibs(&device.model, routing_tables);
+                fibs.insert(device_name.clone(), forwarding_tables);
+            }
         }
 
         for (host_name, host) in snapshot.hosts() {
-            let routing_tables = compute_host_ribs(host);
-            let forwarding_tables = compile_host_fibs(host, &routing_tables);
-            ribs.insert(host_name.clone(), routing_tables);
-            fibs.insert(host_name.clone(), forwarding_tables);
+            if let Some(routing_tables) = cp.ribs.get(host_name) {
+                let forwarding_tables = compile_host_fibs(host, routing_tables);
+                fibs.insert(host_name.clone(), forwarding_tables);
+            }
         }
 
         Self {
             snapshot: snapshot.clone(),
             topology,
-            ribs,
+            ribs: cp.ribs,
+            bgp_loc_ribs: cp.bgp_loc_ribs,
             fibs,
+            report: cp.report,
         }
+    }
+
+    /// Returns the control-plane convergence report for this dataplane.
+    pub const fn report(&self) -> &DataplaneReport {
+        &self.report
+    }
+
+    /// Returns the converged BGP Loc-RIB for `(node, vrf)`, if present.
+    pub fn bgp_routes(
+        &self,
+        node: &str,
+        vrf: &str,
+    ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, BgpRoute>> {
+        self.bgp_loc_ribs.get(node).and_then(|vrfs| vrfs.get(vrf))
     }
 
     /// Returns the underlying [`NetworkSnapshot`].

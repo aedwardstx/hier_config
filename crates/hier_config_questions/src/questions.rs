@@ -286,6 +286,10 @@ const fn route_protocol_name(protocol: RouteProtocol) -> &'static str {
     match protocol {
         RouteProtocol::Connected => "connected",
         RouteProtocol::Static => "static",
+        RouteProtocol::Ospf => "ospf",
+        RouteProtocol::OspfInterArea => "ospf_inter_area",
+        RouteProtocol::Ebgp => "ebgp",
+        RouteProtocol::Ibgp => "ibgp",
     }
 }
 

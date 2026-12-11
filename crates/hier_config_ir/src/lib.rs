@@ -13,6 +13,7 @@ pub mod codec;
 pub mod platforms;
 pub mod primitives;
 pub mod residual;
+pub mod routing;
 pub mod schema;
 pub mod secret;
 
@@ -25,6 +26,12 @@ pub use primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, PortRangeError, PrefixError, TcpFlags,
 };
 pub use residual::{ConsumedNodes, ResidualConfig};
+pub use routing::{
+    AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess, CommunityList,
+    CommunityListEntry, OspfArea, OspfNetwork, OspfProcess, RoutePolicyContext,
+    evaluate_route_policy, format_as_path, format_ospf_area_dotted, matches_as_path_regex,
+    parse_ospf_area, prefix_list_matches,
+};
 pub use schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     NeutralDeviceConfig, NeutralInterface, NeutralVlan, NeutralVrf, PrefixList, PrefixListEntry,
