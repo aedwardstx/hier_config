@@ -1,0 +1,481 @@
+//! Layer 2 switching, LAG/Port-Channel aggregation, 802.1Q VLAN intersection,
+//! SVI attachment, and broadcast-domain synthesis.
+
+use crate::layer1::Layer1Topology;
+use crate::snapshot::{NetworkSnapshot, NodeInterface};
+use hier_config_ir::{NeutralInterface, SwitchportMode};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A Layer 2 endpoint consisting of a `(node, interface)` pair and an optional
+/// 802.1Q VLAN context (`None` for untagged routed/host interfaces).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Layer2Node {
+    /// Device or host name.
+    pub node: String,
+    /// Canonical interface name (or resolved LAG bundle name).
+    pub interface: String,
+    /// Optional 802.1Q VLAN ID (`Some(vlan)` for switchports and SVIs, `None` for routed/host ports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan: Option<u16>,
+}
+
+impl Layer2Node {
+    /// Creates a new [`Layer2Node`].
+    pub fn new(node: impl Into<String>, interface: impl Into<String>, vlan: Option<u16>) -> Self {
+        Self {
+            node: node.into(),
+            interface: interface.into(),
+            vlan,
+        }
+    }
+
+    /// Creates a [`Layer2Node`] from a [`NodeInterface`] and optional VLAN ID.
+    pub fn from_endpoint(endpoint: &NodeInterface, vlan: Option<u16>) -> Self {
+        Self {
+            node: endpoint.node.clone(),
+            interface: endpoint.interface.clone(),
+            vlan,
+        }
+    }
+
+    /// Returns the underlying [`NodeInterface`] without the VLAN qualifier.
+    pub fn node_interface(&self) -> NodeInterface {
+        NodeInterface::new(self.node.clone(), self.interface.clone())
+    }
+}
+
+/// Directed Layer 2 adjacency edge between two [`Layer2Node`] endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Layer2Edge {
+    /// Source Layer 2 endpoint.
+    pub node1: Layer2Node,
+    /// Destination Layer 2 endpoint.
+    pub node2: Layer2Node,
+}
+
+impl Layer2Edge {
+    /// Creates a new directed [`Layer2Edge`].
+    pub const fn new(node1: Layer2Node, node2: Layer2Node) -> Self {
+        Self { node1, node2 }
+    }
+}
+
+/// Synthesized Layer 2 topology containing inter-device L2 edges, LAG member
+/// resolution, and connected L2 broadcast domains.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layer2Topology {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    edges: BTreeSet<Layer2Edge>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    logical_interfaces: BTreeMap<String, BTreeMap<String, NodeInterface>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    broadcast_domains: Vec<BTreeSet<NodeInterface>>,
+}
+
+impl Layer2Topology {
+    /// Creates an empty [`Layer2Topology`].
+    pub const fn new() -> Self {
+        Self {
+            edges: BTreeSet::new(),
+            logical_interfaces: BTreeMap::new(),
+            broadcast_domains: Vec::new(),
+        }
+    }
+
+    /// Synthesizes the Layer 2 topology for `snapshot` given an optional active
+    /// [`Layer1Topology`].
+    pub fn synthesize(snapshot: &NetworkSnapshot, active_l1: Option<&Layer1Topology>) -> Self {
+        let mut edges = BTreeSet::new();
+        let mut logical_interfaces: BTreeMap<String, BTreeMap<String, NodeInterface>> =
+            BTreeMap::new();
+        let mut uf = UnionFind::default();
+
+        // 1. Register intra-device VLAN domains (switchports + SVIs) for every device.
+        register_intra_device_vlans(snapshot, &mut uf);
+
+        // 2. Collapse physical L1 links across LAG bundles and compute L2 edges.
+        if let Some(l1) = active_l1 {
+            let mut seen_logical_pairs: BTreeSet<(NodeInterface, NodeInterface)> = BTreeSet::new();
+            for l1_edge in l1.edges() {
+                let Some(ep1) = resolve_logical_interface(snapshot, &l1_edge.node1) else {
+                    continue;
+                };
+                let Some(ep2) = resolve_logical_interface(snapshot, &l1_edge.node2) else {
+                    continue;
+                };
+                if ep1 == ep2 {
+                    continue;
+                }
+                logical_interfaces
+                    .entry(l1_edge.node1.node.clone())
+                    .or_default()
+                    .insert(l1_edge.node1.interface.clone(), ep1.clone());
+                logical_interfaces
+                    .entry(l1_edge.node2.node.clone())
+                    .or_default()
+                    .insert(l1_edge.node2.interface.clone(), ep2.clone());
+
+                let pair = if ep1 <= ep2 { (ep1, ep2) } else { (ep2, ep1) };
+                if !seen_logical_pairs.insert(pair.clone()) {
+                    continue;
+                }
+                connect_logical_link(snapshot, &pair.0, &pair.1, &mut edges, &mut uf);
+            }
+        }
+
+        let broadcast_domains = uf.into_broadcast_domains();
+
+        Self {
+            edges,
+            logical_interfaces,
+            broadcast_domains,
+        }
+    }
+
+    /// Returns all directed inter-device Layer 2 edges.
+    pub const fn edges(&self) -> &BTreeSet<Layer2Edge> {
+        &self.edges
+    }
+
+    /// Returns `true` if there are no inter-device Layer 2 edges.
+    pub fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+
+    /// Returns the number of directed inter-device Layer 2 edges.
+    pub fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Resolves a physical [`NodeInterface`] to its logical interface (its
+    /// parent LAG/Port-Channel bundle if aggregated, or itself otherwise).
+    pub fn logical_interface(&self, physical: &NodeInterface) -> Option<&NodeInterface> {
+        self.logical_interfaces
+            .get(&physical.node)
+            .and_then(|ifaces| ifaces.get(&physical.interface))
+    }
+
+    /// Returns all synthesized L2 broadcast domains as sets of participating
+    /// [`NodeInterface`] endpoints.
+    pub fn broadcast_domains(&self) -> &[BTreeSet<NodeInterface>] {
+        &self.broadcast_domains
+    }
+
+    /// Returns `true` if `a` and `b` share at least one Layer 2 broadcast domain.
+    pub fn in_same_broadcast_domain(&self, a: &NodeInterface, b: &NodeInterface) -> bool {
+        self.broadcast_domains
+            .iter()
+            .any(|domain| domain.contains(a) && domain.contains(b))
+    }
+}
+
+/// Parses an SVI VLAN ID from canonical vendor SVI interface names such as
+/// `Vlan10`, `vlan100`, `vlan.10`, or `irb.20`.
+pub fn parse_svi_vlan(interface_name: &str) -> Option<u16> {
+    let lower = interface_name.trim().to_ascii_lowercase();
+    let digits = lower
+        .strip_prefix("vlan.")
+        .or_else(|| lower.strip_prefix("vlan"))
+        .or_else(|| lower.strip_prefix("irb."))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let vlan = digits.parse::<u16>().ok()?;
+    (1..=4094).contains(&vlan).then_some(vlan)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PortFraming {
+    Untagged,
+    Access {
+        vlan: u16,
+    },
+    Trunk {
+        native_vlan: Option<u16>,
+        tagged_vlans: BTreeSet<u16>,
+    },
+}
+
+fn resolve_logical_interface(
+    snapshot: &NetworkSnapshot,
+    physical: &NodeInterface,
+) -> Option<NodeInterface> {
+    if let Some(iface) = snapshot.interface(physical) {
+        if !iface.enabled {
+            return None;
+        }
+        if let Some(bundle_name) = &iface.bundle_id {
+            let bundle_ep = NodeInterface::new(physical.node.clone(), bundle_name.clone());
+            let bundle_iface = snapshot.interface(&bundle_ep)?;
+            return bundle_iface.enabled.then_some(bundle_ep);
+        }
+        return Some(physical.clone());
+    }
+    snapshot
+        .is_interface_enabled(physical)
+        .then(|| physical.clone())
+}
+
+fn port_framing(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> Option<PortFraming> {
+    let Some(iface) = snapshot.interface(endpoint) else {
+        return snapshot
+            .is_interface_enabled(endpoint)
+            .then_some(PortFraming::Untagged);
+    };
+    if !iface.enabled {
+        return None;
+    }
+    interface_framing(snapshot, &endpoint.node, iface)
+}
+
+fn interface_framing(
+    snapshot: &NetworkSnapshot,
+    device_name: &str,
+    iface: &NeutralInterface,
+) -> Option<PortFraming> {
+    match iface.switchport_mode {
+        None | Some(SwitchportMode::Routed) => Some(PortFraming::Untagged),
+        Some(SwitchportMode::Access) => {
+            let vlan = iface.access_vlan.unwrap_or(1);
+            snapshot
+                .is_vlan_active(device_name, vlan)
+                .then_some(PortFraming::Access { vlan })
+        }
+        Some(SwitchportMode::Trunk) => {
+            let raw_native = iface.native_vlan.unwrap_or(1);
+            let native_vlan =
+                if iface.allowed_vlans.is_empty() || iface.allowed_vlans.contains(&raw_native) {
+                    snapshot
+                        .is_vlan_active(device_name, raw_native)
+                        .then_some(raw_native)
+                } else {
+                    None
+                };
+
+            let tagged_vlans = if iface.allowed_vlans.is_empty() {
+                snapshot.device(device_name).map_or_default(|dev| {
+                    dev.model
+                        .vlans
+                        .values()
+                        .filter(|v| v.active && Some(v.id) != native_vlan)
+                        .map(|v| v.id)
+                        .collect()
+                })
+            } else {
+                iface
+                    .allowed_vlans
+                    .iter()
+                    .copied()
+                    .filter(|&v| Some(v) != native_vlan && snapshot.is_vlan_active(device_name, v))
+                    .collect()
+            };
+
+            Some(PortFraming::Trunk {
+                native_vlan,
+                tagged_vlans,
+            })
+        }
+    }
+}
+
+fn register_intra_device_vlans(snapshot: &NetworkSnapshot, uf: &mut UnionFind) {
+    for (device_name, device) in snapshot.devices() {
+        let mut vlan_members: BTreeMap<u16, Vec<Layer2Node>> = BTreeMap::new();
+
+        for iface in device.model.interfaces.values() {
+            if !iface.enabled || iface.bundle_id.is_some() {
+                continue;
+            }
+
+            if let Some(svi_vlan) = parse_svi_vlan(&iface.name) {
+                if snapshot.is_vlan_active(device_name, svi_vlan) {
+                    let node =
+                        Layer2Node::new(device_name.clone(), iface.name.clone(), Some(svi_vlan));
+                    uf.ensure(node.clone());
+                    vlan_members.entry(svi_vlan).or_default().push(node);
+                }
+                continue;
+            }
+
+            match interface_framing(snapshot, device_name, iface) {
+                Some(PortFraming::Access { vlan }) => {
+                    let node = Layer2Node::new(device_name.clone(), iface.name.clone(), Some(vlan));
+                    uf.ensure(node.clone());
+                    vlan_members.entry(vlan).or_default().push(node);
+                }
+                Some(PortFraming::Trunk {
+                    native_vlan,
+                    tagged_vlans,
+                }) => {
+                    if let Some(nv) = native_vlan {
+                        let node =
+                            Layer2Node::new(device_name.clone(), iface.name.clone(), Some(nv));
+                        uf.ensure(node.clone());
+                        vlan_members.entry(nv).or_default().push(node);
+                    }
+                    for vlan in tagged_vlans {
+                        let node =
+                            Layer2Node::new(device_name.clone(), iface.name.clone(), Some(vlan));
+                        uf.ensure(node.clone());
+                        vlan_members.entry(vlan).or_default().push(node);
+                    }
+                }
+                Some(PortFraming::Untagged) | None => {}
+            }
+        }
+
+        for members in vlan_members.values() {
+            if let Some((first, rest)) = members.split_first() {
+                for other in rest {
+                    uf.union(first, other);
+                }
+            }
+        }
+    }
+}
+
+fn connect_logical_link(
+    snapshot: &NetworkSnapshot,
+    ep1: &NodeInterface,
+    ep2: &NodeInterface,
+    edges: &mut BTreeSet<Layer2Edge>,
+    uf: &mut UnionFind,
+) {
+    let Some(f1) = port_framing(snapshot, ep1) else {
+        return;
+    };
+    let Some(f2) = port_framing(snapshot, ep2) else {
+        return;
+    };
+
+    let mut add_pair = |v1: Option<u16>, v2: Option<u16>| {
+        let n1 = Layer2Node::from_endpoint(ep1, v1);
+        let n2 = Layer2Node::from_endpoint(ep2, v2);
+        uf.union(&n1, &n2);
+        edges.insert(Layer2Edge::new(n1.clone(), n2.clone()));
+        edges.insert(Layer2Edge::new(n2, n1));
+    };
+
+    match (f1, f2) {
+        (PortFraming::Untagged, PortFraming::Untagged) => add_pair(None, None),
+        (PortFraming::Untagged, PortFraming::Access { vlan }) => add_pair(None, Some(vlan)),
+        (PortFraming::Access { vlan }, PortFraming::Untagged) => add_pair(Some(vlan), None),
+        (
+            PortFraming::Untagged,
+            PortFraming::Trunk {
+                native_vlan: Some(nv),
+                ..
+            },
+        ) => {
+            add_pair(None, Some(nv));
+        }
+        (
+            PortFraming::Trunk {
+                native_vlan: Some(nv),
+                ..
+            },
+            PortFraming::Untagged,
+        ) => {
+            add_pair(Some(nv), None);
+        }
+        (PortFraming::Access { vlan: v1 }, PortFraming::Access { vlan: v2 }) => {
+            add_pair(Some(v1), Some(v2));
+        }
+        (
+            PortFraming::Access { vlan: v1 },
+            PortFraming::Trunk {
+                native_vlan: Some(nv2),
+                ..
+            },
+        ) => {
+            add_pair(Some(v1), Some(nv2));
+        }
+        (
+            PortFraming::Trunk {
+                native_vlan: Some(nv1),
+                ..
+            },
+            PortFraming::Access { vlan: v2 },
+        ) => {
+            add_pair(Some(nv1), Some(v2));
+        }
+        (
+            PortFraming::Trunk {
+                native_vlan: nv1,
+                tagged_vlans: t1,
+            },
+            PortFraming::Trunk {
+                native_vlan: nv2,
+                tagged_vlans: t2,
+            },
+        ) => {
+            // Native VLANs on a trunk-to-trunk link bridge untagged traffic only
+            // when both ends agree on the same native VLAN.
+            if let (Some(n1), Some(n2)) = (nv1, nv2)
+                && n1 == n2
+            {
+                add_pair(Some(n1), Some(n2));
+            }
+            for &vlan in t1.intersection(&t2) {
+                add_pair(Some(vlan), Some(vlan));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Default)]
+struct UnionFind {
+    index: BTreeMap<Layer2Node, usize>,
+    nodes: Vec<Layer2Node>,
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn ensure(&mut self, node: Layer2Node) -> usize {
+        if let Some(&id) = self.index.get(&node) {
+            return id;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(node.clone());
+        self.index.insert(node, id);
+        self.parent.push(id);
+        id
+    }
+
+    fn find(&mut self, mut id: usize) -> usize {
+        while self.parent[id] != id {
+            let grand = self.parent[self.parent[id]];
+            self.parent[id] = grand;
+            id = grand;
+        }
+        id
+    }
+
+    fn union(&mut self, a: &Layer2Node, b: &Layer2Node) {
+        let ra = self.ensure(a.clone());
+        let rb = self.ensure(b.clone());
+        let root_a = self.find(ra);
+        let root_b = self.find(rb);
+        if root_a != root_b {
+            if root_a < root_b {
+                self.parent[root_b] = root_a;
+            } else {
+                self.parent[root_a] = root_b;
+            }
+        }
+    }
+
+    fn into_broadcast_domains(mut self) -> Vec<BTreeSet<NodeInterface>> {
+        let mut grouped: BTreeMap<usize, BTreeSet<NodeInterface>> = BTreeMap::new();
+        for id in 0..self.nodes.len() {
+            let root = self.find(id);
+            let iface = self.nodes[id].node_interface();
+            grouped.entry(root).or_default().insert(iface);
+        }
+        let mut domains: Vec<BTreeSet<NodeInterface>> = grouped.into_values().collect();
+        domains.sort();
+        domains
+    }
+}

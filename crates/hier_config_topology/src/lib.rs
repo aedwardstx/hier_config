@@ -1,0 +1,29 @@
+//! Multi-device Layer 1, Layer 2, and Layer 3 network topology synthesis for
+//! `hier_config`.
+//!
+//! This crate assembles vendor-neutral device configurations
+//! ([`hier_config_ir::NeutralDeviceConfig`]), end-host definitions
+//! ([`HostEndpoint`]), and optional explicit physical wiring
+//! ([`Layer1Topology`]) into an immutable [`NetworkSnapshot`], then derives:
+//!
+//! 1. **Layer 1 (`layer1`)**: Active physical edges filtered by administrative
+//!    status (`enabled`) on both endpoints.
+//! 2. **Layer 2 (`layer2`)**: LAG/Port-Channel member collapse, access/trunk
+//!    802.1Q VLAN intersection, SVI (`Vlan<N>` / `irb.<N>`) attachment, and
+//!    connected broadcast domains.
+//! 3. **Layer 3 (`layer3`)**: IPv4/IPv6 subnet and RFC 3021 `/31` / RFC 6164
+//!    `/127` point-to-point adjacencies with strict VRF isolation and `/32` /
+//!    `/128` loopback exclusion, scoped by L1/L2 reachability when explicit L1
+//!    edges are supplied or inferred globally across shared subnets otherwise.
+
+#![forbid(unsafe_code)]
+
+pub mod layer1;
+pub mod layer2;
+pub mod layer3;
+pub mod snapshot;
+
+pub use layer1::{Layer1Edge, Layer1Topology};
+pub use layer2::{Layer2Edge, Layer2Node, Layer2Topology};
+pub use layer3::{Layer3Edge, Layer3Topology};
+pub use snapshot::{HostEndpoint, NetworkSnapshot, NodeInterface, SynthesizedTopology};

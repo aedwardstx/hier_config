@@ -1,0 +1,305 @@
+//! Immutable multi-device network snapshot and host endpoint definitions.
+
+use crate::layer1::Layer1Topology;
+use crate::layer2::Layer2Topology;
+use crate::layer3::Layer3Topology;
+use hier_config_ir::{
+    DEFAULT_VRF, IpAccessList, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix, NeutralDeviceConfig,
+    NeutralInterface,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_host_interface() -> String {
+    "eth0".to_string()
+}
+
+/// Canonical `(node, interface)` pair identifying a single endpoint in a
+/// network snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NodeInterface {
+    /// Device or host name in [`NetworkSnapshot`].
+    pub node: String,
+    /// Canonical interface name on `node`.
+    pub interface: String,
+}
+
+impl NodeInterface {
+    /// Creates a new [`NodeInterface`] endpoint identifier.
+    pub fn new(node: impl Into<String>, interface: impl Into<String>) -> Self {
+        Self {
+            node: node.into(),
+            interface: interface.into(),
+        }
+    }
+}
+
+impl fmt::Display for NodeInterface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}[{}]", self.node, self.interface)
+    }
+}
+
+/// End-host endpoint attached to the network snapshot (analogous to Batfish
+/// `hosts/*.json` definitions).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostEndpoint {
+    /// Unique host name in [`NetworkSnapshot`].
+    pub name: String,
+    /// Host network interface name (defaults to `eth0`).
+    #[serde(default = "default_host_interface")]
+    pub interface: String,
+    /// Configured IPv4 interface addresses with prefix lengths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv4_addresses: Vec<Ipv4Prefix>,
+    /// Configured IPv6 interface addresses with prefix lengths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv6_addresses: Vec<Ipv6Prefix>,
+    /// Optional default IPv4 gateway address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_ipv4: Option<Ipv4Addr>,
+    /// Optional default IPv6 gateway address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_ipv6: Option<Ipv6Addr>,
+    /// Optional VRF membership (`None` denotes [`DEFAULT_VRF`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
+    /// Administrative status (`true` = up, `false` = down).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional host-local inbound IPv4 firewall/iptables ACL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_ipv4_acl: Option<IpAccessList>,
+    /// Optional host-local outbound IPv4 firewall/iptables ACL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_ipv4_acl: Option<IpAccessList>,
+    /// Optional host-local inbound IPv6 firewall/iptables ACL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_ipv6_acl: Option<Ipv6AccessList>,
+    /// Optional host-local outbound IPv6 firewall/iptables ACL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_ipv6_acl: Option<Ipv6AccessList>,
+}
+
+impl HostEndpoint {
+    /// Creates an enabled [`HostEndpoint`] with the given name and interface.
+    pub fn new(name: impl Into<String>, interface: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            interface: interface.into(),
+            ipv4_addresses: Vec::new(),
+            ipv6_addresses: Vec::new(),
+            gateway_ipv4: None,
+            gateway_ipv6: None,
+            vrf: None,
+            enabled: true,
+            ingress_ipv4_acl: None,
+            egress_ipv4_acl: None,
+            ingress_ipv6_acl: None,
+            egress_ipv6_acl: None,
+        }
+    }
+
+    /// Appends an IPv4 address/prefix to this host interface.
+    #[must_use]
+    pub fn with_ipv4(mut self, prefix: Ipv4Prefix) -> Self {
+        self.ipv4_addresses.push(prefix);
+        self
+    }
+
+    /// Appends an IPv6 address/prefix to this host interface.
+    #[must_use]
+    pub fn with_ipv6(mut self, prefix: Ipv6Prefix) -> Self {
+        self.ipv6_addresses.push(prefix);
+        self
+    }
+
+    /// Sets the default IPv4 gateway for this host.
+    #[must_use]
+    pub const fn with_gateway_ipv4(mut self, gateway: Ipv4Addr) -> Self {
+        self.gateway_ipv4 = Some(gateway);
+        self
+    }
+
+    /// Sets the default IPv6 gateway for this host.
+    #[must_use]
+    pub const fn with_gateway_ipv6(mut self, gateway: Ipv6Addr) -> Self {
+        self.gateway_ipv6 = Some(gateway);
+        self
+    }
+
+    /// Sets the VRF for this host endpoint.
+    #[must_use]
+    pub fn with_vrf(mut self, vrf: impl Into<String>) -> Self {
+        self.vrf = Some(vrf.into());
+        self
+    }
+
+    /// Sets the administrative enabled status of this host endpoint.
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Returns the effective VRF name (falling back to [`DEFAULT_VRF`]).
+    pub fn effective_vrf(&self) -> &str {
+        self.vrf.as_deref().unwrap_or(DEFAULT_VRF)
+    }
+
+    /// Returns the [`NodeInterface`] identifying this host's interface.
+    pub fn node_interface(&self) -> NodeInterface {
+        NodeInterface::new(self.name.clone(), self.interface.clone())
+    }
+}
+
+/// Complete synthesized L1, L2, and L3 topologies for a [`NetworkSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SynthesizedTopology {
+    /// Active Layer 1 topology when explicit L1 wiring was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer1: Option<Layer1Topology>,
+    /// Derived Layer 2 switching, LAG, VLAN, and SVI broadcast-domain topology.
+    pub layer2: Layer2Topology,
+    /// Derived Layer 3 IPv4/IPv6 adjacency topology.
+    pub layer3: Layer3Topology,
+}
+
+/// Immutable collection of named device configurations, end-hosts, and
+/// optional explicit Layer 1 physical wiring.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkSnapshot {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    devices: BTreeMap<String, NeutralDeviceConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hosts: BTreeMap<String, HostEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layer1: Option<Layer1Topology>,
+}
+
+impl NetworkSnapshot {
+    /// Creates an empty [`NetworkSnapshot`].
+    pub const fn new() -> Self {
+        Self {
+            devices: BTreeMap::new(),
+            hosts: BTreeMap::new(),
+            layer1: None,
+        }
+    }
+
+    /// Inserts a named [`NeutralDeviceConfig`] into this snapshot.
+    #[must_use]
+    pub fn with_device(mut self, name: impl Into<String>, config: NeutralDeviceConfig) -> Self {
+        self.devices.insert(name.into(), config);
+        self
+    }
+
+    /// Inserts a [`HostEndpoint`] keyed by its [`HostEndpoint::name`].
+    #[must_use]
+    pub fn with_host(mut self, host: HostEndpoint) -> Self {
+        self.hosts.insert(host.name.clone(), host);
+        self
+    }
+
+    /// Attaches an explicit raw [`Layer1Topology`] to this snapshot.
+    #[must_use]
+    pub fn with_layer1(mut self, layer1: Layer1Topology) -> Self {
+        self.layer1 = Some(layer1);
+        self
+    }
+
+    /// Returns all device configurations keyed by canonical device name.
+    pub const fn devices(&self) -> &BTreeMap<String, NeutralDeviceConfig> {
+        &self.devices
+    }
+
+    /// Looks up a device configuration by name.
+    pub fn device(&self, name: &str) -> Option<&NeutralDeviceConfig> {
+        self.devices.get(name)
+    }
+
+    /// Returns all host endpoints keyed by host name.
+    pub const fn hosts(&self) -> &BTreeMap<String, HostEndpoint> {
+        &self.hosts
+    }
+
+    /// Looks up a host endpoint by name.
+    pub fn host(&self, name: &str) -> Option<&HostEndpoint> {
+        self.hosts.get(name)
+    }
+
+    /// Returns the raw (unfiltered) explicit Layer 1 topology, if supplied.
+    pub const fn raw_layer1(&self) -> Option<&Layer1Topology> {
+        self.layer1.as_ref()
+    }
+
+    /// Looks up a device's [`NeutralInterface`] by [`NodeInterface`].
+    pub fn interface(&self, endpoint: &NodeInterface) -> Option<&NeutralInterface> {
+        self.devices
+            .get(&endpoint.node)
+            .and_then(|device| device.model.interfaces.get(&endpoint.interface))
+    }
+
+    /// Returns `true` if `endpoint` exists on either a device or a host in this
+    /// snapshot and is administratively enabled.
+    pub fn is_interface_enabled(&self, endpoint: &NodeInterface) -> bool {
+        if let Some(iface) = self.interface(endpoint) {
+            return iface.enabled;
+        }
+        if let Some(host) = self.hosts.get(&endpoint.node) {
+            return host.enabled && host.interface == endpoint.interface;
+        }
+        false
+    }
+
+    /// Returns `true` if `vlan_id` is administratively active on `device_name`.
+    ///
+    /// A VLAN that is not explicitly declared in `NeutralConfig::vlans` is
+    /// treated as active unless explicitly configured with `active = false`.
+    pub fn is_vlan_active(&self, device_name: &str, vlan_id: u16) -> bool {
+        self.devices
+            .get(device_name)
+            .and_then(|device| device.model.vlans.get(&vlan_id))
+            .is_none_or(|vlan| vlan.active)
+    }
+
+    /// Synthesizes the active [`Layer1Topology`] by filtering raw Layer 1 edges
+    /// against administrative interface status on both endpoints.
+    pub fn synthesize_layer1(&self) -> Option<Layer1Topology> {
+        self.layer1.as_ref().map(|raw| raw.filter_active(self))
+    }
+
+    /// Synthesizes the [`Layer2Topology`] from this snapshot's active Layer 1
+    /// edges, LAG bundles, switchport VLAN memberships, and SVIs.
+    pub fn synthesize_layer2(&self) -> Layer2Topology {
+        let active_l1 = self.synthesize_layer1();
+        Layer2Topology::synthesize(self, active_l1.as_ref())
+    }
+
+    /// Synthesizes the [`Layer3Topology`] from this snapshot's Layer 2
+    /// reachability (when explicit L1 is supplied) or global subnet matching
+    /// (when L1 is absent).
+    pub fn synthesize_layer3(&self) -> Layer3Topology {
+        let active_l1 = self.synthesize_layer1();
+        let layer2 = Layer2Topology::synthesize(self, active_l1.as_ref());
+        Layer3Topology::synthesize(self, &layer2)
+    }
+
+    /// Synthesizes all three topology layers (L1, L2, L3) in one pass.
+    pub fn synthesize(&self) -> SynthesizedTopology {
+        let layer1 = self.synthesize_layer1();
+        let layer2 = Layer2Topology::synthesize(self, layer1.as_ref());
+        let layer3 = Layer3Topology::synthesize(self, &layer2);
+        SynthesizedTopology {
+            layer1,
+            layer2,
+            layer3,
+        }
+    }
+}

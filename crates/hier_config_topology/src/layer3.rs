@@ -1,0 +1,268 @@
+//! Layer 3 IPv4/IPv6 adjacency synthesis with RFC 3021 `/31` & RFC 6164 `/127`
+//! support, strict VRF isolation, `/32`/`/128` loopback exclusion, and optional
+//! L1/L2 broadcast-domain scoping.
+
+use crate::layer2::Layer2Topology;
+use crate::snapshot::{NetworkSnapshot, NodeInterface};
+use hier_config_ir::{DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, SwitchportMode};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+
+/// Directed Layer 3 adjacency between two IP-configured interfaces or hosts.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Layer3Edge {
+    /// Local interface or host endpoint.
+    pub node1: NodeInterface,
+    /// Remote peer interface or host endpoint.
+    pub node2: NodeInterface,
+    /// Local IP address participating in this adjacency.
+    pub ip1: IpAddr,
+    /// Remote peer IP address participating in this adjacency.
+    pub ip2: IpAddr,
+    /// Canonical shared subnet prefix (host bits cleared).
+    pub prefix: IpPrefix,
+    /// VRF shared by both endpoints.
+    pub vrf: String,
+}
+
+impl Layer3Edge {
+    /// Creates a new directed [`Layer3Edge`].
+    pub const fn new(
+        node1: NodeInterface,
+        node2: NodeInterface,
+        ip1: IpAddr,
+        ip2: IpAddr,
+        prefix: IpPrefix,
+        vrf: String,
+    ) -> Self {
+        Self {
+            node1,
+            node2,
+            ip1,
+            ip2,
+            prefix,
+            vrf,
+        }
+    }
+}
+
+/// Synthesized Layer 3 adjacency graph.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layer3Topology {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    edges: BTreeSet<Layer3Edge>,
+}
+
+impl Layer3Topology {
+    /// Creates an empty [`Layer3Topology`].
+    pub const fn new() -> Self {
+        Self {
+            edges: BTreeSet::new(),
+        }
+    }
+
+    /// Synthesizes Layer 3 adjacencies for `snapshot`.
+    ///
+    /// When `snapshot.raw_layer1()` is `Some(_)`, two interfaces peer only if
+    /// they share a Layer 2 broadcast domain in `layer2`. When no explicit L1
+    /// topology is supplied, peering falls back to global shared-subnet
+    /// matching across distinct nodes (matching Batfish's default L3 inference).
+    pub fn synthesize(snapshot: &NetworkSnapshot, layer2: &Layer2Topology) -> Self {
+        let scoped_by_l1 = snapshot.raw_layer1().is_some();
+        let buckets = collect_subnet_buckets(snapshot);
+        let mut edges = BTreeSet::new();
+
+        for ((vrf, canonical_prefix), endpoints) in buckets {
+            for (idx, a) in endpoints.iter().enumerate() {
+                for b in &endpoints[idx + 1..] {
+                    if !endpoints_can_peer(a, b, scoped_by_l1, layer2) {
+                        continue;
+                    }
+                    edges.insert(Layer3Edge::new(
+                        a.endpoint.clone(),
+                        b.endpoint.clone(),
+                        a.ip,
+                        b.ip,
+                        canonical_prefix,
+                        vrf.clone(),
+                    ));
+                    edges.insert(Layer3Edge::new(
+                        b.endpoint.clone(),
+                        a.endpoint.clone(),
+                        b.ip,
+                        a.ip,
+                        canonical_prefix,
+                        vrf.clone(),
+                    ));
+                }
+            }
+        }
+
+        Self { edges }
+    }
+
+    /// Returns all directed Layer 3 edges.
+    pub const fn edges(&self) -> &BTreeSet<Layer3Edge> {
+        &self.edges
+    }
+
+    /// Returns `true` if there are no Layer 3 edges.
+    pub fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+
+    /// Returns the number of directed Layer 3 edges.
+    pub fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Returns `true` if a directed Layer 3 adjacency exists from `node1` to `node2`.
+    pub fn contains_endpoints(&self, node1: &NodeInterface, node2: &NodeInterface) -> bool {
+        self.edges
+            .iter()
+            .any(|edge| &edge.node1 == node1 && &edge.node2 == node2)
+    }
+
+    /// Returns all outgoing Layer 3 edges originating from `endpoint`.
+    pub fn neighbors(&self, endpoint: &NodeInterface) -> Vec<&Layer3Edge> {
+        self.edges
+            .iter()
+            .filter(|edge| &edge.node1 == endpoint)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct L3Candidate {
+    endpoint: NodeInterface,
+    ip: IpAddr,
+}
+
+type SubnetKey = (String, IpPrefix);
+
+fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> BTreeMap<SubnetKey, Vec<L3Candidate>> {
+    let mut buckets: BTreeMap<SubnetKey, Vec<L3Candidate>> = BTreeMap::new();
+
+    for (device_name, device) in snapshot.devices() {
+        for iface in device.model.interfaces.values() {
+            if !iface.enabled || iface.bundle_id.is_some() {
+                continue;
+            }
+            if matches!(
+                iface.switchport_mode,
+                Some(SwitchportMode::Access | SwitchportMode::Trunk)
+            ) {
+                continue;
+            }
+
+            let endpoint = NodeInterface::new(device_name.clone(), iface.name.clone());
+            let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            insert_interface_prefixes(
+                &mut buckets,
+                &endpoint,
+                vrf,
+                &iface.ipv4_addresses,
+                &iface.ipv6_addresses,
+            );
+        }
+    }
+
+    for host in snapshot.hosts().values() {
+        if !host.enabled {
+            continue;
+        }
+        let endpoint = host.node_interface();
+        let vrf = host.effective_vrf();
+        insert_interface_prefixes(
+            &mut buckets,
+            &endpoint,
+            vrf,
+            &host.ipv4_addresses,
+            &host.ipv6_addresses,
+        );
+    }
+
+    buckets
+}
+
+fn insert_interface_prefixes(
+    buckets: &mut BTreeMap<SubnetKey, Vec<L3Candidate>>,
+    endpoint: &NodeInterface,
+    vrf: &str,
+    ipv4_addresses: &[Ipv4Prefix],
+    ipv6_addresses: &[Ipv6Prefix],
+) {
+    for &prefix in ipv4_addresses {
+        if is_valid_ipv4_peering_address(prefix) {
+            let key = (vrf.to_string(), IpPrefix::V4(prefix.canonical()));
+            buckets.entry(key).or_default().push(L3Candidate {
+                endpoint: endpoint.clone(),
+                ip: IpAddr::V4(prefix.addr()),
+            });
+        }
+    }
+
+    for &prefix in ipv6_addresses {
+        if is_valid_ipv6_peering_address(prefix) {
+            let key = (vrf.to_string(), IpPrefix::V6(prefix.canonical()));
+            buckets.entry(key).or_default().push(L3Candidate {
+                endpoint: endpoint.clone(),
+                ip: IpAddr::V6(prefix.addr()),
+            });
+        }
+    }
+}
+
+/// Returns `true` if `prefix` represents a valid IPv4 interface address that
+/// can participate in Layer 3 subnet peering.
+///
+/// - `/32` (loopback/host) and `/0` are excluded.
+/// - `/31` (RFC 3021 point-to-point) permits both addresses in the prefix.
+/// - `/1..=/30` broadcast subnets exclude the network and broadcast addresses.
+pub const fn is_valid_ipv4_peering_address(prefix: Ipv4Prefix) -> bool {
+    let len = prefix.prefix_len();
+    if len == 0 || len == 32 {
+        return false;
+    }
+    if len == 31 {
+        return true;
+    }
+    let addr = prefix.addr().to_bits();
+    let net = prefix.network().to_bits();
+    let bcast = prefix.broadcast().to_bits();
+    addr != net && addr != bcast
+}
+
+/// Returns `true` if `prefix` represents a valid IPv6 interface address that
+/// can participate in Layer 3 subnet peering.
+///
+/// - `/128` (loopback/host) and `/0` are excluded.
+/// - `/127` (RFC 6164 point-to-point) permits both addresses in the prefix.
+/// - `/1..=/126` subnets exclude the all-zeros subnet-router anycast address.
+pub const fn is_valid_ipv6_peering_address(prefix: Ipv6Prefix) -> bool {
+    let len = prefix.prefix_len();
+    if len == 0 || len == 128 {
+        return false;
+    }
+    if len == 127 {
+        return true;
+    }
+    prefix.addr().to_bits() != prefix.network().to_bits()
+}
+
+fn endpoints_can_peer(
+    a: &L3Candidate,
+    b: &L3Candidate,
+    scoped_by_l1: bool,
+    layer2: &Layer2Topology,
+) -> bool {
+    if a.endpoint == b.endpoint || a.ip == b.ip {
+        return false;
+    }
+    if scoped_by_l1 {
+        layer2.in_same_broadcast_domain(&a.endpoint, &b.endpoint)
+    } else {
+        a.endpoint.node != b.endpoint.node
+    }
+}
