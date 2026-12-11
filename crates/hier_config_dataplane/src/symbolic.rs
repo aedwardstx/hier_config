@@ -1,0 +1,788 @@
+//! Symbolic all-packets reachability and two-snapshot differential reachability
+//! built on [`BddArena`] and [`HeaderSpace`].
+//!
+//! Propagates exact header-space BDDs across the compiled [`Dataplane`] FIBs, ACLs,
+//! and Layer 3 topology, preserving 1-to-1 semantic equivalence with
+//! [`crate::traceroute::TracerouteEngine`] so every concrete [`Flow`] witness
+//! extracted via [`HeaderSpace::sat_flow`] reproduces the exact same
+//! [`FlowDisposition`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+
+use hier_config_ir::{DEFAULT_VRF, IpAccessList, Ipv6AccessList};
+use hier_config_topology::{Layer3Edge, NodeInterface};
+use rustc_hash::FxHashMap;
+
+use crate::Dataplane;
+use crate::acl::{CompiledAcl, compile_acl_to_bdds, compile_ipv6_acl_to_bdds};
+use crate::bdd::{BddArena, BddId, BddLimitError};
+use crate::fib::FibAction;
+use crate::header_space::{
+    Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
+};
+use crate::traceroute::{FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation};
+
+type VisitKey = (String, String, Option<String>);
+type AclCacheKey = (String, String, bool, bool);
+
+/// Symbolic reachability result partitioning the queried header space by [`FlowDisposition`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReachabilityResult {
+    disposition_bdds: BTreeMap<FlowDisposition, BddId>,
+}
+
+impl ReachabilityResult {
+    /// Returns the BDD of flows that have at least one path ending in `disposition`.
+    pub fn bdd_for(&self, disposition: FlowDisposition) -> BddId {
+        self.disposition_bdds
+            .get(&disposition)
+            .copied()
+            .unwrap_or(BddId::FALSE)
+    }
+
+    /// Returns all non-empty `(FlowDisposition, BddId)` entries.
+    pub const fn dispositions(&self) -> &BTreeMap<FlowDisposition, BddId> {
+        &self.disposition_bdds
+    }
+
+    /// Returns the union BDD of all flows achieving any disposition in `targets`.
+    ///
+    /// # Errors
+    /// Returns [`BddLimitError`] if BDD union exceeds `arena.max_nodes()`.
+    pub fn union_for(
+        &self,
+        arena: &mut BddArena,
+        targets: &[FlowDisposition],
+    ) -> Result<BddId, BddLimitError> {
+        let mut acc = BddId::FALSE;
+        for &disp in targets {
+            acc = arena.or(acc, self.bdd_for(disp))?;
+        }
+        Ok(acc)
+    }
+
+    /// Extracts one concrete [`Flow`] witness for `disposition`, if satisfiable.
+    pub fn witness_for(&self, arena: &BddArena, disposition: FlowDisposition) -> Option<Flow> {
+        let bdd = self.bdd_for(disposition);
+        HeaderSpace::sat_flow(arena, bdd)
+    }
+
+    /// Extracts one concrete [`Flow`] witness for every satisfiable disposition.
+    pub fn witnesses(&self, arena: &BddArena) -> BTreeMap<FlowDisposition, Flow> {
+        let mut out = BTreeMap::new();
+        for (&disp, &bdd) in &self.disposition_bdds {
+            if let Some(flow) = HeaderSpace::sat_flow(arena, bdd) {
+                out.insert(disp, flow);
+            }
+        }
+        out
+    }
+
+    fn record(
+        &mut self,
+        arena: &mut BddArena,
+        disposition: FlowDisposition,
+        flows: BddId,
+    ) -> Result<(), BddLimitError> {
+        if flows.is_false() {
+            return Ok(());
+        }
+        let prev = self.bdd_for(disposition);
+        let merged = arena.or(prev, flows)?;
+        if !merged.is_false() {
+            self.disposition_bdds.insert(disposition, merged);
+        }
+        Ok(())
+    }
+}
+
+/// Per-disposition gained/lost header-space BDDs between two snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispositionDiff {
+    /// Flows achieving this disposition in the candidate snapshot but not the reference snapshot.
+    pub gained: BddId,
+    /// Flows achieving this disposition in the reference snapshot but not the candidate snapshot.
+    pub lost: BddId,
+}
+
+impl DispositionDiff {
+    /// Returns `true` if both `gained` and `lost` are empty (`FALSE`).
+    pub const fn is_empty(self) -> bool {
+        self.gained.is_false() && self.lost.is_false()
+    }
+}
+
+/// Result of comparing symbolic reachability across a reference and a candidate [`Dataplane`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DifferentialReachabilityResult {
+    /// Flows reachable (matching `target_dispositions`) in candidate but not in reference.
+    pub increased_reachability: BddId,
+    /// Flows reachable (matching `target_dispositions`) in reference but not in candidate.
+    pub decreased_reachability: BddId,
+    /// Per-disposition gained/lost BDDs for every disposition that changed.
+    pub per_disposition_diffs: BTreeMap<FlowDisposition, DispositionDiff>,
+}
+
+impl DifferentialReachabilityResult {
+    /// Returns `true` if reachability changed for any target disposition or individual disposition.
+    pub fn has_differences(&self) -> bool {
+        !self.increased_reachability.is_false()
+            || !self.decreased_reachability.is_false()
+            || !self.per_disposition_diffs.is_empty()
+    }
+
+    /// Extracts a concrete [`Flow`] witness for newly reachable traffic, if any.
+    pub fn increased_witness(&self, arena: &BddArena) -> Option<Flow> {
+        HeaderSpace::sat_flow(arena, self.increased_reachability)
+    }
+
+    /// Extracts a concrete [`Flow`] witness for newly unreachable traffic, if any.
+    pub fn decreased_witness(&self, arena: &BddArena) -> Option<Flow> {
+        HeaderSpace::sat_flow(arena, self.decreased_reachability)
+    }
+}
+
+/// Symbolic all-packets reachability engine over a [`Dataplane`].
+#[derive(Debug, Clone, Copy)]
+pub struct SymbolicReachabilityEngine<'a> {
+    dataplane: &'a Dataplane,
+    max_hops: usize,
+}
+
+impl<'a> SymbolicReachabilityEngine<'a> {
+    /// Creates a new [`SymbolicReachabilityEngine`] using [`MAX_TRACEROUTE_HOPS`].
+    pub const fn new(dataplane: &'a Dataplane) -> Self {
+        Self {
+            dataplane,
+            max_hops: MAX_TRACEROUTE_HOPS,
+        }
+    }
+
+    /// Overrides the maximum hop cap per symbolic path.
+    #[must_use]
+    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
+        self.max_hops = max_hops;
+        self
+    }
+
+    /// Computes all-packets reachability from `start` restricted to `header_constraint`.
+    ///
+    /// # Errors
+    /// Returns [`BddLimitError`] if BDD allocation exceeds `arena.max_nodes()`.
+    pub fn reachability(
+        &self,
+        arena: &mut BddArena,
+        start: &StartLocation,
+        header_constraint: BddId,
+    ) -> Result<ReachabilityResult, BddLimitError> {
+        let mut result = ReachabilityResult::default();
+        if header_constraint.is_false() {
+            return Ok(result);
+        }
+
+        let Some((node, vrf, ingress_iface)) = self.resolve_start(start) else {
+            result.record(arena, FlowDisposition::InsufficientInfo, header_constraint)?;
+            return Ok(result);
+        };
+
+        let mut acl_cache: FxHashMap<AclCacheKey, CompiledAcl> = FxHashMap::default();
+        let mut visited = BTreeSet::new();
+        self.propagate(
+            arena,
+            &node,
+            &vrf,
+            ingress_iface.as_deref(),
+            header_constraint,
+            0,
+            &mut visited,
+            &mut acl_cache,
+            &mut result,
+        )?;
+        Ok(result)
+    }
+
+    /// Computes two-snapshot differential reachability between `reference` and `candidate`.
+    ///
+    /// Both snapshots are evaluated in the same `arena` so their header-space BDDs can be
+    /// subtracted directly.
+    ///
+    /// # Errors
+    /// Returns [`BddLimitError`] if BDD allocation exceeds `arena.max_nodes()`.
+    pub fn differential_reachability(
+        arena: &mut BddArena,
+        reference: &Dataplane,
+        candidate: &Dataplane,
+        start: &StartLocation,
+        header_constraint: BddId,
+        target_dispositions: &[FlowDisposition],
+    ) -> Result<DifferentialReachabilityResult, BddLimitError> {
+        let ref_res = SymbolicReachabilityEngine::new(reference).reachability(
+            arena,
+            start,
+            header_constraint,
+        )?;
+        let cand_res = SymbolicReachabilityEngine::new(candidate).reachability(
+            arena,
+            start,
+            header_constraint,
+        )?;
+
+        let ref_target = ref_res.union_for(arena, target_dispositions)?;
+        let cand_target = cand_res.union_for(arena, target_dispositions)?;
+        let increased_reachability = arena.diff(cand_target, ref_target)?;
+        let decreased_reachability = arena.diff(ref_target, cand_target)?;
+
+        let mut all_disps = BTreeSet::new();
+        for &d in ref_res.dispositions().keys() {
+            all_disps.insert(d);
+        }
+        for &d in cand_res.dispositions().keys() {
+            all_disps.insert(d);
+        }
+
+        let mut per_disposition_diffs = BTreeMap::new();
+        for disp in all_disps {
+            let ref_bdd = ref_res.bdd_for(disp);
+            let cand_bdd = cand_res.bdd_for(disp);
+            let diff = DispositionDiff {
+                gained: arena.diff(cand_bdd, ref_bdd)?,
+                lost: arena.diff(ref_bdd, cand_bdd)?,
+            };
+            if !diff.is_empty() {
+                per_disposition_diffs.insert(disp, diff);
+            }
+        }
+
+        Ok(DifferentialReachabilityResult {
+            increased_reachability,
+            decreased_reachability,
+            per_disposition_diffs,
+        })
+    }
+
+    fn resolve_start(&self, start: &StartLocation) -> Option<(String, String, Option<String>)> {
+        match start {
+            StartLocation::NodeVrf { node, vrf } => {
+                self.dataplane.vrf_fib(node, vrf)?;
+                Some((node.clone(), vrf.clone(), None))
+            }
+            StartLocation::Interface { node, interface } => {
+                let endpoint = NodeInterface::new(node.clone(), interface.clone());
+                if !self.dataplane.snapshot().is_interface_enabled(&endpoint) {
+                    return None;
+                }
+                let vrf = self.interface_vrf(node, interface)?;
+                Some((node.clone(), vrf, Some(interface.clone())))
+            }
+        }
+    }
+
+    fn interface_vrf(&self, node: &str, interface: &str) -> Option<String> {
+        if let Some(device) = self.dataplane.snapshot().device(node) {
+            let iface = device.model.interfaces.get(interface)?;
+            return Some(iface.vrf.as_deref().unwrap_or(DEFAULT_VRF).to_string());
+        }
+        if let Some(host) = self.dataplane.snapshot().host(node)
+            && host.interface == interface
+        {
+            return Some(host.effective_vrf().to_string());
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propagate(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        vrf: &str,
+        ingress_iface: Option<&str>,
+        flows: BddId,
+        depth: usize,
+        visited: &mut BTreeSet<VisitKey>,
+        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        if flows.is_false() {
+            return Ok(());
+        }
+
+        let key: VisitKey = (
+            node.to_string(),
+            vrf.to_string(),
+            ingress_iface.map(ToString::to_string),
+        );
+        if depth >= self.max_hops || visited.contains(&key) {
+            return result.record(arena, FlowDisposition::Loop, flows);
+        }
+
+        let after_ingress = if let Some(iface) = ingress_iface {
+            let (permitted, denied) =
+                self.apply_interface_acl(arena, node, iface, true, flows, acl_cache)?;
+            result.record(arena, FlowDisposition::DeniedIn, denied)?;
+            permitted
+        } else {
+            flows
+        };
+
+        if after_ingress.is_false() {
+            return Ok(());
+        }
+
+        visited.insert(key.clone());
+
+        let Some(fib) = self.dataplane.vrf_fib(node, vrf) else {
+            result.record(arena, FlowDisposition::NoRoute, after_ingress)?;
+            visited.remove(&key);
+            return Ok(());
+        };
+
+        let ipv4_only = HeaderSpace::encode_ipv4_only(arena)?;
+        let ipv6_only = HeaderSpace::encode_ipv6_only(arena)?;
+        let v4_flows = arena.and(after_ingress, ipv4_only)?;
+        let v6_flows = arena.and(after_ingress, ipv6_only)?;
+
+        if !v4_flows.is_false() {
+            self.route_ipv4_fib(
+                arena, node, fib, v4_flows, depth, visited, acl_cache, result,
+            )?;
+        }
+        if !v6_flows.is_false() {
+            self.route_ipv6_fib(
+                arena, node, fib, v6_flows, depth, visited, acl_cache, result,
+            )?;
+        }
+
+        visited.remove(&key);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_ipv4_fib(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        fib: &crate::fib::VrfFib,
+        mut remaining: BddId,
+        depth: usize,
+        visited: &mut BTreeSet<VisitKey>,
+        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        for (prefix, actions) in fib.ipv4_entries_most_specific_first() {
+            if remaining.is_false() {
+                break;
+            }
+            let Ok(hs_prefix) = HsIpv4Prefix::new(prefix.addr(), prefix.prefix_len()) else {
+                continue;
+            };
+            let prefix_bdd = HeaderSpace::encode_dst_ipv4_prefix(arena, hs_prefix)?;
+            let matched = arena.and(remaining, prefix_bdd)?;
+            if matched.is_false() {
+                continue;
+            }
+            remaining = arena.diff(remaining, prefix_bdd)?;
+            for action in actions {
+                self.execute_symbolic_action(
+                    arena, node, action, matched, false, depth, visited, acl_cache, result,
+                )?;
+            }
+        }
+        result.record(arena, FlowDisposition::NoRoute, remaining)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_ipv6_fib(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        fib: &crate::fib::VrfFib,
+        mut remaining: BddId,
+        depth: usize,
+        visited: &mut BTreeSet<VisitKey>,
+        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        for (prefix, actions) in fib.ipv6_entries_most_specific_first() {
+            if remaining.is_false() {
+                break;
+            }
+            let Ok(hs_prefix) = HsIpv6Prefix::new(prefix.addr(), prefix.prefix_len()) else {
+                continue;
+            };
+            let prefix_bdd = HeaderSpace::encode_dst_ipv6_prefix(arena, hs_prefix)?;
+            let matched = arena.and(remaining, prefix_bdd)?;
+            if matched.is_false() {
+                continue;
+            }
+            remaining = arena.diff(remaining, prefix_bdd)?;
+            for action in actions {
+                self.execute_symbolic_action(
+                    arena, node, action, matched, true, depth, visited, acl_cache, result,
+                )?;
+            }
+        }
+        result.record(arena, FlowDisposition::NoRoute, remaining)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_symbolic_action(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        action: &FibAction,
+        flows: BddId,
+        is_v6: bool,
+        depth: usize,
+        visited: &mut BTreeSet<VisitKey>,
+        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        match action {
+            FibAction::Accept => result.record(arena, FlowDisposition::Accepted, flows),
+            FibAction::DropNullRoute => result.record(arena, FlowDisposition::NullRouted, flows),
+            FibAction::NextVrf(next_vrf) => self.propagate(
+                arena,
+                node,
+                next_vrf,
+                None,
+                flows,
+                depth + 1,
+                visited,
+                acl_cache,
+                result,
+            ),
+            FibAction::DeliverToSubnet { iface } => self.symbolic_deliver_to_subnet(
+                arena, node, iface, flows, is_v6, depth, visited, acl_cache, result,
+            ),
+            FibAction::Forward {
+                egress_iface,
+                arp_ip,
+            } => self.symbolic_forward(
+                arena,
+                node,
+                egress_iface,
+                *arp_ip,
+                flows,
+                is_v6,
+                depth,
+                visited,
+                acl_cache,
+                result,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn symbolic_deliver_to_subnet(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        iface: &str,
+        flows: BddId,
+        is_v6: bool,
+        depth: usize,
+        visited: &mut BTreeSet<VisitKey>,
+        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        let (egress_ok, denied) =
+            self.apply_interface_acl(arena, node, iface, false, flows, acl_cache)?;
+        result.record(arena, FlowDisposition::DeniedOut, denied)?;
+        if egress_ok.is_false() {
+            return Ok(());
+        }
+
+        let endpoint = NodeInterface::new(node.to_string(), iface.to_string());
+        let peers: Vec<&Layer3Edge> = self
+            .dataplane
+            .topology()
+            .layer3
+            .neighbors(&endpoint)
+            .into_iter()
+            .filter(|edge| edge.ip2.is_ipv6() == is_v6)
+            .collect();
+
+        let mut any_peer_dst = BddId::FALSE;
+        for peer in &peers {
+            let peer_dst = encode_dst_host(arena, peer.ip2)?;
+            any_peer_dst = arena.or(any_peer_dst, peer_dst)?;
+            let to_peer = arena.and(egress_ok, peer_dst)?;
+            if !to_peer.is_false() {
+                let next_vrf = self
+                    .interface_vrf(&peer.node2.node, &peer.node2.interface)
+                    .unwrap_or_else(|| peer.vrf.clone());
+                self.propagate(
+                    arena,
+                    &peer.node2.node,
+                    &next_vrf,
+                    Some(&peer.node2.interface),
+                    to_peer,
+                    depth + 1,
+                    visited,
+                    acl_cache,
+                    result,
+                )?;
+            }
+        }
+
+        let delivered = arena.diff(egress_ok, any_peer_dst)?;
+        result.record(arena, FlowDisposition::DeliveredToSubnet, delivered)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn symbolic_forward(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        egress_iface: &str,
+        arp_ip: Option<IpAddr>,
+        flows: BddId,
+        is_v6: bool,
+        depth: usize,
+        visited: &mut BTreeSet<VisitKey>,
+        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        let (egress_ok, denied) =
+            self.apply_interface_acl(arena, node, egress_iface, false, flows, acl_cache)?;
+        result.record(arena, FlowDisposition::DeniedOut, denied)?;
+        if egress_ok.is_false() {
+            return Ok(());
+        }
+
+        let endpoint = NodeInterface::new(node.to_string(), egress_iface.to_string());
+        let peers: Vec<&Layer3Edge> = self
+            .dataplane
+            .topology()
+            .layer3
+            .neighbors(&endpoint)
+            .into_iter()
+            .filter(|edge| edge.ip2.is_ipv6() == is_v6)
+            .collect();
+
+        if let Some(target_ip) = arp_ip {
+            let matching: Vec<&Layer3Edge> = peers
+                .into_iter()
+                .filter(|edge| edge.ip2 == target_ip)
+                .collect();
+            if matching.is_empty() {
+                return result.record(arena, FlowDisposition::NeighborUnreachable, egress_ok);
+            }
+            for peer in matching {
+                let next_vrf = self
+                    .interface_vrf(&peer.node2.node, &peer.node2.interface)
+                    .unwrap_or_else(|| peer.vrf.clone());
+                self.propagate(
+                    arena,
+                    &peer.node2.node,
+                    &next_vrf,
+                    Some(&peer.node2.interface),
+                    egress_ok,
+                    depth + 1,
+                    visited,
+                    acl_cache,
+                    result,
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Interface-only static route: exact dst_ip peer matches first, remaining flows
+        // go to all peers (if any) or ExitsNetwork (if no peers exist).
+        let mut any_peer_dst = BddId::FALSE;
+        for peer in &peers {
+            let peer_dst = encode_dst_host(arena, peer.ip2)?;
+            any_peer_dst = arena.or(any_peer_dst, peer_dst)?;
+            let to_peer = arena.and(egress_ok, peer_dst)?;
+            if !to_peer.is_false() {
+                let next_vrf = self
+                    .interface_vrf(&peer.node2.node, &peer.node2.interface)
+                    .unwrap_or_else(|| peer.vrf.clone());
+                self.propagate(
+                    arena,
+                    &peer.node2.node,
+                    &next_vrf,
+                    Some(&peer.node2.interface),
+                    to_peer,
+                    depth + 1,
+                    visited,
+                    acl_cache,
+                    result,
+                )?;
+            }
+        }
+
+        let unmatched = arena.diff(egress_ok, any_peer_dst)?;
+        if unmatched.is_false() {
+            return Ok(());
+        }
+        if peers.is_empty() {
+            return result.record(arena, FlowDisposition::ExitsNetwork, unmatched);
+        }
+        for peer in peers {
+            let next_vrf = self
+                .interface_vrf(&peer.node2.node, &peer.node2.interface)
+                .unwrap_or_else(|| peer.vrf.clone());
+            self.propagate(
+                arena,
+                &peer.node2.node,
+                &next_vrf,
+                Some(&peer.node2.interface),
+                unmatched,
+                depth + 1,
+                visited,
+                acl_cache,
+                result,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_interface_acl(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        iface: &str,
+        ingress: bool,
+        flows: BddId,
+        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+    ) -> Result<(BddId, BddId), BddLimitError> {
+        let ipv4_only = HeaderSpace::encode_ipv4_only(arena)?;
+        let ipv6_only = HeaderSpace::encode_ipv6_only(arena)?;
+        let v4_in = arena.and(flows, ipv4_only)?;
+        let v6_in = arena.and(flows, ipv6_only)?;
+
+        let (v4_perm, v4_deny) = if v4_in.is_false() {
+            (BddId::FALSE, BddId::FALSE)
+        } else if let Some(compiled) =
+            self.compiled_ipv4_acl(arena, node, iface, ingress, acl_cache)?
+        {
+            (
+                arena.and(v4_in, compiled.permit_bdd)?,
+                arena.and(v4_in, compiled.deny_bdd)?,
+            )
+        } else {
+            (v4_in, BddId::FALSE)
+        };
+
+        let (v6_perm, v6_deny) = if v6_in.is_false() {
+            (BddId::FALSE, BddId::FALSE)
+        } else if let Some(compiled) =
+            self.compiled_ipv6_acl(arena, node, iface, ingress, acl_cache)?
+        {
+            (
+                arena.and(v6_in, compiled.permit_bdd)?,
+                arena.and(v6_in, compiled.deny_bdd)?,
+            )
+        } else {
+            (v6_in, BddId::FALSE)
+        };
+
+        let permitted = arena.or(v4_perm, v6_perm)?;
+        let denied = arena.or(v4_deny, v6_deny)?;
+        Ok((permitted, denied))
+    }
+
+    fn compiled_ipv4_acl(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        iface: &str,
+        ingress: bool,
+        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+    ) -> Result<Option<CompiledAcl>, BddLimitError> {
+        let key = (node.to_string(), iface.to_string(), ingress, false);
+        if let Some(cached) = acl_cache.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(acl) = self.lookup_ipv4_acl(node, iface, ingress) else {
+            return Ok(None);
+        };
+        let compiled = compile_acl_to_bdds(arena, acl)?;
+        acl_cache.insert(key, compiled.clone());
+        Ok(Some(compiled))
+    }
+
+    fn compiled_ipv6_acl(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        iface: &str,
+        ingress: bool,
+        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+    ) -> Result<Option<CompiledAcl>, BddLimitError> {
+        let key = (node.to_string(), iface.to_string(), ingress, true);
+        if let Some(cached) = acl_cache.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(acl) = self.lookup_ipv6_acl(node, iface, ingress) else {
+            return Ok(None);
+        };
+        let compiled = compile_ipv6_acl_to_bdds(arena, acl)?;
+        acl_cache.insert(key, compiled.clone());
+        Ok(Some(compiled))
+    }
+
+    fn lookup_ipv4_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&IpAccessList> {
+        if let Some(device) = self.dataplane.snapshot().device(node) {
+            let iface_cfg = device.model.interfaces.get(iface)?;
+            let name = if ingress {
+                iface_cfg.ingress_ipv4_acl.as_deref()?
+            } else {
+                iface_cfg.egress_ipv4_acl.as_deref()?
+            };
+            return device.model.ipv4_acls.get(name);
+        }
+        if let Some(host) = self.dataplane.snapshot().host(node)
+            && host.interface == iface
+        {
+            return if ingress {
+                host.ingress_ipv4_acl.as_ref()
+            } else {
+                host.egress_ipv4_acl.as_ref()
+            };
+        }
+        None
+    }
+
+    fn lookup_ipv6_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&Ipv6AccessList> {
+        if let Some(device) = self.dataplane.snapshot().device(node) {
+            let iface_cfg = device.model.interfaces.get(iface)?;
+            let name = if ingress {
+                iface_cfg.ingress_ipv6_acl.as_deref()?
+            } else {
+                iface_cfg.egress_ipv6_acl.as_deref()?
+            };
+            return device.model.ipv6_acls.get(name);
+        }
+        if let Some(host) = self.dataplane.snapshot().host(node)
+            && host.interface == iface
+        {
+            return if ingress {
+                host.ingress_ipv6_acl.as_ref()
+            } else {
+                host.egress_ipv6_acl.as_ref()
+            };
+        }
+        None
+    }
+}
+
+fn encode_dst_host(arena: &mut BddArena, ip: IpAddr) -> Result<BddId, BddLimitError> {
+    match ip {
+        IpAddr::V4(v4) => {
+            let Ok(prefix) = HsIpv4Prefix::new(v4, 32) else {
+                return Ok(BddId::FALSE);
+            };
+            HeaderSpace::encode_dst_ipv4_prefix(arena, prefix)
+        }
+        IpAddr::V6(v6) => {
+            let Ok(prefix) = HsIpv6Prefix::new(v6, 128) else {
+                return Ok(BddId::FALSE);
+            };
+            HeaderSpace::encode_dst_ipv6_prefix(arena, prefix)
+        }
+    }
+}

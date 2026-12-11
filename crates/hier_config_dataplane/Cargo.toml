@@ -97,7 +97,12 @@ negative_feature_names = "deny"
 redundant_feature_names = "deny"
 
 [dependencies]
+hier_config_core = { path = "../hier_config_core" }
+hier_config_ir = { path = "../hier_config_ir" }
+hier_config_topology = { path = "../hier_config_topology" }
 rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
 
 [dev-dependencies]
 proptest = "1.5"
