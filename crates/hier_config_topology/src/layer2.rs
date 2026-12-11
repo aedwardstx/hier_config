@@ -229,13 +229,58 @@ fn port_framing(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> Option<
     interface_framing(snapshot, &endpoint.node, iface)
 }
 
+fn parse_dot1q_subinterface(iface: &NeutralInterface) -> Option<(&str, u16)> {
+    if !matches!(iface.switchport_mode, None | Some(SwitchportMode::Routed)) {
+        return None;
+    }
+    if parse_svi_vlan(&iface.name).is_some() {
+        return None;
+    }
+    let vlan = iface.native_vlan?;
+    let (parent, unit) = iface.name.rsplit_once('.')?;
+    if parent.is_empty() || unit.is_empty() || !unit.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((parent, vlan))
+}
+
+fn dot1q_subinterface_vlans(
+    snapshot: &NetworkSnapshot,
+    device_name: &str,
+    parent_name: &str,
+) -> BTreeSet<u16> {
+    let Some(device) = snapshot.device(device_name) else {
+        return BTreeSet::new();
+    };
+    device
+        .model
+        .interfaces
+        .values()
+        .filter(|child| child.enabled && child.bundle_id.is_none())
+        .filter_map(|child| {
+            let (parent, vlan) = parse_dot1q_subinterface(child)?;
+            (parent.eq_ignore_ascii_case(parent_name) && snapshot.is_vlan_active(device_name, vlan))
+                .then_some(vlan)
+        })
+        .collect()
+}
+
 fn interface_framing(
     snapshot: &NetworkSnapshot,
     device_name: &str,
     iface: &NeutralInterface,
 ) -> Option<PortFraming> {
     match iface.switchport_mode {
-        None | Some(SwitchportMode::Routed) => Some(PortFraming::Untagged),
+        None | Some(SwitchportMode::Routed) => {
+            let tagged_vlans = dot1q_subinterface_vlans(snapshot, device_name, &iface.name);
+            if !tagged_vlans.is_empty() {
+                return Some(PortFraming::Trunk {
+                    native_vlan: None,
+                    tagged_vlans,
+                });
+            }
+            Some(PortFraming::Untagged)
+        }
         Some(SwitchportMode::Access) => {
             let vlan = iface.access_vlan.unwrap_or(1);
             snapshot
@@ -294,6 +339,16 @@ fn register_intra_device_vlans(snapshot: &NetworkSnapshot, uf: &mut UnionFind) {
                         Layer2Node::new(device_name.clone(), iface.name.clone(), Some(svi_vlan));
                     uf.ensure(node.clone());
                     vlan_members.entry(svi_vlan).or_default().push(node);
+                }
+                continue;
+            }
+
+            if let Some((_parent, sub_vlan)) = parse_dot1q_subinterface(iface) {
+                if snapshot.is_vlan_active(device_name, sub_vlan) {
+                    let node =
+                        Layer2Node::new(device_name.clone(), iface.name.clone(), Some(sub_vlan));
+                    uf.ensure(node.clone());
+                    vlan_members.entry(sub_vlan).or_default().push(node);
                 }
                 continue;
             }

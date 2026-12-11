@@ -1,0 +1,1886 @@
+//! Declarative Batfish ref-test runner (`questions/*.json` + `.ref` and
+//! canonical JSON spec bundles) and deterministic [`ParityReport`] scoreboard.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fmt;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+
+use hier_config_dataplane::{
+    Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
+    PortRange as HsPortRange, RouteProtocol, StartLocation, TcpFlags,
+};
+use hier_config_ir::{DEFAULT_VRF, IpPrefix as IrIpPrefix};
+use hier_config_questions::{
+    AnswerRow, AnswerTable, AnswerValue, EdgeType, EdgesQuestion, FilterLineReachabilityQuestion,
+    HeaderConstraint, IpVersion, QuestionError, ReachabilityQuestion, RoutesQuestion,
+    TestFiltersQuestion, TracerouteQuestion, UndefinedReferencesQuestion, UnusedStructuresQuestion,
+    disposition_name,
+};
+use hier_config_topology::NetworkSnapshot;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::loader::{BatfishSnapshotLoader, LoadedSnapshot, SnapshotLoadConfig, SnapshotLoadError};
+
+/// Outcome classification for a single Batfish compatibility test case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseStatus {
+    /// Question executed and matched all expected reference assertions.
+    Passed,
+    /// Question executed but diverged from expected reference assertions or failed unexpectedly.
+    Failed,
+    /// Question class or feature is not yet modeled in this milestone.
+    SkippedUnmodeled,
+}
+
+/// Execution outcome for a single Batfish ref-test or canonical spec case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseResult {
+    /// Deterministic identifier for this test case (e.g. `testrig/question_stem`).
+    pub case_id: String,
+    /// Relative testrig name, if associated with a testrig directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testrig: Option<String>,
+    /// Canonical question kind (e.g. `traceroute`, `reachability`, `routes`, `edges`).
+    pub question_kind: String,
+    /// Classification of the execution result.
+    pub status: CaseStatus,
+    /// Optional diagnostic detail for failures or skip reasons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Aggregated pass/fail/skip counts for a suite, testrig, or question kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParitySummary {
+    /// Total cases evaluated.
+    pub total: usize,
+    /// Cases classified as [`CaseStatus::Passed`].
+    pub passed: usize,
+    /// Cases classified as [`CaseStatus::Failed`].
+    pub failed: usize,
+    /// Cases classified as [`CaseStatus::SkippedUnmodeled`].
+    pub skipped_unmodeled: usize,
+}
+
+impl ParitySummary {
+    const fn record(&mut self, status: CaseStatus) {
+        self.total += 1;
+        match status {
+            CaseStatus::Passed => self.passed += 1,
+            CaseStatus::Failed => self.failed += 1,
+            CaseStatus::SkippedUnmodeled => self.skipped_unmodeled += 1,
+        }
+    }
+}
+
+/// Deterministic JSON scoreboard emitted by [`BatfishRefTestRunner`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParityReport {
+    /// Overall counts across all executed cases.
+    pub summary: ParitySummary,
+    /// Counts grouped by testrig name (deterministically ordered).
+    pub by_testrig: BTreeMap<String, ParitySummary>,
+    /// Counts grouped by canonical question kind (deterministically ordered).
+    pub by_question: BTreeMap<String, ParitySummary>,
+    /// Canonically sorted per-case results.
+    pub cases: Vec<CaseResult>,
+}
+
+impl ParityReport {
+    /// Builds a deterministic [`ParityReport`] from an unordered list of [`CaseResult`]s.
+    pub fn from_cases(mut cases: Vec<CaseResult>) -> Self {
+        cases.sort_by(|a, b| a.case_id.cmp(&b.case_id));
+        let mut summary = ParitySummary::default();
+        let mut by_testrig: BTreeMap<String, ParitySummary> = BTreeMap::new();
+        let mut by_question: BTreeMap<String, ParitySummary> = BTreeMap::new();
+
+        for case in &cases {
+            summary.record(case.status);
+            let testrig_key = case
+                .testrig
+                .clone()
+                .unwrap_or_else(|| "standalone".to_string());
+            by_testrig
+                .entry(testrig_key)
+                .or_default()
+                .record(case.status);
+            by_question
+                .entry(case.question_kind.clone())
+                .or_default()
+                .record(case.status);
+        }
+
+        Self {
+            summary,
+            by_testrig,
+            by_question,
+            cases,
+        }
+    }
+
+    /// Returns `true` when zero cases failed.
+    pub const fn is_clean(&self) -> bool {
+        self.summary.failed == 0
+    }
+
+    /// Serializes this [`ParityReport`] to deterministic pretty-printed JSON.
+    ///
+    /// # Errors
+    /// Returns [`serde_json::Error`] if serialization fails.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
+/// Single assertion extracted from a curated `JUnit` or `pybatfish` spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecAssertion {
+    /// Assertion category (e.g. `flow_disposition`, `line_action`).
+    pub kind: String,
+    /// Expected assertion value.
+    pub value: String,
+}
+
+/// Canonical Batfish test specification produced by `scripts/extract_batfish_specs.py`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalSpec {
+    /// Unique deterministic spec identifier.
+    pub spec_id: String,
+    /// Source format (`declarative_ref`, `junit`, or `pybatfish`).
+    pub source_kind: String,
+    /// Relative source file path.
+    pub source_path: String,
+    /// Relative testrig directory name, if present.
+    #[serde(default)]
+    pub testrig: Option<String>,
+    /// Canonical question kind (e.g. `edges`, `routes`, `traceroute`, `unsupported`).
+    pub question_kind: String,
+    /// Raw Batfish question class or method name.
+    pub raw_question_class: String,
+    /// Human-readable description.
+    #[serde(default)]
+    pub description: String,
+    /// Whether the question is differential.
+    #[serde(default)]
+    pub differential: bool,
+    /// Normalized question parameters.
+    #[serde(default)]
+    pub parameters: Map<String, Value>,
+    /// Expected Batfish reference table rows.
+    #[serde(default)]
+    pub expected_rows: Vec<Map<String, Value>>,
+    /// Optional extracted assertions.
+    #[serde(default)]
+    pub assertions: Vec<SpecAssertion>,
+}
+
+/// Top-level JSON bundle emitted by `scripts/extract_batfish_specs.py`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalSpecBundle {
+    /// Bundle schema version.
+    pub schema_version: u32,
+    /// Total spec count.
+    #[serde(default)]
+    pub spec_count: usize,
+    /// Count of specs mapping to supported question kinds.
+    #[serde(default)]
+    pub supported_count: usize,
+    /// Count of specs mapping to unsupported question kinds.
+    #[serde(default)]
+    pub unsupported_count: usize,
+    /// Canonical test specs.
+    #[serde(default)]
+    pub specs: Vec<CanonicalSpec>,
+}
+
+/// Errors returned by [`BatfishRefTestRunner`] when testrig discovery or file I/O fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefTestError {
+    /// Snapshot loading failed.
+    Snapshot(SnapshotLoadError),
+    /// Filesystem I/O error.
+    Io {
+        /// Offending path.
+        path: PathBuf,
+        /// Error message.
+        message: String,
+    },
+    /// JSON parsing error.
+    Json {
+        /// Offending file path.
+        path: PathBuf,
+        /// Error message.
+        message: String,
+    },
+    /// Invalid testrigs root directory.
+    InvalidRoot {
+        /// Root path.
+        path: PathBuf,
+        /// Reason string.
+        reason: String,
+    },
+    /// Underlying question engine error.
+    Question(QuestionError),
+}
+
+impl fmt::Display for RefTestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Snapshot(err) => write!(f, "snapshot load error: {err}"),
+            Self::Io { path, message } => {
+                write!(f, "I/O error accessing '{}': {message}", path.display())
+            }
+            Self::Json { path, message } => {
+                write!(f, "JSON parse error in '{}': {message}", path.display())
+            }
+            Self::InvalidRoot { path, reason } => {
+                write!(f, "invalid testrigs root '{}': {reason}", path.display())
+            }
+            Self::Question(err) => write!(f, "question execution error: {err}"),
+        }
+    }
+}
+
+impl Error for RefTestError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Snapshot(err) => Some(err),
+            Self::Question(err) => Some(err),
+            Self::Io { .. } | Self::Json { .. } | Self::InvalidRoot { .. } => None,
+        }
+    }
+}
+
+impl From<SnapshotLoadError> for RefTestError {
+    fn from(value: SnapshotLoadError) -> Self {
+        Self::Snapshot(value)
+    }
+}
+
+impl From<QuestionError> for RefTestError {
+    fn from(value: QuestionError) -> Self {
+        Self::Question(value)
+    }
+}
+
+/// Executes declarative Batfish `questions/*.json` + `.ref` files and canonical
+/// JSON spec bundles against `hier_config_questions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatfishRefTestRunner {
+    loader: BatfishSnapshotLoader,
+}
+
+impl BatfishRefTestRunner {
+    /// Creates a [`BatfishRefTestRunner`] with default snapshot loader limits.
+    pub const fn new() -> Self {
+        Self {
+            loader: BatfishSnapshotLoader::new(),
+        }
+    }
+
+    /// Creates a [`BatfishRefTestRunner`] using custom [`SnapshotLoadConfig`] limits.
+    pub const fn with_load_config(config: SnapshotLoadConfig) -> Self {
+        Self {
+            loader: BatfishSnapshotLoader::with_config(config),
+        }
+    }
+
+    /// Returns the underlying [`BatfishSnapshotLoader`].
+    pub const fn loader(&self) -> BatfishSnapshotLoader {
+        self.loader
+    }
+
+    /// Executes all `questions/*.json` (+ sibling `.ref`) cases inside a single testrig directory.
+    ///
+    /// # Errors
+    /// Returns [`RefTestError`] if the testrig snapshot or question files cannot be loaded.
+    pub fn run_testrig(&self, testrig_dir: &Path) -> Result<ParityReport, RefTestError> {
+        let testrig_name = testrig_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("testrig")
+            .to_string();
+        let cases = self.run_testrig_cases(testrig_dir, &testrig_name)?;
+        Ok(ParityReport::from_cases(cases))
+    }
+
+    /// Discovers and executes all Batfish testrigs under `testrigs_root`.
+    ///
+    /// # Errors
+    /// Returns [`RefTestError`] if `testrigs_root` is invalid or any testrig fails to load.
+    pub fn run_testrigs_root(&self, testrigs_root: &Path) -> Result<ParityReport, RefTestError> {
+        let canonical_root =
+            fs::canonicalize(testrigs_root).map_err(|err| RefTestError::InvalidRoot {
+                path: testrigs_root.to_path_buf(),
+                reason: err.to_string(),
+            })?;
+        if !canonical_root.is_dir() {
+            return Err(RefTestError::InvalidRoot {
+                path: canonical_root,
+                reason: "testrigs root is not a directory".to_string(),
+            });
+        }
+
+        let testrig_dirs = discover_testrigs(&canonical_root)?;
+        let mut all_cases = Vec::new();
+        for dir in testrig_dirs {
+            let rel_name = dir
+                .strip_prefix(&canonical_root)
+                .unwrap_or(&dir)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let cases = self.run_testrig_cases(&dir, &rel_name)?;
+            all_cases.extend(cases);
+        }
+
+        Ok(ParityReport::from_cases(all_cases))
+    }
+
+    /// Loads a canonical JSON spec bundle produced by `scripts/extract_batfish_specs.py`
+    /// and executes every spec against testrigs under `testrigs_root`.
+    ///
+    /// # Errors
+    /// Returns [`RefTestError`] if `bundle_path` cannot be read or parsed, or if
+    /// `testrigs_root` is invalid.
+    pub fn run_spec_bundle(
+        &self,
+        bundle_path: &Path,
+        testrigs_root: &Path,
+    ) -> Result<ParityReport, RefTestError> {
+        let raw = fs::read_to_string(bundle_path).map_err(|err| RefTestError::Io {
+            path: bundle_path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        let bundle: CanonicalSpecBundle =
+            serde_json::from_str(&raw).map_err(|err| RefTestError::Json {
+                path: bundle_path.to_path_buf(),
+                message: err.to_string(),
+            })?;
+        self.run_spec_bundle_parsed(&bundle, testrigs_root)
+    }
+
+    /// Executes an already-parsed [`CanonicalSpecBundle`] against testrigs under `testrigs_root`.
+    ///
+    /// # Errors
+    /// Returns [`RefTestError`] if `testrigs_root` is invalid or a referenced testrig
+    /// cannot be loaded.
+    pub fn run_spec_bundle_parsed(
+        &self,
+        bundle: &CanonicalSpecBundle,
+        testrigs_root: &Path,
+    ) -> Result<ParityReport, RefTestError> {
+        let canonical_root =
+            fs::canonicalize(testrigs_root).map_err(|err| RefTestError::InvalidRoot {
+                path: testrigs_root.to_path_buf(),
+                reason: err.to_string(),
+            })?;
+
+        let mut cache: BTreeMap<String, (LoadedSnapshot, Dataplane)> = BTreeMap::new();
+        let mut cases = Vec::with_capacity(bundle.specs.len());
+
+        for spec in &bundle.specs {
+            let Some(testrig_rel) = spec.testrig.as_deref() else {
+                cases.push(CaseResult {
+                    case_id: spec.spec_id.clone(),
+                    testrig: None,
+                    question_kind: spec.question_kind.clone(),
+                    status: CaseStatus::SkippedUnmodeled,
+                    detail: Some("spec has no associated testrig directory".to_string()),
+                });
+                continue;
+            };
+
+            if !cache.contains_key(testrig_rel) {
+                let confined_dir = self
+                    .loader
+                    .confine_path(&canonical_root, Path::new(testrig_rel))?;
+                let loaded = self.loader.load(&confined_dir)?;
+                let dataplane = Dataplane::from_snapshot(&loaded.snapshot);
+                cache.insert(testrig_rel.to_string(), (loaded, dataplane));
+            }
+
+            if let Some((loaded, dataplane)) = cache.get(testrig_rel) {
+                let result = execute_case(
+                    &spec.spec_id,
+                    Some(testrig_rel.to_string()),
+                    &spec.question_kind,
+                    spec.differential,
+                    &spec.parameters,
+                    &spec.expected_rows,
+                    &loaded.snapshot,
+                    dataplane,
+                );
+                cases.push(result);
+            }
+        }
+
+        Ok(ParityReport::from_cases(cases))
+    }
+
+    fn run_testrig_cases(
+        &self,
+        testrig_dir: &Path,
+        testrig_name: &str,
+    ) -> Result<Vec<CaseResult>, RefTestError> {
+        let loaded = self.loader.load(testrig_dir)?;
+        let dataplane = Dataplane::from_snapshot(&loaded.snapshot);
+        let questions_dir = loaded.root.join("questions");
+        if !questions_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let confined_qdir = self.loader.confine_path(&loaded.root, &questions_dir)?;
+
+        let mut question_files = Vec::new();
+        let read_dir = fs::read_dir(&confined_qdir).map_err(|err| RefTestError::Io {
+            path: confined_qdir.clone(),
+            message: err.to_string(),
+        })?;
+        for entry in read_dir {
+            let entry = entry.map_err(|err| RefTestError::Io {
+                path: confined_qdir.clone(),
+                message: err.to_string(),
+            })?;
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                question_files.push(path);
+            }
+        }
+        question_files.sort();
+
+        let mut cases = Vec::with_capacity(question_files.len());
+        for q_path in question_files {
+            let confined_q = self.loader.confine_path(&loaded.root, &q_path)?;
+            let raw_q = fs::read_to_string(&confined_q).map_err(|err| RefTestError::Io {
+                path: confined_q.clone(),
+                message: err.to_string(),
+            })?;
+            let q_value: Value =
+                serde_json::from_str(&raw_q).map_err(|err| RefTestError::Json {
+                    path: confined_q.clone(),
+                    message: err.to_string(),
+                })?;
+            let Some(q_obj) = q_value.as_object() else {
+                return Err(RefTestError::Json {
+                    path: confined_q,
+                    message: "expected top-level JSON object in question file".to_string(),
+                });
+            };
+
+            let raw_class = q_obj
+                .get("class")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let question_kind = map_question_class(raw_class);
+            let differential = q_obj
+                .get("differential")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let ref_path = confined_q.with_extension("ref");
+            let expected_rows = if ref_path.is_file() {
+                let confined_ref = self.loader.confine_path(&loaded.root, &ref_path)?;
+                load_ref_rows(&confined_ref)?
+            } else {
+                Vec::new()
+            };
+
+            let stem = confined_q
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("question");
+            let case_id = format!("{testrig_name}/{stem}");
+
+            cases.push(execute_case(
+                &case_id,
+                Some(testrig_name.to_string()),
+                question_kind,
+                differential,
+                q_obj,
+                &expected_rows,
+                &loaded.snapshot,
+                &dataplane,
+            ));
+        }
+
+        Ok(cases)
+    }
+}
+
+fn discover_testrigs(canonical_root: &Path) -> Result<Vec<PathBuf>, RefTestError> {
+    let mut found = Vec::new();
+    let mut stack = vec![canonical_root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let configs = dir.join("configs");
+        let questions = dir.join("questions");
+        if configs.is_dir() && questions.is_dir() {
+            found.push(dir);
+            continue;
+        }
+        let read_dir = fs::read_dir(&dir).map_err(|err| RefTestError::Io {
+            path: dir.clone(),
+            message: err.to_string(),
+        })?;
+        for entry in read_dir {
+            let entry = entry.map_err(|err| RefTestError::Io {
+                path: dir.clone(),
+                message: err.to_string(),
+            })?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+
+    found.sort();
+    Ok(found)
+}
+
+fn load_ref_rows(ref_path: &Path) -> Result<Vec<Map<String, Value>>, RefTestError> {
+    let raw = fs::read_to_string(ref_path).map_err(|err| RefTestError::Io {
+        path: ref_path.to_path_buf(),
+        message: err.to_string(),
+    })?;
+    let payload: Value = serde_json::from_str(&raw).map_err(|err| RefTestError::Json {
+        path: ref_path.to_path_buf(),
+        message: err.to_string(),
+    })?;
+    let mut rows = Vec::new();
+    if let Some(elements) = payload.get("answerElements").and_then(Value::as_array) {
+        for element in elements {
+            if let Some(raw_rows) = element.get("rows").and_then(Value::as_array) {
+                for row in raw_rows {
+                    if let Some(obj) = row.as_object() {
+                        rows.push(obj.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn map_question_class(raw_class: &str) -> &'static str {
+    match raw_class {
+        "org.batfish.question.edges.EdgesQuestion" | "EdgesQuestion" | "edges" => "edges",
+        "org.batfish.question.routes.RoutesQuestion" | "RoutesQuestion" | "routes" => "routes",
+        "org.batfish.question.traceroute.TracerouteQuestion"
+        | "TracerouteQuestion"
+        | "traceroute" => "traceroute",
+        "org.batfish.question.reachability.ReachabilityQuestion"
+        | "ReachabilityQuestion"
+        | "reachability" => "reachability",
+        "org.batfish.question.testfilters.TestFiltersQuestion"
+        | "TestFiltersQuestion"
+        | "testFilters"
+        | "test_filters" => "test_filters",
+        "org.batfish.question.filterlinereachability.FilterLineReachabilityQuestion"
+        | "FilterLineReachabilityQuestion"
+        | "filterLineReachability"
+        | "filter_line_reachability" => "filter_line_reachability",
+        "org.batfish.question.undefinedreferences.UndefinedReferencesQuestion"
+        | "UndefinedReferencesQuestion"
+        | "undefinedReferences"
+        | "undefined_references" => "undefined_references",
+        "org.batfish.question.unusedstructures.UnusedStructuresQuestion"
+        | "UnusedStructuresQuestion"
+        | "unusedStructures"
+        | "unused_structures" => "unused_structures",
+        "org.batfish.question.differentialreachability.DifferentialReachabilityQuestion"
+        | "DifferentialReachabilityQuestion"
+        | "differentialReachability"
+        | "differential_reachability" => "differential_reachability",
+        "org.batfish.question.bgpsessioncompatibility.BgpSessionCompatibilityQuestion"
+        | "BgpSessionCompatibilityQuestion"
+        | "bgpSessionCompatibility"
+        | "bgp_session_compatibility" => "bgp_session_compatibility",
+        _ => "unsupported",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_case(
+    case_id: &str,
+    testrig: Option<String>,
+    question_kind: &str,
+    differential: bool,
+    params: &Map<String, Value>,
+    expected_rows: &[Map<String, Value>],
+    snapshot: &NetworkSnapshot,
+    dataplane: &Dataplane,
+) -> CaseResult {
+    if differential || question_kind == "differential_reachability" {
+        return skipped_case(
+            case_id,
+            testrig,
+            question_kind,
+            "differential questions require two snapshots",
+        );
+    }
+
+    let outcome = match question_kind {
+        "edges" => run_edges_case(params, expected_rows, dataplane),
+        "routes" => run_routes_case(params, expected_rows, dataplane),
+        "traceroute" => run_traceroute_case(params, expected_rows, snapshot, dataplane),
+        "reachability" => run_reachability_case(params, expected_rows, snapshot, dataplane),
+        "test_filters" => run_test_filters_case(params, expected_rows, snapshot),
+        "filter_line_reachability" => {
+            run_filter_line_reachability_case(params, expected_rows, snapshot)
+        }
+        "undefined_references" => run_undefined_references_case(params, expected_rows, snapshot),
+        "unused_structures" => run_unused_structures_case(params, expected_rows, snapshot),
+        _ => {
+            return skipped_case(
+                case_id,
+                testrig,
+                question_kind,
+                &format!("question kind '{question_kind}' is not yet modeled"),
+            );
+        }
+    };
+
+    match outcome {
+        Ok(()) => CaseResult {
+            case_id: case_id.to_string(),
+            testrig,
+            question_kind: question_kind.to_string(),
+            status: CaseStatus::Passed,
+            detail: None,
+        },
+        Err(reason) => CaseResult {
+            case_id: case_id.to_string(),
+            testrig,
+            question_kind: question_kind.to_string(),
+            status: CaseStatus::Failed,
+            detail: Some(reason),
+        },
+    }
+}
+
+fn skipped_case(
+    case_id: &str,
+    testrig: Option<String>,
+    question_kind: &str,
+    reason: &str,
+) -> CaseResult {
+    CaseResult {
+        case_id: case_id.to_string(),
+        testrig,
+        question_kind: question_kind.to_string(),
+        status: CaseStatus::SkippedUnmodeled,
+        detail: Some(reason.to_string()),
+    }
+}
+
+// ============================================================================
+// Per-question translators and .ref comparators
+// ============================================================================
+
+fn run_edges_case(
+    params: &Map<String, Value>,
+    expected_rows: &[Map<String, Value>],
+    dataplane: &Dataplane,
+) -> Result<(), String> {
+    let edge_type = match params
+        .get("edgeType")
+        .and_then(Value::as_str)
+        .unwrap_or("LAYER3")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "LAYER1" => EdgeType::Layer1,
+        "LAYER2" => EdgeType::Layer2,
+        "LAYER3" => EdgeType::Layer3,
+        other => return Err(format!("unsupported edgeType '{other}'")),
+    };
+
+    let nodes = parse_filter_list(params.get("nodes"));
+    let table = EdgesQuestion::new(edge_type)
+        .with_nodes(nodes)
+        .execute_dataplane(dataplane);
+
+    if expected_rows.is_empty() {
+        return Ok(());
+    }
+
+    if edge_type != EdgeType::Layer3 {
+        if table.len() != expected_rows.len() {
+            return Err(format!(
+                "expected {} edges, got {}",
+                expected_rows.len(),
+                table.len()
+            ));
+        }
+        return Ok(());
+    }
+
+    compare_layer3_edges(&table, expected_rows)
+}
+
+fn compare_layer3_edges(
+    table: &AnswerTable,
+    expected_rows: &[Map<String, Value>],
+) -> Result<(), String> {
+    let mut expected_edges: BTreeSet<(String, String, String, String, String, String)> =
+        BTreeSet::new();
+    let mut expected_has_v6 = false;
+
+    for row in expected_rows {
+        let (n1, i1) = extract_interface_pair(row.get("Interface"))
+            .ok_or_else(|| "missing Interface in expected edges row".to_string())?;
+        let (n2, i2) = extract_interface_pair(row.get("Remote_Interface"))
+            .ok_or_else(|| "missing Remote_Interface in expected edges row".to_string())?;
+        let ips1 = extract_string_array(row.get("IPs"));
+        let ips2 = extract_string_array(row.get("Remote_IPs"));
+
+        for ip1 in &ips1 {
+            if ip1.contains(':') {
+                expected_has_v6 = true;
+            }
+            for ip2 in &ips2 {
+                if ip2.contains(':') {
+                    expected_has_v6 = true;
+                }
+                expected_edges.insert((
+                    n1.clone(),
+                    i1.to_ascii_lowercase(),
+                    ip1.clone(),
+                    n2.clone(),
+                    i2.to_ascii_lowercase(),
+                    ip2.clone(),
+                ));
+            }
+        }
+    }
+
+    let mut actual_edges: BTreeSet<(String, String, String, String, String, String)> =
+        BTreeSet::new();
+    for row in table.rows() {
+        let ip1 = row_str(row, "ip1");
+        let ip2 = row_str(row, "ip2");
+        if !expected_has_v6 && (ip1.contains(':') || ip2.contains(':')) {
+            continue;
+        }
+        actual_edges.insert((
+            row_str(row, "node1").to_string(),
+            row_str(row, "interface1").to_ascii_lowercase(),
+            ip1.to_string(),
+            row_str(row, "node2").to_string(),
+            row_str(row, "interface2").to_ascii_lowercase(),
+            ip2.to_string(),
+        ));
+    }
+
+    if actual_edges != expected_edges {
+        let missing = expected_edges.difference(&actual_edges).count();
+        let extra = actual_edges.difference(&expected_edges).count();
+        return Err(format!(
+            "Layer3 edges mismatch: missing={missing}, extra={extra}"
+        ));
+    }
+    Ok(())
+}
+
+fn run_routes_case(
+    params: &Map<String, Value>,
+    expected_rows: &[Map<String, Value>],
+    dataplane: &Dataplane,
+) -> Result<(), String> {
+    let mut question = RoutesQuestion::new()
+        .with_nodes(parse_filter_list(params.get("nodes")))
+        .with_vrfs(parse_filter_list(params.get("vrfs")));
+
+    let protocols = parse_route_protocols(params.get("protocols"))?;
+    if !protocols.is_empty() {
+        question = question.with_protocols(protocols);
+    }
+    if let Some(prefix_str) = params
+        .get("network")
+        .or_else(|| params.get("prefix"))
+        .and_then(Value::as_str)
+    {
+        let parsed: IrIpPrefix = prefix_str
+            .parse()
+            .map_err(|err| format!("invalid routes prefix '{prefix_str}': {err}"))?;
+        question = question.with_prefix(parsed);
+    }
+
+    let table = question.execute(dataplane);
+    if expected_rows.is_empty() {
+        return Ok(());
+    }
+
+    compare_routes(&table, expected_rows)
+}
+
+fn compare_routes(table: &AnswerTable, expected_rows: &[Map<String, Value>]) -> Result<(), String> {
+    let expected_has_v6 = expected_rows.iter().any(|row| {
+        row.get("Network")
+            .and_then(Value::as_str)
+            .is_some_and(|net| net.contains(':'))
+    });
+
+    let actual_rows: Vec<&AnswerRow> = table
+        .rows()
+        .iter()
+        .filter(|row| expected_has_v6 || !row_str(row, "network").contains(':'))
+        .collect();
+
+    if actual_rows.len() != expected_rows.len() {
+        return Err(format!(
+            "routes count mismatch: expected {}, got {}",
+            expected_rows.len(),
+            actual_rows.len()
+        ));
+    }
+
+    for exp in expected_rows {
+        let exp_node = json_str(exp, "Node");
+        let exp_vrf = json_str(exp, "VRF");
+        let exp_net = json_str(exp, "Network");
+        let exp_proto = json_str(exp, "Protocol");
+        let exp_nh_ip = json_str(exp, "Next_Hop_IP");
+        let exp_nh_iface = json_str(exp, "Next_Hop_Interface");
+
+        let matched = actual_rows.iter().any(|act| {
+            row_str(act, "node") == exp_node
+                && row_str(act, "vrf") == exp_vrf
+                && row_str(act, "network") == exp_net
+                && row_str(act, "protocol").eq_ignore_ascii_case(exp_proto)
+                && matches_route_next_hop(act, exp_nh_ip, exp_nh_iface)
+        });
+
+        if !matched {
+            return Err(format!(
+                "missing expected route ({exp_node}, {exp_vrf}, {exp_net}, {exp_proto}, nh_ip={exp_nh_ip}, nh_iface={exp_nh_iface})"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn matches_route_next_hop(act: &AnswerRow, exp_nh_ip: &str, exp_nh_iface: &str) -> bool {
+    let actual_nh_ip = act.get("next_hop_ip").and_then(AnswerValue::as_str);
+    let ip_ok = if exp_nh_ip.is_empty() || exp_nh_ip.starts_with("AUTO/NONE") {
+        actual_nh_ip.is_none()
+    } else {
+        actual_nh_ip == Some(exp_nh_ip)
+    };
+
+    let actual_nh_type = row_str(act, "next_hop_type");
+    let actual_nh_iface = act.get("next_hop_interface").and_then(AnswerValue::as_str);
+    let iface_ok = match exp_nh_iface {
+        "" => true,
+        "null_interface" => actual_nh_type == "discard",
+        "dynamic" => actual_nh_type == "ip" || actual_nh_type == "interface_and_ip",
+        other => actual_nh_iface.is_some_and(|iface| iface.eq_ignore_ascii_case(other)),
+    };
+
+    ip_ok && iface_ok
+}
+
+fn run_traceroute_case(
+    params: &Map<String, Value>,
+    expected_rows: &[Map<String, Value>],
+    snapshot: &NetworkSnapshot,
+    dataplane: &Dataplane,
+) -> Result<(), String> {
+    let start_raw = params
+        .get("startLocation")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing startLocation in traceroute question".to_string())?;
+    let start = parse_start_location(start_raw, snapshot);
+
+    let headers = params
+        .get("headers")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing headers object in traceroute question".to_string())?;
+    let flow = parse_concrete_flow(headers)?;
+
+    let table = TracerouteQuestion::new(start, flow).execute(dataplane);
+    if expected_rows.is_empty() {
+        return Ok(());
+    }
+
+    compare_trace_rows(&table, expected_rows, "hops")
+}
+
+fn run_reachability_case(
+    params: &Map<String, Value>,
+    expected_rows: &[Map<String, Value>],
+    snapshot: &NetworkSnapshot,
+    dataplane: &Dataplane,
+) -> Result<(), String> {
+    let mut question = ReachabilityQuestion::new();
+
+    if let Some(start_raw) = params
+        .get("pathConstraints")
+        .and_then(Value::as_object)
+        .and_then(|pc| pc.get("startLocation"))
+        .and_then(Value::as_str)
+        .or_else(|| params.get("startLocation").and_then(Value::as_str))
+    {
+        question = question.with_start_location(parse_start_location(start_raw, snapshot));
+    }
+
+    if let Some(headers) = params.get("headers").and_then(Value::as_object) {
+        question = question.with_headers(parse_header_constraint(headers)?);
+    }
+
+    if let Some(actions_val) = params.get("actions") {
+        let mut actions = Vec::new();
+        for item in extract_string_array(Some(actions_val)) {
+            let disp = parse_disposition(&item)
+                .ok_or_else(|| format!("unsupported reachability action '{item}'"))?;
+            actions.push(disp);
+        }
+        if !actions.is_empty() {
+            question = question.with_actions(actions);
+        }
+    }
+
+    let table = question
+        .execute(dataplane)
+        .map_err(|err| format!("reachability execution error: {err}"))?;
+
+    if expected_rows.is_empty() {
+        return Ok(());
+    }
+
+    compare_trace_rows(&table, expected_rows, "sample_hops")
+}
+
+fn compare_trace_rows(
+    table: &AnswerTable,
+    expected_rows: &[Map<String, Value>],
+    hops_column: &str,
+) -> Result<(), String> {
+    let mut expected_traces: Vec<(String, Vec<String>)> = Vec::new();
+    for row in expected_rows {
+        if let Some(traces) = row.get("Traces").and_then(Value::as_array) {
+            for trace in traces {
+                let disp_raw = trace
+                    .get("disposition")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let disp = parse_disposition(disp_raw)
+                    .map(disposition_name)
+                    .ok_or_else(|| format!("unrecognized expected disposition '{disp_raw}'"))?;
+                let hops = trace
+                    .get("hops")
+                    .and_then(Value::as_array)
+                    .map_or_default(|arr| {
+                        arr.iter()
+                            .filter_map(|h| h.get("node").and_then(Value::as_str))
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    });
+                expected_traces.push((disp.to_string(), hops));
+            }
+        }
+    }
+
+    let actual_traces: Vec<(String, Vec<String>)> = table
+        .rows()
+        .iter()
+        .map(|row| {
+            let disp = row_str(row, "disposition").to_string();
+            let hops = extract_hop_nodes(row.get(hops_column));
+            (disp, hops)
+        })
+        .collect();
+
+    if actual_traces.len() != expected_traces.len() {
+        return Err(format!(
+            "trace row count mismatch: expected {}, got {}",
+            expected_traces.len(),
+            actual_traces.len()
+        ));
+    }
+
+    for expected in &expected_traces {
+        if !actual_traces.contains(expected) {
+            return Err(format!(
+                "missing expected trace disposition='{}' hops={:?}; actual={:?}",
+                expected.0, expected.1, actual_traces
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn run_test_filters_case(
+    params: &Map<String, Value>,
+    expected_rows: &[Map<String, Value>],
+    snapshot: &NetworkSnapshot,
+) -> Result<(), String> {
+    let headers = params
+        .get("headers")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing headers object in testFilters question".to_string())?;
+    let flow = parse_concrete_flow(headers)?;
+    let table = TestFiltersQuestion::new(flow)
+        .with_nodes(parse_filter_list(params.get("nodes")))
+        .with_filters(parse_filter_list(params.get("filters")))
+        .execute(snapshot);
+
+    if expected_rows.is_empty() {
+        return Ok(());
+    }
+
+    if table.len() != expected_rows.len() {
+        return Err(format!(
+            "testFilters row count mismatch: expected {}, got {}",
+            expected_rows.len(),
+            table.len()
+        ));
+    }
+
+    for exp in expected_rows {
+        let exp_node = json_str(exp, "Node");
+        let exp_filter = json_str(exp, "Filter_Name");
+        let exp_action = json_str(exp, "Action");
+        let matched = table.rows().iter().any(|act| {
+            row_str(act, "node") == exp_node
+                && row_str(act, "filter_name") == exp_filter
+                && row_str(act, "action").eq_ignore_ascii_case(exp_action)
+        });
+        if !matched {
+            return Err(format!(
+                "missing expected testFilters row ({exp_node}, {exp_filter}, {exp_action})"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn run_filter_line_reachability_case(
+    params: &Map<String, Value>,
+    expected_rows: &[Map<String, Value>],
+    snapshot: &NetworkSnapshot,
+) -> Result<(), String> {
+    let table = FilterLineReachabilityQuestion::new()
+        .with_nodes(parse_filter_list(params.get("nodes")))
+        .with_filters(parse_filter_list(params.get("filters")))
+        .execute(snapshot)
+        .map_err(|err| format!("filterLineReachability error: {err}"))?;
+
+    if expected_rows.is_empty() {
+        return Ok(());
+    }
+
+    if table.len() != expected_rows.len() {
+        return Err(format!(
+            "filterLineReachability row count mismatch: expected {}, got {}",
+            expected_rows.len(),
+            table.len()
+        ));
+    }
+
+    for exp in expected_rows {
+        let sources = extract_string_array(exp.get("Sources"));
+        let source = sources
+            .first()
+            .ok_or_else(|| "missing Sources in filterLineReachability expected row".to_string())?;
+        let (exp_node, exp_filter) = source
+            .split_once(':')
+            .map(|(n, f)| (n.trim(), f.trim()))
+            .ok_or_else(|| format!("invalid Sources entry '{source}'"))?;
+        let exp_reason = json_str(exp, "Reason");
+
+        let matched = table.rows().iter().any(|act| {
+            let node_ok = row_str(act, "node") == exp_node;
+            let filter_ok = row_str(act, "filter_name") == exp_filter;
+            let reason_ok = match exp_reason {
+                "BLOCKING_LINES" => act
+                    .get("blocking_lines")
+                    .and_then(AnswerValue::as_list)
+                    .is_some_and(|list| !list.is_empty()),
+                "INDEPENDENTLY_UNMATCHABLE" => act
+                    .get("independently_unmatchable")
+                    .and_then(AnswerValue::as_bool)
+                    .unwrap_or(false),
+                _ => true,
+            };
+            node_ok && filter_ok && reason_ok
+        });
+
+        if !matched {
+            return Err(format!(
+                "missing expected shadowed line for ({exp_node}, {exp_filter}, reason={exp_reason})"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn run_undefined_references_case(
+    params: &Map<String, Value>,
+    expected_rows: &[Map<String, Value>],
+    snapshot: &NetworkSnapshot,
+) -> Result<(), String> {
+    let table = UndefinedReferencesQuestion::new()
+        .with_nodes(parse_filter_list(params.get("nodes")))
+        .execute(snapshot);
+    if table.len() != expected_rows.len() {
+        return Err(format!(
+            "undefinedReferences count mismatch: expected {}, got {}",
+            expected_rows.len(),
+            table.len()
+        ));
+    }
+    Ok(())
+}
+
+fn run_unused_structures_case(
+    params: &Map<String, Value>,
+    expected_rows: &[Map<String, Value>],
+    snapshot: &NetworkSnapshot,
+) -> Result<(), String> {
+    let table = UnusedStructuresQuestion::new()
+        .with_nodes(parse_filter_list(params.get("nodes")))
+        .execute(snapshot);
+    if table.len() != expected_rows.len() {
+        return Err(format!(
+            "unusedStructures count mismatch: expected {}, got {}",
+            expected_rows.len(),
+            table.len()
+        ));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Parameter parsing helpers
+// ============================================================================
+
+fn parse_filter_list(value: Option<&Value>) -> Vec<String> {
+    let Some(val) = value else {
+        return Vec::new();
+    };
+    match val {
+        Value::String(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty() && *item != ".*" && *item != "*")
+            .map(ToString::to_string)
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|item| !item.is_empty() && *item != ".*" && *item != "*")
+            .map(ToString::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_route_protocols(value: Option<&Value>) -> Result<Vec<RouteProtocol>, String> {
+    let mut out = Vec::new();
+    for raw in parse_filter_list(value) {
+        match raw.to_ascii_lowercase().as_str() {
+            "connected" => out.push(RouteProtocol::Connected),
+            "static" => out.push(RouteProtocol::Static),
+            "all" => {}
+            other => return Err(format!("unsupported route protocol filter '{other}'")),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_start_location(raw: &str, snapshot: &NetworkSnapshot) -> StartLocation {
+    let trimmed = raw.trim();
+    if let Some((node, rest)) = trimmed.split_once('[')
+        && let Some(iface) = rest.strip_suffix(']')
+    {
+        return StartLocation::interface(node.trim(), iface.trim());
+    }
+    if let Some(host) = snapshot.host(trimmed) {
+        return StartLocation::node_vrf(trimmed, host.effective_vrf());
+    }
+    StartLocation::node_vrf(trimmed, DEFAULT_VRF)
+}
+
+fn parse_ip_protocol(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "ICMP" => Some(1),
+        "TCP" => Some(6),
+        "UDP" => Some(17),
+        "ICMPV6" => Some(58),
+        other => other.parse::<u8>().ok(),
+    }
+}
+
+fn parse_disposition(raw: &str) -> Option<FlowDisposition> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "ACCEPTED" => Some(FlowDisposition::Accepted),
+        "DELIVERED_TO_SUBNET" => Some(FlowDisposition::DeliveredToSubnet),
+        "EXITS_NETWORK" => Some(FlowDisposition::ExitsNetwork),
+        "DENIED_IN" => Some(FlowDisposition::DeniedIn),
+        "DENIED_OUT" => Some(FlowDisposition::DeniedOut),
+        "NO_ROUTE" => Some(FlowDisposition::NoRoute),
+        "NULL_ROUTED" => Some(FlowDisposition::NullRouted),
+        "NEIGHBOR_UNREACHABLE" => Some(FlowDisposition::NeighborUnreachable),
+        "LOOP" => Some(FlowDisposition::Loop),
+        "INSUFFICIENT_INFO" => Some(FlowDisposition::InsufficientInfo),
+        _ => None,
+    }
+}
+
+fn parse_concrete_flow(headers: &Map<String, Value>) -> Result<Flow, String> {
+    let dst_raw = headers
+        .get("dstIps")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing dstIps in flow headers".to_string())?;
+    let dst_ip = parse_single_ip(dst_raw)?;
+
+    let src_ip = match headers.get("srcIps").and_then(Value::as_str) {
+        Some(raw) => parse_single_ip(raw)?,
+        None => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    };
+
+    let protocols = extract_string_array(headers.get("ipProtocols"));
+    let src_port = parse_optional_port(headers.get("srcPorts"))?;
+    let dst_port = parse_optional_port(headers.get("dstPorts"))?;
+
+    let ip_protocol = if let Some(first) = protocols.first() {
+        parse_ip_protocol(first).ok_or_else(|| format!("unsupported ipProtocol '{first}'"))?
+    } else if src_port != 0 || dst_port != 0 {
+        6
+    } else {
+        1
+    };
+
+    let icmp_type = if ip_protocol == 1 { 8 } else { 0 };
+
+    Ok(Flow {
+        src_ip,
+        dst_ip,
+        ip_protocol,
+        src_port,
+        dst_port,
+        icmp_type,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    })
+}
+
+fn parse_header_constraint(headers: &Map<String, Value>) -> Result<HeaderConstraint, String> {
+    let mut hc = HeaderConstraint::any();
+    let mut saw_v4 = false;
+    let mut saw_v6 = false;
+
+    for raw in extract_csv_values(headers.get("srcIps")) {
+        match parse_ip_or_prefix(&raw)? {
+            ParsedPrefix::V4(p) => {
+                saw_v4 = true;
+                hc = hc.with_src_ipv4(p);
+            }
+            ParsedPrefix::V6(p) => {
+                saw_v6 = true;
+                hc = hc.with_src_ipv6(p);
+            }
+        }
+    }
+
+    for raw in extract_csv_values(headers.get("dstIps")) {
+        match parse_ip_or_prefix(&raw)? {
+            ParsedPrefix::V4(p) => {
+                saw_v4 = true;
+                hc = hc.with_dst_ipv4(p);
+            }
+            ParsedPrefix::V6(p) => {
+                saw_v6 = true;
+                hc = hc.with_dst_ipv6(p);
+            }
+        }
+    }
+
+    if saw_v4 && !saw_v6 {
+        hc.ip_version = Some(IpVersion::V4);
+    } else if saw_v6 && !saw_v4 {
+        hc.ip_version = Some(IpVersion::V6);
+    }
+
+    for raw in extract_string_array(headers.get("ipProtocols")) {
+        let proto =
+            parse_ip_protocol(&raw).ok_or_else(|| format!("unsupported ipProtocol '{raw}'"))?;
+        hc = hc.with_ip_protocol(proto);
+    }
+
+    for raw in extract_csv_values(headers.get("srcPorts")) {
+        hc = hc.with_src_port(parse_port_range(&raw)?);
+    }
+    for raw in extract_csv_values(headers.get("dstPorts")) {
+        hc = hc.with_dst_port(parse_port_range(&raw)?);
+    }
+
+    Ok(hc)
+}
+
+enum ParsedPrefix {
+    V4(HsIpv4Prefix),
+    V6(HsIpv6Prefix),
+}
+
+fn parse_ip_or_prefix(raw: &str) -> Result<ParsedPrefix, String> {
+    let trimmed = raw.trim();
+    if let Some((ip_part, len_part)) = trimmed.split_once('/') {
+        let ip: IpAddr = ip_part
+            .parse()
+            .map_err(|err| format!("invalid IP '{ip_part}': {err}"))?;
+        let prefix_len: u8 = len_part
+            .parse()
+            .map_err(|err| format!("invalid prefix length '{len_part}': {err}"))?;
+        match ip {
+            IpAddr::V4(v4) => HsIpv4Prefix::new(v4, prefix_len)
+                .map(ParsedPrefix::V4)
+                .map_err(|err| err.to_string()),
+            IpAddr::V6(v6) => HsIpv6Prefix::new(v6, prefix_len)
+                .map(ParsedPrefix::V6)
+                .map_err(|err| err.to_string()),
+        }
+    } else {
+        let ip: IpAddr = trimmed
+            .parse()
+            .map_err(|err| format!("invalid IP '{trimmed}': {err}"))?;
+        match ip {
+            IpAddr::V4(v4) => HsIpv4Prefix::new(v4, 32)
+                .map(ParsedPrefix::V4)
+                .map_err(|err| err.to_string()),
+            IpAddr::V6(v6) => HsIpv6Prefix::new(v6, 128)
+                .map(ParsedPrefix::V6)
+                .map_err(|err| err.to_string()),
+        }
+    }
+}
+
+fn parse_single_ip(raw: &str) -> Result<IpAddr, String> {
+    let first = raw.split(',').next().unwrap_or(raw).trim();
+    let ip_str = first.split('/').next().unwrap_or(first).trim();
+    ip_str
+        .parse()
+        .map_err(|err| format!("invalid IP address '{raw}': {err}"))
+}
+
+fn parse_optional_port(value: Option<&Value>) -> Result<u16, String> {
+    let Some(val) = value else {
+        return Ok(0);
+    };
+    match val {
+        Value::Number(num) => num
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| format!("invalid port number '{num}'")),
+        Value::String(s) => {
+            let first = s.split(',').next().unwrap_or(s).trim();
+            let start = first.split('-').next().unwrap_or(first).trim();
+            start
+                .parse::<u16>()
+                .map_err(|err| format!("invalid port '{s}': {err}"))
+        }
+        _ => Ok(0),
+    }
+}
+
+fn parse_port_range(raw: &str) -> Result<HsPortRange, String> {
+    let trimmed = raw.trim();
+    if let Some((start_str, end_str)) = trimmed.split_once('-') {
+        let start: u16 = start_str
+            .trim()
+            .parse()
+            .map_err(|err| format!("invalid port range start '{trimmed}': {err}"))?;
+        let end: u16 = end_str
+            .trim()
+            .parse()
+            .map_err(|err| format!("invalid port range end '{trimmed}': {err}"))?;
+        HsPortRange::new(start, end).map_err(|err| err.to_string())
+    } else {
+        let port: u16 = trimmed
+            .parse()
+            .map_err(|err| format!("invalid port '{trimmed}': {err}"))?;
+        Ok(HsPortRange::single(port))
+    }
+}
+
+fn extract_csv_values(value: Option<&Value>) -> Vec<String> {
+    let Some(val) = value else {
+        return Vec::new();
+    };
+    match val {
+        Value::String(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
+        Value::Number(n) => vec![n.to_string()],
+        _ => Vec::new(),
+    }
+}
+
+fn extract_string_array(value: Option<&Value>) -> Vec<String> {
+    let Some(val) = value else {
+        return Vec::new();
+    };
+    match val {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_interface_pair(value: Option<&Value>) -> Option<(String, String)> {
+    let obj = value?.as_object()?;
+    let host = obj.get("hostname")?.as_str()?.to_string();
+    let iface = obj.get("interface")?.as_str()?.to_string();
+    Some((host, iface))
+}
+
+fn extract_hop_nodes(value: Option<&AnswerValue>) -> Vec<String> {
+    let Some(AnswerValue::List(items)) = value else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(AnswerValue::as_str)
+        .map(|hop| hop.split('(').next().unwrap_or(hop).to_string())
+        .collect()
+}
+
+fn row_str<'a>(row: &'a AnswerRow, column: &str) -> &'a str {
+    row.get(column)
+        .and_then(AnswerValue::as_str)
+        .unwrap_or_default()
+}
+
+fn json_str<'a>(obj: &'a Map<String, Value>, key: &str) -> &'a str {
+    obj.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hier_config_questions::{AnswerColumn, AnswerColumnType};
+    use serde_json::json;
+
+    #[test]
+    fn ref_test_error_display_and_conversions() {
+        let snap_err = RefTestError::from(SnapshotLoadError::FileLimitExceeded {
+            limit: 1,
+            attempted: 2,
+        });
+        assert!(snap_err.source().is_some());
+        assert!(snap_err.to_string().contains("snapshot load error"));
+
+        let q_err = RefTestError::from(QuestionError::InvalidParameter("bad".to_string()));
+        assert!(q_err.source().is_some());
+        assert!(q_err.to_string().contains("question execution error"));
+
+        let io_err = RefTestError::Io {
+            path: PathBuf::from("a"),
+            message: "io".to_string(),
+        };
+        assert!(io_err.source().is_none());
+        assert!(io_err.to_string().contains("I/O error"));
+
+        let json_err = RefTestError::Json {
+            path: PathBuf::from("b"),
+            message: "json".to_string(),
+        };
+        assert!(json_err.source().is_none());
+        assert!(json_err.to_string().contains("JSON parse error"));
+
+        let root_err = RefTestError::InvalidRoot {
+            path: PathBuf::from("c"),
+            reason: "missing".to_string(),
+        };
+        assert!(root_err.source().is_none());
+        assert!(root_err.to_string().contains("invalid testrigs root"));
+    }
+
+    #[test]
+    fn question_class_and_protocol_parsers() {
+        assert_eq!(
+            map_question_class("undefinedReferences"),
+            "undefined_references"
+        );
+        assert_eq!(map_question_class("unusedStructures"), "unused_structures");
+        assert_eq!(
+            map_question_class("differentialReachability"),
+            "differential_reachability"
+        );
+        assert_eq!(
+            map_question_class("bgpSessionCompatibility"),
+            "bgp_session_compatibility"
+        );
+        assert_eq!(map_question_class("unknown.Class"), "unsupported");
+
+        assert_eq!(
+            parse_filter_list(Some(&json!(["r1", ".*", "r2"]))),
+            vec!["r1", "r2"]
+        );
+        assert_eq!(parse_filter_list(Some(&json!(123))), Vec::<String>::new());
+
+        assert_eq!(
+            parse_route_protocols(Some(&json!("connected,static,all"))).expect("protos"),
+            vec![RouteProtocol::Connected, RouteProtocol::Static]
+        );
+        assert!(parse_route_protocols(Some(&json!("bgp"))).is_err());
+    }
+
+    #[test]
+    fn ip_protocol_and_disposition_parsers() {
+        assert_eq!(parse_ip_protocol("UDP"), Some(17));
+        assert_eq!(parse_ip_protocol("ICMPV6"), Some(58));
+        assert_eq!(parse_ip_protocol("47"), Some(47));
+        assert_eq!(parse_ip_protocol("bogus"), None);
+
+        for name in [
+            "ACCEPTED",
+            "DELIVERED_TO_SUBNET",
+            "EXITS_NETWORK",
+            "DENIED_IN",
+            "DENIED_OUT",
+            "NO_ROUTE",
+            "NULL_ROUTED",
+            "NEIGHBOR_UNREACHABLE",
+            "LOOP",
+            "INSUFFICIENT_INFO",
+        ] {
+            assert!(parse_disposition(name).is_some(), "missing {name}");
+        }
+        assert!(parse_disposition("UNKNOWN").is_none());
+    }
+
+    #[test]
+    fn flow_parsing_variants() {
+        let mut flow_map = Map::new();
+        flow_map.insert("dstIps".to_string(), json!("2001:db8::2/128"));
+        flow_map.insert("srcPorts".to_string(), json!(12345));
+        flow_map.insert("dstPorts".to_string(), json!("80-81"));
+        let flow = parse_concrete_flow(&flow_map).expect("parse flow");
+        assert_eq!(flow.ip_protocol, 6);
+        assert_eq!(flow.src_port, 12345);
+        assert_eq!(flow.dst_port, 80);
+
+        let mut icmp_map = Map::new();
+        icmp_map.insert("dstIps".to_string(), json!("192.0.2.1"));
+        let icmp_flow = parse_concrete_flow(&icmp_map).expect("default icmp");
+        assert_eq!(icmp_flow.ip_protocol, 1);
+        assert_eq!(icmp_flow.icmp_type, 8);
+    }
+
+    #[test]
+    fn header_constraint_and_error_parsing_variants() {
+        let mut hc_map = Map::new();
+        hc_map.insert("srcIps".to_string(), json!("2001:db8:1::1,2001:db8:2::/64"));
+        hc_map.insert("dstIps".to_string(), json!("2001:db8:3::1"));
+        hc_map.insert("ipProtocols".to_string(), json!("UDP"));
+        hc_map.insert("srcPorts".to_string(), json!([1000, "2000-2010"]));
+        hc_map.insert("dstPorts".to_string(), json!(53));
+        let hc = parse_header_constraint(&hc_map).expect("parse ipv6 hc");
+        assert_eq!(hc.ip_version, Some(IpVersion::V6));
+        assert_eq!(hc.src_prefixes.len(), 2);
+        assert_eq!(hc.dst_prefixes.len(), 1);
+        assert_eq!(hc.ip_protocols, vec![17]);
+        assert_eq!(hc.src_ports.len(), 2);
+        assert_eq!(hc.dst_ports.len(), 1);
+
+        assert!(parse_ip_or_prefix("not-an-ip").is_err());
+        assert!(parse_ip_or_prefix("192.0.2.1/99").is_err());
+        assert!(parse_port_range("bad-port").is_err());
+        assert!(parse_port_range("100-50").is_err());
+        assert!(parse_optional_port(Some(&json!(99999))).is_err());
+        assert_eq!(parse_optional_port(Some(&json!(null))).expect("null"), 0);
+        assert_eq!(extract_csv_values(Some(&json!(true))), Vec::<String>::new());
+        assert_eq!(extract_string_array(Some(&json!(42))), Vec::<String>::new());
+    }
+
+    #[test]
+    fn comparators_and_error_branches() {
+        let snap = NetworkSnapshot::new();
+        let dp = Dataplane::from_snapshot(&snap);
+
+        let mut l1_params = Map::new();
+        l1_params.insert("edgeType".to_string(), json!("LAYER1"));
+        assert!(run_edges_case(&l1_params, &[], &dp).is_ok());
+
+        let mut l2_params = Map::new();
+        l2_params.insert("edgeType".to_string(), json!("LAYER2"));
+        let dummy_row = Map::new();
+        assert!(run_edges_case(&l2_params, std::slice::from_ref(&dummy_row), &dp).is_err());
+
+        let mut bad_edge = Map::new();
+        bad_edge.insert("edgeType".to_string(), json!("BGP"));
+        assert!(run_edges_case(&bad_edge, &[], &dp).is_err());
+
+        let mut route_params = Map::new();
+        route_params.insert("network".to_string(), json!("192.0.2.0/24"));
+        assert!(run_routes_case(&route_params, &[], &dp).is_ok());
+        assert!(run_routes_case(&route_params, std::slice::from_ref(&dummy_row), &dp).is_err());
+
+        assert!(
+            run_undefined_references_case(&Map::new(), std::slice::from_ref(&dummy_row), &snap)
+                .is_err()
+        );
+        assert!(run_unused_structures_case(&Map::new(), &[], &snap).is_ok());
+        assert!(run_unused_structures_case(&Map::new(), &[dummy_row], &snap).is_err());
+
+        // Compare trace mismatch and filterLineReachability INDEPENDENTLY_UNMATCHABLE.
+        let empty_traces = AnswerTable::new(
+            "traceroute",
+            vec![
+                AnswerColumn::new("disposition", AnswerColumnType::String),
+                AnswerColumn::new("hops", AnswerColumnType::List),
+            ],
+        );
+        let mut exp_trace_row = Map::new();
+        exp_trace_row.insert(
+            "Traces".to_string(),
+            json!([{"disposition": "ACCEPTED", "hops": [{"node": "r1"}]}]),
+        );
+        assert!(compare_trace_rows(&empty_traces, &[exp_trace_row], "hops").is_err());
+
+        let runner = BatfishRefTestRunner::new();
+        assert!(
+            runner
+                .run_testrigs_root(Path::new("/nonexistent/root"))
+                .is_err()
+        );
+        assert!(
+            runner
+                .run_spec_bundle(Path::new("/nonexistent/bundle.json"), Path::new("."))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn edge_route_filter_and_trace_mismatch_branches() {
+        let empty_edges = AnswerTable::new(
+            "edges_layer3",
+            vec![
+                AnswerColumn::new("node1", AnswerColumnType::String),
+                AnswerColumn::new("interface1", AnswerColumnType::String),
+                AnswerColumn::new("ip1", AnswerColumnType::String),
+                AnswerColumn::new("node2", AnswerColumnType::String),
+                AnswerColumn::new("interface2", AnswerColumnType::String),
+                AnswerColumn::new("ip2", AnswerColumnType::String),
+            ],
+        );
+        let mut exp_edge = Map::new();
+        exp_edge.insert(
+            "Interface".to_string(),
+            json!({"hostname": "r1", "interface": "Gi0/0"}),
+        );
+        exp_edge.insert(
+            "Remote_Interface".to_string(),
+            json!({"hostname": "r2", "interface": "Gi0/0"}),
+        );
+        exp_edge.insert("IPs".to_string(), json!(["2001:db8::1"]));
+        exp_edge.insert("Remote_IPs".to_string(), json!(["2001:db8::2"]));
+        assert!(compare_layer3_edges(&empty_edges, &[exp_edge]).is_err());
+
+        let one_route = AnswerTable::new(
+            "routes",
+            vec![
+                AnswerColumn::new("node", AnswerColumnType::String),
+                AnswerColumn::new("vrf", AnswerColumnType::String),
+                AnswerColumn::new("network", AnswerColumnType::String),
+                AnswerColumn::new("protocol", AnswerColumnType::String),
+                AnswerColumn::new("next_hop_type", AnswerColumnType::String),
+                AnswerColumn::new("next_hop_ip", AnswerColumnType::String),
+                AnswerColumn::new("next_hop_interface", AnswerColumnType::String),
+            ],
+        )
+        .with_rows(vec![
+            AnswerRow::new()
+                .with_value("node", "r1")
+                .with_value("vrf", "default")
+                .with_value("network", "192.0.2.0/24")
+                .with_value("protocol", "static")
+                .with_value("next_hop_type", "ip")
+                .with_value("next_hop_ip", "198.51.100.1"),
+        ]);
+        let mut exp_route = Map::new();
+        exp_route.insert("Node".to_string(), json!("r1"));
+        exp_route.insert("VRF".to_string(), json!("default"));
+        exp_route.insert("Network".to_string(), json!("203.0.113.0/24"));
+        exp_route.insert("Protocol".to_string(), json!("static"));
+        exp_route.insert("Next_Hop_IP".to_string(), json!("198.51.100.1"));
+        exp_route.insert("Next_Hop_Interface".to_string(), json!("dynamic"));
+        assert!(compare_routes(&one_route, &[exp_route]).is_err());
+
+        let one_trace = AnswerTable::new(
+            "traceroute",
+            vec![
+                AnswerColumn::new("disposition", AnswerColumnType::String),
+                AnswerColumn::new("hops", AnswerColumnType::List),
+            ],
+        )
+        .with_rows(vec![
+            AnswerRow::new()
+                .with_value("disposition", "no_route")
+                .with_value(
+                    "hops",
+                    AnswerValue::List(vec![AnswerValue::from("r1(default)")]),
+                ),
+        ]);
+        let mut exp_trace = Map::new();
+        exp_trace.insert(
+            "Traces".to_string(),
+            json!([{"disposition": "ACCEPTED", "hops": [{"node": "r1"}]}]),
+        );
+        assert!(compare_trace_rows(&one_trace, &[exp_trace], "hops").is_err());
+
+        let snap = NetworkSnapshot::new();
+        let mut tf_params = Map::new();
+        tf_params.insert("headers".to_string(), json!({"dstIps": "192.0.2.1"}));
+        assert!(run_test_filters_case(&tf_params, &[], &snap).is_ok());
+        assert!(run_test_filters_case(&tf_params, &[Map::new()], &snap).is_err());
+        assert!(run_filter_line_reachability_case(&Map::new(), &[], &snap).is_ok());
+        assert!(run_filter_line_reachability_case(&Map::new(), &[Map::new()], &snap).is_err());
+    }
+
+    #[test]
+    fn runner_handles_empty_and_malformed_question_directories() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "hier_config_bf_runner_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("configs")).expect("configs");
+        let runner = BatfishRefTestRunner::new();
+
+        // Snapshot without questions/ succeeds with 0 cases.
+        let empty_report = runner.run_testrig(&dir).expect("no questions dir");
+        assert_eq!(empty_report.summary.total, 0);
+
+        // Passing a file as testrigs_root returns InvalidRoot.
+        let file_path = dir.join("not_a_dir.json");
+        fs::write(&file_path, "{ bad json").expect("write file");
+        assert!(runner.run_testrigs_root(&file_path).is_err());
+        assert!(runner.run_spec_bundle(&file_path, &dir).is_err());
+
+        // Malformed question JSON and non-object question JSON return RefTestError::Json.
+        let qdir = dir.join("questions");
+        fs::create_dir_all(&qdir).expect("qdir");
+        fs::write(qdir.join("bad.json"), "[]").expect("array json");
+        assert!(matches!(
+            runner.run_testrig(&dir),
+            Err(RefTestError::Json { .. })
+        ));
+        fs::write(qdir.join("bad.json"), "{ invalid").expect("invalid json");
+        assert!(matches!(
+            runner.run_testrig(&dir),
+            Err(RefTestError::Json { .. })
+        ));
+
+        // Question without sibling .ref executes and passes.
+        fs::remove_file(qdir.join("bad.json")).ok();
+        fs::write(
+            qdir.join("no_ref.json"),
+            json!({
+                "class": "org.batfish.question.routes.RoutesQuestion",
+                "nodes": ".*"
+            })
+            .to_string(),
+        )
+        .expect("write no_ref");
+        let no_ref_report = runner.run_testrig(&dir).expect("run without ref");
+        assert_eq!(no_ref_report.summary.passed, 1);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn traceroute_reachability_and_filter_edge_cases() {
+        let snap = NetworkSnapshot::new();
+        let dp = Dataplane::from_snapshot(&snap);
+
+        assert!(run_traceroute_case(&Map::new(), &[], &snap, &dp).is_err());
+        let mut tr_no_hdr = Map::new();
+        tr_no_hdr.insert("startLocation".to_string(), json!("r1"));
+        assert!(run_traceroute_case(&tr_no_hdr, &[], &snap, &dp).is_err());
+        tr_no_hdr.insert("headers".to_string(), json!({"dstIps": "192.0.2.1"}));
+        assert!(run_traceroute_case(&tr_no_hdr, &[], &snap, &dp).is_ok());
+
+        let mut reach_params = Map::new();
+        reach_params.insert("startLocation".to_string(), json!("r1"));
+        reach_params.insert("headers".to_string(), json!({"dstIps": "192.0.2.1"}));
+        reach_params.insert("actions".to_string(), json!(["NO_ROUTE"]));
+        assert!(run_reachability_case(&reach_params, &[], &snap, &dp).is_ok());
+
+        reach_params.insert("actions".to_string(), json!(["BOGUS"]));
+        assert!(run_reachability_case(&reach_params, &[], &snap, &dp).is_err());
+
+        let mut bad_route_prefix = Map::new();
+        bad_route_prefix.insert("network".to_string(), json!("not-a-prefix"));
+        assert!(run_routes_case(&bad_route_prefix, &[], &dp).is_err());
+
+        // Trigger filterLineReachability and testFilters content mismatches against real ACL snapshot.
+        let acl_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("testdata")
+            .join("batfish")
+            .join("acl_shadowing_ios");
+        let loaded = BatfishSnapshotLoader::new()
+            .load(&acl_root)
+            .expect("load acl_shadowing_ios");
+
+        let mut tf_params = Map::new();
+        tf_params.insert("nodes".to_string(), json!("fw1-ios"));
+        tf_params.insert("filters".to_string(), json!("EXT_EDGE_IN"));
+        tf_params.insert(
+            "headers".to_string(),
+            json!({"srcIps": "192.0.2.10", "dstIps": "203.0.113.10", "ipProtocols": ["TCP"], "dstPorts": "80"}),
+        );
+        let mut wrong_tf = Map::new();
+        wrong_tf.insert("Node".to_string(), json!("fw1-ios"));
+        wrong_tf.insert("Filter_Name".to_string(), json!("EXT_EDGE_IN"));
+        wrong_tf.insert("Action".to_string(), json!("PERMIT"));
+        assert!(run_test_filters_case(&tf_params, &[wrong_tf], &loaded.snapshot).is_err());
+
+        let mut flr_params = Map::new();
+        flr_params.insert("nodes".to_string(), json!("fw1-ios"));
+        flr_params.insert("filters".to_string(), json!("STD_MGMT"));
+        let mut wrong_flr = Map::new();
+        wrong_flr.insert("Sources".to_string(), json!(["fw1-ios: STD_MGMT"]));
+        wrong_flr.insert("Reason".to_string(), json!("INDEPENDENTLY_UNMATCHABLE"));
+        assert!(
+            run_filter_line_reachability_case(&flr_params, &[wrong_flr], &loaded.snapshot).is_err()
+        );
+    }
+}

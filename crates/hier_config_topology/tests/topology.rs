@@ -680,3 +680,51 @@ fn svi_name_parsing_and_layer2_node_helpers() {
     let allowed: BTreeSet<u16> = [10, 20].into_iter().collect();
     assert_eq!(allowed.len(), 2);
 }
+
+#[test]
+fn routed_dot1q_subinterfaces_on_lag_peer_with_switch_svis() {
+    let mut r1_m1 = NeutralInterface::new("GigabitEthernet0/1");
+    r1_m1.bundle_id = Some("Port-channel1".to_string());
+    let r1_po = NeutralInterface::new("Port-channel1");
+
+    let mut r1_sub10 = routed_iface("Port-channel1.10", &["192.0.2.3/24"]);
+    r1_sub10.native_vlan = Some(10);
+    r1_sub10.switchport_mode = None;
+
+    let mut r1_sub20 = routed_iface("Port-channel1.20", &["198.51.100.3/24"]);
+    r1_sub20.native_vlan = Some(20);
+    r1_sub20.switchport_mode = None;
+
+    let r1 = device_with_interfaces("r1", [r1_m1, r1_po, r1_sub10, r1_sub20]);
+
+    let mut sw1_m1 = NeutralInterface::new("Ethernet1");
+    sw1_m1.bundle_id = Some("Port-Channel1".to_string());
+    let sw1_po = trunk_iface("Port-Channel1", None, &[10, 20]);
+    let sw1_svi10 = svi_iface("Vlan10", "192.0.2.1/24");
+    let sw1_svi20 = svi_iface("Vlan20", "198.51.100.1/24");
+    let sw1 = device_with_interfaces("sw1", [sw1_m1, sw1_po, sw1_svi10, sw1_svi20]);
+
+    let l1 = Layer1Topology::new().with_bidirectional_edge(
+        NodeInterface::new("r1", "GigabitEthernet0/1"),
+        NodeInterface::new("sw1", "Ethernet1"),
+    );
+
+    let snapshot = NetworkSnapshot::new()
+        .with_device("r1", r1)
+        .with_device("sw1", sw1)
+        .with_layer1(l1);
+
+    let synth = snapshot.synthesize();
+    assert!(synth.layer3.contains_endpoints(
+        &NodeInterface::new("r1", "Port-channel1.10"),
+        &NodeInterface::new("sw1", "Vlan10"),
+    ));
+    assert!(synth.layer3.contains_endpoints(
+        &NodeInterface::new("r1", "Port-channel1.20"),
+        &NodeInterface::new("sw1", "Vlan20"),
+    ));
+    assert!(!synth.layer3.contains_endpoints(
+        &NodeInterface::new("r1", "Port-channel1.10"),
+        &NodeInterface::new("sw1", "Vlan20"),
+    ));
+}
