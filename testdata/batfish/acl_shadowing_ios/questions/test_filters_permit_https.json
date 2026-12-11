@@ -1,0 +1,19 @@
+{
+  "class": "org.batfish.question.testfilters.TestFiltersQuestion",
+  "differential": false,
+  "filters": "EXT_EDGE_IN",
+  "headers": {
+    "dstIps": "203.0.113.10",
+    "dstPorts": "443",
+    "ipProtocols": [
+      "TCP"
+    ],
+    "srcIps": "192.0.2.10",
+    "srcPorts": "50000"
+  },
+  "instance": {
+    "description": "Verify EXT_EDGE_IN permits TCP/443 on line 10",
+    "instanceName": "test_filters_permit_https"
+  },
+  "nodes": "fw1-ios"
+}

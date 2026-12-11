@@ -1,0 +1,60 @@
+{
+  "answerElements": [
+    {
+      "class": "org.batfish.datamodel.table.TableAnswerElement",
+      "metadata": {
+        "columnMetadata": [
+          {
+            "description": "The flow that was traced",
+            "isKey": true,
+            "isValue": false,
+            "name": "Flow",
+            "schema": "Flow"
+          },
+          {
+            "description": "The traces for this flow",
+            "isKey": false,
+            "isValue": true,
+            "name": "Traces",
+            "schema": "List<Trace>"
+          }
+        ]
+      },
+      "rows": [
+        {
+          "Flow": {
+            "dstIp": "203.0.113.10",
+            "dstPort": 443,
+            "ingressNode": "host1",
+            "ingressVrf": "default",
+            "ipProtocol": "TCP",
+            "srcIp": "192.0.2.10",
+            "srcPort": 49152
+          },
+          "Traces": [
+            {
+              "disposition": "ACCEPTED",
+              "hops": [
+                {
+                  "node": "host1"
+                },
+                {
+                  "node": "r1-ios"
+                },
+                {
+                  "node": "r2-eos"
+                },
+                {
+                  "node": "r3-junos"
+                },
+                {
+                  "node": "host2"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

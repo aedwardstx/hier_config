@@ -1,0 +1,16 @@
+{
+  "class": "org.batfish.question.traceroute.TracerouteQuestion",
+  "differential": false,
+  "headers": {
+    "dstIps": "203.0.113.10",
+    "ipProtocols": [
+      "ICMP"
+    ],
+    "srcIps": "192.0.2.2"
+  },
+  "instance": {
+    "description": "Trace VRF BLUE traffic from r2-ios across VLAN 10 and LAG to r1-ios loopback",
+    "instanceName": "traceroute_blue_lag"
+  },
+  "startLocation": "r2-ios[GigabitEthernet0/0]"
+}

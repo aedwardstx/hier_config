@@ -1,0 +1,11 @@
+{
+  "class": "org.batfish.question.edges.EdgesQuestion",
+  "differential": false,
+  "edgeType": "LAYER3",
+  "instance": {
+    "description": "Verify inferred Layer 3 adjacencies across IOS, EOS, Junos, and hosts",
+    "instanceName": "edges_layer3"
+  },
+  "nodes": ".*",
+  "remoteNodes": ".*"
+}

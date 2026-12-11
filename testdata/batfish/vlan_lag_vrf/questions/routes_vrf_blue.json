@@ -1,0 +1,12 @@
+{
+  "class": "org.batfish.question.routes.RoutesQuestion",
+  "differential": false,
+  "instance": {
+    "description": "Verify VRF BLUE routes on r2-ios exclude VRF RED prefixes",
+    "instanceName": "routes_vrf_blue_r2"
+  },
+  "nodes": "r2-ios",
+  "protocols": "connected,static",
+  "rib": "MAIN",
+  "vrfs": "BLUE"
+}

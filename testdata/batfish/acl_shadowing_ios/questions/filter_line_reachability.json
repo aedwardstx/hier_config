@@ -1,0 +1,11 @@
+{
+  "class": "org.batfish.question.filterlinereachability.FilterLineReachabilityQuestion",
+  "differential": false,
+  "filters": ".*",
+  "ignoreComposites": false,
+  "instance": {
+    "description": "Detect shadowed lines in standard IPv4, extended IPv4, and IPv6 ACLs",
+    "instanceName": "filter_line_reachability_all"
+  },
+  "nodes": "fw1-ios"
+}

@@ -1,0 +1,84 @@
+{
+  "edges": [
+    {
+      "node1": {
+        "hostname": "host1",
+        "interfaceName": "eth0"
+      },
+      "node2": {
+        "hostname": "r1-ios",
+        "interfaceName": "GigabitEthernet0/0"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "r1-ios",
+        "interfaceName": "GigabitEthernet0/0"
+      },
+      "node2": {
+        "hostname": "host1",
+        "interfaceName": "eth0"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "r1-ios",
+        "interfaceName": "GigabitEthernet0/1"
+      },
+      "node2": {
+        "hostname": "r2-eos",
+        "interfaceName": "Ethernet1"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "r2-eos",
+        "interfaceName": "Ethernet1"
+      },
+      "node2": {
+        "hostname": "r1-ios",
+        "interfaceName": "GigabitEthernet0/1"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "r2-eos",
+        "interfaceName": "Ethernet2"
+      },
+      "node2": {
+        "hostname": "r3-junos",
+        "interfaceName": "ge-0/0/0.0"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "r3-junos",
+        "interfaceName": "ge-0/0/0.0"
+      },
+      "node2": {
+        "hostname": "r2-eos",
+        "interfaceName": "Ethernet2"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "r3-junos",
+        "interfaceName": "ge-0/0/1.0"
+      },
+      "node2": {
+        "hostname": "host2",
+        "interfaceName": "eth0"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "host2",
+        "interfaceName": "eth0"
+      },
+      "node2": {
+        "hostname": "r3-junos",
+        "interfaceName": "ge-0/0/1.0"
+      }
+    }
+  ]
+}
