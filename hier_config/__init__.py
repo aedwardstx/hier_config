@@ -12,6 +12,7 @@ from .exceptions import (
     HierConfigError,
     IncompatibleDriverError,
     InvalidConfigError,
+    UnmodeledResidualError,
 )
 from .models import (
     ChangeDetail,
@@ -26,6 +27,7 @@ from .models import (
     TagRule,
     TextStyle,
 )
+from .neutral import NeutralConfig
 from .platforms.driver_base import HConfigDriverBase, HConfigDriverRules
 from .platforms.view_base import (
     ConfigViewInterfaceBase,
@@ -71,12 +73,14 @@ __all__ = (
     "NegationRule",
     "NegationStrategy",
     "NegationSubRule",
+    "NeutralConfig",
     "Platform",
     "RemediationPlugin",
     "RemediationReporter",
     "ReportSummary",
     "TagRule",
     "TextStyle",
+    "UnmodeledResidualError",
     "WorkflowRemediation",
     "get_hconfig",
     "get_hconfig_driver",

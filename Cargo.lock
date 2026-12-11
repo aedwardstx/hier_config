@@ -241,6 +241,7 @@ name = "hier_config"
 version = "4.0.0"
 dependencies = [
  "hier_config_core",
+ "hier_config_ir",
  "mimalloc",
  "pyo3",
  "pyo3-stub-gen",

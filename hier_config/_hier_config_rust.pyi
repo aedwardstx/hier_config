@@ -26,7 +26,9 @@ __all__ = [
     "HConfigView",
     "HierConfigError",
     "InvalidConfigError",
+    "NeutralConfig",
     "NodeComments",
+    "UnmodeledResidualError",
     "WorkflowRemediation",
     "__version__",
     "config_preprocessor",
@@ -618,6 +620,67 @@ class HierConfigError(builtins.Exception):
     r"""
     Base exception for hierarchical configuration errors.
     """
+
+@typing.final
+class NeutralConfig:
+    r"""
+    Vendor-neutral intermediate representation of a network device configuration,
+    paired with an attached residual `HConfig` tree of unmodeled vendor commands.
+    """
+    @property
+    def residual_config(self) -> HConfig:
+        r"""
+        Returns a copy of the attached residual `HConfig` containing unmodeled
+        vendor-specific commands under their canonical parent headers.
+        """
+    @property
+    def has_residuals(self) -> bool:
+        r"""
+        Whether any unmodeled vendor-specific residual commands are attached.
+        """
+    @property
+    def source_platform(self) -> hier_config.models.Platform | None:
+        r"""
+        The source `Platform` from which this configuration was lowered, if any.
+        """
+    @property
+    def hostname(self) -> str | None:
+        r"""
+        The device hostname, if configured.
+        """
+    @classmethod
+    def from_hconfig(cls, hconfig: HConfig) -> NeutralConfig:
+        r"""
+        Lowers a vendor `HConfig` into a vendor-neutral `NeutralConfig` with
+        any unmodeled vendor commands preserved in `residual_config`.
+        """
+    def to_hconfig(
+        self, platform: hier_config.models.Platform | str, *, strict: bool = True
+    ) -> HConfig:
+        r"""
+        Renders this neutral configuration into a target vendor `HConfig`.
+
+        When rendering across vendors with non-empty residuals, `strict=True`
+        raises `UnmodeledResidualError`, while `strict=False` drops cross-vendor
+        residuals and returns the rendered target `HConfig`.
+        """
+    def to_hconfig_with_audit(
+        self, platform: hier_config.models.Platform | str
+    ) -> tuple[HConfig, HConfig | None]:
+        r"""
+        Renders this neutral configuration into a target vendor `HConfig` and
+        returns `(target_hconfig, dropped_residual_hconfig)`.
+
+        When cross-vendor residuals are dropped, the second element is an
+        `HConfig` tree containing the unmodeled source commands; otherwise it is
+        `None`.
+        """
+    def to_json(self, *, include_secrets: bool = False) -> str:
+        r"""
+        Serializes this neutral configuration envelope to JSON.
+
+        Modeled secrets are redacted by default unless `include_secrets=True`.
+        """
 
 @typing.final
 class NodeComments:
@@ -1332,6 +1395,11 @@ class HConfigChild(HConfigBase):
 class InvalidConfigError(HierConfigError):
     r"""
     The supplied configuration is malformed.
+    """
+
+class UnmodeledResidualError(HierConfigError):
+    r"""
+    Cross-vendor rendering failed because unmodeled vendor-specific residual commands remain.
     """
 
 def config_preprocessor(platform_str: str, config_text: str) -> str:

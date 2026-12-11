@@ -2,7 +2,9 @@
 
 // `#[pymethods]` receivers must be owned `PyRef<'_, Self>` values to access
 // base class fields via `.as_ref()`, so clippy's `needless_pass_by_value` is unactionable.
-#![allow(clippy::needless_pass_by_value)]
+// Similarly, PyO3 exposes internal module and method names with a leading underscore
+// (such as `_hier_config_rust`, `_load_native`, and `_rebuild`).
+#![allow(clippy::needless_pass_by_value, clippy::used_underscore_items)]
 
 // Apart from the stub generator entry point, the extension's Rust modules remain
 // crate-private. Keeping them private lets
@@ -14,6 +16,7 @@ pub(crate) mod children;
 pub(crate) mod comments;
 pub(crate) mod errors;
 pub(crate) mod formats;
+pub(crate) mod neutral;
 pub(crate) mod root;
 pub(crate) mod tree;
 pub(crate) mod view;
@@ -24,7 +27,8 @@ use pyo3::prelude::*;
 use base::PyHConfigBase;
 use child::PyHConfigChild;
 use children::{PyHConfigChildren, PyHConfigChildrenIter};
-use errors::{DuplicateChildError, HierConfigError, InvalidConfigError};
+use errors::{DuplicateChildError, HierConfigError, InvalidConfigError, UnmodeledResidualError};
+use neutral::PyNeutralConfig;
 use root::PyHConfig;
 
 /// Gather the stub metadata registered alongside the native Python bindings.
@@ -159,6 +163,10 @@ fn _hier_config_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "InvalidConfigError",
         m.py().get_type::<InvalidConfigError>(),
     )?;
+    m.add(
+        "UnmodeledResidualError",
+        m.py().get_type::<UnmodeledResidualError>(),
+    )?;
     m.add_function(wrap_pyfunction!(get_platform_rules_json, m)?)?;
     m.add_function(wrap_pyfunction!(driver_swap_negation, m)?)?;
     m.add_function(wrap_pyfunction!(convert_to_set_commands, m)?)?;
@@ -175,6 +183,7 @@ fn _hier_config_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHConfigChildren>()?;
     m.add_class::<PyHConfigChildrenIter>()?;
     m.add_class::<comments::PyNodeComments>()?;
+    m.add_class::<PyNeutralConfig>()?;
     m.add_class::<workflow::PyWorkflowRemediation>()?;
     view::register(m)?;
     Ok(())

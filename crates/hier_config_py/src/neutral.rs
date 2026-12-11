@@ -1,0 +1,220 @@
+//! `PyO3` bindings for vendor-neutral device configurations (`hier_config_ir`).
+
+use std::sync::Arc;
+
+use hier_config_core::Platform;
+use hier_config_ir::{NeutralDeviceConfig, RenderMode};
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyType;
+
+use crate::base::PyHConfigBase;
+use crate::errors::{lower_err_to_py, render_err_to_py};
+use crate::root::{PyHConfig, create_py_hconfig};
+use crate::tree::PyRwLockExt;
+
+fn parse_platform_arg(platform_val: &Bound<'_, PyAny>) -> PyResult<Platform> {
+    if let Ok(val) = platform_val.getattr("value")
+        && let Ok(s) = val.extract::<String>()
+    {
+        return s
+            .parse::<Platform>()
+            .map_err(|e| PyValueError::new_err(format!("unknown platform '{s}': {e}")));
+    }
+    if let Ok(s) = platform_val.extract::<String>() {
+        return s
+            .parse::<Platform>()
+            .map_err(|e| PyValueError::new_err(format!("unknown platform '{s}': {e}")));
+    }
+    Err(PyTypeError::new_err(
+        "expected Platform enum or str for platform",
+    ))
+}
+
+fn platform_to_py_enum(py: Python<'_>, platform: Platform) -> PyResult<Py<PyAny>> {
+    let plat_str = match platform {
+        Platform::AristaEos => "ARISTA_EOS",
+        Platform::ArubaAoscx => "ARUBA_AOSCX",
+        Platform::CiscoIos => "CISCO_IOS",
+        Platform::CiscoNxos => "CISCO_NXOS",
+        Platform::CiscoXr => "CISCO_XR",
+        Platform::FortinetFortios => "FORTINET_FORTIOS",
+        Platform::Generic => "GENERIC",
+        Platform::HpComware5 => "HP_COMWARE5",
+        Platform::HpProcurve => "HP_PROCURVE",
+        Platform::HuaweiVrp => "HUAWEI_VRP",
+        Platform::JuniperJunos => "JUNIPER_JUNOS",
+        Platform::NokiaSrl => "NOKIA_SRL",
+        Platform::RuckusFastiron => "RUCKUS_FASTIRON",
+        Platform::Vyos => "VYOS",
+    };
+    let models = py.import("hier_config.models")?;
+    let enum_member = models.getattr("Platform")?.getattr(plat_str)?;
+    Ok(enum_member.into_any().unbind())
+}
+
+/// Vendor-neutral intermediate representation of a network device configuration,
+/// paired with an attached residual `HConfig` tree of unmodeled vendor commands.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(module = "hier_config._hier_config_rust", name = "NeutralConfig")]
+#[derive(Debug)]
+pub struct PyNeutralConfig {
+    inner: Arc<NeutralDeviceConfig>,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyNeutralConfig {
+    /// Lowers a vendor `HConfig` into a vendor-neutral `NeutralConfig` with
+    /// any unmodeled vendor commands preserved in `residual_config`.
+    #[classmethod]
+    #[pyo3(signature = (hconfig))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn from_hconfig(
+        cls: &Bound<'_, PyType>,
+        #[gen_stub(override_type(type_repr="HConfig", imports=()))] hconfig: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let py = cls.py();
+        let hconfig_ref = hconfig.extract::<PyRef<'_, PyHConfig>>()?;
+        let base: &PyHConfigBase = hconfig_ref.as_ref();
+        base.tree.sync_rules(py)?;
+        let shared = Arc::clone(&base.tree);
+        let device = py.detach(move || {
+            let tree = shared.tree.read_py()?;
+            hier_config_ir::lower_tree(&tree).map_err(lower_err_to_py)
+        })?;
+        Ok(Self {
+            inner: Arc::new(device),
+        })
+    }
+
+    /// Renders this neutral configuration into a target vendor `HConfig`.
+    ///
+    /// When rendering across vendors with non-empty residuals, `strict=True`
+    /// raises `UnmodeledResidualError`, while `strict=False` drops cross-vendor
+    /// residuals and returns the rendered target `HConfig`.
+    #[pyo3(signature = (platform, *, strict = true))]
+    #[gen_stub(override_return_type(type_repr="HConfig", imports=()))]
+    fn to_hconfig(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="hier_config.models.Platform | str", imports=("hier_config.models")))]
+        platform: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] strict: bool,
+    ) -> PyResult<Py<PyHConfig>> {
+        let target = parse_platform_arg(platform)?;
+        let mode = if strict {
+            RenderMode::Strict
+        } else {
+            RenderMode::AuditDropResidual
+        };
+        let inner = Arc::clone(&self.inner);
+        let output = py.detach(move || {
+            hier_config_ir::render_tree(&inner, target, mode).map_err(render_err_to_py)
+        })?;
+        let driver_obj = PyHConfig::get_default_driver(py, target)?;
+        create_py_hconfig(py, output.tree, target, driver_obj)
+    }
+
+    /// Renders this neutral configuration into a target vendor `HConfig` and
+    /// returns `(target_hconfig, dropped_residual_hconfig)`.
+    ///
+    /// When cross-vendor residuals are dropped, the second element is an
+    /// `HConfig` tree containing the unmodeled source commands; otherwise it is
+    /// `None`.
+    #[pyo3(signature = (platform))]
+    #[gen_stub(override_return_type(type_repr="tuple[HConfig, HConfig | None]", imports=()))]
+    fn to_hconfig_with_audit(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="hier_config.models.Platform | str", imports=("hier_config.models")))]
+        platform: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyHConfig>, Option<Py<PyHConfig>>)> {
+        let target = parse_platform_arg(platform)?;
+        let inner = Arc::clone(&self.inner);
+        let output = py.detach(move || {
+            hier_config_ir::render_tree(&inner, target, RenderMode::AuditDropResidual)
+                .map_err(render_err_to_py)
+        })?;
+        let target_driver = PyHConfig::get_default_driver(py, target)?;
+        let target_hconfig = create_py_hconfig(py, output.tree, target, target_driver)?;
+        let dropped = match output.dropped_residual {
+            Some(res_tree) => {
+                let res_platform = res_tree.driver.platform;
+                let res_driver = PyHConfig::get_default_driver(py, res_platform)?;
+                Some(create_py_hconfig(py, res_tree, res_platform, res_driver)?)
+            }
+            None => None,
+        };
+        Ok((target_hconfig, dropped))
+    }
+
+    /// Returns a copy of the attached residual `HConfig` containing unmodeled
+    /// vendor-specific commands under their canonical parent headers.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="HConfig", imports=()))]
+    fn residual_config(&self, py: Python<'_>) -> PyResult<Py<PyHConfig>> {
+        let res_tree = self.inner.residual.tree.clone();
+        let res_platform = res_tree.driver.platform;
+        let driver_obj = PyHConfig::get_default_driver(py, res_platform)?;
+        create_py_hconfig(py, res_tree, res_platform, driver_obj)
+    }
+
+    /// Whether any unmodeled vendor-specific residual commands are attached.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn has_residuals(&self) -> bool {
+        !self.inner.residual.is_empty()
+    }
+
+    /// The source `Platform` from which this configuration was lowered, if any.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="hier_config.models.Platform | None", imports=("hier_config.models")))]
+    fn source_platform(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.inner
+            .residual
+            .source_platform
+            .map(|plat| platform_to_py_enum(py, plat))
+            .transpose()
+    }
+
+    /// The device hostname, if configured.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="str | None", imports=()))]
+    fn hostname(&self) -> Option<String> {
+        self.inner.model.hostname.clone()
+    }
+
+    /// Serializes this neutral configuration envelope to JSON.
+    ///
+    /// Modeled secrets are redacted by default unless `include_secrets=True`.
+    #[pyo3(signature = (*, include_secrets = false))]
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn to_json(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] include_secrets: bool,
+    ) -> PyResult<String> {
+        let inner = Arc::clone(&self.inner);
+        py.detach(move || {
+            inner
+                .to_json(include_secrets)
+                .map_err(|err| PyValueError::new_err(err.to_string()))
+        })
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        let host = self.inner.model.hostname.as_deref();
+        let platform = self
+            .inner
+            .residual
+            .source_platform
+            .as_ref()
+            .map(Platform::as_str);
+        format!(
+            "NeutralConfig(hostname={host:?}, source_platform={platform:?}, has_residuals={})",
+            !self.inner.residual.is_empty(),
+        )
+    }
+}

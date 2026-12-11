@@ -5,12 +5,20 @@ from ipaddress import IPv4Address, IPv4Interface
 from typing_extensions import assert_type
 
 from _hier_config_rust import HConfig as LegacyHConfig
-from hier_config import HConfig, HConfigChild, Platform, RemediationPlugin
+from hier_config import (
+    HConfig,
+    HConfigChild,
+    NeutralConfig,
+    Platform,
+    RemediationPlugin,
+    UnmodeledResidualError,
+)
 from hier_config import WorkflowRemediation
 from hier_config._hier_config_rust import HConfig as NativeHConfig
 from hier_config.base import HConfigBase
 from hier_config.child import HConfigChild as ChildFacade
 from hier_config.children import HConfigChildren
+from hier_config.neutral import NeutralConfig as NeutralFacade
 from hier_config.platforms.models import Vlan
 from hier_config.platforms.view_base import ConfigViewInterfaceBase, HConfigViewBase
 from hier_config.registry import get_hconfig_driver
@@ -61,3 +69,17 @@ def check_plugins(plugin: RemediationPlugin) -> None:
     assert_type(workflow.plugins[0](config), None)
     assert_type(workflow.remediation_config, HConfig)
     assert_type(workflow.rollback_config, HConfig)
+
+
+neutral = NeutralConfig.from_hconfig(config)
+assert_type(neutral, NeutralFacade)
+assert_type(neutral.hostname, str | None)
+assert_type(neutral.source_platform, Platform | None)
+assert_type(neutral.has_residuals, bool)
+assert_type(neutral.residual_config, HConfig)
+assert_type(neutral.to_hconfig(Platform.CISCO_IOS), HConfig)
+assert_type(neutral.to_hconfig("arista_eos", strict=False), HConfig)
+assert_type(neutral.to_hconfig_with_audit(Platform.ARISTA_EOS), tuple[HConfig, HConfig | None])
+assert_type(neutral.to_json(), str)
+assert_type(neutral.to_json(include_secrets=True), str)
+_residual_err: type[UnmodeledResidualError] = UnmodeledResidualError

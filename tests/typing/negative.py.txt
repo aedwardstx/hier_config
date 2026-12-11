@@ -1,6 +1,12 @@
 """Each marked misuse must produce the matching diagnostic on that exact line."""
 
-from hier_config import HConfig, HConfigChild, Platform, WorkflowRemediation
+from hier_config import (
+    HConfig,
+    HConfigChild,
+    NeutralConfig,
+    Platform,
+    WorkflowRemediation,
+)
 from hier_config.platforms.models import Vlan
 from hier_config.platforms.view_base import HConfigViewBase
 from hier_config.workflows import RemediationTransform
@@ -38,3 +44,11 @@ WorkflowRemediation(config, config, plugins=(wrong_return,))  # error: mypy=arg-
 workflow = WorkflowRemediation(config, config)
 bad_plugins: tuple[str, ...] = workflow.plugins  # error: mypy=assignment pyright=reportAssignmentType
 workflow.plugins[0]("not a config")  # error: mypy=arg-type pyright=reportArgumentType
+
+neutral = NeutralConfig.from_hconfig(config)
+NeutralConfig.from_hconfig("not a config")  # error: mypy=arg-type pyright=reportArgumentType
+neutral.to_hconfig(42)  # error: mypy=arg-type pyright=reportArgumentType
+neutral.to_hconfig(Platform.ARISTA_EOS, strict="yes")  # error: mypy=arg-type pyright=reportArgumentType
+bad_has_residuals: str = neutral.has_residuals  # error: mypy=assignment pyright=reportAssignmentType
+bad_residual_cfg: str = neutral.residual_config  # error: mypy=assignment pyright=reportAssignmentType
+bad_audit: HConfig = neutral.to_hconfig_with_audit(Platform.ARISTA_EOS)  # error: mypy=assignment pyright=reportAssignmentType

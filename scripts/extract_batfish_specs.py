@@ -518,7 +518,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         junit_root=args.junit_root,
         pybatfish_root=args.pybatfish_root,
     )
-    rendered = json.dumps(bundle, indent=2, sort_keys=True) + "\n"
+    rendered = f"{json.dumps(bundle, indent=2, sort_keys=True)}\n"
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered, encoding="utf-8")

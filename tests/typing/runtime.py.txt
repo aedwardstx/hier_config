@@ -21,6 +21,7 @@ modules = (
     "hier_config.child",
     "hier_config.children",
     "hier_config.exceptions",
+    "hier_config.neutral",
     "hier_config.platforms.view_base",
     "hier_config.workflows",
 )
@@ -64,3 +65,10 @@ assert config.to_lines() == ("hostname wheel-consumer",)
 assert config.children[0] is not None
 assert config.children["hostname wheel-consumer"].text == "hostname wheel-consumer"
 assert len(config.children[:]) == 1
+
+assert hier_config.NeutralConfig is native.NeutralConfig
+assert hier_config.UnmodeledResidualError is native.UnmodeledResidualError
+neutral = hier_config.NeutralConfig.from_hconfig(config)
+assert neutral.hostname == "wheel-consumer"
+assert neutral.source_platform is Platform.CISCO_IOS
+assert neutral.has_residuals is False

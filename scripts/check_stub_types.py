@@ -394,6 +394,7 @@ def build_probes() -> dict[str, list[object]]:
             "HConfigChild",
             "HConfigChildren",
             "HConfigView",
+            "NeutralConfig",
             "WorkflowRemediation",
         )
     }
@@ -421,8 +422,23 @@ def build_probes() -> dict[str, list[object]]:
         for probe in probes["ConfigViewInterface"]
         if isinstance(probe, ConfigViewInterface)
     ]
+    probes["NeutralConfig"] = _neutral_probes(by_platform)
     probes["WorkflowRemediation"] = _workflow_probes(by_platform)
     return probes
+
+
+def _neutral_probes(by_platform: dict[str, list[HConfig]]) -> list[object]:
+    """Lower supported-platform fixtures into `NeutralConfig` probes."""
+    from hier_config.neutral import NeutralConfig
+
+    built: list[object] = []
+    for configs in by_platform.values():
+        for config in configs:
+            try:
+                built.append(NeutralConfig.from_hconfig(config))
+            except PROBE_ERRORS:  # pragma: no cover - platform specific
+                continue
+    return built
 
 
 def _workflow_probes(by_platform: dict[str, list[HConfig]]) -> list[object]:

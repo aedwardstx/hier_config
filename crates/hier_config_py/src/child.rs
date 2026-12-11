@@ -413,8 +413,7 @@ impl PyHConfigChild {
             let tree = base.read_tree()?;
             tree.arena
                 .get(base.node_id)
-                .map(|n| n.comments().iter().cloned().collect())
-                .unwrap_or_default()
+                .map_or_default(|n| n.comments().iter().cloned().collect())
         };
         let tags = slf.as_ref().tags(py)?;
         let root_obj = Self::root(slf)?;

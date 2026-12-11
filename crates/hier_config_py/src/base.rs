@@ -578,8 +578,7 @@ impl PyHConfigBase {
             my_tree
                 .arena
                 .get(self.node_id)
-                .map(|n| n.children.as_slice().to_vec())
-                .unwrap_or_default()
+                .map_or_default(|n| n.children.as_slice().to_vec())
         };
 
         for cid in child_ids {
