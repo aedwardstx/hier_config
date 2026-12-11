@@ -1,0 +1,1607 @@
+//! Bidirectional vendor-neutral codec for set-style Juniper Junos (`Platform::JuniperJunos`).
+
+use crate::codec::{LowerError, PlatformCodec, RenderError};
+use crate::platforms::arista_eos::canonicalize_port_token;
+use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
+use crate::residual::ConsumedNodes;
+use crate::schema::{
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
+    NeutralInterface, NeutralVlan, NeutralVrf, StaticRoute, StaticRouteNextHop, StructureId,
+    StructureKind, StructureRef, SwitchportMode,
+};
+use hier_config_core::{NodeId, Platform, Tree};
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+/// Bidirectional [`PlatformCodec`] implementation for set-style Juniper Junos configurations.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JuniperJunosCodec;
+
+/// Shared static [`JuniperJunosCodec`] instance registered in [`crate::codec_for_platform`].
+pub static JUNIPER_JUNOS_CODEC: JuniperJunosCodec = JuniperJunosCodec;
+
+impl PlatformCodec for JuniperJunosCodec {
+    fn platform(&self) -> Platform {
+        Platform::JuniperJunos
+    }
+
+    fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
+        let mut out = Tree::new(tree.driver.clone());
+        let root_children: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
+
+        for child_id in root_children {
+            let Some(node) = tree.get(child_id) else {
+                continue;
+            };
+            let trimmed = node.text.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('!')
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("set !")
+                || trimmed.starts_with("set #")
+            {
+                continue;
+            }
+            let canonical_line = canonicalize_junos_set_line(trimmed);
+            out.add_child(out.root, &canonical_line, false, false)?;
+        }
+
+        Ok(out)
+    }
+
+    fn lower(
+        &self,
+        canonical_tree: &Tree,
+        consumed: &mut ConsumedNodes,
+    ) -> Result<NeutralConfig, LowerError> {
+        let mut model = NeutralConfig::new();
+        let mut state = JunosLowerState::default();
+
+        let root_children: Vec<NodeId> = canonical_tree.arena[canonical_tree.root]
+            .children
+            .iter()
+            .collect();
+
+        for child_id in root_children {
+            let Some(node) = canonical_tree.get(child_id) else {
+                continue;
+            };
+            if !node.is_leaf() {
+                continue;
+            }
+            let text = node.text.trim();
+            let tokens = tokenize_junos_line(text);
+            let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+            if refs.first() != Some(&"set") {
+                continue;
+            }
+            if lower_set_tokens(&refs[1..], text, child_id, &mut model, &mut state) {
+                consumed.mark(child_id);
+            }
+        }
+
+        finalize_junos_state(state, &mut model, consumed);
+        model.structure_references.sort_by(|a, b| {
+            (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
+        });
+        Ok(model)
+    }
+
+    fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError> {
+        let mut tree = Tree::for_platform(Platform::JuniperJunos);
+
+        if let Some(hostname) = &model.hostname {
+            tree.add_child(
+                tree.root,
+                &format!("set system host-name {hostname}"),
+                false,
+                false,
+            )?;
+        }
+
+        emit_interfaces(&mut tree, &model.interfaces)?;
+        emit_vlans(&mut tree, &model.vlans)?;
+        emit_global_static_routes(&mut tree, &model.static_routes)?;
+        emit_routing_instances(&mut tree, model)?;
+        emit_ipv4_filters(&mut tree, &model.ipv4_acls)?;
+        emit_ipv6_filters(&mut tree, &model.ipv6_acls)?;
+
+        Ok(tree)
+    }
+}
+
+#[derive(Default)]
+struct JunosLowerState {
+    /// Static routes keyed by `(vrf, prefix)` preserving insertion order.
+    route_order: Vec<(String, IpPrefix)>,
+    routes: BTreeMap<(String, IpPrefix), RouteAccumulator>,
+    /// Named VLAN references on interfaces (`interface_name`, `vlan_token`, `node_id`, `line_text`).
+    pending_iface_vlans: Vec<(String, String, NodeId, String)>,
+    /// Ordered IPv4 firewall filter builders.
+    v4_filters: BTreeMap<String, FilterBuilder<Ipv4Prefix>>,
+    /// Ordered IPv6 firewall filter builders.
+    v6_filters: BTreeMap<String, FilterBuilder<Ipv6Prefix>>,
+}
+
+#[derive(Default)]
+struct RouteAccumulator {
+    next_hops: Vec<(StaticRouteNextHop, NodeId, String)>,
+    preference: Option<(u8, NodeId)>,
+    tag: Option<(u32, NodeId)>,
+}
+
+struct FilterBuilder<P> {
+    term_order: Vec<String>,
+    terms: BTreeMap<String, TermBuilder<P>>,
+}
+
+impl<P> Default for FilterBuilder<P> {
+    fn default() -> Self {
+        Self {
+            term_order: Vec::new(),
+            terms: BTreeMap::new(),
+        }
+    }
+}
+
+struct TermBuilder<P> {
+    action: Option<AclAction>,
+    protocol: IpProtocol,
+    src_prefix: Option<P>,
+    dst_prefix: Option<P>,
+    src_ports: Vec<PortRange>,
+    dst_ports: Vec<PortRange>,
+    tcp_flags: Option<TcpFlags>,
+    icmp_type: Option<u8>,
+    icmp_code: Option<u8>,
+    log: bool,
+    node_ids: Vec<NodeId>,
+}
+
+impl<P> Default for TermBuilder<P> {
+    fn default() -> Self {
+        Self {
+            action: None,
+            protocol: IpProtocol::Any,
+            src_prefix: None,
+            dst_prefix: None,
+            src_ports: Vec::new(),
+            dst_ports: Vec::new(),
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            log: false,
+            node_ids: Vec::new(),
+        }
+    }
+}
+
+fn canonicalize_junos_set_line(line: &str) -> String {
+    let tokens = tokenize_junos_line(line);
+    let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    if refs.first() != Some(&"set") {
+        return line.to_string();
+    }
+
+    let mut out = tokens.clone();
+
+    // Normalize legacy `port-mode` -> `interface-mode`
+    if refs.len() >= 8
+        && refs[1] == "interfaces"
+        && refs[3] == "unit"
+        && refs[5] == "family"
+        && refs[6] == "ethernet-switching"
+        && refs[7] == "port-mode"
+    {
+        out[7] = "interface-mode".to_string();
+    }
+
+    // Normalize `then reject` -> `then discard` on firewall filters
+    if refs.len() >= 9
+        && refs[1] == "firewall"
+        && refs[2] == "family"
+        && refs[4] == "filter"
+        && refs[6] == "term"
+    {
+        if refs[8] == "then" && refs.get(9) == Some(&"reject") {
+            out[9] = "discard".to_string();
+        } else if refs[8] == "from"
+            && matches!(refs.get(9), Some(&"source-port" | &"destination-port"))
+            && let Some(port_tok) = refs.get(10)
+        {
+            out[10] = canonicalize_port_range_token(port_tok);
+        }
+    }
+
+    // Normalize `reject` -> `discard` on static routes
+    if let Some(last) = out.last_mut()
+        && last == "reject"
+        && refs.contains(&"static")
+        && refs.contains(&"route")
+    {
+        *last = "discard".to_string();
+    }
+
+    format_junos_tokens(&out)
+}
+
+fn canonicalize_port_range_token(tok: &str) -> String {
+    if let Some((start, end)) = tok.split_once('-') {
+        format!(
+            "{}-{}",
+            canonicalize_port_token(start),
+            canonicalize_port_token(end)
+        )
+    } else {
+        canonicalize_port_token(tok)
+    }
+}
+
+fn tokenize_junos_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+
+    for ch in line.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch.is_ascii_whitespace() && !in_quotes {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn format_junos_token(tok: &str) -> String {
+    if tok.is_empty() || tok.chars().any(char::is_whitespace) {
+        format!("\"{tok}\"")
+    } else {
+        tok.to_string()
+    }
+}
+
+fn format_junos_tokens(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|t| format_junos_token(t))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn lower_set_tokens(
+    tokens: &[&str],
+    line_text: &str,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) -> bool {
+    match tokens {
+        ["system", "host-name", host] => {
+            model.hostname = Some((*host).to_string());
+            true
+        }
+        ["interfaces", iface, rest @ ..] => {
+            lower_interface_tokens(iface, rest, line_text, node_id, model, state)
+        }
+        ["vlans", vlan_name, "vlan-id", vid_str] => lower_vlan_tokens(vlan_name, vid_str, model),
+        ["routing-options", rest @ ..] => {
+            lower_routing_options_tokens(DEFAULT_VRF, rest, line_text, node_id, state)
+        }
+        ["routing-instances", vrf, rest @ ..] => {
+            lower_routing_instance_tokens(vrf, rest, line_text, node_id, model, state)
+        }
+        [
+            "firewall",
+            "family",
+            family,
+            "filter",
+            filter_name,
+            "term",
+            term_name,
+            rest @ ..,
+        ] => lower_firewall_tokens(family, filter_name, term_name, rest, node_id, state),
+        _ => false,
+    }
+}
+
+fn ensure_interface<'a>(
+    model: &'a mut NeutralConfig,
+    iface_name: &str,
+) -> &'a mut NeutralInterface {
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::Interface, iface_name));
+    model
+        .interfaces
+        .entry(iface_name.to_string())
+        .or_insert_with(|| NeutralInterface::new(iface_name))
+}
+
+fn lower_interface_tokens(
+    phys_name: &str,
+    rest: &[&str],
+    line_text: &str,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) -> bool {
+    match rest {
+        ["description", desc] => {
+            ensure_interface(model, phys_name).description = Some((*desc).to_string());
+            true
+        }
+        ["disable"] => {
+            ensure_interface(model, phys_name).enabled = false;
+            true
+        }
+        ["mtu", mtu_str] => {
+            if let Ok(mtu) = mtu_str.parse::<u32>() {
+                ensure_interface(model, phys_name).mtu = Some(mtu);
+                true
+            } else {
+                false
+            }
+        }
+        ["ether-options" | "gigether-options", "802.3ad", ae_name] => {
+            ensure_interface(model, phys_name).bundle_id = Some((*ae_name).to_string());
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Interface, *ae_name),
+                context: format!("interface {phys_name} bundle_id"),
+                line_text: Some(line_text.to_string()),
+            });
+            true
+        }
+        ["native-vlan-id", vid_str] => {
+            if let Ok(vid) = vid_str.parse::<u16>() {
+                ensure_interface(model, phys_name).native_vlan = Some(vid);
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::Vlan, vid.to_string()),
+                    context: format!("interface {phys_name} native_vlan"),
+                    line_text: Some(line_text.to_string()),
+                });
+                true
+            } else {
+                false
+            }
+        }
+        ["unit", unit_str, unit_rest @ ..] => {
+            let logical_name = format!("{phys_name}.{unit_str}");
+            lower_unit_tokens(&logical_name, unit_rest, line_text, node_id, model, state)
+        }
+        _ => false,
+    }
+}
+
+fn lower_unit_tokens(
+    logical_name: &str,
+    rest: &[&str],
+    line_text: &str,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) -> bool {
+    match rest {
+        ["description", desc] => {
+            ensure_interface(model, logical_name).description = Some((*desc).to_string());
+            true
+        }
+        ["disable"] => {
+            ensure_interface(model, logical_name).enabled = false;
+            true
+        }
+        ["vlan-id", vid_str] => {
+            if let Ok(vid) = vid_str.parse::<u16>() {
+                ensure_interface(model, logical_name).access_vlan = Some(vid);
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::Vlan, vid.to_string()),
+                    context: format!("interface {logical_name} access_vlan"),
+                    line_text: Some(line_text.to_string()),
+                });
+                true
+            } else {
+                false
+            }
+        }
+        ["family", family, family_rest @ ..] => lower_unit_family_tokens(
+            logical_name,
+            family,
+            family_rest,
+            line_text,
+            node_id,
+            model,
+            state,
+        ),
+        _ => false,
+    }
+}
+
+fn lower_unit_family_tokens(
+    logical_name: &str,
+    family: &str,
+    rest: &[&str],
+    line_text: &str,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) -> bool {
+    match (family, rest) {
+        ("inet", ["address", cidr]) => {
+            if let Ok(prefix) = cidr.parse::<Ipv4Prefix>() {
+                ensure_interface(model, logical_name)
+                    .ipv4_addresses
+                    .push(prefix);
+                true
+            } else {
+                false
+            }
+        }
+        ("inet6", ["address", cidr]) => {
+            if let Ok(prefix) = cidr.parse::<Ipv6Prefix>() {
+                ensure_interface(model, logical_name)
+                    .ipv6_addresses
+                    .push(prefix);
+                true
+            } else {
+                false
+            }
+        }
+        ("inet", ["mtu", mtu_str]) => {
+            if let Ok(mtu) = mtu_str.parse::<u32>() {
+                ensure_interface(model, logical_name).mtu = Some(mtu);
+                true
+            } else {
+                false
+            }
+        }
+        ("inet" | "inet6", ["filter", dir @ ("input" | "output"), acl_name]) => {
+            lower_unit_filter_ref(logical_name, family, dir, acl_name, line_text, model);
+            true
+        }
+        ("ethernet-switching", ["interface-mode" | "port-mode", "access"]) => {
+            ensure_interface(model, logical_name).switchport_mode = Some(SwitchportMode::Access);
+            true
+        }
+        ("ethernet-switching", ["interface-mode" | "port-mode", "trunk"]) => {
+            ensure_interface(model, logical_name).switchport_mode = Some(SwitchportMode::Trunk);
+            true
+        }
+        ("ethernet-switching", ["native-vlan-id", vid_str]) => {
+            if let Ok(vid) = vid_str.parse::<u16>() {
+                ensure_interface(model, logical_name).native_vlan = Some(vid);
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::Vlan, vid.to_string()),
+                    context: format!("interface {logical_name} native_vlan"),
+                    line_text: Some(line_text.to_string()),
+                });
+                true
+            } else {
+                false
+            }
+        }
+        ("ethernet-switching", ["vlan", "members", member]) => {
+            ensure_interface(model, logical_name);
+            state.pending_iface_vlans.push((
+                logical_name.to_string(),
+                (*member).to_string(),
+                node_id,
+                line_text.to_string(),
+            ));
+            false
+        }
+        _ => false,
+    }
+}
+
+fn lower_unit_filter_ref(
+    logical_name: &str,
+    family: &str,
+    dir: &str,
+    acl_name: &str,
+    line_text: &str,
+    model: &mut NeutralConfig,
+) {
+    let iface = ensure_interface(model, logical_name);
+    let (kind, field) = match (family, dir) {
+        ("inet", "input") => {
+            iface.ingress_ipv4_acl = Some(acl_name.to_string());
+            (StructureKind::Ipv4Acl, "ingress_ipv4_acl")
+        }
+        ("inet", _) => {
+            iface.egress_ipv4_acl = Some(acl_name.to_string());
+            (StructureKind::Ipv4Acl, "egress_ipv4_acl")
+        }
+        (_, "input") => {
+            iface.ingress_ipv6_acl = Some(acl_name.to_string());
+            (StructureKind::Ipv6Acl, "ingress_ipv6_acl")
+        }
+        _ => {
+            iface.egress_ipv6_acl = Some(acl_name.to_string());
+            (StructureKind::Ipv6Acl, "egress_ipv6_acl")
+        }
+    };
+    model.structure_references.push(StructureRef {
+        target: StructureId::new(kind, acl_name),
+        context: format!("interface {logical_name} {field}"),
+        line_text: Some(line_text.to_string()),
+    });
+}
+
+fn lower_vlan_tokens(vlan_name: &str, vid_str: &str, model: &mut NeutralConfig) -> bool {
+    let Ok(vid) = vid_str.parse::<u16>() else {
+        return false;
+    };
+    if vid == 0 || vid > 4094 {
+        return false;
+    }
+    let vlan = model
+        .vlans
+        .entry(vid)
+        .or_insert_with(|| NeutralVlan::new(vid));
+    vlan.name = Some(vlan_name.to_string());
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
+    true
+}
+
+fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut NeutralVrf {
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::Vrf, vrf_name));
+    model
+        .vrfs
+        .entry(vrf_name.to_string())
+        .or_insert_with(|| NeutralVrf {
+            name: vrf_name.to_string(),
+            ..NeutralVrf::default()
+        })
+}
+
+fn lower_routing_instance_tokens(
+    vrf_name: &str,
+    rest: &[&str],
+    line_text: &str,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) -> bool {
+    match rest {
+        ["instance-type", "virtual-router" | "vrf"] => {
+            ensure_vrf(model, vrf_name);
+            true
+        }
+        ["description", desc] => {
+            ensure_vrf(model, vrf_name).description = Some((*desc).to_string());
+            true
+        }
+        ["route-distinguisher", rd] => {
+            ensure_vrf(model, vrf_name).route_distinguisher = Some((*rd).to_string());
+            true
+        }
+        ["interface", iface_name] => {
+            ensure_vrf(model, vrf_name);
+            ensure_interface(model, iface_name).vrf = Some(vrf_name.to_string());
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Vrf, vrf_name),
+                context: format!("routing-instances {vrf_name} interface {iface_name}"),
+                line_text: Some(line_text.to_string()),
+            });
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Interface, *iface_name),
+                context: format!("routing-instances {vrf_name} interface"),
+                line_text: Some(line_text.to_string()),
+            });
+            true
+        }
+        ["routing-options", ro_rest @ ..] => {
+            ensure_vrf(model, vrf_name);
+            lower_routing_options_tokens(vrf_name, ro_rest, line_text, node_id, state)
+        }
+        _ => false,
+    }
+}
+
+fn lower_routing_options_tokens(
+    vrf_name: &str,
+    rest: &[&str],
+    line_text: &str,
+    node_id: NodeId,
+    state: &mut JunosLowerState,
+) -> bool {
+    let (prefix, tail) = match rest {
+        ["static", "route", prefix_str, tail @ ..] => {
+            let Ok(v4) = prefix_str.parse::<Ipv4Prefix>() else {
+                return false;
+            };
+            (IpPrefix::V4(v4), tail)
+        }
+        ["rib", rib_name, "static", "route", prefix_str, tail @ ..]
+            if rib_name.ends_with("inet6.0") =>
+        {
+            let Ok(v6) = prefix_str.parse::<Ipv6Prefix>() else {
+                return false;
+            };
+            (IpPrefix::V6(v6), tail)
+        }
+        _ => return false,
+    };
+
+    let key = (vrf_name.to_string(), prefix);
+    if !state.routes.contains_key(&key) {
+        state.route_order.push(key.clone());
+    }
+    let acc = state.routes.entry(key).or_default();
+
+    match tail {
+        ["next-hop", nh] => {
+            let next_hop = nh.parse::<IpAddr>().map_or_else(
+                |_| StaticRouteNextHop::Interface {
+                    interface: (*nh).to_string(),
+                },
+                |address| StaticRouteNextHop::Ip { address },
+            );
+            acc.next_hops
+                .push((next_hop, node_id, line_text.to_string()));
+            // Consumed in finalize_junos_state once route is materialized.
+            false
+        }
+        ["discard" | "reject"] => {
+            acc.next_hops
+                .push((StaticRouteNextHop::Discard, node_id, line_text.to_string()));
+            false
+        }
+        ["preference", pref_str] => {
+            if let Ok(pref) = pref_str.parse::<u8>() {
+                acc.preference = Some((pref, node_id));
+            }
+            false
+        }
+        ["tag", tag_str] => {
+            if let Ok(tag) = tag_str.parse::<u32>() {
+                acc.tag = Some((tag, node_id));
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn lower_firewall_tokens(
+    family: &str,
+    filter_name: &str,
+    term_name: &str,
+    rest: &[&str],
+    node_id: NodeId,
+    state: &mut JunosLowerState,
+) -> bool {
+    match family {
+        "inet" => {
+            let filter = state.v4_filters.entry(filter_name.to_string()).or_default();
+            if !filter.terms.contains_key(term_name) {
+                filter.term_order.push(term_name.to_string());
+            }
+            let term = filter.terms.entry(term_name.to_string()).or_default();
+            if apply_v4_term_tokens(term, rest) {
+                term.node_ids.push(node_id);
+            }
+            // Nodes are marked consumed in finalize once term action is verified.
+            false
+        }
+        "inet6" => {
+            let filter = state.v6_filters.entry(filter_name.to_string()).or_default();
+            if !filter.terms.contains_key(term_name) {
+                filter.term_order.push(term_name.to_string());
+            }
+            let term = filter.terms.entry(term_name.to_string()).or_default();
+            if apply_v6_term_tokens(term, rest) {
+                term.node_ids.push(node_id);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn apply_v4_term_tokens(term: &mut TermBuilder<Ipv4Prefix>, rest: &[&str]) -> bool {
+    match rest {
+        ["from", "source-address", cidr] => {
+            if let Ok(prefix) = cidr.parse::<Ipv4Prefix>() {
+                term.src_prefix = Some(prefix);
+                true
+            } else {
+                false
+            }
+        }
+        ["from", "destination-address", cidr] => {
+            if let Ok(prefix) = cidr.parse::<Ipv4Prefix>() {
+                term.dst_prefix = Some(prefix);
+                true
+            } else {
+                false
+            }
+        }
+        other => apply_common_term_tokens(term, other),
+    }
+}
+
+fn apply_v6_term_tokens(term: &mut TermBuilder<Ipv6Prefix>, rest: &[&str]) -> bool {
+    match rest {
+        ["from", "source-address", cidr] => {
+            if let Ok(prefix) = cidr.parse::<Ipv6Prefix>() {
+                term.src_prefix = Some(prefix);
+                true
+            } else {
+                false
+            }
+        }
+        ["from", "destination-address", cidr] => {
+            if let Ok(prefix) = cidr.parse::<Ipv6Prefix>() {
+                term.dst_prefix = Some(prefix);
+                true
+            } else {
+                false
+            }
+        }
+        other => apply_common_term_tokens(term, other),
+    }
+}
+
+fn apply_common_term_tokens<P>(term: &mut TermBuilder<P>, rest: &[&str]) -> bool {
+    match rest {
+        ["from", "protocol" | "next-header", proto_str] => {
+            if let Ok(proto) = proto_str.parse::<IpProtocol>() {
+                term.protocol = proto;
+                true
+            } else {
+                false
+            }
+        }
+        ["from", "source-port", port_str] => {
+            if let Some(range) = parse_junos_port_range(port_str) {
+                term.src_ports.push(range);
+                true
+            } else {
+                false
+            }
+        }
+        ["from", "destination-port", port_str] => {
+            if let Some(range) = parse_junos_port_range(port_str) {
+                term.dst_ports.push(range);
+                true
+            } else {
+                false
+            }
+        }
+        ["from", "icmp-type", num_str] => {
+            if let Ok(t) = num_str.parse::<u8>() {
+                term.icmp_type = Some(t);
+                true
+            } else {
+                false
+            }
+        }
+        ["from", "icmp-code", num_str] => {
+            if let Ok(c) = num_str.parse::<u8>() {
+                term.icmp_code = Some(c);
+                true
+            } else {
+                false
+            }
+        }
+        ["from", "tcp-flags", flag_str] => {
+            if let Some(flags) = parse_junos_tcp_flags(flag_str) {
+                term.tcp_flags = Some(flags);
+                true
+            } else {
+                false
+            }
+        }
+        ["then", "accept"] => {
+            term.action = Some(AclAction::Permit);
+            true
+        }
+        ["then", "discard" | "reject"] => {
+            term.action = Some(AclAction::Deny);
+            true
+        }
+        ["then", "log"] => {
+            term.log = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn finalize_junos_state(
+    state: JunosLowerState,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    finalize_pending_iface_vlans(state.pending_iface_vlans, model, consumed);
+    finalize_static_routes(state.route_order, &state.routes, model, consumed);
+    finalize_v4_filters(state.v4_filters, model, consumed);
+    finalize_v6_filters(state.v6_filters, model, consumed);
+}
+
+fn finalize_pending_iface_vlans(
+    pending: Vec<(String, String, NodeId, String)>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let vlan_name_to_id: BTreeMap<String, u16> = model
+        .vlans
+        .values()
+        .filter_map(|v| v.name.as_ref().map(|n| (n.clone(), v.id)))
+        .collect();
+
+    for (iface_name, member, node_id, line_text) in pending {
+        let resolved_vid = member
+            .parse::<u16>()
+            .ok()
+            .filter(|&v| v > 0 && v <= 4094)
+            .or_else(|| vlan_name_to_id.get(&member).copied());
+
+        if let Some(vid) = resolved_vid
+            && let Some(iface) = model.interfaces.get_mut(&iface_name)
+        {
+            if iface.switchport_mode == Some(SwitchportMode::Access) && iface.access_vlan.is_none()
+            {
+                iface.access_vlan = Some(vid);
+            } else {
+                iface.allowed_vlans.insert(vid);
+            }
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Vlan, vid.to_string()),
+                context: format!("interface {iface_name} vlan_members"),
+                line_text: Some(line_text),
+            });
+            consumed.mark(node_id);
+        }
+    }
+}
+
+fn finalize_static_routes(
+    route_order: Vec<(String, IpPrefix)>,
+    routes: &BTreeMap<(String, IpPrefix), RouteAccumulator>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for key in route_order {
+        let Some(acc) = routes.get(&key) else {
+            continue;
+        };
+        if acc.next_hops.is_empty() {
+            continue;
+        }
+        let (vrf, prefix) = key;
+        let admin_distance = acc.preference.map(|(ad, _)| ad);
+        let tag = acc.tag.map(|(t, _)| t);
+
+        if let Some((_, pref_id)) = acc.preference {
+            consumed.mark(pref_id);
+        }
+        if let Some((_, tag_id)) = acc.tag {
+            consumed.mark(tag_id);
+        }
+
+        for (next_hop, node_id, line_text) in &acc.next_hops {
+            if vrf != DEFAULT_VRF {
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::Vrf, &vrf),
+                    context: format!("static_route {prefix} vrf"),
+                    line_text: Some(line_text.clone()),
+                });
+            }
+            model.static_routes.push(StaticRoute {
+                vrf: vrf.clone(),
+                prefix,
+                next_hop: next_hop.clone(),
+                admin_distance,
+                tag,
+            });
+            consumed.mark(*node_id);
+        }
+    }
+}
+
+fn finalize_v4_filters(
+    v4_filters: BTreeMap<String, FilterBuilder<Ipv4Prefix>>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for (filter_name, builder) in v4_filters {
+        let mut lines = Vec::new();
+        for term_name in builder.term_order {
+            let Some(term) = builder.terms.get(&term_name) else {
+                continue;
+            };
+            let Some(action) = term.action else {
+                continue;
+            };
+            for &id in &term.node_ids {
+                consumed.mark(id);
+            }
+            lines.push(AclLine {
+                name: Some(term_name),
+                sequence: None,
+                action,
+                protocol: term.protocol,
+                src_prefix: term.src_prefix,
+                dst_prefix: term.dst_prefix,
+                src_ports: term.src_ports.clone(),
+                dst_ports: term.dst_ports.clone(),
+                tcp_flags: term.tcp_flags,
+                icmp_type: term.icmp_type,
+                icmp_code: term.icmp_code,
+                log: term.log,
+            });
+        }
+        if !lines.is_empty() {
+            model
+                .defined_structures
+                .insert(StructureId::new(StructureKind::Ipv4Acl, &filter_name));
+            model.ipv4_acls.insert(
+                filter_name.clone(),
+                IpAccessList {
+                    name: filter_name,
+                    lines,
+                },
+            );
+        }
+    }
+}
+
+fn finalize_v6_filters(
+    v6_filters: BTreeMap<String, FilterBuilder<Ipv6Prefix>>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for (filter_name, builder) in v6_filters {
+        let mut lines = Vec::new();
+        for term_name in builder.term_order {
+            let Some(term) = builder.terms.get(&term_name) else {
+                continue;
+            };
+            let Some(action) = term.action else {
+                continue;
+            };
+            for &id in &term.node_ids {
+                consumed.mark(id);
+            }
+            lines.push(Ipv6AclLine {
+                name: Some(term_name),
+                sequence: None,
+                action,
+                protocol: term.protocol,
+                src_prefix: term.src_prefix,
+                dst_prefix: term.dst_prefix,
+                src_ports: term.src_ports.clone(),
+                dst_ports: term.dst_ports.clone(),
+                tcp_flags: term.tcp_flags,
+                icmp_type: term.icmp_type,
+                icmp_code: term.icmp_code,
+                log: term.log,
+            });
+        }
+        if !lines.is_empty() {
+            model
+                .defined_structures
+                .insert(StructureId::new(StructureKind::Ipv6Acl, &filter_name));
+            model.ipv6_acls.insert(
+                filter_name.clone(),
+                Ipv6AccessList {
+                    name: filter_name,
+                    lines,
+                },
+            );
+        }
+    }
+}
+
+fn parse_junos_port_range(raw: &str) -> Option<PortRange> {
+    if let Some((start_str, end_str)) = raw.split_once('-') {
+        let start = canonicalize_port_token(start_str).parse::<u16>().ok()?;
+        let end = canonicalize_port_token(end_str).parse::<u16>().ok()?;
+        PortRange::new(start, end).ok()
+    } else {
+        let port = canonicalize_port_token(raw).parse::<u16>().ok()?;
+        Some(PortRange::single(port))
+    }
+}
+
+fn parse_junos_tcp_flags(raw: &str) -> Option<TcpFlags> {
+    let mut bits = 0_u8;
+    for part in raw.split('|') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "syn" => bits |= TcpFlags::SYN,
+            "ack" => bits |= TcpFlags::ACK,
+            "fin" => bits |= TcpFlags::FIN,
+            "rst" => bits |= TcpFlags::RST,
+            "psh" => bits |= TcpFlags::PSH,
+            "urg" => bits |= TcpFlags::URG,
+            _ => return None,
+        }
+    }
+    (bits != 0).then(|| TcpFlags::require_all(bits))
+}
+
+fn format_junos_tcp_flags(flags: TcpFlags) -> Option<String> {
+    let bits = flags.value & flags.mask;
+    let mut names = Vec::new();
+    if bits & TcpFlags::SYN != 0 {
+        names.push("syn");
+    }
+    if bits & TcpFlags::ACK != 0 {
+        names.push("ack");
+    }
+    if bits & TcpFlags::FIN != 0 {
+        names.push("fin");
+    }
+    if bits & TcpFlags::RST != 0 {
+        names.push("rst");
+    }
+    if bits & TcpFlags::PSH != 0 {
+        names.push("psh");
+    }
+    if bits & TcpFlags::URG != 0 {
+        names.push("urg");
+    }
+    (!names.is_empty()).then(|| names.join("|"))
+}
+
+fn emit_interfaces(
+    tree: &mut Tree,
+    interfaces: &BTreeMap<String, NeutralInterface>,
+) -> Result<(), RenderError> {
+    for iface in interfaces.values() {
+        if let Some((phys, unit)) = iface.name.split_once('.') {
+            emit_unit_interface(tree, phys, unit, iface)?;
+        } else {
+            emit_physical_or_unsplit_interface(tree, iface)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_physical_or_unsplit_interface(
+    tree: &mut Tree,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    let name = &iface.name;
+    if let Some(desc) = &iface.description {
+        let formatted = format_junos_token(desc);
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {name} description {formatted}"),
+            false,
+            false,
+        )?;
+    }
+    if !iface.enabled {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {name} disable"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(mtu) = iface.mtu {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {name} mtu {mtu}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(bundle) = &iface.bundle_id {
+        let ae_name = if bundle.starts_with("ae") {
+            bundle.clone()
+        } else if let Some(digits) = extract_trailing_digits(bundle) {
+            format!("ae{digits}")
+        } else {
+            bundle.clone()
+        };
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {name} ether-options 802.3ad {ae_name}"),
+            false,
+            false,
+        )?;
+    }
+    if iface.switchport_mode.is_none()
+        && let Some(nv) = iface.native_vlan
+    {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {name} native-vlan-id {nv}"),
+            false,
+            false,
+        )?;
+    }
+
+    emit_unit_families(tree, name, "0", iface)?;
+    Ok(())
+}
+
+fn emit_unit_interface(
+    tree: &mut Tree,
+    phys: &str,
+    unit: &str,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    if let Some(desc) = &iface.description {
+        let formatted = format_junos_token(desc);
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {phys} unit {unit} description {formatted}"),
+            false,
+            false,
+        )?;
+    }
+    if !iface.enabled {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {phys} unit {unit} disable"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(mtu) = iface.mtu {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {phys} unit {unit} family inet mtu {mtu}"),
+            false,
+            false,
+        )?;
+    }
+    emit_unit_families(tree, phys, unit, iface)?;
+    Ok(())
+}
+
+fn emit_unit_families(
+    tree: &mut Tree,
+    phys: &str,
+    unit: &str,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    emit_unit_l2_family(tree, phys, unit, iface)?;
+    emit_unit_l3_and_filters(tree, phys, unit, iface)
+}
+
+fn emit_unit_l2_family(
+    tree: &mut Tree,
+    phys: &str,
+    unit: &str,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    if iface.switchport_mode.is_none()
+        && let Some(vid) = iface.access_vlan
+    {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {phys} unit {unit} vlan-id {vid}"),
+            false,
+            false,
+        )?;
+    }
+
+    match iface.switchport_mode {
+        Some(SwitchportMode::Access) => {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set interfaces {phys} unit {unit} family ethernet-switching interface-mode access"
+                ),
+                false,
+                false,
+            )?;
+            if let Some(vid) = iface.access_vlan {
+                tree.add_child(
+                    tree.root,
+                    &format!(
+                        "set interfaces {phys} unit {unit} family ethernet-switching vlan members {vid}"
+                    ),
+                    false,
+                    false,
+                )?;
+            }
+        }
+        Some(SwitchportMode::Trunk) => {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set interfaces {phys} unit {unit} family ethernet-switching interface-mode trunk"
+                ),
+                false,
+                false,
+            )?;
+            if let Some(nv) = iface.native_vlan {
+                tree.add_child(
+                    tree.root,
+                    &format!(
+                        "set interfaces {phys} unit {unit} family ethernet-switching native-vlan-id {nv}"
+                    ),
+                    false,
+                    false,
+                )?;
+            }
+            for vid in &iface.allowed_vlans {
+                tree.add_child(
+                    tree.root,
+                    &format!(
+                        "set interfaces {phys} unit {unit} family ethernet-switching vlan members {vid}"
+                    ),
+                    false,
+                    false,
+                )?;
+            }
+        }
+        Some(SwitchportMode::Routed) | None => {}
+    }
+    Ok(())
+}
+
+fn emit_unit_l3_and_filters(
+    tree: &mut Tree,
+    phys: &str,
+    unit: &str,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    for addr in &iface.ipv4_addresses {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {phys} unit {unit} family inet address {addr}"),
+            false,
+            false,
+        )?;
+    }
+    for addr in &iface.ipv6_addresses {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {phys} unit {unit} family inet6 address {addr}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(acl) = &iface.ingress_ipv4_acl {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {phys} unit {unit} family inet filter input {acl}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(acl) = &iface.egress_ipv4_acl {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {phys} unit {unit} family inet filter output {acl}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(acl) = &iface.ingress_ipv6_acl {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {phys} unit {unit} family inet6 filter input {acl}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(acl) = &iface.egress_ipv6_acl {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {phys} unit {unit} family inet6 filter output {acl}"),
+            false,
+            false,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn emit_vlans(tree: &mut Tree, vlans: &BTreeMap<u16, NeutralVlan>) -> Result<(), RenderError> {
+    for vlan in vlans.values() {
+        let vlan_name = vlan
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("vlan{}", vlan.id));
+        tree.add_child(
+            tree.root,
+            &format!("set vlans {vlan_name} vlan-id {}", vlan.id),
+            false,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn emit_global_static_routes(tree: &mut Tree, routes: &[StaticRoute]) -> Result<(), RenderError> {
+    for route in routes {
+        if route.vrf != DEFAULT_VRF {
+            continue;
+        }
+        emit_single_static_route(tree, None, route)?;
+    }
+    Ok(())
+}
+
+fn emit_routing_instances(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for vrf in model.vrfs.values() {
+        let name = &vrf.name;
+        tree.add_child(
+            tree.root,
+            &format!("set routing-instances {name} instance-type virtual-router"),
+            false,
+            false,
+        )?;
+        if let Some(desc) = &vrf.description {
+            let formatted = format_junos_token(desc);
+            tree.add_child(
+                tree.root,
+                &format!("set routing-instances {name} description {formatted}"),
+                false,
+                false,
+            )?;
+        }
+        if let Some(rd) = &vrf.route_distinguisher {
+            tree.add_child(
+                tree.root,
+                &format!("set routing-instances {name} route-distinguisher {rd}"),
+                false,
+                false,
+            )?;
+        }
+        for iface in model.interfaces.values() {
+            if iface.vrf.as_deref() == Some(name.as_str()) {
+                let junos_if = if iface.name.contains('.') {
+                    iface.name.clone()
+                } else {
+                    format!("{}.0", iface.name)
+                };
+                tree.add_child(
+                    tree.root,
+                    &format!("set routing-instances {name} interface {junos_if}"),
+                    false,
+                    false,
+                )?;
+            }
+        }
+        for route in &model.static_routes {
+            if route.vrf == *name {
+                emit_single_static_route(tree, Some(name), route)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_single_static_route(
+    tree: &mut Tree,
+    vrf: Option<&str>,
+    route: &StaticRoute,
+) -> Result<(), RenderError> {
+    let base = match (vrf, route.prefix) {
+        (None, IpPrefix::V4(p)) => format!("set routing-options static route {p}"),
+        (None, IpPrefix::V6(p)) => {
+            format!("set routing-options rib inet6.0 static route {p}")
+        }
+        (Some(v), IpPrefix::V4(p)) => {
+            format!("set routing-instances {v} routing-options static route {p}")
+        }
+        (Some(v), IpPrefix::V6(p)) => {
+            format!("set routing-instances {v} routing-options rib {v}.inet6.0 static route {p}")
+        }
+    };
+
+    let nh_line = match &route.next_hop {
+        StaticRouteNextHop::Ip { address } | StaticRouteNextHop::InterfaceAndIp { address, .. } => {
+            format!("{base} next-hop {address}")
+        }
+        StaticRouteNextHop::Interface { interface } => format!("{base} next-hop {interface}"),
+        StaticRouteNextHop::Discard => format!("{base} discard"),
+        StaticRouteNextHop::NextVrf { vrf: target_vrf } => {
+            return Err(RenderError::UnsupportedFeature {
+                platform: Platform::JuniperJunos,
+                feature: format!("next-vrf static route ({target_vrf})"),
+            });
+        }
+    };
+    tree.add_child(tree.root, &nh_line, false, false)?;
+
+    if let Some(ad) = route.admin_distance {
+        tree.add_child(tree.root, &format!("{base} preference {ad}"), false, false)?;
+    }
+    if let Some(tag) = route.tag {
+        tree.add_child(tree.root, &format!("{base} tag {tag}"), false, false)?;
+    }
+    Ok(())
+}
+
+fn emit_ipv4_filters(
+    tree: &mut Tree,
+    acls: &BTreeMap<String, IpAccessList>,
+) -> Result<(), RenderError> {
+    for acl in acls.values() {
+        for (idx, line) in acl.lines.iter().enumerate() {
+            let term = term_name_for_line(line.name.as_deref(), line.sequence, idx);
+            let base = format!("set firewall family inet filter {} term {term}", acl.name);
+            if line.protocol != IpProtocol::Any {
+                tree.add_child(
+                    tree.root,
+                    &format!("{base} from protocol {}", line.protocol),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(src) = line.src_prefix {
+                tree.add_child(
+                    tree.root,
+                    &format!("{base} from source-address {src}"),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(dst) = line.dst_prefix {
+                tree.add_child(
+                    tree.root,
+                    &format!("{base} from destination-address {dst}"),
+                    false,
+                    false,
+                )?;
+            }
+            emit_common_term_lines(
+                tree,
+                &base,
+                &line.src_ports,
+                &line.dst_ports,
+                line.tcp_flags,
+                line.icmp_type,
+                line.icmp_code,
+                line.log,
+                line.action,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_ipv6_filters(
+    tree: &mut Tree,
+    acls: &BTreeMap<String, Ipv6AccessList>,
+) -> Result<(), RenderError> {
+    for acl in acls.values() {
+        for (idx, line) in acl.lines.iter().enumerate() {
+            let term = term_name_for_line(line.name.as_deref(), line.sequence, idx);
+            let base = format!("set firewall family inet6 filter {} term {term}", acl.name);
+            if line.protocol != IpProtocol::Any {
+                tree.add_child(
+                    tree.root,
+                    &format!("{base} from next-header {}", line.protocol),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(src) = line.src_prefix {
+                tree.add_child(
+                    tree.root,
+                    &format!("{base} from source-address {src}"),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(dst) = line.dst_prefix {
+                tree.add_child(
+                    tree.root,
+                    &format!("{base} from destination-address {dst}"),
+                    false,
+                    false,
+                )?;
+            }
+            emit_common_term_lines(
+                tree,
+                &base,
+                &line.src_ports,
+                &line.dst_ports,
+                line.tcp_flags,
+                line.icmp_type,
+                line.icmp_code,
+                line.log,
+                line.action,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_common_term_lines(
+    tree: &mut Tree,
+    base: &str,
+    src_ports: &[PortRange],
+    dst_ports: &[PortRange],
+    tcp_flags: Option<TcpFlags>,
+    icmp_type: Option<u8>,
+    icmp_code: Option<u8>,
+    log: bool,
+    action: AclAction,
+) -> Result<(), RenderError> {
+    for port in src_ports {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from source-port {port}"),
+            false,
+            false,
+        )?;
+    }
+    for port in dst_ports {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from destination-port {port}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(flags) = tcp_flags
+        && let Some(formatted) = format_junos_tcp_flags(flags)
+    {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from tcp-flags {formatted}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(t) = icmp_type {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from icmp-type {t}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(c) = icmp_code {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from icmp-code {c}"),
+            false,
+            false,
+        )?;
+    }
+    if log {
+        tree.add_child(tree.root, &format!("{base} then log"), false, false)?;
+    }
+    let action_str = match action {
+        AclAction::Permit => "accept",
+        AclAction::Deny => "discard",
+    };
+    tree.add_child(
+        tree.root,
+        &format!("{base} then {action_str}"),
+        false,
+        false,
+    )?;
+    Ok(())
+}
+
+fn term_name_for_line(name: Option<&str>, sequence: Option<u32>, idx: usize) -> String {
+    if let Some(n) = name {
+        n.to_string()
+    } else if let Some(seq) = sequence {
+        format!("term-{seq}")
+    } else {
+        format!("term-{}", idx + 1)
+    }
+}
+
+fn extract_trailing_digits(s: &str) -> Option<&str> {
+    let idx = s.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+    let digits = &s[idx..];
+    (!digits.is_empty()).then_some(digits)
+}

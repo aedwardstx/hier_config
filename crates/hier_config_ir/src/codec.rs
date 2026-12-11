@@ -209,11 +209,11 @@ pub trait PlatformCodec: Send + Sync {
 /// Looks up the built-in [`PlatformCodec`] for `platform`, if one is implemented.
 pub const fn codec_for_platform(platform: Platform) -> Option<&'static dyn PlatformCodec> {
     match platform {
+        Platform::AristaEos => Some(&crate::platforms::ARISTA_EOS_CODEC),
         Platform::CiscoIos => Some(&crate::platforms::CISCO_IOS_CODEC),
-        // Remaining Tier-1 and other codecs are registered in subsequent phases
-        // (Phases 3 and 12 of docs/plans/batfish-vendor-neutral-stack.md).
-        Platform::AristaEos
-        | Platform::ArubaAoscx
+        Platform::JuniperJunos => Some(&crate::platforms::JUNIPER_JUNOS_CODEC),
+        // Remaining platform codecs are registered in Phase 12.
+        Platform::ArubaAoscx
         | Platform::CiscoNxos
         | Platform::CiscoXr
         | Platform::FortinetFortios
@@ -221,7 +221,6 @@ pub const fn codec_for_platform(platform: Platform) -> Option<&'static dyn Platf
         | Platform::HpComware5
         | Platform::HpProcurve
         | Platform::HuaweiVrp
-        | Platform::JuniperJunos
         | Platform::NokiaSrl
         | Platform::RuckusFastiron
         | Platform::Vyos => None,
