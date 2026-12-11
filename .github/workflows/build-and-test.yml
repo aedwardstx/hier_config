@@ -107,8 +107,8 @@ jobs:
       run: cargo test --locked --workspace --all-features
 
   rust-coverage:
-    # Measures line coverage for `crates/hier_config_core` and enforces a strict floor.
-    # The floor is ratcheted upward as test suites migrate to native Rust.
+    # Measures line coverage across `hier_config_core` and the pure-Rust IR,
+    # topology, dataplane, questions, and Batfish-compat crates, enforcing a strict floor.
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
@@ -122,8 +122,16 @@ jobs:
         key: rust-cov
     - name: Install cargo-llvm-cov
       uses: taiki-e/install-action@cargo-llvm-cov
-    - name: Measure Rust core coverage and enforce floor
-      run: cargo llvm-cov --locked --package hier_config_core --fail-under-lines 90
+    - name: Measure Rust workspace coverage and enforce floor
+      run: >
+        cargo llvm-cov --locked
+        --package hier_config_core
+        --package hier_config_ir
+        --package hier_config_topology
+        --package hier_config_dataplane
+        --package hier_config_questions
+        --package hier_config_batfish_compat
+        --fail-under-lines 90
 
   cargo-deny:
     # Supply-chain policy: RustSec advisories, licence allow-list, banned and

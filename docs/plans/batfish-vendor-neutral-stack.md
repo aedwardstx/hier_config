@@ -4,7 +4,7 @@
 
 ## Status
 
-- **State:** Proposed
+- **State:** ✅ Shipped
 - **Owner:** hier_config maintainers (Andrew Edwards)
 - **Last updated:** 2026-12-11
 - **Workflow:** proactive

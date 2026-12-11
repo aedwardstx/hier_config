@@ -254,6 +254,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hier_config_batfish_compat"
+version = "4.0.0"
+dependencies = [
+ "hier_config_core",
+ "hier_config_dataplane",
+ "hier_config_ir",
+ "hier_config_questions",
+ "hier_config_topology",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hier_config_core"
 version = "4.0.0"
 dependencies = [

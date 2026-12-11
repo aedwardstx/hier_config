@@ -6,6 +6,7 @@ members = [
     "crates/hier_config_topology",
     "crates/hier_config_dataplane",
     "crates/hier_config_questions",
+    "crates/hier_config_batfish_compat",
     "crates/hier_config_py",
 ]
 

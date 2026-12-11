@@ -1,0 +1,173 @@
+# Vendor-Neutral Configs
+
+`NeutralConfig` is a bidirectional, vendor-neutral intermediate representation (IR) of a network device configuration, backed by the Rust `hier_config_ir` crate. Unlike [Config Views](config-views.md) — which provide a read-only facade over an `HConfig` tree — `NeutralConfig` lowers vendor CLI syntax into typed neutral structures *and* renders back into a target vendor `HConfig`.
+
+Commands that are not yet modeled in the neutral IR are never silently discarded. Instead, they are preserved in an attached `residual_config` (`HConfig`) tree under their canonical parent stanzas.
+
+## Lowering a Vendor Configuration
+
+Use `NeutralConfig.from_hconfig()` to lower any parsed `HConfig`:
+
+```python
+from hier_config import HConfig, NeutralConfig, Platform
+
+ios_text = """\
+hostname edge-rtr1
+interface GigabitEthernet0/1
+ description Uplink to Core
+ ip address 192.0.2.1 255.255.255.252
+ no shutdown
+!
+ip route 198.51.100.0 255.255.255.0 192.0.2.2
+"""
+
+running = HConfig.from_text(Platform.CISCO_IOS, ios_text)
+neutral = NeutralConfig.from_hconfig(running)
+
+assert neutral.hostname == "edge-rtr1"
+assert neutral.source_platform == Platform.CISCO_IOS
+assert not neutral.has_residuals
+```
+
+Before lowering, the platform codec canonicalizes abbreviations and parent section headers (for example, `interface Gi0/1` becomes `interface GigabitEthernet0/1`). Every command consumed by the codec populates the typed neutral model (hostname, VRFs, VLANs, interfaces, IPv4/IPv6 ACLs, static routes, OSPF, BGP, prefix lists, and route policies). Any unconsumed leaf is projected into `neutral.residual_config` along with its minimal canonical ancestor path.
+
+## Same-Vendor Lossless Round-Trip
+
+When rendering back to the **same** `source_platform`, `to_hconfig()` emits the modeled neutral constructs and merges `residual_config` back under the matching canonical parent headers:
+
+```python
+from hier_config import HConfig, NeutralConfig, Platform
+
+ios_with_residual = """\
+hostname edge-rtr1
+interface GigabitEthernet0/1
+ description Uplink
+ ip address 192.0.2.1 255.255.255.252
+ storm-control broadcast level 10.00
+ no shutdown
+"""
+
+source = HConfig.from_text(Platform.CISCO_IOS, ios_with_residual)
+neutral = NeutralConfig.from_hconfig(source)
+
+assert neutral.has_residuals
+assert "storm-control broadcast level 10.00" in "\n".join(
+    neutral.residual_config.to_lines()
+)
+
+round_tripped = neutral.to_hconfig(Platform.CISCO_IOS)
+assert round_tripped.remediation(source).to_lines() == ()
+```
+
+Because `residual_config` is itself a full `HConfig` tree, you can inspect, diff, or filter unmodeled vendor commands using the standard `HConfig` API.
+
+## Cross-Vendor Rendering: Strict vs. Audit Mode
+
+When translating to a **different** platform (`target != source_platform`), `hier_config` fails closed by default so unmodeled security or routing commands are never silently dropped:
+
+- **`to_hconfig(platform, strict=True)` (default):** succeeds when `has_residuals` is `False`, or raises `UnmodeledResidualError` listing the unmodeled command lineages when residuals are present.
+- **`to_hconfig(platform, strict=False)`:** drops cross-vendor residuals and returns the rendered target `HConfig` containing all modeled neutral constructs.
+- **`to_hconfig_with_audit(platform)`:** returns `(target_hconfig, dropped_residual_hconfig)` so migration pipelines can emit the translated config while logging or reviewing the exact `HConfig` subtree of unmodeled source commands.
+
+```python
+from hier_config import (
+    HConfig,
+    NeutralConfig,
+    Platform,
+    UnmodeledResidualError,
+)
+
+ios_cfg = HConfig.from_text(
+    Platform.CISCO_IOS,
+    """\
+hostname leaf1
+interface GigabitEthernet0/1
+ ip address 192.0.2.1 255.255.255.252
+ storm-control broadcast level 10.00
+""",
+)
+neutral = NeutralConfig.from_hconfig(ios_cfg)
+
+# Fail closed by default when translating across vendors with residuals
+try:
+    neutral.to_hconfig(Platform.ARISTA_EOS)
+except UnmodeledResidualError as err:
+    print("Blocked cross-vendor translation:", err)
+
+# Explicit opt-in with audit trail
+eos_cfg, dropped = neutral.to_hconfig_with_audit(Platform.ARISTA_EOS)
+assert dropped is not None
+print("Translated EOS config:\n", "\n".join(eos_cfg.to_lines()))
+print("Unmodeled IOS lines requiring manual review:\n", "\n".join(dropped.to_lines()))
+
+# Or opt out of strict mode directly when you do not need the dropped tree
+eos_cfg_only = neutral.to_hconfig(Platform.ARISTA_EOS, strict=False)
+```
+
+When `neutral.has_residuals` is `False` (or when rendering back to `source_platform`), `to_hconfig_with_audit()` returns `(target_hconfig, None)`.
+
+## JSON Serialization and `SecretValue` Redaction
+
+Modeled credentials (such as BGP MD5 neighbor passwords) are stored in Rust's `SecretValue` wrapper. By default, secrets are redacted in `Debug`/`Display` output, in `UnmodeledResidualError` residual summaries, and in `to_json()`:
+
+```python
+import json
+from hier_config import HConfig, NeutralConfig, Platform
+
+cfg = HConfig.from_text(
+    Platform.CISCO_IOS,
+    """\
+hostname r1
+router bgp 65001
+ neighbor 192.0.2.2 remote-as 65002
+ neighbor 192.0.2.2 password synthetic-example-key
+""",
+)
+neutral = NeutralConfig.from_hconfig(cfg)
+
+# Redacted by default (safe for logs, tickets, and CI artifacts)
+safe_json = neutral.to_json()
+assert "synthetic-example-key" not in safe_json
+
+# Opt in explicitly when persisting or exporting full secrets
+full_json = neutral.to_json(include_secrets=True)
+assert "synthetic-example-key" in full_json
+
+# Rendering back to a vendor HConfig emits the credential so device configs stay intact
+rendered = neutral.to_hconfig(Platform.CISCO_IOS)
+assert "synthetic-example-key" in "\n".join(rendered.to_lines())
+```
+
+## Supported Platforms (All 14 `Platform` Variants)
+
+Every `Platform` enum variant in `hier_config` has a registered codec in `hier_config_ir` and supports lossless same-vendor round-tripping:
+
+| Platform | Enum Value | Neutral Modeling Depth |
+|----------|------------|------------------------|
+| Cisco IOS / IOS-XE | `Platform.CISCO_IOS` | Tier-1 full codec: hostname, VRFs, VLANs, L2/L3 interfaces, LAGs, IPv4/IPv6 ACLs, static routes, OSPF, BGP, prefix lists, route-maps |
+| Arista EOS | `Platform.ARISTA_EOS` | Tier-1 full codec: hostname, VRFs, VLANs, L2/L3 interfaces, port-channels, IPv4/IPv6 ACLs, static routes, OSPF, BGP, prefix lists, route-maps |
+| Juniper Junos | `Platform.JUNIPER_JUNOS` | Tier-1 full codec (set-style syntax): hostname, routing-instances, VLANs, interfaces, firewall filters, static routes, OSPF, BGP, prefix lists, policy-options |
+| Cisco NX-OS | `Platform.CISCO_NXOS` | Expanded codec: hostname, VRFs, VLANs, L2/L3 interfaces, ACLs, static routes, OSPF, BGP |
+| Cisco IOS XR | `Platform.CISCO_XR` | Expanded codec: hostname, VRFs, interfaces, ACLs, static routes, OSPF, BGP |
+| VyOS | `Platform.VYOS` | Expanded codec (set-style syntax): hostname, interfaces, firewall rules, static routes, OSPF, BGP |
+| Fortinet FortiOS | `Platform.FORTINET_FORTIOS` | Expanded codec: hostname, interfaces, firewall policies, static routes, BGP/OSPF |
+| Nokia SR Linux | `Platform.NOKIA_SRL` | Baseline codec: hostname, interfaces, lossless residual round-trip |
+| Aruba AOS-CX | `Platform.ARUBA_AOSCX` | Baseline codec: hostname, VLANs, interfaces, lossless residual round-trip |
+| HP ProCurve | `Platform.HP_PROCURVE` | Baseline codec: hostname, VLANs, interfaces, lossless residual round-trip |
+| HP Comware 5 | `Platform.HP_COMWARE5` | Baseline codec: hostname, interfaces, lossless residual round-trip |
+| Huawei VRP | `Platform.HUAWEI_VRP` | Baseline codec: hostname, interfaces, lossless residual round-trip |
+| Ruckus FastIron | `Platform.RUCKUS_FASTIRON` | Baseline codec: hostname, interfaces, lossless residual round-trip |
+| Generic | `Platform.GENERIC` | Baseline codec: hostname, lossless residual round-trip |
+
+## API Summary
+
+| Member | Kind | Description |
+|--------|------|-------------|
+| `NeutralConfig.from_hconfig(hconfig)` | Classmethod | Lowers an `HConfig` into a `NeutralConfig` with canonicalized residuals |
+| `neutral.to_hconfig(platform, *, strict=True)` | Method | Renders to a target `Platform` (or name string); raises `UnmodeledResidualError` on cross-vendor residuals when `strict=True` |
+| `neutral.to_hconfig_with_audit(platform)` | Method | Renders to a target `Platform` and returns `(target_hconfig, dropped_residual_hconfig \| None)` |
+| `neutral.to_json(*, include_secrets=False)` | Method | Serializes the neutral envelope to JSON, redacting `SecretValue` fields by default |
+| `neutral.residual_config` | Property | Copy of the unmodeled vendor commands as an `HConfig` |
+| `neutral.has_residuals` | Property | `True` if any unmodeled residual commands remain |
+| `neutral.source_platform` | Property | Originating `Platform`, or `None` if constructed programmatically |
+| `neutral.hostname` | Property | Modeled device hostname, or `None` |

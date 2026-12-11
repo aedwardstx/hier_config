@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Vendor-neutral configuration IR (`hier_config_ir`) and Python `NeutralConfig` facade supporting bidirectional lowering (`from_hconfig`), lossless same-vendor round-tripping across all 14 `Platform` variants via residual `HConfig` subtree preservation (`residual_config`), fail-closed cross-vendor rendering (`to_hconfig(strict=True)` raising `UnmodeledResidualError`), opt-in audit rendering (`to_hconfig_with_audit`), and `SecretValue` credential redaction (`to_json(include_secrets=False)`).
+- Multi-device network topology, deterministic dataplane, and Batfish-equivalent verification stack (`hier_config_topology`, `hier_config_dataplane`, `hier_config_questions`, `hier_config_batfish_compat`) exposed to Python via `NetworkSnapshot`, `Flow`, `Trace`, `AnswerTable`, `AssertionResult`, assertion helpers (`assert_all_flows_accepted`, `assert_no_flows_accepted`, `assert_no_shadowed_filter_lines`, `assert_zero_undefined_references`), and `WorkflowRemediation.differential_reachability()`.
+- Fixed-point OSPF and eBGP/iBGP + route-policy control-plane convergence, symbolic BDD header-space reachability and ACL line-shadowing analysis, and an offline Batfish parity runner (`scripts/run_batfish_parity.py`) with committed smoke testrigs under `testdata/batfish/`.
+- User guides for [Vendor-Neutral Configs](docs/user/vendor-neutral-configs.md) and [Network Analysis](docs/user/network-analysis.md), plus CI Rust line-coverage enforcement (`--fail-under-lines 90`) across all pure-Rust workspace crates.
+
 ### Fixed
 
 - The v4 docs now match the 4.0.0 release. `all_children()` keeps its name, and `descendants()` does not exist. Install v4 without `--pre`, or pin `'hier-config<4'` to stay on v3. (#318)
