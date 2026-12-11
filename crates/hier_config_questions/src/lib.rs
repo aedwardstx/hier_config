@@ -6,6 +6,7 @@
 
 pub mod answer;
 pub mod assertions;
+pub mod audit;
 pub mod questions;
 pub mod routing_sessions;
 
@@ -14,6 +15,10 @@ pub use assertions::{
     Assertion, AssertionResult, assert_all_flows_accepted, assert_disposition_equals,
     assert_no_flows_accepted, assert_no_shadowed_filter_lines, assert_row_count,
     assert_zero_undefined_references,
+};
+pub use audit::{
+    AdjacencyProtocol, AuditFinding, AuditReport, EndpointSelector, NetworkAssertion,
+    NetworkAuditSuite,
 };
 pub use questions::{
     BidirectionalTrace, BidirectionalTracerouteQuestion, DifferentialReachabilityQuestion,
