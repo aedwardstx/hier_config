@@ -1051,6 +1051,19 @@ class NetworkSnapshot:
         r"""
         Traces a concrete `Flow` and returns the tabular `AnswerTable` suitable for assertions.
         """
+    def bidirectional_traceroute(
+        self,
+        start_node: str,
+        flow: Flow,
+        *,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        max_hops: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Traces a concrete `Flow` forward and (when accepted) traces its stateful
+        return flow back to the source, returning a tabular `AnswerTable`.
+        """
     def reachability(
         self,
         *,
@@ -1291,6 +1304,12 @@ class NeutralConfig:
         r"""
         Parses a Linux networking snippet (`ip`, `iptables-save`, `nftables`, `tc`)
         into a vendor-neutral `NeutralConfig`.
+        """
+    @classmethod
+    def from_json(cls, json_str: str) -> NeutralConfig:
+        r"""
+        Deserializes a `NeutralConfig` from JSON (accepting either a full
+        `NeutralDeviceConfig` envelope from `to_json()` or a bare `NeutralConfig` model).
         """
     def to_hconfig(
         self, platform: hier_config.models.Platform | str, *, strict: bool = True

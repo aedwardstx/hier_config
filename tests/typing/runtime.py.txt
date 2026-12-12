@@ -112,6 +112,11 @@ linux_neutral = hier_config.NeutralConfig.from_linux_text(
     "ip addr add 192.0.2.1/24 dev eth0"
 )
 assert isinstance(linux_neutral, hier_config.NeutralConfig)
+assert snap.bidirectional_traceroute("r1", flow).question == "bidirectional_traceroute"
+assert isinstance(
+    hier_config.NeutralConfig.from_json(neutral.to_json()),
+    hier_config.NeutralConfig,
+)
 assert hier_config.assert_zero_undefined_references(snap.undefined_references()).passed is True
 audit_report = hier_config.NetworkAuditSuite().assert_zero_undefined_references("clean").evaluate(snap)
 assert audit_report.all_passed is True

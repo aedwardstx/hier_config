@@ -495,6 +495,7 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     probes["AnswerTable"].extend(
         [
             table,
+            snap.bidirectional_traceroute("r1", flow),
             snap.ip_owners(),
             snap.lpm_routes("10.255.0.2", node="r1", vrf="default"),
             snap.bgp_rib(node="r1", vrf="default"),

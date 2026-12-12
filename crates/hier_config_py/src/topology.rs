@@ -7,10 +7,11 @@ use std::sync::{Arc, RwLock};
 use hier_config_dataplane::{Dataplane, Flow, SlaEvaluator, StartLocation, TcpFlags};
 use hier_config_ir::{Ipv4Prefix, Ipv6Prefix};
 use hier_config_questions::{
-    BgpRibQuestion, BgpSessionCompatibilityQuestion, DifferentialReachabilityQuestion,
-    EdgesQuestion, EvpnRibQuestion, FilterLineReachabilityQuestion, IpOwnersQuestion,
-    IpsecEdgesQuestion, IsisEdgesQuestion, IsisSessionCompatibilityQuestion, LinuxTcQosQuestion,
-    LpmRoutesQuestion, MlagPropertiesQuestion, NfvChainsQuestion, OspfSessionCompatibilityQuestion,
+    BgpRibQuestion, BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion,
+    DifferentialReachabilityQuestion, EdgesQuestion, EvpnRibQuestion,
+    FilterLineReachabilityQuestion, IpOwnersQuestion, IpsecEdgesQuestion, IsisEdgesQuestion,
+    IsisSessionCompatibilityQuestion, LinuxTcQosQuestion, LpmRoutesQuestion,
+    MlagPropertiesQuestion, NfvChainsQuestion, OspfSessionCompatibilityQuestion,
     ReachabilityQuestion, RoutesQuestion, SdWanPathsQuestion, StpTopologyQuestion,
     TestFiltersQuestion, TracerouteQuestion, UndefinedReferencesQuestion, UnusedStructuresQuestion,
     VirtualServersQuestion, VrrpHsrpPropertiesQuestion, VxlanEdgesQuestion,
@@ -359,6 +360,35 @@ impl PyNetworkSnapshot {
         let start =
             build_start_location(start_node.to_owned(), start_vrf.to_owned(), start_interface);
         let mut question = TracerouteQuestion::new(start, flow.inner);
+        if let Some(hops) = max_hops {
+            question = question.with_max_hops(hops);
+        }
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Traces a concrete `Flow` forward and (when accepted) traces its stateful
+    /// return flow back to the source, returning a tabular `AnswerTable`.
+    #[pyo3(signature = (start_node, flow, *, start_vrf = "default", start_interface = None, max_hops = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn bidirectional_traceroute(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_node: &str,
+        #[gen_stub(override_type(type_repr="Flow", imports=()))] flow: &PyFlow,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_vrf: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] start_interface: Option<
+            String,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
+    ) -> PyResult<PyAnswerTable> {
+        let snapshot = self.snapshot_clone()?;
+        let start =
+            build_start_location(start_node.to_owned(), start_vrf.to_owned(), start_interface);
+        let mut question = BidirectionalTracerouteQuestion::new(start, flow.inner);
         if let Some(hops) = max_hops {
             question = question.with_max_hops(hops);
         }

@@ -94,6 +94,7 @@ def check_plugins(plugin: RemediationPlugin) -> None:
 neutral = NeutralConfig.from_hconfig(config)
 assert_type(neutral, NeutralFacade)
 assert_type(NeutralConfig.from_linux_text("ip addr add 192.0.2.1/24 dev eth0"), NeutralConfig)
+assert_type(NeutralConfig.from_json(neutral.to_json()), NeutralConfig)
 assert_type(neutral.hostname, str | None)
 assert_type(neutral.source_platform, Platform | None)
 assert_type(neutral.has_residuals, bool)
@@ -139,6 +140,7 @@ if traces:
     assert_type(traces[0].to_json(), str)
 
 tr_table = snap.traceroute_table("r1", flow)
+assert_type(snap.bidirectional_traceroute("r1", flow), AnswerTable)
 assert_type(tr_table, QuestionsAnswerTable)
 assert_type(tr_table.question, str)
 assert_type(tr_table.columns(), list[str])

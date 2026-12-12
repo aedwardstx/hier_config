@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use hier_config_core::Platform;
-use hier_config_ir::{NeutralDeviceConfig, RenderMode};
+use hier_config_ir::{NeutralConfig, NeutralDeviceConfig, RenderMode};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyType;
@@ -104,6 +104,28 @@ impl PyNeutralConfig {
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         Ok(Self {
             inner: Arc::new(NeutralDeviceConfig::from_model(model)),
+        })
+    }
+
+    /// Deserializes a `NeutralConfig` from JSON (accepting either a full
+    /// `NeutralDeviceConfig` envelope from `to_json()` or a bare `NeutralConfig` model).
+    #[classmethod]
+    #[pyo3(signature = (json_str))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn from_json(
+        cls: &Bound<'_, PyType>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] json_str: &str,
+    ) -> PyResult<Self> {
+        let py = cls.py();
+        let owned = json_str.to_owned();
+        let device = py.detach(move || {
+            serde_json::from_str::<NeutralDeviceConfig>(&owned).or_else(|_| {
+                serde_json::from_str::<NeutralConfig>(&owned).map(NeutralDeviceConfig::from_model)
+            })
+        });
+        let device = device.map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self {
+            inner: Arc::new(device),
         })
     }
 

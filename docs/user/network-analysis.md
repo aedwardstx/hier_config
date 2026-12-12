@@ -200,11 +200,13 @@ Inspect routing protocol adjacencies, RIBs, IP ownership, and fabric overlays di
 Beyond routers and L3 fabrics, `NetworkSnapshot` exposes five additional device-class verification modules implemented in pure Rust:
 
 - `snapshot.stp_topology(*, vlans=None, nodes=None)` — synthesizes per-VLAN Spanning Tree Protocol (STP/RSTP/MSTP) root bridge elections and switchport roles (`root`, `designated`, `blocked`), forwarding states, and path costs.
-- `snapshot.zone_policies(*, nodes=None, src_zones=None, dst_zones=None)` — lists modeled security-zone firewall policy rules (Fortinet FortiOS, Juniper SRX, Cisco IOS ZBF) alongside stateful bidirectional session evaluation in the dataplane.
+- `snapshot.zone_policies(*, nodes=None, src_zones=None, dst_zones=None)` — lists modeled security-zone firewall policy rules (Fortinet FortiOS, Juniper SRX, Cisco IOS ZBF) alongside stateful bidirectional session evaluation via `snapshot.bidirectional_traceroute(start_node, flow)`.
 - `snapshot.virtual_servers(*, nodes=None, vips=None)` — reports load-balancer virtual servers (VIPs), backend pools (F5 BIG-IP, A10 ACOS, HAProxy), SNAT modes, and live healthy backend members gated by object trackers.
 - `snapshot.nfv_chains(*, nodes=None)` — lists synthesized transparent L2/SFC bump-in-the-wire inline NFV hops (with inline ACLs and DSCP rewrites) attached to L3 adjacencies.
 - `snapshot.sdwan_paths(*, src_nodes=None, dst_nodes=None, dst_ip=None, dscp=None)` — evaluates SD-WAN overlay path selections across site pairs under SLA classes and preferred/backup transport colors.
-- `snapshot.linux_tc_qos(node, egress_iface, src_ip, dst_ip, protocol="tcp", src_port=None, dst_port=None, dscp=0, fwmark=0)` — classifies a concrete packet flow through a Linux device interface's egress `tc` qdisc/class/filter hierarchy (`htb`, `tbf`, `fq_codel`, `prio`, `flower`/`u32`/`fw`). Parse Linux `ip`/`iptables-save`/`nftables`/`tc` snippets directly into a `NeutralConfig` with `NeutralConfig.from_linux_text(text)`:
+- `snapshot.linux_tc_qos(node, egress_iface, src_ip, dst_ip, protocol="tcp", src_port=None, dst_port=None, dscp=0, fwmark=0)` — classifies a concrete packet flow through a Linux device interface's egress `tc` qdisc/class/filter hierarchy (`htb`, `tbf`, `fq_codel`, `prio`, `flower`/`u32`/`fw`). Parse Linux `ip`/`iptables-save`/`nftables`/`tc` snippets directly into a `NeutralConfig` with `NeutralConfig.from_linux_text(text)`, or deserialize modeled `NeutralConfig` JSON envelopes via `NeutralConfig.from_json(json_str)`.
+
+Executable end-to-end scripts demonstrating multi-vendor OSPF change-impact analysis, STP ring failover with stateful firewalling and VIP load balancing, and Linux `tc`/SD-WAN/NFV service chaining are included under `examples/` (`demo_01_multivendor_reachability_and_change_impact.py`, `demo_02_l2_stp_firewall_and_vip_load_balancer.py`, `demo_03_linux_tc_nfv_service_chain_and_sdwan.py`).
 
 ```python
 from hier_config import NetworkSnapshot, NeutralConfig
