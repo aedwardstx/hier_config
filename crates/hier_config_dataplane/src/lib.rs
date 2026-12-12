@@ -32,6 +32,7 @@ pub mod header_space;
 pub mod isis;
 pub mod linux_tc;
 pub mod load_balancer;
+pub mod minesweeper;
 pub mod nat_pbr;
 pub mod nfv_sdwan;
 pub mod ospf_advanced;
@@ -73,6 +74,12 @@ pub use load_balancer::{
     ConcreteLbBranch, ConcreteLbDecision, SymbolicLbBranch, SymbolicLbPartition, eval_concrete_lb,
     healthy_pool_members, ordered_virtual_servers, partition_symbolic_lb, resolve_snat_ip,
     symbolic_lb_pullback,
+};
+pub use minesweeper::{
+    BgpRouteConstraints, PrefixSpaceConstraint, RoutePolicyDiffWitness, RoutePolicyDirection,
+    RoutePolicyWitness, SearchRoutePolicyQuery, SymbolicBgpRoute, compare_peer_group_policies,
+    compare_peer_group_policies_with_input, compare_route_policies, describe_route_differences,
+    search_route_policy,
 };
 pub use nat_pbr::{
     NatTransformResult, ResolvedPbrAction, SymbolicNatMatch, apply_concrete_nat, eval_concrete_pbr,

@@ -13,6 +13,7 @@ pub mod firewall;
 pub mod isis;
 pub mod linux_tc;
 pub mod load_balancer;
+pub mod minesweeper;
 pub mod nfv_sdwan;
 pub mod questions;
 pub mod routing_sessions;
@@ -40,6 +41,10 @@ pub use firewall::{ZonePoliciesQuestion, assert_stateful_bidirectional_reachabil
 pub use isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
 pub use linux_tc::{LinuxTcQosQuestion, assert_qos_class};
 pub use load_balancer::{VirtualServersQuestion, assert_vip_reaches_backends};
+pub use minesweeper::{
+    ComparePeerGroupPoliciesQuestion, CompareRoutePoliciesQuestion, SearchRoutePoliciesQuestion,
+    assert_route_policies_equivalent, assert_route_policy_never_permits,
+};
 pub use nfv_sdwan::{NfvChainsQuestion, SdWanPathsQuestion, assert_traffic_traverses_nfv};
 pub use questions::{
     BidirectionalTrace, BidirectionalTracerouteQuestion, DifferentialReachabilityQuestion,
