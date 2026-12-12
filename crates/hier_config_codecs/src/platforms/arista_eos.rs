@@ -5,6 +5,10 @@ use crate::evpn_topo_codecs::{
     lower_eos_mlag_stanza, lower_eos_vxlan_stanza, lower_fhrp_line, lower_tunnel_line,
     lower_vlan_rewrite_line,
 };
+use crate::policy_fwd::{
+    emit_policy_fwd, lower_interface_pbr_leaf, lower_policy_fwd_top_node,
+    parse_acl_network_object_group, parse_acl_service_object_group, synthesize_pbr_policies,
+};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::isis::{
@@ -139,6 +143,7 @@ impl PlatformCodec for AristaEosCodec {
             consumed,
             canonicalize_eos_interface_name,
         );
+        synthesize_pbr_policies(canonical_tree, &mut model, consumed);
 
         let routed_vrfs = ipv4_routed_vrfs(&model);
         for (node_id, vrf_name) in ip_routing_vrf_nodes {
@@ -194,6 +199,7 @@ impl PlatformCodec for AristaEosCodec {
         emit_isis_processes(&mut tree, &model.isis_processes)?;
         emit_bgp_processes(&mut tree, &model.bgp_processes)?;
         emit_static_routes(&mut tree, &model.static_routes)?;
+        emit_policy_fwd(&mut tree, model)?;
 
         Ok(tree)
     }
@@ -522,7 +528,13 @@ fn lower_eos_root_node(
         lower_ipv4_acl_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("ipv6 access-list ") {
         lower_ipv6_acl_stanza(tree, child_id, rest.trim(), model, consumed);
-    } else {
+    } else if !lower_policy_fwd_top_node(
+        tree,
+        child_id,
+        model,
+        consumed,
+        canonicalize_eos_interface_name,
+    ) {
         lower_eos_routing_root(tree, child_id, node.is_leaf(), text, model, consumed);
     }
 }
@@ -905,6 +917,9 @@ fn lower_interface_l2_and_acl_leaf(
         }
         return false;
     }
+    if lower_interface_pbr_leaf(text, iface, refs) {
+        return true;
+    }
     if let Some(rest) = text.strip_prefix("ip access-group ") {
         return lower_access_group(rest, text, iface_name, iface, refs, false);
     }
@@ -1218,12 +1233,31 @@ fn parse_eos_ipv4_acl_line(text: &str) -> Option<AclLine> {
     let action = parse_acl_action(tokens.get(idx)?)?;
     idx += 1;
 
-    let protocol = tokens.get(idx)?.parse::<IpProtocol>().ok()?;
-    idx += 1;
+    let (protocol, service_object_group) =
+        if let Some(svc_grp) = parse_acl_service_object_group(&tokens, &mut idx) {
+            (IpProtocol::Any, Some(svc_grp))
+        } else {
+            let p = tokens.get(idx)?.parse::<IpProtocol>().ok()?;
+            idx += 1;
+            (p, None)
+        };
 
-    let (src_prefix, after_src) = parse_ipv4_acl_addr(&tokens, idx)?;
+    let (src_prefix, src_object_group, after_src) =
+        if let Some(grp) = parse_acl_network_object_group(&tokens, &mut idx) {
+            (None, Some(grp), idx)
+        } else {
+            let (p, next_idx) = parse_ipv4_acl_addr(&tokens, idx)?;
+            (p, None, next_idx)
+        };
     let (src_ports, after_src_ports) = parse_acl_port_clause(&tokens, after_src)?;
-    let (dst_prefix, after_dst) = parse_ipv4_acl_addr(&tokens, after_src_ports)?;
+    let mut dst_idx = after_src_ports;
+    let (dst_prefix, dst_object_group, after_dst) =
+        if let Some(grp) = parse_acl_network_object_group(&tokens, &mut dst_idx) {
+            (None, Some(grp), dst_idx)
+        } else {
+            let (p, next_idx) = parse_ipv4_acl_addr(&tokens, dst_idx)?;
+            (p, None, next_idx)
+        };
     let (dst_ports, after_dst_ports) = parse_acl_port_clause(&tokens, after_dst)?;
     let tail = parse_acl_tail_options(&tokens[after_dst_ports..])?;
 
@@ -1240,6 +1274,9 @@ fn parse_eos_ipv4_acl_line(text: &str) -> Option<AclLine> {
         icmp_type: tail.icmp_type,
         icmp_code: tail.icmp_code,
         log: tail.log,
+        src_object_group,
+        dst_object_group,
+        service_object_group,
     })
 }
 
@@ -1546,21 +1583,30 @@ fn format_eos_ipv4_acl_line(line: &AclLine) -> String {
         AclAction::Permit => "permit".to_string(),
         AclAction::Deny => "deny".to_string(),
     });
-    parts.push(match line.protocol {
-        IpProtocol::Any => "ip".to_string(),
-        other => other.to_string(),
-    });
-    parts.push(
-        line.src_prefix
-            .map_or_else(|| "any".to_string(), |p| p.to_string()),
-    );
+    parts.push(line.service_object_group.as_ref().map_or_else(
+        || match line.protocol {
+            IpProtocol::Any => "ip".to_string(),
+            other => other.to_string(),
+        },
+        |grp| format!("object-group {grp}"),
+    ));
+    parts.push(line.src_object_group.as_ref().map_or_else(
+        || {
+            line.src_prefix
+                .map_or_else(|| "any".to_string(), |p| p.to_string())
+        },
+        |grp| format!("object-group {grp}"),
+    ));
     if let Some(port_clause) = format_port_ranges(&line.src_ports) {
         parts.push(port_clause);
     }
-    parts.push(
-        line.dst_prefix
-            .map_or_else(|| "any".to_string(), |p| p.to_string()),
-    );
+    parts.push(line.dst_object_group.as_ref().map_or_else(
+        || {
+            line.dst_prefix
+                .map_or_else(|| "any".to_string(), |p| p.to_string())
+        },
+        |grp| format!("object-group {grp}"),
+    ));
     if let Some(port_clause) = format_port_ranges(&line.dst_ports) {
         parts.push(port_clause);
     }
@@ -1798,6 +1844,9 @@ fn emit_interface_l3_and_acls(
             false,
             false,
         )?;
+    }
+    if let Some(pbr) = &iface.pbr_policy {
+        tree.add_child(parent, &format!("ip policy route-map {pbr}"), false, false)?;
     }
     if !iface.enabled {
         tree.add_child(parent, "shutdown", false, false)?;

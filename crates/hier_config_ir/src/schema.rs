@@ -4,6 +4,7 @@ use crate::evpn::{
     EvpnType2Route, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
 use crate::isis::{IsisInterfaceConfig, IsisProcess};
+use crate::policy_fwd::{NatPool, NatRule, NetworkObjectGroup, PbrPolicy, ServiceObjectGroup};
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
 use crate::residual::ResidualConfig;
 use crate::routing::{AsPathAccessList, BgpProcess, CommunityList, OspfProcess};
@@ -141,6 +142,9 @@ pub struct NeutralInterface {
     /// Optional GRE/IPsec tunnel configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<TunnelConfig>,
+    /// Optional Policy-Based Routing (PBR) policy name applied on ingress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pbr_policy: Option<String>,
 }
 
 impl NeutralInterface {
@@ -167,6 +171,7 @@ impl NeutralInterface {
             vlan_rewrite: None,
             fhrp_groups: Vec::new(),
             tunnel: None,
+            pbr_policy: None,
         }
     }
 }
@@ -221,6 +226,15 @@ pub struct AclLine {
     /// Whether matches are logged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log: bool,
+    /// Optional source network object-group name (`object-group <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_object_group: Option<String>,
+    /// Optional destination network object-group name (`object-group <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_object_group: Option<String>,
+    /// Optional service object-group name (`object-group <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_object_group: Option<String>,
 }
 
 /// Named IPv4 access control list.
@@ -497,6 +511,21 @@ pub struct NeutralConfig {
     /// Configured IPv6 ACLs keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ipv6_acls: BTreeMap<String, Ipv6AccessList>,
+    /// Configured IPv4 network object-groups keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub network_object_groups: BTreeMap<String, NetworkObjectGroup>,
+    /// Configured service object-groups keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub service_object_groups: BTreeMap<String, ServiceObjectGroup>,
+    /// Configured NAT address pools keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nat_pools: BTreeMap<String, NatPool>,
+    /// Configured ordered NAT translation rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nat_rules: Vec<NatRule>,
+    /// Configured Policy-Based Routing (PBR) policies keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pbr_policies: BTreeMap<String, PbrPolicy>,
     /// Configured prefix lists keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prefix_lists: BTreeMap<String, PrefixList>,

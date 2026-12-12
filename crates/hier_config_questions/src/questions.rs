@@ -18,8 +18,8 @@ use hier_config_dataplane::{
     HeaderError, HeaderSpace, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
     Ipv6Prefix as HsIpv6Prefix, MAX_TRACEROUTE_HOPS, PortRange as HsPortRange, RibNextHop,
     RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch, Trace,
-    TracerouteEngine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds, filter_line_reachability,
-    ipv6_filter_line_reachability, test_filter, test_ipv6_filter,
+    TracerouteEngine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups,
+    filter_line_reachability, ipv6_filter_line_reachability, test_filter, test_ipv6_filter,
 };
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpPrefix as IrIpPrefix, StructureId, StructureKind, SwitchportMode,
@@ -988,7 +988,8 @@ impl TestFiltersQuestion {
                     if !matches_filter_list(&self.filters, acl_name) {
                         continue;
                     }
-                    let res = test_filter(acl, self.flow);
+                    let expanded = expand_object_groups(&device.model, acl);
+                    let res = test_filter(&expanded, self.flow);
                     rows.push(
                         AnswerRow::new()
                             .with_value("node", node_name.clone())
@@ -1090,7 +1091,8 @@ impl FilterLineReachabilityQuestion {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
-                for shadowed in filter_line_reachability(&mut arena, acl)? {
+                let expanded = expand_object_groups(&device.model, acl);
+                for shadowed in filter_line_reachability(&mut arena, &expanded)? {
                     rows.push(shadowed_line_row(node_name, acl_name, "ipv4", &shadowed));
                 }
             }
@@ -1216,14 +1218,15 @@ impl SearchFiltersQuestion {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
-                let compiled = compile_acl_to_bdds(&mut arena, acl)?;
+                let expanded = expand_object_groups(&device.model, acl);
+                let compiled = compile_acl_to_bdds(&mut arena, &expanded)?;
                 let target_bdd = match self.action {
                     AclAction::Permit => compiled.permit_bdd,
                     AclAction::Deny => compiled.deny_bdd,
                 };
                 let matched_bdd = arena.and(target_bdd, header_bdd)?;
                 if let Some(witness) = HeaderSpace::sat_flow(&arena, matched_bdd) {
-                    let res = test_filter(acl, witness);
+                    let res = test_filter(&expanded, witness);
                     rows.push(
                         AnswerRow::new()
                             .with_value("node", node_name.clone())

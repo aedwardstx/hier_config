@@ -28,6 +28,7 @@ pub mod evpn;
 pub mod fib;
 pub mod header_space;
 pub mod isis;
+pub mod nat_pbr;
 pub mod ospf_advanced;
 pub mod rib;
 pub mod symbolic;
@@ -35,8 +36,9 @@ pub mod traceroute;
 pub mod vrf_leak;
 
 pub use acl::{
-    CompiledAcl, FilterResult, ShadowedLine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds,
-    filter_line_reachability, ipv6_filter_line_reachability, test_filter, test_ipv6_filter,
+    CompiledAcl, FilterResult, ShadowedLine, compile_acl_to_bdds, compile_acl_to_bdds_with_config,
+    compile_ipv6_acl_to_bdds, filter_line_reachability, filter_line_reachability_with_config,
+    ipv6_filter_line_reachability, test_filter, test_filter_with_config, test_ipv6_filter,
 };
 pub use bdd::{BddArena, BddId, BddLimitError, BddVar, DEFAULT_MAX_BDD_NODES};
 pub use control_plane::{
@@ -51,6 +53,12 @@ pub use header_space::{
 };
 pub use isis::{
     IsisAdjacency, IsisInterfaceBinding, compute_isis_adjacencies, resolve_isis_interface_binding,
+};
+pub use nat_pbr::{
+    NatTransformResult, ResolvedPbrAction, SymbolicNatMatch, apply_concrete_nat, eval_concrete_pbr,
+    expand_object_groups, partition_symbolic_nat, partition_symbolic_pbr,
+    resolve_network_object_group, resolve_service_object_group, symbolic_preimage_ipv4,
+    symbolic_rewrite_ipv4,
 };
 pub use ospf_advanced::{
     OSPF_DEFAULT_ORIGINATE_METRIC, OSPF_DEFAULT_REDISTRIBUTE_METRIC, OSPF_MAX_METRIC_COST,

@@ -656,6 +656,9 @@ fn finalize_vyos_state(
                     icmp_type: None,
                     icmp_code: None,
                     log: rb.log,
+                    src_object_group: None,
+                    dst_object_group: None,
+                    service_object_group: None,
                 });
             }
         }

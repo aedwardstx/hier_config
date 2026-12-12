@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
-use hier_config_ir::{AclAction, DEFAULT_VRF, IpAccessList, Ipv6AccessList};
+use hier_config_ir::{AclAction, DEFAULT_VRF, IpAccessList, Ipv6AccessList, NatDirection};
 use hier_config_topology::{Layer3Edge, NodeInterface};
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,9 @@ use crate::Dataplane;
 use crate::acl::{FilterResult, test_filter, test_ipv6_filter};
 use crate::fib::FibAction;
 use crate::header_space::Flow;
+use crate::nat_pbr::{
+    ResolvedPbrAction, apply_concrete_nat, eval_concrete_pbr, expand_object_groups,
+};
 
 /// Default hard cap on hop count per trace branch to guarantee termination.
 pub const MAX_TRACEROUTE_HOPS: usize = 32;
@@ -182,6 +185,17 @@ pub enum TraceHopStep {
         egress_iface: String,
         /// Unresolved next-hop IP address.
         arp_ip: IpAddr,
+    },
+    /// Packet header was rewritten by a NAT translation rule.
+    Transformed {
+        /// Name of the NAT rule that rewrote the packet.
+        rule_name: String,
+        /// Translation direction (`Source` or `Destination`).
+        direction: NatDirection,
+        /// Original IP address before translation.
+        original_ip: IpAddr,
+        /// Translated IP address after translation.
+        translated_ip: IpAddr,
     },
     /// Forwarding loop or max-hop limit was encountered.
     LoopDetected,
@@ -355,7 +369,27 @@ impl<'a> TracerouteEngine<'a> {
             }
         }
 
+        let flow = self.apply_nat_step(
+            node,
+            vrf,
+            ingress_iface,
+            NatDirection::Destination,
+            flow,
+            &mut steps,
+        );
+
         visited.insert(key.clone());
+
+        if let Some(iface) = ingress_iface
+            && let Some(pbr_action) = eval_concrete_pbr(self.dataplane, node, vrf, iface, flow)
+        {
+            self.execute_pbr_action(
+                node, vrf, pbr_action, flow, depth, &steps, visited, hops, results,
+            );
+            visited.remove(&key);
+            return;
+        }
+
         let actions = self
             .dataplane
             .vrf_fib(node, vrf)
@@ -386,6 +420,56 @@ impl<'a> TracerouteEngine<'a> {
         }
 
         visited.remove(&key);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_pbr_action(
+        &self,
+        node: &str,
+        vrf: &str,
+        pbr_action: ResolvedPbrAction,
+        flow: Flow,
+        depth: usize,
+        steps: &[TraceHopStep],
+        visited: &mut BTreeSet<VisitKey>,
+        hops: &mut Vec<TraceHop>,
+        results: &mut Vec<Trace>,
+    ) {
+        match pbr_action {
+            ResolvedPbrAction::Drop => {
+                self.execute_fib_action(
+                    node,
+                    vrf,
+                    &FibAction::DropNullRoute,
+                    flow,
+                    depth,
+                    steps,
+                    visited,
+                    hops,
+                    results,
+                );
+            }
+            ResolvedPbrAction::NextVrf(next_vrf) => {
+                self.execute_fib_action(
+                    node,
+                    vrf,
+                    &FibAction::NextVrf(next_vrf),
+                    flow,
+                    depth,
+                    steps,
+                    visited,
+                    hops,
+                    results,
+                );
+            }
+            ResolvedPbrAction::Forward(pbr_actions) => {
+                for action in &pbr_actions {
+                    self.execute_fib_action(
+                        node, vrf, action, flow, depth, steps, visited, hops, results,
+                    );
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -476,6 +560,14 @@ impl<'a> TracerouteEngine<'a> {
         hops: &mut Vec<TraceHop>,
         results: &mut Vec<Trace>,
     ) {
+        let flow = self.apply_nat_step(
+            node,
+            vrf,
+            Some(iface),
+            NatDirection::Source,
+            flow,
+            &mut steps,
+        );
         if !self.check_egress_acl(node, iface, flow, &mut steps) {
             push_terminal(results, hops, node, vrf, steps, FlowDisposition::DeniedOut);
             return;
@@ -534,6 +626,14 @@ impl<'a> TracerouteEngine<'a> {
         hops: &mut Vec<TraceHop>,
         results: &mut Vec<Trace>,
     ) {
+        let flow = self.apply_nat_step(
+            node,
+            vrf,
+            Some(egress_iface),
+            NatDirection::Source,
+            flow,
+            &mut steps,
+        );
         if !self.check_egress_acl(node, egress_iface, flow, &mut steps) {
             push_terminal(results, hops, node, vrf, steps, FlowDisposition::DeniedOut);
             return;
@@ -687,6 +787,30 @@ impl<'a> TracerouteEngine<'a> {
         true
     }
 
+    fn apply_nat_step(
+        &self,
+        node: &str,
+        vrf: &str,
+        iface: Option<&str>,
+        direction: NatDirection,
+        flow: Flow,
+        steps: &mut Vec<TraceHopStep>,
+    ) -> Flow {
+        let Some(device) = self.dataplane.snapshot().device(node) else {
+            return flow;
+        };
+        if let Some(tr) = apply_concrete_nat(&device.model, vrf, iface, direction, flow) {
+            steps.push(TraceHopStep::Transformed {
+                rule_name: tr.rule_name,
+                direction: tr.direction,
+                original_ip: tr.original_ip,
+                translated_ip: tr.translated_ip,
+            });
+            return tr.flow;
+        }
+        flow
+    }
+
     fn eval_interface_acl(
         &self,
         node: &str,
@@ -696,7 +820,13 @@ impl<'a> TracerouteEngine<'a> {
     ) -> Option<(String, FilterResult)> {
         if flow.dst_ip.is_ipv4() {
             let acl = self.lookup_ipv4_acl(node, iface, ingress)?;
-            Some((acl.name.clone(), test_filter(acl, flow)))
+            let res = if let Some(device) = self.dataplane.snapshot().device(node) {
+                let expanded = expand_object_groups(&device.model, acl);
+                test_filter(&expanded, flow)
+            } else {
+                test_filter(acl, flow)
+            };
+            Some((acl.name.clone(), res))
         } else {
             let acl = self.lookup_ipv6_acl(node, iface, ingress)?;
             Some((acl.name.clone(), test_ipv6_filter(acl, flow)))

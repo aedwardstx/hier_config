@@ -820,6 +820,9 @@ pub fn parse_iptables_filter_table(text: &str) -> BTreeMap<String, IpAccessList>
                 icmp_type: None,
                 icmp_code: None,
                 log: false,
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
             });
         }
         out.insert(
@@ -936,6 +939,9 @@ fn parse_iptables_rule(line: &str) -> Option<(String, AclLine)> {
             icmp_type: None,
             icmp_code: None,
             log: false,
+            src_object_group: None,
+            dst_object_group: None,
+            service_object_group: None,
         },
     ))
 }

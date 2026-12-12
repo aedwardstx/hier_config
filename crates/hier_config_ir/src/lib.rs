@@ -12,6 +12,7 @@
 pub mod codec;
 pub mod evpn;
 pub mod isis;
+pub mod policy_fwd;
 pub mod primitives;
 pub mod residual;
 pub mod routing;
@@ -30,6 +31,10 @@ pub use evpn::{
 pub use isis::{
     DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,
     IsisProcess,
+};
+pub use policy_fwd::{
+    NatDirection, NatKind, NatPool, NatRule, NetworkObjectGroup, PbrEntry, PbrPolicy,
+    ServiceObjectEntry, ServiceObjectGroup,
 };
 pub use primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, PortRangeError, PrefixError, TcpFlags,

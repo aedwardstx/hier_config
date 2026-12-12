@@ -1,0 +1,681 @@
+//! ACL object-group expansion, concrete & symbolic NAT transforms, and
+//! Policy-Based Routing (PBR) evaluation helpers for [`crate::TracerouteEngine`]
+//! and [`crate::SymbolicReachabilityEngine`].
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
+
+use hier_config_ir::{
+    AclAction, AclLine, IpAccessList, Ipv4Prefix as IrIpv4Prefix, NatDirection, NatKind, NatRule,
+    NeutralConfig, PbrEntry, ServiceObjectEntry,
+};
+use hier_config_topology::NodeInterface;
+
+use crate::Dataplane;
+use crate::acl::{compile_acl_to_bdds, test_filter};
+use crate::bdd::{BddArena, BddId, BddLimitError, BddVar};
+use crate::fib::FibAction;
+use crate::header_space::{Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix};
+
+/// Cycle-safely expands all `src_object_group`, `dst_object_group`, and
+/// `service_object_group` references in `acl` against `config`, returning an
+/// equivalent flat [`IpAccessList`] with no object-group references.
+///
+/// Nested object-groups containing cycles are broken safely without infinite
+/// recursion. Missing or empty object-groups expand to zero lines (matching no
+/// packets).
+#[must_use]
+pub fn expand_object_groups(config: &NeutralConfig, acl: &IpAccessList) -> IpAccessList {
+    let mut expanded_lines = Vec::with_capacity(acl.lines.len());
+    for line in &acl.lines {
+        if line.src_object_group.is_none()
+            && line.dst_object_group.is_none()
+            && line.service_object_group.is_none()
+        {
+            expanded_lines.push(line.clone());
+            continue;
+        }
+
+        let srcs: Vec<Option<IrIpv4Prefix>> = match &line.src_object_group {
+            Some(group_name) => resolve_network_object_group(config, group_name)
+                .into_iter()
+                .map(Some)
+                .collect(),
+            None => vec![line.src_prefix],
+        };
+        let dsts: Vec<Option<IrIpv4Prefix>> = match &line.dst_object_group {
+            Some(group_name) => resolve_network_object_group(config, group_name)
+                .into_iter()
+                .map(Some)
+                .collect(),
+            None => vec![line.dst_prefix],
+        };
+        let services: Vec<ServiceObjectEntry> = match &line.service_object_group {
+            Some(group_name) => resolve_service_object_group(config, group_name),
+            None => vec![ServiceObjectEntry {
+                protocol: line.protocol,
+                src_ports: line.src_ports.clone(),
+                dst_ports: line.dst_ports.clone(),
+                icmp_type: line.icmp_type,
+                icmp_code: line.icmp_code,
+            }],
+        };
+
+        for svc in &services {
+            for &src_prefix in &srcs {
+                for &dst_prefix in &dsts {
+                    expanded_lines.push(AclLine {
+                        name: line.name.clone(),
+                        sequence: line.sequence,
+                        action: line.action,
+                        protocol: svc.protocol,
+                        src_prefix,
+                        dst_prefix,
+                        src_ports: svc.src_ports.clone(),
+                        dst_ports: svc.dst_ports.clone(),
+                        tcp_flags: line.tcp_flags,
+                        icmp_type: svc.icmp_type,
+                        icmp_code: svc.icmp_code,
+                        log: line.log,
+                        src_object_group: None,
+                        dst_object_group: None,
+                        service_object_group: None,
+                    });
+                }
+            }
+        }
+    }
+
+    IpAccessList {
+        name: acl.name.clone(),
+        lines: expanded_lines,
+    }
+}
+
+/// Resolves a named [`hier_config_ir::NetworkObjectGroup`] recursively with
+/// cycle detection, returning deduplicated IPv4 prefixes in deterministic order.
+#[must_use]
+pub fn resolve_network_object_group(config: &NeutralConfig, name: &str) -> Vec<IrIpv4Prefix> {
+    let mut visiting = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    collect_network_group(config, name, &mut visiting, &mut seen, &mut out);
+    out
+}
+
+fn collect_network_group<'a>(
+    config: &'a NeutralConfig,
+    name: &'a str,
+    visiting: &mut BTreeSet<&'a str>,
+    seen: &mut BTreeSet<IrIpv4Prefix>,
+    out: &mut Vec<IrIpv4Prefix>,
+) {
+    if !visiting.insert(name) {
+        return;
+    }
+    if let Some(group) = config.network_object_groups.get(name) {
+        for &prefix in &group.prefixes {
+            let canon = prefix.canonical();
+            if seen.insert(canon) {
+                out.push(canon);
+            }
+        }
+        for nested in &group.nested_groups {
+            collect_network_group(config, nested, visiting, seen, out);
+        }
+    }
+    visiting.remove(name);
+}
+
+/// Resolves a named [`hier_config_ir::ServiceObjectGroup`] recursively with
+/// cycle detection, returning deduplicated [`ServiceObjectEntry`] values.
+#[must_use]
+pub fn resolve_service_object_group(config: &NeutralConfig, name: &str) -> Vec<ServiceObjectEntry> {
+    let mut visiting = BTreeSet::new();
+    let mut out = Vec::new();
+    collect_service_group(config, name, &mut visiting, &mut out);
+    out
+}
+
+fn collect_service_group<'a>(
+    config: &'a NeutralConfig,
+    name: &'a str,
+    visiting: &mut BTreeSet<&'a str>,
+    out: &mut Vec<ServiceObjectEntry>,
+) {
+    if !visiting.insert(name) {
+        return;
+    }
+    if let Some(group) = config.service_object_groups.get(name) {
+        for entry in &group.entries {
+            if !out.contains(entry) {
+                out.push(entry.clone());
+            }
+        }
+        for nested in &group.nested_groups {
+            collect_service_group(config, nested, visiting, out);
+        }
+    }
+    visiting.remove(name);
+}
+
+/// Concrete NAT rewrite outcome produced by [`apply_concrete_nat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NatTransformResult {
+    /// Name of the matching NAT rule.
+    pub rule_name: String,
+    /// Translation direction (`Source` or `Destination`).
+    pub direction: NatDirection,
+    /// Original IP address before translation.
+    pub original_ip: IpAddr,
+    /// Translated IP address after translation.
+    pub translated_ip: IpAddr,
+    /// Rewritten concrete [`Flow`].
+    pub flow: Flow,
+}
+
+/// Evaluates ordered NAT rules for `direction` on `(vrf, iface)` against `flow`.
+///
+/// Returns `Some(NatTransformResult)` for the first matching rule, or `None` if
+/// no rule matches (or if `flow` is not IPv4).
+#[must_use]
+pub fn apply_concrete_nat(
+    config: &NeutralConfig,
+    vrf: &str,
+    iface: Option<&str>,
+    direction: NatDirection,
+    flow: Flow,
+) -> Option<NatTransformResult> {
+    let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
+        return None;
+    };
+
+    for rule in &config.nat_rules {
+        if !rule_in_scope(rule, vrf, iface, direction) {
+            continue;
+        }
+        if !nat_rule_matches_concrete(config, rule, src_ip, dst_ip, flow) {
+            continue;
+        }
+        let Some(target_prefix) = resolve_nat_target_prefix(config, rule) else {
+            continue;
+        };
+
+        let orig_v4 = match direction {
+            NatDirection::Source => src_ip,
+            NatDirection::Destination => dst_ip,
+        };
+        let translated_v4 = translate_ipv4(orig_v4, target_prefix, rule.kind);
+        let mut rewritten = flow;
+        match direction {
+            NatDirection::Source => rewritten.src_ip = IpAddr::V4(translated_v4),
+            NatDirection::Destination => rewritten.dst_ip = IpAddr::V4(translated_v4),
+        }
+
+        return Some(NatTransformResult {
+            rule_name: rule.name.clone(),
+            direction,
+            original_ip: IpAddr::V4(orig_v4),
+            translated_ip: IpAddr::V4(translated_v4),
+            flow: rewritten,
+        });
+    }
+
+    None
+}
+
+/// Single symbolic NAT rule partition returned by [`partition_symbolic_nat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SymbolicNatMatch {
+    /// Original (pre-NAT) header-space BDD matched by this rule.
+    pub matched: BddId,
+    /// Rewritten (post-NAT) header-space BDD to propagate downstream.
+    pub transformed: BddId,
+    /// Translation direction (`Source` or `Destination`).
+    pub direction: NatDirection,
+    /// Resolved target IPv4 prefix.
+    pub target_prefix: IrIpv4Prefix,
+    /// Number of high-order IPv4 bits rewritten (`32` for host/dynamic, `<32` for prefix NAT).
+    pub rewrite_prefix_len: u8,
+}
+
+/// Partitions `flows` across ordered NAT rules for `direction` on `(vrf, iface)`.
+///
+/// Returns `(matched_transforms, unmatched_flows)`. Each [`SymbolicNatMatch`]
+/// pairs the pre-NAT `matched` BDD with the post-NAT `transformed` BDD so the
+/// caller can propagate `transformed` downstream and pull dispositions back to
+/// pre-NAT flows via [`symbolic_preimage_ipv4`].
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn partition_symbolic_nat(
+    arena: &mut BddArena,
+    config: &NeutralConfig,
+    vrf: &str,
+    iface: Option<&str>,
+    direction: NatDirection,
+    flows: BddId,
+) -> Result<(Vec<SymbolicNatMatch>, BddId), BddLimitError> {
+    if flows.is_false() || config.nat_rules.is_empty() {
+        return Ok((Vec::new(), flows));
+    }
+
+    let mut remaining = flows;
+    let mut partitions = Vec::new();
+
+    for rule in &config.nat_rules {
+        if remaining.is_false() {
+            break;
+        }
+        if !rule_in_scope(rule, vrf, iface, direction) {
+            continue;
+        }
+        let Some(target_prefix) = resolve_nat_target_prefix(config, rule) else {
+            continue;
+        };
+        let match_bdd = compile_nat_rule_match(arena, config, rule)?;
+        if match_bdd.is_false() {
+            continue;
+        }
+        let matched = arena.and(remaining, match_bdd)?;
+        if matched.is_false() {
+            continue;
+        }
+        let rewrite_prefix_len = match rule.kind {
+            NatKind::Static => target_prefix.prefix_len(),
+            NatKind::DynamicPool => 32,
+        };
+        let transformed =
+            symbolic_rewrite_ipv4(arena, matched, direction, target_prefix, rewrite_prefix_len)?;
+        remaining = arena.diff(remaining, match_bdd)?;
+        partitions.push(SymbolicNatMatch {
+            matched,
+            transformed,
+            direction,
+            target_prefix,
+            rewrite_prefix_len,
+        });
+    }
+
+    Ok((partitions, remaining))
+}
+
+/// Applies a forward symbolic IPv4 NAT rewrite to `flows` in `arena`.
+///
+/// Existentially quantifies the rewritten high-order bits (`0..rewrite_prefix_len`)
+/// of `src_ip` or `dst_ip` and conjoins the translated prefix constraint.
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn symbolic_rewrite_ipv4(
+    arena: &mut BddArena,
+    flows: BddId,
+    direction: NatDirection,
+    target_prefix: IrIpv4Prefix,
+    rewrite_prefix_len: u8,
+) -> Result<BddId, BddLimitError> {
+    let vars = ipv4_field_vars(direction, rewrite_prefix_len);
+    let quantified = arena.exists(flows, &vars)?;
+    let target_bdd = encode_ipv4_field_prefix(arena, direction, target_prefix, rewrite_prefix_len)?;
+    arena.and(quantified, target_bdd)
+}
+
+/// Computes the exact pre-NAT header-space BDD of flows in `matched` whose
+/// NAT-transformed image belongs to `post_bdd`.
+///
+/// Preserves 1-to-1 concrete/symbolic witness equivalence across arbitrary
+/// single-hop or chained NAT transforms.
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn symbolic_preimage_ipv4(
+    arena: &mut BddArena,
+    matched: BddId,
+    post_bdd: BddId,
+    direction: NatDirection,
+    target_prefix: IrIpv4Prefix,
+    rewrite_prefix_len: u8,
+) -> Result<BddId, BddLimitError> {
+    if matched.is_false() || post_bdd.is_false() {
+        return Ok(BddId::FALSE);
+    }
+    let vars = ipv4_field_vars(direction, rewrite_prefix_len);
+    let target_bdd = encode_ipv4_field_prefix(arena, direction, target_prefix, rewrite_prefix_len)?;
+    let restricted = arena.and(post_bdd, target_bdd)?;
+    let lifted = arena.exists(restricted, &vars)?;
+    arena.and(matched, lifted)
+}
+
+/// Resolved forwarding action from a matching Policy-Based Routing (PBR) entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedPbrAction {
+    /// Drop the packet (`set interface Null0`).
+    Drop,
+    /// Redirect lookup into another VRF (`set vrf <vrf>`).
+    NextVrf(String),
+    /// Forward via resolved FIB actions for `set ip next-hop <ip>`.
+    Forward(Vec<FibAction>),
+}
+
+/// Evaluates ingress PBR policy on `(node, vrf, ingress_iface)` for a concrete
+/// [`Flow`].
+///
+/// Returns `Some(ResolvedPbrAction)` if an entry matches and its target is
+/// reachable, or `None` to fall back to standard FIB lookup.
+#[must_use]
+pub fn eval_concrete_pbr(
+    dataplane: &Dataplane,
+    node: &str,
+    vrf: &str,
+    ingress_iface: &str,
+    flow: Flow,
+) -> Option<ResolvedPbrAction> {
+    let device = dataplane.snapshot().device(node)?;
+    let policy_name = device
+        .model
+        .interfaces
+        .get(ingress_iface)?
+        .pbr_policy
+        .as_deref()?;
+    let policy = device.model.pbr_policies.get(policy_name)?;
+
+    for entry in &policy.entries {
+        if !pbr_entry_matches_concrete(&device.model, entry, flow) {
+            continue;
+        }
+        return resolve_pbr_entry_action(dataplane, node, vrf, entry);
+    }
+    None
+}
+
+/// Partitions `flows` entering `(node, vrf, ingress_iface)` across the
+/// interface's ingress PBR policy.
+///
+/// Returns `(pbr_actions, fallback_to_fib_flows)`. Unmatched flows and flows
+/// matching an entry whose next-hop/VRF is unreachable are returned in
+/// `fallback_to_fib_flows`.
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn partition_symbolic_pbr(
+    arena: &mut BddArena,
+    dataplane: &Dataplane,
+    node: &str,
+    vrf: &str,
+    ingress_iface: &str,
+    flows: BddId,
+) -> Result<(Vec<(ResolvedPbrAction, BddId)>, BddId), BddLimitError> {
+    if flows.is_false() {
+        return Ok((Vec::new(), BddId::FALSE));
+    }
+    let Some(device) = dataplane.snapshot().device(node) else {
+        return Ok((Vec::new(), flows));
+    };
+    let Some(policy_name) = device
+        .model
+        .interfaces
+        .get(ingress_iface)
+        .and_then(|i| i.pbr_policy.as_deref())
+    else {
+        return Ok((Vec::new(), flows));
+    };
+    let Some(policy) = device.model.pbr_policies.get(policy_name) else {
+        return Ok((Vec::new(), flows));
+    };
+
+    let mut remaining = flows;
+    let mut fallback = BddId::FALSE;
+    let mut actions = Vec::new();
+
+    for entry in &policy.entries {
+        if remaining.is_false() {
+            break;
+        }
+        let entry_bdd = compile_pbr_entry_match(arena, &device.model, entry)?;
+        if entry_bdd.is_false() {
+            continue;
+        }
+        let matched = arena.and(remaining, entry_bdd)?;
+        if matched.is_false() {
+            continue;
+        }
+        remaining = arena.diff(remaining, entry_bdd)?;
+        if let Some(action) = resolve_pbr_entry_action(dataplane, node, vrf, entry) {
+            actions.push((action, matched));
+        } else {
+            fallback = arena.or(fallback, matched)?;
+        }
+    }
+
+    let to_fib = arena.or(remaining, fallback)?;
+    Ok((actions, to_fib))
+}
+
+fn resolve_pbr_entry_action(
+    dataplane: &Dataplane,
+    node: &str,
+    vrf: &str,
+    entry: &PbrEntry,
+) -> Option<ResolvedPbrAction> {
+    if entry.drop {
+        return Some(ResolvedPbrAction::Drop);
+    }
+    if let Some(next_vrf) = &entry.set_next_vrf {
+        return dataplane
+            .vrf_fib(node, next_vrf)
+            .map(|_| ResolvedPbrAction::NextVrf(next_vrf.clone()));
+    }
+    if let Some(nh_ip) = entry.set_next_hop {
+        let fib = dataplane.vrf_fib(node, vrf)?;
+        let nh_actions = fib.lookup(nh_ip)?;
+        let mut resolved = Vec::new();
+        for action in nh_actions {
+            match action {
+                FibAction::DeliverToSubnet { iface } => {
+                    let endpoint = NodeInterface::new(node.to_string(), iface.clone());
+                    let has_peer = dataplane
+                        .topology()
+                        .layer3
+                        .neighbors(&endpoint)
+                        .into_iter()
+                        .any(|edge| edge.ip2 == nh_ip);
+                    if has_peer {
+                        resolved.push(FibAction::Forward {
+                            egress_iface: iface.clone(),
+                            arp_ip: Some(nh_ip),
+                        });
+                    }
+                }
+                FibAction::Forward {
+                    egress_iface,
+                    arp_ip,
+                } => {
+                    let endpoint = NodeInterface::new(node.to_string(), egress_iface.clone());
+                    let target_arp = arp_ip.unwrap_or(nh_ip);
+                    let has_peer = dataplane
+                        .topology()
+                        .layer3
+                        .neighbors(&endpoint)
+                        .into_iter()
+                        .any(|edge| edge.ip2 == target_arp);
+                    if has_peer {
+                        resolved.push(FibAction::Forward {
+                            egress_iface: egress_iface.clone(),
+                            arp_ip: Some(target_arp),
+                        });
+                    }
+                }
+                FibAction::Accept | FibAction::DropNullRoute | FibAction::NextVrf(_) => {}
+            }
+        }
+        if !resolved.is_empty() {
+            return Some(ResolvedPbrAction::Forward(resolved));
+        }
+    }
+    None
+}
+
+fn pbr_entry_matches_concrete(config: &NeutralConfig, entry: &PbrEntry, flow: Flow) -> bool {
+    let Some(acl_name) = &entry.match_acl else {
+        return true;
+    };
+    let Some(acl) = config.ipv4_acls.get(acl_name) else {
+        return false;
+    };
+    let expanded = expand_object_groups(config, acl);
+    test_filter(&expanded, flow).action == AclAction::Permit
+}
+
+fn compile_pbr_entry_match(
+    arena: &mut BddArena,
+    config: &NeutralConfig,
+    entry: &PbrEntry,
+) -> Result<BddId, BddLimitError> {
+    let Some(acl_name) = &entry.match_acl else {
+        return Ok(BddId::TRUE);
+    };
+    let Some(acl) = config.ipv4_acls.get(acl_name) else {
+        return Ok(BddId::FALSE);
+    };
+    let expanded = expand_object_groups(config, acl);
+    let compiled = compile_acl_to_bdds(arena, &expanded)?;
+    Ok(compiled.permit_bdd)
+}
+
+fn rule_in_scope(rule: &NatRule, vrf: &str, iface: Option<&str>, direction: NatDirection) -> bool {
+    if rule.direction != direction {
+        return false;
+    }
+    if rule.vrf.as_deref().is_some_and(|rv| rv != vrf) {
+        return false;
+    }
+    if rule
+        .interface
+        .as_deref()
+        .is_some_and(|ri| iface != Some(ri))
+    {
+        return false;
+    }
+    true
+}
+
+fn nat_rule_matches_concrete(
+    config: &NeutralConfig,
+    rule: &NatRule,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    flow: Flow,
+) -> bool {
+    if rule.match_acl.is_none() && rule.match_prefix.is_none() {
+        return false;
+    }
+    if let Some(prefix) = rule.match_prefix {
+        let ip = match rule.direction {
+            NatDirection::Source => src_ip,
+            NatDirection::Destination => dst_ip,
+        };
+        if !prefix.contains(ip) {
+            return false;
+        }
+    }
+    if let Some(acl_name) = &rule.match_acl {
+        let Some(acl) = config.ipv4_acls.get(acl_name) else {
+            return false;
+        };
+        let expanded = expand_object_groups(config, acl);
+        if test_filter(&expanded, flow).action != AclAction::Permit {
+            return false;
+        }
+    }
+    true
+}
+
+fn compile_nat_rule_match(
+    arena: &mut BddArena,
+    config: &NeutralConfig,
+    rule: &NatRule,
+) -> Result<BddId, BddLimitError> {
+    if rule.match_acl.is_none() && rule.match_prefix.is_none() {
+        return Ok(BddId::FALSE);
+    }
+    let mut acc = HeaderSpace::encode_ipv4_only(arena)?;
+    if let Some(prefix) = rule.match_prefix {
+        let Ok(hs) = HsIpv4Prefix::new(prefix.addr(), prefix.prefix_len()) else {
+            return Ok(BddId::FALSE);
+        };
+        let p_bdd = match rule.direction {
+            NatDirection::Source => HeaderSpace::encode_src_ipv4_prefix(arena, hs)?,
+            NatDirection::Destination => HeaderSpace::encode_dst_ipv4_prefix(arena, hs)?,
+        };
+        acc = arena.and(acc, p_bdd)?;
+    }
+    if let Some(acl_name) = &rule.match_acl {
+        let Some(acl) = config.ipv4_acls.get(acl_name) else {
+            return Ok(BddId::FALSE);
+        };
+        let expanded = expand_object_groups(config, acl);
+        let compiled = compile_acl_to_bdds(arena, &expanded)?;
+        acc = arena.and(acc, compiled.permit_bdd)?;
+    }
+    Ok(acc)
+}
+
+fn resolve_nat_target_prefix(config: &NeutralConfig, rule: &NatRule) -> Option<IrIpv4Prefix> {
+    if let Some(prefix) = rule.translated_prefix {
+        return Some(prefix);
+    }
+    if let Some(pool_name) = &rule.pool_name
+        && let Some(pool) = config.nat_pools.get(pool_name)
+    {
+        return IrIpv4Prefix::new(pool.start_ip, 32).ok();
+    }
+    if let Some(iface_name) = &rule.interface
+        && let Some(iface) = config.interfaces.get(iface_name)
+        && let Some(first_addr) = iface.ipv4_addresses.first()
+    {
+        return IrIpv4Prefix::new(first_addr.addr(), 32).ok();
+    }
+    None
+}
+
+const fn translate_ipv4(orig: Ipv4Addr, target: IrIpv4Prefix, kind: NatKind) -> Ipv4Addr {
+    match kind {
+        NatKind::DynamicPool => target.addr(),
+        NatKind::Static => {
+            let len = target.prefix_len();
+            if len >= 32 {
+                target.addr()
+            } else if len == 0 {
+                orig
+            } else {
+                let mask = u32::MAX << (32 - len);
+                let bits = (target.addr().to_bits() & mask) | (orig.to_bits() & !mask);
+                Ipv4Addr::from_bits(bits)
+            }
+        }
+    }
+}
+
+fn ipv4_field_vars(direction: NatDirection, prefix_len: u8) -> Vec<BddVar> {
+    (0..u16::from(prefix_len.min(32)))
+        .map(|bit_idx| match direction {
+            NatDirection::Source => HeaderSpace::src_ip_var(bit_idx),
+            NatDirection::Destination => HeaderSpace::dst_ip_var(bit_idx),
+        })
+        .collect()
+}
+
+fn encode_ipv4_field_prefix(
+    arena: &mut BddArena,
+    direction: NatDirection,
+    target_prefix: IrIpv4Prefix,
+    rewrite_prefix_len: u8,
+) -> Result<BddId, BddLimitError> {
+    let Ok(hs) = HsIpv4Prefix::new(target_prefix.addr(), rewrite_prefix_len.min(32)) else {
+        return Ok(BddId::FALSE);
+    };
+    match direction {
+        NatDirection::Source => HeaderSpace::encode_src_ipv4_prefix(arena, hs),
+        NatDirection::Destination => HeaderSpace::encode_dst_ipv4_prefix(arena, hs),
+    }
+}

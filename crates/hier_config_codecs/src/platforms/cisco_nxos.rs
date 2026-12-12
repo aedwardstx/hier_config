@@ -10,6 +10,10 @@ use crate::evpn_topo_codecs::{
     lower_tunnel_line, lower_vlan_rewrite_line,
 };
 use crate::platforms::arista_eos::canonicalize_port_token;
+use crate::policy_fwd::{
+    emit_policy_fwd, lower_interface_pbr_leaf, lower_policy_fwd_top_node,
+    parse_acl_network_object_group, parse_acl_service_object_group, synthesize_pbr_policies,
+};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::primitives::{
@@ -112,6 +116,7 @@ impl PlatformCodec for CiscoNxosCodec {
         for child_id in root_children {
             lower_nxos_root_node(canonical_tree, child_id, &mut model, consumed);
         }
+        synthesize_pbr_policies(canonical_tree, &mut model, consumed);
 
         model.structure_references.sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
@@ -135,6 +140,7 @@ impl PlatformCodec for CiscoNxosCodec {
         emit_nxos_nve(&mut tree, model)?;
         emit_nxos_vpc_domain(&mut tree, model)?;
         emit_global_static_routes(&mut tree, &model.static_routes)?;
+        emit_policy_fwd(&mut tree, model)?;
 
         Ok(tree)
     }
@@ -507,6 +513,14 @@ fn lower_nxos_root_node(
         lower_ipv4_acl_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("ipv6 access-list ") {
         lower_ipv6_acl_stanza(tree, child_id, rest.trim(), model, consumed);
+    } else {
+        let _ = lower_policy_fwd_top_node(
+            tree,
+            child_id,
+            model,
+            consumed,
+            canonicalize_nxos_interface_name,
+        );
     }
 }
 
@@ -713,6 +727,7 @@ fn lower_interface_leaf(
     if lower_fhrp_line(text, iface)
         || lower_tunnel_line(text, iface)
         || lower_vlan_rewrite_line(text, iface)
+        || lower_interface_pbr_leaf(text, iface, refs)
     {
         return true;
     }
@@ -1130,12 +1145,28 @@ fn parse_ipv4_acl_line(line: &str) -> Option<AclLine> {
     };
     idx += 1;
 
-    let protocol = parse_acl_protocol(tokens.get(idx)?, false)?;
-    idx += 1;
+    let (protocol, service_object_group) =
+        if let Some(svc_grp) = parse_acl_service_object_group(&tokens, &mut idx) {
+            (IpProtocol::Any, Some(svc_grp))
+        } else {
+            let p = parse_acl_protocol(tokens.get(idx)?, false)?;
+            idx += 1;
+            (p, None)
+        };
 
-    let src_prefix = parse_v4_endpoint(&tokens, &mut idx).ok()?;
+    let (src_prefix, src_object_group) =
+        if let Some(grp) = parse_acl_network_object_group(&tokens, &mut idx) {
+            (None, Some(grp))
+        } else {
+            (parse_v4_endpoint(&tokens, &mut idx).ok()?, None)
+        };
     let src_ports = parse_port_matcher(&tokens, &mut idx);
-    let dst_prefix = parse_v4_endpoint(&tokens, &mut idx).ok()?;
+    let (dst_prefix, dst_object_group) =
+        if let Some(grp) = parse_acl_network_object_group(&tokens, &mut idx) {
+            (None, Some(grp))
+        } else {
+            (parse_v4_endpoint(&tokens, &mut idx).ok()?, None)
+        };
     let dst_ports = parse_port_matcher(&tokens, &mut idx);
 
     let (tcp_flags, icmp_type, icmp_code, log) = parse_acl_tail(&tokens[idx..], protocol)?;
@@ -1153,6 +1184,9 @@ fn parse_ipv4_acl_line(line: &str) -> Option<AclLine> {
         icmp_type,
         icmp_code,
         log,
+        src_object_group,
+        dst_object_group,
+        service_object_group,
     })
 }
 
@@ -1511,6 +1545,9 @@ fn emit_interface_l3_and_acl(
     if let Some(acl) = &iface.ingress_ipv6_acl {
         tree.add_child(node, &format!("ipv6 traffic-filter {acl} in"), false, false)?;
     }
+    if let Some(pbr) = &iface.pbr_policy {
+        tree.add_child(node, &format!("ip policy route-map {pbr}"), false, false)?;
+    }
     if let Some(acl) = &iface.egress_ipv6_acl {
         tree.add_child(
             node,
@@ -1622,18 +1659,29 @@ fn format_ipv4_acl_line(line: &AclLine, seq: u32) -> String {
             AclAction::Permit => "permit".to_string(),
             AclAction::Deny => "deny".to_string(),
         },
-        match line.protocol {
-            IpProtocol::Any => "ip".to_string(),
-            other => other.to_string(),
-        },
-        line.src_prefix
-            .map_or_else(|| "any".to_string(), |p| p.to_string()),
+        line.service_object_group.as_ref().map_or_else(
+            || match line.protocol {
+                IpProtocol::Any => "ip".to_string(),
+                other => other.to_string(),
+            },
+            |grp| format!("object-group {grp}"),
+        ),
+        line.src_object_group.as_ref().map_or_else(
+            || {
+                line.src_prefix
+                    .map_or_else(|| "any".to_string(), |p| p.to_string())
+            },
+            |grp| format!("addrgroup {grp}"),
+        ),
     ];
     append_port_tokens(&mut parts, &line.src_ports);
-    parts.push(
-        line.dst_prefix
-            .map_or_else(|| "any".to_string(), |p| p.to_string()),
-    );
+    parts.push(line.dst_object_group.as_ref().map_or_else(
+        || {
+            line.dst_prefix
+                .map_or_else(|| "any".to_string(), |p| p.to_string())
+        },
+        |grp| format!("addrgroup {grp}"),
+    ));
     append_port_tokens(&mut parts, &line.dst_ports);
     append_acl_tail_tokens(
         &mut parts,

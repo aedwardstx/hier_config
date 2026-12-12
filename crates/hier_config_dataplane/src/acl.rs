@@ -9,7 +9,7 @@
 use std::net::IpAddr;
 
 use hier_config_ir::{
-    AclAction, AclLine, IpAccessList, IpProtocol, Ipv6AccessList, Ipv6AclLine,
+    AclAction, AclLine, IpAccessList, IpProtocol, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     PortRange as IrPortRange, TcpFlags as IrTcpFlags,
 };
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use crate::header_space::{
     Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
     PortRange as HsPortRange, TcpFlagsMatch,
 };
+use crate::nat_pbr::expand_object_groups;
 
 /// Result of evaluating a concrete [`Flow`] against an ACL (`testFilters`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -82,6 +83,17 @@ pub fn test_filter(acl: &IpAccessList, flow: Flow) -> FilterResult {
     }
 }
 
+/// Evaluates a concrete IPv4 [`Flow`] against an [`IpAccessList`], expanding any
+/// network or service object-group references against `config`.
+pub fn test_filter_with_config(
+    config: &NeutralConfig,
+    acl: &IpAccessList,
+    flow: Flow,
+) -> FilterResult {
+    let expanded = expand_object_groups(config, acl);
+    test_filter(&expanded, flow)
+}
+
 /// Evaluates a concrete IPv6 [`Flow`] against an [`Ipv6AccessList`].
 ///
 /// Returns the first matching line's action and index, or an implicit [`AclAction::Deny`]
@@ -141,6 +153,20 @@ pub fn compile_acl_to_bdds(
     })
 }
 
+/// Compiles an IPv4 [`IpAccessList`] into header-space BDDs after expanding any
+/// network or service object-group references against `config`.
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn compile_acl_to_bdds_with_config(
+    arena: &mut BddArena,
+    config: &NeutralConfig,
+    acl: &IpAccessList,
+) -> Result<CompiledAcl, BddLimitError> {
+    let expanded = expand_object_groups(config, acl);
+    compile_acl_to_bdds(arena, &expanded)
+}
+
 /// Compiles an IPv6 [`Ipv6AccessList`] into header-space BDDs in a single top-down pass.
 ///
 /// # Errors
@@ -191,6 +217,20 @@ pub fn filter_line_reachability(
     let compiled = compile_acl_to_bdds(arena, acl)?;
     let names: Vec<Option<String>> = acl.lines.iter().map(|l| l.name.clone()).collect();
     collect_shadowed_lines(arena, &compiled, &names)
+}
+
+/// Identifies shadowed or unreachable lines in an IPv4 [`IpAccessList`] after
+/// expanding any network or service object-group references against `config`.
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn filter_line_reachability_with_config(
+    arena: &mut BddArena,
+    config: &NeutralConfig,
+    acl: &IpAccessList,
+) -> Result<Vec<ShadowedLine>, BddLimitError> {
+    let expanded = expand_object_groups(config, acl);
+    filter_line_reachability(arena, &expanded)
 }
 
 /// Identifies shadowed or unreachable lines in an IPv6 [`Ipv6AccessList`].

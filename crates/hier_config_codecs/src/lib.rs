@@ -9,6 +9,7 @@
 pub mod evpn_topo_codecs;
 pub mod ospf_vrf_codecs;
 pub mod platforms;
+pub mod policy_fwd;
 
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
