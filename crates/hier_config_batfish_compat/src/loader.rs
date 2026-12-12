@@ -614,6 +614,9 @@ pub fn detect_platform(config_text: &str, filename: Option<&str>) -> Platform {
     if looks_like_junos(config_text) {
         return Platform::JuniperJunos;
     }
+    if looks_like_xr(config_text) {
+        return Platform::CiscoXr;
+    }
     if looks_like_nxos(config_text) {
         return Platform::CiscoNxos;
     }
@@ -685,6 +688,16 @@ fn looks_like_junos(config_text: &str) -> bool {
             || trimmed == "protocols {"
             || trimmed == "routing-options {"
             || trimmed == "policy-options {"
+    })
+}
+
+fn looks_like_xr(config_text: &str) -> bool {
+    config_text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("!! IOS XR Configuration")
+            || trimmed == "end-policy"
+            || trimmed == "end-set"
+            || trimmed.starts_with("ipv4 address ")
     })
 }
 
@@ -1565,5 +1578,31 @@ interface GigabitEthernet0/1
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn detect_platform_recognizes_ios_xr_heuristics() {
+        assert_eq!(
+            detect_platform(
+                "!! IOS XR Configuration version = 6.2.2\nhostname r1\n",
+                None
+            ),
+            Platform::CiscoXr
+        );
+        assert_eq!(
+            detect_platform("route-policy ALLOW\n pass\nend-policy\n", None),
+            Platform::CiscoXr
+        );
+        assert_eq!(
+            detect_platform("prefix-set P1\n 192.0.2.0/24\nend-set\n", None),
+            Platform::CiscoXr
+        );
+        assert_eq!(
+            detect_platform(
+                "interface Loopback0\n ipv4 address 192.0.2.1 255.255.255.255\n",
+                None
+            ),
+            Platform::CiscoXr
+        );
     }
 }
