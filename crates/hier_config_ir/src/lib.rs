@@ -13,6 +13,7 @@ pub mod codec;
 pub mod evpn;
 pub mod firewall;
 pub mod isis;
+pub mod linux_tc;
 pub mod load_balancer;
 pub mod nfv_sdwan;
 pub mod policy_fwd;
@@ -38,6 +39,10 @@ pub use firewall::{
 pub use isis::{
     DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,
     IsisProcess,
+};
+pub use linux_tc::{
+    LinuxMangleRule, LinuxPolicyRule, LinuxRuleAction, LinuxTrafficControl, TcAction, TcClass,
+    TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
 };
 pub use load_balancer::{LbAlgorithm, LoadBalancerPool, PoolMember, SnatMode, VirtualServer};
 pub use nfv_sdwan::{

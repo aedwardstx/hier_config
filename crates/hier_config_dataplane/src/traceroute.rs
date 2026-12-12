@@ -8,7 +8,9 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
-use hier_config_ir::{AclAction, DEFAULT_VRF, IpAccessList, Ipv6AccessList, NatDirection};
+use hier_config_ir::{
+    AclAction, DEFAULT_VRF, IpAccessList, Ipv6AccessList, NatDirection, TcDirection,
+};
 use hier_config_topology::{Layer3Edge, NodeInterface};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +19,9 @@ use crate::acl::{FilterResult, test_filter, test_ipv6_filter};
 use crate::fib::FibAction;
 use crate::firewall::{FirewallSessionTable, build_return_flow, evaluate_zone_transition};
 use crate::header_space::Flow;
+use crate::linux_tc::{
+    LinuxPolicyDecision, PacketMeta, eval_linux_mangle, eval_linux_policy_rules, eval_tc_filters,
+};
 use crate::load_balancer::{ConcreteLbDecision, eval_concrete_lb};
 use crate::nat_pbr::{
     ResolvedPbrAction, apply_concrete_nat, eval_concrete_pbr, expand_object_groups,
@@ -251,6 +256,37 @@ pub enum TraceHopStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snat_ip: Option<IpAddr>,
     },
+    /// Packet was dropped by a Linux `tc` filter action.
+    TcDropped {
+        /// Interface on which the `tc` filter dropped the packet.
+        interface: String,
+        /// Ingress or egress hook.
+        direction: TcDirection,
+        /// Priority of the matching `tc` filter.
+        priority: u32,
+    },
+    /// Packet was redirected by a Linux `tc` `mirred` action to another interface.
+    TcRedirected {
+        /// Original interface where the `mirred` filter matched.
+        from_iface: String,
+        /// Target interface receiving the redirected packet.
+        target_iface: String,
+    },
+    /// Packet was classified into a Linux `tc` `QoS` class on egress.
+    TcClassified {
+        /// Egress interface name.
+        interface: String,
+        /// Matched `tc` class handle (e.g. `"1:10"`).
+        class_handle: String,
+    },
+    /// Packet matched a Linux policy routing rule (`ip rule`).
+    LinuxPolicyRuleMatched {
+        /// Matched rule priority.
+        priority: u32,
+        /// Selected routing table / VRF name, if `Lookup`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table: Option<String>,
+    },
     /// Forwarding loop or max-hop limit was encountered.
     LoopDetected,
 }
@@ -318,7 +354,22 @@ impl<'a> TracerouteEngine<'a> {
 
     /// Traces `flow` starting at `start`, returning all deterministic ECMP [`Trace`] branches.
     pub fn trace(&self, start: &StartLocation, flow: Flow) -> Vec<Trace> {
-        self.trace_internal(start, flow, None)
+        self.trace_internal(start, flow, PacketMeta::default(), None)
+    }
+
+    /// Traces `flow` starting at `start` with an initial 6-bit IP DSCP value.
+    pub fn trace_with_dscp(&self, start: &StartLocation, flow: Flow, dscp: u8) -> Vec<Trace> {
+        self.trace_internal(start, flow, PacketMeta::with_dscp(dscp), None)
+    }
+
+    /// Traces `flow` starting at `start` with explicit initial [`PacketMeta`].
+    pub fn trace_with_meta(
+        &self,
+        start: &StartLocation,
+        flow: Flow,
+        meta: PacketMeta,
+    ) -> Vec<Trace> {
+        self.trace_internal(start, flow, meta, None)
     }
 
     /// Traces `flow` starting at `start` while recording new stateful firewall sessions
@@ -329,7 +380,7 @@ impl<'a> TracerouteEngine<'a> {
         flow: Flow,
         sessions: &mut FirewallSessionTable,
     ) -> Vec<Trace> {
-        self.trace_internal(start, flow, Some(sessions))
+        self.trace_internal(start, flow, PacketMeta::default(), Some(sessions))
     }
 
     /// Traces `flow` in the forward direction, captures stateful firewall sessions created
@@ -373,6 +424,7 @@ impl<'a> TracerouteEngine<'a> {
         &self,
         start: &StartLocation,
         flow: Flow,
+        meta: PacketMeta,
         sessions: Option<&mut FirewallSessionTable>,
     ) -> Vec<Trace> {
         if flow.src_ip.is_ipv6() != flow.dst_ip.is_ipv6() {
@@ -397,6 +449,7 @@ impl<'a> TracerouteEngine<'a> {
             &vrf,
             ingress_iface.as_deref(),
             flow,
+            meta,
             0,
             &mut visited,
             &mut hops,
@@ -442,7 +495,8 @@ impl<'a> TracerouteEngine<'a> {
         node: &str,
         vrf: &str,
         ingress_iface: Option<&str>,
-        flow: Flow,
+        mut flow: Flow,
+        mut meta: PacketMeta,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
         hops: &mut Vec<TraceHop>,
@@ -473,6 +527,64 @@ impl<'a> TracerouteEngine<'a> {
             steps.push(TraceHopStep::EnteredInterface {
                 interface: iface.to_string(),
             });
+
+            // Linux `tc` ingress filters run before netfilter/ACL/routing.
+            if let Some(device) = self.dataplane.snapshot().device(node)
+                && !device.model.linux_tc.filters.is_empty()
+            {
+                let tc_res =
+                    eval_tc_filters(&device.model, iface, TcDirection::Ingress, flow, meta);
+                for (direction, original_ip, translated_ip) in tc_res.nat_transforms {
+                    steps.push(TraceHopStep::Transformed {
+                        rule_name: format!("tc_ingress_{iface}"),
+                        direction,
+                        original_ip,
+                        translated_ip,
+                    });
+                }
+                flow = tc_res.flow;
+                meta = tc_res.meta;
+                if tc_res.dropped {
+                    steps.push(TraceHopStep::TcDropped {
+                        interface: iface.to_string(),
+                        direction: TcDirection::Ingress,
+                        priority: tc_res.drop_priority.unwrap_or(0),
+                    });
+                    push_terminal(results, hops, node, vrf, steps, FlowDisposition::DeniedIn);
+                    return;
+                }
+                if let Some(target_iface) = tc_res.redirect_iface {
+                    steps.push(TraceHopStep::TcRedirected {
+                        from_iface: iface.to_string(),
+                        target_iface: target_iface.clone(),
+                    });
+                    visited.insert(key.clone());
+                    self.handle_forward(
+                        node,
+                        vrf,
+                        ingress_iface,
+                        &target_iface,
+                        None,
+                        flow,
+                        meta,
+                        depth,
+                        steps,
+                        visited,
+                        hops,
+                        results,
+                        sessions.as_deref_mut(),
+                    );
+                    visited.remove(&key);
+                    return;
+                }
+            }
+
+            if let Some(device) = self.dataplane.snapshot().device(node)
+                && !device.model.linux_mangle_rules.is_empty()
+            {
+                meta = eval_linux_mangle(&device.model, Some(iface), flow, meta);
+            }
+
             if let Some((acl_name, res)) = self.eval_interface_acl(node, iface, true, flow) {
                 if res.action == AclAction::Deny {
                     steps.push(TraceHopStep::DeniedByIngressAcl {
@@ -496,6 +608,10 @@ impl<'a> TracerouteEngine<'a> {
                     matched_line: res.matched_line,
                 });
             }
+        } else if let Some(device) = self.dataplane.snapshot().device(node)
+            && !device.model.linux_mangle_rules.is_empty()
+        {
+            meta = eval_linux_mangle(&device.model, None, flow, meta);
         }
 
         let flow = self.apply_nat_step(
@@ -518,6 +634,7 @@ impl<'a> TracerouteEngine<'a> {
                 ingress_iface,
                 pbr_action,
                 flow,
+                meta,
                 depth,
                 &steps,
                 visited,
@@ -535,6 +652,7 @@ impl<'a> TracerouteEngine<'a> {
                 vrf,
                 ingress_iface,
                 lb_decision,
+                meta,
                 depth,
                 &steps,
                 visited,
@@ -546,11 +664,84 @@ impl<'a> TracerouteEngine<'a> {
             return;
         }
 
+        // Linux policy routing (`ip rule`) table selection / blackhole / unreachable.
+        if let Some((priority, decision)) =
+            eval_linux_policy_rules(self.dataplane, node, ingress_iface, flow, meta)
+        {
+            match decision {
+                LinuxPolicyDecision::Blackhole => {
+                    steps.push(TraceHopStep::LinuxPolicyRuleMatched {
+                        priority,
+                        table: None,
+                    });
+                    self.execute_fib_action(
+                        node,
+                        vrf,
+                        ingress_iface,
+                        &FibAction::DropNullRoute,
+                        flow,
+                        meta,
+                        depth,
+                        &steps,
+                        visited,
+                        hops,
+                        results,
+                        sessions.as_deref_mut(),
+                    );
+                    visited.remove(&key);
+                    return;
+                }
+                LinuxPolicyDecision::Unreachable => {
+                    steps.push(TraceHopStep::LinuxPolicyRuleMatched {
+                        priority,
+                        table: None,
+                    });
+                    steps.push(TraceHopStep::NoRoute {
+                        vrf: vrf.to_string(),
+                    });
+                    push_terminal(results, hops, node, vrf, steps, FlowDisposition::NoRoute);
+                    visited.remove(&key);
+                    return;
+                }
+                LinuxPolicyDecision::LookupTable(target_vrf) => {
+                    steps.push(TraceHopStep::LinuxPolicyRuleMatched {
+                        priority,
+                        table: Some(target_vrf.clone()),
+                    });
+                    if let Some(actions) = self
+                        .dataplane
+                        .vrf_fib(node, &target_vrf)
+                        .and_then(|fib| fib.lookup(flow.dst_ip))
+                    {
+                        for action in actions {
+                            self.execute_fib_action(
+                                node,
+                                &target_vrf,
+                                ingress_iface,
+                                action,
+                                flow,
+                                meta,
+                                depth,
+                                &steps,
+                                visited,
+                                hops,
+                                results,
+                                sessions.as_deref_mut(),
+                            );
+                        }
+                        visited.remove(&key);
+                        return;
+                    }
+                }
+            }
+        }
+
         self.route_via_fib(
             node,
             vrf,
             ingress_iface,
             flow,
+            meta,
             depth,
             &steps,
             visited,
@@ -568,6 +759,7 @@ impl<'a> TracerouteEngine<'a> {
         vrf: &str,
         ingress_iface: Option<&str>,
         flow: Flow,
+        meta: PacketMeta,
         depth: usize,
         steps: &[TraceHopStep],
         visited: &mut BTreeSet<VisitKey>,
@@ -603,6 +795,7 @@ impl<'a> TracerouteEngine<'a> {
                 ingress_iface,
                 action,
                 flow,
+                meta,
                 depth,
                 steps,
                 visited,
@@ -620,6 +813,7 @@ impl<'a> TracerouteEngine<'a> {
         vrf: &str,
         ingress_iface: Option<&str>,
         decision: ConcreteLbDecision,
+        meta: PacketMeta,
         depth: usize,
         base_steps: &[TraceHopStep],
         visited: &mut BTreeSet<VisitKey>,
@@ -664,6 +858,7 @@ impl<'a> TracerouteEngine<'a> {
                             ingress_iface,
                             action,
                             branch.rewritten_flow,
+                            meta,
                             depth,
                             &steps,
                             visited,
@@ -690,6 +885,7 @@ impl<'a> TracerouteEngine<'a> {
         ingress_iface: Option<&str>,
         pbr_action: ResolvedPbrAction,
         flow: Flow,
+        meta: PacketMeta,
         depth: usize,
         steps: &[TraceHopStep],
         visited: &mut BTreeSet<VisitKey>,
@@ -705,6 +901,7 @@ impl<'a> TracerouteEngine<'a> {
                     ingress_iface,
                     &FibAction::DropNullRoute,
                     flow,
+                    meta,
                     depth,
                     steps,
                     visited,
@@ -720,6 +917,7 @@ impl<'a> TracerouteEngine<'a> {
                     ingress_iface,
                     &FibAction::NextVrf(next_vrf),
                     flow,
+                    meta,
                     depth,
                     steps,
                     visited,
@@ -736,6 +934,7 @@ impl<'a> TracerouteEngine<'a> {
                         ingress_iface,
                         action,
                         flow,
+                        meta,
                         depth,
                         steps,
                         visited,
@@ -756,6 +955,7 @@ impl<'a> TracerouteEngine<'a> {
         ingress_iface: Option<&str>,
         action: &FibAction,
         flow: Flow,
+        meta: PacketMeta,
         depth: usize,
         base_steps: &[TraceHopStep],
         visited: &mut BTreeSet<VisitKey>,
@@ -793,6 +993,7 @@ impl<'a> TracerouteEngine<'a> {
                     next_vrf,
                     None,
                     flow,
+                    meta,
                     depth + 1,
                     visited,
                     hops,
@@ -808,6 +1009,7 @@ impl<'a> TracerouteEngine<'a> {
                     ingress_iface,
                     iface,
                     flow,
+                    meta,
                     depth,
                     steps,
                     visited,
@@ -827,6 +1029,7 @@ impl<'a> TracerouteEngine<'a> {
                     egress_iface,
                     *arp_ip,
                     flow,
+                    meta,
                     depth,
                     steps,
                     visited,
@@ -846,6 +1049,7 @@ impl<'a> TracerouteEngine<'a> {
         ingress_iface: Option<&str>,
         iface: &str,
         flow: Flow,
+        meta: PacketMeta,
         depth: usize,
         mut steps: Vec<TraceHopStep>,
         visited: &mut BTreeSet<VisitKey>,
@@ -877,7 +1081,14 @@ impl<'a> TracerouteEngine<'a> {
             return;
         }
 
-        let endpoint = NodeInterface::new(node.to_string(), iface.to_string());
+        let Some((flow, meta, effective_iface)) =
+            self.apply_egress_tc(node, iface, flow, meta, &mut steps)
+        else {
+            push_terminal(results, hops, node, vrf, steps, FlowDisposition::DeniedOut);
+            return;
+        };
+
+        let endpoint = NodeInterface::new(node.to_string(), effective_iface.clone());
         let matching_peers: Vec<&Layer3Edge> = self
             .dataplane
             .topology()
@@ -889,7 +1100,7 @@ impl<'a> TracerouteEngine<'a> {
 
         if matching_peers.is_empty() {
             steps.push(TraceHopStep::DeliveredToSubnet {
-                egress_iface: iface.to_string(),
+                egress_iface: effective_iface,
             });
             push_terminal(
                 results,
@@ -905,9 +1116,10 @@ impl<'a> TracerouteEngine<'a> {
         self.transmit_to_peers(
             node,
             vrf,
-            iface,
+            &effective_iface,
             &matching_peers,
             flow,
+            meta,
             depth,
             &steps,
             visited,
@@ -926,6 +1138,7 @@ impl<'a> TracerouteEngine<'a> {
         egress_iface: &str,
         arp_ip: Option<IpAddr>,
         flow: Flow,
+        meta: PacketMeta,
         depth: usize,
         mut steps: Vec<TraceHopStep>,
         visited: &mut BTreeSet<VisitKey>,
@@ -957,7 +1170,14 @@ impl<'a> TracerouteEngine<'a> {
             return;
         }
 
-        let endpoint = NodeInterface::new(node.to_string(), egress_iface.to_string());
+        let Some((flow, meta, effective_iface)) =
+            self.apply_egress_tc(node, egress_iface, flow, meta, &mut steps)
+        else {
+            push_terminal(results, hops, node, vrf, steps, FlowDisposition::DeniedOut);
+            return;
+        };
+
+        let endpoint = NodeInterface::new(node.to_string(), effective_iface.clone());
         let is_v6 = flow.dst_ip.is_ipv6();
         let all_peers: Vec<&Layer3Edge> = self
             .dataplane
@@ -975,7 +1195,7 @@ impl<'a> TracerouteEngine<'a> {
                 .collect();
             if matching.is_empty() {
                 steps.push(TraceHopStep::NeighborUnreachable {
-                    egress_iface: egress_iface.to_string(),
+                    egress_iface: effective_iface,
                     arp_ip: target_ip,
                 });
                 push_terminal(
@@ -991,9 +1211,10 @@ impl<'a> TracerouteEngine<'a> {
             self.transmit_to_peers(
                 node,
                 vrf,
-                egress_iface,
+                &effective_iface,
                 &matching,
                 flow,
+                meta,
                 depth,
                 &steps,
                 visited,
@@ -1013,7 +1234,7 @@ impl<'a> TracerouteEngine<'a> {
         let chosen = if exact.is_empty() { all_peers } else { exact };
         if chosen.is_empty() {
             steps.push(TraceHopStep::ExitsNetwork {
-                egress_iface: egress_iface.to_string(),
+                egress_iface: effective_iface,
             });
             push_terminal(
                 results,
@@ -1029,9 +1250,10 @@ impl<'a> TracerouteEngine<'a> {
         self.transmit_to_peers(
             node,
             vrf,
-            egress_iface,
+            &effective_iface,
             &chosen,
             flow,
+            meta,
             depth,
             &steps,
             visited,
@@ -1039,6 +1261,53 @@ impl<'a> TracerouteEngine<'a> {
             results,
             sessions,
         );
+    }
+
+    fn apply_egress_tc(
+        &self,
+        node: &str,
+        iface: &str,
+        flow: Flow,
+        meta: PacketMeta,
+        steps: &mut Vec<TraceHopStep>,
+    ) -> Option<(Flow, PacketMeta, String)> {
+        let Some(device) = self.dataplane.snapshot().device(node) else {
+            return Some((flow, meta, iface.to_string()));
+        };
+        if device.model.linux_tc.filters.is_empty() {
+            return Some((flow, meta, iface.to_string()));
+        }
+        let tc_res = eval_tc_filters(&device.model, iface, TcDirection::Egress, flow, meta);
+        for (direction, original_ip, translated_ip) in tc_res.nat_transforms {
+            steps.push(TraceHopStep::Transformed {
+                rule_name: format!("tc_egress_{iface}"),
+                direction,
+                original_ip,
+                translated_ip,
+            });
+        }
+        if tc_res.dropped {
+            steps.push(TraceHopStep::TcDropped {
+                interface: iface.to_string(),
+                direction: TcDirection::Egress,
+                priority: tc_res.drop_priority.unwrap_or(0),
+            });
+            return None;
+        }
+        if let Some(cid) = tc_res.class_handle {
+            steps.push(TraceHopStep::TcClassified {
+                interface: iface.to_string(),
+                class_handle: cid,
+            });
+        }
+        if let Some(target_iface) = tc_res.redirect_iface {
+            steps.push(TraceHopStep::TcRedirected {
+                from_iface: iface.to_string(),
+                target_iface: target_iface.clone(),
+            });
+            return Some((tc_res.flow, tc_res.meta, target_iface));
+        }
+        Some((tc_res.flow, tc_res.meta, iface.to_string()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1049,6 +1318,7 @@ impl<'a> TracerouteEngine<'a> {
         egress_iface: &str,
         peers: &[&Layer3Edge],
         flow: Flow,
+        meta: PacketMeta,
         depth: usize,
         base_steps: &[TraceHopStep],
         visited: &mut BTreeSet<VisitKey>,
@@ -1092,6 +1362,7 @@ impl<'a> TracerouteEngine<'a> {
                 &next_vrf,
                 Some(&peer.node2.interface),
                 flow,
+                PacketMeta::with_dscp(meta.dscp),
                 depth + 1,
                 visited,
                 hops,

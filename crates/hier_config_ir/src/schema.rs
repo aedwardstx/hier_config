@@ -5,6 +5,7 @@ use crate::evpn::{
 };
 use crate::firewall::{FirewallSessionConfig, SecurityZone, ZonePolicyRule};
 use crate::isis::{IsisInterfaceConfig, IsisProcess};
+use crate::linux_tc::{LinuxMangleRule, LinuxPolicyRule, LinuxTrafficControl};
 use crate::load_balancer::{LoadBalancerPool, VirtualServer};
 use crate::nfv_sdwan::{SdWanOverlayConfig, TransparentBridgeChain};
 use crate::policy_fwd::{NatPool, NatRule, NetworkObjectGroup, PbrPolicy, ServiceObjectGroup};
@@ -686,6 +687,15 @@ pub struct NeutralConfig {
     /// Device-level stateful firewall session tracking configuration.
     #[serde(default, skip_serializing_if = "FirewallSessionConfig::is_default")]
     pub firewall_sessions: FirewallSessionConfig,
+    /// Linux policy-based routing rules (`ip rule`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linux_policy_rules: Vec<LinuxPolicyRule>,
+    /// Linux netfilter mangle rules (`iptables *mangle` / `nftables` mark/DSCP).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linux_mangle_rules: Vec<LinuxMangleRule>,
+    /// Linux Traffic Control (`tc`) qdiscs, classes, and filters.
+    #[serde(default, skip_serializing_if = "LinuxTrafficControl::is_empty")]
+    pub linux_tc: LinuxTrafficControl,
 }
 
 impl NeutralConfig {

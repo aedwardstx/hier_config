@@ -11,6 +11,7 @@ pub mod batfish_questions;
 pub mod evpn;
 pub mod firewall;
 pub mod isis;
+pub mod linux_tc;
 pub mod load_balancer;
 pub mod nfv_sdwan;
 pub mod questions;
@@ -37,6 +38,7 @@ pub use evpn::{
 };
 pub use firewall::{ZonePoliciesQuestion, assert_stateful_bidirectional_reachability};
 pub use isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
+pub use linux_tc::{LinuxTcQosQuestion, assert_qos_class};
 pub use load_balancer::{VirtualServersQuestion, assert_vip_reaches_backends};
 pub use nfv_sdwan::{NfvChainsQuestion, SdWanPathsQuestion, assert_traffic_traverses_nfv};
 pub use questions::{

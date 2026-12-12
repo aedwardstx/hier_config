@@ -29,6 +29,7 @@ pub mod fib;
 pub mod firewall;
 pub mod header_space;
 pub mod isis;
+pub mod linux_tc;
 pub mod load_balancer;
 pub mod nat_pbr;
 pub mod nfv_sdwan;
@@ -62,6 +63,10 @@ pub use header_space::{
 pub use hier_config_ir::BgpOrigin;
 pub use isis::{
     IsisAdjacency, IsisInterfaceBinding, compute_isis_adjacencies, resolve_isis_interface_binding,
+};
+pub use linux_tc::{
+    LinuxPolicyDecision, PacketMeta, TcFilterOutcome, TcQosClassification, canonical_linux_table,
+    classify_tc_qos, eval_linux_mangle, eval_linux_policy_rules, eval_tc_filters, tc_match_flow,
 };
 pub use load_balancer::{
     ConcreteLbBranch, ConcreteLbDecision, SymbolicLbBranch, SymbolicLbPartition, eval_concrete_lb,

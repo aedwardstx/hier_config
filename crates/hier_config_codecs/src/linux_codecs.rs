@@ -1,0 +1,2079 @@
+//! Parser and canonical emitter for Linux host/router networking snippets:
+//!
+//! - `ip addr` / `ip link` / `ip netns`
+//! - `ip route ... [table <t>]` (mapped to per-VRF static routes)
+//! - `ip rule add pref <p> [from ...] [to ...] [fwmark ...] [iif ...] lookup <t>|blackhole|unreachable`
+//! - `iptables-save` (`*mangle` `-j MARK --set-mark` / `--set-dscp`, `*nat` `PREROUTING`/`POSTROUTING`, `*filter`)
+//! - basic `nftables` rules (`nft add rule ...` and `table ... { chain ... { ... } }`)
+//! - `tc qdisc`, `tc class`, and `tc filter` (`htb`, `tbf`, `fq_codel`, `prio`, `netem`,
+//!   `clsact`, `ingress`, `sfq`, `flower`/`u32`/`fw` -> `drop`, `mirred egress redirect dev`,
+//!   `nat`, `skbedit mark`, `police`, `flowid`/`classid`).
+
+use hier_config_ir::{
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix,
+    LinuxMangleRule, LinuxPolicyRule, LinuxRuleAction, NatDirection, NatKind, NatRule,
+    NeutralConfig, NeutralInterface, NeutralVrf, PortRange, StaticRoute, StaticRouteNextHop,
+    TcAction, TcClass, TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
+};
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::fmt::{self, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+
+/// Error returned when parsing a Linux network configuration snippet fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxParseError {
+    /// 1-based line number where the error occurred.
+    pub line: usize,
+    /// Human-readable error detail.
+    pub message: String,
+}
+
+impl LinuxParseError {
+    fn new(line: usize, message: impl Into<String>) -> Self {
+        Self {
+            line,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for LinuxParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.line, self.message)
+    }
+}
+
+impl Error for LinuxParseError {}
+
+/// Parses a Linux networking snippet (`ip`, `iptables-save`, `nftables`, `tc`)
+/// into a fresh [`NeutralConfig`].
+///
+/// # Errors
+///
+/// Returns [`LinuxParseError`] if a recognized command has malformed arguments.
+pub fn parse_linux_network_config(input: &str) -> Result<NeutralConfig, LinuxParseError> {
+    let mut model = NeutralConfig::new();
+    parse_linux_network_config_into(input, &mut model)?;
+    Ok(model)
+}
+
+/// Parses a Linux networking snippet and merges the extracted entities into `model`.
+///
+/// # Errors
+///
+/// Returns [`LinuxParseError`] if a recognized command has malformed arguments.
+pub fn parse_linux_network_config_into(
+    input: &str,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let mut current_iptables_table: Option<String> = None;
+    let mut nft_chain: Option<String> = None;
+    let mut nat_seq: usize = model.nat_rules.len();
+
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(':') {
+            continue;
+        }
+        if let Some(tbl) = trimmed.strip_prefix('*') {
+            current_iptables_table = Some(tbl.trim().to_ascii_lowercase());
+            continue;
+        }
+        if trimmed == "COMMIT" {
+            current_iptables_table = None;
+            continue;
+        }
+        if trimmed.starts_with("-A ") {
+            let table = current_iptables_table.as_deref().unwrap_or("filter");
+            parse_iptables_append(trimmed, table, line_no, &mut nat_seq, model)?;
+            continue;
+        }
+        if handle_nft_line(trimmed, &mut nft_chain, line_no, &mut nat_seq, model)? {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        match tokens.first().copied() {
+            Some("ip") => parse_ip_command(&tokens[1..], line_no, model)?,
+            Some("tc") => parse_tc_command(&tokens[1..], line_no, model)?,
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_nft_line(
+    trimmed: &str,
+    nft_chain: &mut Option<String>,
+    line_no: usize,
+    nat_seq: &mut usize,
+    model: &mut NeutralConfig,
+) -> Result<bool, LinuxParseError> {
+    if (trimmed.starts_with("table ") && trimmed.ends_with('{'))
+        || (trimmed.starts_with("type ") && trimmed.contains("hook "))
+    {
+        return Ok(true);
+    }
+    if trimmed.starts_with("chain ") && trimmed.ends_with('{') {
+        if let Some(name) = trimmed.split_whitespace().nth(1) {
+            *nft_chain = Some(name.to_string());
+        }
+        return Ok(true);
+    }
+    if trimmed == "}" {
+        *nft_chain = None;
+        return Ok(true);
+    }
+    if let Some(rest) = trimmed.strip_prefix("nft add rule ") {
+        parse_nft_add_rule(rest, line_no, nat_seq, model)?;
+        return Ok(true);
+    }
+    if let Some(chain) = nft_chain.as_deref() {
+        parse_nft_rule_body(trimmed, chain, line_no, nat_seq, model)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Linux emitter
+// ---------------------------------------------------------------------------
+
+/// Emits a canonical Linux networking snippet (`ip`, `iptables-save`, `tc`)
+/// representing the Linux-relevant fields of `model`.
+#[must_use]
+pub fn emit_linux_network_config(model: &NeutralConfig) -> String {
+    let mut out = String::new();
+    emit_interfaces(&mut out, model);
+    emit_routes(&mut out, model);
+    emit_policy_rules(&mut out, model);
+    emit_iptables_mangle(&mut out, model);
+    emit_iptables_nat(&mut out, model);
+    emit_tc_qdiscs(&mut out, model);
+    emit_tc_classes(&mut out, model);
+    emit_tc_filters(&mut out, model);
+    out
+}
+
+fn emit_interfaces(out: &mut String, model: &NeutralConfig) {
+    for iface in model.interfaces.values() {
+        for addr in &iface.ipv4_addresses {
+            let _ = writeln!(out, "ip addr add {addr} dev {}", iface.name);
+        }
+        for addr in &iface.ipv6_addresses {
+            let _ = writeln!(out, "ip addr add {addr} dev {}", iface.name);
+        }
+        if !iface.enabled {
+            let _ = writeln!(out, "ip link set dev {} down", iface.name);
+        }
+    }
+}
+
+fn emit_routes(out: &mut String, model: &NeutralConfig) {
+    for route in &model.static_routes {
+        let mut line = match &route.next_hop {
+            StaticRouteNextHop::Ip { address } => {
+                format!("ip route add {} via {address}", route.prefix)
+            }
+            StaticRouteNextHop::Interface { interface } => {
+                format!("ip route add {} dev {interface}", route.prefix)
+            }
+            StaticRouteNextHop::InterfaceAndIp { interface, address } => {
+                format!(
+                    "ip route add {} via {address} dev {interface}",
+                    route.prefix
+                )
+            }
+            StaticRouteNextHop::Discard => format!("ip route add blackhole {}", route.prefix),
+            StaticRouteNextHop::NextVrf { vrf } => {
+                format!("ip route add {} table {vrf}", route.prefix)
+            }
+        };
+        if route.vrf != DEFAULT_VRF && !matches!(route.next_hop, StaticRouteNextHop::NextVrf { .. })
+        {
+            let _ = write!(line, " table {}", route.vrf);
+        }
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+fn emit_policy_rules(out: &mut String, model: &NeutralConfig) {
+    let mut rules = model.linux_policy_rules.clone();
+    rules.sort_by_key(|r| r.priority);
+    for rule in &rules {
+        let mut line = format!("ip rule add pref {}", rule.priority);
+        if let Some(src) = rule.src_prefix {
+            let _ = write!(line, " from {src}");
+        }
+        if let Some(dst) = rule.dst_prefix {
+            let _ = write!(line, " to {dst}");
+        }
+        if let Some(mark) = rule.fwmark {
+            let _ = write!(line, " fwmark 0x{mark:x}");
+        }
+        if let Some(iif) = &rule.iif {
+            let _ = write!(line, " iif {iif}");
+        }
+        match &rule.action {
+            LinuxRuleAction::Lookup { table } => {
+                let _ = write!(line, " lookup {table}");
+            }
+            LinuxRuleAction::Blackhole => line.push_str(" blackhole"),
+            LinuxRuleAction::Unreachable => line.push_str(" unreachable"),
+        }
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+fn emit_iptables_mangle(out: &mut String, model: &NeutralConfig) {
+    if model.linux_mangle_rules.is_empty() {
+        return;
+    }
+    out.push_str("*mangle\n");
+    for rule in &model.linux_mangle_rules {
+        let mut line = String::from("-A PREROUTING");
+        if let Some(iface) = &rule.interface {
+            let _ = write!(line, " -i {iface}");
+        }
+        append_iptables_matcher(&mut line, &rule.matcher);
+        if let Some(mark) = rule.set_mark {
+            let _ = write!(line, " -j MARK --set-mark 0x{mark:x}");
+        } else if let Some(dscp) = rule.set_dscp {
+            let _ = write!(line, " -j DSCP --set-dscp {dscp}");
+        }
+        let _ = writeln!(out, "{line}");
+    }
+    out.push_str("COMMIT\n");
+}
+
+fn emit_iptables_nat(out: &mut String, model: &NeutralConfig) {
+    if model.nat_rules.is_empty() {
+        return;
+    }
+    out.push_str("*nat\n");
+    for nat in &model.nat_rules {
+        let (chain, iface_flag, prefix_flag) = match nat.direction {
+            NatDirection::Destination => ("PREROUTING", "-i", "-d"),
+            NatDirection::Source => ("POSTROUTING", "-o", "-s"),
+        };
+        let mut line = format!("-A {chain}");
+        if let Some(iface) = &nat.interface {
+            let _ = write!(line, " {iface_flag} {iface}");
+        }
+        if let Some(prefix) = nat.match_prefix {
+            let _ = write!(line, " {prefix_flag} {prefix}");
+        }
+        if nat.overload && nat.translated_prefix.is_none() {
+            line.push_str(" -j MASQUERADE");
+        } else if let Some(tr) = nat.translated_prefix {
+            let target = match nat.direction {
+                NatDirection::Destination => "DNAT --to-destination",
+                NatDirection::Source => "SNAT --to-source",
+            };
+            let _ = write!(line, " -j {target} {}", tr.addr());
+        }
+        let _ = writeln!(out, "{line}");
+    }
+    out.push_str("COMMIT\n");
+}
+
+fn emit_tc_qdiscs(out: &mut String, model: &NeutralConfig) {
+    for qdisc in &model.linux_tc.qdiscs {
+        let mut line = format!("tc qdisc add dev {}", qdisc.interface);
+        match qdisc.kind {
+            TcQdiscKind::Clsact => line.push_str(" clsact"),
+            TcQdiscKind::Ingress => line.push_str(" ingress"),
+            _ => emit_non_hook_qdisc(&mut line, qdisc),
+        }
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+fn emit_non_hook_qdisc(line: &mut String, qdisc: &TcQdisc) {
+    if let Some(parent) = &qdisc.parent {
+        let _ = write!(line, " parent {parent}");
+    } else {
+        line.push_str(" root");
+    }
+    if !qdisc.handle.is_empty() {
+        let _ = write!(line, " handle {}", qdisc.handle);
+    }
+    let _ = write!(line, " {}", qdisc.kind.as_str());
+    if let Some(def) = &qdisc.default_class {
+        let _ = write!(line, " default {def}");
+    }
+    if let Some(delay) = qdisc.delay_ms {
+        let _ = write!(line, " delay {delay}ms");
+    }
+    if let Some(loss) = qdisc.loss_pct_x100 {
+        let whole = loss / 100;
+        let frac = loss % 100;
+        if frac == 0 {
+            let _ = write!(line, " loss {whole}%");
+        } else {
+            let _ = write!(line, " loss {whole}.{frac:02}%");
+        }
+    }
+}
+
+fn emit_tc_classes(out: &mut String, model: &NeutralConfig) {
+    for class in &model.linux_tc.classes {
+        let mut line = format!(
+            "tc class add dev {} parent {} classid {} htb rate {}",
+            class.interface,
+            class.parent,
+            class.handle,
+            format_tc_rate(class.rate_bps),
+        );
+        if let Some(ceil) = class.ceil_bps {
+            let _ = write!(line, " ceil {}", format_tc_rate(ceil));
+        }
+        if let Some(prio) = class.priority {
+            let _ = write!(line, " prio {prio}");
+        }
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+fn emit_tc_filters(out: &mut String, model: &NeutralConfig) {
+    let mut filters = model.linux_tc.filters.clone();
+    filters.sort_by_key(|f| (f.interface.clone(), f.direction as u8, f.priority));
+    for filter in &filters {
+        let dir = match filter.direction {
+            TcDirection::Ingress => "ingress",
+            TcDirection::Egress => "egress",
+        };
+        let mut line = format!(
+            "tc filter add dev {} {dir} protocol ip pref {} flower",
+            filter.interface, filter.priority
+        );
+        append_flower_matcher(&mut line, &filter.matcher);
+        for action in &filter.actions {
+            append_tc_action(&mut line, action);
+        }
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+fn append_flower_matcher(line: &mut String, matcher: &TcMatch) {
+    if let Some(src) = matcher.src_prefix {
+        let _ = write!(line, " src_ip {src}");
+    }
+    if let Some(dst) = matcher.dst_prefix {
+        let _ = write!(line, " dst_ip {dst}");
+    }
+    if let Some(proto) = matcher.protocol
+        && let Some(kw) = proto_to_keyword(proto)
+    {
+        let _ = write!(line, " ip_proto {kw}");
+    }
+    if let Some(sport) = matcher.src_port {
+        let _ = write!(line, " src_port {}", format_port_range(sport));
+    }
+    if let Some(dport) = matcher.dst_port {
+        let _ = write!(line, " dst_port {}", format_port_range(dport));
+    }
+    if let Some(dscp) = matcher.dscp {
+        let _ = write!(line, " ip_tos 0x{:02x}/0xfc", dscp << 2);
+    }
+    if let Some(mark) = matcher.fwmark {
+        let _ = write!(line, " fwmark 0x{mark:x}");
+    }
+}
+
+fn append_tc_action(line: &mut String, action: &TcAction) {
+    match action {
+        TcAction::Drop => line.push_str(" action drop"),
+        TcAction::MirredRedirect { target_iface } => {
+            let _ = write!(line, " action mirred egress redirect dev {target_iface}");
+        }
+        TcAction::Nat {
+            direction,
+            translated_ip,
+        } => {
+            let dir_kw = match direction {
+                NatDirection::Destination => "ingress",
+                NatDirection::Source => "egress",
+            };
+            let _ = write!(line, " action nat {dir_kw} 0.0.0.0/0 {translated_ip}");
+        }
+        TcAction::SkbEditMark(mark) => {
+            let _ = write!(line, " action skbedit mark 0x{mark:x}");
+        }
+        TcAction::SetDscp(dscp) => {
+            let _ = write!(line, " action set_dscp {dscp}");
+        }
+        TcAction::Police {
+            rate_bps,
+            exceed_drop,
+        } => {
+            let mode = if *exceed_drop { "drop" } else { "continue" };
+            let _ = write!(
+                line,
+                " action police rate {} conform-exceed {mode}",
+                format_tc_rate(*rate_bps)
+            );
+        }
+        TcAction::Classify(classid) => {
+            let _ = write!(line, " flowid {classid}");
+        }
+    }
+}
+
+/// Parses a `tc` rate string (e.g. `"100mbit"`, `"1gbit"`, `"500kbit"`, `"1000000"`)
+/// into bits per second (`u64`).
+#[must_use]
+pub fn parse_tc_rate_bps(token: &str) -> Option<u64> {
+    let lower = token.trim().to_ascii_lowercase();
+    let (num_str, mult): (&str, u64) = if let Some(s) = lower
+        .strip_suffix("gbit")
+        .or_else(|| lower.strip_suffix("gbps"))
+    {
+        (s, 1_000_000_000)
+    } else if let Some(s) = lower
+        .strip_suffix("mbit")
+        .or_else(|| lower.strip_suffix("mbps"))
+    {
+        (s, 1_000_000)
+    } else if let Some(s) = lower
+        .strip_suffix("kbit")
+        .or_else(|| lower.strip_suffix("kbps"))
+    {
+        (s, 1_000)
+    } else if let Some(s) = lower
+        .strip_suffix("bit")
+        .or_else(|| lower.strip_suffix("bps"))
+    {
+        (s, 1)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let val: u64 = num_str.parse().ok()?;
+    val.checked_mul(mult)
+}
+
+/// Formats a bit-per-second rate into a canonical `tc` rate literal.
+#[must_use]
+pub fn format_tc_rate(rate_bps: u64) -> String {
+    if rate_bps > 0 && rate_bps.is_multiple_of(1_000_000_000) {
+        format!("{}gbit", rate_bps / 1_000_000_000)
+    } else if rate_bps > 0 && rate_bps.is_multiple_of(1_000_000) {
+        format!("{}mbit", rate_bps / 1_000_000)
+    } else if rate_bps > 0 && rate_bps.is_multiple_of(1_000) {
+        format!("{}kbit", rate_bps / 1_000)
+    } else {
+        format!("{rate_bps}bit")
+    }
+}
+
+/// Parses a 6-bit DSCP token (numeric `0..=63`, hex `0x..`, or standard name such as `ef`, `af41`, `cs6`).
+#[must_use]
+pub fn parse_dscp_value(token: &str) -> Option<u8> {
+    let lower = token.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "be" | "default" | "cs0" => Some(0),
+        "cs1" => Some(8),
+        "af11" => Some(10),
+        "af12" => Some(12),
+        "af13" => Some(14),
+        "cs2" => Some(16),
+        "af21" => Some(18),
+        "af22" => Some(20),
+        "af23" => Some(22),
+        "cs3" => Some(24),
+        "af31" => Some(26),
+        "af32" => Some(28),
+        "af33" => Some(30),
+        "cs4" => Some(32),
+        "af41" => Some(34),
+        "af42" => Some(36),
+        "af43" => Some(38),
+        "cs5" => Some(40),
+        "ef" => Some(46),
+        "cs6" => Some(48),
+        "cs7" => Some(56),
+        _ => parse_u32_hex_or_dec(&lower)
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&v| v <= 63),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ip` command parsing
+// ---------------------------------------------------------------------------
+
+fn parse_ip_command(
+    mut tokens: &[&str],
+    line_no: usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let mut netns: Option<String> = None;
+
+    while let Some(&first) = tokens.first() {
+        if first == "-n" || first == "-netns" {
+            let Some(&ns) = tokens.get(1) else {
+                return Err(LinuxParseError::new(line_no, "missing netns name after -n"));
+            };
+            netns = Some(ns.to_string());
+            ensure_vrf(model, ns);
+            tokens = &tokens[2..];
+        } else if first == "-4" || first == "-6" {
+            tokens = &tokens[1..];
+        } else {
+            break;
+        }
+    }
+
+    let Some(&subcmd) = tokens.first() else {
+        return Ok(());
+    };
+    let rest = &tokens[1..];
+
+    match subcmd {
+        "netns" => parse_ip_netns(rest, line_no, model),
+        "addr" | "address" | "a" => parse_ip_addr(rest, netns.as_deref(), line_no, model),
+        "link" | "l" => {
+            parse_ip_link(rest, netns.as_deref(), model);
+            Ok(())
+        }
+        "route" | "r" => parse_ip_route(rest, netns.as_deref(), line_no, model),
+        "rule" | "ru" => parse_ip_rule(rest, line_no, model),
+        _ => Ok(()),
+    }
+}
+
+fn parse_ip_netns(
+    tokens: &[&str],
+    line_no: usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    match tokens.first().copied() {
+        Some("add") => {
+            if let Some(&ns) = tokens.get(1) {
+                ensure_vrf(model, ns);
+            }
+            Ok(())
+        }
+        Some("exec") => {
+            let Some(&ns) = tokens.get(1) else {
+                return Err(LinuxParseError::new(
+                    line_no,
+                    "missing namespace after ip netns exec",
+                ));
+            };
+            ensure_vrf(model, ns);
+            let inner = &tokens[2..];
+            if inner.first().copied() == Some("ip") {
+                let mut prefixed = vec!["-n", ns];
+                prefixed.extend_from_slice(&inner[1..]);
+                return parse_ip_command(&prefixed, line_no, model);
+            }
+            if inner.first().copied() == Some("tc") {
+                return parse_tc_command(&inner[1..], line_no, model);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn parse_ip_addr(
+    tokens: &[&str],
+    netns: Option<&str>,
+    line_no: usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let args = match tokens.first().copied() {
+        Some("add" | "replace" | "change") => &tokens[1..],
+        _ => return Ok(()),
+    };
+    let Some(&prefix_str) = args.first() else {
+        return Err(LinuxParseError::new(line_no, "missing prefix in ip addr"));
+    };
+    let prefix = parse_ip_or_prefix(prefix_str)
+        .ok_or_else(|| LinuxParseError::new(line_no, format!("invalid prefix '{prefix_str}'")))?;
+
+    let dev = args
+        .windows(2)
+        .find_map(|w| (w[0] == "dev").then_some(w[1]))
+        .ok_or_else(|| LinuxParseError::new(line_no, "missing 'dev <iface>' in ip addr"))?;
+
+    let iface = model
+        .interfaces
+        .entry(dev.to_string())
+        .or_insert_with(|| NeutralInterface::new(dev));
+    if let Some(ns) = netns {
+        iface.vrf = Some(ns.to_string());
+    }
+    match prefix {
+        IpPrefix::V4(v4) if !iface.ipv4_addresses.contains(&v4) => iface.ipv4_addresses.push(v4),
+        IpPrefix::V6(v6) if !iface.ipv6_addresses.contains(&v6) => iface.ipv6_addresses.push(v6),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_ip_link(tokens: &[&str], netns: Option<&str>, model: &mut NeutralConfig) {
+    if tokens.first().copied() != Some("set") {
+        return;
+    }
+    let args = &tokens[1..];
+    let mut dev: Option<&str> = None;
+    let mut enabled: Option<bool> = None;
+    let mut vrf: Option<String> = netns.map(ToString::to_string);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "dev" => {
+                dev = args.get(i + 1).copied();
+                i += 2;
+            }
+            "up" => {
+                enabled = Some(true);
+                i += 1;
+            }
+            "down" => {
+                enabled = Some(false);
+                i += 1;
+            }
+            "master" | "netns" => {
+                if let Some(&target) = args.get(i + 1) {
+                    vrf = Some(target.to_string());
+                    ensure_vrf(model, target);
+                }
+                i += 2;
+            }
+            other if dev.is_none() => {
+                dev = Some(other);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if let Some(iface_name) = dev {
+        let iface = model
+            .interfaces
+            .entry(iface_name.to_string())
+            .or_insert_with(|| NeutralInterface::new(iface_name));
+        if let Some(en) = enabled {
+            iface.enabled = en;
+        }
+        if let Some(v) = vrf {
+            iface.vrf = Some(v);
+        }
+    }
+}
+
+fn parse_ip_route(
+    tokens: &[&str],
+    netns: Option<&str>,
+    line_no: usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let args = match tokens.first().copied() {
+        Some("add" | "replace" | "change" | "append") => &tokens[1..],
+        _ => return Ok(()),
+    };
+    let is_blackhole = args
+        .first()
+        .is_some_and(|t| matches!(*t, "blackhole" | "unreachable" | "prohibit"));
+    let start = usize::from(is_blackhole);
+    let Some(&dest_tok) = args.get(start) else {
+        return Err(LinuxParseError::new(
+            line_no,
+            "missing destination in ip route",
+        ));
+    };
+
+    let (via, dev, table, metric) = parse_route_attrs(&args[start + 1..], netns, line_no)?;
+    let prefix = parse_route_dest(dest_tok, via, line_no)?;
+    let vrf = match table.as_deref() {
+        None | Some("main" | "default") => DEFAULT_VRF.to_string(),
+        Some(custom) => {
+            ensure_vrf(model, custom);
+            custom.to_string()
+        }
+    };
+    let next_hop = build_route_next_hop(is_blackhole, dev, via, line_no)?;
+
+    model.static_routes.push(StaticRoute {
+        vrf,
+        prefix,
+        next_hop,
+        admin_distance: metric,
+        tag: None,
+        track_id: None,
+    });
+    Ok(())
+}
+
+type RouteAttrs = (Option<IpAddr>, Option<String>, Option<String>, Option<u8>);
+
+fn parse_route_attrs(
+    args: &[&str],
+    netns: Option<&str>,
+    line_no: usize,
+) -> Result<RouteAttrs, LinuxParseError> {
+    let mut via = None;
+    let mut dev = None;
+    let mut table = netns.map(ToString::to_string);
+    let mut metric = None;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx] {
+            "via" => {
+                let ip_s = args
+                    .get(idx + 1)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "missing IP after via"))?;
+                via = Some(ip_s.parse::<IpAddr>().map_err(|_| {
+                    LinuxParseError::new(line_no, format!("invalid via IP '{ip_s}'"))
+                })?);
+                idx += 2;
+            }
+            "dev" => {
+                let d = args
+                    .get(idx + 1)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "missing interface after dev"))?;
+                dev = Some((*d).to_string());
+                idx += 2;
+            }
+            "table" => {
+                let t = args
+                    .get(idx + 1)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "missing table name"))?;
+                table = Some((*t).to_string());
+                idx += 2;
+            }
+            "metric" => {
+                if let Some(&m) = args.get(idx + 1) {
+                    metric = m
+                        .parse::<u32>()
+                        .ok()
+                        .map(|v| u8::try_from(v).unwrap_or(u8::MAX));
+                }
+                idx += 2;
+            }
+            _ => idx += 1,
+        }
+    }
+    Ok((via, dev, table, metric))
+}
+
+fn parse_route_dest(
+    dest_tok: &str,
+    via: Option<IpAddr>,
+    line_no: usize,
+) -> Result<IpPrefix, LinuxParseError> {
+    if dest_tok == "default" {
+        return Ok(if matches!(via, Some(IpAddr::V6(_))) {
+            IpPrefix::V6(Ipv6Prefix::new(Ipv6Addr::UNSPECIFIED, 0).expect("valid /0"))
+        } else {
+            IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0).expect("valid /0"))
+        });
+    }
+    parse_ip_or_prefix(dest_tok)
+        .ok_or_else(|| LinuxParseError::new(line_no, format!("invalid route prefix '{dest_tok}'")))
+}
+
+fn build_route_next_hop(
+    is_blackhole: bool,
+    dev: Option<String>,
+    via: Option<IpAddr>,
+    line_no: usize,
+) -> Result<StaticRouteNextHop, LinuxParseError> {
+    if is_blackhole {
+        return Ok(StaticRouteNextHop::Discard);
+    }
+    match (dev, via) {
+        (Some(interface), Some(address)) => {
+            Ok(StaticRouteNextHop::InterfaceAndIp { interface, address })
+        }
+        (None, Some(address)) => Ok(StaticRouteNextHop::Ip { address }),
+        (Some(interface), None) => Ok(StaticRouteNextHop::Interface { interface }),
+        (None, None) => Err(LinuxParseError::new(
+            line_no,
+            "ip route requires via, dev, or blackhole",
+        )),
+    }
+}
+
+fn parse_ip_rule(
+    tokens: &[&str],
+    line_no: usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let args = match tokens.first().copied() {
+        Some("add") => &tokens[1..],
+        _ => return Ok(()),
+    };
+
+    let mut priority: u32 = 32766;
+    let mut src_prefix = None;
+    let mut dst_prefix = None;
+    let mut fwmark = None;
+    let mut iif = None;
+    let mut action = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "pref" | "prio" | "priority" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "missing priority value"))?;
+                priority = p.parse::<u32>().map_err(|_| {
+                    LinuxParseError::new(line_no, format!("invalid ip rule priority '{p}'"))
+                })?;
+                i += 2;
+            }
+            "from" => {
+                let s = args
+                    .get(i + 1)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "missing prefix after from"))?;
+                if *s != "all" {
+                    src_prefix = Some(parse_ip_or_prefix(s).ok_or_else(|| {
+                        LinuxParseError::new(line_no, format!("invalid from prefix '{s}'"))
+                    })?);
+                }
+                i += 2;
+            }
+            "to" => {
+                let d = args
+                    .get(i + 1)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "missing prefix after to"))?;
+                if *d != "all" {
+                    dst_prefix = Some(parse_ip_or_prefix(d).ok_or_else(|| {
+                        LinuxParseError::new(line_no, format!("invalid to prefix '{d}'"))
+                    })?);
+                }
+                i += 2;
+            }
+            "fwmark" => {
+                let m = args
+                    .get(i + 1)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "missing value after fwmark"))?;
+                let mark_part = m.split('/').next().unwrap_or(m);
+                fwmark = Some(parse_u32_hex_or_dec(mark_part).ok_or_else(|| {
+                    LinuxParseError::new(line_no, format!("invalid fwmark '{m}'"))
+                })?);
+                i += 2;
+            }
+            "iif" => {
+                let iface = args
+                    .get(i + 1)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "missing interface after iif"))?;
+                iif = Some((*iface).to_string());
+                i += 2;
+            }
+            "lookup" | "table" => {
+                let tbl = args
+                    .get(i + 1)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "missing table after lookup"))?;
+                ensure_vrf(model, tbl);
+                action = Some(LinuxRuleAction::Lookup {
+                    table: (*tbl).to_string(),
+                });
+                i += 2;
+            }
+            "blackhole" => {
+                action = Some(LinuxRuleAction::Blackhole);
+                i += 1;
+            }
+            "unreachable" | "prohibit" => {
+                action = Some(LinuxRuleAction::Unreachable);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let action = action.ok_or_else(|| {
+        LinuxParseError::new(
+            line_no,
+            "ip rule requires lookup <table>, blackhole, or unreachable",
+        )
+    })?;
+
+    model.linux_policy_rules.push(LinuxPolicyRule {
+        priority,
+        src_prefix,
+        dst_prefix,
+        fwmark,
+        iif,
+        action,
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `iptables-save` parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ParsedFirewallRule {
+    in_iface: Option<String>,
+    out_iface: Option<String>,
+    matcher: TcMatch,
+    target: Option<String>,
+    set_mark: Option<u32>,
+    set_dscp: Option<u8>,
+    to_dest: Option<Ipv4Addr>,
+    to_src: Option<Ipv4Addr>,
+    masquerade: bool,
+    verdict: Option<AclAction>,
+}
+
+fn parse_iptables_append(
+    line: &str,
+    table: &str,
+    line_no: usize,
+    nat_seq: &mut usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 2 || tokens[0] != "-A" {
+        return Ok(());
+    }
+    let chain = tokens[1];
+    let parsed = parse_iptables_tokens(&tokens[2..], line_no)?;
+    apply_iptables_rule(table, chain, parsed, nat_seq, model);
+    Ok(())
+}
+
+fn parse_iptables_tokens(
+    tokens: &[&str],
+    line_no: usize,
+) -> Result<ParsedFirewallRule, LinuxParseError> {
+    let mut rule = ParsedFirewallRule::default();
+    let mut i = 0;
+    while i < tokens.len() {
+        let val = tokens.get(i + 1).copied();
+        match tokens[i] {
+            "-i" => {
+                rule.in_iface = val.map(ToString::to_string);
+                i += 2;
+            }
+            "-o" => {
+                rule.out_iface = val.map(ToString::to_string);
+                i += 2;
+            }
+            "-s" | "--source" => {
+                if let Some(s) = val {
+                    rule.matcher.src_prefix = Some(parse_ip_or_prefix(s).ok_or_else(|| {
+                        LinuxParseError::new(line_no, format!("invalid -s prefix '{s}'"))
+                    })?);
+                }
+                i += 2;
+            }
+            "-d" | "--destination" => {
+                if let Some(d) = val {
+                    rule.matcher.dst_prefix = Some(parse_ip_or_prefix(d).ok_or_else(|| {
+                        LinuxParseError::new(line_no, format!("invalid -d prefix '{d}'"))
+                    })?);
+                }
+                i += 2;
+            }
+            "-p" | "--protocol" => {
+                rule.matcher.protocol = val.and_then(parse_ip_protocol);
+                i += 2;
+            }
+            "--sport" => {
+                rule.matcher.src_port = val.and_then(parse_port_range);
+                i += 2;
+            }
+            "--dport" => {
+                rule.matcher.dst_port = val.and_then(parse_port_range);
+                i += 2;
+            }
+            "--dscp" => {
+                rule.matcher.dscp = val.and_then(parse_dscp_value);
+                i += 2;
+            }
+            "--mark" => {
+                rule.matcher.fwmark =
+                    val.and_then(|m| parse_u32_hex_or_dec(m.split('/').next().unwrap_or(m)));
+                i += 2;
+            }
+            "-j" | "--jump" => {
+                rule.target = val.map(ToString::to_string);
+                i += 2;
+            }
+            "--set-mark" | "--set-xmark" => {
+                if let Some(m) = val {
+                    let base = m.split('/').next().unwrap_or(m);
+                    rule.set_mark = Some(parse_u32_hex_or_dec(base).ok_or_else(|| {
+                        LinuxParseError::new(line_no, format!("invalid --set-mark '{m}'"))
+                    })?);
+                }
+                i += 2;
+            }
+            "--set-dscp" | "--set-dscp-class" => {
+                if let Some(d) = val {
+                    rule.set_dscp = Some(parse_dscp_value(d).ok_or_else(|| {
+                        LinuxParseError::new(line_no, format!("invalid --set-dscp '{d}'"))
+                    })?);
+                }
+                i += 2;
+            }
+            "--to-destination" => {
+                if let Some(addr_s) = val {
+                    let ip_only = addr_s.split(':').next().unwrap_or(addr_s);
+                    rule.to_dest = Some(ip_only.parse::<Ipv4Addr>().map_err(|_| {
+                        LinuxParseError::new(
+                            line_no,
+                            format!("invalid --to-destination '{addr_s}'"),
+                        )
+                    })?);
+                }
+                i += 2;
+            }
+            "--to-source" => {
+                if let Some(addr_s) = val {
+                    let ip_only = addr_s.split(':').next().unwrap_or(addr_s);
+                    rule.to_src = Some(ip_only.parse::<Ipv4Addr>().map_err(|_| {
+                        LinuxParseError::new(line_no, format!("invalid --to-source '{addr_s}'"))
+                    })?);
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(rule)
+}
+
+fn apply_iptables_rule(
+    table: &str,
+    chain: &str,
+    rule: ParsedFirewallRule,
+    nat_seq: &mut usize,
+    model: &mut NeutralConfig,
+) {
+    match table {
+        "mangle" => {
+            if matches!(rule.target.as_deref(), Some("MARK" | "DSCP"))
+                && (rule.set_mark.is_some() || rule.set_dscp.is_some())
+            {
+                model.linux_mangle_rules.push(LinuxMangleRule {
+                    interface: rule.in_iface,
+                    matcher: rule.matcher,
+                    set_mark: rule.set_mark,
+                    set_dscp: rule.set_dscp,
+                });
+            }
+        }
+        "nat" => apply_iptables_nat(chain, rule, nat_seq, model),
+        "filter" => {
+            let action = match rule.target.as_deref() {
+                Some("ACCEPT") => Some(AclAction::Permit),
+                Some("DROP" | "REJECT") => Some(AclAction::Deny),
+                _ => None,
+            };
+            if let Some(act) = action {
+                push_firewall_acl_line(
+                    &format!("iptables_{}", chain.to_ascii_lowercase()),
+                    act,
+                    &rule.matcher,
+                    rule.in_iface,
+                    model,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_iptables_nat(
+    chain: &str,
+    rule: ParsedFirewallRule,
+    nat_seq: &mut usize,
+    model: &mut NeutralConfig,
+) {
+    match (chain, rule.target.as_deref()) {
+        ("PREROUTING", Some("DNAT")) => {
+            if let Some(ip) = rule.to_dest {
+                *nat_seq += 1;
+                push_static_nat(
+                    model,
+                    format!("iptables_dnat_{nat_seq}"),
+                    NatDirection::Destination,
+                    v4_only(rule.matcher.dst_prefix),
+                    ip,
+                    rule.in_iface,
+                );
+            }
+        }
+        ("POSTROUTING", Some("SNAT")) => {
+            if let Some(ip) = rule.to_src {
+                *nat_seq += 1;
+                push_static_nat(
+                    model,
+                    format!("iptables_snat_{nat_seq}"),
+                    NatDirection::Source,
+                    v4_only(rule.matcher.src_prefix),
+                    ip,
+                    rule.out_iface,
+                );
+            }
+        }
+        ("POSTROUTING", Some("MASQUERADE")) => {
+            *nat_seq += 1;
+            push_masquerade_nat(
+                model,
+                format!("iptables_masq_{nat_seq}"),
+                v4_only(rule.matcher.src_prefix),
+                rule.out_iface,
+            );
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Basic `nftables` parsing
+// ---------------------------------------------------------------------------
+
+fn parse_nft_add_rule(
+    rest: &str,
+    line_no: usize,
+    nat_seq: &mut usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() < 4 {
+        return Ok(());
+    }
+    let body = parts[3..].join(" ");
+    parse_nft_rule_body(&body, parts[2], line_no, nat_seq, model)
+}
+
+fn parse_nft_rule_body(
+    body: &str,
+    chain: &str,
+    line_no: usize,
+    nat_seq: &mut usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    let rule = parse_nft_tokens(&tokens, line_no)?;
+    apply_nft_rule(chain, rule, nat_seq, model);
+    Ok(())
+}
+
+fn parse_nft_tokens(
+    tokens: &[&str],
+    line_no: usize,
+) -> Result<ParsedFirewallRule, LinuxParseError> {
+    let mut rule = ParsedFirewallRule::default();
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i] {
+            "iifname" | "iif" => {
+                rule.in_iface = tokens.get(i + 1).map(|v| v.trim_matches('"').to_string());
+                i += 2;
+            }
+            "oifname" | "oif" => {
+                rule.out_iface = tokens.get(i + 1).map(|v| v.trim_matches('"').to_string());
+                i += 2;
+            }
+            "ip" => i = parse_nft_ip_expr(tokens, i + 1, &mut rule),
+            "tcp" | "udp" => i = parse_nft_l4_expr(tokens, i, &mut rule),
+            "meta" if tokens.get(i + 1).copied() == Some("mark") => {
+                i = parse_nft_mark_expr(tokens, i + 2, &mut rule);
+            }
+            "dnat" if tokens.get(i + 1).copied() == Some("to") => {
+                if let Some(&ip_s) = tokens.get(i + 2) {
+                    rule.to_dest = Some(ip_s.parse::<Ipv4Addr>().map_err(|_| {
+                        LinuxParseError::new(line_no, format!("invalid nft dnat IP '{ip_s}'"))
+                    })?);
+                }
+                i += 3;
+            }
+            "snat" if tokens.get(i + 1).copied() == Some("to") => {
+                if let Some(&ip_s) = tokens.get(i + 2) {
+                    rule.to_src = Some(ip_s.parse::<Ipv4Addr>().map_err(|_| {
+                        LinuxParseError::new(line_no, format!("invalid nft snat IP '{ip_s}'"))
+                    })?);
+                }
+                i += 3;
+            }
+            "masquerade" => {
+                rule.masquerade = true;
+                i += 1;
+            }
+            "accept" => {
+                rule.verdict = Some(AclAction::Permit);
+                i += 1;
+            }
+            "drop" | "reject" => {
+                rule.verdict = Some(AclAction::Deny);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(rule)
+}
+
+fn parse_nft_ip_expr(tokens: &[&str], start: usize, rule: &mut ParsedFirewallRule) -> usize {
+    match tokens.get(start).copied() {
+        Some("saddr") => {
+            rule.matcher.src_prefix = tokens.get(start + 1).and_then(|s| parse_ip_or_prefix(s));
+            (start + 2).min(tokens.len())
+        }
+        Some("daddr") => {
+            rule.matcher.dst_prefix = tokens.get(start + 1).and_then(|d| parse_ip_or_prefix(d));
+            (start + 2).min(tokens.len())
+        }
+        Some("dscp") if tokens.get(start + 1).copied() == Some("set") => {
+            rule.set_dscp = tokens.get(start + 2).and_then(|v| parse_dscp_value(v));
+            (start + 3).min(tokens.len())
+        }
+        Some("dscp") => {
+            rule.matcher.dscp = tokens.get(start + 1).and_then(|v| parse_dscp_value(v));
+            (start + 2).min(tokens.len())
+        }
+        _ => start,
+    }
+}
+
+fn parse_nft_l4_expr(tokens: &[&str], idx: usize, rule: &mut ParsedFirewallRule) -> usize {
+    rule.matcher.protocol = Some(if tokens[idx] == "tcp" {
+        IpProtocol::Tcp
+    } else {
+        IpProtocol::Udp
+    });
+    match tokens.get(idx + 1).copied() {
+        Some("dport") => {
+            rule.matcher.dst_port = tokens.get(idx + 2).and_then(|p| parse_port_range(p));
+            (idx + 3).min(tokens.len())
+        }
+        Some("sport") => {
+            rule.matcher.src_port = tokens.get(idx + 2).and_then(|p| parse_port_range(p));
+            (idx + 3).min(tokens.len())
+        }
+        _ => idx + 1,
+    }
+}
+
+fn parse_nft_mark_expr(tokens: &[&str], start: usize, rule: &mut ParsedFirewallRule) -> usize {
+    if tokens.get(start).copied() == Some("set") {
+        rule.set_mark = tokens.get(start + 1).and_then(|v| parse_u32_hex_or_dec(v));
+        (start + 2).min(tokens.len())
+    } else {
+        rule.matcher.fwmark = tokens.get(start).and_then(|v| parse_u32_hex_or_dec(v));
+        (start + 1).min(tokens.len())
+    }
+}
+
+fn apply_nft_rule(
+    chain: &str,
+    rule: ParsedFirewallRule,
+    nat_seq: &mut usize,
+    model: &mut NeutralConfig,
+) {
+    if rule.set_mark.is_some() || rule.set_dscp.is_some() {
+        model.linux_mangle_rules.push(LinuxMangleRule {
+            interface: rule.in_iface,
+            matcher: rule.matcher,
+            set_mark: rule.set_mark,
+            set_dscp: rule.set_dscp,
+        });
+    } else if let Some(ip) = rule.to_dest {
+        *nat_seq += 1;
+        push_static_nat(
+            model,
+            format!("nft_dnat_{nat_seq}"),
+            NatDirection::Destination,
+            v4_only(rule.matcher.dst_prefix),
+            ip,
+            rule.in_iface,
+        );
+    } else if let Some(ip) = rule.to_src {
+        *nat_seq += 1;
+        push_static_nat(
+            model,
+            format!("nft_snat_{nat_seq}"),
+            NatDirection::Source,
+            v4_only(rule.matcher.src_prefix),
+            ip,
+            rule.out_iface,
+        );
+    } else if rule.masquerade {
+        *nat_seq += 1;
+        push_masquerade_nat(
+            model,
+            format!("nft_masq_{nat_seq}"),
+            v4_only(rule.matcher.src_prefix),
+            rule.out_iface,
+        );
+    } else if let Some(action) = rule.verdict {
+        push_firewall_acl_line(
+            &format!("nft_{}", chain.to_ascii_lowercase()),
+            action,
+            &rule.matcher,
+            rule.in_iface,
+            model,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `tc` qdisc / class / filter parsing
+// ---------------------------------------------------------------------------
+
+fn parse_tc_command(
+    tokens: &[&str],
+    line_no: usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let Some(&subcmd) = tokens.first() else {
+        return Ok(());
+    };
+    let rest = &tokens[1..];
+    match subcmd {
+        "qdisc" => parse_tc_qdisc(rest, line_no, model),
+        "class" => parse_tc_class(rest, line_no, model),
+        "filter" => parse_tc_filter(rest, line_no, model),
+        _ => Ok(()),
+    }
+}
+
+fn parse_qdisc_kind(tok: &str) -> Option<TcQdiscKind> {
+    match tok {
+        "htb" => Some(TcQdiscKind::Htb),
+        "tbf" => Some(TcQdiscKind::Tbf),
+        "fq_codel" => Some(TcQdiscKind::FqCodel),
+        "prio" => Some(TcQdiscKind::Prio),
+        "netem" => Some(TcQdiscKind::Netem),
+        "ingress" => Some(TcQdiscKind::Ingress),
+        "clsact" => Some(TcQdiscKind::Clsact),
+        "sfq" => Some(TcQdiscKind::Sfq),
+        _ => None,
+    }
+}
+
+fn parse_tc_qdisc(
+    tokens: &[&str],
+    line_no: usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let args = match tokens.first().copied() {
+        Some("add" | "replace" | "change") => &tokens[1..],
+        _ => return Ok(()),
+    };
+
+    let mut interface = None;
+    let mut handle = String::new();
+    let mut parent = None;
+    let mut kind = None;
+    let mut default_class = None;
+    let mut delay_ms = None;
+    let mut loss_pct_x100 = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "dev" => {
+                interface = args.get(i + 1).map(|s| (*s).to_string());
+                i += 2;
+            }
+            "root" => {
+                parent = None;
+                i += 1;
+            }
+            "parent" => {
+                parent = args.get(i + 1).map(|s| (*s).to_string());
+                i += 2;
+            }
+            "handle" => {
+                if let Some(&h) = args.get(i + 1) {
+                    handle = h.to_string();
+                }
+                i += 2;
+            }
+            "default" => {
+                default_class = args.get(i + 1).map(|s| (*s).to_string());
+                i += 2;
+            }
+            "delay" => {
+                delay_ms = args.get(i + 1).and_then(|d| parse_delay_ms(d));
+                i += 2;
+            }
+            "loss" => {
+                loss_pct_x100 = args.get(i + 1).and_then(|l| parse_loss_pct_x100(l));
+                i += 2;
+            }
+            tok => {
+                if let Some(k) = parse_qdisc_kind(tok) {
+                    kind = Some(k);
+                    if matches!(k, TcQdiscKind::Ingress | TcQdiscKind::Clsact) && handle.is_empty()
+                    {
+                        handle = "ffff:".to_string();
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let interface =
+        interface.ok_or_else(|| LinuxParseError::new(line_no, "tc qdisc missing 'dev <iface>'"))?;
+    let kind =
+        kind.ok_or_else(|| LinuxParseError::new(line_no, "tc qdisc missing recognized kind"))?;
+
+    model.linux_tc.qdiscs.push(TcQdisc {
+        interface,
+        handle,
+        parent,
+        kind,
+        default_class,
+        delay_ms,
+        loss_pct_x100,
+    });
+    Ok(())
+}
+
+fn parse_tc_class(
+    tokens: &[&str],
+    line_no: usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let args = match tokens.first().copied() {
+        Some("add" | "replace" | "change") => &tokens[1..],
+        _ => return Ok(()),
+    };
+
+    let mut interface = None;
+    let mut parent = None;
+    let mut handle = None;
+    let mut rate_bps = None;
+    let mut ceil_bps = None;
+    let mut priority = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "dev" => {
+                interface = args.get(i + 1).map(|s| (*s).to_string());
+                i += 2;
+            }
+            "parent" => {
+                parent = args.get(i + 1).map(|s| (*s).to_string());
+                i += 2;
+            }
+            "classid" | "handle" => {
+                handle = args.get(i + 1).map(|s| (*s).to_string());
+                i += 2;
+            }
+            "rate" => {
+                let r = args
+                    .get(i + 1)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "tc class missing rate value"))?;
+                rate_bps = Some(parse_tc_rate_bps(r).ok_or_else(|| {
+                    LinuxParseError::new(line_no, format!("invalid tc rate '{r}'"))
+                })?);
+                i += 2;
+            }
+            "ceil" => {
+                let c = args
+                    .get(i + 1)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "tc class missing ceil value"))?;
+                ceil_bps = Some(parse_tc_rate_bps(c).ok_or_else(|| {
+                    LinuxParseError::new(line_no, format!("invalid tc ceil '{c}'"))
+                })?);
+                i += 2;
+            }
+            "prio" | "priority" => {
+                priority = args.get(i + 1).and_then(|p| p.parse::<u32>().ok());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let interface =
+        interface.ok_or_else(|| LinuxParseError::new(line_no, "tc class missing 'dev <iface>'"))?;
+    let parent =
+        parent.ok_or_else(|| LinuxParseError::new(line_no, "tc class missing 'parent <p>'"))?;
+    let handle =
+        handle.ok_or_else(|| LinuxParseError::new(line_no, "tc class missing 'classid <h>'"))?;
+    let rate_bps =
+        rate_bps.ok_or_else(|| LinuxParseError::new(line_no, "tc class missing 'rate <r>'"))?;
+
+    model.linux_tc.classes.push(TcClass {
+        interface,
+        handle,
+        parent,
+        rate_bps,
+        ceil_bps,
+        priority,
+    });
+    Ok(())
+}
+
+fn parse_tc_filter(
+    tokens: &[&str],
+    line_no: usize,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    let args = match tokens.first().copied() {
+        Some("add" | "replace" | "change") => &tokens[1..],
+        _ => return Ok(()),
+    };
+
+    let mut interface = None;
+    let mut direction = TcDirection::Egress;
+    let mut priority: u32 = 49152;
+    let mut matcher = TcMatch::default();
+    let mut actions = Vec::new();
+    let mut handle_val = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "dev" => {
+                interface = args.get(i + 1).map(|s| (*s).to_string());
+                i += 2;
+            }
+            "ingress" => {
+                direction = TcDirection::Ingress;
+                i += 1;
+            }
+            "egress" => {
+                direction = TcDirection::Egress;
+                i += 1;
+            }
+            "parent" => {
+                direction = if args.get(i + 1).copied() == Some("ffff:") {
+                    TcDirection::Ingress
+                } else {
+                    TcDirection::Egress
+                };
+                i += 2;
+            }
+            "pref" | "prio" | "priority" => {
+                if let Some(&p) = args.get(i + 1) {
+                    priority = p.parse::<u32>().map_err(|_| {
+                        LinuxParseError::new(line_no, format!("invalid tc filter pref '{p}'"))
+                    })?;
+                }
+                i += 2;
+            }
+            "handle" => {
+                handle_val = args.get(i + 1).and_then(|h| parse_u32_hex_or_dec(h));
+                i += 2;
+            }
+            "fw" => {
+                if let Some(mark) = handle_val {
+                    matcher.fwmark = Some(mark);
+                }
+                i += 1;
+            }
+            "match" => i = parse_u32_match(args, i + 1, &mut matcher),
+            "flowid" | "classid" => {
+                if let Some(&cid) = args.get(i + 1) {
+                    actions.push(TcAction::Classify(cid.to_string()));
+                }
+                i += 2;
+            }
+            "action" => i = parse_tc_action(args, i + 1, line_no, &mut actions)?,
+            _ => i = parse_flower_token(args, i, line_no, &mut matcher)?,
+        }
+    }
+
+    let interface = interface
+        .ok_or_else(|| LinuxParseError::new(line_no, "tc filter missing 'dev <iface>'"))?;
+
+    model.linux_tc.filters.push(TcFilter {
+        interface,
+        direction,
+        priority,
+        matcher,
+        actions,
+    });
+    Ok(())
+}
+
+fn parse_flower_token(
+    args: &[&str],
+    i: usize,
+    line_no: usize,
+    matcher: &mut TcMatch,
+) -> Result<usize, LinuxParseError> {
+    let val = args.get(i + 1).copied();
+    match args[i] {
+        "src_ip" => {
+            if let Some(s) = val {
+                matcher.src_prefix = Some(parse_ip_or_prefix(s).ok_or_else(|| {
+                    LinuxParseError::new(line_no, format!("invalid src_ip '{s}'"))
+                })?);
+            }
+            Ok(i + 2)
+        }
+        "dst_ip" => {
+            if let Some(d) = val {
+                matcher.dst_prefix = Some(parse_ip_or_prefix(d).ok_or_else(|| {
+                    LinuxParseError::new(line_no, format!("invalid dst_ip '{d}'"))
+                })?);
+            }
+            Ok(i + 2)
+        }
+        "ip_proto" => {
+            matcher.protocol = val.and_then(parse_ip_protocol);
+            Ok(i + 2)
+        }
+        "src_port" => {
+            matcher.src_port = val.and_then(parse_port_range);
+            Ok(i + 2)
+        }
+        "dst_port" => {
+            matcher.dst_port = val.and_then(parse_port_range);
+            Ok(i + 2)
+        }
+        "ip_tos" => {
+            if let Some(tos) = val
+                && let Some(v) = parse_u32_hex_or_dec(tos.split('/').next().unwrap_or(tos))
+            {
+                matcher.dscp = u8::try_from((v >> 2) & 0x3f).ok();
+            }
+            Ok(i + 2)
+        }
+        "dscp" => {
+            matcher.dscp = val.and_then(parse_dscp_value);
+            Ok(i + 2)
+        }
+        "fwmark" => {
+            matcher.fwmark =
+                val.and_then(|m| parse_u32_hex_or_dec(m.split('/').next().unwrap_or(m)));
+            Ok(i + 2)
+        }
+        _ => Ok(i + 1),
+    }
+}
+
+fn parse_u32_match(args: &[&str], start: usize, matcher: &mut TcMatch) -> usize {
+    if args.get(start).copied() == Some("mark") {
+        matcher.fwmark = args.get(start + 1).and_then(|v| parse_u32_hex_or_dec(v));
+        return (start + 3).min(args.len());
+    }
+    if args.get(start).copied() != Some("ip") {
+        return start;
+    }
+    match args.get(start + 1).copied() {
+        Some("src") => {
+            matcher.src_prefix = args.get(start + 2).and_then(|p| parse_ip_or_prefix(p));
+            (start + 3).min(args.len())
+        }
+        Some("dst") => {
+            matcher.dst_prefix = args.get(start + 2).and_then(|p| parse_ip_or_prefix(p));
+            (start + 3).min(args.len())
+        }
+        Some("protocol") => {
+            matcher.protocol = args.get(start + 2).and_then(|p| parse_ip_protocol(p));
+            (start + 4).min(args.len())
+        }
+        Some("sport") => {
+            matcher.src_port = args.get(start + 2).and_then(|p| parse_port_range(p));
+            (start + 4).min(args.len())
+        }
+        Some("dport") => {
+            matcher.dst_port = args.get(start + 2).and_then(|p| parse_port_range(p));
+            (start + 4).min(args.len())
+        }
+        Some("dsfield" | "tos") => {
+            if let Some(&v) = args.get(start + 2)
+                && let Some(raw) = parse_u32_hex_or_dec(v)
+            {
+                matcher.dscp = u8::try_from((raw >> 2) & 0x3f).ok();
+            }
+            (start + 4).min(args.len())
+        }
+        _ => start + 1,
+    }
+}
+
+fn parse_tc_action(
+    args: &[&str],
+    start: usize,
+    line_no: usize,
+    actions: &mut Vec<TcAction>,
+) -> Result<usize, LinuxParseError> {
+    let Some(&kind) = args.get(start) else {
+        return Ok(start);
+    };
+    match kind {
+        "drop" => {
+            actions.push(TcAction::Drop);
+            Ok(start + 1)
+        }
+        "gact" => {
+            if args.get(start + 1).copied() == Some("drop") {
+                actions.push(TcAction::Drop);
+                return Ok(start + 2);
+            }
+            Ok(start + 1)
+        }
+        "mirred" => parse_tc_mirred_action(args, start + 1, line_no, actions),
+        "nat" => parse_tc_nat_action(args, start + 1, line_no, actions),
+        "skbedit" => {
+            if args.get(start + 1).copied() == Some("mark") {
+                let val_s = args
+                    .get(start + 2)
+                    .ok_or_else(|| LinuxParseError::new(line_no, "skbedit mark missing value"))?;
+                let mark = parse_u32_hex_or_dec(val_s).ok_or_else(|| {
+                    LinuxParseError::new(line_no, format!("invalid skbedit mark '{val_s}'"))
+                })?;
+                actions.push(TcAction::SkbEditMark(mark));
+                return Ok((start + 3).min(args.len()));
+            }
+            Ok(start + 1)
+        }
+        "set_dscp" => {
+            let val_s = args
+                .get(start + 1)
+                .ok_or_else(|| LinuxParseError::new(line_no, "set_dscp missing value"))?;
+            let dscp = parse_dscp_value(val_s)
+                .ok_or_else(|| LinuxParseError::new(line_no, format!("invalid dscp '{val_s}'")))?;
+            actions.push(TcAction::SetDscp(dscp));
+            Ok((start + 2).min(args.len()))
+        }
+        "police" => parse_tc_police_action(args, start + 1, line_no, actions),
+        _ => Ok(start + 1),
+    }
+}
+
+fn parse_tc_mirred_action(
+    args: &[&str],
+    mut idx: usize,
+    line_no: usize,
+    actions: &mut Vec<TcAction>,
+) -> Result<usize, LinuxParseError> {
+    let mut target_iface = None;
+    while idx < args.len() {
+        if args[idx] == "dev" {
+            target_iface = args.get(idx + 1).map(|s| (*s).to_string());
+            idx += 2;
+            break;
+        }
+        if matches!(args[idx], "action" | "flowid" | "classid") {
+            break;
+        }
+        idx += 1;
+    }
+    let target_iface = target_iface
+        .ok_or_else(|| LinuxParseError::new(line_no, "mirred action missing 'dev <iface>'"))?;
+    actions.push(TcAction::MirredRedirect { target_iface });
+    Ok(idx)
+}
+
+fn parse_tc_nat_action(
+    args: &[&str],
+    start: usize,
+    line_no: usize,
+    actions: &mut Vec<TcAction>,
+) -> Result<usize, LinuxParseError> {
+    let direction = match args.get(start).copied() {
+        Some("ingress") => NatDirection::Destination,
+        Some("egress") => NatDirection::Source,
+        _ => {
+            return Err(LinuxParseError::new(
+                line_no,
+                "tc nat action requires 'ingress' or 'egress'",
+            ));
+        }
+    };
+    let new_ip_s = args.get(start + 2).ok_or_else(|| {
+        LinuxParseError::new(line_no, "tc nat action requires '<old> <new>' addresses")
+    })?;
+    let ip_part = new_ip_s.split('/').next().unwrap_or(new_ip_s);
+    let translated_ip = ip_part
+        .parse::<IpAddr>()
+        .map_err(|_| LinuxParseError::new(line_no, format!("invalid tc nat IP '{new_ip_s}'")))?;
+    actions.push(TcAction::Nat {
+        direction,
+        translated_ip,
+    });
+    Ok((start + 3).min(args.len()))
+}
+
+fn parse_tc_police_action(
+    args: &[&str],
+    mut idx: usize,
+    line_no: usize,
+    actions: &mut Vec<TcAction>,
+) -> Result<usize, LinuxParseError> {
+    let mut rate_bps = None;
+    let mut exceed_drop = true;
+    while idx < args.len() {
+        match args[idx] {
+            "rate" => {
+                rate_bps = args.get(idx + 1).and_then(|r| parse_tc_rate_bps(r));
+                idx += 2;
+            }
+            "burst" | "mtu" | "buffer" => idx += 2,
+            "conform-exceed" => {
+                if let Some(&m) = args.get(idx + 1) {
+                    exceed_drop = m.contains("drop");
+                }
+                idx += 2;
+            }
+            "drop" => {
+                exceed_drop = true;
+                idx += 1;
+            }
+            "continue" | "ok" | "pass" => {
+                exceed_drop = false;
+                idx += 1;
+            }
+            "action" | "flowid" | "classid" => break,
+            _ => idx += 1,
+        }
+    }
+    let rate_bps = rate_bps
+        .ok_or_else(|| LinuxParseError::new(line_no, "tc police action missing 'rate <r>'"))?;
+    actions.push(TcAction::Police {
+        rate_bps,
+        exceed_drop,
+    });
+    Ok(idx)
+}
+
+// ---------------------------------------------------------------------------
+// Shared model & formatting helpers
+// ---------------------------------------------------------------------------
+
+fn ensure_vrf(model: &mut NeutralConfig, name: &str) {
+    if name != DEFAULT_VRF && name != "main" {
+        model
+            .vrfs
+            .entry(name.to_string())
+            .or_insert_with(|| NeutralVrf {
+                name: name.to_string(),
+                description: None,
+                route_distinguisher: None,
+                import_route_targets: BTreeSet::new(),
+                export_route_targets: BTreeSet::new(),
+            });
+    }
+}
+
+const fn v4_only(prefix: Option<IpPrefix>) -> Option<Ipv4Prefix> {
+    match prefix {
+        Some(IpPrefix::V4(v4)) => Some(v4),
+        _ => None,
+    }
+}
+
+fn push_static_nat(
+    model: &mut NeutralConfig,
+    name: String,
+    direction: NatDirection,
+    match_prefix: Option<Ipv4Prefix>,
+    translated_ip: Ipv4Addr,
+    interface: Option<String>,
+) {
+    model.nat_rules.push(NatRule {
+        name,
+        direction,
+        kind: NatKind::Static,
+        match_acl: None,
+        match_prefix,
+        translated_prefix: Ipv4Prefix::new(translated_ip, 32).ok(),
+        pool_name: None,
+        interface,
+        vrf: None,
+        overload: false,
+    });
+}
+
+fn push_masquerade_nat(
+    model: &mut NeutralConfig,
+    name: String,
+    match_prefix: Option<Ipv4Prefix>,
+    interface: Option<String>,
+) {
+    model.nat_rules.push(NatRule {
+        name,
+        direction: NatDirection::Source,
+        kind: NatKind::DynamicPool,
+        match_acl: None,
+        match_prefix,
+        translated_prefix: None,
+        pool_name: None,
+        interface,
+        vrf: None,
+        overload: true,
+    });
+}
+
+fn push_firewall_acl_line(
+    acl_name: &str,
+    action: AclAction,
+    matcher: &TcMatch,
+    in_iface: Option<String>,
+    model: &mut NeutralConfig,
+) {
+    let acl = model
+        .ipv4_acls
+        .entry(acl_name.to_string())
+        .or_insert_with(|| IpAccessList {
+            name: acl_name.to_string(),
+            lines: Vec::new(),
+        });
+    let seq = u32::try_from((acl.lines.len() + 1) * 10).unwrap_or(u32::MAX);
+    acl.lines.push(AclLine {
+        name: None,
+        sequence: Some(seq),
+        action,
+        protocol: matcher.protocol.unwrap_or(IpProtocol::Any),
+        src_prefix: v4_only(matcher.src_prefix),
+        dst_prefix: v4_only(matcher.dst_prefix),
+        src_ports: matcher.src_port.into_iter().collect(),
+        dst_ports: matcher.dst_port.into_iter().collect(),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        log: false,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
+    });
+    if let Some(iface_name) = in_iface {
+        let iface = model
+            .interfaces
+            .entry(iface_name.clone())
+            .or_insert_with(|| NeutralInterface::new(iface_name));
+        if iface.ingress_ipv4_acl.is_none() {
+            iface.ingress_ipv4_acl = Some(acl_name.to_string());
+        }
+    }
+}
+
+fn parse_ip_or_prefix(token: &str) -> Option<IpPrefix> {
+    if token.contains('/') {
+        IpPrefix::from_str(token).ok()
+    } else if let Ok(v4) = token.parse::<Ipv4Addr>() {
+        Ipv4Prefix::new(v4, 32).ok().map(IpPrefix::V4)
+    } else if let Ok(v6) = token.parse::<Ipv6Addr>() {
+        Ipv6Prefix::new(v6, 128).ok().map(IpPrefix::V6)
+    } else {
+        None
+    }
+}
+
+fn parse_u32_hex_or_dec(token: &str) -> Option<u32> {
+    let s = token.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
+fn parse_ip_protocol(token: &str) -> Option<IpProtocol> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "ip" | "all" | "any" => Some(IpProtocol::Any),
+        "icmp" | "1" => Some(IpProtocol::Icmp),
+        "igmp" | "2" => Some(IpProtocol::Igmp),
+        "tcp" | "6" => Some(IpProtocol::Tcp),
+        "udp" | "17" => Some(IpProtocol::Udp),
+        "gre" | "47" => Some(IpProtocol::Gre),
+        "esp" | "50" => Some(IpProtocol::Esp),
+        "ah" | "51" => Some(IpProtocol::Ah),
+        "icmpv6" | "58" => Some(IpProtocol::Icmpv6),
+        "ospf" | "89" => Some(IpProtocol::Ospf),
+        other => other.parse::<u8>().ok().map(IpProtocol::Number),
+    }
+}
+
+const fn proto_to_keyword(proto: IpProtocol) -> Option<&'static str> {
+    match proto {
+        IpProtocol::Icmp => Some("icmp"),
+        IpProtocol::Igmp => Some("igmp"),
+        IpProtocol::Tcp => Some("tcp"),
+        IpProtocol::Udp => Some("udp"),
+        IpProtocol::Gre => Some("gre"),
+        IpProtocol::Esp => Some("esp"),
+        IpProtocol::Ah => Some("ah"),
+        IpProtocol::Icmpv6 => Some("icmpv6"),
+        IpProtocol::Ospf => Some("ospf"),
+        IpProtocol::Any | IpProtocol::Number(_) => None,
+    }
+}
+
+fn parse_port_range(token: &str) -> Option<PortRange> {
+    let trimmed = token.trim();
+    if let Some((a, b)) = trimmed.split_once('-').or_else(|| trimmed.split_once(':')) {
+        let start = a.parse::<u16>().ok()?;
+        let end = b.parse::<u16>().ok()?;
+        PortRange::new(start, end).ok()
+    } else {
+        let port = trimmed.parse::<u16>().ok()?;
+        Some(PortRange::single(port))
+    }
+}
+
+fn format_port_range(range: PortRange) -> String {
+    if range.start() == range.end() {
+        range.start().to_string()
+    } else {
+        format!("{}-{}", range.start(), range.end())
+    }
+}
+
+fn parse_delay_ms(token: &str) -> Option<u32> {
+    let lower = token.trim().to_ascii_lowercase();
+    if let Some(s) = lower.strip_suffix("ms") {
+        s.parse::<u32>().ok()
+    } else if let Some(s) = lower.strip_suffix('s') {
+        s.parse::<u32>().ok().and_then(|v| v.checked_mul(1000))
+    } else {
+        lower.parse::<u32>().ok()
+    }
+}
+
+fn parse_loss_pct_x100(token: &str) -> Option<u32> {
+    let cleaned = token.trim().trim_end_matches('%');
+    if let Some((whole_s, frac_s)) = cleaned.split_once('.') {
+        let whole = whole_s.parse::<u32>().ok()?;
+        let frac = match frac_s.len() {
+            0 => 0,
+            1 => frac_s.parse::<u32>().ok()? * 10,
+            _ => frac_s[..2].parse::<u32>().ok()?,
+        };
+        whole.checked_mul(100)?.checked_add(frac)
+    } else {
+        cleaned.parse::<u32>().ok()?.checked_mul(100)
+    }
+}
+
+fn append_iptables_matcher(line: &mut String, matcher: &TcMatch) {
+    if let Some(src) = matcher.src_prefix {
+        let _ = write!(line, " -s {src}");
+    }
+    if let Some(dst) = matcher.dst_prefix {
+        let _ = write!(line, " -d {dst}");
+    }
+    if let Some(proto) = matcher.protocol
+        && let Some(kw) = proto_to_keyword(proto)
+    {
+        let _ = write!(line, " -p {kw}");
+    }
+    if let Some(sport) = matcher.src_port {
+        let _ = write!(line, " --sport {}", format_port_range(sport));
+    }
+    if let Some(dport) = matcher.dst_port {
+        let _ = write!(line, " --dport {}", format_port_range(dport));
+    }
+    if let Some(dscp) = matcher.dscp {
+        let _ = write!(line, " -m dscp --dscp {dscp}");
+    }
+    if let Some(mark) = matcher.fwmark {
+        let _ = write!(line, " -m mark --mark 0x{mark:x}");
+    }
+}

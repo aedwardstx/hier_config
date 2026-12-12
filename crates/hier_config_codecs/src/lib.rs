@@ -9,6 +9,7 @@
 pub mod evpn_topo_codecs;
 pub mod firewall_codecs;
 pub mod lb_codecs;
+pub mod linux_codecs;
 pub mod ospf_vrf_codecs;
 pub mod platforms;
 pub mod policy_fwd;
@@ -23,6 +24,10 @@ use hier_config_ir::{
 pub use lb_codecs::{
     LbVendor, emit_a10_slb, emit_f5_bigip_lb, emit_haproxy_lb, emit_lb_config, parse_a10_slb,
     parse_f5_bigip_lb, parse_haproxy_lb, parse_lb_config,
+};
+pub use linux_codecs::{
+    LinuxParseError, emit_linux_network_config, format_tc_rate, parse_dscp_value,
+    parse_linux_network_config, parse_linux_network_config_into, parse_tc_rate_bps,
 };
 pub use platforms::{
     ARISTA_EOS_CODEC, ARUBA_AOSCX_CODEC, AristaEosCodec, ArubaAoscxCodec, CISCO_IOS_CODEC,
