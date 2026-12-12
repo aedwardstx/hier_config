@@ -19,6 +19,10 @@ use hier_config_ir::{
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
+use crate::isis::{
+    IsisAdjacency, IsisTables, append_isis_rib_routes, compute_isis_adjacencies,
+    compute_next_isis_tables,
+};
 use crate::rib::{
     EBGP_ADMIN_DISTANCE, IBGP_ADMIN_DISTANCE, OSPF_ADMIN_DISTANCE, RibNextHop, RibRoute,
     RouteProtocol, VrfRib, canonical_prefix, compute_device_ribs, compute_device_ribs_with_dynamic,
@@ -99,6 +103,7 @@ type NodeVrfKey = (String, String);
 pub(crate) struct ControlPlaneOutput {
     pub ribs: BTreeMap<String, BTreeMap<String, VrfRib>>,
     pub bgp_loc_ribs: BTreeMap<String, BTreeMap<String, BTreeMap<IpPrefix, BgpRoute>>>,
+    pub isis_adjacencies: Vec<IsisAdjacency>,
     pub report: DataplaneReport,
 }
 
@@ -118,14 +123,16 @@ pub(crate) fn converge_control_plane(
         ribs.insert(host_name.clone(), compute_host_ribs(host));
     }
 
-    let has_dynamic_routing = snapshot
-        .devices()
-        .values()
-        .any(|d| !d.model.ospf_processes.is_empty() || !d.model.bgp_processes.is_empty());
+    let has_dynamic_routing = snapshot.devices().values().any(|d| {
+        !d.model.ospf_processes.is_empty()
+            || !d.model.isis_processes.is_empty()
+            || !d.model.bgp_processes.is_empty()
+    });
     if !has_dynamic_routing {
         return ControlPlaneOutput {
             ribs,
             bgp_loc_ribs: BTreeMap::new(),
+            isis_adjacencies: Vec::new(),
             report: DataplaneReport {
                 converged: true,
                 iterations: 1,
@@ -136,8 +143,10 @@ pub(crate) fn converge_control_plane(
 
     let ip_owner_index = build_ip_owner_index(snapshot);
     let direct_l3_pairs = build_direct_l3_pairs(topology);
+    let isis_adjacencies = compute_isis_adjacencies(snapshot, topology);
 
     let mut ospf_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, Vec<OspfRoute>>> = BTreeMap::new();
+    let mut isis_tables: IsisTables = BTreeMap::new();
     let mut bgp_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>> = BTreeMap::new();
 
     let mut last_changed_nodes: BTreeSet<String> = BTreeSet::new();
@@ -147,6 +156,7 @@ pub(crate) fn converge_control_plane(
     for iter in 1..=cap {
         iterations_run = iter;
         let next_ospf = compute_next_ospf_tables(snapshot, topology, &ribs, &ospf_tables);
+        let next_isis = compute_next_isis_tables(snapshot, &isis_adjacencies, &ribs, &isis_tables);
         let next_bgp = compute_next_bgp_tables(
             snapshot,
             &ribs,
@@ -159,15 +169,17 @@ pub(crate) fn converge_control_plane(
         let mut changed_nodes = BTreeSet::new();
 
         for (device_name, device) in snapshot.devices() {
-            let dynamic_by_vrf = collect_dynamic_rib_routes(device_name, &next_ospf, &next_bgp);
+            let dynamic_by_vrf =
+                collect_dynamic_rib_routes(device_name, &next_ospf, &next_isis, &next_bgp);
             let updated_device_ribs =
                 compute_device_ribs_with_dynamic(&device.model, &dynamic_by_vrf);
 
             let rib_changed = ribs.get(device_name) != Some(&updated_device_ribs);
             let ospf_changed = device_state_changed(device_name, &ospf_tables, &next_ospf);
+            let isis_changed = device_state_changed(device_name, &isis_tables, &next_isis);
             let bgp_changed = device_state_changed(device_name, &bgp_tables, &next_bgp);
 
-            if rib_changed || ospf_changed || bgp_changed {
+            if rib_changed || ospf_changed || isis_changed || bgp_changed {
                 changed_nodes.insert(device_name.clone());
             }
             next_ribs.insert(device_name.clone(), updated_device_ribs);
@@ -175,6 +187,7 @@ pub(crate) fn converge_control_plane(
 
         ribs = next_ribs;
         ospf_tables = next_ospf;
+        isis_tables = next_isis;
         bgp_tables = next_bgp;
 
         if changed_nodes.is_empty() {
@@ -196,6 +209,7 @@ pub(crate) fn converge_control_plane(
     ControlPlaneOutput {
         ribs,
         bgp_loc_ribs,
+        isis_adjacencies,
         report: DataplaneReport {
             converged,
             iterations: iterations_run,
@@ -761,7 +775,10 @@ fn collect_local_bgp_originations(
                 bgp.redistribute_ospf,
                 bgp.redistribute_ospf_policy.as_deref(),
             ),
-            RouteProtocol::Ebgp | RouteProtocol::Ibgp => (false, None),
+            RouteProtocol::IsisL1
+            | RouteProtocol::IsisL2
+            | RouteProtocol::Ebgp
+            | RouteProtocol::Ibgp => (false, None),
         };
         if !enabled {
             continue;
@@ -971,6 +988,7 @@ pub fn effective_bgp_router_id(config: &NeutralConfig, bgp: &BgpProcess) -> Ipv4
 fn collect_dynamic_rib_routes(
     device_name: &str,
     ospf_tables: &BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, Vec<OspfRoute>>>,
+    isis_tables: &IsisTables,
     bgp_tables: &BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>>,
 ) -> BTreeMap<String, Vec<RibRoute>> {
     let mut dynamic_by_vrf: BTreeMap<String, Vec<RibRoute>> = BTreeMap::new();
@@ -1000,6 +1018,8 @@ fn collect_dynamic_rib_routes(
             }
         }
     }
+
+    append_isis_rib_routes(device_name, isis_tables, &mut dynamic_by_vrf);
 
     for ((node, vrf), routes) in bgp_tables {
         if node != device_name {

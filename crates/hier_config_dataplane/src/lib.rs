@@ -26,6 +26,7 @@ pub mod bdd;
 pub mod control_plane;
 pub mod fib;
 pub mod header_space;
+pub mod isis;
 pub mod rib;
 pub mod symbolic;
 pub mod traceroute;
@@ -44,11 +45,14 @@ pub use header_space::{
     Flow, HeaderError, HeaderSpace, IpPrefix, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
     TcpFlagsMatch,
 };
+pub use isis::{
+    IsisAdjacency, IsisInterfaceBinding, compute_isis_adjacencies, resolve_isis_interface_binding,
+};
 pub use rib::{
     CONNECTED_ADMIN_DISTANCE, DEFAULT_STATIC_ADMIN_DISTANCE, EBGP_ADMIN_DISTANCE,
-    IBGP_ADMIN_DISTANCE, MAX_RECURSION_DEPTH, OSPF_ADMIN_DISTANCE, ResolvedNextHop, RibNextHop,
-    RibRoute, RouteProtocol, VrfRib, canonical_prefix, compute_device_ribs, compute_host_ribs,
-    prefix_contains,
+    IBGP_ADMIN_DISTANCE, ISIS_ADMIN_DISTANCE, MAX_RECURSION_DEPTH, OSPF_ADMIN_DISTANCE,
+    ResolvedNextHop, RibNextHop, RibRoute, RouteProtocol, VrfRib, canonical_prefix,
+    compute_device_ribs, compute_host_ribs, prefix_contains,
 };
 pub use symbolic::{
     DifferentialReachabilityResult, DispositionDiff, ReachabilityResult, SymbolicReachabilityEngine,
@@ -69,6 +73,7 @@ pub struct Dataplane {
     topology: SynthesizedTopology,
     ribs: BTreeMap<String, BTreeMap<String, VrfRib>>,
     bgp_loc_ribs: BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>,
+    isis_adjacencies: Vec<IsisAdjacency>,
     fibs: BTreeMap<String, BTreeMap<String, VrfFib>>,
     report: DataplaneReport,
 }
@@ -109,6 +114,7 @@ impl Dataplane {
             topology,
             ribs: cp.ribs,
             bgp_loc_ribs: cp.bgp_loc_ribs,
+            isis_adjacencies: cp.isis_adjacencies,
             fibs,
             report: cp.report,
         }
@@ -126,6 +132,11 @@ impl Dataplane {
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, BgpRoute>> {
         self.bgp_loc_ribs.get(node).and_then(|vrfs| vrfs.get(vrf))
+    }
+
+    /// Returns all established directed IS-IS L1/L2 adjacencies in this dataplane.
+    pub fn isis_adjacencies(&self) -> &[IsisAdjacency] {
+        &self.isis_adjacencies
     }
 
     /// Returns the underlying [`NetworkSnapshot`].

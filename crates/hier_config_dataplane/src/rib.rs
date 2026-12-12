@@ -29,6 +29,9 @@ pub const EBGP_ADMIN_DISTANCE: u8 = 20;
 /// Administrative distance for OSPF routes.
 pub const OSPF_ADMIN_DISTANCE: u8 = 110;
 
+/// Administrative distance for IS-IS routes.
+pub const ISIS_ADMIN_DISTANCE: u8 = 115;
+
 /// Administrative distance for internal BGP (iBGP) routes.
 pub const IBGP_ADMIN_DISTANCE: u8 = 200;
 
@@ -47,6 +50,10 @@ pub enum RouteProtocol {
     Ospf,
     /// OSPF inter-area summary route.
     OspfInterArea,
+    /// IS-IS Level 1 (intra-area) route.
+    IsisL1,
+    /// IS-IS Level 2 (inter-area backbone) route.
+    IsisL2,
     /// External BGP (eBGP) route.
     Ebgp,
     /// Internal BGP (iBGP) route.
@@ -312,6 +319,9 @@ pub fn compute_device_ribs(config: &NeutralConfig) -> BTreeMap<String, VrfRib> {
     for ospf in &config.ospf_processes {
         vrf_names.insert(ospf.vrf.clone());
     }
+    for isis in &config.isis_processes {
+        vrf_names.insert(isis.vrf.clone());
+    }
     for bgp in &config.bgp_processes {
         vrf_names.insert(bgp.vrf.clone());
     }
@@ -539,6 +549,9 @@ pub(crate) fn compute_device_ribs_with_dynamic(
     for ospf in &config.ospf_processes {
         vrf_names.insert(ospf.vrf.clone());
     }
+    for isis in &config.isis_processes {
+        vrf_names.insert(isis.vrf.clone());
+    }
     for bgp in &config.bgp_processes {
         vrf_names.insert(bgp.vrf.clone());
     }
@@ -626,6 +639,9 @@ fn rank_routes(vrf: &str, candidates: &[RibRoute]) -> VrfRib {
         routes.retain(|r| r.admin_distance == best_ad);
         if routes.iter().any(|r| r.protocol == RouteProtocol::Ospf) {
             routes.retain(|r| r.protocol != RouteProtocol::OspfInterArea);
+        }
+        if routes.iter().any(|r| r.protocol == RouteProtocol::IsisL1) {
+            routes.retain(|r| r.protocol != RouteProtocol::IsisL2);
         }
         let Some(best_metric) = routes.iter().map(|r| r.metric).min() else {
             continue;

@@ -1,6 +1,7 @@
 //! Bidirectional vendor-neutral codec for Arista EOS (`Platform::AristaEos`).
 
 use crate::codec::{LowerError, PlatformCodec, RenderError};
+use crate::isis::{IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess};
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
 use crate::residual::ConsumedNodes;
 use crate::routing::{
@@ -74,6 +75,12 @@ impl PlatformCodec for AristaEosCodec {
             if text.starts_with("router ospf ") {
                 let new_parent = out.add_child(out.root, text, false, false)?;
                 canonicalize_ospf_children(tree, child_id, &mut out, new_parent)?;
+                continue;
+            }
+
+            if text.starts_with("router isis ") {
+                let new_parent = out.add_child(out.root, text, false, false)?;
+                canonicalize_isis_children(tree, child_id, &mut out, new_parent)?;
                 continue;
             }
 
@@ -167,6 +174,7 @@ impl PlatformCodec for AristaEosCodec {
         }
 
         emit_ospf_processes(&mut tree, &model.ospf_processes)?;
+        emit_isis_processes(&mut tree, &model.isis_processes)?;
         emit_bgp_processes(&mut tree, &model.bgp_processes)?;
         emit_static_routes(&mut tree, &model.static_routes)?;
 
@@ -522,6 +530,8 @@ fn lower_eos_routing_root(
         lower_route_map_stanza(tree, child_id, text, model, consumed);
     } else if text.starts_with("router ospf ") {
         lower_ospf_stanza(tree, child_id, text, model, consumed);
+    } else if text.starts_with("router isis ") {
+        lower_isis_stanza(tree, child_id, text, model, consumed);
     } else if text.starts_with("router bgp ") {
         lower_bgp_stanza(tree, child_id, text, model, consumed);
     }
@@ -686,6 +696,9 @@ fn lower_interface_leaf(
     refs: &mut Vec<StructureRef>,
 ) -> bool {
     if lower_interface_l3_leaf(text, iface_name, iface, refs) {
+        return true;
+    }
+    if lower_interface_isis_leaf(text, iface) {
         return true;
     }
     lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs)
@@ -1606,6 +1619,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
                 tree.add_child(parent, &format!("ip ospf cost {cost}"), false, false)?;
             }
         }
+        emit_interface_isis(tree, parent, iface)?;
     }
     Ok(())
 }
@@ -3009,6 +3023,336 @@ fn emit_eos_bgp_neighbor(
     }
     if !nbr.enabled {
         tree.add_child(parent_id, &format!("neighbor {ip} shutdown"), false, false)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// IS-IS lowering and canonical emission
+// ---------------------------------------------------------------------------
+
+fn canonicalize_isis_children(
+    source: &Tree,
+    src_parent: NodeId,
+    dest: &mut Tree,
+    dst_parent: NodeId,
+) -> Result<(), LowerError> {
+    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
+    for child_id in children {
+        let Some(node) = source.get(child_id) else {
+            continue;
+        };
+        let text = node.text.trim();
+        if text == "is-type level-1-2" {
+            continue;
+        }
+        let new_id = dest.add_child(dst_parent, text, false, false)?;
+        if node.is_branch() {
+            copy_children_verbatim(source, child_id, dest, new_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_eos_isis_level(token: &str) -> Option<IsisLevel> {
+    match token {
+        "level-1" => Some(IsisLevel::Level1),
+        "level-2" | "level-2-only" => Some(IsisLevel::Level2),
+        "level-1-2" => Some(IsisLevel::Level1_2),
+        _ => None,
+    }
+}
+
+const fn format_eos_isis_level(level: IsisLevel) -> &'static str {
+    match level {
+        IsisLevel::Level1 => "level-1",
+        IsisLevel::Level2 => "level-2",
+        IsisLevel::Level1_2 => "level-1-2",
+    }
+}
+
+fn lower_interface_isis_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
+    if let Some(tag) = text.strip_prefix("isis enable ") {
+        let tag = tag.trim();
+        if !tag.is_empty() && !tag.contains(char::is_whitespace) {
+            let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+            cfg.process_tag = Some(tag.to_string());
+            return true;
+        }
+    }
+    if let Some(lvl_s) = text.strip_prefix("isis circuit-type ")
+        && let Some(level) = parse_eos_isis_level(lvl_s.trim())
+    {
+        let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+        cfg.level = Some(level);
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("isis metric ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        match tokens.as_slice() {
+            [m_s] => {
+                if let Ok(m) = m_s.parse::<u32>() {
+                    let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+                    cfg.metric_l1 = Some(m);
+                    cfg.metric_l2 = Some(m);
+                    return true;
+                }
+            }
+            [m_s, "level-1"] => {
+                if let Ok(m) = m_s.parse::<u32>() {
+                    let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+                    cfg.metric_l1 = Some(m);
+                    return true;
+                }
+            }
+            [m_s, "level-2"] => {
+                if let Ok(m) = m_s.parse::<u32>() {
+                    let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+                    cfg.metric_l2 = Some(m);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if text == "isis network point-to-point" {
+        let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+        cfg.network_type = Some(IsisNetworkType::PointToPoint);
+        return true;
+    }
+    if text == "isis network broadcast" {
+        let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+        cfg.network_type = Some(IsisNetworkType::Broadcast);
+        return true;
+    }
+    if text == "isis passive" {
+        let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+        cfg.passive = true;
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("isis authentication key ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let key_opt = match tokens.as_slice() {
+            [k] | ["0" | "7", k] => Some(*k),
+            _ => None,
+        };
+        if let Some(key) = key_opt {
+            let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+            cfg.authentication_key = Some(SecretValue::new(key));
+            return true;
+        }
+    }
+    false
+}
+
+fn lower_isis_stanza(
+    tree: &Tree,
+    isis_id: NodeId,
+    text: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let Some(rest) = text.strip_prefix("router isis ") else {
+        return;
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (tag, vrf) = match tokens.as_slice() {
+        [tag] => ((*tag).to_string(), DEFAULT_VRF.to_string()),
+        [tag, "vrf", vrf_name] => {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Vrf, *vrf_name),
+                context: format!("router isis {tag} vrf"),
+                line_text: Some(text.to_string()),
+            });
+            ((*tag).to_string(), (*vrf_name).to_string())
+        }
+        _ => return,
+    };
+
+    consumed.mark(isis_id);
+    let mut proc = IsisProcess::new(tag);
+    proc.vrf = vrf;
+
+    for child_id in tree.arena[isis_id].children.iter() {
+        let Some(node) = tree.get(child_id) else {
+            continue;
+        };
+        let child = node.text.trim();
+        if node.is_branch() && child == "address-family ipv4 unicast" {
+            let mut all_consumed = true;
+            for af_child in tree.arena[child_id].children.iter() {
+                let af_text = tree.arena[af_child].text.trim();
+                if lower_isis_child(af_text, &mut proc, model) {
+                    consumed.mark(af_child);
+                } else {
+                    all_consumed = false;
+                }
+            }
+            if all_consumed {
+                consumed.mark(child_id);
+            }
+        } else if lower_isis_child(child, &mut proc, model) {
+            consumed.mark(child_id);
+        }
+    }
+
+    model.isis_processes.push(proc);
+}
+
+fn lower_isis_child(child: &str, proc: &mut IsisProcess, model: &mut NeutralConfig) -> bool {
+    if let Some(net_s) = child.strip_prefix("net ")
+        && let Some(net) = IsisNetAddress::parse(net_s.trim())
+    {
+        proc.net_address = Some(net);
+        return true;
+    }
+    if let Some(lvl_s) = child.strip_prefix("is-type ")
+        && let Some(level) = parse_eos_isis_level(lvl_s.trim())
+    {
+        proc.level = level;
+        return true;
+    }
+    if let Some(vrf_s) = child.strip_prefix("vrf ") {
+        let vrf_name = vrf_s.trim();
+        if !vrf_name.is_empty() && !vrf_name.contains(char::is_whitespace) {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Vrf, vrf_name),
+                context: format!("router isis {} vrf", proc.tag),
+                line_text: Some(child.to_string()),
+            });
+            proc.vrf = vrf_name.to_string();
+            return true;
+        }
+    }
+    if child == "passive-interface default" {
+        proc.passive_interface_default = true;
+        return true;
+    }
+    if let Some(iface) = child.strip_prefix("passive-interface ") {
+        let name = canonicalize_eos_interface_name(iface.trim());
+        if !name.is_empty() {
+            proc.passive_interfaces.insert(name);
+            return true;
+        }
+    }
+    if let Some(iface) = child.strip_prefix("no passive-interface ") {
+        let name = canonicalize_eos_interface_name(iface.trim());
+        if !name.is_empty() {
+            proc.active_interfaces.insert(name);
+            return true;
+        }
+    }
+    if child == "redistribute connected" || child.starts_with("redistribute connected ") {
+        proc.redistribute_connected = true;
+        return true;
+    }
+    if child == "redistribute static" || child.starts_with("redistribute static ") {
+        proc.redistribute_static = true;
+        return true;
+    }
+    false
+}
+
+fn emit_interface_isis(
+    tree: &mut Tree,
+    parent: NodeId,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    let Some(cfg) = &iface.isis else {
+        return Ok(());
+    };
+    let tag = cfg
+        .process_tag
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .unwrap_or(DEFAULT_VRF);
+    tree.add_child(parent, &format!("isis enable {tag}"), false, false)?;
+    if let Some(level) = cfg.level {
+        tree.add_child(
+            parent,
+            &format!("isis circuit-type {}", format_eos_isis_level(level)),
+            false,
+            false,
+        )?;
+    }
+    match (cfg.metric_l1, cfg.metric_l2) {
+        (Some(m1), Some(m2)) if m1 == m2 => {
+            tree.add_child(parent, &format!("isis metric {m1}"), false, false)?;
+        }
+        (m1, m2) => {
+            if let Some(m) = m1 {
+                tree.add_child(parent, &format!("isis metric {m} level-1"), false, false)?;
+            }
+            if let Some(m) = m2 {
+                tree.add_child(parent, &format!("isis metric {m} level-2"), false, false)?;
+            }
+        }
+    }
+    if let Some(net_type) = cfg.network_type {
+        let line = match net_type {
+            IsisNetworkType::PointToPoint => "isis network point-to-point",
+            IsisNetworkType::Broadcast => "isis network broadcast",
+        };
+        tree.add_child(parent, line, false, false)?;
+    }
+    if cfg.passive {
+        tree.add_child(parent, "isis passive", false, false)?;
+    }
+    if let Some(key) = &cfg.authentication_key {
+        tree.add_child(
+            parent,
+            &format!("isis authentication key {}", key.reveal()),
+            false,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn emit_isis_processes(tree: &mut Tree, procs: &[IsisProcess]) -> Result<(), RenderError> {
+    for proc in procs {
+        let tag = if proc.tag.is_empty() {
+            DEFAULT_VRF
+        } else {
+            proc.tag.as_str()
+        };
+        let header = if proc.vrf == DEFAULT_VRF {
+            format!("router isis {tag}")
+        } else {
+            format!("router isis {tag} vrf {}", proc.vrf)
+        };
+        let isis_id = tree.add_child(tree.root, &header, false, false)?;
+        if let Some(net) = &proc.net_address {
+            tree.add_child(isis_id, &format!("net {net}"), false, false)?;
+        }
+        if proc.level != IsisLevel::Level1_2 {
+            tree.add_child(
+                isis_id,
+                &format!("is-type {}", format_eos_isis_level(proc.level)),
+                false,
+                false,
+            )?;
+        }
+        if proc.passive_interface_default {
+            tree.add_child(isis_id, "passive-interface default", false, false)?;
+        }
+        for iface in &proc.passive_interfaces {
+            tree.add_child(isis_id, &format!("passive-interface {iface}"), false, false)?;
+        }
+        for iface in &proc.active_interfaces {
+            tree.add_child(
+                isis_id,
+                &format!("no passive-interface {iface}"),
+                false,
+                false,
+            )?;
+        }
+        if proc.redistribute_connected {
+            tree.add_child(isis_id, "redistribute connected", false, false)?;
+        }
+        if proc.redistribute_static {
+            tree.add_child(isis_id, "redistribute static", false, false)?;
+        }
     }
     Ok(())
 }

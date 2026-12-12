@@ -7,6 +7,7 @@
 pub mod answer;
 pub mod assertions;
 pub mod audit;
+pub mod isis;
 pub mod questions;
 pub mod routing_sessions;
 
@@ -20,6 +21,7 @@ pub use audit::{
     AdjacencyProtocol, AuditFinding, AuditReport, EndpointSelector, NetworkAssertion,
     NetworkAuditSuite,
 };
+pub use isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
 pub use questions::{
     BidirectionalTrace, BidirectionalTracerouteQuestion, DifferentialReachabilityQuestion,
     EdgeType, EdgesQuestion, FilterLineReachabilityQuestion, HeaderConstraint,

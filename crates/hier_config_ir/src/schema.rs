@@ -1,5 +1,6 @@
 //! Vendor-neutral device configuration schema (`NeutralConfig` and `NeutralDeviceConfig`).
 
+use crate::isis::{IsisInterfaceConfig, IsisProcess};
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
 use crate::residual::ResidualConfig;
 use crate::routing::{AsPathAccessList, BgpProcess, CommunityList, OspfProcess};
@@ -124,6 +125,9 @@ pub struct NeutralInterface {
     /// Outbound IPv6 ACL name applied on this interface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_ipv6_acl: Option<String>,
+    /// Optional IS-IS per-interface configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isis: Option<IsisInterfaceConfig>,
 }
 
 impl NeutralInterface {
@@ -146,6 +150,7 @@ impl NeutralInterface {
             egress_ipv4_acl: None,
             ingress_ipv6_acl: None,
             egress_ipv6_acl: None,
+            isis: None,
         }
     }
 }
@@ -488,6 +493,9 @@ pub struct NeutralConfig {
     /// Configured OSPF routing processes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ospf_processes: Vec<OspfProcess>,
+    /// Configured IS-IS routing processes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isis_processes: Vec<IsisProcess>,
     /// Configured BGP routing processes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bgp_processes: Vec<BgpProcess>,

@@ -288,6 +288,8 @@ const fn route_protocol_name(protocol: RouteProtocol) -> &'static str {
         RouteProtocol::Static => "static",
         RouteProtocol::Ospf => "ospf",
         RouteProtocol::OspfInterArea => "ospf_inter_area",
+        RouteProtocol::IsisL1 => "isis_l1",
+        RouteProtocol::IsisL2 => "isis_l2",
         RouteProtocol::Ebgp => "ebgp",
         RouteProtocol::Ibgp => "ibgp",
     }

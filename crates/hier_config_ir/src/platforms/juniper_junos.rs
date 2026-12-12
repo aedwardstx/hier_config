@@ -1,6 +1,7 @@
 //! Bidirectional vendor-neutral codec for set-style Juniper Junos (`Platform::JuniperJunos`).
 
 use crate::codec::{LowerError, PlatformCodec, RenderError};
+use crate::isis::{IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess};
 use crate::platforms::arista_eos::canonicalize_port_token;
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
 use crate::residual::ConsumedNodes;
@@ -112,6 +113,7 @@ impl PlatformCodec for JuniperJunosCodec {
         emit_routing_instances(&mut tree, model)?;
         emit_policy_options(&mut tree, model)?;
         emit_protocols_ospf(&mut tree, &model.ospf_processes)?;
+        emit_protocols_isis(&mut tree, model)?;
         emit_protocols_bgp(&mut tree, &model.bgp_processes)?;
         emit_ipv4_filters(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_filters(&mut tree, &model.ipv6_acls)?;
@@ -139,6 +141,8 @@ struct JunosLowerState {
     policies: BTreeMap<String, PolicyBuilder>,
     /// OSPF process builder for default VRF.
     ospf: Option<OspfProcess>,
+    /// IS-IS process builder for default VRF.
+    isis: Option<JunosIsisBuilder>,
     /// BGP group builders keyed by group name.
     bgp_groups: BTreeMap<String, JunosBgpGroup>,
 }
@@ -353,6 +357,7 @@ fn lower_set_tokens(
             lower_policy_options_tokens(rest, line_text, node_id, model, state)
         }
         ["protocols", "ospf", rest @ ..] => lower_ospf_tokens(rest, state),
+        ["protocols", "isis", rest @ ..] => lower_isis_tokens(rest, state),
         ["protocols", "bgp", rest @ ..] => lower_bgp_tokens(rest, line_text, model, state),
         [
             "firewall",
@@ -504,6 +509,19 @@ fn lower_unit_family_tokens(
                 ensure_interface(model, logical_name)
                     .ipv6_addresses
                     .push(prefix);
+                true
+            } else {
+                false
+            }
+        }
+        ("iso", []) => {
+            ensure_interface(model, logical_name);
+            true
+        }
+        ("iso", ["address", net_s]) => {
+            if let Some(net) = IsisNetAddress::parse(net_s) {
+                ensure_interface(model, logical_name);
+                state.isis.get_or_insert_default().net_address = Some(net);
                 true
             } else {
                 false
@@ -913,6 +931,7 @@ fn finalize_junos_state(
         model,
         consumed,
     );
+    finalize_isis(state.isis, model);
 }
 
 fn finalize_pending_iface_vlans(
@@ -2498,5 +2517,231 @@ fn emit_protocols_bgp(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), Rende
             }
         }
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// IS-IS lowering and canonical emission
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct JunosIsisBuilder {
+    net_address: Option<IsisNetAddress>,
+    level1_disabled: bool,
+    level2_disabled: bool,
+    interfaces: BTreeMap<String, JunosIsisIfaceBuilder>,
+}
+
+#[derive(Default)]
+struct JunosIsisIfaceBuilder {
+    metric_l1: Option<u32>,
+    metric_l2: Option<u32>,
+    level1_disabled: bool,
+    level2_disabled: bool,
+    passive: bool,
+    network_type: Option<IsisNetworkType>,
+    authentication_key: Option<SecretValue>,
+}
+
+fn lower_isis_tokens(tokens: &[&str], state: &mut JunosLowerState) -> bool {
+    let isis = state.isis.get_or_insert_default();
+    match tokens {
+        ["level", "1", "disable"] => {
+            isis.level1_disabled = true;
+            true
+        }
+        ["level", "2", "disable"] => {
+            isis.level2_disabled = true;
+            true
+        }
+        ["interface", iface] => {
+            isis.interfaces.entry((*iface).to_string()).or_default();
+            true
+        }
+        ["interface", iface, rest @ ..] => {
+            let entry = isis.interfaces.entry((*iface).to_string()).or_default();
+            lower_isis_iface_tokens(rest, entry)
+        }
+        _ => false,
+    }
+}
+
+fn lower_isis_iface_tokens(tokens: &[&str], entry: &mut JunosIsisIfaceBuilder) -> bool {
+    match tokens {
+        ["passive"] => {
+            entry.passive = true;
+            true
+        }
+        ["point-to-point"] => {
+            entry.network_type = Some(IsisNetworkType::PointToPoint);
+            true
+        }
+        ["level", "1", "disable"] => {
+            entry.level1_disabled = true;
+            true
+        }
+        ["level", "2", "disable"] => {
+            entry.level2_disabled = true;
+            true
+        }
+        ["level", "1", "metric", m_s] => {
+            if let Ok(m) = m_s.parse::<u32>() {
+                entry.metric_l1 = Some(m);
+                true
+            } else {
+                false
+            }
+        }
+        ["level", "2", "metric", m_s] => {
+            if let Ok(m) = m_s.parse::<u32>() {
+                entry.metric_l2 = Some(m);
+                true
+            } else {
+                false
+            }
+        }
+        ["hello-authentication-key", key]
+        | ["level", "1" | "2", "hello-authentication-key", key] => {
+            entry.authentication_key = Some(SecretValue::new(*key));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn finalize_isis(builder_opt: Option<JunosIsisBuilder>, model: &mut NeutralConfig) {
+    let Some(builder) = builder_opt else {
+        return;
+    };
+    let mut proc = IsisProcess::new(DEFAULT_VRF);
+    proc.net_address = builder.net_address;
+    proc.level = match (builder.level1_disabled, builder.level2_disabled) {
+        (true, false) => IsisLevel::Level2,
+        (false, true) => IsisLevel::Level1,
+        _ => IsisLevel::Level1_2,
+    };
+
+    for (iface_name, ib) in builder.interfaces {
+        let iface = ensure_interface(model, &iface_name);
+        let level = match (ib.level1_disabled, ib.level2_disabled) {
+            (true, false) => Some(IsisLevel::Level2),
+            (false, true) => Some(IsisLevel::Level1),
+            _ => None,
+        };
+        iface.isis = Some(IsisInterfaceConfig {
+            process_tag: Some(DEFAULT_VRF.to_string()),
+            level,
+            metric_l1: ib.metric_l1,
+            metric_l2: ib.metric_l2,
+            passive: ib.passive,
+            network_type: ib.network_type,
+            authentication_key: ib.authentication_key,
+        });
+    }
+
+    model.isis_processes.push(proc);
+}
+
+fn emit_protocols_isis(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for proc in &model.isis_processes {
+        if let Some(net) = &proc.net_address {
+            tree.add_child(
+                tree.root,
+                &format!("set interfaces lo0 unit 0 family iso address {net}"),
+                false,
+                false,
+            )?;
+        }
+        match proc.level {
+            IsisLevel::Level1 => {
+                tree.add_child(
+                    tree.root,
+                    "set protocols isis level 2 disable",
+                    false,
+                    false,
+                )?;
+            }
+            IsisLevel::Level2 => {
+                tree.add_child(
+                    tree.root,
+                    "set protocols isis level 1 disable",
+                    false,
+                    false,
+                )?;
+            }
+            IsisLevel::Level1_2 => {}
+        }
+    }
+
+    for iface in model.interfaces.values() {
+        let Some(cfg) = &iface.isis else {
+            continue;
+        };
+        if let Some((phys, unit)) = iface.name.split_once('.')
+            && iface.name != "lo0.0"
+        {
+            tree.add_child(
+                tree.root,
+                &format!("set interfaces {phys} unit {unit} family iso"),
+                false,
+                false,
+            )?;
+        }
+        let base = format!("set protocols isis interface {}", iface.name);
+        let mut emitted_attr = false;
+        if cfg.passive {
+            tree.add_child(tree.root, &format!("{base} passive"), false, false)?;
+            emitted_attr = true;
+        }
+        if cfg.network_type == Some(IsisNetworkType::PointToPoint) {
+            tree.add_child(tree.root, &format!("{base} point-to-point"), false, false)?;
+            emitted_attr = true;
+        }
+        match cfg.level {
+            Some(IsisLevel::Level1) => {
+                tree.add_child(tree.root, &format!("{base} level 2 disable"), false, false)?;
+                emitted_attr = true;
+            }
+            Some(IsisLevel::Level2) => {
+                tree.add_child(tree.root, &format!("{base} level 1 disable"), false, false)?;
+                emitted_attr = true;
+            }
+            _ => {}
+        }
+        if let Some(m1) = cfg.metric_l1 {
+            tree.add_child(
+                tree.root,
+                &format!("{base} level 1 metric {m1}"),
+                false,
+                false,
+            )?;
+            emitted_attr = true;
+        }
+        if let Some(m2) = cfg.metric_l2 {
+            tree.add_child(
+                tree.root,
+                &format!("{base} level 2 metric {m2}"),
+                false,
+                false,
+            )?;
+            emitted_attr = true;
+        }
+        if let Some(key) = &cfg.authentication_key {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "{base} hello-authentication-key {}",
+                    format_junos_token(key.reveal())
+                ),
+                false,
+                false,
+            )?;
+            emitted_attr = true;
+        }
+        if !emitted_attr {
+            tree.add_child(tree.root, &base, false, false)?;
+        }
+    }
+
     Ok(())
 }
