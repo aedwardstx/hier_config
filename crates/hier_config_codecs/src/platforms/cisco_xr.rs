@@ -110,7 +110,7 @@ impl PlatformCodec for CiscoXrCodec {
             tree.add_child(tree.root, &format!("hostname {hostname}"), false, false)?;
         }
 
-        emit_vrfs(&mut tree, &model.vrfs)?;
+        emit_vrfs(&mut tree, model)?;
         emit_ipv4_acls(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_acls(&mut tree, &model.ipv6_acls)?;
         emit_interfaces(&mut tree, &model.interfaces)?;
@@ -431,6 +431,7 @@ fn lower_vrf_stanza(
             consumed.mark(child_id);
         }
     }
+    crate::ospf_vrf_codecs::lower_xr_vrf_leak_children(tree, node_id, vrf_name, model, consumed);
 }
 
 fn lower_interface_stanza(
@@ -1048,12 +1049,13 @@ fn parse_acl_tail(tokens: &[&str], protocol: IpProtocol) -> Option<AclTail> {
 // Emission helpers
 // ---------------------------------------------------------------------------
 
-fn emit_vrfs(tree: &mut Tree, vrfs: &BTreeMap<String, NeutralVrf>) -> Result<(), RenderError> {
-    for vrf in vrfs.values() {
+fn emit_vrfs(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for vrf in model.vrfs.values() {
         let node = tree.add_child(tree.root, &format!("vrf {}", vrf.name), false, false)?;
         if let Some(desc) = &vrf.description {
             tree.add_child(node, &format!("description {desc}"), false, false)?;
         }
+        crate::ospf_vrf_codecs::emit_xr_vrf_leak_children(tree, node, vrf, model)?;
     }
     Ok(())
 }

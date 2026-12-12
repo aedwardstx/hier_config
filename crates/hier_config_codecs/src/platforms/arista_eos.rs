@@ -133,6 +133,12 @@ impl PlatformCodec for AristaEosCodec {
         }
 
         attach_eos_iface_ospf(&mut model, consumed, pending_ospf_costs, pending_ospf_areas);
+        crate::ospf_vrf_codecs::lower_ios_eos_ospf_interface_network_types(
+            canonical_tree,
+            &mut model,
+            consumed,
+            canonicalize_eos_interface_name,
+        );
 
         let routed_vrfs = ipv4_routed_vrfs(&model);
         for (node_id, vrf_name) in ip_routing_vrf_nodes {
@@ -184,7 +190,7 @@ impl PlatformCodec for AristaEosCodec {
             }
         }
 
-        emit_ospf_processes(&mut tree, &model.ospf_processes)?;
+        emit_ospf_processes(&mut tree, &model.ospf_processes, model)?;
         emit_isis_processes(&mut tree, &model.isis_processes)?;
         emit_bgp_processes(&mut tree, &model.bgp_processes)?;
         emit_static_routes(&mut tree, &model.static_routes)?;
@@ -1675,6 +1681,14 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
                 tree.add_child(parent, &format!("ip ospf cost {cost}"), false, false)?;
             }
         }
+        crate::ospf_vrf_codecs::emit_ios_eos_interface_ospf_network_type(
+            tree,
+            parent,
+            &iface.name,
+            iface.vrf.as_deref().unwrap_or(DEFAULT_VRF),
+            model,
+            false,
+        )?;
         emit_interface_isis(tree, parent, iface)?;
         if let Some(mlag) = &model.mlag {
             for (&id, member) in &mlag.member_lags {
@@ -2420,7 +2434,12 @@ fn lower_ospf_stanza(
         if !child.is_leaf() {
             continue;
         }
-        if lower_eos_ospf_child(child.text.trim(), &mut proc) {
+        if crate::ospf_vrf_codecs::lower_ios_eos_ospf_advanced_child(
+            child.text.trim(),
+            &mut proc,
+            model,
+        ) || lower_eos_ospf_child(child.text.trim(), &mut proc)
+        {
             consumed.mark(cid);
         }
     }
@@ -2604,6 +2623,9 @@ fn lower_bgp_stanza(
                     consumed.mark(vrf_cid);
                 }
             }
+            crate::ospf_vrf_codecs::lower_eos_bgp_vrf_route_targets(
+                tree, cid, vrf_name, model, consumed,
+            );
             continue;
         }
         if child.is_leaf()
@@ -3050,7 +3072,11 @@ fn emit_route_policies(
     Ok(())
 }
 
-fn emit_ospf_processes(tree: &mut Tree, procs: &[OspfProcess]) -> Result<(), RenderError> {
+fn emit_ospf_processes(
+    tree: &mut Tree,
+    procs: &[OspfProcess],
+    model: &NeutralConfig,
+) -> Result<(), RenderError> {
     for proc in procs {
         let header = if proc.vrf == DEFAULT_VRF {
             format!("router ospf {}", proc.process_id)
@@ -3083,20 +3109,9 @@ fn emit_ospf_processes(tree: &mut Tree, procs: &[OspfProcess]) -> Result<(), Ren
                 false,
             )?;
         }
-        for area in proc.areas.values() {
-            if area.stub {
-                tree.add_child(ospf_id, &format!("area {} stub", area.id), false, false)?;
-            }
-            if area.nssa {
-                tree.add_child(ospf_id, &format!("area {} nssa", area.id), false, false)?;
-            }
-        }
-        if proc.redistribute_connected {
-            tree.add_child(ospf_id, "redistribute connected", false, false)?;
-        }
-        if proc.redistribute_static {
-            tree.add_child(ospf_id, "redistribute static", false, false)?;
-        }
+        crate::ospf_vrf_codecs::emit_ios_eos_ospf_advanced_children(
+            tree, ospf_id, proc, model, false,
+        )?;
     }
     Ok(())
 }

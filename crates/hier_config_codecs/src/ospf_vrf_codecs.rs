@@ -1,0 +1,1129 @@
+//! Bidirectional codec helpers for advanced OSPF semantics (stub/totally-stubby,
+//! NSSA/totally-NSSA, `default-information originate`, `max-metric router-lsa`,
+//! `ip ospf network`, redistribution policies) and cross-VRF route leaking
+//! (BGP Route-Targets, VRF import/export route-maps, and Junos `rib-groups`).
+
+use std::fmt::Write as _;
+
+use hier_config_core::{NodeId, Tree};
+use hier_config_ir::{
+    ConsumedNodes, DEFAULT_VRF, NeutralConfig, NeutralVrf, OspfAdvancedConfig, OspfArea,
+    OspfAreaType, OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType, OspfProcess,
+    OspfRedistributePolicy, OspfRedistributeSource, RenderError, RibGroup, StructureId,
+    StructureKind, StructureRef, VrfLeakConfig, ospf_advanced_key, parse_ospf_area,
+};
+
+fn ensure_ospf_advanced<'a>(
+    model: &'a mut NeutralConfig,
+    proc: &OspfProcess,
+) -> &'a mut OspfAdvancedConfig {
+    let key = ospf_advanced_key(&proc.vrf, &proc.process_id);
+    model.ospf_advanced.entry(key).or_default()
+}
+
+fn ensure_vrf_leak<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut VrfLeakConfig {
+    model
+        .vrf_leak_configs
+        .entry(vrf_name.to_string())
+        .or_insert_with(|| VrfLeakConfig {
+            vrf: vrf_name.to_string(),
+            ..VrfLeakConfig::default()
+        })
+}
+
+fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut NeutralVrf {
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::Vrf, vrf_name));
+    model
+        .vrfs
+        .entry(vrf_name.to_string())
+        .or_insert_with(|| NeutralVrf {
+            name: vrf_name.to_string(),
+            ..NeutralVrf::default()
+        })
+}
+
+fn record_route_policy_ref(model: &mut NeutralConfig, name: &str, context: String, line: &str) {
+    model.structure_references.push(StructureRef {
+        target: StructureId::new(StructureKind::RoutePolicy, name),
+        context,
+        line_text: Some(line.to_string()),
+    });
+}
+
+/// Lowers advanced OSPF child statements inside an IOS or EOS `router ospf` stanza.
+///
+/// Returns `true` if `child` was recognized and consumed.
+pub fn lower_ios_eos_ospf_advanced_child(
+    child: &str,
+    proc: &mut OspfProcess,
+    model: &mut NeutralConfig,
+) -> bool {
+    // Handle Cisco IOS passive-interface default reset semantics:
+    // - `passive-interface default` makes all interfaces passive (clearing prior active exceptions)
+    // - `no passive-interface default` makes all interfaces active (clearing prior passive exceptions)
+    if child == "passive-interface default" {
+        proc.passive_interface_default = true;
+        proc.active_interfaces.clear();
+        return true;
+    }
+    if child == "no passive-interface default" {
+        proc.passive_interface_default = false;
+        proc.passive_interfaces.clear();
+        return true;
+    }
+
+    if let Some(rest) = child.strip_prefix("area ") {
+        return lower_ios_eos_area_line(rest, proc, model);
+    }
+
+    if child == "default-information originate"
+        || child.starts_with("default-information originate ")
+    {
+        return lower_default_information_originate(child, proc, model);
+    }
+
+    if child == "max-metric router-lsa" || child.starts_with("max-metric router-lsa ") {
+        ensure_ospf_advanced(model, proc).max_metric_router_lsa = true;
+        return true;
+    }
+
+    if let Some(rest) = child.strip_prefix("redistribute ") {
+        return lower_ospf_redistribute(rest, child, proc, model);
+    }
+
+    false
+}
+
+fn lower_ios_eos_area_line(rest: &str, proc: &mut OspfProcess, model: &mut NeutralConfig) -> bool {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return false;
+    }
+    let Some(area_id) = parse_ospf_area(tokens[0]) else {
+        return false;
+    };
+
+    match tokens[1] {
+        "stub" => {
+            let no_summary = tokens[2..].contains(&"no-summary");
+            if tokens.len() > 2 && !no_summary {
+                return false;
+            }
+            proc.areas
+                .entry(area_id)
+                .or_insert(OspfArea {
+                    id: area_id,
+                    stub: false,
+                    nssa: false,
+                })
+                .stub = true;
+            if no_summary {
+                ensure_ospf_advanced(model, proc)
+                    .area_types
+                    .insert(area_id, OspfAreaType::TotallyStubby);
+            }
+            true
+        }
+        "nssa" => {
+            let mut no_summary = false;
+            let mut no_redistribution = false;
+            let mut default_originate = false;
+            for &tok in &tokens[2..] {
+                match tok {
+                    "no-summary" => no_summary = true,
+                    "no-redistribution" => no_redistribution = true,
+                    "default-information-originate" => default_originate = true,
+                    _ => return false,
+                }
+            }
+            proc.areas
+                .entry(area_id)
+                .or_insert(OspfArea {
+                    id: area_id,
+                    stub: false,
+                    nssa: false,
+                })
+                .nssa = true;
+            if no_summary || no_redistribution || default_originate {
+                let adv = ensure_ospf_advanced(model, proc);
+                if no_summary {
+                    adv.area_types.insert(area_id, OspfAreaType::TotallyNssa);
+                }
+                if no_redistribution {
+                    adv.nssa_no_redistribution.insert(area_id);
+                }
+                if default_originate {
+                    adv.nssa_default_originate.insert(area_id);
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn lower_default_information_originate(
+    child: &str,
+    proc: &OspfProcess,
+    model: &mut NeutralConfig,
+) -> bool {
+    let rest = child
+        .strip_prefix("default-information originate")
+        .unwrap_or("")
+        .trim();
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let mut cfg = OspfDefaultOriginate::default();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        match tokens[idx] {
+            "always" => {
+                cfg.always = true;
+                idx += 1;
+            }
+            "metric" => {
+                let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u32>().ok()) else {
+                    return false;
+                };
+                cfg.metric = Some(val);
+                idx += 2;
+            }
+            "metric-type" => {
+                let Some(&mt) = tokens.get(idx + 1) else {
+                    return false;
+                };
+                cfg.metric_type = match mt {
+                    "1" => OspfExternalMetricType::E1,
+                    "2" => OspfExternalMetricType::E2,
+                    _ => return false,
+                };
+                idx += 2;
+            }
+            "route-map" => {
+                let Some(&rm) = tokens.get(idx + 1) else {
+                    return false;
+                };
+                cfg.route_map = Some(rm.to_string());
+                record_route_policy_ref(
+                    model,
+                    rm,
+                    format!(
+                        "router ospf {} default-information originate",
+                        proc.process_id
+                    ),
+                    child,
+                );
+                idx += 2;
+            }
+            _ => return false,
+        }
+    }
+    ensure_ospf_advanced(model, proc).default_information_originate = Some(cfg);
+    true
+}
+
+fn lower_ospf_redistribute(
+    rest: &str,
+    full_line: &str,
+    proc: &mut OspfProcess,
+    model: &mut NeutralConfig,
+) -> bool {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let Some(&src_tok) = tokens.first() else {
+        return false;
+    };
+    let (source, mut idx) = match src_tok {
+        "connected" => (OspfRedistributeSource::Connected, 1),
+        "static" => (OspfRedistributeSource::Static, 1),
+        "bgp" => {
+            // Optional ASN token after `redistribute bgp` (e.g. `redistribute bgp 65001 subnets`)
+            let next_idx = if tokens.get(1).is_some_and(|t| t.parse::<u32>().is_ok()) {
+                2
+            } else {
+                1
+            };
+            (OspfRedistributeSource::Bgp, next_idx)
+        }
+        _ => return false,
+    };
+
+    let mut policy = OspfRedistributePolicy {
+        enabled: true,
+        route_map: None,
+        metric: None,
+        metric_type: OspfExternalMetricType::E2,
+    };
+
+    while idx < tokens.len() {
+        match tokens[idx] {
+            "subnets" => idx += 1,
+            "metric" => {
+                let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u32>().ok()) else {
+                    return false;
+                };
+                policy.metric = Some(val);
+                idx += 2;
+            }
+            "metric-type" => {
+                let Some(&mt) = tokens.get(idx + 1) else {
+                    return false;
+                };
+                policy.metric_type = match mt {
+                    "1" => OspfExternalMetricType::E1,
+                    "2" => OspfExternalMetricType::E2,
+                    _ => return false,
+                };
+                idx += 2;
+            }
+            "route-map" => {
+                let Some(&rm) = tokens.get(idx + 1) else {
+                    return false;
+                };
+                policy.route_map = Some(rm.to_string());
+                record_route_policy_ref(
+                    model,
+                    rm,
+                    format!("router ospf {} redistribute {src_tok}", proc.process_id),
+                    full_line,
+                );
+                idx += 2;
+            }
+            _ => return false,
+        }
+    }
+
+    match source {
+        OspfRedistributeSource::Connected => proc.redistribute_connected = true,
+        OspfRedistributeSource::Static => proc.redistribute_static = true,
+        OspfRedistributeSource::Bgp => {}
+    }
+
+    // Store in `ospf_advanced` whenever non-trivial options are present or source is BGP.
+    if source == OspfRedistributeSource::Bgp
+        || policy.route_map.is_some()
+        || policy.metric.is_some()
+        || policy.metric_type != OspfExternalMetricType::E2
+    {
+        ensure_ospf_advanced(model, proc)
+            .redistribute_policies
+            .insert(source, policy);
+    }
+
+    true
+}
+
+/// Scans `interface <name>` stanzas in an IOS or EOS tree for `ip ospf network <type>`
+/// and attaches them to the matching [`OspfAdvancedConfig`].
+pub fn lower_ios_eos_ospf_interface_network_types(
+    tree: &Tree,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+    canonicalize_iface: fn(&str) -> String,
+) {
+    for top_id in tree.arena[tree.root].children.iter() {
+        let top_text = tree.arena[top_id].text.as_ref();
+        let Some(raw_name) = top_text.strip_prefix("interface ") else {
+            continue;
+        };
+        let iface_name = canonicalize_iface(raw_name.trim());
+        if iface_name.is_empty() {
+            continue;
+        }
+        for child_id in tree.arena[top_id].children.iter() {
+            let child = tree.arena[child_id].text.trim();
+            let net_type = match child {
+                "ip ospf network point-to-point" => Some(OspfNetworkType::PointToPoint),
+                "ip ospf network broadcast" => Some(OspfNetworkType::Broadcast),
+                "ip ospf network loopback" => Some(OspfNetworkType::Loopback),
+                _ => None,
+            };
+            let Some(nt) = net_type else {
+                continue;
+            };
+            let iface_vrf = model
+                .interfaces
+                .get(&iface_name)
+                .and_then(|i| i.vrf.as_deref())
+                .unwrap_or(DEFAULT_VRF)
+                .to_string();
+            let proc_key = model
+                .ospf_processes
+                .iter()
+                .find(|p| p.vrf == iface_vrf)
+                .map(|p| ospf_advanced_key(&p.vrf, &p.process_id));
+            if let Some(key) = proc_key {
+                model
+                    .ospf_advanced
+                    .entry(key)
+                    .or_default()
+                    .ospf_network_type
+                    .insert(iface_name.clone(), nt);
+                consumed.mark(child_id);
+            }
+        }
+    }
+}
+
+/// Emits advanced OSPF child lines (area types, `default-information originate`,
+/// `max-metric router-lsa`, and redistribution policies) under `ospf_id`.
+///
+/// # Errors
+///
+/// Propagates tree construction errors as [`RenderError`].
+pub fn emit_ios_eos_ospf_advanced_children(
+    tree: &mut Tree,
+    ospf_id: NodeId,
+    proc: &OspfProcess,
+    model: &NeutralConfig,
+    check_idempotency: bool,
+) -> Result<(), RenderError> {
+    let key = ospf_advanced_key(&proc.vrf, &proc.process_id);
+    let adv = model.ospf_advanced.get(&key);
+
+    emit_ios_eos_ospf_area_lines(tree, ospf_id, proc, adv, check_idempotency)?;
+
+    if let Some(a) = adv {
+        if let Some(def) = &a.default_information_originate {
+            let mut line = String::from("default-information originate");
+            if def.always {
+                line.push_str(" always");
+            }
+            if let Some(m) = def.metric {
+                let _ = write!(line, " metric {m}");
+            }
+            if def.metric_type == OspfExternalMetricType::E1 {
+                line.push_str(" metric-type 1");
+            }
+            if let Some(rm) = &def.route_map {
+                let _ = write!(line, " route-map {rm}");
+            }
+            tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
+        }
+        if a.max_metric_router_lsa {
+            tree.add_child(
+                ospf_id,
+                "max-metric router-lsa",
+                check_idempotency,
+                check_idempotency,
+            )?;
+        }
+    }
+
+    emit_redistribute_line(
+        tree,
+        ospf_id,
+        "connected",
+        proc.redistribute_connected,
+        adv.and_then(|a| {
+            a.redistribute_policies
+                .get(&OspfRedistributeSource::Connected)
+        }),
+        check_idempotency,
+    )?;
+    emit_redistribute_line(
+        tree,
+        ospf_id,
+        "static",
+        proc.redistribute_static,
+        adv.and_then(|a| a.redistribute_policies.get(&OspfRedistributeSource::Static)),
+        check_idempotency,
+    )?;
+    if let Some(bgp_pol) =
+        adv.and_then(|a| a.redistribute_policies.get(&OspfRedistributeSource::Bgp))
+        && bgp_pol.enabled
+    {
+        emit_redistribute_line(tree, ospf_id, "bgp", true, Some(bgp_pol), check_idempotency)?;
+    }
+
+    Ok(())
+}
+
+fn emit_ios_eos_ospf_area_lines(
+    tree: &mut Tree,
+    ospf_id: NodeId,
+    proc: &OspfProcess,
+    adv: Option<&OspfAdvancedConfig>,
+    check_idempotency: bool,
+) -> Result<(), RenderError> {
+    let mut area_ids: std::collections::BTreeSet<u32> = proc.areas.keys().copied().collect();
+    if let Some(a) = adv {
+        area_ids.extend(a.area_types.keys().copied());
+    }
+    for area_id in area_ids {
+        let ty = adv.map_or_else(
+            || {
+                proc.areas.get(&area_id).map_or(OspfAreaType::Normal, |a| {
+                    if a.stub {
+                        OspfAreaType::Stub
+                    } else if a.nssa {
+                        OspfAreaType::Nssa
+                    } else {
+                        OspfAreaType::Normal
+                    }
+                })
+            },
+            |a| a.effective_area_type(area_id, proc.areas.get(&area_id)),
+        );
+        match ty {
+            OspfAreaType::Normal => {}
+            OspfAreaType::Stub => {
+                tree.add_child(
+                    ospf_id,
+                    &format!("area {area_id} stub"),
+                    check_idempotency,
+                    check_idempotency,
+                )?;
+            }
+            OspfAreaType::TotallyStubby => {
+                tree.add_child(
+                    ospf_id,
+                    &format!("area {area_id} stub no-summary"),
+                    check_idempotency,
+                    check_idempotency,
+                )?;
+            }
+            OspfAreaType::Nssa | OspfAreaType::TotallyNssa => {
+                let mut line = format!("area {area_id} nssa");
+                if adv.is_some_and(|a| a.nssa_no_redistribution.contains(&area_id)) {
+                    line.push_str(" no-redistribution");
+                }
+                if ty == OspfAreaType::TotallyNssa {
+                    line.push_str(" no-summary");
+                }
+                if adv.is_some_and(|a| a.nssa_default_originate.contains(&area_id)) {
+                    line.push_str(" default-information-originate");
+                }
+                tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_redistribute_line(
+    tree: &mut Tree,
+    ospf_id: NodeId,
+    source_name: &str,
+    enabled: bool,
+    policy: Option<&OspfRedistributePolicy>,
+    check_idempotency: bool,
+) -> Result<(), RenderError> {
+    if !enabled && !policy.is_some_and(|p| p.enabled) {
+        return Ok(());
+    }
+    let mut line = format!("redistribute {source_name}");
+    if let Some(pol) = policy {
+        if let Some(m) = pol.metric {
+            let _ = write!(line, " metric {m}");
+        }
+        if pol.metric_type == OspfExternalMetricType::E1 {
+            line.push_str(" metric-type 1");
+        }
+        if let Some(rm) = &pol.route_map {
+            let _ = write!(line, " route-map {rm}");
+        }
+    }
+    tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
+    Ok(())
+}
+
+/// Emits `ip ospf network <type>` on an IOS/EOS interface stanza if configured.
+///
+/// # Errors
+///
+/// Propagates tree construction errors as [`RenderError`].
+pub fn emit_ios_eos_interface_ospf_network_type(
+    tree: &mut Tree,
+    iface_id: NodeId,
+    iface_name: &str,
+    iface_vrf: &str,
+    model: &NeutralConfig,
+    check_idempotency: bool,
+) -> Result<(), RenderError> {
+    for ospf in &model.ospf_processes {
+        if ospf.vrf != iface_vrf {
+            continue;
+        }
+        let key = ospf_advanced_key(&ospf.vrf, &ospf.process_id);
+        if let Some(nt) = model
+            .ospf_advanced
+            .get(&key)
+            .and_then(|a| a.ospf_network_type.get(iface_name))
+        {
+            let suffix = match nt {
+                OspfNetworkType::PointToPoint => "point-to-point",
+                OspfNetworkType::Broadcast => "broadcast",
+                OspfNetworkType::Loopback => "loopback",
+            };
+            tree.add_child(
+                iface_id,
+                &format!("ip ospf network {suffix}"),
+                check_idempotency,
+                check_idempotency,
+            )?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// VRF Route-Target & Route-Map leaking codecs (IOS / EOS / XR)
+// ---------------------------------------------------------------------------
+
+/// Lowers IOS VRF `import map`, `export map`, and `address-family ipv4` route-target
+/// sub-stanzas into `model.vrfs` and `model.vrf_leak_configs`.
+pub fn lower_ios_vrf_leak_children(
+    tree: &Tree,
+    vrf_id: NodeId,
+    vrf_name: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let children: Vec<NodeId> = tree.arena[vrf_id].children.iter().collect();
+    for child_id in children {
+        let child_text = tree.arena[child_id].text.trim();
+        if lower_vrf_leak_leaf(child_text, vrf_name, model) {
+            consumed.mark(child_id);
+        } else if child_text == "address-family ipv4" || child_text == "address-family ipv4 unicast"
+        {
+            for af_child_id in tree.arena[child_id].children.iter() {
+                let af_text = tree.arena[af_child_id].text.trim();
+                if lower_vrf_leak_leaf(af_text, vrf_name, model) {
+                    consumed.mark(af_child_id);
+                }
+            }
+        }
+    }
+}
+
+fn lower_vrf_leak_leaf(text: &str, vrf_name: &str, model: &mut NeutralConfig) -> bool {
+    if let Some(rt) = text.strip_prefix("route-target import ") {
+        let trimmed = rt.trim().to_string();
+        ensure_vrf(model, vrf_name)
+            .import_route_targets
+            .insert(trimmed);
+        return true;
+    }
+    if let Some(rt) = text.strip_prefix("route-target export ") {
+        let trimmed = rt.trim().to_string();
+        ensure_vrf(model, vrf_name)
+            .export_route_targets
+            .insert(trimmed);
+        return true;
+    }
+    if let Some(rt) = text.strip_prefix("route-target both ") {
+        let trimmed = rt.trim().to_string();
+        let vrf = ensure_vrf(model, vrf_name);
+        vrf.import_route_targets.insert(trimmed.clone());
+        vrf.export_route_targets.insert(trimmed);
+        return true;
+    }
+    if let Some(rm) = text.strip_prefix("import map ") {
+        let rm_name = rm.trim().to_string();
+        ensure_vrf_leak(model, vrf_name).import_route_map = Some(rm_name.clone());
+        record_route_policy_ref(model, &rm_name, format!("vrf {vrf_name} import map"), text);
+        return true;
+    }
+    if let Some(rm) = text.strip_prefix("export map ") {
+        let rm_name = rm.trim().to_string();
+        ensure_vrf_leak(model, vrf_name).export_route_map = Some(rm_name.clone());
+        record_route_policy_ref(model, &rm_name, format!("vrf {vrf_name} export map"), text);
+        return true;
+    }
+    false
+}
+
+/// Emits IOS `import map` / `export map` under a `vrf definition` stanza.
+///
+/// # Errors
+///
+/// Propagates tree construction errors as [`RenderError`].
+pub fn emit_ios_vrf_leak_children(
+    tree: &mut Tree,
+    vrf_id: NodeId,
+    vrf_name: &str,
+    model: &NeutralConfig,
+) -> Result<(), RenderError> {
+    if let Some(leak) = model.vrf_leak_configs.get(vrf_name) {
+        if let Some(rm) = &leak.import_route_map {
+            tree.add_child(vrf_id, &format!("import map {rm}"), true, true)?;
+        }
+        if let Some(rm) = &leak.export_route_map {
+            tree.add_child(vrf_id, &format!("export map {rm}"), true, true)?;
+        }
+    }
+    Ok(())
+}
+
+/// Lowers EOS VRF `route-target import|export|both` lines from `router bgp <asn> -> vrf <name>`.
+pub fn lower_eos_bgp_vrf_route_targets(
+    tree: &Tree,
+    vrf_node_id: NodeId,
+    vrf_name: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for cid in tree.arena[vrf_node_id].children.iter() {
+        let text = tree.arena[cid].text.trim();
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        match tokens.as_slice() {
+            ["route-target", "import", rt] | ["route-target", "import", "ipv4" | "evpn", rt] => {
+                ensure_vrf(model, vrf_name)
+                    .import_route_targets
+                    .insert((*rt).to_string());
+                ensure_vrf_leak(model, vrf_name)
+                    .import_route_targets
+                    .insert((*rt).to_string());
+                consumed.mark(cid);
+            }
+            ["route-target", "export", rt] | ["route-target", "export", "ipv4" | "evpn", rt] => {
+                ensure_vrf(model, vrf_name)
+                    .export_route_targets
+                    .insert((*rt).to_string());
+                ensure_vrf_leak(model, vrf_name)
+                    .export_route_targets
+                    .insert((*rt).to_string());
+                consumed.mark(cid);
+            }
+            ["route-target", "both", rt] | ["route-target", "both", "ipv4" | "evpn", rt] => {
+                let vrf = ensure_vrf(model, vrf_name);
+                vrf.import_route_targets.insert((*rt).to_string());
+                vrf.export_route_targets.insert((*rt).to_string());
+                let leak = ensure_vrf_leak(model, vrf_name);
+                leak.import_route_targets.insert((*rt).to_string());
+                leak.export_route_targets.insert((*rt).to_string());
+                consumed.mark(cid);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Lowers Cisco IOS-XR `vrf <name> -> address-family ipv4 unicast` route-target and
+/// route-policy leaking directives.
+pub fn lower_xr_vrf_leak_children(
+    tree: &Tree,
+    vrf_id: NodeId,
+    vrf_name: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for child_id in tree.arena[vrf_id].children.iter() {
+        let text = tree.arena[child_id].text.trim();
+        if text != "address-family ipv4 unicast" && text != "address-family ipv4" {
+            continue;
+        }
+        let mut all_ok = true;
+        for af_id in tree.arena[child_id].children.iter() {
+            let af_text = tree.arena[af_id].text.trim();
+            if af_text == "import route-target" {
+                for rt_id in tree.arena[af_id].children.iter() {
+                    let rt = tree.arena[rt_id].text.trim().to_string();
+                    if !rt.is_empty() {
+                        ensure_vrf(model, vrf_name)
+                            .import_route_targets
+                            .insert(rt.clone());
+                        ensure_vrf_leak(model, vrf_name)
+                            .import_route_targets
+                            .insert(rt);
+                        consumed.mark(rt_id);
+                    }
+                }
+                consumed.mark(af_id);
+            } else if af_text == "export route-target" {
+                for rt_id in tree.arena[af_id].children.iter() {
+                    let rt = tree.arena[rt_id].text.trim().to_string();
+                    if !rt.is_empty() {
+                        ensure_vrf(model, vrf_name)
+                            .export_route_targets
+                            .insert(rt.clone());
+                        ensure_vrf_leak(model, vrf_name)
+                            .export_route_targets
+                            .insert(rt);
+                        consumed.mark(rt_id);
+                    }
+                }
+                consumed.mark(af_id);
+            } else if let Some(rt) = af_text.strip_prefix("import route-target ") {
+                let trimmed = rt.trim().to_string();
+                ensure_vrf(model, vrf_name)
+                    .import_route_targets
+                    .insert(trimmed.clone());
+                ensure_vrf_leak(model, vrf_name)
+                    .import_route_targets
+                    .insert(trimmed);
+                consumed.mark(af_id);
+            } else if let Some(rt) = af_text.strip_prefix("export route-target ") {
+                let trimmed = rt.trim().to_string();
+                ensure_vrf(model, vrf_name)
+                    .export_route_targets
+                    .insert(trimmed.clone());
+                ensure_vrf_leak(model, vrf_name)
+                    .export_route_targets
+                    .insert(trimmed);
+                consumed.mark(af_id);
+            } else if let Some(pol) = af_text.strip_prefix("import route-policy ") {
+                let pol_name = pol.trim().to_string();
+                ensure_vrf_leak(model, vrf_name).import_route_map = Some(pol_name.clone());
+                record_route_policy_ref(
+                    model,
+                    &pol_name,
+                    format!("vrf {vrf_name} import route-policy"),
+                    af_text,
+                );
+                consumed.mark(af_id);
+            } else if let Some(pol) = af_text.strip_prefix("export route-policy ") {
+                let pol_name = pol.trim().to_string();
+                ensure_vrf_leak(model, vrf_name).export_route_map = Some(pol_name.clone());
+                record_route_policy_ref(
+                    model,
+                    &pol_name,
+                    format!("vrf {vrf_name} export route-policy"),
+                    af_text,
+                );
+                consumed.mark(af_id);
+            } else {
+                all_ok = false;
+            }
+        }
+        if all_ok {
+            consumed.mark(child_id);
+        }
+    }
+}
+
+/// Emits Cisco IOS-XR `address-family ipv4 unicast` route-target and route-policy blocks.
+///
+/// # Errors
+///
+/// Propagates tree construction errors as [`RenderError`].
+pub fn emit_xr_vrf_leak_children(
+    tree: &mut Tree,
+    vrf_id: NodeId,
+    vrf: &NeutralVrf,
+    model: &NeutralConfig,
+) -> Result<(), RenderError> {
+    let leak = model.vrf_leak_configs.get(&vrf.name);
+    let has_rts = !vrf.import_route_targets.is_empty() || !vrf.export_route_targets.is_empty();
+    let has_pols =
+        leak.is_some_and(|l| l.import_route_map.is_some() || l.export_route_map.is_some());
+    if !has_rts && !has_pols {
+        return Ok(());
+    }
+    let af_id = tree.add_child(vrf_id, "address-family ipv4 unicast", false, false)?;
+    if !vrf.import_route_targets.is_empty() {
+        let imp_id = tree.add_child(af_id, "import route-target", false, false)?;
+        for rt in &vrf.import_route_targets {
+            tree.add_child(imp_id, rt, false, false)?;
+        }
+    }
+    if !vrf.export_route_targets.is_empty() {
+        let exp_id = tree.add_child(af_id, "export route-target", false, false)?;
+        for rt in &vrf.export_route_targets {
+            tree.add_child(exp_id, rt, false, false)?;
+        }
+    }
+    if let Some(l) = leak {
+        if let Some(pol) = &l.import_route_map {
+            tree.add_child(af_id, &format!("import route-policy {pol}"), false, false)?;
+        }
+        if let Some(pol) = &l.export_route_map {
+            tree.add_child(af_id, &format!("export route-policy {pol}"), false, false)?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Junos OSPF advanced, `routing-options rib-groups`, and `vrf-target`
+// ---------------------------------------------------------------------------
+
+/// Lowers advanced Junos `set protocols ospf ...` tokens.
+pub fn lower_junos_ospf_advanced_tokens(
+    rest: &[&str],
+    proc: &mut OspfProcess,
+    model: &mut NeutralConfig,
+) -> bool {
+    match rest {
+        ["area", area_s, "stub", "no-summaries"] => {
+            let Some(area) = parse_ospf_area(area_s) else {
+                return false;
+            };
+            proc.areas
+                .entry(area)
+                .or_insert(OspfArea {
+                    id: area,
+                    stub: false,
+                    nssa: false,
+                })
+                .stub = true;
+            ensure_ospf_advanced(model, proc)
+                .area_types
+                .insert(area, OspfAreaType::TotallyStubby);
+            true
+        }
+        ["area", area_s, "nssa", "no-summaries"] => {
+            let Some(area) = parse_ospf_area(area_s) else {
+                return false;
+            };
+            proc.areas
+                .entry(area)
+                .or_insert(OspfArea {
+                    id: area,
+                    stub: false,
+                    nssa: false,
+                })
+                .nssa = true;
+            ensure_ospf_advanced(model, proc)
+                .area_types
+                .insert(area, OspfAreaType::TotallyNssa);
+            true
+        }
+        ["area", area_s, "nssa", "default-lsa", ..] => {
+            let Some(area) = parse_ospf_area(area_s) else {
+                return false;
+            };
+            proc.areas
+                .entry(area)
+                .or_insert(OspfArea {
+                    id: area,
+                    stub: false,
+                    nssa: false,
+                })
+                .nssa = true;
+            let adv = ensure_ospf_advanced(model, proc);
+            adv.area_types.entry(area).or_insert(OspfAreaType::Nssa);
+            adv.nssa_default_originate.insert(area);
+            true
+        }
+        ["area", area_s, "interface", iface, "interface-type", ty] => {
+            let Some(area) = parse_ospf_area(area_s) else {
+                return false;
+            };
+            let nt = match *ty {
+                "p2p" | "point-to-point" => OspfNetworkType::PointToPoint,
+                "broadcast" => OspfNetworkType::Broadcast,
+                _ => return false,
+            };
+            proc.interface_areas.insert((*iface).to_string(), area);
+            proc.areas.entry(area).or_insert(OspfArea {
+                id: area,
+                stub: false,
+                nssa: false,
+            });
+            ensure_ospf_advanced(model, proc)
+                .ospf_network_type
+                .insert((*iface).to_string(), nt);
+            true
+        }
+        ["overload"] => {
+            ensure_ospf_advanced(model, proc).max_metric_router_lsa = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Lowers Junos `set routing-options rib-groups ...` and `interface-routes rib-group ...` tokens.
+pub fn lower_junos_rib_group_tokens(
+    rest: &[&str],
+    line_text: &str,
+    model: &mut NeutralConfig,
+) -> bool {
+    match rest {
+        ["rib-groups", name, "export-rib", rib] => {
+            let rg = model
+                .rib_groups
+                .entry((*name).to_string())
+                .or_insert_with(|| RibGroup {
+                    name: (*name).to_string(),
+                    ..RibGroup::default()
+                });
+            rg.export_rib = Some((*rib).to_string());
+            true
+        }
+        ["rib-groups", name, "import-rib", ribs @ ..] if !ribs.is_empty() => {
+            let rg = model
+                .rib_groups
+                .entry((*name).to_string())
+                .or_insert_with(|| RibGroup {
+                    name: (*name).to_string(),
+                    ..RibGroup::default()
+                });
+            for &tok in ribs {
+                let cleaned = tok.trim_matches(|c| c == '[' || c == ']');
+                if !cleaned.is_empty() && !rg.import_ribs.iter().any(|r| r == cleaned) {
+                    rg.import_ribs.push(cleaned.to_string());
+                }
+            }
+            true
+        }
+        ["rib-groups", name, "import-policy", pol] => {
+            let rg = model
+                .rib_groups
+                .entry((*name).to_string())
+                .or_insert_with(|| RibGroup {
+                    name: (*name).to_string(),
+                    ..RibGroup::default()
+                });
+            rg.import_policy = Some((*pol).to_string());
+            record_route_policy_ref(
+                model,
+                pol,
+                format!("routing-options rib-groups {name} import-policy"),
+                line_text,
+            );
+            true
+        }
+        ["interface-routes", "rib-group", "inet" | "inet6", _name] => true,
+        _ => false,
+    }
+}
+
+/// Lowers Junos `set routing-instances <vrf> vrf-target ...` tokens.
+pub fn lower_junos_vrf_target_tokens(
+    vrf_name: &str,
+    rest: &[&str],
+    model: &mut NeutralConfig,
+) -> bool {
+    let strip_target = |raw: &str| raw.strip_prefix("target:").unwrap_or(raw).to_string();
+    match rest {
+        ["vrf-target", rt] => {
+            let clean = strip_target(rt);
+            let vrf = ensure_vrf(model, vrf_name);
+            vrf.import_route_targets.insert(clean.clone());
+            vrf.export_route_targets.insert(clean.clone());
+            let leak = ensure_vrf_leak(model, vrf_name);
+            leak.import_route_targets.insert(clean.clone());
+            leak.export_route_targets.insert(clean);
+            true
+        }
+        ["vrf-target", "import", rt] => {
+            let clean = strip_target(rt);
+            ensure_vrf(model, vrf_name)
+                .import_route_targets
+                .insert(clean.clone());
+            ensure_vrf_leak(model, vrf_name)
+                .import_route_targets
+                .insert(clean);
+            true
+        }
+        ["vrf-target", "export", rt] => {
+            let clean = strip_target(rt);
+            ensure_vrf(model, vrf_name)
+                .export_route_targets
+                .insert(clean.clone());
+            ensure_vrf_leak(model, vrf_name)
+                .export_route_targets
+                .insert(clean);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Emits Junos `set routing-options rib-groups ...` lines.
+///
+/// # Errors
+///
+/// Propagates tree construction errors as [`RenderError`].
+pub fn emit_junos_rib_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for rg in model.rib_groups.values() {
+        if let Some(exp) = &rg.export_rib {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set routing-options rib-groups {} export-rib {exp}",
+                    rg.name
+                ),
+                false,
+                false,
+            )?;
+        }
+        for imp in &rg.import_ribs {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set routing-options rib-groups {} import-rib {imp}",
+                    rg.name
+                ),
+                false,
+                false,
+            )?;
+        }
+        if let Some(pol) = &rg.import_policy {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set routing-options rib-groups {} import-policy {pol}",
+                    rg.name
+                ),
+                false,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Emits advanced Junos `set protocols ospf ...` lines for `proc`.
+///
+/// # Errors
+///
+/// Propagates tree construction errors as [`RenderError`].
+pub fn emit_junos_ospf_advanced(
+    tree: &mut Tree,
+    proc: &OspfProcess,
+    model: &NeutralConfig,
+) -> Result<(), RenderError> {
+    let key = ospf_advanced_key(&proc.vrf, &proc.process_id);
+    let Some(adv) = model.ospf_advanced.get(&key) else {
+        return Ok(());
+    };
+    for (&area_id, &ty) in &adv.area_types {
+        let dotted = hier_config_ir::format_ospf_area_dotted(area_id);
+        match ty {
+            OspfAreaType::TotallyStubby => {
+                tree.add_child(
+                    tree.root,
+                    &format!("set protocols ospf area {dotted} stub no-summaries"),
+                    false,
+                    false,
+                )?;
+            }
+            OspfAreaType::TotallyNssa => {
+                tree.add_child(
+                    tree.root,
+                    &format!("set protocols ospf area {dotted} nssa no-summaries"),
+                    false,
+                    false,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    for (iface, &nt) in &adv.ospf_network_type {
+        if let Some(&area_id) = proc.interface_areas.get(iface) {
+            let dotted = hier_config_ir::format_ospf_area_dotted(area_id);
+            let ty_s = match nt {
+                OspfNetworkType::PointToPoint => "p2p",
+                OspfNetworkType::Broadcast => "broadcast",
+                OspfNetworkType::Loopback => continue,
+            };
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set protocols ospf area {dotted} interface {iface} interface-type {ty_s}"
+                ),
+                false,
+                false,
+            )?;
+        }
+    }
+    if adv.max_metric_router_lsa {
+        tree.add_child(tree.root, "set protocols ospf overload", false, false)?;
+    }
+    Ok(())
+}

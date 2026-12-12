@@ -53,6 +53,10 @@ pub enum RouteProtocol {
     Ospf,
     /// OSPF inter-area summary route.
     OspfInterArea,
+    /// OSPF Type-1 external route (cumulative internal + external cost).
+    OspfE1,
+    /// OSPF Type-2 external route (external metric + forwarder cost tie-breaker).
+    OspfE2,
     /// IS-IS Level 1 (intra-area) route.
     IsisL1,
     /// IS-IS Level 2 (inter-area backbone) route.
@@ -642,8 +646,12 @@ fn rank_routes(vrf: &str, candidates: &[RibRoute]) -> VrfRib {
             continue;
         };
         routes.retain(|r| r.admin_distance == best_ad);
-        if routes.iter().any(|r| r.protocol == RouteProtocol::Ospf) {
-            routes.retain(|r| r.protocol != RouteProtocol::OspfInterArea);
+        if let Some(best_ospf_rank) = routes
+            .iter()
+            .filter_map(|r| ospf_protocol_rank(r.protocol))
+            .min()
+        {
+            routes.retain(|r| ospf_protocol_rank(r.protocol).is_none_or(|rk| rk == best_ospf_rank));
         }
         if routes.iter().any(|r| r.protocol == RouteProtocol::IsisL1) {
             routes.retain(|r| r.protocol != RouteProtocol::IsisL2);
@@ -660,6 +668,16 @@ fn rank_routes(vrf: &str, candidates: &[RibRoute]) -> VrfRib {
     VrfRib {
         vrf: vrf.to_string(),
         routes: winning,
+    }
+}
+
+const fn ospf_protocol_rank(protocol: RouteProtocol) -> Option<u8> {
+    match protocol {
+        RouteProtocol::Ospf => Some(0),
+        RouteProtocol::OspfInterArea => Some(1),
+        RouteProtocol::OspfE1 => Some(2),
+        RouteProtocol::OspfE2 => Some(3),
+        _ => None,
     }
 }
 

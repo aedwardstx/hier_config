@@ -117,7 +117,7 @@ impl PlatformCodec for JuniperJunosCodec {
         emit_global_static_routes(&mut tree, &model.static_routes)?;
         emit_routing_instances(&mut tree, model)?;
         emit_policy_options(&mut tree, model)?;
-        emit_protocols_ospf(&mut tree, &model.ospf_processes)?;
+        emit_protocols_ospf(&mut tree, &model.ospf_processes, model)?;
         emit_protocols_isis(&mut tree, model)?;
         emit_protocols_bgp(&mut tree, &model.bgp_processes)?;
         emit_ipv4_filters(&mut tree, &model.ipv4_acls)?;
@@ -354,7 +354,8 @@ fn lower_set_tokens(
         }
         ["vlans", vlan_name, "vlan-id", vid_str] => lower_vlan_tokens(vlan_name, vid_str, model),
         ["routing-options", rest @ ..] => {
-            lower_routing_options_tokens(DEFAULT_VRF, rest, line_text, node_id, state)
+            crate::ospf_vrf_codecs::lower_junos_rib_group_tokens(rest, line_text, model)
+                || lower_routing_options_tokens(DEFAULT_VRF, rest, line_text, node_id, state)
         }
         ["routing-instances", vrf, rest @ ..] => {
             lower_routing_instance_tokens(vrf, rest, line_text, node_id, model, state)
@@ -362,7 +363,7 @@ fn lower_set_tokens(
         ["policy-options", rest @ ..] => {
             lower_policy_options_tokens(rest, line_text, node_id, model, state)
         }
-        ["protocols", "ospf", rest @ ..] => lower_ospf_tokens(rest, state),
+        ["protocols", "ospf", rest @ ..] => lower_ospf_tokens(rest, model, state),
         ["protocols", "isis", rest @ ..] => lower_isis_tokens(rest, state),
         ["protocols", "bgp", rest @ ..] => lower_bgp_tokens(rest, line_text, model, state),
         [
@@ -689,6 +690,9 @@ fn lower_routing_instance_tokens(
         ["routing-options", ro_rest @ ..] => {
             ensure_vrf(model, vrf_name);
             lower_routing_options_tokens(vrf_name, ro_rest, line_text, node_id, state)
+        }
+        ["vrf-target", ..] => {
+            crate::ospf_vrf_codecs::lower_junos_vrf_target_tokens(vrf_name, rest, model)
         }
         _ => false,
     }
@@ -1899,10 +1903,17 @@ fn lower_policy_statement_term(
     }
 }
 
-fn lower_ospf_tokens(rest: &[&str], state: &mut JunosLowerState) -> bool {
+fn lower_ospf_tokens(
+    rest: &[&str],
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) -> bool {
     let ospf = state
         .ospf
         .get_or_insert_with(|| OspfProcess::new("default"));
+    if crate::ospf_vrf_codecs::lower_junos_ospf_advanced_tokens(rest, ospf, model) {
+        return true;
+    }
     match rest {
         ["area", area_s, "interface", iface] => {
             let Some(area) = parse_ospf_area(area_s) else {
@@ -2271,6 +2282,7 @@ fn emit_routing_options_globals(tree: &mut Tree, model: &NeutralConfig) -> Resul
             false,
         )?;
     }
+    crate::ospf_vrf_codecs::emit_junos_rib_groups(tree, model)?;
     Ok(())
 }
 
@@ -2420,7 +2432,11 @@ fn emit_policy_statement_term(
     Ok(())
 }
 
-fn emit_protocols_ospf(tree: &mut Tree, procs: &[OspfProcess]) -> Result<(), RenderError> {
+fn emit_protocols_ospf(
+    tree: &mut Tree,
+    procs: &[OspfProcess],
+    model: &NeutralConfig,
+) -> Result<(), RenderError> {
     for proc in procs {
         if proc.vrf != DEFAULT_VRF {
             continue;
@@ -2459,6 +2475,7 @@ fn emit_protocols_ospf(tree: &mut Tree, procs: &[OspfProcess]) -> Result<(), Ren
                 )?;
             }
         }
+        crate::ospf_vrf_codecs::emit_junos_ospf_advanced(tree, proc, model)?;
     }
     Ok(())
 }

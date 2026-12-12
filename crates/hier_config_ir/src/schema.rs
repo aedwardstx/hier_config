@@ -8,6 +8,7 @@ use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange,
 use crate::residual::ResidualConfig;
 use crate::routing::{AsPathAccessList, BgpProcess, CommunityList, OspfProcess};
 use crate::secret::{SecretValue, serialize_with_secrets};
+use crate::vrf_leak::{OspfAdvancedConfig, RibGroup, VrfLeakConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -511,6 +512,15 @@ pub struct NeutralConfig {
     /// Configured OSPF routing processes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ospf_processes: Vec<OspfProcess>,
+    /// Advanced OSPF process settings keyed by `ospf_advanced_key(vrf, process_id)`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ospf_advanced: BTreeMap<String, OspfAdvancedConfig>,
+    /// Per-VRF route leaking policies keyed by canonical VRF name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vrf_leak_configs: BTreeMap<String, VrfLeakConfig>,
+    /// Junos `routing-options rib-groups` definitions keyed by rib-group name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rib_groups: BTreeMap<String, RibGroup>,
     /// Configured IS-IS routing processes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub isis_processes: Vec<IsisProcess>,

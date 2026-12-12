@@ -17,6 +17,7 @@ pub mod residual;
 pub mod routing;
 pub mod schema;
 pub mod secret;
+pub mod vrf_leak;
 
 pub use codec::{
     LowerError, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec, RenderError, RenderMode, RenderOutput,
@@ -49,4 +50,10 @@ pub use schema::{
 };
 pub use secret::{
     REDACTION_PLACEHOLDER, SecretValue, redact_lineage, redact_secret_line, serialize_with_secrets,
+};
+pub use vrf_leak::{
+    CrossVrfRouteProvenance, OspfAdvancedConfig, OspfAreaType, OspfDefaultOriginate,
+    OspfExternalMetricType, OspfNetworkType, OspfRedistributePolicy, OspfRedistributeSource,
+    RibGroup, VrfLeakConfig, VrfLeakMechanism, is_loopback_interface_name, junos_rib_name_to_vrf,
+    ospf_advanced_key, vrf_to_junos_rib_name,
 };

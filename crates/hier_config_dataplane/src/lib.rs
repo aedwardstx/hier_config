@@ -28,9 +28,11 @@ pub mod evpn;
 pub mod fib;
 pub mod header_space;
 pub mod isis;
+pub mod ospf_advanced;
 pub mod rib;
 pub mod symbolic;
 pub mod traceroute;
+pub mod vrf_leak;
 
 pub use acl::{
     CompiledAcl, FilterResult, ShadowedLine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds,
@@ -50,6 +52,9 @@ pub use header_space::{
 pub use isis::{
     IsisAdjacency, IsisInterfaceBinding, compute_isis_adjacencies, resolve_isis_interface_binding,
 };
+pub use ospf_advanced::{
+    OSPF_DEFAULT_ORIGINATE_METRIC, OSPF_DEFAULT_REDISTRIBUTE_METRIC, OSPF_MAX_METRIC_COST,
+};
 pub use rib::{
     CONNECTED_ADMIN_DISTANCE, DEFAULT_STATIC_ADMIN_DISTANCE, EBGP_ADMIN_DISTANCE,
     EVPN_ADMIN_DISTANCE, IBGP_ADMIN_DISTANCE, ISIS_ADMIN_DISTANCE, MAX_RECURSION_DEPTH,
@@ -63,6 +68,7 @@ pub use traceroute::{
     FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation, Trace, TraceHop, TraceHopStep,
     TracerouteEngine,
 };
+pub use vrf_leak::has_vrf_leaking;
 
 /// Compiled multi-device dataplane synthesized from a [`NetworkSnapshot`].
 ///
@@ -77,6 +83,7 @@ pub struct Dataplane {
     bgp_loc_ribs: BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>,
     isis_adjacencies: Vec<IsisAdjacency>,
     evpn_ribs: EvpnTables,
+    vrf_leaks: BTreeMap<String, Vec<hier_config_ir::CrossVrfRouteProvenance>>,
     fibs: BTreeMap<String, BTreeMap<String, VrfFib>>,
     report: DataplaneReport,
 }
@@ -119,6 +126,7 @@ impl Dataplane {
             bgp_loc_ribs: cp.bgp_loc_ribs,
             isis_adjacencies: cp.isis_adjacencies,
             evpn_ribs: cp.evpn_ribs,
+            vrf_leaks: cp.vrf_leaks,
             fibs,
             report: cp.report,
         }
@@ -151,6 +159,18 @@ impl Dataplane {
     /// Returns the converged [`EvpnRib`] for `node`, if present.
     pub fn evpn_rib(&self, node: &str) -> Option<&EvpnRib> {
         self.evpn_ribs.get(node)
+    }
+
+    /// Returns all cross-VRF leaked route provenance records per device.
+    pub const fn vrf_leaks(
+        &self,
+    ) -> &BTreeMap<String, Vec<hier_config_ir::CrossVrfRouteProvenance>> {
+        &self.vrf_leaks
+    }
+
+    /// Returns the cross-VRF leaked route provenance records for `node`.
+    pub fn vrf_leak_provenance(&self, node: &str) -> &[hier_config_ir::CrossVrfRouteProvenance] {
+        self.vrf_leaks.get(node).map_or(&[], Vec::as_slice)
     }
 
     /// Returns the underlying [`NetworkSnapshot`].

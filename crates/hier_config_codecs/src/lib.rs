@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod evpn_topo_codecs;
+pub mod ospf_vrf_codecs;
 pub mod platforms;
 
 use hier_config_core::{Platform, Tree};

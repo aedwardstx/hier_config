@@ -179,6 +179,12 @@ impl PlatformCodec for CiscoIosCodec {
         }
 
         attach_pending_iface_ospf(&mut model, consumed, pending_ospf_costs, pending_ospf_areas);
+        crate::ospf_vrf_codecs::lower_ios_eos_ospf_interface_network_types(
+            canonical_tree,
+            &mut model,
+            consumed,
+            canonicalize_interface_name,
+        );
 
         model.structure_references.sort_by(|a, b| {
             a.context
@@ -541,6 +547,7 @@ fn lower_vrf(tree: &Tree, vrf_id: NodeId, model: &mut NeutralConfig, consumed: &
             consumed.mark(child_id);
         }
     }
+    crate::ospf_vrf_codecs::lower_ios_vrf_leak_children(tree, vrf_id, name, model, consumed);
 }
 
 fn lower_vlan(
@@ -1675,6 +1682,7 @@ fn emit_vrfs(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> 
         for rt in &vrf.export_route_targets {
             tree.add_child(vrf_id, &format!("route-target export {rt}"), true, true)?;
         }
+        crate::ospf_vrf_codecs::emit_ios_vrf_leak_children(tree, vrf_id, &vrf.name, model)?;
     }
     Ok(())
 }
@@ -1778,6 +1786,14 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
                 tree.add_child(iface_id, &format!("ip ospf cost {cost}"), true, true)?;
             }
         }
+        crate::ospf_vrf_codecs::emit_ios_eos_interface_ospf_network_type(
+            tree,
+            iface_id,
+            &canonical_name,
+            iface.vrf.as_deref().unwrap_or(DEFAULT_VRF),
+            model,
+            true,
+        )?;
 
         emit_interface_isis(tree, iface_id, iface)?;
         emit_vlan_rewrite_line(tree, iface_id, iface, true)?;
@@ -2372,7 +2388,9 @@ fn lower_ospf_process(
 
     for child_id in tree.arena[ospf_id].children.iter() {
         let child = tree.arena[child_id].text.trim();
-        if lower_ospf_child(child, &mut proc) {
+        if crate::ospf_vrf_codecs::lower_ios_eos_ospf_advanced_child(child, &mut proc, model)
+            || lower_ospf_child(child, &mut proc)
+        {
             consumed.mark(child_id);
         }
     }
@@ -3239,20 +3257,9 @@ fn emit_ospf_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
                 true,
             )?;
         }
-        for area in proc.areas.values() {
-            if area.stub {
-                tree.add_child(ospf_id, &format!("area {} stub", area.id), true, true)?;
-            }
-            if area.nssa {
-                tree.add_child(ospf_id, &format!("area {} nssa", area.id), true, true)?;
-            }
-        }
-        if proc.redistribute_connected {
-            tree.add_child(ospf_id, "redistribute connected", true, true)?;
-        }
-        if proc.redistribute_static {
-            tree.add_child(ospf_id, "redistribute static", true, true)?;
-        }
+        crate::ospf_vrf_codecs::emit_ios_eos_ospf_advanced_children(
+            tree, ospf_id, proc, model, true,
+        )?;
     }
     Ok(())
 }

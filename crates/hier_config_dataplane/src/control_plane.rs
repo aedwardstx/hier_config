@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_ir::{
-    BgpNeighbor, BgpProcess, DEFAULT_VRF, IpPrefix, NeutralConfig, RoutePolicyContext,
-    SwitchportMode, evaluate_route_policy_with_acls,
+    BgpNeighbor, BgpProcess, CrossVrfRouteProvenance, DEFAULT_VRF, IpPrefix, NeutralConfig,
+    RoutePolicyContext, SwitchportMode, evaluate_route_policy_with_acls,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
@@ -24,11 +24,12 @@ use crate::isis::{
     IsisAdjacency, IsisTables, append_isis_rib_routes, compute_isis_adjacencies,
     compute_next_isis_tables,
 };
+use crate::ospf_advanced::{OspfTables, append_ospf_rib_routes, compute_next_ospf_tables};
 use crate::rib::{
-    EBGP_ADMIN_DISTANCE, IBGP_ADMIN_DISTANCE, OSPF_ADMIN_DISTANCE, RibNextHop, RibRoute,
-    RouteProtocol, VrfRib, canonical_prefix, compute_device_ribs, compute_device_ribs_with_dynamic,
-    compute_host_ribs,
+    EBGP_ADMIN_DISTANCE, IBGP_ADMIN_DISTANCE, RibNextHop, RibRoute, RouteProtocol, VrfRib,
+    canonical_prefix, compute_device_ribs, compute_device_ribs_with_dynamic, compute_host_ribs,
 };
+use crate::vrf_leak::{compute_device_vrf_leaks, has_vrf_leaking};
 
 /// Default hard upper bound on control-plane message-passing iterations.
 pub const MAX_CONTROL_PLANE_ITERATIONS: usize = 64;
@@ -88,16 +89,6 @@ pub struct BgpRoute {
     pub locally_originated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct OspfRoute {
-    prefix: IpPrefix,
-    area: u32,
-    is_inter_area: bool,
-    cost: u32,
-    next_hop: RibNextHop,
-    locally_originated: bool,
-}
-
 type NodeVrfKey = (String, String);
 
 /// Result of running [`converge_control_plane`].
@@ -106,10 +97,11 @@ pub(crate) struct ControlPlaneOutput {
     pub bgp_loc_ribs: BTreeMap<String, BTreeMap<String, BTreeMap<IpPrefix, BgpRoute>>>,
     pub isis_adjacencies: Vec<IsisAdjacency>,
     pub evpn_ribs: EvpnTables,
+    pub vrf_leaks: BTreeMap<String, Vec<CrossVrfRouteProvenance>>,
     pub report: DataplaneReport,
 }
 
-/// Runs bounded iterative OSPF + BGP + IS-IS + EVPN convergence over `snapshot` and `topology`.
+/// Runs bounded iterative OSPF + BGP + IS-IS + EVPN + VRF-leak convergence over `snapshot` and `topology`.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn converge_control_plane(
     snapshot: &NetworkSnapshot,
@@ -131,6 +123,7 @@ pub(crate) fn converge_control_plane(
             || !d.model.isis_processes.is_empty()
             || !d.model.bgp_processes.is_empty()
             || !d.model.vxlan_vnis.is_empty()
+            || has_vrf_leaking(&d.model)
     });
     if !has_dynamic_routing {
         return ControlPlaneOutput {
@@ -138,6 +131,7 @@ pub(crate) fn converge_control_plane(
             bgp_loc_ribs: BTreeMap::new(),
             isis_adjacencies: Vec::new(),
             evpn_ribs: BTreeMap::new(),
+            vrf_leaks: BTreeMap::new(),
             report: DataplaneReport {
                 converged: true,
                 iterations: 1,
@@ -150,10 +144,11 @@ pub(crate) fn converge_control_plane(
     let direct_l3_pairs = build_direct_l3_pairs(topology);
     let isis_adjacencies = compute_isis_adjacencies(snapshot, topology);
 
-    let mut ospf_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, Vec<OspfRoute>>> = BTreeMap::new();
+    let mut ospf_tables: OspfTables = BTreeMap::new();
     let mut isis_tables: IsisTables = BTreeMap::new();
     let mut bgp_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>> = BTreeMap::new();
     let mut evpn_tables: EvpnTables = BTreeMap::new();
+    let mut vrf_leaks: BTreeMap<String, Vec<CrossVrfRouteProvenance>> = BTreeMap::new();
 
     let mut last_changed_nodes: BTreeSet<String> = BTreeSet::new();
     let mut converged = false;
@@ -184,6 +179,15 @@ pub(crate) fn converge_control_plane(
                 &next_bgp,
             );
             append_evpn_type5_rib_routes(device_name, &next_evpn, &ribs, &mut dynamic_by_vrf);
+            if let Some(current_dev_ribs) = ribs.get(device_name) {
+                let device_leaks =
+                    compute_device_vrf_leaks(&device.model, current_dev_ribs, &mut dynamic_by_vrf);
+                if device_leaks.is_empty() {
+                    vrf_leaks.remove(device_name);
+                } else {
+                    vrf_leaks.insert(device_name.clone(), device_leaks);
+                }
+            }
             let updated_device_ribs =
                 compute_device_ribs_with_dynamic(&device.model, &dynamic_by_vrf);
 
@@ -226,6 +230,7 @@ pub(crate) fn converge_control_plane(
         bgp_loc_ribs,
         isis_adjacencies,
         evpn_ribs: evpn_tables,
+        vrf_leaks,
         report: DataplaneReport {
             converged,
             iterations: iterations_run,
@@ -304,209 +309,6 @@ fn build_direct_l3_pairs(topology: &SynthesizedTopology) -> DirectL3Pairs {
         pairs.insert((edge.vrf.clone(), edge.ip1, edge.ip2));
     }
     pairs
-}
-
-// ---------------------------------------------------------------------------
-// OSPF propagation
-// ---------------------------------------------------------------------------
-
-fn compute_next_ospf_tables(
-    snapshot: &NetworkSnapshot,
-    topology: &SynthesizedTopology,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
-    prev_ospf: &BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, Vec<OspfRoute>>>,
-) -> BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, Vec<OspfRoute>>> {
-    let mut candidates: BTreeMap<NodeVrfKey, Vec<OspfRoute>> = BTreeMap::new();
-    let abr_nodes = seed_local_ospf_routes(snapshot, ribs, &mut candidates);
-    propagate_ospf_across_l3_edges(snapshot, topology, prev_ospf, &abr_nodes, &mut candidates);
-    rank_ospf_candidates(candidates)
-}
-
-fn seed_local_ospf_routes(
-    snapshot: &NetworkSnapshot,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
-    candidates: &mut BTreeMap<NodeVrfKey, Vec<OspfRoute>>,
-) -> BTreeSet<NodeVrfKey> {
-    let mut abr_nodes = BTreeSet::new();
-    for (device_name, device) in snapshot.devices() {
-        for ospf in &device.model.ospf_processes {
-            let key = (device_name.clone(), ospf.vrf.clone());
-            let mut active_areas = BTreeSet::new();
-            let bucket = candidates.entry(key.clone()).or_default();
-
-            for iface in device.model.interfaces.values() {
-                if !iface.enabled || iface.bundle_id.is_some() {
-                    continue;
-                }
-                if iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != ospf.vrf {
-                    continue;
-                }
-                if let Some(area) = ospf.area_for_interface(&iface.name, &iface.ipv4_addresses) {
-                    active_areas.insert(area);
-                    let cost = ospf.cost_for_interface(&iface.name);
-                    for addr in &iface.ipv4_addresses {
-                        bucket.push(OspfRoute {
-                            prefix: IpPrefix::V4(addr.canonical()),
-                            area,
-                            is_inter_area: false,
-                            cost,
-                            next_hop: RibNextHop::Connected {
-                                interface: iface.name.clone(),
-                            },
-                            locally_originated: true,
-                        });
-                    }
-                }
-            }
-
-            if active_areas.contains(&0) && active_areas.len() > 1 {
-                abr_nodes.insert(key);
-            }
-
-            if (ospf.redistribute_connected || ospf.redistribute_static)
-                && let Some(vrf_rib) = ribs.get(device_name).and_then(|m| m.get(&ospf.vrf))
-            {
-                let default_area = if active_areas.contains(&0) {
-                    0
-                } else {
-                    active_areas.iter().next().copied().unwrap_or(0)
-                };
-                for route in vrf_rib.all_routes() {
-                    let include = (ospf.redistribute_connected
-                        && route.protocol == RouteProtocol::Connected)
-                        || (ospf.redistribute_static && route.protocol == RouteProtocol::Static);
-                    if include {
-                        bucket.push(OspfRoute {
-                            prefix: route.prefix,
-                            area: default_area,
-                            is_inter_area: false,
-                            cost: 1,
-                            next_hop: route.next_hop.clone(),
-                            locally_originated: true,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    abr_nodes
-}
-
-fn propagate_ospf_across_l3_edges(
-    snapshot: &NetworkSnapshot,
-    topology: &SynthesizedTopology,
-    prev_ospf: &BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, Vec<OspfRoute>>>,
-    abr_nodes: &BTreeSet<NodeVrfKey>,
-    candidates: &mut BTreeMap<NodeVrfKey, Vec<OspfRoute>>,
-) {
-    for edge in topology.layer3.edges() {
-        let (Some(src_dev), Some(dst_dev)) = (
-            snapshot.devices().get(&edge.node1.node),
-            snapshot.devices().get(&edge.node2.node),
-        ) else {
-            continue;
-        };
-        let Some((src_area, _)) =
-            find_active_ospf_iface(&src_dev.model, &edge.vrf, &edge.node1.interface)
-        else {
-            continue;
-        };
-        let Some((dst_area, dst_cost)) =
-            find_active_ospf_iface(&dst_dev.model, &edge.vrf, &edge.node2.interface)
-        else {
-            continue;
-        };
-        if src_area != dst_area {
-            continue;
-        }
-
-        let src_key = (edge.node1.node.clone(), edge.vrf.clone());
-        let dst_key = (edge.node2.node.clone(), edge.vrf.clone());
-        let src_is_abr = abr_nodes.contains(&src_key);
-        let Some(src_routes) = prev_ospf.get(&src_key) else {
-            continue;
-        };
-
-        let dst_bucket = candidates.entry(dst_key).or_default();
-        for routes in src_routes.values() {
-            for r in routes {
-                let (advertise, is_inter_area) = if r.area == dst_area && !r.is_inter_area {
-                    (true, false)
-                } else if src_is_abr
-                    && ((dst_area == 0 && r.area != 0 && !r.is_inter_area)
-                        || (dst_area != 0 && r.area == 0))
-                {
-                    (true, true)
-                } else {
-                    (false, false)
-                };
-
-                if advertise {
-                    dst_bucket.push(OspfRoute {
-                        prefix: r.prefix,
-                        area: dst_area,
-                        is_inter_area,
-                        cost: r.cost.saturating_add(dst_cost),
-                        next_hop: RibNextHop::InterfaceAndIp {
-                            interface: edge.node2.interface.clone(),
-                            address: edge.ip1,
-                        },
-                        locally_originated: false,
-                    });
-                }
-            }
-        }
-    }
-}
-
-fn rank_ospf_candidates(
-    candidates: BTreeMap<NodeVrfKey, Vec<OspfRoute>>,
-) -> BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, Vec<OspfRoute>>> {
-    let mut next_tables = BTreeMap::new();
-    for (key, list) in candidates {
-        let mut by_prefix: BTreeMap<IpPrefix, Vec<OspfRoute>> = BTreeMap::new();
-        for route in list {
-            by_prefix.entry(route.prefix).or_default().push(route);
-        }
-        let mut ranked = BTreeMap::new();
-        for (prefix, mut group) in by_prefix {
-            if group.iter().any(|r| !r.is_inter_area) {
-                group.retain(|r| !r.is_inter_area);
-            }
-            let Some(min_cost) = group.iter().map(|r| r.cost).min() else {
-                continue;
-            };
-            group.retain(|r| r.cost == min_cost);
-            group.sort();
-            group.dedup();
-            ranked.insert(prefix, group);
-        }
-        next_tables.insert(key, ranked);
-    }
-    next_tables
-}
-
-fn find_active_ospf_iface(
-    config: &NeutralConfig,
-    vrf: &str,
-    iface_name: &str,
-) -> Option<(u32, u32)> {
-    let iface = config.interfaces.get(iface_name)?;
-    if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
-        return None;
-    }
-    for ospf in &config.ospf_processes {
-        if ospf.vrf != vrf {
-            continue;
-        }
-        if let Some(area) = ospf.area_for_interface(iface_name, &iface.ipv4_addresses) {
-            if ospf.is_interface_passive(iface_name) {
-                return None;
-            }
-            return Some((area, ospf.cost_for_interface(iface_name)));
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -860,7 +662,10 @@ fn collect_local_bgp_originations(
                 bgp.redistribute_static,
                 bgp.redistribute_static_policy.as_deref(),
             ),
-            RouteProtocol::Ospf | RouteProtocol::OspfInterArea => (
+            RouteProtocol::Ospf
+            | RouteProtocol::OspfInterArea
+            | RouteProtocol::OspfE1
+            | RouteProtocol::OspfE2 => (
                 bgp.redistribute_ospf,
                 bgp.redistribute_ospf_policy.as_deref(),
             ),
@@ -1079,37 +884,13 @@ pub fn effective_bgp_router_id(config: &NeutralConfig, bgp: &BgpProcess) -> Ipv4
 fn collect_dynamic_rib_routes(
     device_name: &str,
     config: &NeutralConfig,
-    ospf_tables: &BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, Vec<OspfRoute>>>,
+    ospf_tables: &OspfTables,
     isis_tables: &IsisTables,
     bgp_tables: &BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>>,
 ) -> BTreeMap<String, Vec<RibRoute>> {
     let mut dynamic_by_vrf: BTreeMap<String, Vec<RibRoute>> = BTreeMap::new();
 
-    for ((node, vrf), routes) in ospf_tables {
-        if node != device_name {
-            continue;
-        }
-        let bucket = dynamic_by_vrf.entry(vrf.clone()).or_default();
-        for group in routes.values() {
-            for r in group {
-                if r.locally_originated {
-                    continue;
-                }
-                bucket.push(RibRoute {
-                    prefix: r.prefix,
-                    protocol: if r.is_inter_area {
-                        RouteProtocol::OspfInterArea
-                    } else {
-                        RouteProtocol::Ospf
-                    },
-                    admin_distance: OSPF_ADMIN_DISTANCE,
-                    metric: r.cost,
-                    next_hop: r.next_hop.clone(),
-                    tag: None,
-                });
-            }
-        }
-    }
+    append_ospf_rib_routes(device_name, ospf_tables, &mut dynamic_by_vrf);
 
     append_isis_rib_routes(device_name, isis_tables, &mut dynamic_by_vrf);
 
