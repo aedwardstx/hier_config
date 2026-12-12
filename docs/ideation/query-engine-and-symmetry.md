@@ -1,0 +1,89 @@
+# Query Engine, Incremental Recomputation, Atomic Predicates & Fleet Symmetry
+
+While [Scaling to 1,000,000 Devices](million-device-scale.md) establishes the hot/cold memory budget and [Branching & Storage](branching-and-storage.md) defines the `BLAKE3` Merkle DAG on SQLite/PostgreSQL, achieving interactive latency at hyperscale requires four deeper query-engine and algebraic enhancements.
+
+---
+
+## 1. Salsa-Style Demand-Driven Memoized Queries
+
+Modeled after `rustc` / `rust-analyzer`'s **Salsa** incremental computation framework, every analysis stage becomes a pure, memoized query function keyed by the `BLAKE3` hash of its exact inputs:
+
+```text
+parsed_neutral(device_blob_hash)          -> NeutralDeviceConfig
+compiled_acl(acl_hash, obj_groups_hash)   -> AtomicPredicateFilter
+vrf_rib(domain_hash, routing_inputs_hash) -> VrfRib
+l3_topology(active_ifaces_hash, l1_hash)  -> Layer3Topology
+```
+
+- **Database as Persistent Cache, RAM as Working Set:** Query outputs are persisted in the SQLite/PostgreSQL blob store keyed by `(query_kind, input_blake3_hash)`. Active worker RAM holds only an LRU working set of hot results.
+- **Early-Cutoff Invalidation:** If a PR edits a device's banner, SNMP community, or interface description, `parsed_neutral` recomputes for that single device, produces an **identical** `routing_inputs_hash`, and cuts off invalidation immediately—zero topology, RIB, FIB, or BDD work runs.
+- **Cross-Branch Cache Reuse:** Two unrelated PR branches touching different pods automatically share 99.9% of their memoized query results through content addressing.
+
+---
+
+## 2. Columnar FIBs in Apache Arrow / Parquet + Embedded DataFusion
+
+At `100,000+` devices, storing millions of converged FIB and BGP RIB rows as heap-allocated Rust `BTreeMap<IpPrefix, Vec<RibRoute>>` structs inflates memory and slows cross-device analytics.
+
+- **Columnar Persistence:** Materialize converged RIBs, FIBs, L3 adjacencies, and audit findings as **Apache Arrow RecordBatches** backed by memory-mapped **Parquet** files (dictionary-encoded strings for device names, VRFs, next-hop interfaces, and community sets).
+- **Embedded SQL via Apache DataFusion:** Embed Rust-native `datafusion` directly inside the analytics engine so operators, notebooks, and CI checks can execute arbitrary SQL queries over memory-mapped snapshots without standing up a separate warehouse:
+
+```sql
+-- Find all sites whose default route resolves through a single exit router
+SELECT device, vrf, COUNT(DISTINCT next_hop_node) AS exit_diversity
+FROM fib
+WHERE prefix = '0.0.0.0/0'
+GROUP BY device, vrf
+HAVING COUNT(DISTINCT next_hop_node) < 2;
+```
+
+- **Zero-Copy Arrow Flight Integration:** Because FIBs and answers are already stored in Arrow format, [Programmatic Service Exposure](service-exposure.md) streams results over Arrow Flight into Polars, DuckDB, or Pandas with zero serialization overhead.
+
+---
+
+## 3. Atomic Predicates in Roaring Bitmaps (APKeep-Style)
+
+Global ROBDD arenas are extraordinarily fast for single-snapshot queries on hundreds or thousands of devices, but at `100,000+` devices a single global BDD unique table suffers from pointer chasing and poor memory-paging locality across branches.
+
+- **Atomic Predicate Decomposition:** Partition the entire packet header space into the minimal set of disjoint **Atomic Predicates** $P = \{p_1, p_2, \dots, p_k\}$ induced by all ACLs, firewall policies, and NAT rules across the snapshot. Even large enterprise networks with `50,000+` ACL lines typically collapse into **`500–5,000` disjoint integer predicate IDs**.
+- **Roaring Bitmap Representation:** Represent every filter's permit set, every zone policy, and every hop's reachable header space as a compressed **`RoaringBitmap`** of `u32` predicate IDs:
+  - Set union (`|`), intersection (`&`), and difference (`-`) execute via SIMD bitwise operations in microseconds.
+  - Bitmaps serialize compactly, page cleanly from `mmap` storage, and are trivially shardable across distributed workers.
+- **Incremental Updates (APKeep-style):** When a single ACL rule changes on one firewall, only the affected predicates split or merge—avoiding full-network predicate recomputation.
+
+---
+
+## 4. Incremental Control-Plane Recomputation (DNA-Style)
+
+For large multi-pod and WAN snapshots, re-running full BGP/OSPF fixed-point convergence on every small config edit wastes CPU:
+
+- **Differential / Provenance-Tracked RIBs:** Track lightweight route provenance edges (which neighbor advertisements and route-policy statements produced each `Loc-RIB` entry, inspired by the **DNA** incremental dataplane verification paper).
+- **Localized Delta Propagation:** On a PR modifying a single BGP export policy or shutting down one link, inject only the withdrawn/updated route deltas into affected peers and iterate to fixed-point—typically touching `<1%` of routers in the topology.
+
+---
+
+## 5. Fleet / Site Symmetry Compression (Bonsai-Style)
+
+Enterprise networks with hundreds or thousands of standardized branches, campuses, or remote sites exhibit massive structural symmetry:
+
+1. **Template-Level Verification:** Compress structurally isomorphic sites into a **canonical abstract site template** (inspired by **Bonsai**). Prove reachability, segmentation, and failover invariants **once** on the canonical template.
+2. **Per-Site Delta Verification:** For each concrete site $i$, verify only its **structural delta** relative to the canonical template (e.g., site-specific IP prefixes, ASNs, local WAN circuits, and any non-standard ACL exceptions).
+3. **Automated Snowflake Detection:** Cluster all sites in the fleet by normalized IR graph similarity (`NeutralConfig` structural fingerprints). Automatically flag **one-off ("snowflake") designs**—sites that drifted from their cohort template—for remediation or standardization.
+
+---
+
+## 6. Modular Domain Contracts (Lightyear-Style)
+
+Scaling to `1,000,000` devices is as much an **organizational scaling problem** as a compute problem: different teams own Campus, WAN, Data Center, Cloud, and Perimeter Security.
+
+- **Assume-Guarantee Boundary Contracts:** Inspired by Microsoft's **Lightyear**, define explicit **Domain Contracts** at routing and security boundaries (e.g., *"Every Campus site advertises only its assigned `/20` with community `65000:100` and never re-advertises transit prefixes"*).
+- **Local Verification, Global Soundness:**
+  - Each domain team verifies its own configs locally against its incoming assumptions and outgoing guarantees in milliseconds.
+  - Composing verified domain contracts proves global network-wide invariants (loop freedom, valley-free routing, isolation) without requiring every team's CI job to load all `1,000,000` devices simultaneously.
+
+---
+
+## 7. Additional Enhancements in the Same Spirit
+
+- **Multi-Tenant VRF Sub-Graph Memoization:** In carrier or multi-tenant data-center fabrics with hundreds of isolated VRFs sharing a common underlay, memoize underlay reachability once and evaluate tenant VRF overlays independently in parallel.
+- **Zero-Copy `mmap` Snapshot Bundles:** Package a branch's hot CSR topology, Arrow FIBs, and Roaring Atomic Predicates into a single read-only `.hcsnap` memory-mapped file so ephemeral CI runners can attach a 50,000-device snapshot in `<10 ms` with near-zero startup parsing.

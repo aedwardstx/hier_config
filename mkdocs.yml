@@ -74,10 +74,17 @@ nav:
       - Performance Roadmap: dev/performance-roadmap.md
   - Architecture Ideation:
       - Overview: ideation/index.md
+      - Trust, Fidelity & Oracles: ideation/fidelity-and-oracles.md
       - Scaling to 1,000,000 Devices: ideation/million-device-scale.md
+      - Query Engine & Fleet Symmetry: ideation/query-engine-and-symmetry.md
       - Topology Branching & Storage: ideation/branching-and-storage.md
       - Programmatic Service Exposure: ideation/service-exposure.md
+      - Identity, Policy & Compliance: ideation/identity-policy-and-security.md
       - Least-Privilege Policy Synthesis: ideation/excess-reachability-and-policy-synthesis.md
+      - Resilience & Recovery Timing: ideation/resilience-and-recovery-timing.md
+      - Safe Changes & Agent Gating: ideation/safe-changes-and-agent-gating.md
+      - Compiler, Optimizer & Ecosystem: ideation/compiler-optimizer-and-ecosystem.md
+      - Roadmap & Landscape: ideation/roadmap-and-landscape.md
   - Maintainer Guide:
       - Releases: admin/releases.md
       - CI & Infrastructure: admin/infrastructure.md
