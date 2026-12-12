@@ -16,6 +16,7 @@ use crate::Dataplane;
 use crate::acl::{FilterResult, test_filter, test_ipv6_filter};
 use crate::fib::FibAction;
 use crate::header_space::Flow;
+use crate::load_balancer::{ConcreteLbDecision, eval_concrete_lb};
 use crate::nat_pbr::{
     ResolvedPbrAction, apply_concrete_nat, eval_concrete_pbr, expand_object_groups,
 };
@@ -210,6 +211,22 @@ pub enum TraceHopStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rewrite_dscp: Option<u8>,
     },
+    /// Packet was load-balanced by a virtual server to a backend pool member.
+    LoadBalanced {
+        /// Name of the matching virtual server.
+        virtual_server: String,
+        /// Name of the target backend pool.
+        pool: String,
+        /// Original virtual IP address.
+        vip: IpAddr,
+        /// Selected backend pool member IP address.
+        member_ip: IpAddr,
+        /// Selected backend pool member port.
+        member_port: u16,
+        /// Translated source IP when SNAT (`Automap` or `Pool`) was applied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snat_ip: Option<IpAddr>,
+    },
     /// Forwarding loop or max-hop limit was encountered.
     LoopDetected,
 }
@@ -403,36 +420,128 @@ impl<'a> TracerouteEngine<'a> {
             return;
         }
 
+        if let Some(lb_decision) = eval_concrete_lb(self.dataplane, node, vrf, flow) {
+            self.execute_lb_decision(
+                node,
+                vrf,
+                lb_decision,
+                depth,
+                &steps,
+                visited,
+                hops,
+                results,
+            );
+            visited.remove(&key);
+            return;
+        }
+
+        self.route_via_fib(node, vrf, flow, depth, &steps, visited, hops, results);
+        visited.remove(&key);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_via_fib(
+        &self,
+        node: &str,
+        vrf: &str,
+        flow: Flow,
+        depth: usize,
+        steps: &[TraceHopStep],
+        visited: &mut BTreeSet<VisitKey>,
+        hops: &mut Vec<TraceHop>,
+        results: &mut Vec<Trace>,
+    ) {
         let actions = self
             .dataplane
             .vrf_fib(node, vrf)
             .and_then(|fib| fib.lookup(flow.dst_ip));
 
         let Some(actions) = actions else {
-            steps.push(TraceHopStep::NoRoute {
+            let mut branch_steps = steps.to_vec();
+            branch_steps.push(TraceHopStep::NoRoute {
                 vrf: vrf.to_string(),
             });
-            let mut branch_hops = hops.clone();
-            branch_hops.push(TraceHop {
-                node: node.to_string(),
-                vrf: vrf.to_string(),
-                steps,
-            });
-            results.push(Trace {
-                disposition: FlowDisposition::NoRoute,
-                hops: branch_hops,
-            });
-            visited.remove(&key);
+            push_terminal(
+                results,
+                hops,
+                node,
+                vrf,
+                branch_steps,
+                FlowDisposition::NoRoute,
+            );
             return;
         };
 
         for action in actions {
             self.execute_fib_action(
-                node, vrf, action, flow, depth, &steps, visited, hops, results,
+                node, vrf, action, flow, depth, steps, visited, hops, results,
             );
         }
+    }
 
-        visited.remove(&key);
+    #[allow(clippy::too_many_arguments)]
+    fn execute_lb_decision(
+        &self,
+        node: &str,
+        vrf: &str,
+        decision: ConcreteLbDecision,
+        depth: usize,
+        base_steps: &[TraceHopStep],
+        visited: &mut BTreeSet<VisitKey>,
+        hops: &mut Vec<TraceHop>,
+        results: &mut Vec<Trace>,
+    ) {
+        match decision {
+            ConcreteLbDecision::DeniedBySourceAcl {
+                acl_name,
+                matched_line,
+            } => {
+                let mut steps = base_steps.to_vec();
+                steps.push(TraceHopStep::DeniedByIngressAcl {
+                    acl_name,
+                    matched_line,
+                });
+                push_terminal(results, hops, node, vrf, steps, FlowDisposition::DeniedIn);
+            }
+            ConcreteLbDecision::NoHealthyMembers => {
+                let mut steps = base_steps.to_vec();
+                steps.push(TraceHopStep::NoRoute {
+                    vrf: vrf.to_string(),
+                });
+                push_terminal(results, hops, node, vrf, steps, FlowDisposition::NoRoute);
+            }
+            ConcreteLbDecision::FanOut(branches) => {
+                for branch in branches {
+                    let mut steps = base_steps.to_vec();
+                    steps.push(TraceHopStep::LoadBalanced {
+                        virtual_server: branch.virtual_server,
+                        pool: branch.pool,
+                        vip: branch.vip,
+                        member_ip: branch.member_ip,
+                        member_port: branch.member_port,
+                        snat_ip: branch.snat_ip,
+                    });
+                    if let Some(action) = &branch.fib_action {
+                        self.execute_fib_action(
+                            node,
+                            vrf,
+                            action,
+                            branch.rewritten_flow,
+                            depth,
+                            &steps,
+                            visited,
+                            hops,
+                            results,
+                        );
+                    } else {
+                        steps.push(TraceHopStep::NoRoute {
+                            vrf: vrf.to_string(),
+                        });
+                        push_terminal(results, hops, node, vrf, steps, FlowDisposition::NoRoute);
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

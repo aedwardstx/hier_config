@@ -21,6 +21,7 @@ use crate::fib::FibAction;
 use crate::header_space::{
     Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
 };
+use crate::load_balancer::{partition_symbolic_lb, symbolic_lb_pullback};
 use crate::nat_pbr::{
     ResolvedPbrAction, SymbolicNatMatch, expand_object_groups, partition_symbolic_nat,
     partition_symbolic_pbr, symbolic_preimage_ipv4,
@@ -462,16 +463,24 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return Ok(());
         }
 
+        let after_lb = self.apply_symbolic_lb(
+            arena, node, vrf, fib_flows, depth, visited, acl_cache, result,
+        )?;
+        if after_lb.is_false() {
+            visited.remove(key);
+            return Ok(());
+        }
+
         let Some(fib) = self.dataplane.vrf_fib(node, vrf) else {
-            result.record(arena, FlowDisposition::NoRoute, fib_flows)?;
+            result.record(arena, FlowDisposition::NoRoute, after_lb)?;
             visited.remove(key);
             return Ok(());
         };
 
         let ipv4_only = HeaderSpace::encode_ipv4_only(arena)?;
         let ipv6_only = HeaderSpace::encode_ipv6_only(arena)?;
-        let v4_flows = arena.and(fib_flows, ipv4_only)?;
-        let v6_flows = arena.and(fib_flows, ipv6_only)?;
+        let v4_flows = arena.and(after_lb, ipv4_only)?;
+        let v6_flows = arena.and(after_lb, ipv6_only)?;
 
         if !v4_flows.is_false() {
             self.route_ipv4_fib(
@@ -486,6 +495,47 @@ impl<'a> SymbolicReachabilityEngine<'a> {
 
         visited.remove(key);
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_symbolic_lb(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        vrf: &str,
+        flows: BddId,
+        depth: usize,
+        visited: &mut BTreeSet<VisitKey>,
+        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        result: &mut ReachabilityResult,
+    ) -> Result<BddId, BddLimitError> {
+        let lb_part = partition_symbolic_lb(arena, self.dataplane, node, vrf, flows)?;
+        result.record(arena, FlowDisposition::DeniedIn, lb_part.denied_in)?;
+        result.record(arena, FlowDisposition::NoRoute, lb_part.no_route)?;
+        for branch in &lb_part.branches {
+            let Some(action) = &branch.fib_action else {
+                result.record(arena, FlowDisposition::NoRoute, branch.matched)?;
+                continue;
+            };
+            let mut sub_result = ReachabilityResult::default();
+            self.execute_symbolic_action(
+                arena,
+                node,
+                vrf,
+                action,
+                branch.transformed,
+                branch.member_ip.is_ipv6(),
+                depth,
+                visited,
+                acl_cache,
+                &mut sub_result,
+            )?;
+            for (&disp, &post_bdd) in sub_result.dispositions() {
+                let pre_bdd = symbolic_lb_pullback(arena, branch, post_bdd)?;
+                result.record(arena, disp, pre_bdd)?;
+            }
+        }
+        Ok(lb_part.unmatched)
     }
 
     #[allow(clippy::too_many_arguments)]

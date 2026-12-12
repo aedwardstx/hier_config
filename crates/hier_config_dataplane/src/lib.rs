@@ -28,6 +28,7 @@ pub mod evpn;
 pub mod fib;
 pub mod header_space;
 pub mod isis;
+pub mod load_balancer;
 pub mod nat_pbr;
 pub mod nfv_sdwan;
 pub mod ospf_advanced;
@@ -55,6 +56,11 @@ pub use header_space::{
 pub use hier_config_ir::BgpOrigin;
 pub use isis::{
     IsisAdjacency, IsisInterfaceBinding, compute_isis_adjacencies, resolve_isis_interface_binding,
+};
+pub use load_balancer::{
+    ConcreteLbBranch, ConcreteLbDecision, SymbolicLbBranch, SymbolicLbPartition, eval_concrete_lb,
+    healthy_pool_members, ordered_virtual_servers, partition_symbolic_lb, resolve_snat_ip,
+    symbolic_lb_pullback,
 };
 pub use nat_pbr::{
     NatTransformResult, ResolvedPbrAction, SymbolicNatMatch, apply_concrete_nat, eval_concrete_pbr,
@@ -104,6 +110,7 @@ pub struct Dataplane {
     evpn_ribs: EvpnTables,
     vrf_leaks: BTreeMap<String, Vec<hier_config_ir::CrossVrfRouteProvenance>>,
     fibs: BTreeMap<String, BTreeMap<String, VrfFib>>,
+    tracks: TrackEvaluator,
     report: DataplaneReport,
 }
 
@@ -168,6 +175,7 @@ impl Dataplane {
             evpn_ribs: cp.evpn_ribs,
             vrf_leaks: cp.vrf_leaks,
             fibs,
+            tracks: tracks.clone(),
             report: cp.report,
         }
     }
@@ -175,6 +183,11 @@ impl Dataplane {
     /// Returns the control-plane convergence report for this dataplane.
     pub const fn report(&self) -> &DataplaneReport {
         &self.report
+    }
+
+    /// Returns the [`TrackEvaluator`] used to build this dataplane.
+    pub const fn tracks(&self) -> &TrackEvaluator {
+        &self.tracks
     }
 
     /// Returns the converged BGP Loc-RIB for `(node, vrf)`, if present.

@@ -1,0 +1,1273 @@
+//! Parsers and canonical emitters for load-balancer VIP / Pool configurations
+//! across F5 BIG-IP (`ltm virtual` / `ltm pool`), A10 ACOS (`slb virtual-server`
+//! / `slb service-group`), and `HAProxy` (`frontend` / `backend` `server ...`).
+
+use hier_config_ir::{
+    DEFAULT_VRF, LbAlgorithm, LoadBalancerPool, NeutralConfig, PoolMember, SnatMode, VirtualServer,
+};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::net::IpAddr;
+
+/// Supported load-balancer configuration syntaxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LbVendor {
+    /// F5 BIG-IP TMSH (`ltm virtual` / `ltm pool`).
+    F5Bigip,
+    /// A10 ACOS (`slb virtual-server` / `slb service-group`).
+    A10Acos,
+    /// `HAProxy` (`frontend` / `backend`).
+    HaProxy,
+}
+
+/// Parses load-balancer blocks in `vendor` syntax into `model.lb_pools` and
+/// `model.virtual_servers`.
+pub fn parse_lb_config(vendor: LbVendor, text: &str, model: &mut NeutralConfig) {
+    match vendor {
+        LbVendor::F5Bigip => parse_f5_bigip_lb(text, model),
+        LbVendor::A10Acos => parse_a10_slb(text, model),
+        LbVendor::HaProxy => parse_haproxy_lb(text, model),
+    }
+}
+
+/// Emits `model.lb_pools` and `model.virtual_servers` in canonical `vendor` syntax.
+#[must_use]
+pub fn emit_lb_config(vendor: LbVendor, model: &NeutralConfig) -> String {
+    match vendor {
+        LbVendor::F5Bigip => emit_f5_bigip_lb(model),
+        LbVendor::A10Acos => emit_a10_slb(model),
+        LbVendor::HaProxy => emit_haproxy_lb(model),
+    }
+}
+
+/// Parses F5 BIG-IP `ltm pool` and `ltm virtual` blocks into `model`.
+pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut idx = 0;
+
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if let Some(rest) = trimmed.strip_prefix("ltm pool ") {
+            let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
+            let (block, next_idx) = collect_brace_block(&lines, idx);
+            let pool = parse_f5_pool_block(&name, &block);
+            model.lb_pools.insert(name, pool);
+            idx = next_idx;
+        } else if let Some(rest) = trimmed.strip_prefix("ltm virtual ") {
+            let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
+            let (block, next_idx) = collect_brace_block(&lines, idx);
+            if let Some(vs) = parse_f5_virtual_block(&name, &block) {
+                model.virtual_servers.insert(name, vs);
+            }
+            idx = next_idx;
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+/// Emits `model.lb_pools` and `model.virtual_servers` in canonical F5 BIG-IP TMSH syntax.
+#[must_use]
+pub fn emit_f5_bigip_lb(model: &NeutralConfig) -> String {
+    let mut out = String::new();
+
+    for pool in model.lb_pools.values() {
+        let _ = writeln!(out, "ltm pool {} {{", pool.name);
+        let _ = writeln!(
+            out,
+            "    load-balancing-mode {}",
+            f5_algorithm_name(pool.algorithm)
+        );
+        if let Some(monitor) = &pool.health_monitor {
+            let _ = writeln!(out, "    monitor {monitor}");
+        }
+        if !pool.members.is_empty() {
+            let _ = writeln!(out, "    members {{");
+            for member in &pool.members {
+                let endpoint = format_ip_port(member.address, member.port);
+                let _ = writeln!(out, "        {endpoint} {{");
+                let _ = writeln!(out, "            address {}", member.address);
+                if member.weight != 1 {
+                    let _ = writeln!(out, "            ratio {}", member.weight);
+                }
+                if !member.enabled {
+                    let _ = writeln!(out, "            session user-disabled");
+                }
+                if let Some(track_id) = member.track_id {
+                    let _ = writeln!(out, "            track {track_id}");
+                }
+                let _ = writeln!(out, "        }}");
+            }
+            let _ = writeln!(out, "    }}");
+        }
+        let _ = writeln!(out, "}}");
+    }
+
+    for vs in model.virtual_servers.values() {
+        let _ = writeln!(out, "ltm virtual {} {{", vs.name);
+        if vs.vrf != DEFAULT_VRF {
+            let _ = writeln!(out, "    route-domain {}", vs.vrf);
+        }
+        let port = vs.vip_port.unwrap_or(0);
+        let _ = writeln!(out, "    destination {}", format_ip_port(vs.vip, port));
+        if let Some(proto) = vs.protocol {
+            let _ = writeln!(out, "    ip-protocol {}", format_ip_protocol(proto));
+        }
+        let _ = writeln!(out, "    pool {}", vs.pool_name);
+        match vs.snat {
+            SnatMode::None => {}
+            SnatMode::Automap => {
+                let _ = writeln!(out, "    source-address-translation {{");
+                let _ = writeln!(out, "        type automap");
+                let _ = writeln!(out, "    }}");
+            }
+            SnatMode::Pool(addr) => {
+                let _ = writeln!(out, "    source-address-translation {{");
+                let _ = writeln!(out, "        type snat");
+                let _ = writeln!(out, "        pool {addr}");
+                let _ = writeln!(out, "    }}");
+            }
+        }
+        if let Some(acl) = &vs.source_filter_acl {
+            let _ = writeln!(out, "    source-filter-acl {acl}");
+        }
+        if !vs.enabled {
+            let _ = writeln!(out, "    disabled");
+        }
+        let _ = writeln!(out, "}}");
+    }
+
+    out
+}
+
+/// Parses A10 ACOS `slb server`, `slb service-group`, and `slb virtual-server`
+/// blocks into `model`.
+pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut servers: BTreeMap<String, IpAddr> = BTreeMap::new();
+
+    for line in &lines {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("slb server ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(name), Some(ip_str)) = (parts.next(), parts.next())
+                && let Ok(ip) = ip_str.parse::<IpAddr>()
+            {
+                servers.insert(name.to_string(), ip);
+            }
+        }
+    }
+
+    let mut idx = 0;
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        let base_indent = leading_spaces(line);
+
+        if let Some(rest) = trimmed.strip_prefix("slb service-group ") {
+            let mut parts = rest.split_whitespace();
+            if let Some(name) = parts.next() {
+                let (children, next_idx) = collect_indented_block(&lines, idx + 1, base_indent);
+                let pool = parse_a10_service_group(name, &children, &servers);
+                model.lb_pools.insert(name.to_string(), pool);
+                idx = next_idx;
+                continue;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("slb virtual-server ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(name), Some(ip_str)) = (parts.next(), parts.next())
+                && let Ok(vip) = ip_str.parse::<IpAddr>()
+            {
+                let (children, next_idx) = collect_indented_block(&lines, idx + 1, base_indent);
+                for vs in parse_a10_virtual_server(name, vip, &children) {
+                    model.virtual_servers.insert(vs.name.clone(), vs);
+                }
+                idx = next_idx;
+                continue;
+            }
+        }
+
+        idx += 1;
+    }
+}
+
+/// Emits `model.lb_pools` and `model.virtual_servers` in canonical A10 ACOS SLB syntax.
+#[must_use]
+pub fn emit_a10_slb(model: &NeutralConfig) -> String {
+    let mut out = String::new();
+
+    for pool in model.lb_pools.values() {
+        let _ = writeln!(out, "slb service-group {} tcp", pool.name);
+        let _ = writeln!(out, "    method {}", a10_algorithm_name(pool.algorithm));
+        if let Some(monitor) = &pool.health_monitor {
+            let _ = writeln!(out, "    health-check {monitor}");
+        }
+        for member in &pool.members {
+            let _ = writeln!(out, "    member {} {}", member.address, member.port);
+            if member.weight != 1 {
+                let _ = writeln!(out, "        weight {}", member.weight);
+            }
+            if !member.enabled {
+                let _ = writeln!(out, "        disable");
+            }
+            if let Some(track_id) = member.track_id {
+                let _ = writeln!(out, "        track {track_id}");
+            }
+        }
+    }
+
+    for vs in model.virtual_servers.values() {
+        let _ = writeln!(out, "slb virtual-server {} {}", vs.name, vs.vip);
+        if vs.vrf != DEFAULT_VRF {
+            let _ = writeln!(out, "    vrf {}", vs.vrf);
+        }
+        if !vs.enabled {
+            let _ = writeln!(out, "    disable");
+        }
+        let port = vs.vip_port.unwrap_or(0);
+        let proto = vs
+            .protocol
+            .map_or_else(|| "tcp".to_string(), format_ip_protocol);
+        let _ = writeln!(out, "    port {port} {proto}");
+        let _ = writeln!(out, "        service-group {}", vs.pool_name);
+        match vs.snat {
+            SnatMode::None => {}
+            SnatMode::Automap => {
+                let _ = writeln!(out, "        source-nat auto");
+            }
+            SnatMode::Pool(addr) => {
+                let _ = writeln!(out, "        source-nat pool {addr}");
+            }
+        }
+        if let Some(acl) = &vs.source_filter_acl {
+            let _ = writeln!(out, "        access-list {acl}");
+        }
+    }
+
+    out
+}
+
+/// Parses `HAProxy` `frontend` and `backend` sections into `model`.
+pub fn parse_haproxy_lb(text: &str, model: &mut NeutralConfig) {
+    let mut current_pool: Option<LoadBalancerPool> = None;
+    let mut current_fe: Option<HaProxyFrontendDraft> = None;
+    let mut backend_snat: BTreeMap<String, SnatMode> = BTreeMap::new();
+    let mut frontends: Vec<HaProxyFrontendDraft> = Vec::new();
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if leading_spaces(raw_line) == 0 {
+            flush_haproxy_section(&mut current_pool, &mut current_fe, model, &mut frontends);
+            if let Some(name) = trimmed.strip_prefix("frontend ") {
+                current_fe = Some(HaProxyFrontendDraft::new(name.trim()));
+            } else if let Some(name) = trimmed.strip_prefix("backend ") {
+                current_pool = Some(LoadBalancerPool::new(name.trim()));
+            }
+        } else if let Some(fe) = current_fe.as_mut() {
+            apply_haproxy_frontend_line(fe, trimmed);
+        } else if let Some(pool) = current_pool.as_mut() {
+            apply_haproxy_backend_line(pool, trimmed, &mut backend_snat);
+        }
+    }
+
+    flush_haproxy_section(&mut current_pool, &mut current_fe, model, &mut frontends);
+
+    for fe in frontends {
+        if let Some(mut vs) = fe.into_virtual_server() {
+            if vs.snat == SnatMode::None
+                && let Some(&snat) = backend_snat.get(&vs.pool_name)
+            {
+                vs.snat = snat;
+            }
+            model.virtual_servers.insert(vs.name.clone(), vs);
+        }
+    }
+}
+
+fn flush_haproxy_section(
+    current_pool: &mut Option<LoadBalancerPool>,
+    current_fe: &mut Option<HaProxyFrontendDraft>,
+    model: &mut NeutralConfig,
+    frontends: &mut Vec<HaProxyFrontendDraft>,
+) {
+    if let Some(pool) = current_pool.take() {
+        model.lb_pools.insert(pool.name.clone(), pool);
+    }
+    if let Some(fe) = current_fe.take() {
+        frontends.push(fe);
+    }
+}
+
+/// Emits `model.lb_pools` and `model.virtual_servers` in canonical `HAProxy` syntax.
+#[must_use]
+pub fn emit_haproxy_lb(model: &NeutralConfig) -> String {
+    let mut out = String::new();
+
+    for vs in model.virtual_servers.values() {
+        let _ = writeln!(out, "frontend {}", vs.name);
+        let port = vs.vip_port.unwrap_or(0);
+        let _ = writeln!(out, "    bind {}", format_ip_port(vs.vip, port));
+        if vs.protocol == Some(6) {
+            let _ = writeln!(out, "    mode tcp");
+        } else if let Some(proto) = vs.protocol {
+            let _ = writeln!(out, "    ip-protocol {proto}");
+        }
+        if vs.vrf != DEFAULT_VRF {
+            let _ = writeln!(out, "    vrf {}", vs.vrf);
+        }
+        if !vs.enabled {
+            let _ = writeln!(out, "    disabled");
+        }
+        match vs.snat {
+            SnatMode::None => {}
+            SnatMode::Automap => {
+                let _ = writeln!(out, "    option forwardfor");
+                let _ = writeln!(out, "    source automap");
+            }
+            SnatMode::Pool(addr) => {
+                let _ = writeln!(out, "    source {addr}");
+            }
+        }
+        if let Some(acl) = &vs.source_filter_acl {
+            let _ = writeln!(out, "    acl-filter {acl}");
+        }
+        let _ = writeln!(out, "    default_backend {}", vs.pool_name);
+    }
+
+    for pool in model.lb_pools.values() {
+        let _ = writeln!(out, "backend {}", pool.name);
+        let _ = writeln!(
+            out,
+            "    balance {}",
+            haproxy_algorithm_name(pool.algorithm)
+        );
+        if let Some(monitor) = &pool.health_monitor {
+            let _ = writeln!(out, "    option {monitor}");
+        }
+        for (idx, member) in pool.members.iter().enumerate() {
+            let srv_name = format!("srv{}", idx + 1);
+            let _ = write!(
+                out,
+                "    server {srv_name} {}",
+                format_ip_port(member.address, member.port)
+            );
+            if member.weight != 1 {
+                let _ = write!(out, " weight {}", member.weight);
+            }
+            if !member.enabled {
+                let _ = write!(out, " disabled");
+            }
+            if let Some(track_id) = member.track_id {
+                let _ = write!(out, " track {track_id}");
+            }
+            let _ = writeln!(out);
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+struct HaProxyFrontendDraft {
+    name: String,
+    vrf: String,
+    vip: Option<IpAddr>,
+    vip_port: Option<u16>,
+    protocol: Option<u8>,
+    pool_name: Option<String>,
+    snat: SnatMode,
+    enabled: bool,
+    source_filter_acl: Option<String>,
+}
+
+impl HaProxyFrontendDraft {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            vip: None,
+            vip_port: None,
+            protocol: None,
+            pool_name: None,
+            snat: SnatMode::None,
+            enabled: true,
+            source_filter_acl: None,
+        }
+    }
+
+    fn into_virtual_server(self) -> Option<VirtualServer> {
+        let vip = self.vip?;
+        let pool_name = self.pool_name?;
+        Some(VirtualServer {
+            name: self.name,
+            vrf: self.vrf,
+            vip,
+            vip_port: self.vip_port,
+            protocol: self.protocol,
+            pool_name,
+            snat: self.snat,
+            enabled: self.enabled,
+            source_filter_acl: self.source_filter_acl,
+        })
+    }
+}
+
+fn apply_haproxy_frontend_line(fe: &mut HaProxyFrontendDraft, trimmed: &str) {
+    if let Some(rest) = trimmed.strip_prefix("bind ") {
+        if let Some(addr_tok) = rest.split_whitespace().next()
+            && let Some((ip, port)) = parse_ip_port(addr_tok)
+        {
+            fe.vip = Some(ip);
+            fe.vip_port = port;
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("default_backend ") {
+        fe.pool_name = Some(rest.trim().to_string());
+    } else if let Some(rest) = trimmed.strip_prefix("mode ") {
+        let mode = rest.trim();
+        if mode.eq_ignore_ascii_case("tcp") || mode.eq_ignore_ascii_case("http") {
+            fe.protocol = Some(6);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("ip-protocol ") {
+        fe.protocol = parse_ip_protocol(rest.trim());
+    } else if let Some(rest) = trimmed.strip_prefix("vrf ") {
+        fe.vrf = rest.trim().to_string();
+    } else if trimmed == "disabled" {
+        fe.enabled = false;
+    } else if let Some(rest) = trimmed.strip_prefix("source ") {
+        let tok = rest.split_whitespace().next().unwrap_or("");
+        if tok.eq_ignore_ascii_case("automap") {
+            fe.snat = SnatMode::Automap;
+        } else if let Ok(ip) = tok.parse::<IpAddr>() {
+            fe.snat = SnatMode::Pool(ip);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("acl-filter ") {
+        fe.source_filter_acl = Some(rest.trim().to_string());
+    }
+}
+
+fn apply_haproxy_backend_line(
+    pool: &mut LoadBalancerPool,
+    trimmed: &str,
+    backend_snat: &mut BTreeMap<String, SnatMode>,
+) {
+    if let Some(rest) = trimmed.strip_prefix("balance ") {
+        pool.algorithm = parse_haproxy_algorithm(rest.trim());
+    } else if let Some(rest) = trimmed.strip_prefix("option ") {
+        let opt = rest.trim();
+        if opt.starts_with("httpchk") || opt.starts_with("tcp-check") {
+            pool.health_monitor = Some(opt.to_string());
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("source ") {
+        let tok = rest.split_whitespace().next().unwrap_or("");
+        if tok.eq_ignore_ascii_case("automap") {
+            backend_snat.insert(pool.name.clone(), SnatMode::Automap);
+        } else if let Ok(ip) = tok.parse::<IpAddr>() {
+            backend_snat.insert(pool.name.clone(), SnatMode::Pool(ip));
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("server ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.len() >= 2
+            && let Some((ip, port_opt)) = parse_ip_port(tokens[1])
+        {
+            let mut member = PoolMember::new(ip, port_opt.unwrap_or(0));
+            let mut i = 2;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "weight" => {
+                        if let Some(w) = tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                            member.weight = w;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "disabled" => {
+                        member.enabled = false;
+                    }
+                    "track" => {
+                        if let Some(tid) = tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                            member.track_id = Some(tid);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            pool.members.push(member);
+        }
+    }
+}
+
+fn parse_f5_pool_block(name: &str, block: &[&str]) -> LoadBalancerPool {
+    let mut pool = LoadBalancerPool::new(name);
+    let mut idx = 0;
+
+    while idx < block.len() {
+        let trimmed = block[idx].trim();
+        if let Some(rest) = trimmed.strip_prefix("load-balancing-mode ") {
+            pool.algorithm = parse_f5_algorithm(rest.trim());
+            idx += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("monitor ") {
+            pool.health_monitor = Some(strip_f5_partition(rest.trim()).to_string());
+            idx += 1;
+        } else if trimmed.starts_with("members ") && trimmed.ends_with('{') {
+            let (members_block, next_idx) = collect_brace_block(block, idx);
+            parse_f5_members_block(&members_block, &mut pool.members);
+            idx = next_idx;
+        } else {
+            idx += 1;
+        }
+    }
+
+    pool
+}
+
+fn parse_f5_members_block(block: &[&str], out: &mut Vec<PoolMember>) {
+    let mut idx = 0;
+    while idx < block.len() {
+        let trimmed = block[idx].trim();
+        if trimmed.is_empty() || trimmed == "}" {
+            idx += 1;
+            continue;
+        }
+        if trimmed.ends_with('{') {
+            let header = strip_f5_partition(trimmed.trim_end_matches('{').trim());
+            let (sub, next_idx) = collect_brace_block(block, idx);
+            let parsed_hdr = parse_ip_port(header);
+            let mut addr = parsed_hdr.map(|(ip, _)| ip);
+            let port = parsed_hdr.and_then(|(_, p)| p).unwrap_or(0);
+            let mut weight = 1u32;
+            let mut enabled = true;
+            let mut track_id = None;
+
+            for sub_line in &sub {
+                let s = sub_line.trim();
+                if let Some(rest) = s.strip_prefix("address ") {
+                    if let Ok(ip) = rest.trim().parse::<IpAddr>() {
+                        addr = Some(ip);
+                    }
+                } else if let Some(rest) = s
+                    .strip_prefix("ratio ")
+                    .or_else(|| s.strip_prefix("weight "))
+                {
+                    if let Ok(w) = rest.trim().parse::<u32>() {
+                        weight = w;
+                    }
+                } else if s == "session user-disabled" || s == "state user-down" || s == "disabled"
+                {
+                    enabled = false;
+                } else if let Some(rest) = s.strip_prefix("track ")
+                    && let Ok(tid) = rest.trim().parse::<u32>()
+                {
+                    track_id = Some(tid);
+                }
+            }
+
+            if let Some(ip) = addr {
+                out.push(PoolMember {
+                    address: ip,
+                    port,
+                    weight,
+                    enabled,
+                    track_id,
+                });
+            }
+            idx = next_idx;
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+fn parse_f5_virtual_block(name: &str, block: &[&str]) -> Option<VirtualServer> {
+    let mut vrf = DEFAULT_VRF.to_string();
+    let mut vip: Option<IpAddr> = None;
+    let mut vip_port: Option<u16> = None;
+    let mut protocol: Option<u8> = None;
+    let mut pool_name: Option<String> = None;
+    let mut snat = SnatMode::None;
+    let mut enabled = true;
+    let mut source_filter_acl: Option<String> = None;
+
+    let mut idx = 0;
+    while idx < block.len() {
+        let trimmed = block[idx].trim();
+        if let Some(rest) = trimmed.strip_prefix("destination ") {
+            let dest = strip_f5_partition(rest.trim());
+            if let Some((ip, port)) = parse_ip_port(dest) {
+                vip = Some(ip);
+                vip_port = port;
+            }
+            idx += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("ip-protocol ") {
+            protocol = parse_ip_protocol(rest.trim());
+            idx += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("pool ") {
+            pool_name = Some(strip_f5_partition(rest.trim()).to_string());
+            idx += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("route-domain ") {
+            vrf = rest.trim().to_string();
+            idx += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("source-filter-acl ") {
+            source_filter_acl = Some(rest.trim().to_string());
+            idx += 1;
+        } else if trimmed == "disabled" {
+            enabled = false;
+            idx += 1;
+        } else if trimmed.starts_with("source-address-translation") && trimmed.ends_with('{') {
+            let (snat_block, next_idx) = collect_brace_block(block, idx);
+            snat = parse_f5_snat_block(&snat_block);
+            idx = next_idx;
+        } else {
+            idx += 1;
+        }
+    }
+
+    Some(VirtualServer {
+        name: name.to_string(),
+        vrf,
+        vip: vip?,
+        vip_port,
+        protocol,
+        pool_name: pool_name?,
+        snat,
+        enabled,
+        source_filter_acl,
+    })
+}
+
+fn parse_f5_snat_block(block: &[&str]) -> SnatMode {
+    let mut is_automap = false;
+    let mut pool_ip: Option<IpAddr> = None;
+
+    for line in block {
+        let trimmed = line.trim();
+        if trimmed == "type automap" {
+            is_automap = true;
+        } else if let Some(rest) = trimmed.strip_prefix("pool ")
+            && let Ok(ip) = strip_f5_partition(rest.trim()).parse::<IpAddr>()
+        {
+            pool_ip = Some(ip);
+        }
+    }
+
+    if is_automap {
+        SnatMode::Automap
+    } else if let Some(ip) = pool_ip {
+        SnatMode::Pool(ip)
+    } else {
+        SnatMode::None
+    }
+}
+
+fn parse_a10_service_group(
+    name: &str,
+    children: &[&str],
+    servers: &BTreeMap<String, IpAddr>,
+) -> LoadBalancerPool {
+    let mut pool = LoadBalancerPool::new(name);
+    let mut idx = 0;
+
+    while idx < children.len() {
+        let line = children[idx];
+        let trimmed = line.trim();
+        let indent = leading_spaces(line);
+
+        if let Some(rest) = trimmed.strip_prefix("method ") {
+            pool.algorithm = parse_a10_algorithm(rest.trim());
+            idx += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("health-check ") {
+            pool.health_monitor = Some(rest.trim().to_string());
+            idx += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("member ") {
+            let mut parts = rest.split_whitespace();
+            let target = parts.next();
+            let port = parts
+                .next()
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(0);
+            let (sub, next_idx) = collect_indented_block(children, idx + 1, indent);
+
+            if let Some(tok) = target
+                && let Some(ip) = tok
+                    .parse::<IpAddr>()
+                    .ok()
+                    .or_else(|| servers.get(tok).copied())
+            {
+                let mut member = PoolMember::new(ip, port);
+                for sub_line in &sub {
+                    let s = sub_line.trim();
+                    if s == "disable" {
+                        member.enabled = false;
+                    } else if let Some(w) = s
+                        .strip_prefix("weight ")
+                        .and_then(|v| v.trim().parse().ok())
+                    {
+                        member.weight = w;
+                    } else if let Some(tid) =
+                        s.strip_prefix("track ").and_then(|v| v.trim().parse().ok())
+                    {
+                        member.track_id = Some(tid);
+                    }
+                }
+                pool.members.push(member);
+            }
+            idx = next_idx;
+        } else {
+            idx += 1;
+        }
+    }
+
+    pool
+}
+
+fn parse_a10_virtual_server(name: &str, vip: IpAddr, children: &[&str]) -> Vec<VirtualServer> {
+    let mut vrf = DEFAULT_VRF.to_string();
+    let mut vs_enabled = true;
+    let mut port_blocks: Vec<(Option<u16>, Option<u8>, Vec<&str>)> = Vec::new();
+
+    let mut idx = 0;
+    while idx < children.len() {
+        let line = children[idx];
+        let trimmed = line.trim();
+        let indent = leading_spaces(line);
+
+        if let Some(rest) = trimmed.strip_prefix("vrf ") {
+            vrf = rest.trim().to_string();
+            idx += 1;
+        } else if trimmed == "disable" {
+            vs_enabled = false;
+            idx += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("port ") {
+            let mut parts = rest.split_whitespace();
+            let port = parts
+                .next()
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p != 0);
+            let proto = parts.next().and_then(parse_ip_protocol);
+            let (sub, next_idx) = collect_indented_block(children, idx + 1, indent);
+            port_blocks.push((port, proto, sub));
+            idx = next_idx;
+        } else {
+            idx += 1;
+        }
+    }
+
+    let multiple = port_blocks.len() > 1;
+    let mut out = Vec::new();
+    for (port, proto, sub) in port_blocks {
+        let mut pool_name: Option<String> = None;
+        let mut snat = SnatMode::None;
+        let mut enabled = vs_enabled;
+        let mut source_filter_acl: Option<String> = None;
+
+        for line in sub {
+            let s = line.trim();
+            if let Some(rest) = s.strip_prefix("service-group ") {
+                pool_name = Some(rest.trim().to_string());
+            } else if s == "source-nat auto" {
+                snat = SnatMode::Automap;
+            } else if let Some(rest) = s.strip_prefix("source-nat pool ") {
+                if let Ok(ip) = rest.trim().parse::<IpAddr>() {
+                    snat = SnatMode::Pool(ip);
+                }
+            } else if s == "disable" {
+                enabled = false;
+            } else if let Some(rest) = s.strip_prefix("access-list ") {
+                source_filter_acl = Some(rest.trim().to_string());
+            }
+        }
+
+        if let Some(pool) = pool_name {
+            let vs_name = if multiple {
+                format!("{name}:{}", port.unwrap_or(0))
+            } else {
+                name.to_string()
+            };
+            out.push(VirtualServer {
+                name: vs_name,
+                vrf: vrf.clone(),
+                vip,
+                vip_port: port,
+                protocol: proto,
+                pool_name: pool,
+                snat,
+                enabled,
+                source_filter_acl,
+            });
+        }
+    }
+
+    out
+}
+
+fn collect_brace_block<'a>(lines: &[&'a str], start_idx: usize) -> (Vec<&'a str>, usize) {
+    let mut depth = 0i32;
+    let mut body = Vec::new();
+    let mut idx = start_idx;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let opens = i32::try_from(line.matches('{').count()).unwrap_or(0);
+        let closes = i32::try_from(line.matches('}').count()).unwrap_or(0);
+        if idx > start_idx {
+            let next_depth = depth + opens - closes;
+            if next_depth <= 0 {
+                return (body, idx + 1);
+            }
+            body.push(line);
+            depth = next_depth;
+        } else {
+            depth += opens - closes;
+            if depth <= 0 {
+                return (body, idx + 1);
+            }
+        }
+        idx += 1;
+    }
+
+    (body, idx)
+}
+
+fn collect_indented_block<'a>(
+    lines: &[&'a str],
+    start_idx: usize,
+    parent_indent: usize,
+) -> (Vec<&'a str>, usize) {
+    let mut out = Vec::new();
+    let mut idx = start_idx;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('#') {
+            idx += 1;
+            continue;
+        }
+        if leading_spaces(line) <= parent_indent {
+            break;
+        }
+        out.push(line);
+        idx += 1;
+    }
+
+    (out, idx)
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count()
+}
+
+fn strip_f5_partition(raw: &str) -> &str {
+    raw.rsplit('/').next().unwrap_or(raw)
+}
+
+fn parse_ip_port(raw: &str) -> Option<(IpAddr, Option<u16>)> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((ip_part, after)) = rest.split_once(']')
+    {
+        let ip = ip_part.parse::<IpAddr>().ok()?;
+        let port = after
+            .strip_prefix(':')
+            .or_else(|| after.strip_prefix('.'))
+            .and_then(parse_port_token);
+        return Some((ip, port));
+    }
+
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some((ip, None));
+    }
+
+    if let Some((ip_part, port_part)) = trimmed.rsplit_once(':')
+        && let Ok(ip) = ip_part.parse::<IpAddr>()
+    {
+        return Some((ip, parse_port_token(port_part)));
+    }
+
+    if let Some((ip_part, port_part)) = trimmed.rsplit_once('.')
+        && ip_part.contains(':')
+        && let Ok(ip) = ip_part.parse::<IpAddr>()
+    {
+        return Some((ip, parse_port_token(port_part)));
+    }
+
+    None
+}
+
+fn parse_port_token(raw: &str) -> Option<u16> {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("any") || t == "*" || t == "0" {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("http") {
+        return Some(80);
+    }
+    if t.eq_ignore_ascii_case("https") {
+        return Some(443);
+    }
+    t.parse::<u16>().ok().filter(|&p| p != 0)
+}
+
+fn format_ip_port(ip: IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    }
+}
+
+fn parse_ip_protocol(raw: &str) -> Option<u8> {
+    if raw.eq_ignore_ascii_case("tcp") {
+        Some(6)
+    } else if raw.eq_ignore_ascii_case("udp") {
+        Some(17)
+    } else if raw.eq_ignore_ascii_case("icmp") {
+        Some(1)
+    } else if raw.eq_ignore_ascii_case("any") || raw.eq_ignore_ascii_case("ip") {
+        None
+    } else {
+        raw.parse::<u8>().ok()
+    }
+}
+
+fn format_ip_protocol(proto: u8) -> String {
+    match proto {
+        6 => "tcp".to_string(),
+        17 => "udp".to_string(),
+        1 => "icmp".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_f5_algorithm(raw: &str) -> LbAlgorithm {
+    match raw {
+        "ratio-member" | "ratio-node" | "weighted-round-robin" => LbAlgorithm::WeightedRoundRobin,
+        "least-connections-member" | "least-connections-node" => LbAlgorithm::LeastConnections,
+        "source-address-hash" | "predictive-member" => LbAlgorithm::SourceIpHash,
+        _ => LbAlgorithm::RoundRobin,
+    }
+}
+
+const fn f5_algorithm_name(algo: LbAlgorithm) -> &'static str {
+    match algo {
+        LbAlgorithm::RoundRobin => "round-robin",
+        LbAlgorithm::WeightedRoundRobin => "ratio-member",
+        LbAlgorithm::LeastConnections => "least-connections-member",
+        LbAlgorithm::SourceIpHash => "source-address-hash",
+    }
+}
+
+fn parse_a10_algorithm(raw: &str) -> LbAlgorithm {
+    match raw {
+        "weighted-rr" => LbAlgorithm::WeightedRoundRobin,
+        "least-connection" => LbAlgorithm::LeastConnections,
+        "src-ip-hash" => LbAlgorithm::SourceIpHash,
+        _ => LbAlgorithm::RoundRobin,
+    }
+}
+
+const fn a10_algorithm_name(algo: LbAlgorithm) -> &'static str {
+    match algo {
+        LbAlgorithm::RoundRobin => "round-robin",
+        LbAlgorithm::WeightedRoundRobin => "weighted-rr",
+        LbAlgorithm::LeastConnections => "least-connection",
+        LbAlgorithm::SourceIpHash => "src-ip-hash",
+    }
+}
+
+fn parse_haproxy_algorithm(raw: &str) -> LbAlgorithm {
+    match raw {
+        "static-rr" => LbAlgorithm::WeightedRoundRobin,
+        "leastconn" => LbAlgorithm::LeastConnections,
+        "source" => LbAlgorithm::SourceIpHash,
+        _ => LbAlgorithm::RoundRobin,
+    }
+}
+
+const fn haproxy_algorithm_name(algo: LbAlgorithm) -> &'static str {
+    match algo {
+        LbAlgorithm::RoundRobin => "roundrobin",
+        LbAlgorithm::WeightedRoundRobin => "static-rr",
+        LbAlgorithm::LeastConnections => "leastconn",
+        LbAlgorithm::SourceIpHash => "source",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn f5_bigip_parse_and_emit_round_trip() {
+        let cfg = "\
+ltm pool /Common/web-pool {
+    load-balancing-mode least-connections-member
+    monitor /Common/http
+    members {
+        /Common/198.51.100.11:8080 {
+            address 198.51.100.11
+            ratio 2
+            track 10
+        }
+        /Common/198.51.100.12:8080 {
+            address 198.51.100.12
+            session user-disabled
+        }
+    }
+}
+ltm virtual /Common/web-vip {
+    destination /Common/203.0.113.10:443
+    ip-protocol tcp
+    pool /Common/web-pool
+    source-address-translation {
+        type automap
+    }
+}
+";
+        let mut model = NeutralConfig::new();
+        parse_lb_config(LbVendor::F5Bigip, cfg, &mut model);
+
+        let pool = model.lb_pools.get("web-pool").expect("pool");
+        assert_eq!(pool.algorithm, LbAlgorithm::LeastConnections);
+        assert_eq!(pool.health_monitor.as_deref(), Some("http"));
+        assert_eq!(pool.members.len(), 2);
+        assert_eq!(pool.members[0].weight, 2);
+        assert_eq!(pool.members[0].track_id, Some(10));
+        assert!(!pool.members[1].enabled);
+
+        let vs = model.virtual_servers.get("web-vip").expect("vs");
+        assert_eq!(vs.vip, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)));
+        assert_eq!(vs.vip_port, Some(443));
+        assert_eq!(vs.protocol, Some(6));
+        assert_eq!(vs.snat, SnatMode::Automap);
+
+        let emitted = emit_lb_config(LbVendor::F5Bigip, &model);
+        let mut reparsed = NeutralConfig::new();
+        parse_f5_bigip_lb(&emitted, &mut reparsed);
+        assert_eq!(model.lb_pools, reparsed.lb_pools);
+        assert_eq!(model.virtual_servers, reparsed.virtual_servers);
+    }
+
+    #[test]
+    fn a10_acos_parse_and_emit_round_trip() {
+        let cfg = "\
+slb server srv1 198.51.100.21
+slb server srv2 198.51.100.22
+slb service-group api-sg tcp
+    method weighted-rr
+    health-check https-hc
+    member srv1 8443
+        weight 4
+    member srv2 8443
+        disable
+slb virtual-server api-vs 203.0.113.20
+    port 443 tcp
+        service-group api-sg
+        source-nat pool 192.0.2.99
+        access-list API_CLIENTS
+";
+        let mut model = NeutralConfig::new();
+        parse_lb_config(LbVendor::A10Acos, cfg, &mut model);
+
+        let pool = model.lb_pools.get("api-sg").expect("pool");
+        assert_eq!(pool.algorithm, LbAlgorithm::WeightedRoundRobin);
+        assert_eq!(pool.members.len(), 2);
+        assert_eq!(
+            pool.members[0].address,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 21))
+        );
+        assert_eq!(pool.members[0].weight, 4);
+        assert!(!pool.members[1].enabled);
+
+        let vs = model.virtual_servers.get("api-vs").expect("vs");
+        assert_eq!(
+            vs.snat,
+            SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)))
+        );
+        assert_eq!(vs.source_filter_acl.as_deref(), Some("API_CLIENTS"));
+
+        let emitted = emit_lb_config(LbVendor::A10Acos, &model);
+        let mut reparsed = NeutralConfig::new();
+        parse_a10_slb(&emitted, &mut reparsed);
+        assert_eq!(model.lb_pools, reparsed.lb_pools);
+        assert_eq!(model.virtual_servers, reparsed.virtual_servers);
+    }
+
+    #[test]
+    fn haproxy_parse_and_emit_round_trip() {
+        let cfg = "\
+frontend app-fe
+    bind 203.0.113.30:80
+    mode http
+    source automap
+    default_backend app-be
+
+backend app-be
+    balance source
+    option httpchk GET /health
+    server srv1 198.51.100.31:8080 weight 3 check
+    server srv2 198.51.100.32:8080 disabled
+";
+        let mut model = NeutralConfig::new();
+        parse_lb_config(LbVendor::HaProxy, cfg, &mut model);
+
+        let pool = model.lb_pools.get("app-be").expect("pool");
+        assert_eq!(pool.algorithm, LbAlgorithm::SourceIpHash);
+        assert_eq!(pool.health_monitor.as_deref(), Some("httpchk GET /health"));
+        assert_eq!(pool.members.len(), 2);
+        assert_eq!(pool.members[0].weight, 3);
+        assert!(!pool.members[1].enabled);
+
+        let vs = model.virtual_servers.get("app-fe").expect("vs");
+        assert_eq!(vs.vip, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 30)));
+        assert_eq!(vs.vip_port, Some(80));
+        assert_eq!(vs.protocol, Some(6));
+        assert_eq!(vs.snat, SnatMode::Automap);
+
+        let emitted = emit_lb_config(LbVendor::HaProxy, &model);
+        let mut reparsed = NeutralConfig::new();
+        parse_haproxy_lb(&emitted, &mut reparsed);
+        assert_eq!(model.lb_pools, reparsed.lb_pools);
+        assert_eq!(model.virtual_servers, reparsed.virtual_servers);
+    }
+
+    #[test]
+    fn f5_ipv6_vrf_disabled_and_snat_pool_variants() {
+        let f5_edge = "\
+ltm pool v6-pool {
+    load-balancing-mode ratio-member
+    members {
+        [2001:db8::11]:8443 {
+            address 2001:db8::11
+            ratio 5
+        }
+    }
+}
+ltm virtual v6-vip {
+    route-domain prod
+    destination [2001:db8::10]:https
+    ip-protocol udp
+    pool v6-pool
+    source-address-translation {
+        type snat
+        pool 2001:db8::99
+    }
+    source-filter-acl V6_FILTER
+    disabled
+}
+ltm virtual any-vip {
+    destination 203.0.113.55:any
+    ip-protocol icmp
+    pool v6-pool
+}
+";
+        let mut f5_model = NeutralConfig::new();
+        parse_f5_bigip_lb(f5_edge, &mut f5_model);
+        let v6_vs = f5_model.virtual_servers.get("v6-vip").expect("v6-vip");
+        assert_eq!(v6_vs.vrf, "prod");
+        assert_eq!(v6_vs.vip_port, Some(443));
+        assert_eq!(v6_vs.protocol, Some(17));
+        assert!(!v6_vs.enabled);
+        assert_eq!(v6_vs.source_filter_acl.as_deref(), Some("V6_FILTER"));
+        let f5_out = emit_f5_bigip_lb(&f5_model);
+        let mut f5_re = NeutralConfig::new();
+        parse_f5_bigip_lb(&f5_out, &mut f5_re);
+        assert_eq!(f5_model.virtual_servers, f5_re.virtual_servers);
+        assert_eq!(f5_model.lb_pools, f5_re.lb_pools);
+    }
+
+    #[test]
+    fn a10_multiport_vrf_and_disabled_variants() {
+        let a10_edge = "\
+slb service-group sg-multi tcp
+    method src-ip-hash
+    member 198.51.100.41 80
+        track 7
+slb virtual-server multi-vs 203.0.113.40
+    vrf dmz
+    disable
+    port 80 tcp
+        service-group sg-multi
+        source-nat auto
+    port 443 udp
+        service-group sg-multi
+        disable
+";
+        let mut a10_model = NeutralConfig::new();
+        parse_a10_slb(a10_edge, &mut a10_model);
+        assert!(a10_model.virtual_servers.contains_key("multi-vs:80"));
+        assert!(a10_model.virtual_servers.contains_key("multi-vs:443"));
+        let a10_out = emit_a10_slb(&a10_model);
+        let mut a10_re = NeutralConfig::new();
+        parse_a10_slb(&a10_out, &mut a10_re);
+        assert_eq!(a10_model.lb_pools, a10_re.lb_pools);
+        assert_eq!(a10_model.virtual_servers, a10_re.virtual_servers);
+    }
+
+    #[test]
+    fn haproxy_edge_variants() {
+        let hap_edge = "\
+frontend edge-fe
+    bind 203.0.113.60:8080
+    ip-protocol 17
+    vrf edge
+    disabled
+    acl-filter EDGE_ACL
+    default_backend edge-be
+
+backend edge-be
+    balance leastconn
+    source 192.0.2.77
+    option tcp-check
+    server s1 198.51.100.61:9000 track 3
+";
+        let mut hap_model = NeutralConfig::new();
+        parse_haproxy_lb(hap_edge, &mut hap_model);
+        let fe = hap_model.virtual_servers.get("edge-fe").expect("edge-fe");
+        assert_eq!(fe.vrf, "edge");
+        assert!(!fe.enabled);
+        assert_eq!(fe.protocol, Some(17));
+        assert_eq!(fe.source_filter_acl.as_deref(), Some("EDGE_ACL"));
+        assert_eq!(
+            fe.snat,
+            SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)))
+        );
+        let hap_out = emit_haproxy_lb(&hap_model);
+        let mut hap_re = NeutralConfig::new();
+        parse_haproxy_lb(&hap_out, &mut hap_re);
+        assert_eq!(hap_model.lb_pools, hap_re.lb_pools);
+        assert_eq!(hap_model.virtual_servers, hap_re.virtual_servers);
+    }
+
+    #[test]
+    fn lb_codec_token_helpers() {
+        assert_eq!(parse_port_token("http"), Some(80));
+        assert_eq!(parse_port_token("https"), Some(443));
+        assert_eq!(parse_port_token("*"), None);
+        assert_eq!(parse_ip_protocol("any"), None);
+        assert_eq!(parse_ip_protocol("47"), Some(47));
+        assert_eq!(format_ip_protocol(47), "47");
+        assert_eq!(
+            parse_f5_algorithm("source-address-hash"),
+            LbAlgorithm::SourceIpHash
+        );
+        assert_eq!(
+            parse_a10_algorithm("least-connection"),
+            LbAlgorithm::LeastConnections
+        );
+        assert_eq!(
+            parse_haproxy_algorithm("static-rr"),
+            LbAlgorithm::WeightedRoundRobin
+        );
+    }
+}

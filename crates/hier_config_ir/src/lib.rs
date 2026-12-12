@@ -12,6 +12,7 @@
 pub mod codec;
 pub mod evpn;
 pub mod isis;
+pub mod load_balancer;
 pub mod nfv_sdwan;
 pub mod policy_fwd;
 pub mod primitives;
@@ -33,6 +34,7 @@ pub use isis::{
     DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,
     IsisProcess,
 };
+pub use load_balancer::{LbAlgorithm, LoadBalancerPool, PoolMember, SnatMode, VirtualServer};
 pub use nfv_sdwan::{
     LinkSlaMetrics, SdWanOverlayConfig, SdWanPathPolicy, SdWanSlaClass, SdWanTopologyMode,
     TransparentBridgeChain,

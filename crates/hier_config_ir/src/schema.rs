@@ -4,6 +4,7 @@ use crate::evpn::{
     EvpnType2Route, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
 use crate::isis::{IsisInterfaceConfig, IsisProcess};
+use crate::load_balancer::{LoadBalancerPool, VirtualServer};
 use crate::nfv_sdwan::{SdWanOverlayConfig, TransparentBridgeChain};
 use crate::policy_fwd::{NatPool, NatRule, NetworkObjectGroup, PbrPolicy, ServiceObjectGroup};
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
@@ -655,6 +656,12 @@ pub struct NeutralConfig {
     /// Optional SD-WAN overlay and application-aware path selection configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdwan_overlay: Option<SdWanOverlayConfig>,
+    /// Configured load-balancer backend pools keyed by pool name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lb_pools: BTreeMap<String, LoadBalancerPool>,
+    /// Configured load-balancer virtual servers (VIPs) keyed by virtual-server name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub virtual_servers: BTreeMap<String, VirtualServer>,
 }
 
 impl NeutralConfig {
