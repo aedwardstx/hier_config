@@ -72,6 +72,9 @@ const fn route_protocol_name(protocol: RouteProtocol) -> &'static str {
         RouteProtocol::Ebgp => "ebgp",
         RouteProtocol::Ibgp => "ibgp",
         RouteProtocol::EvpnType5 => "evpn_type5",
+        RouteProtocol::EigrpInternal => "eigrp",
+        RouteProtocol::EigrpExternal => "eigrpEX",
+        RouteProtocol::Rip => "rip",
     }
 }
 
@@ -1386,6 +1389,8 @@ const fn rib_install_reason(protocol: RouteProtocol) -> &'static str {
         RouteProtocol::Ebgp => "learned_ebgp",
         RouteProtocol::Ibgp => "learned_ibgp",
         RouteProtocol::EvpnType5 => "learned_evpn_type5",
+        RouteProtocol::EigrpInternal | RouteProtocol::EigrpExternal => "learned_eigrp",
+        RouteProtocol::Rip => "learned_rip",
     }
 }
 
