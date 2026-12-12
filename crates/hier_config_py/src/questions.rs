@@ -2,20 +2,25 @@
 //! and declarative verification assertions (`hier_config_dataplane`, `hier_config_questions`).
 
 use std::net::IpAddr;
+use std::sync::RwLock;
 
 use hier_config_dataplane::{
-    Flow, FlowDisposition, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
+    Dataplane, Flow, FlowDisposition, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
     Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange, RouteProtocol, TcpFlags, Trace,
 };
-use hier_config_ir::IpPrefix as IrIpPrefix;
+use hier_config_ir::{IpPrefix as IrIpPrefix, IsisLevel};
 use hier_config_questions::{
-    AnswerRow, AnswerTable, AnswerValue, AssertionResult, EdgeType, HeaderConstraint,
-    QuestionError, assert_all_flows_accepted, assert_no_flows_accepted,
-    assert_no_shadowed_filter_lines, assert_zero_undefined_references, disposition_name,
+    AdjacencyProtocol, AnswerRow, AnswerTable, AnswerValue, AssertionResult, AuditFinding,
+    AuditReport, EdgeType, EndpointSelector, HeaderConstraint, NetworkAuditSuite, QuestionError,
+    assert_all_flows_accepted, assert_no_flows_accepted, assert_no_shadowed_filter_lines,
+    assert_zero_undefined_references, disposition_name,
 };
 use pyo3::exceptions::{PyAssertionError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+
+use crate::topology::PyNetworkSnapshot;
+use crate::tree::PyRwLockExt;
 
 /// Converts an [`AnswerValue`] recursively into a native Python object.
 pub(crate) fn answer_value_to_py(py: Python<'_>, value: &AnswerValue) -> PyResult<Py<PyAny>> {
@@ -143,10 +148,129 @@ pub(crate) fn parse_route_protocol(raw: &str) -> PyResult<RouteProtocol> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "connected" => Ok(RouteProtocol::Connected),
         "static" => Ok(RouteProtocol::Static),
+        "ospf" => Ok(RouteProtocol::Ospf),
+        "ospf_inter_area" => Ok(RouteProtocol::OspfInterArea),
+        "isis_l1" => Ok(RouteProtocol::IsisL1),
+        "isis_l2" => Ok(RouteProtocol::IsisL2),
+        "ebgp" => Ok(RouteProtocol::Ebgp),
+        "ibgp" => Ok(RouteProtocol::Ibgp),
         other => Err(PyValueError::new_err(format!(
-            "unknown route protocol '{other}': expected 'connected' or 'static'"
+            "unknown route protocol '{other}': expected 'connected', 'static', 'ospf', \
+             'ospf_inter_area', 'isis_l1', 'isis_l2', 'ebgp', or 'ibgp'"
         ))),
     }
+}
+
+/// Parses an audit endpoint selector string into [`EndpointSelector`].
+///
+/// Accepted forms:
+/// - CIDR prefix (e.g. `"192.0.2.0/24"` or `"2001:db8::/32"`) or `"network:<cidr>"`
+/// - Bare IP address (e.g. `"192.0.2.1"` -> `/32`, `"2001:db8::1"` -> `/128`)
+/// - `"device:<name>"`
+/// - `"vrf:<node>:<vrf>"`
+/// - `"iface:<node>:<interface>"` or `"interface:<node>:<interface>"`
+pub(crate) fn parse_endpoint_selector(raw: &str) -> PyResult<EndpointSelector> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("device:") {
+        let name = rest.trim();
+        if name.is_empty() {
+            return Err(PyValueError::new_err(format!(
+                "invalid device selector '{raw}': device name must not be empty"
+            )));
+        }
+        return Ok(EndpointSelector::device(name));
+    }
+    if let Some(rest) = trimmed.strip_prefix("vrf:") {
+        let Some((node, vrf)) = rest.split_once(':') else {
+            return Err(PyValueError::new_err(format!(
+                "invalid VRF selector '{raw}': expected 'vrf:<node>:<vrf>'"
+            )));
+        };
+        let (node, vrf) = (node.trim(), vrf.trim());
+        if node.is_empty() || vrf.is_empty() {
+            return Err(PyValueError::new_err(format!(
+                "invalid VRF selector '{raw}': node and vrf must not be empty"
+            )));
+        }
+        return Ok(EndpointSelector::device_vrf(node, vrf));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("iface:")
+        .or_else(|| trimmed.strip_prefix("interface:"))
+    {
+        let Some((node, iface)) = rest.split_once(':') else {
+            return Err(PyValueError::new_err(format!(
+                "invalid interface selector '{raw}': expected 'iface:<node>:<interface>'"
+            )));
+        };
+        let (node, iface) = (node.trim(), iface.trim());
+        if node.is_empty() || iface.is_empty() {
+            return Err(PyValueError::new_err(format!(
+                "invalid interface selector '{raw}': node and interface must not be empty"
+            )));
+        }
+        return Ok(EndpointSelector::interface(node, iface));
+    }
+    if let Some(rest) = trimmed.strip_prefix("network:") {
+        return parse_ir_prefix(rest).map(EndpointSelector::network);
+    }
+    if let Ok(prefix) = parse_ir_prefix(trimmed) {
+        return Ok(EndpointSelector::network(prefix));
+    }
+    if let Ok(addr) = trimmed.parse::<IpAddr>() {
+        let prefix = match addr {
+            IpAddr::V4(v4) => hier_config_ir::Ipv4Prefix::new(v4, 32)
+                .map(IrIpPrefix::V4)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            IpAddr::V6(v6) => hier_config_ir::Ipv6Prefix::new(v6, 128)
+                .map(IrIpPrefix::V6)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        };
+        return Ok(EndpointSelector::network(prefix));
+    }
+    Err(PyValueError::new_err(format!(
+        "invalid endpoint selector '{raw}': expected CIDR prefix (e.g. '192.0.2.0/24'), \
+         'device:<name>', 'vrf:<node>:<vrf>', or 'iface:<node>:<interface>'"
+    )))
+}
+
+/// Parses an IS-IS level label into [`IsisLevel`].
+pub(crate) fn parse_isis_level(raw: &str) -> PyResult<IsisLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "level_1" | "level-1" | "l1" => Ok(IsisLevel::Level1),
+        "level_2" | "level-2" | "l2" => Ok(IsisLevel::Level2),
+        "level_1_2" | "level-1-2" | "l1_2" | "l1-2" | "l1l2" => Ok(IsisLevel::Level1_2),
+        other => Err(PyValueError::new_err(format!(
+            "unknown IS-IS level '{other}': expected 'level_1', 'level_2', or 'level_1_2'"
+        ))),
+    }
+}
+
+/// Parses an adjacency protocol label into [`AdjacencyProtocol`].
+pub(crate) fn parse_adjacency_protocol(raw: &str) -> PyResult<AdjacencyProtocol> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bgp" => Ok(AdjacencyProtocol::Bgp),
+        "ospf" => Ok(AdjacencyProtocol::Ospf),
+        "isis" | "is-is" => Ok(AdjacencyProtocol::Isis),
+        "l3" | "layer3" => Ok(AdjacencyProtocol::L3),
+        other => Err(PyValueError::new_err(format!(
+            "unknown adjacency protocol '{other}': expected 'bgp', 'ospf', 'isis', or 'l3'"
+        ))),
+    }
+}
+
+/// Builds an optional [`HeaderConstraint`] when any L3/L4 header filter is supplied.
+fn build_optional_header_constraint(
+    ip_protocols: Option<Vec<u8>>,
+    src_ports: Option<Vec<u16>>,
+    dst_ports: Option<Vec<u16>>,
+    ip_version: Option<u8>,
+) -> PyResult<Option<HeaderConstraint>> {
+    if ip_protocols.is_none() && src_ports.is_none() && dst_ports.is_none() && ip_version.is_none()
+    {
+        return Ok(None);
+    }
+    build_header_constraint(None, None, ip_protocols, src_ports, dst_ports, ip_version).map(Some)
 }
 
 /// Builds a [`HeaderConstraint`] from optional Python filter arguments.
@@ -594,4 +718,561 @@ pub(crate) fn py_assert_zero_undefined_references(
     #[gen_stub(override_type(type_repr="AnswerTable", imports=()))] table: &PyAnswerTable,
 ) -> PyAssertionResult {
     PyAssertionResult::from_result(assert_zero_undefined_references(&table.inner))
+}
+
+/// Single assertion evaluation outcome inside an `AuditReport`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(module = "hier_config._hier_config_rust", name = "AuditFinding")]
+#[derive(Debug, Clone)]
+pub struct PyAuditFinding {
+    inner: AuditFinding,
+}
+
+impl PyAuditFinding {
+    pub(crate) const fn from_finding(inner: AuditFinding) -> Self {
+        Self { inner }
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyAuditFinding {
+    /// Human-readable assertion name.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn name(&self) -> String {
+        self.inner.name.clone()
+    }
+
+    /// Whether the assertion passed.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    const fn passed(&self) -> bool {
+        self.inner.passed
+    }
+
+    /// Concise diagnostic explanation of the outcome.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn summary(&self) -> String {
+        self.inner.summary.clone()
+    }
+
+    /// Optional concrete packet witness (reachability proof or counterexample).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="Flow | None", imports=()))]
+    fn witness_flow(&self) -> Option<PyFlow> {
+        self.inner.witness_flow.map(|flow| PyFlow { inner: flow })
+    }
+
+    /// Optional concrete hop-by-hop trace for `witness_flow`.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="Trace | None", imports=()))]
+    fn witness_trace(&self) -> Option<PyTrace> {
+        self.inner.witness_trace.clone().map(PyTrace::from_trace)
+    }
+
+    /// Serializes this finding to pretty-printed JSON.
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn to_json(&self) -> PyResult<String> {
+        self.inner
+            .to_json()
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    const fn __bool__(&self) -> bool {
+        self.inner.passed
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __str__(&self) -> String {
+        self.inner.to_string()
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        format!(
+            "AuditFinding(name='{}', passed={}, summary={:?})",
+            self.inner.name, self.inner.passed, self.inner.summary,
+        )
+    }
+}
+
+/// Deterministic summary report returned by `NetworkAuditSuite.evaluate()`
+/// and `NetworkAuditSuite.evaluate_differential()`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(module = "hier_config._hier_config_rust", name = "AuditReport")]
+#[derive(Debug, Clone)]
+pub struct PyAuditReport {
+    inner: AuditReport,
+}
+
+impl PyAuditReport {
+    pub(crate) const fn from_report(inner: AuditReport) -> Self {
+        Self { inner }
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyAuditReport {
+    /// Count of passing assertions.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    const fn passed_count(&self) -> usize {
+        self.inner.passed_count
+    }
+
+    /// Count of failing assertions.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    const fn failed_count(&self) -> usize {
+        self.inner.failed_count
+    }
+
+    /// Whether every assertion in the suite passed.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    const fn all_passed(&self) -> bool {
+        self.inner.all_passed()
+    }
+
+    /// Ordered per-assertion `AuditFinding` entries.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="list[AuditFinding]", imports=()))]
+    fn findings(&self) -> Vec<PyAuditFinding> {
+        self.inner
+            .findings
+            .iter()
+            .cloned()
+            .map(PyAuditFinding::from_finding)
+            .collect()
+    }
+
+    /// Looks up a finding by assertion name, returning `None` if not present.
+    #[pyo3(signature = (name))]
+    #[gen_stub(override_return_type(type_repr="AuditFinding | None", imports=()))]
+    fn finding(
+        &self,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+    ) -> Option<PyAuditFinding> {
+        self.inner
+            .finding(name)
+            .cloned()
+            .map(PyAuditFinding::from_finding)
+    }
+
+    /// Raises `AssertionError` if any assertion in this report failed; otherwise returns `None`.
+    #[gen_stub(override_return_type(type_repr="None", imports=()))]
+    fn raise_for_failure(&self) -> PyResult<()> {
+        if self.inner.all_passed() {
+            Ok(())
+        } else {
+            Err(PyAssertionError::new_err(self.inner.to_string()))
+        }
+    }
+
+    /// Serializes this report to pretty-printed JSON.
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn to_json(&self) -> PyResult<String> {
+        self.inner
+            .to_json()
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    const fn __len__(&self) -> usize {
+        self.inner.findings.len()
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    const fn __bool__(&self) -> bool {
+        self.inner.all_passed()
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __str__(&self) -> String {
+        self.inner.to_string()
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        format!(
+            "AuditReport(passed_count={}, failed_count={})",
+            self.inner.passed_count, self.inner.failed_count,
+        )
+    }
+}
+
+/// Composable declarative network audit suite backed by `hier_config_questions::NetworkAuditSuite`.
+///
+/// Endpoint selector strings (`src`, `dst`) accept CIDR prefixes (e.g. `"192.0.2.0/24"`),
+/// `"device:<name>"`, `"vrf:<node>:<vrf>"`, or `"iface:<node>:<interface>"`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(module = "hier_config._hier_config_rust", name = "NetworkAuditSuite")]
+#[derive(Debug)]
+pub struct PyNetworkAuditSuite {
+    inner: RwLock<NetworkAuditSuite>,
+}
+
+impl PyNetworkAuditSuite {
+    fn suite_clone(&self) -> PyResult<NetworkAuditSuite> {
+        self.inner.read_py().map(|guard| guard.clone())
+    }
+
+    fn update_suite(&self, f: impl FnOnce(NetworkAuditSuite) -> NetworkAuditSuite) -> PyResult<()> {
+        let mut guard = self.inner.write_py()?;
+        let current = std::mem::take(&mut *guard);
+        *guard = f(current);
+        Ok(())
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyNetworkAuditSuite {
+    /// Creates an empty `NetworkAuditSuite` with optional hop and BDD node budgets.
+    #[new]
+    #[pyo3(signature = (*, max_hops = None, max_bdd_nodes = None))]
+    const fn new(
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_bdd_nodes: Option<usize>,
+    ) -> Self {
+        let mut suite = NetworkAuditSuite::new();
+        if let Some(hops) = max_hops {
+            suite = suite.with_max_hops(hops);
+        }
+        if let Some(nodes) = max_bdd_nodes {
+            suite = suite.with_max_bdd_nodes(nodes);
+        }
+        Self {
+            inner: RwLock::new(suite),
+        }
+    }
+
+    /// Asserts that `src` can reach `dst` under optional L3/L4 header constraints.
+    #[pyo3(signature = (
+        name,
+        src,
+        dst,
+        *,
+        ip_protocols = None,
+        src_ports = None,
+        dst_ports = None,
+        ip_version = None,
+        require_all_headers = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_network_can_reach<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] src: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] dst: &str,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] ip_protocols: Option<
+            Vec<u8>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] src_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] dst_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] ip_version: Option<u8>,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] require_all_headers: bool,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let src_sel = parse_endpoint_selector(src)?;
+        let dst_sel = parse_endpoint_selector(dst)?;
+        let headers =
+            build_optional_header_constraint(ip_protocols, src_ports, dst_ports, ip_version)?;
+        let name_owned = name.to_owned();
+        slf.update_suite(|s| {
+            s.assert_network_can_reach(name_owned, src_sel, dst_sel, headers, require_all_headers)
+        })?;
+        Ok(slf)
+    }
+
+    /// Asserts that `src` cannot reach `dst` under optional L3/L4 header constraints.
+    #[pyo3(signature = (
+        name,
+        src,
+        dst,
+        *,
+        ip_protocols = None,
+        src_ports = None,
+        dst_ports = None,
+        ip_version = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_network_cannot_reach<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] src: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] dst: &str,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] ip_protocols: Option<
+            Vec<u8>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] src_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] dst_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] ip_version: Option<u8>,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let src_sel = parse_endpoint_selector(src)?;
+        let dst_sel = parse_endpoint_selector(dst)?;
+        let headers =
+            build_optional_header_constraint(ip_protocols, src_ports, dst_ports, ip_version)?;
+        let name_owned = name.to_owned();
+        slf.update_suite(|s| s.assert_network_cannot_reach(name_owned, src_sel, dst_sel, headers))?;
+        Ok(slf)
+    }
+
+    /// Asserts that `device_a` and `device_b` have a compatible BGP session.
+    #[pyo3(signature = (name, device_a, device_b, *, expected_as_pair = None))]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_bgp_adjacency<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_a: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_b: &str,
+        #[gen_stub(override_type(type_repr="tuple[int, int] | None", imports=()))]
+        expected_as_pair: Option<(u32, u32)>,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let name_owned = name.to_owned();
+        let a_owned = device_a.to_owned();
+        let b_owned = device_b.to_owned();
+        slf.update_suite(|s| {
+            s.assert_bgp_adjacency(name_owned, a_owned, b_owned, expected_as_pair)
+        })?;
+        Ok(slf)
+    }
+
+    /// Asserts that `device_a` and `device_b` have a compatible OSPF adjacency.
+    #[pyo3(signature = (name, device_a, device_b, *, expected_area = None))]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_ospf_adjacency<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_a: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_b: &str,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] expected_area: Option<u32>,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let name_owned = name.to_owned();
+        let a_owned = device_a.to_owned();
+        let b_owned = device_b.to_owned();
+        slf.update_suite(|s| s.assert_ospf_adjacency(name_owned, a_owned, b_owned, expected_area))?;
+        Ok(slf)
+    }
+
+    /// Asserts that `device_a` and `device_b` have an established IS-IS adjacency.
+    #[pyo3(signature = (name, device_a, device_b, *, expected_level = None))]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_isis_adjacency<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_a: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_b: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] expected_level: Option<
+            String,
+        >,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let parsed_level = expected_level
+            .as_deref()
+            .map(parse_isis_level)
+            .transpose()?;
+        let name_owned = name.to_owned();
+        let a_owned = device_a.to_owned();
+        let b_owned = device_b.to_owned();
+        slf.update_suite(|s| s.assert_isis_adjacency(name_owned, a_owned, b_owned, parsed_level))?;
+        Ok(slf)
+    }
+
+    /// Asserts that `device_a` and `device_b` share at least one Layer 3 adjacency.
+    #[pyo3(signature = (name, device_a, device_b))]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_l3_adjacency<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_a: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_b: &str,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let name_owned = name.to_owned();
+        let a_owned = device_a.to_owned();
+        let b_owned = device_b.to_owned();
+        slf.update_suite(|s| s.assert_l3_adjacency(name_owned, a_owned, b_owned))?;
+        Ok(slf)
+    }
+
+    /// Asserts that `device_a` and `device_b` have no compatible adjacency on `protocol`
+    /// (`"bgp"`, `"ospf"`, `"isis"`, or `"l3"`).
+    #[pyo3(signature = (name, protocol, device_a, device_b))]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_no_protocol_adjacency<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] protocol: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_a: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_b: &str,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let proto = parse_adjacency_protocol(protocol)?;
+        let name_owned = name.to_owned();
+        let a_owned = device_a.to_owned();
+        let b_owned = device_b.to_owned();
+        slf.update_suite(|s| s.assert_no_protocol_adjacency(name_owned, proto, a_owned, b_owned))?;
+        Ok(slf)
+    }
+
+    /// Asserts that zero forwarding loops exist across the network.
+    #[pyo3(signature = (name))]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_no_forwarding_loops<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let name_owned = name.to_owned();
+        slf.update_suite(|s| s.assert_no_forwarding_loops(name_owned))?;
+        Ok(slf)
+    }
+
+    /// Asserts that all ECMP paths between `src` and `dst` agree on success/failure.
+    #[pyo3(signature = (
+        name,
+        src,
+        dst,
+        *,
+        ip_protocols = None,
+        src_ports = None,
+        dst_ports = None,
+        ip_version = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_multipath_consistency<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] src: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] dst: &str,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] ip_protocols: Option<
+            Vec<u8>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] src_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] dst_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] ip_version: Option<u8>,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let src_sel = parse_endpoint_selector(src)?;
+        let dst_sel = parse_endpoint_selector(dst)?;
+        let headers =
+            build_optional_header_constraint(ip_protocols, src_ports, dst_ports, ip_version)?;
+        let name_owned = name.to_owned();
+        slf.update_suite(|s| {
+            s.assert_multipath_consistency(name_owned, src_sel, dst_sel, headers)
+        })?;
+        Ok(slf)
+    }
+
+    /// Asserts that zero shadowed or unreachable ACL lines exist.
+    #[pyo3(signature = (name))]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_no_shadowed_acls<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let name_owned = name.to_owned();
+        slf.update_suite(|s| s.assert_no_shadowed_acls(name_owned))?;
+        Ok(slf)
+    }
+
+    /// Asserts that zero undefined structure references exist.
+    #[pyo3(signature = (name))]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_zero_undefined_references<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let name_owned = name.to_owned();
+        slf.update_suite(|s| s.assert_zero_undefined_references(name_owned))?;
+        Ok(slf)
+    }
+
+    /// Asserts that none of the `(src, dst)` `protected_flows` lose reachability
+    /// during `evaluate_differential()`.
+    #[pyo3(signature = (name, protected_flows))]
+    #[gen_stub(override_return_type(type_repr="NetworkAuditSuite", imports=()))]
+    fn assert_no_connectivity_regression<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] name: &str,
+        #[gen_stub(override_type(type_repr="list[tuple[str, str]]", imports=()))]
+        protected_flows: Vec<(String, String)>,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let parsed = protected_flows
+            .into_iter()
+            .map(|(src, dst)| {
+                let s = parse_endpoint_selector(&src)?;
+                let d = parse_endpoint_selector(&dst)?;
+                Ok((s, d, None))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let name_owned = name.to_owned();
+        slf.update_suite(|s| s.assert_no_connectivity_regression(name_owned, parsed))?;
+        Ok(slf)
+    }
+
+    /// Evaluates every assertion in this suite against `snapshot`.
+    #[pyo3(signature = (snapshot))]
+    #[gen_stub(override_return_type(type_repr="AuditReport", imports=()))]
+    fn evaluate(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="NetworkSnapshot", imports=()))]
+        snapshot: &PyNetworkSnapshot,
+    ) -> PyResult<PyAuditReport> {
+        let suite = self.suite_clone()?;
+        let snap = snapshot.snapshot_clone()?;
+        let report = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snap);
+            suite.evaluate(&snap, &dp)
+        });
+        Ok(PyAuditReport::from_report(report))
+    }
+
+    /// Evaluates this suite differentially against `reference_snapshot` and `candidate_snapshot`.
+    #[pyo3(signature = (reference_snapshot, candidate_snapshot))]
+    #[gen_stub(override_return_type(type_repr="AuditReport", imports=()))]
+    fn evaluate_differential(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="NetworkSnapshot", imports=()))]
+        reference_snapshot: &PyNetworkSnapshot,
+        #[gen_stub(override_type(type_repr="NetworkSnapshot", imports=()))]
+        candidate_snapshot: &PyNetworkSnapshot,
+    ) -> PyResult<PyAuditReport> {
+        let suite = self.suite_clone()?;
+        let ref_snap = reference_snapshot.snapshot_clone()?;
+        let cand_snap = candidate_snapshot.snapshot_clone()?;
+        let report = py.detach(move || {
+            let ref_dp = Dataplane::from_snapshot(&ref_snap);
+            let cand_dp = Dataplane::from_snapshot(&cand_snap);
+            suite.evaluate_differential(&ref_dp, &cand_dp)
+        });
+        Ok(PyAuditReport::from_report(report))
+    }
+
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn __len__(&self) -> PyResult<usize> {
+        self.inner.read_py().map(|guard| guard.len())
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> PyResult<String> {
+        let count = self.inner.read_py()?.len();
+        Ok(format!("NetworkAuditSuite(assertions={count})"))
+    }
 }

@@ -18,6 +18,8 @@ import hier_config.tree_algorithms
 __all__ = [
     "AnswerTable",
     "AssertionResult",
+    "AuditFinding",
+    "AuditReport",
     "ConfigViewInterface",
     "DuplicateChildError",
     "Flow",
@@ -29,6 +31,7 @@ __all__ = [
     "HConfigView",
     "HierConfigError",
     "InvalidConfigError",
+    "NetworkAuditSuite",
     "NetworkSnapshot",
     "NeutralConfig",
     "NodeComments",
@@ -107,6 +110,83 @@ class AssertionResult:
         r"""
         Raises `AssertionError` if the assertion failed; otherwise returns `None`.
         """
+    def __bool__(self) -> bool: ...
+
+@typing.final
+class AuditFinding:
+    r"""
+    Single assertion evaluation outcome inside an `AuditReport`.
+    """
+    @property
+    def name(self) -> str:
+        r"""
+        Human-readable assertion name.
+        """
+    @property
+    def passed(self) -> bool:
+        r"""
+        Whether the assertion passed.
+        """
+    @property
+    def summary(self) -> str:
+        r"""
+        Concise diagnostic explanation of the outcome.
+        """
+    @property
+    def witness_flow(self) -> Flow | None:
+        r"""
+        Optional concrete packet witness (reachability proof or counterexample).
+        """
+    @property
+    def witness_trace(self) -> Trace | None:
+        r"""
+        Optional concrete hop-by-hop trace for `witness_flow`.
+        """
+    def to_json(self) -> str:
+        r"""
+        Serializes this finding to pretty-printed JSON.
+        """
+    def __bool__(self) -> bool: ...
+
+@typing.final
+class AuditReport:
+    r"""
+    Deterministic summary report returned by `NetworkAuditSuite.evaluate()`
+    and `NetworkAuditSuite.evaluate_differential()`.
+    """
+    @property
+    def passed_count(self) -> int:
+        r"""
+        Count of passing assertions.
+        """
+    @property
+    def failed_count(self) -> int:
+        r"""
+        Count of failing assertions.
+        """
+    @property
+    def all_passed(self) -> bool:
+        r"""
+        Whether every assertion in the suite passed.
+        """
+    @property
+    def findings(self) -> list[AuditFinding]:
+        r"""
+        Ordered per-assertion `AuditFinding` entries.
+        """
+    def finding(self, name: str) -> AuditFinding | None:
+        r"""
+        Looks up a finding by assertion name, returning `None` if not present.
+        """
+    def raise_for_failure(self) -> None:
+        r"""
+        Raises `AssertionError` if any assertion in this report failed; otherwise returns `None`.
+        """
+    def to_json(self) -> str:
+        r"""
+        Serializes this report to pretty-printed JSON.
+        """
+    def __len__(self) -> int: ...
     def __bool__(self) -> bool: ...
 
 class ConfigViewInterface:
@@ -748,6 +828,140 @@ class HierConfigError(builtins.Exception):
     """
 
 @typing.final
+class NetworkAuditSuite:
+    r"""
+    Composable declarative network audit suite backed by `hier_config_questions::NetworkAuditSuite`.
+
+    Endpoint selector strings (`src`, `dst`) accept CIDR prefixes (e.g. `"192.0.2.0/24"`),
+    `"device:<name>"`, `"vrf:<node>:<vrf>"`, or `"iface:<node>:<interface>"`.
+    """
+    def __new__(
+        cls, *, max_hops: int | None = None, max_bdd_nodes: int | None = None
+    ) -> NetworkAuditSuite:
+        r"""
+        Creates an empty `NetworkAuditSuite` with optional hop and BDD node budgets.
+        """
+    def assert_network_can_reach(
+        self,
+        name: str,
+        src: str,
+        dst: str,
+        *,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+        require_all_headers: bool = False,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `src` can reach `dst` under optional L3/L4 header constraints.
+        """
+    def assert_network_cannot_reach(
+        self,
+        name: str,
+        src: str,
+        dst: str,
+        *,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `src` cannot reach `dst` under optional L3/L4 header constraints.
+        """
+    def assert_bgp_adjacency(
+        self,
+        name: str,
+        device_a: str,
+        device_b: str,
+        *,
+        expected_as_pair: tuple[int, int] | None = None,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `device_a` and `device_b` have a compatible BGP session.
+        """
+    def assert_ospf_adjacency(
+        self,
+        name: str,
+        device_a: str,
+        device_b: str,
+        *,
+        expected_area: int | None = None,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `device_a` and `device_b` have a compatible OSPF adjacency.
+        """
+    def assert_isis_adjacency(
+        self,
+        name: str,
+        device_a: str,
+        device_b: str,
+        *,
+        expected_level: str | None = None,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `device_a` and `device_b` have an established IS-IS adjacency.
+        """
+    def assert_l3_adjacency(
+        self, name: str, device_a: str, device_b: str
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `device_a` and `device_b` share at least one Layer 3 adjacency.
+        """
+    def assert_no_protocol_adjacency(
+        self, name: str, protocol: str, device_a: str, device_b: str
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `device_a` and `device_b` have no compatible adjacency on `protocol`
+        (`"bgp"`, `"ospf"`, `"isis"`, or `"l3"`).
+        """
+    def assert_no_forwarding_loops(self, name: str) -> NetworkAuditSuite:
+        r"""
+        Asserts that zero forwarding loops exist across the network.
+        """
+    def assert_multipath_consistency(
+        self,
+        name: str,
+        src: str,
+        dst: str,
+        *,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that all ECMP paths between `src` and `dst` agree on success/failure.
+        """
+    def assert_no_shadowed_acls(self, name: str) -> NetworkAuditSuite:
+        r"""
+        Asserts that zero shadowed or unreachable ACL lines exist.
+        """
+    def assert_zero_undefined_references(self, name: str) -> NetworkAuditSuite:
+        r"""
+        Asserts that zero undefined structure references exist.
+        """
+    def assert_no_connectivity_regression(
+        self, name: str, protected_flows: list[tuple[str, str]]
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that none of the `(src, dst)` `protected_flows` lose reachability
+        during `evaluate_differential()`.
+        """
+    def evaluate(self, snapshot: NetworkSnapshot) -> AuditReport:
+        r"""
+        Evaluates every assertion in this suite against `snapshot`.
+        """
+    def evaluate_differential(
+        self, reference_snapshot: NetworkSnapshot, candidate_snapshot: NetworkSnapshot
+    ) -> AuditReport:
+        r"""
+        Evaluates this suite differentially against `reference_snapshot` and `candidate_snapshot`.
+        """
+    def __len__(self) -> int: ...
+
+@typing.final
 class NetworkSnapshot:
     r"""
     Multi-device network snapshot holding vendor-neutral device configurations,
@@ -919,6 +1133,28 @@ class NetworkSnapshot:
     def unused_structures(self, *, nodes: list[str] | None = None) -> AnswerTable:
         r"""
         Scans devices in this snapshot for defined structures that are never referenced.
+        """
+    def bgp_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates BGP peer session compatibility across this snapshot.
+        """
+    def ospf_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates OSPF interface adjacency compatibility across this snapshot.
+        """
+    def isis_edges(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns established L1/L2 IS-IS neighbor adjacencies across this snapshot.
+        """
+    def isis_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates IS-IS interface adjacency compatibility across this snapshot.
         """
 
 @typing.final

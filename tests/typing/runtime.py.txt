@@ -80,6 +80,9 @@ assert hier_config.Flow is native.Flow
 assert hier_config.Trace is native.Trace
 assert hier_config.AnswerTable is native.AnswerTable
 assert hier_config.AssertionResult is native.AssertionResult
+assert hier_config.NetworkAuditSuite is native.NetworkAuditSuite
+assert hier_config.AuditReport is native.AuditReport
+assert hier_config.AuditFinding is native.AuditFinding
 snap = hier_config.NetworkSnapshot()
 snap.add_device("r1", neutral)
 assert snap.device_names() == ["r1"]
@@ -88,3 +91,5 @@ assert flow.src_ip == "10.0.0.1"
 routes = snap.routes()
 assert routes.question == "routes"
 assert hier_config.assert_zero_undefined_references(snap.undefined_references()).passed is True
+audit_report = hier_config.NetworkAuditSuite().assert_zero_undefined_references("clean").evaluate(snap)
+assert audit_report.all_passed is True

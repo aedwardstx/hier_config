@@ -2,7 +2,7 @@
 
 `hier_config` includes an in-process, multi-device network verification engine implemented in pure Rust (`hier_config_topology`, `hier_config_dataplane`, and `hier_config_questions`) and exposed to Python with zero external runtime dependencies beyond `pydantic`.
 
-You can assemble device configurations from multiple vendors into a `NetworkSnapshot`, synthesize Layer 1/2/3 topology graphs, converge static, OSPF, and BGP routing tables, trace concrete packets, run symbolic BDD all-packets reachability and ACL shadowing checks, and preview the blast radius of a `WorkflowRemediation` before pushing a change.
+You can assemble device configurations from multiple vendors into a `NetworkSnapshot`, synthesize Layer 1/2/3 topology graphs, converge static, OSPF, IS-IS, and BGP routing tables, trace concrete packets, run symbolic BDD all-packets reachability and ACL shadowing checks, declare reusable intent checks with `NetworkAuditSuite`, and preview the blast radius of a `WorkflowRemediation` before pushing a change.
 
 ## Building a `NetworkSnapshot`
 
@@ -157,23 +157,80 @@ undef = snapshot.undefined_references()
 unused = snapshot.unused_structures()
 ```
 
-## OSPF, BGP Convergence, and Route Queries
+## OSPF, IS-IS, BGP Convergence, and Session Compatibility
 
-When building the dataplane for a `NetworkSnapshot`, `hier_config_dataplane` runs deterministic fixed-point control-plane convergence across connected routes, static routes, OSPF areas, and eBGP/iBGP sessions with prefix-list, AS-path, community, and `RoutePolicy` evaluation (bounded by `MAX_CONTROL_PLANE_ITERATIONS` to guard against non-convergent policy cycles).
+When building the dataplane for a `NetworkSnapshot`, `hier_config_dataplane` runs deterministic fixed-point control-plane convergence across connected routes, static routes, OSPF areas, IS-IS Level 1 / Level 2 areas, and eBGP/iBGP sessions with prefix-list, AS-path, community, and `RoutePolicy` evaluation (bounded by `MAX_CONTROL_PLANE_ITERATIONS` to guard against non-convergent policy cycles).
 
-Query the converged per-VRF RIBs with `snapshot.routes()`:
+Query the converged per-VRF RIBs with `snapshot.routes()` (filtering by protocols such as `"connected"`, `"static"`, `"ospf"`, `"ospf_inter_area"`, `"isis_l1"`, `"isis_l2"`, `"ebgp"`, `"ibgp"`):
 
 ```python
 bgp_routes = snapshot.routes(
     nodes=["r1"],
     vrfs=["default"],
-    protocols=["bgp"],
+    protocols=["ebgp"],
 )
 for row in bgp_routes.rows():
     print(row)
 ```
 
-In Rust (`hier_config_questions`), `bgp_session_compatibility` and `ospf_session_compatibility` questions are also available to inspect session establishment status across the snapshot.
+Inspect routing protocol adjacencies and session establishment health directly from Python:
+
+- `snapshot.bgp_session_compatibility(nodes=None)` — checks AS alignment, reciprocal neighbor configuration, TCP MD5 password match, administrative status, and L3/RIB peer reachability (`UNIQUE_MATCH`, `NO_REMOTE_AS`, `INCOMPATIBLE`).
+- `snapshot.ospf_session_compatibility(nodes=None)` — checks Layer 3 adjacency, OSPF area agreement, and passive-interface status (`UNIQUE_MATCH`, `PASSIVE`, `AREA_MISMATCH`, `INCOMPATIBLE`).
+- `snapshot.isis_edges(nodes=None)` — returns established Level 1 / Level 2 IS-IS neighbor adjacencies with area IDs, system IDs, levels, and circuit network types.
+- `snapshot.isis_session_compatibility(nodes=None)` — diagnoses IS-IS interface adjacency compatibility (`UNIQUE_MATCH`, `PASSIVE`, `AREA_MISMATCH`, `LEVEL_MISMATCH`, `NETWORK_TYPE_MISMATCH`, `AUTH_MISMATCH`, `INCOMPATIBLE`).
+
+## Declarative Network Audit DSL (`NetworkAuditSuite`)
+
+For CI gates and pre-change verification, `NetworkAuditSuite` provides a composable assertion DSL that resolves CIDR prefixes (`"192.0.2.0/24"`), devices (`"device:r1"`), VRFs (`"vrf:r1:default"`), and interfaces (`"iface:r1:Ethernet1"`) directly against a `NetworkSnapshot` and returns a deterministic `AuditReport` of `AuditFinding` entries (complete with concrete witness `Flow` and `Trace` proofs or counterexamples):
+
+```python
+from hier_config import NetworkAuditSuite
+
+report = (
+    NetworkAuditSuite()
+    .assert_network_can_reach(
+        "net_a_reaches_net_z",
+        "192.0.2.0/25",
+        "198.51.100.0/24",
+        ip_protocols=[6],
+        dst_ports=[443],
+        require_all_headers=True,
+    )
+    .assert_network_cannot_reach(
+        "net_a_isolated_from_net_x",
+        "192.0.2.0/25",
+        "203.0.113.0/24",
+    )
+    .assert_isis_adjacency("r1_r2_isis", "r1", "r2", expected_level="level_1_2")
+    .assert_bgp_adjacency("r1_r2_bgp", "r1", "r2", expected_as_pair=(65001, 65002))
+    .assert_ospf_adjacency("r1_r2_ospf", "r1", "r2", expected_area=0)
+    .assert_l3_adjacency("r1_r2_l3", "r1", "r2")
+    .assert_no_protocol_adjacency("no_edge_bgp", "bgp", "r1", "r3")
+    .assert_no_forwarding_loops("no_loops")
+    .assert_multipath_consistency("ecmp_consistent", "device:r1", "198.51.100.0/24")
+    .assert_no_shadowed_acls("no_shadowed_acls")
+    .assert_zero_undefined_references("no_undef_refs")
+    .evaluate(snapshot)
+)
+
+report.raise_for_failure()
+print(report.to_json())
+```
+
+To verify that a candidate configuration change does not break protected flows, register `assert_no_connectivity_regression()` and call `evaluate_differential(reference_snapshot, candidate_snapshot)`:
+
+```python
+diff_report = (
+    NetworkAuditSuite()
+    .assert_no_connectivity_regression(
+        "protect_a_to_z",
+        [("192.0.2.0/25", "198.51.100.0/24")],
+    )
+    .evaluate_differential(reference_snapshot, candidate_snapshot)
+)
+diff_report.raise_for_failure()
+```
 
 ## Assertions for CI and Pre-Change Gates
 

@@ -91,7 +91,7 @@ fn subclassable_constructors_preserve_the_requested_subclass() {
             "{constructor}"
         );
     }
-    assert_eq!(final_constructors.len(), 2);
+    assert_eq!(final_constructors.len(), 3);
 }
 
 #[test]

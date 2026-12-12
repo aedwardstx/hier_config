@@ -7,9 +7,10 @@ use std::sync::{Arc, RwLock};
 use hier_config_dataplane::{Dataplane, StartLocation};
 use hier_config_ir::{Ipv4Prefix, Ipv6Prefix};
 use hier_config_questions::{
-    DifferentialReachabilityQuestion, EdgesQuestion, FilterLineReachabilityQuestion,
-    ReachabilityQuestion, RoutesQuestion, TestFiltersQuestion, TracerouteQuestion,
-    UndefinedReferencesQuestion, UnusedStructuresQuestion,
+    BgpSessionCompatibilityQuestion, DifferentialReachabilityQuestion, EdgesQuestion,
+    FilterLineReachabilityQuestion, IsisEdgesQuestion, IsisSessionCompatibilityQuestion,
+    OspfSessionCompatibilityQuestion, ReachabilityQuestion, RoutesQuestion, TestFiltersQuestion,
+    TracerouteQuestion, UndefinedReferencesQuestion, UnusedStructuresQuestion,
 };
 use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
@@ -667,6 +668,94 @@ impl PyNetworkSnapshot {
         }
         let snapshot = self.snapshot_clone()?;
         let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Evaluates BGP peer session compatibility across this snapshot.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn bgp_session_compatibility(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = BgpSessionCompatibilityQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Evaluates OSPF interface adjacency compatibility across this snapshot.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn ospf_session_compatibility(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = OspfSessionCompatibilityQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns established L1/L2 IS-IS neighbor adjacencies across this snapshot.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn isis_edges(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = IsisEdgesQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Evaluates IS-IS interface adjacency compatibility across this snapshot.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn isis_session_compatibility(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = IsisSessionCompatibilityQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
         Ok(PyAnswerTable::from_table(table))
     }
 

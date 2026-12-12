@@ -8,9 +8,12 @@ from _hier_config_rust import HConfig as LegacyHConfig
 from hier_config import (
     AnswerTable,
     AssertionResult,
+    AuditFinding,
+    AuditReport,
     Flow,
     HConfig,
     HConfigChild,
+    NetworkAuditSuite,
     NetworkSnapshot,
     NeutralConfig,
     Platform,
@@ -32,7 +35,10 @@ from hier_config.platforms.models import Vlan
 from hier_config.platforms.view_base import ConfigViewInterfaceBase, HConfigViewBase
 from hier_config.questions import AnswerTable as QuestionsAnswerTable
 from hier_config.questions import AssertionResult as QuestionsAssertionResult
+from hier_config.questions import AuditFinding as QuestionsAuditFinding
+from hier_config.questions import AuditReport as QuestionsAuditReport
 from hier_config.questions import Flow as QuestionsFlow
+from hier_config.questions import NetworkAuditSuite as QuestionsNetworkAuditSuite
 from hier_config.questions import Trace as QuestionsTrace
 from hier_config.registry import get_hconfig_driver
 from hier_config.root import HConfig as RootFacade
@@ -145,6 +151,66 @@ assert_type(snap.routes(), AnswerTable)
 assert_type(snap.edges("layer3"), AnswerTable)
 assert_type(snap.undefined_references(), AnswerTable)
 assert_type(snap.unused_structures(), AnswerTable)
+assert_type(snap.bgp_session_compatibility(), AnswerTable)
+assert_type(snap.ospf_session_compatibility(), AnswerTable)
+assert_type(snap.isis_edges(), AnswerTable)
+assert_type(snap.isis_session_compatibility(), AnswerTable)
+
+suite = NetworkAuditSuite()
+assert_type(suite, QuestionsNetworkAuditSuite)
+assert_type(
+    suite.assert_network_can_reach("a_to_z", "192.0.2.0/24", "198.51.100.0/24"),
+    NetworkAuditSuite,
+)
+assert_type(
+    suite.assert_network_cannot_reach("a_no_x", "192.0.2.0/24", "203.0.113.0/24"),
+    NetworkAuditSuite,
+)
+assert_type(
+    suite.assert_bgp_adjacency("bgp", "r1", "r2", expected_as_pair=(65001, 65002)),
+    NetworkAuditSuite,
+)
+assert_type(
+    suite.assert_ospf_adjacency("ospf", "r1", "r2", expected_area=0),
+    NetworkAuditSuite,
+)
+assert_type(
+    suite.assert_isis_adjacency("isis", "r1", "r2", expected_level="level_1_2"),
+    NetworkAuditSuite,
+)
+assert_type(suite.assert_l3_adjacency("l3", "r1", "r2"), NetworkAuditSuite)
+assert_type(
+    suite.assert_no_protocol_adjacency("no_bgp", "bgp", "r1", "r2"),
+    NetworkAuditSuite,
+)
+assert_type(suite.assert_no_forwarding_loops("no_loops"), NetworkAuditSuite)
+assert_type(
+    suite.assert_multipath_consistency("ecmp", "192.0.2.0/24", "198.51.100.0/24"),
+    NetworkAuditSuite,
+)
+assert_type(suite.assert_no_shadowed_acls("no_shadowed"), NetworkAuditSuite)
+assert_type(suite.assert_zero_undefined_references("no_undef"), NetworkAuditSuite)
+assert_type(
+    suite.assert_no_connectivity_regression("no_reg", [("192.0.2.0/24", "198.51.100.0/24")]),
+    NetworkAuditSuite,
+)
+audit_report = suite.evaluate(snap)
+assert_type(audit_report, QuestionsAuditReport)
+assert_type(audit_report.passed_count, int)
+assert_type(audit_report.failed_count, int)
+assert_type(audit_report.all_passed, bool)
+assert_type(audit_report.findings, list[QuestionsAuditFinding])
+assert_type(audit_report.finding("a_to_z"), AuditFinding | None)
+assert_type(audit_report.to_json(), str)
+assert_type(suite.evaluate_differential(snap, snap), AuditReport)
+if audit_report.findings:
+    f0 = audit_report.findings[0]
+    assert_type(f0.name, str)
+    assert_type(f0.passed, bool)
+    assert_type(f0.summary, str)
+    assert_type(f0.witness_flow, Flow | None)
+    assert_type(f0.witness_trace, Trace | None)
+    assert_type(f0.to_json(), str)
 
 res_all = assert_all_flows_accepted(tr_table)
 assert_type(res_all, QuestionsAssertionResult)

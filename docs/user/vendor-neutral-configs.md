@@ -1,6 +1,6 @@
 # Vendor-Neutral Configs
 
-`NeutralConfig` is a bidirectional, vendor-neutral intermediate representation (IR) of a network device configuration, backed by the Rust `hier_config_ir` crate. Unlike [Config Views](config-views.md) — which provide a read-only facade over an `HConfig` tree — `NeutralConfig` lowers vendor CLI syntax into typed neutral structures *and* renders back into a target vendor `HConfig`.
+`NeutralConfig` is a bidirectional, vendor-neutral intermediate representation (IR) of a network device configuration, backed by the pure-data `hier_config_ir` schema crate and the vendor lowering/rendering codecs in `hier_config_codecs`. Unlike [Config Views](config-views.md) — which provide a read-only facade over an `HConfig` tree — `NeutralConfig` lowers vendor CLI syntax into typed neutral structures *and* renders back into a target vendor `HConfig`.
 
 Commands that are not yet modeled in the neutral IR are never silently discarded. Instead, they are preserved in an attached `residual_config` (`HConfig`) tree under their canonical parent stanzas.
 
@@ -29,7 +29,7 @@ assert neutral.source_platform == Platform.CISCO_IOS
 assert not neutral.has_residuals
 ```
 
-Before lowering, the platform codec canonicalizes abbreviations and parent section headers (for example, `interface Gi0/1` becomes `interface GigabitEthernet0/1`). Every command consumed by the codec populates the typed neutral model (hostname, VRFs, VLANs, interfaces, IPv4/IPv6 ACLs, static routes, OSPF, BGP, prefix lists, and route policies). Any unconsumed leaf is projected into `neutral.residual_config` along with its minimal canonical ancestor path.
+Before lowering, the platform codec in `hier_config_codecs` canonicalizes abbreviations and parent section headers (for example, `interface Gi0/1` becomes `interface GigabitEthernet0/1`). Every command consumed by the codec populates the typed neutral model (hostname, VRFs, VLANs, interfaces, IPv4/IPv6 ACLs, static routes, OSPF, IS-IS, BGP, prefix lists, and route policies). Any unconsumed leaf is projected into `neutral.residual_config` along with its minimal canonical ancestor path.
 
 ## Same-Vendor Lossless Round-Trip
 
@@ -140,15 +140,15 @@ assert "synthetic-example-key" in "\n".join(rendered.to_lines())
 
 ## Supported Platforms (All 14 `Platform` Variants)
 
-Every `Platform` enum variant in `hier_config` has a registered codec in `hier_config_ir` and supports lossless same-vendor round-tripping:
+Every `Platform` enum variant in `hier_config` has a registered codec in `hier_config_codecs` (targeting the `hier_config_ir` schema) and supports lossless same-vendor round-tripping:
 
 | Platform | Enum Value | Neutral Modeling Depth |
 |----------|------------|------------------------|
-| Cisco IOS / IOS-XE | `Platform.CISCO_IOS` | Tier-1 full codec: hostname, VRFs, VLANs, L2/L3 interfaces, LAGs, IPv4/IPv6 ACLs, static routes, OSPF, BGP, prefix lists, route-maps |
-| Arista EOS | `Platform.ARISTA_EOS` | Tier-1 full codec: hostname, VRFs, VLANs, L2/L3 interfaces, port-channels, IPv4/IPv6 ACLs, static routes, OSPF, BGP, prefix lists, route-maps |
-| Juniper Junos | `Platform.JUNIPER_JUNOS` | Tier-1 full codec (set-style syntax): hostname, routing-instances, VLANs, interfaces, firewall filters, static routes, OSPF, BGP, prefix lists, policy-options |
-| Cisco NX-OS | `Platform.CISCO_NXOS` | Expanded codec: hostname, VRFs, VLANs, L2/L3 interfaces, ACLs, static routes, OSPF, BGP |
-| Cisco IOS XR | `Platform.CISCO_XR` | Expanded codec: hostname, VRFs, interfaces, ACLs, static routes, OSPF, BGP |
+| Cisco IOS / IOS-XE | `Platform.CISCO_IOS` | Tier-1 full codec: hostname, VRFs, VLANs, L2/L3 interfaces, LAGs, IPv4/IPv6 ACLs, static routes, OSPF, IS-IS, BGP, prefix lists, route-maps |
+| Arista EOS | `Platform.ARISTA_EOS` | Tier-1 full codec: hostname, VRFs, VLANs, L2/L3 interfaces, port-channels, IPv4/IPv6 ACLs, static routes, OSPF, IS-IS, BGP, prefix lists, route-maps |
+| Juniper Junos | `Platform.JUNIPER_JUNOS` | Tier-1 full codec (set-style syntax): hostname, routing-instances, VLANs, interfaces, firewall filters, static routes, OSPF, IS-IS, BGP, prefix lists, policy-options |
+| Cisco NX-OS | `Platform.CISCO_NXOS` | Expanded codec: hostname, VRFs, VLANs, L2/L3 interfaces, ACLs, static routes, OSPF, IS-IS, BGP |
+| Cisco IOS XR | `Platform.CISCO_XR` | Expanded codec: hostname, VRFs, interfaces, ACLs, static routes, OSPF, IS-IS, BGP |
 | VyOS | `Platform.VYOS` | Expanded codec (set-style syntax): hostname, interfaces, firewall rules, static routes, OSPF, BGP |
 | Fortinet FortiOS | `Platform.FORTINET_FORTIOS` | Expanded codec: hostname, interfaces, firewall policies, static routes, BGP/OSPF |
 | Nokia SR Linux | `Platform.NOKIA_SRL` | Baseline codec: hostname, interfaces, lossless residual round-trip |

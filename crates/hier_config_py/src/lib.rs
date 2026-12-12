@@ -31,7 +31,10 @@ use child::PyHConfigChild;
 use children::{PyHConfigChildren, PyHConfigChildrenIter};
 use errors::{DuplicateChildError, HierConfigError, InvalidConfigError, UnmodeledResidualError};
 use neutral::PyNeutralConfig;
-use questions::{PyAnswerTable, PyAssertionResult, PyFlow, PyTrace};
+use questions::{
+    PyAnswerTable, PyAssertionResult, PyAuditFinding, PyAuditReport, PyFlow, PyNetworkAuditSuite,
+    PyTrace,
+};
 use root::PyHConfig;
 use topology::PyNetworkSnapshot;
 
@@ -206,6 +209,9 @@ fn _hier_config_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTrace>()?;
     m.add_class::<PyAnswerTable>()?;
     m.add_class::<PyAssertionResult>()?;
+    m.add_class::<PyAuditFinding>()?;
+    m.add_class::<PyAuditReport>()?;
+    m.add_class::<PyNetworkAuditSuite>()?;
     m.add_class::<workflow::PyWorkflowRemediation>()?;
     view::register(m)?;
     Ok(())

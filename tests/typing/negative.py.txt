@@ -4,6 +4,7 @@ from hier_config import (
     Flow,
     HConfig,
     HConfigChild,
+    NetworkAuditSuite,
     NetworkSnapshot,
     NeutralConfig,
     Platform,
@@ -66,3 +67,8 @@ table = snap.routes()
 bad_rows: str = table.rows()  # error: mypy=assignment pyright=reportAssignmentType
 assert_all_flows_accepted("not a table")  # error: mypy=arg-type pyright=reportArgumentType
 bad_passed: str = assert_all_flows_accepted(table).passed  # error: mypy=assignment pyright=reportAssignmentType
+
+suite = NetworkAuditSuite()
+suite.evaluate("not a snapshot")  # error: mypy=arg-type pyright=reportArgumentType
+suite.assert_bgp_adjacency("bgp", "r1", "r2", expected_as_pair="65001")  # error: mypy=arg-type pyright=reportArgumentType
+bad_report_flag: str = suite.evaluate(snap).all_passed  # error: mypy=assignment pyright=reportAssignmentType

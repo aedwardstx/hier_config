@@ -41,7 +41,10 @@ from .plugins import RemediationPlugin
 from .questions import (
     AnswerTable,
     AssertionResult,
+    AuditFinding,
+    AuditReport,
     Flow,
+    NetworkAuditSuite,
     Trace,
     assert_all_flows_accepted,
     assert_no_flows_accepted,
@@ -63,6 +66,8 @@ from .workflows import WorkflowRemediation
 __all__ = (
     "AnswerTable",
     "AssertionResult",
+    "AuditFinding",
+    "AuditReport",
     "ChangeDetail",
     "ConfigViewInterfaceBase",
     "DriverNotFoundError",
@@ -87,6 +92,7 @@ __all__ = (
     "NegationRule",
     "NegationStrategy",
     "NegationSubRule",
+    "NetworkAuditSuite",
     "NetworkSnapshot",
     "NeutralConfig",
     "Platform",

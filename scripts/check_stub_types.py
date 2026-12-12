@@ -390,6 +390,8 @@ def build_probes() -> dict[str, list[object]]:
         for name in (
             "AnswerTable",
             "AssertionResult",
+            "AuditFinding",
+            "AuditReport",
             "ConfigViewInterface",
             "Flow",
             "HConfig",
@@ -397,6 +399,7 @@ def build_probes() -> dict[str, list[object]]:
             "HConfigChild",
             "HConfigChildren",
             "HConfigView",
+            "NetworkAuditSuite",
             "NetworkSnapshot",
             "NeutralConfig",
             "Trace",
@@ -438,6 +441,7 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     from hier_config import (
         Flow,
         HConfig,
+        NetworkAuditSuite,
         NetworkSnapshot,
         Platform,
         assert_all_flows_accepted,
@@ -490,6 +494,15 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     probes["Trace"].extend(traces)
     probes["AnswerTable"].append(table)
     probes["AssertionResult"].append(assertion_res)
+    audit_suite = NetworkAuditSuite().assert_network_can_reach(
+        "r1_to_r2",
+        "10.255.0.1/32",
+        "10.255.0.2/32",
+    )
+    audit_report = audit_suite.evaluate(snap)
+    probes["NetworkAuditSuite"].append(audit_suite)
+    probes["AuditReport"].append(audit_report)
+    probes["AuditFinding"].extend(audit_report.findings)
 
 
 def _neutral_probes(by_platform: dict[str, list[HConfig]]) -> list[object]:
