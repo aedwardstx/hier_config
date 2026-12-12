@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 
 use hier_config_core::{Platform, config_from_text};
-use hier_config_ir::{Ipv4Prefix, Ipv6Prefix, lower_tree};
+use hier_config_ir::{
+    AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, lower_tree,
+};
 use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
 };
@@ -209,6 +211,9 @@ pub struct LoadedSnapshot {
     pub root: PathBuf,
     /// Detected [`Platform`] per canonical device name.
     pub device_platforms: BTreeMap<String, Platform>,
+    /// Additional host iptables chains beyond `INPUT`/`OUTPUT` (e.g. `filter::FORWARD`),
+    /// keyed by host name.
+    pub host_extra_filters: BTreeMap<String, Vec<IpAccessList>>,
     /// Total number of snapshot files read.
     pub files_loaded: usize,
     /// Cumulative number of bytes read across all snapshot files.
@@ -325,6 +330,7 @@ impl BatfishSnapshotLoader {
         let mut tracker = BudgetTracker::new(self.config);
         let mut snapshot = NetworkSnapshot::new();
         let mut device_platforms = BTreeMap::new();
+        let mut host_extra_filters = BTreeMap::new();
 
         self.load_configs(
             &canonical_root,
@@ -332,13 +338,19 @@ impl BatfishSnapshotLoader {
             &mut snapshot,
             &mut device_platforms,
         )?;
-        self.load_hosts(&canonical_root, &mut tracker, &mut snapshot)?;
+        self.load_hosts(
+            &canonical_root,
+            &mut tracker,
+            &mut snapshot,
+            &mut host_extra_filters,
+        )?;
         self.load_layer1(&canonical_root, &mut tracker, &mut snapshot)?;
 
         Ok(LoadedSnapshot {
             snapshot,
             root: canonical_root,
             device_platforms,
+            host_extra_filters,
             files_loaded: tracker.files_loaded,
             bytes_loaded: tracker.bytes_loaded,
         })
@@ -412,6 +424,7 @@ impl BatfishSnapshotLoader {
         canonical_root: &Path,
         tracker: &mut BudgetTracker,
         snapshot: &mut NetworkSnapshot,
+        host_extra_filters: &mut BTreeMap<String, Vec<IpAccessList>>,
     ) -> Result<(), SnapshotLoadError> {
         let hosts_dir = canonical_root.join("hosts");
         if !hosts_dir.exists() {
@@ -441,7 +454,27 @@ impl BatfishSnapshotLoader {
                     path: confined_file.clone(),
                     message: err.to_string(),
                 })?;
-            let host = build_host_endpoint(&confined_file, parsed)?;
+            let iptables_rel = parsed.iptables_file.clone();
+            let mut host = build_host_endpoint(&confined_file, parsed)?;
+            if let Some(rel_path) = iptables_rel {
+                let confined_ipt = self.confine_path(canonical_root, Path::new(&rel_path))?;
+                if confined_ipt.is_file() {
+                    let raw_ipt = tracker.read_utf8_file(&confined_ipt)?;
+                    let mut chains = parse_iptables_filter_table(&raw_ipt);
+                    if let Some(input_acl) = chains.remove("INPUT") {
+                        host.ingress_ipv4_acl = Some(input_acl);
+                    }
+                    if let Some(output_acl) = chains.remove("OUTPUT") {
+                        host.egress_ipv4_acl = Some(output_acl);
+                    }
+                    if !chains.is_empty() {
+                        host_extra_filters
+                            .entry(host.name.clone())
+                            .or_default()
+                            .extend(chains.into_values());
+                    }
+                }
+            }
             *snapshot = std::mem::take(snapshot).with_host(host);
         }
 
@@ -669,6 +702,8 @@ struct BatfishHostFile {
     hostname: String,
     #[serde(default, rename = "hostInterfaces")]
     host_interfaces: BTreeMap<String, BatfishHostInterface>,
+    #[serde(default, rename = "iptablesFile")]
+    iptables_file: Option<String>,
     #[serde(default)]
     vrf: Option<String>,
 }
@@ -726,6 +761,182 @@ fn build_host_endpoint(
     }
 
     Ok(host)
+}
+
+/// Parses the `*filter` table of an `iptables-save` file into per-chain
+/// [`IpAccessList`]s keyed by chain name (`INPUT`, `OUTPUT`, `FORWARD`, etc.),
+/// naming each ACL `filter::<CHAIN>` to match Batfish conventions.
+#[must_use]
+pub fn parse_iptables_filter_table(text: &str) -> BTreeMap<String, IpAccessList> {
+    let mut in_filter = false;
+    let mut policies: BTreeMap<String, AclAction> = BTreeMap::new();
+    let mut rules: BTreeMap<String, Vec<AclLine>> = BTreeMap::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('*') {
+            in_filter = line == "*filter";
+            continue;
+        }
+        if line == "COMMIT" {
+            in_filter = false;
+            continue;
+        }
+        if !in_filter {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(':') {
+            let mut parts = rest.split_whitespace();
+            if let (Some(chain), Some(policy)) = (parts.next(), parts.next())
+                && let Some(action) = parse_iptables_action(policy)
+            {
+                policies.insert(chain.to_string(), action);
+                rules.entry(chain.to_string()).or_default();
+            }
+            continue;
+        }
+        if let Some((chain, acl_line)) = parse_iptables_rule(line) {
+            rules.entry(chain).or_default().push(acl_line);
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (chain, mut lines) in rules {
+        if let Some(&default_action) = policies.get(&chain) {
+            lines.push(AclLine {
+                name: Some("default".to_string()),
+                sequence: None,
+                action: default_action,
+                protocol: IpProtocol::Any,
+                src_prefix: None,
+                dst_prefix: None,
+                src_ports: Vec::new(),
+                dst_ports: Vec::new(),
+                tcp_flags: None,
+                icmp_type: None,
+                icmp_code: None,
+                log: false,
+            });
+        }
+        out.insert(
+            chain.clone(),
+            IpAccessList {
+                name: format!("filter::{chain}"),
+                lines,
+            },
+        );
+    }
+    out
+}
+
+fn parse_iptables_action(token: &str) -> Option<AclAction> {
+    match token.to_ascii_uppercase().as_str() {
+        "ACCEPT" => Some(AclAction::Permit),
+        "DROP" | "REJECT" => Some(AclAction::Deny),
+        _ => None,
+    }
+}
+
+fn parse_iptables_ipv4_prefix(token: &str) -> Option<Ipv4Prefix> {
+    if let Ok(prefix) = token.parse::<Ipv4Prefix>() {
+        return Some(prefix.canonical());
+    }
+    let ip = token.parse::<Ipv4Addr>().ok()?;
+    Ipv4Prefix::new(ip, 32).ok()
+}
+
+fn parse_iptables_port_range(token: &str) -> Option<PortRange> {
+    if let Some((lo_s, hi_s)) = token.split_once(':') {
+        let lo = lo_s.parse::<u16>().ok()?;
+        let hi = hi_s.parse::<u16>().ok()?;
+        return PortRange::new(lo, hi).ok();
+    }
+    let port = token.parse::<u16>().ok()?;
+    Some(PortRange::single(port))
+}
+
+fn parse_iptables_rule(line: &str) -> Option<(String, AclLine)> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 4 || (tokens[0] != "-A" && tokens[0] != "-I") {
+        return None;
+    }
+    let chain = tokens[1].to_string();
+    let mut protocol = IpProtocol::Any;
+    let mut src_prefix = None;
+    let mut dst_prefix = None;
+    let mut src_ports = Vec::new();
+    let mut dst_ports = Vec::new();
+    let mut action = None;
+
+    let mut idx = 2;
+    while idx < tokens.len() {
+        match tokens[idx] {
+            "-p" | "--protocol" => {
+                let tok = *tokens.get(idx + 1)?;
+                protocol = match tok.to_ascii_lowercase().as_str() {
+                    "all" | "ip" => IpProtocol::Any,
+                    "tcp" => IpProtocol::Tcp,
+                    "udp" => IpProtocol::Udp,
+                    "icmp" => IpProtocol::Icmp,
+                    other => other.parse::<u8>().ok().map(IpProtocol::Number)?,
+                };
+                idx += 2;
+            }
+            "-s" | "--source" => {
+                let tok = *tokens.get(idx + 1)?;
+                src_prefix = Some(parse_iptables_ipv4_prefix(tok)?);
+                idx += 2;
+            }
+            "-d" | "--destination" => {
+                let tok = *tokens.get(idx + 1)?;
+                dst_prefix = Some(parse_iptables_ipv4_prefix(tok)?);
+                idx += 2;
+            }
+            "--sport" | "--source-port" => {
+                let tok = *tokens.get(idx + 1)?;
+                src_ports.push(parse_iptables_port_range(tok)?);
+                idx += 2;
+            }
+            "--dport" | "--destination-port" => {
+                let tok = *tokens.get(idx + 1)?;
+                dst_ports.push(parse_iptables_port_range(tok)?);
+                idx += 2;
+            }
+            "-j" | "--jump" => {
+                let tok = *tokens.get(idx + 1)?;
+                action = parse_iptables_action(tok);
+                idx += 2;
+            }
+            "-i" | "-o" | "-m" | "--state" | "--ctstate" | "--reject-with" => {
+                idx += 2;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+
+    let action = action?;
+    Some((
+        chain,
+        AclLine {
+            name: Some(line.to_string()),
+            sequence: None,
+            action,
+            protocol,
+            src_prefix,
+            dst_prefix,
+            src_ports,
+            dst_ports,
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            log: false,
+        },
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -837,6 +1048,7 @@ mod tests {
             BatfishHostFile {
                 hostname: "h0".to_string(),
                 host_interfaces: BTreeMap::new(),
+                iptables_file: None,
                 vrf: None,
             },
         )
@@ -858,6 +1070,7 @@ mod tests {
             BatfishHostFile {
                 hostname: "h6".to_string(),
                 host_interfaces: v6_ifaces,
+                iptables_file: None,
                 vrf: None,
             },
         )
@@ -881,6 +1094,7 @@ mod tests {
             BatfishHostFile {
                 hostname: "bad".to_string(),
                 host_interfaces: bad_gw_ifaces,
+                iptables_file: None,
                 vrf: None,
             },
         )
@@ -930,5 +1144,50 @@ mod tests {
         assert!(matches!(utf8_err, SnapshotLoadError::Io { .. }));
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parse_iptables_filter_table_handles_protocols_ports_prefixes_and_policies() {
+        let ipt = "\
+# comment
+*mangle
+:INPUT ACCEPT [0:0]
+COMMIT
+
+*filter
+:INPUT DROP [10:100]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [5:50]
+-A INPUT -i eth0 -p tcp -s 10.0.0.0/8 -d 192.0.2.10 --sport 1024:65535 --dport 22 -j ACCEPT
+-A INPUT -p udp --dport 53 -j ACCEPT
+-A INPUT -p icmp -j ACCEPT
+-A INPUT -p 47 -j DROP
+-I OUTPUT -o eth0 -p all -d 2.128.0.101 -m state --state NEW -j REJECT --reject-with icmp-port-unreachable
+COMMIT
+
+*nat
+:POSTROUTING ACCEPT [0:0]
+COMMIT
+";
+        let chains = parse_iptables_filter_table(ipt);
+        assert_eq!(chains.len(), 3);
+        let input = chains.get("INPUT").expect("INPUT chain");
+        assert_eq!(input.name, "filter::INPUT");
+        assert_eq!(input.lines.len(), 5);
+        assert_eq!(input.lines[0].protocol, IpProtocol::Tcp);
+        assert_eq!(
+            input.lines[0].src_ports,
+            vec![PortRange::new(1024, 65535).expect("range")]
+        );
+        assert_eq!(input.lines[0].dst_ports, vec![PortRange::single(22)]);
+        assert_eq!(input.lines[1].protocol, IpProtocol::Udp);
+        assert_eq!(input.lines[2].protocol, IpProtocol::Icmp);
+        assert_eq!(input.lines[3].protocol, IpProtocol::Number(47));
+        assert_eq!(input.lines[4].action, AclAction::Deny);
+
+        let output = chains.get("OUTPUT").expect("OUTPUT chain");
+        assert_eq!(output.lines.len(), 2);
+        assert_eq!(output.lines[0].action, AclAction::Deny);
+        assert_eq!(output.lines[1].action, AclAction::Permit);
     }
 }

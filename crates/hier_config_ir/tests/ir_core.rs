@@ -567,6 +567,7 @@ fn sample_full_neutral_config() -> NeutralConfig {
                     sequence: Some(10),
                     action: RoutePolicyAction::Permit,
                     match_prefix_lists: vec!["RFC5737".to_string()],
+                    match_acls: Vec::new(),
                     match_communities: Vec::new(),
                     match_as_path_lists: Vec::new(),
                     match_as_path_regex: None,

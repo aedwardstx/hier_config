@@ -319,6 +319,9 @@ pub struct RoutePolicyStatement {
     /// Prefix-list names matched by this statement.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_prefix_lists: Vec<String>,
+    /// IP access-list names or numbers matched by this statement (`match ip address <acl>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_acls: Vec<String>,
     /// Community-list names (or literal community values) matched by this statement.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_communities: Vec<String>,

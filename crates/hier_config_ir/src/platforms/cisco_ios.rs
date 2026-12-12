@@ -9,8 +9,8 @@ use crate::isis::{IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkTyp
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
 use crate::residual::ConsumedNodes;
 use crate::routing::{
-    AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess, CommunityList,
-    CommunityListEntry, OspfArea, OspfNetwork, OspfProcess, parse_ospf_area,
+    AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpNeighbor, BgpPeerGroup, BgpProcess,
+    CommunityList, CommunityListEntry, OspfArea, OspfNetwork, OspfProcess, parse_ospf_area,
 };
 use crate::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
@@ -1913,6 +1913,10 @@ fn canonicalize_ospf_stanza(tree: &mut Tree, ospf_id: NodeId) {
                     ),
                 );
             }
+        } else if text.trim() == "redistribute connected subnets" {
+            tree.set_text(child_id, "redistribute connected");
+        } else if text.trim() == "redistribute static subnets" {
+            tree.set_text(child_id, "redistribute static");
         }
     }
 }
@@ -1921,7 +1925,7 @@ fn canonicalize_bgp_stanza(tree: &mut Tree, bgp_id: NodeId) {
     let child_ids: Vec<NodeId> = tree.arena[bgp_id].children.iter().collect();
     for child_id in child_ids {
         let text = tree.arena[child_id].text.to_string();
-        if text.starts_with("address-family ipv4") {
+        if text.starts_with("address-family ipv4") || text.starts_with("address-family ipv6") {
             canonicalize_bgp_stanza(tree, child_id);
             continue;
         }
@@ -1934,16 +1938,14 @@ fn canonicalize_bgp_stanza(tree: &mut Tree, bgp_id: NodeId) {
 fn canonicalize_bgp_child_line(text: &str) -> Option<String> {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     match tokens.as_slice() {
-        ["neighbor", peer_s, "update-source", iface] if peer_s.parse::<IpAddr>().is_ok() => {
-            Some(format!(
-                "neighbor {peer_s} update-source {}",
-                canonicalize_interface_name(iface)
-            ))
-        }
-        ["neighbor", peer_s, "ebgp-multihop"] if peer_s.parse::<IpAddr>().is_ok() => {
+        ["neighbor", peer_s, "update-source", iface] => Some(format!(
+            "neighbor {peer_s} update-source {}",
+            canonicalize_interface_name(iface)
+        )),
+        ["neighbor", peer_s, "ebgp-multihop"] => {
             Some(format!("neighbor {peer_s} ebgp-multihop 255"))
         }
-        ["neighbor", peer_s, "password", "0", pw] if peer_s.parse::<IpAddr>().is_ok() => {
+        ["neighbor", peer_s, "password", "0", pw] => {
             Some(format!("neighbor {peer_s} password {pw}"))
         }
         ["network", cidr] if cidr.contains('/') => {
@@ -1956,6 +1958,28 @@ fn canonicalize_bgp_child_line(text: &str) -> Option<String> {
             let len = mask_to_prefix_len(mask)?;
             let prefix = Ipv4Prefix::new(ip, len).ok()?.canonical();
             Some(format!("network {} mask {}", prefix.addr(), prefix.mask()))
+        }
+        ["aggregate-address", ip_s, mask_s] => {
+            let ip = ip_s.parse::<Ipv4Addr>().ok()?;
+            let mask = mask_s.parse::<Ipv4Addr>().ok()?;
+            let len = mask_to_prefix_len(mask)?;
+            let prefix = Ipv4Prefix::new(ip, len).ok()?.canonical();
+            Some(format!(
+                "aggregate-address {} {}",
+                prefix.addr(),
+                prefix.mask()
+            ))
+        }
+        ["aggregate-address", ip_s, mask_s, "summary-only"] => {
+            let ip = ip_s.parse::<Ipv4Addr>().ok()?;
+            let mask = mask_s.parse::<Ipv4Addr>().ok()?;
+            let len = mask_to_prefix_len(mask)?;
+            let prefix = Ipv4Prefix::new(ip, len).ok()?.canonical();
+            Some(format!(
+                "aggregate-address {} {} summary-only",
+                prefix.addr(),
+                prefix.mask()
+            ))
         }
         _ => None,
     }
@@ -2081,9 +2105,10 @@ fn lower_community_list_line(text: &str, model: &mut NeutralConfig) -> bool {
         return false;
     };
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    let (name, idx) = match tokens.as_slice() {
-        ["standard", name, ..] => (*name, 2),
-        [name, "permit" | "deny", ..] => (*name, 1),
+    let (expanded, name, idx) = match tokens.as_slice() {
+        ["standard", name, ..] => (false, *name, 2),
+        ["expanded", name, ..] => (true, *name, 2),
+        [name, "permit" | "deny", ..] => (false, *name, 1),
         _ => return false,
     };
     let action = match tokens.get(idx).copied() {
@@ -2101,18 +2126,21 @@ fn lower_community_list_line(text: &str, model: &mut NeutralConfig) -> bool {
         return false;
     }
 
-    model
+    let cl = model
         .community_lists
         .entry(name.to_string())
         .or_insert_with(|| CommunityList {
             name: name.to_string(),
+            expanded,
             entries: Vec::new(),
-        })
-        .entries
-        .push(CommunityListEntry {
-            action,
-            communities,
         });
+    if expanded {
+        cl.expanded = true;
+    }
+    cl.entries.push(CommunityListEntry {
+        action,
+        communities,
+    });
     true
 }
 
@@ -2183,6 +2211,7 @@ fn lower_route_map(
         sequence,
         action,
         match_prefix_lists: Vec::new(),
+        match_acls: Vec::new(),
         match_communities: Vec::new(),
         match_as_path_lists: Vec::new(),
         match_as_path_regex: None,
@@ -2227,6 +2256,19 @@ fn lower_route_map_child(
                 context: format!("route-map {rm_name} match_prefix_list"),
                 line_text: Some(child.to_string()),
             });
+            return true;
+        }
+    } else if let Some(acls_s) = child.strip_prefix("match ip address ") {
+        let acl_tokens: Vec<&str> = acls_s.split_whitespace().collect();
+        if !acl_tokens.is_empty() && acl_tokens[0] != "prefix-list" {
+            for acl_name in acl_tokens {
+                stmt.match_acls.push(acl_name.to_string());
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
+                    context: format!("route-map {rm_name} match_acl"),
+                    line_text: Some(child.to_string()),
+                });
+            }
             return true;
         }
     } else if let Some(cl) = child.strip_prefix("match community ") {
@@ -2402,11 +2444,11 @@ fn lower_ospf_child(child: &str, proc: &mut OspfProcess) -> bool {
             }
         }
     }
-    if child == "redistribute connected" {
+    if child == "redistribute connected" || child == "redistribute connected subnets" {
         proc.redistribute_connected = true;
         return true;
     }
-    if child == "redistribute static" {
+    if child == "redistribute static" || child == "redistribute static subnets" {
         proc.redistribute_static = true;
         return true;
     }
@@ -2433,23 +2475,38 @@ fn lower_bgp_process(
 
     for child_id in tree.arena[bgp_id].children.iter() {
         let child_text = tree.arena[child_id].text.trim();
-        if child_text == "address-family ipv4" || child_text == "address-family ipv4 unicast" {
+        if matches!(
+            child_text,
+            "address-family ipv4"
+                | "address-family ipv4 unicast"
+                | "address-family ipv6"
+                | "address-family ipv6 unicast"
+        ) {
             let mut all_consumed = true;
+            let mut exit_node: Option<NodeId> = None;
             for af_child_id in tree.arena[child_id].children.iter() {
                 let af_text = tree.arena[af_child_id].text.trim();
+                if af_text == "exit-address-family" {
+                    exit_node = Some(af_child_id);
+                    continue;
+                }
                 if lower_bgp_child(af_text, &mut default_proc, &mut model.structure_references) {
                     consumed.mark(af_child_id);
                 } else {
                     all_consumed = false;
                 }
             }
-            if all_consumed && tree.arena[child_id].children.is_empty() {
+            if all_consumed {
+                if let Some(exit_id) = exit_node {
+                    consumed.mark(exit_id);
+                }
                 consumed.mark(child_id);
             }
             continue;
         }
         if let Some(vrf_name) = child_text
             .strip_prefix("address-family ipv4 vrf ")
+            .or_else(|| child_text.strip_prefix("address-family ipv6 vrf "))
             .map(str::trim)
             && !vrf_name.is_empty()
         {
@@ -2466,7 +2523,9 @@ fn lower_bgp_process(
             consumed.mark(child_id);
             for af_child_id in tree.arena[child_id].children.iter() {
                 let af_text = tree.arena[af_child_id].text.trim();
-                if lower_bgp_child(af_text, vrf_proc, &mut model.structure_references) {
+                if af_text == "exit-address-family"
+                    || lower_bgp_child(af_text, vrf_proc, &mut model.structure_references)
+                {
                     consumed.mark(af_child_id);
                 }
             }
@@ -2479,6 +2538,11 @@ fn lower_bgp_process(
         ) {
             consumed.mark(child_id);
         }
+    }
+
+    default_proc.resolve_peer_group_inheritance();
+    for vrf_proc in vrf_procs.values_mut() {
+        vrf_proc.resolve_peer_group_inheritance();
     }
 
     model.bgp_processes.push(default_proc);
@@ -2516,55 +2580,118 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
             _ => {}
         }
     }
-    if let Some(rest) = child.strip_prefix("redistribute ") {
+    if let Some(rest) = child.strip_prefix("aggregate-address ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         match tokens.as_slice() {
-            ["connected"] => {
-                proc.redistribute_connected = true;
-                return true;
+            [cidr] => {
+                if let Ok(prefix) = cidr.parse::<IpPrefix>() {
+                    proc.aggregates.push(BgpAggregate {
+                        prefix,
+                        summary_only: false,
+                    });
+                    return true;
+                }
             }
-            ["connected", "route-map", rm] => {
-                proc.redistribute_connected = true;
-                proc.redistribute_connected_policy = Some((*rm).to_string());
-                refs.push(StructureRef {
-                    target: StructureId::new(StructureKind::RoutePolicy, *rm),
-                    context: format!("router bgp {} redistribute connected", proc.local_as),
-                    line_text: Some(child.to_string()),
-                });
-                return true;
+            [cidr, "summary-only"] => {
+                if let Ok(prefix) = cidr.parse::<IpPrefix>() {
+                    proc.aggregates.push(BgpAggregate {
+                        prefix,
+                        summary_only: true,
+                    });
+                    return true;
+                }
             }
-            ["static"] => {
-                proc.redistribute_static = true;
-                return true;
-            }
-            ["static", "route-map", rm] => {
-                proc.redistribute_static = true;
-                proc.redistribute_static_policy = Some((*rm).to_string());
-                refs.push(StructureRef {
-                    target: StructureId::new(StructureKind::RoutePolicy, *rm),
-                    context: format!("router bgp {} redistribute static", proc.local_as),
-                    line_text: Some(child.to_string()),
-                });
-                return true;
-            }
-            ["ospf", _id] => {
-                proc.redistribute_ospf = true;
-                return true;
-            }
-            ["ospf", _id, "route-map", rm] => {
-                proc.redistribute_ospf = true;
-                proc.redistribute_ospf_policy = Some((*rm).to_string());
-                refs.push(StructureRef {
-                    target: StructureId::new(StructureKind::RoutePolicy, *rm),
-                    context: format!("router bgp {} redistribute ospf", proc.local_as),
-                    line_text: Some(child.to_string()),
-                });
-                return true;
+            [ip_s, mask_s] | [ip_s, mask_s, "summary-only"] => {
+                if let (Ok(ip), Ok(mask)) = (ip_s.parse::<Ipv4Addr>(), mask_s.parse::<Ipv4Addr>())
+                    && let Some(len) = mask_to_prefix_len(mask)
+                    && let Ok(prefix) = Ipv4Prefix::new(ip, len)
+                {
+                    proc.aggregates.push(BgpAggregate {
+                        prefix: IpPrefix::V4(prefix.canonical()),
+                        summary_only: tokens.len() == 3,
+                    });
+                    return true;
+                }
             }
             _ => {}
         }
     }
+    if let Some(rest) = child.strip_prefix("maximum-paths ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        match tokens.as_slice() {
+            [n_s] => {
+                if let Ok(n) = n_s.parse::<u32>() {
+                    proc.maximum_paths = Some(n);
+                    return true;
+                }
+            }
+            ["eibgp", n_s] => {
+                if let Ok(n) = n_s.parse::<u32>() {
+                    proc.maximum_paths_eibgp = Some(n);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(rest) = child.strip_prefix("redistribute ") {
+        return lower_bgp_redistribute(rest, child, proc, refs);
+    }
     false
+}
+
+fn lower_bgp_redistribute(
+    rest: &str,
+    child: &str,
+    proc: &mut BgpProcess,
+    refs: &mut Vec<StructureRef>,
+) -> bool {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    match tokens.as_slice() {
+        ["connected"] => {
+            proc.redistribute_connected = true;
+            true
+        }
+        ["connected", "route-map", rm] => {
+            proc.redistribute_connected = true;
+            proc.redistribute_connected_policy = Some((*rm).to_string());
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *rm),
+                context: format!("router bgp {} redistribute connected", proc.local_as),
+                line_text: Some(child.to_string()),
+            });
+            true
+        }
+        ["static"] => {
+            proc.redistribute_static = true;
+            true
+        }
+        ["static", "route-map", rm] => {
+            proc.redistribute_static = true;
+            proc.redistribute_static_policy = Some((*rm).to_string());
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *rm),
+                context: format!("router bgp {} redistribute static", proc.local_as),
+                line_text: Some(child.to_string()),
+            });
+            true
+        }
+        ["ospf", _id] => {
+            proc.redistribute_ospf = true;
+            true
+        }
+        ["ospf", _id, "route-map", rm] => {
+            proc.redistribute_ospf = true;
+            proc.redistribute_ospf_policy = Some((*rm).to_string());
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *rm),
+                context: format!("router bgp {} redistribute ospf", proc.local_as),
+                line_text: Some(child.to_string()),
+            });
+            true
+        }
+        _ => false,
+    }
 }
 
 fn lower_bgp_neighbor_line(
@@ -2576,21 +2703,121 @@ fn lower_bgp_neighbor_line(
     let Some((peer_s, tail)) = rest.split_once(char::is_whitespace) else {
         return false;
     };
-    let Ok(peer_ip) = peer_s.parse::<IpAddr>() else {
-        return false;
-    };
     let tail = tail.trim();
 
+    if let Ok(peer_ip) = peer_s.parse::<IpAddr>() {
+        if let Some(desc) = tail.strip_prefix("description ") {
+            proc.neighbors
+                .entry(peer_ip)
+                .or_insert_with(|| BgpNeighbor::new(peer_ip))
+                .description = Some(desc.trim().to_string());
+            return true;
+        }
+        let tokens: Vec<&str> = tail.split_whitespace().collect();
+        return apply_bgp_neighbor_tokens(peer_ip, &tokens, full_line, proc, refs);
+    }
+
+    // Peer-group definition or attribute line: `neighbor <pg> ...`
     if let Some(desc) = tail.strip_prefix("description ") {
-        proc.neighbors
-            .entry(peer_ip)
-            .or_insert_with(|| BgpNeighbor::new(peer_ip))
+        proc.peer_groups
+            .entry(peer_s.to_string())
+            .or_insert_with(|| BgpPeerGroup::new(peer_s))
             .description = Some(desc.trim().to_string());
         return true;
     }
-
     let tokens: Vec<&str> = tail.split_whitespace().collect();
-    apply_bgp_neighbor_tokens(peer_ip, &tokens, full_line, proc, refs)
+    apply_bgp_peer_group_tokens(peer_s, &tokens, full_line, proc, refs)
+}
+
+fn apply_bgp_peer_group_tokens(
+    pg_name: &str,
+    tokens: &[&str],
+    full_line: &str,
+    proc: &mut BgpProcess,
+    refs: &mut Vec<StructureRef>,
+) -> bool {
+    let local_as = proc.local_as;
+    if tokens == ["peer-group"] {
+        proc.peer_groups
+            .entry(pg_name.to_string())
+            .or_insert_with(|| BgpPeerGroup::new(pg_name));
+        return true;
+    }
+    // Only treat as a peer-group attribute if the group was declared or if it's a known attribute.
+    let pg = proc
+        .peer_groups
+        .entry(pg_name.to_string())
+        .or_insert_with(|| BgpPeerGroup::new(pg_name));
+    match tokens {
+        ["remote-as", asn_s] => {
+            if let Ok(asn) = asn_s.parse::<u32>() {
+                pg.remote_as = Some(asn);
+                true
+            } else {
+                false
+            }
+        }
+        ["update-source", iface] => {
+            pg.update_source = Some(canonicalize_interface_name(iface));
+            true
+        }
+        ["ebgp-multihop"] => {
+            pg.ebgp_multihop = Some(255);
+            true
+        }
+        ["ebgp-multihop", ttl_s] => {
+            if let Ok(ttl) = ttl_s.parse::<u8>() {
+                pg.ebgp_multihop = Some(ttl);
+                true
+            } else {
+                false
+            }
+        }
+        ["password", pw] => {
+            pg.password = Some(SecretValue::new(*pw));
+            true
+        }
+        ["password", enc @ ("0" | "7"), pw] => {
+            let stored = if *enc == "0" {
+                (*pw).to_string()
+            } else {
+                format!("{enc} {pw}")
+            };
+            pg.password = Some(SecretValue::new(stored));
+            true
+        }
+        ["route-map", rm_name, dir @ ("in" | "out")] => {
+            if *dir == "in" {
+                pg.import_policy = Some((*rm_name).to_string());
+            } else {
+                pg.export_policy = Some((*rm_name).to_string());
+            }
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *rm_name),
+                context: format!("router bgp {local_as} neighbor {pg_name} route-map {dir}"),
+                line_text: Some(full_line.to_string()),
+            });
+            true
+        }
+        ["next-hop-self"] => {
+            pg.next_hop_self = true;
+            true
+        }
+        ["route-reflector-client"] => {
+            pg.route_reflector_client = true;
+            true
+        }
+        ["send-community"] | ["send-community", "standard" | "both" | "extended"] => {
+            pg.send_community = true;
+            true
+        }
+        ["shutdown"] => {
+            pg.enabled = false;
+            true
+        }
+        ["activate"] => true,
+        _ => false,
+    }
 }
 
 fn apply_bgp_neighbor_tokens(
@@ -2606,6 +2833,10 @@ fn apply_bgp_neighbor_tokens(
         .entry(peer_ip)
         .or_insert_with(|| BgpNeighbor::new(peer_ip));
     match tokens {
+        ["peer-group", pg_name] => {
+            nbr.peer_group = Some((*pg_name).to_string());
+            true
+        }
         ["remote-as", asn_s] => {
             if let Ok(asn) = asn_s.parse::<u32>() {
                 nbr.remote_as = Some(asn);
@@ -2658,6 +2889,18 @@ fn apply_bgp_neighbor_tokens(
         }
         ["next-hop-self"] => {
             nbr.next_hop_self = true;
+            true
+        }
+        ["route-reflector-client"] => {
+            nbr.route_reflector_client = true;
+            true
+        }
+        ["send-community"] | ["send-community", "standard" | "both" | "extended"] => {
+            nbr.send_community = true;
+            true
+        }
+        ["activate"] => {
+            nbr.activated = Some(true);
             true
         }
         ["shutdown"] => {
@@ -2840,13 +3083,14 @@ fn emit_prefix_lists(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
 
 fn emit_community_lists(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for cl in model.community_lists.values() {
+        let kind = if cl.expanded { "expanded" } else { "standard" };
         for entry in &cl.entries {
             let act = match entry.action {
                 AclAction::Permit => "permit",
                 AclAction::Deny => "deny",
             };
             let line = format!(
-                "ip community-list standard {} {act} {}",
+                "ip community-list {kind} {} {act} {}",
                 cl.name,
                 entry.communities.join(" ")
             );
@@ -2895,6 +3139,9 @@ fn emit_route_policies(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
                     true,
                     true,
                 )?;
+            }
+            for acl in &stmt.match_acls {
+                tree.add_child(rm_id, &format!("match ip address {acl}"), true, true)?;
             }
             for cl in &stmt.match_communities {
                 tree.add_child(rm_id, &format!("match community {cl}"), true, true)?;
@@ -3017,50 +3264,189 @@ fn emit_bgp_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
                     true,
                 )?
             };
-            if let Some(rid) = proc.router_id {
-                tree.add_child(parent_id, &format!("bgp router-id {rid}"), true, true)?;
-            }
-            for nbr in proc.neighbors.values() {
-                emit_bgp_neighbor(tree, parent_id, nbr)?;
-            }
-            for prefix in &proc.networks {
-                match prefix {
-                    IpPrefix::V4(v4) => {
-                        let canonical = v4.canonical();
-                        tree.add_child(
-                            parent_id,
-                            &format!("network {} mask {}", canonical.addr(), canonical.mask()),
-                            true,
-                            true,
-                        )?;
-                    }
-                    IpPrefix::V6(v6) => {
-                        tree.add_child(parent_id, &format!("network {v6}"), true, true)?;
-                    }
-                }
-            }
-            if proc.redistribute_connected {
-                let line = proc.redistribute_connected_policy.as_ref().map_or_else(
-                    || "redistribute connected".to_string(),
-                    |rm| format!("redistribute connected route-map {rm}"),
-                );
-                tree.add_child(parent_id, &line, true, true)?;
-            }
-            if proc.redistribute_static {
-                let line = proc.redistribute_static_policy.as_ref().map_or_else(
-                    || "redistribute static".to_string(),
-                    |rm| format!("redistribute static route-map {rm}"),
-                );
-                tree.add_child(parent_id, &line, true, true)?;
-            }
-            if proc.redistribute_ospf {
-                let line = proc.redistribute_ospf_policy.as_ref().map_or_else(
-                    || format!("redistribute ospf {default_ospf_id}"),
-                    |rm| format!("redistribute ospf {default_ospf_id} route-map {rm}"),
-                );
-                tree.add_child(parent_id, &line, true, true)?;
-            }
+            emit_bgp_process_body(tree, parent_id, proc, default_ospf_id)?;
         }
+    }
+    Ok(())
+}
+
+fn emit_bgp_process_body(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+    default_ospf_id: &str,
+) -> Result<(), RenderError> {
+    if let Some(rid) = proc.router_id {
+        tree.add_child(parent_id, &format!("bgp router-id {rid}"), true, true)?;
+    }
+    for pg in proc.peer_groups.values() {
+        emit_bgp_peer_group(tree, parent_id, pg)?;
+    }
+    for nbr in proc.neighbors.values() {
+        let pg = nbr
+            .peer_group
+            .as_deref()
+            .and_then(|name| proc.peer_groups.get(name));
+        emit_bgp_neighbor(tree, parent_id, nbr, pg)?;
+    }
+    for prefix in &proc.networks {
+        let line = match prefix {
+            IpPrefix::V4(v4) => {
+                let c = v4.canonical();
+                format!("network {} mask {}", c.addr(), c.mask())
+            }
+            IpPrefix::V6(v6) => format!("network {v6}"),
+        };
+        tree.add_child(parent_id, &line, true, true)?;
+    }
+    for agg in &proc.aggregates {
+        let suffix = if agg.summary_only {
+            " summary-only"
+        } else {
+            ""
+        };
+        let line = match agg.prefix {
+            IpPrefix::V4(v4) => {
+                let c = v4.canonical();
+                format!("aggregate-address {} {}{suffix}", c.addr(), c.mask())
+            }
+            IpPrefix::V6(v6) => format!("aggregate-address {v6}{suffix}"),
+        };
+        tree.add_child(parent_id, &line, true, true)?;
+    }
+    if let Some(mp) = proc.maximum_paths {
+        tree.add_child(parent_id, &format!("maximum-paths {mp}"), true, true)?;
+    }
+    if let Some(mp) = proc.maximum_paths_eibgp {
+        tree.add_child(parent_id, &format!("maximum-paths eibgp {mp}"), true, true)?;
+    }
+    emit_bgp_redistributions(tree, parent_id, proc, default_ospf_id)
+}
+
+fn emit_bgp_redistributions(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+    default_ospf_id: &str,
+) -> Result<(), RenderError> {
+    if proc.redistribute_connected {
+        let line = proc.redistribute_connected_policy.as_ref().map_or_else(
+            || "redistribute connected".to_string(),
+            |rm| format!("redistribute connected route-map {rm}"),
+        );
+        tree.add_child(parent_id, &line, true, true)?;
+    }
+    if proc.redistribute_static {
+        let line = proc.redistribute_static_policy.as_ref().map_or_else(
+            || "redistribute static".to_string(),
+            |rm| format!("redistribute static route-map {rm}"),
+        );
+        tree.add_child(parent_id, &line, true, true)?;
+    }
+    if proc.redistribute_ospf {
+        let line = proc.redistribute_ospf_policy.as_ref().map_or_else(
+            || format!("redistribute ospf {default_ospf_id}"),
+            |rm| format!("redistribute ospf {default_ospf_id} route-map {rm}"),
+        );
+        tree.add_child(parent_id, &line, true, true)?;
+    }
+    Ok(())
+}
+
+fn emit_bgp_peer_group(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    pg: &BgpPeerGroup,
+) -> Result<(), RenderError> {
+    let name = &pg.name;
+    tree.add_child(
+        parent_id,
+        &format!("neighbor {name} peer-group"),
+        true,
+        true,
+    )?;
+    if let Some(remote_as) = pg.remote_as {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} remote-as {remote_as}"),
+            true,
+            true,
+        )?;
+    }
+    if let Some(desc) = &pg.description {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} description {desc}"),
+            true,
+            true,
+        )?;
+    }
+    if let Some(src) = &pg.update_source {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} update-source {src}"),
+            true,
+            true,
+        )?;
+    }
+    if let Some(ttl) = pg.ebgp_multihop {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} ebgp-multihop {ttl}"),
+            true,
+            true,
+        )?;
+    }
+    if let Some(pw) = &pg.password {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} password {}", pw.reveal()),
+            true,
+            true,
+        )?;
+    }
+    if let Some(rm) = &pg.import_policy {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} route-map {rm} in"),
+            true,
+            true,
+        )?;
+    }
+    if let Some(rm) = &pg.export_policy {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} route-map {rm} out"),
+            true,
+            true,
+        )?;
+    }
+    if pg.next_hop_self {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} next-hop-self"),
+            true,
+            true,
+        )?;
+    }
+    if pg.route_reflector_client {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} route-reflector-client"),
+            true,
+            true,
+        )?;
+    }
+    if pg.send_community {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} send-community"),
+            true,
+            true,
+        )?;
+    }
+    if !pg.enabled {
+        tree.add_child(parent_id, &format!("neighbor {name} shutdown"), true, true)?;
     }
     Ok(())
 }
@@ -3069,9 +3455,20 @@ fn emit_bgp_neighbor(
     tree: &mut Tree,
     parent_id: NodeId,
     nbr: &BgpNeighbor,
+    pg: Option<&BgpPeerGroup>,
 ) -> Result<(), RenderError> {
     let ip = nbr.peer_ip;
-    if let Some(remote_as) = nbr.remote_as {
+    if let Some(group_name) = &nbr.peer_group {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} peer-group {group_name}"),
+            true,
+            true,
+        )?;
+    }
+    if let Some(remote_as) = nbr.remote_as
+        && pg.and_then(|g| g.remote_as) != Some(remote_as)
+    {
         tree.add_child(
             parent_id,
             &format!("neighbor {ip} remote-as {remote_as}"),
@@ -3079,7 +3476,9 @@ fn emit_bgp_neighbor(
             true,
         )?;
     }
-    if let Some(desc) = &nbr.description {
+    if let Some(desc) = &nbr.description
+        && pg.and_then(|g| g.description.as_deref()) != Some(desc.as_str())
+    {
         tree.add_child(
             parent_id,
             &format!("neighbor {ip} description {desc}"),
@@ -3087,7 +3486,9 @@ fn emit_bgp_neighbor(
             true,
         )?;
     }
-    if let Some(src) = &nbr.update_source {
+    if let Some(src) = &nbr.update_source
+        && pg.and_then(|g| g.update_source.as_deref()) != Some(src.as_str())
+    {
         tree.add_child(
             parent_id,
             &format!("neighbor {ip} update-source {src}"),
@@ -3095,7 +3496,9 @@ fn emit_bgp_neighbor(
             true,
         )?;
     }
-    if let Some(ttl) = nbr.ebgp_multihop {
+    if let Some(ttl) = nbr.ebgp_multihop
+        && pg.and_then(|g| g.ebgp_multihop) != Some(ttl)
+    {
         tree.add_child(
             parent_id,
             &format!("neighbor {ip} ebgp-multihop {ttl}"),
@@ -3103,7 +3506,9 @@ fn emit_bgp_neighbor(
             true,
         )?;
     }
-    if let Some(pw) = &nbr.password {
+    if let Some(pw) = &nbr.password
+        && pg.and_then(|g| g.password.as_ref()) != Some(pw)
+    {
         tree.add_child(
             parent_id,
             &format!("neighbor {ip} password {}", pw.reveal()),
@@ -3111,7 +3516,9 @@ fn emit_bgp_neighbor(
             true,
         )?;
     }
-    if let Some(rm) = &nbr.import_policy {
+    if let Some(rm) = &nbr.import_policy
+        && pg.and_then(|g| g.import_policy.as_deref()) != Some(rm.as_str())
+    {
         tree.add_child(
             parent_id,
             &format!("neighbor {ip} route-map {rm} in"),
@@ -3119,7 +3526,9 @@ fn emit_bgp_neighbor(
             true,
         )?;
     }
-    if let Some(rm) = &nbr.export_policy {
+    if let Some(rm) = &nbr.export_policy
+        && pg.and_then(|g| g.export_policy.as_deref()) != Some(rm.as_str())
+    {
         tree.add_child(
             parent_id,
             &format!("neighbor {ip} route-map {rm} out"),
@@ -3127,7 +3536,17 @@ fn emit_bgp_neighbor(
             true,
         )?;
     }
-    if nbr.next_hop_self {
+    emit_bgp_neighbor_flags(tree, parent_id, nbr, pg)
+}
+
+fn emit_bgp_neighbor_flags(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    nbr: &BgpNeighbor,
+    pg: Option<&BgpPeerGroup>,
+) -> Result<(), RenderError> {
+    let ip = nbr.peer_ip;
+    if nbr.next_hop_self && !pg.is_some_and(|g| g.next_hop_self) {
         tree.add_child(
             parent_id,
             &format!("neighbor {ip} next-hop-self"),
@@ -3135,7 +3554,26 @@ fn emit_bgp_neighbor(
             true,
         )?;
     }
-    if !nbr.enabled {
+    if nbr.route_reflector_client && !pg.is_some_and(|g| g.route_reflector_client) {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} route-reflector-client"),
+            true,
+            true,
+        )?;
+    }
+    if nbr.send_community && !pg.is_some_and(|g| g.send_community) {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} send-community"),
+            true,
+            true,
+        )?;
+    }
+    if nbr.activated == Some(true) {
+        tree.add_child(parent_id, &format!("neighbor {ip} activate"), true, true)?;
+    }
+    if !nbr.enabled && pg.is_none_or(|g| g.enabled) {
         tree.add_child(parent_id, &format!("neighbor {ip} shutdown"), true, true)?;
     }
     Ok(())

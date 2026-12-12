@@ -176,6 +176,7 @@ struct JunosBgpGroup {
     import_policy: Option<String>,
     export_policy: Option<String>,
     password: Option<SecretValue>,
+    route_reflector_client: bool,
     neighbors: BTreeMap<IpAddr, BgpNeighbor>,
 }
 
@@ -1752,6 +1753,7 @@ fn lower_policy_options_tokens(
                 .entry((*name).to_string())
                 .or_insert_with(|| CommunityList {
                     name: (*name).to_string(),
+                    expanded: false,
                     entries: Vec::new(),
                 })
                 .entries
@@ -2023,6 +2025,14 @@ fn lower_bgp_tokens(
             group.password = Some(SecretValue::new(*key));
             true
         }
+        ["cluster", ip_s] => {
+            if ip_s.parse::<Ipv4Addr>().is_ok() {
+                group.route_reflector_client = true;
+                true
+            } else {
+                false
+            }
+        }
         ["neighbor", ip_s, nbr_tail @ ..] => {
             lower_bgp_neighbor_tokens(group_name, ip_s, nbr_tail, line_text, group, model)
         }
@@ -2127,6 +2137,7 @@ fn finalize_policies(
                 sequence: None,
                 action,
                 match_prefix_lists: term.match_prefix_lists.clone(),
+                match_acls: Vec::new(),
                 match_communities: term.match_communities.clone(),
                 match_as_path_lists: term.match_as_path_lists.clone(),
                 match_as_path_regex: None,
@@ -2212,6 +2223,9 @@ fn merge_bgp_group_into_process(group_name: &str, group: JunosBgpGroup, bgp: &mu
         }
         if nbr.password.is_none() {
             nbr.password.clone_from(&group.password);
+        }
+        if group.route_reflector_client {
+            nbr.route_reflector_client = true;
         }
         if nbr.peer_group.is_none() {
             nbr.peer_group = Some(group_name.to_string());

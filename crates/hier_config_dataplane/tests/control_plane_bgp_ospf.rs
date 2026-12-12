@@ -368,3 +368,245 @@ router bgp 65003
         vec!["r1".to_string(), "r2".to_string(), "r3".to_string()]
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bgp_ios_peer_group_route_reflector_acl_and_expanded_community_convergence() {
+    // Mini Batfish example topology:
+    //   as1border1 (AS1) --eBGP-- as2border1 (AS2) --iBGP/OSPF-- as2core1 (RR, AS2)
+    //     --iBGP/OSPF-- as2dist1 (AS2) --eBGP-- as2dept1 (AS65001)
+    let as1border1 = "\
+hostname as1border1
+interface Loopback0
+ ip address 1.1.1.1 255.255.255.255
+interface GigabitEthernet0/0
+ ip address 1.0.1.1 255.255.255.0
+interface GigabitEthernet1/0
+ ip address 10.12.11.1 255.255.255.0
+router bgp 1
+ bgp router-id 1.1.1.1
+ neighbor as2 peer-group
+ neighbor as2 remote-as 2
+ neighbor 10.12.11.2 peer-group as2
+ address-family ipv4
+  network 1.0.1.0 mask 255.255.255.0
+  neighbor as2 send-community
+  neighbor as2 route-map as2_to_as1 in
+  neighbor as2 route-map as1_to_as2 out
+  neighbor 10.12.11.2 activate
+ exit-address-family
+ip community-list expanded as2_community permit _2:
+access-list 101 permit ip host 1.0.1.0 host 255.255.255.0
+route-map as1_to_as2 permit 1
+ match ip address 101
+ set metric 50
+ set community 1:2 additive
+route-map as2_to_as1 permit 100
+ match community as2_community
+ set local-preference 350
+";
+
+    let as2border1 = "\
+hostname as2border1
+interface Loopback0
+ ip address 2.1.1.1 255.255.255.255
+interface GigabitEthernet0/0
+ ip address 10.12.11.2 255.255.255.0
+interface GigabitEthernet1/0
+ ip address 2.12.11.1 255.255.255.0
+router ospf 1
+ router-id 2.1.1.1
+ redistribute connected subnets
+ network 2.0.0.0 0.255.255.255 area 1
+router bgp 2
+ bgp router-id 2.1.1.1
+ neighbor as1 peer-group
+ neighbor as1 remote-as 1
+ neighbor as2 peer-group
+ neighbor as2 remote-as 2
+ neighbor 2.1.2.1 peer-group as2
+ neighbor 2.1.2.1 update-source Loopback0
+ neighbor 10.12.11.1 peer-group as1
+ address-family ipv4
+  aggregate-address 2.128.0.0 255.255.0.0 summary-only
+  neighbor as1 send-community
+  neighbor as1 route-map as1_to_as2 in
+  neighbor as1 route-map as2_to_as1 out
+  neighbor as2 send-community
+  neighbor 2.1.2.1 activate
+  neighbor 10.12.11.1 activate
+ exit-address-family
+ip community-list expanded as1_community permit _1:
+ip prefix-list outbound_routes seq 5 permit 2.128.0.0/9 ge 16
+route-map as2_to_as1 permit 2
+ match ip address prefix-list outbound_routes
+ set metric 50
+ set community 2:1 additive
+route-map as1_to_as2 permit 100
+ match community as1_community
+ set local-preference 350
+ set community 1:2 additive
+";
+
+    let as2core1 = "\
+hostname as2core1
+interface Loopback0
+ ip address 2.1.2.1 255.255.255.255
+interface GigabitEthernet0/0
+ ip address 2.12.11.2 255.255.255.0
+interface GigabitEthernet2/0
+ ip address 2.23.11.2 255.255.255.0
+router ospf 1
+ router-id 2.1.2.1
+ network 2.0.0.0 0.255.255.255 area 1
+router bgp 2
+ bgp router-id 2.1.2.1
+ neighbor as2 peer-group
+ neighbor as2 remote-as 2
+ neighbor 2.1.1.1 peer-group as2
+ neighbor 2.1.1.1 update-source Loopback0
+ neighbor 2.1.3.1 peer-group as2
+ neighbor 2.1.3.1 update-source Loopback0
+ address-family ipv4
+  neighbor as2 send-community
+  neighbor as2 route-reflector-client
+  neighbor 2.1.1.1 activate
+  neighbor 2.1.3.1 activate
+ exit-address-family
+";
+
+    let as2dist1 = "\
+hostname as2dist1
+interface Loopback0
+ ip address 2.1.3.1 255.255.255.255
+interface GigabitEthernet0/0
+ ip address 2.23.11.3 255.255.255.0
+interface GigabitEthernet2/0
+ ip address 2.34.101.3 255.255.255.0
+router ospf 1
+ router-id 2.1.3.1
+ redistribute connected subnets
+ network 2.1.0.0 0.0.255.255 area 1
+ network 2.23.0.0 0.0.255.255 area 1
+router bgp 2
+ bgp router-id 2.1.3.1
+ neighbor as2 peer-group
+ neighbor as2 remote-as 2
+ neighbor dept peer-group
+ neighbor dept remote-as 65001
+ neighbor 2.1.2.1 peer-group as2
+ neighbor 2.1.2.1 update-source Loopback0
+ neighbor 2.34.101.4 peer-group dept
+ address-family ipv4
+  neighbor as2 send-community
+  neighbor dept send-community
+  neighbor dept route-map dept_to_as2dist in
+  neighbor dept route-map as2dist_to_dept out
+  neighbor 2.1.2.1 activate
+  neighbor 2.34.101.4 activate
+ exit-address-family
+ip community-list expanded dept_community permit _65001:
+access-list 105 permit ip host 1.0.1.0 host 255.255.255.0
+route-map as2dist_to_dept permit 100
+ match ip address 105
+ set metric 50
+ set community 2:65001 additive
+route-map dept_to_as2dist permit 100
+ match community dept_community
+ set local-preference 350
+";
+
+    let as2dept1 = "\
+hostname as2dept1
+interface Loopback0
+ ip address 2.1.1.2 255.255.255.255
+interface GigabitEthernet0/0
+ ip address 2.34.101.4 255.255.255.0
+interface GigabitEthernet2/0
+ ip address 2.128.0.1 255.255.255.0
+router bgp 65001
+ bgp router-id 2.1.4.1
+ neighbor as2 peer-group
+ neighbor as2 remote-as 2
+ neighbor 2.34.101.3 peer-group as2
+ address-family ipv4
+  network 2.128.0.0 mask 255.255.255.0
+  neighbor as2 send-community
+  neighbor as2 route-map as2_to_dept in
+  neighbor as2 route-map dept_to_as2 out
+  neighbor 2.34.101.3 activate
+ exit-address-family
+ip community-list expanded as2_community permit _2:
+access-list 102 permit ip host 2.128.0.0 host 255.255.255.0
+route-map dept_to_as2 permit 100
+ match ip address 102
+ set metric 50
+ set community 65001:2 additive
+route-map as2_to_dept permit 100
+ match community as2_community
+ set local-preference 350
+";
+
+    let snap = NetworkSnapshot::new()
+        .with_device("as1border1", parse_device(Platform::CiscoIos, as1border1))
+        .with_device("as2border1", parse_device(Platform::CiscoIos, as2border1))
+        .with_device("as2core1", parse_device(Platform::CiscoIos, as2core1))
+        .with_device("as2dist1", parse_device(Platform::CiscoIos, as2dist1))
+        .with_device("as2dept1", parse_device(Platform::CiscoIos, as2dept1));
+
+    let dp = Dataplane::from_snapshot(&snap);
+    assert!(dp.report().converged, "control plane must converge");
+
+    // RR reflection: as2border1 learned 2.128.0.0/24 from as2core1 (reflected from as2dist1)
+    let as2b1_bgp = dp.bgp_routes("as2border1", DEFAULT_VRF).expect("as2b1 bgp");
+    let p_24: IpPrefix = "2.128.0.0/24".parse().expect("p24");
+    let p_16: IpPrefix = "2.128.0.0/16".parse().expect("p16");
+    assert!(
+        as2b1_bgp.contains_key(&p_24),
+        "RR reflected /24 to as2border1"
+    );
+    assert!(as2b1_bgp.contains_key(&p_16), "aggregate /16 originated");
+
+    // Summary-only: as1border1 received /16 (with LP 350 via expanded _2: community-list) and NOT /24
+    let as1b1_bgp = dp.bgp_routes("as1border1", DEFAULT_VRF).expect("as1b1 bgp");
+    let agg_route = as1b1_bgp.get(&p_16).expect("as1border1 learned /16");
+    assert_eq!(agg_route.local_preference, 350);
+    assert!(
+        !as1b1_bgp.contains_key(&p_24),
+        "summary-only suppressed /24"
+    );
+
+    // Reverse direction: as2dept1 learned 1.0.1.0/24 with LP 350 via RR + ACL 105 + expanded _2:
+    let dept_bgp = dp.bgp_routes("as2dept1", DEFAULT_VRF).expect("dept bgp");
+    let p_as1: IpPrefix = "1.0.1.0/24".parse().expect("p_as1");
+    let r_as1 = dept_bgp.get(&p_as1).expect("as2dept1 learned 1.0.1.0/24");
+    assert_eq!(r_as1.local_preference, 350);
+
+    // End-to-end forwarding across all 5 hops
+    let traces = TracerouteEngine::new(&dp).trace(
+        &StartLocation::node_vrf("as1border1", DEFAULT_VRF),
+        Flow {
+            src_ip: IpAddr::V4(Ipv4Addr::new(1, 0, 1, 1)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(2, 128, 0, 1)),
+            ip_protocol: 1,
+            src_port: 0,
+            dst_port: 0,
+            icmp_type: 8,
+            icmp_code: 0,
+            tcp_flags: TcpFlags::NONE,
+        },
+    );
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
+    let hop_nodes: Vec<&str> = traces[0].hops.iter().map(|h| h.node.as_str()).collect();
+    assert_eq!(
+        hop_nodes,
+        vec![
+            "as1border1",
+            "as2border1",
+            "as2core1",
+            "as2dist1",
+            "as2dept1"
+        ]
+    );
+}

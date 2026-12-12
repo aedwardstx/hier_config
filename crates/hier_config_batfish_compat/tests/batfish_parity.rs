@@ -223,9 +223,9 @@ fn canonical_spec_bundle_execution_and_classification() {
         .expect("run spec bundle");
 
     assert_eq!(report.summary.total, 5);
-    assert_eq!(report.summary.passed, 1);
+    assert_eq!(report.summary.passed, 2);
     assert_eq!(report.summary.failed, 1);
-    assert_eq!(report.summary.skipped_unmodeled, 3);
+    assert_eq!(report.summary.skipped_unmodeled, 2);
     assert!(!report.is_clean());
 
     fs::remove_dir_all(&tmp_dir).ok();
@@ -466,4 +466,264 @@ fn loader_rejects_invalid_root_and_malformed_host_json() {
     assert_eq!(report.summary.passed, 1);
 
     fs::remove_dir_all(&tmp_dir).ok();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn host_iptables_and_commands_file_runner_end_to_end() {
+    let tmp_dir = make_temp_dir("commands_runner");
+    let snap_dir = tmp_dir.join("networks/mini");
+    fs::create_dir_all(snap_dir.join("configs")).expect("configs dir");
+    fs::create_dir_all(snap_dir.join("hosts")).expect("hosts dir");
+    fs::create_dir_all(snap_dir.join("iptables")).expect("iptables dir");
+    fs::create_dir_all(tmp_dir.join("tests/mini")).expect("tests dir");
+
+    fs::write(
+        snap_dir.join("configs/r1.cfg"),
+        "\
+hostname r1
+interface GigabitEthernet0/0
+ ip address 10.0.12.1 255.255.255.0
+interface GigabitEthernet1/0
+ ip address 192.0.2.1 255.255.255.0
+ ip access-group HOST_IN in
+router bgp 65001
+ bgp router-id 1.1.1.1
+ neighbor peers peer-group
+ neighbor peers remote-as 65002
+ neighbor 10.0.12.2 peer-group peers
+ address-family ipv4
+  network 192.0.2.0 mask 255.255.255.0
+  neighbor 10.0.12.2 activate
+ exit-address-family
+ip access-list extended HOST_IN
+ deny ip any any
+ permit icmp any any
+",
+    )
+    .expect("write r1");
+
+    fs::write(
+        snap_dir.join("configs/r2.cfg"),
+        "\
+hostname r2
+interface GigabitEthernet0/0
+ ip address 10.0.12.2 255.255.255.0
+interface GigabitEthernet1/0
+ ip address 198.51.100.1 255.255.255.0
+router bgp 65002
+ bgp router-id 2.2.2.2
+ neighbor 10.0.12.1 remote-as 65001
+ network 198.51.100.0 mask 255.255.255.0
+",
+    )
+    .expect("write r2");
+
+    fs::write(
+        snap_dir.join("hosts/host1.json"),
+        json!({
+            "hostname": "host1",
+            "iptablesFile": "iptables/host1.iptables",
+            "hostInterfaces": {
+                "eth0": {
+                    "name": "eth0",
+                    "prefix": "192.0.2.10/24",
+                    "gateway": "192.0.2.1"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write host1.json");
+
+    fs::write(
+        snap_dir.join("iptables/host1.iptables"),
+        "\
+*filter
+:INPUT DROP [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -p tcp --dport 22 -j ACCEPT
+COMMIT
+",
+    )
+    .expect("write host1.iptables");
+
+    // Reference answers in upstream Batfish array format
+    fs::write(
+        tmp_dir.join("tests/mini/flr.ref"),
+        json!([{
+            "rows": [{
+                "Sources": ["r1: HOST_IN"],
+                "Reason": "BLOCKING_LINES"
+            }]
+        }])
+        .to_string(),
+    )
+    .expect("write flr.ref");
+
+    fs::write(
+        tmp_dir.join("tests/mini/bgp.ref"),
+        json!([{
+            "rows": [{
+                "Node": {"name": "r1"},
+                "Remote_Node": {"name": "r2"},
+                "Remote_IP": {"value": "10.0.12.2"},
+                "Established_Status": "ESTABLISHED"
+            }]
+        }])
+        .to_string(),
+    )
+    .expect("write bgp.ref");
+
+    fs::write(
+        tmp_dir.join("tests/mini/tf.ref"),
+        json!([{
+            "rows": [
+                {"Node": {"name": "host1"}, "Filter_Name": "filter::INPUT", "Action": "DENY"},
+                {"Node": {"name": "host1"}, "Filter_Name": "filter::OUTPUT", "Action": "PERMIT"},
+                {"Node": {"name": "host1"}, "Filter_Name": "filter::FORWARD", "Action": "PERMIT"}
+            ]
+        }])
+        .to_string(),
+    )
+    .expect("write tf.ref");
+
+    fs::write(
+        tmp_dir.join("tests/mini/tr.ref"),
+        json!([{
+            "rows": [{
+                "Traces": [{
+                    "disposition": "DENIED_IN",
+                    "hops": [
+                        {"node": {"name": "r2"}},
+                        {"node": {"name": "r1"}},
+                        {"node": {"name": "host1"}}
+                    ]
+                }]
+            }]
+        }])
+        .to_string(),
+    )
+    .expect("write tr.ref");
+
+    fs::write(
+        tmp_dir.join("tests/mini/commands"),
+        "\
+# mini commands script
+add-batfish-option haltonparseerror
+test -compareall tests/mini/init.ref init-snapshot networks/mini mini
+test tests/mini/flr.ref get filterLineReachability
+test tests/mini/bgp.ref get bgpsessionstatus nodes=\"r1.*\", remoteNodes=\"r2.*\"
+test tests/mini/tf.ref get testFilters headers={\"dstIps\": \"1.1.1.1\"}, nodes=\"host.*\", filters=\"filter.*\"
+test tests/mini/tr.ref get traceroute startLocation=\"@enter(r2)\", headers={\"dstIps\": \"host1\"}
+test tests/mini/err.ref -error get error
+",
+    )
+    .expect("write commands");
+
+    let runner = BatfishRefTestRunner::new();
+    let report = runner
+        .run_commands_file(&tmp_dir.join("tests/mini/commands"), &tmp_dir)
+        .expect("run commands file");
+
+    assert!(
+        report.is_clean(),
+        "expected clean commands report, got: {:?}",
+        report.cases
+    );
+    assert_eq!(report.summary.passed, 4);
+    assert_eq!(report.summary.skipped_unmodeled, 1);
+
+    fs::remove_dir_all(&tmp_dir).ok();
+}
+
+fn find_upstream_batfish_corpus() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("BATFISH_CORPUS_DIR") {
+        let p = PathBuf::from(env_path);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .ok()?;
+    let direct = workspace_root.join(".cache/batfish-corpus");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    // If running inside a git worktree, check the main repository's `.cache/batfish-corpus`.
+    let dot_git = workspace_root.join(".git");
+    if dot_git.is_file()
+        && let Ok(content) = fs::read_to_string(&dot_git)
+        && let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim)
+    {
+        let gitdir_path = PathBuf::from(gitdir);
+        // `<main_repo>/.git/worktrees/<name>` -> walk up 3 components to `<main_repo>`
+        if let Some(main_repo) = gitdir_path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+        {
+            let candidate = main_repo.join(".cache/batfish-corpus");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+#[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
+fn upstream_batfish_basic_example_parity() {
+    let Some(corpus_root) = find_upstream_batfish_corpus() else {
+        eprintln!(
+            "skipping upstream_batfish_basic_example_parity: .cache/batfish-corpus not found"
+        );
+        return;
+    };
+
+    let commands_path = corpus_root.join("tests/basic/commands");
+    assert!(
+        commands_path.is_file(),
+        "missing upstream commands file at {}",
+        commands_path.display()
+    );
+
+    let runner = BatfishRefTestRunner::new();
+    let report = runner
+        .run_commands_file(&commands_path, &corpus_root)
+        .expect("run upstream tests/basic/commands");
+
+    eprintln!(
+        "Upstream tests/basic/commands ParityReport:\n{}",
+        report.to_json().expect("serialize report")
+    );
+
+    let by_id: std::collections::BTreeMap<&str, &hier_config_batfish_compat::CaseResult> = report
+        .cases
+        .iter()
+        .map(|c| (c.case_id.as_str(), c))
+        .collect();
+
+    for required in [
+        "filterLineReachability",
+        "bgpSessionStatus",
+        "testfilters",
+        "traceroute-1-2",
+        "traceroute-2-1",
+        "routes",
+    ] {
+        let case = by_id
+            .get(required)
+            .unwrap_or_else(|| panic!("missing required case '{required}' in commands report"));
+        assert_eq!(
+            case.status,
+            CaseStatus::Passed,
+            "upstream case '{required}' did not pass: {:?}",
+            case.detail
+        );
+    }
 }

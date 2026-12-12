@@ -303,6 +303,7 @@ fn route_policy_evaluation_mutates_attributes_on_match() {
     let pl = sample_prefix_list();
     let cl = CommunityList {
         name: "CL".to_string(),
+        expanded: false,
         entries: vec![CommunityListEntry {
             action: AclAction::Permit,
             communities: vec!["65001:100".to_string()],
@@ -322,6 +323,7 @@ fn route_policy_evaluation_mutates_attributes_on_match() {
             sequence: Some(10),
             action: RoutePolicyAction::Permit,
             match_prefix_lists: vec!["PL".to_string()],
+            match_acls: Vec::new(),
             match_communities: vec!["CL".to_string()],
             match_as_path_lists: vec!["AP".to_string()],
             match_as_path_regex: Some("_65002_".to_string()),
@@ -356,4 +358,268 @@ fn route_policy_evaluation_mutates_attributes_on_match() {
     assert!(ctx.communities.contains("65001:900"));
     assert!(ctx.communities.contains("65001:901"));
     assert!(!ctx.communities.contains("65001:100"));
+}
+
+#[test]
+fn cisco_ios_bgp_peer_group_and_address_family_roundtrip() {
+    let cfg = "\
+hostname as1border1
+interface Loopback0
+ ip address 1.1.1.1 255.255.255.255
+interface GigabitEthernet0/0
+ ip address 1.0.1.1 255.255.255.0
+interface GigabitEthernet1/0
+ ip address 10.12.11.1 255.255.255.0
+router ospf 1
+ router-id 1.1.1.1
+ redistribute connected subnets
+ passive-interface Loopback0
+ network 1.0.0.0 0.255.255.255 area 1
+router bgp 1
+ bgp router-id 1.1.1.1
+ neighbor as1 peer-group
+ neighbor as1 remote-as 1
+ neighbor as2 peer-group
+ neighbor as2 remote-as 2
+ neighbor 1.10.1.1 peer-group as1
+ neighbor 1.10.1.1 update-source Loopback0
+ neighbor 10.12.11.2 peer-group as2
+ address-family ipv4
+  network 1.0.1.0 mask 255.255.255.0
+  aggregate-address 1.0.0.0 255.255.0.0 summary-only
+  neighbor as1 send-community
+  neighbor as1 route-reflector-client
+  neighbor as1 next-hop-self
+  neighbor as2 send-community
+  neighbor as2 route-map as2_to_as1 in
+  neighbor as2 route-map as1_to_as2 out
+  neighbor 1.10.1.1 activate
+  neighbor 10.12.11.2 activate
+  maximum-paths eibgp 5
+ exit-address-family
+ip community-list expanded as2_community permit _2:
+access-list 101 permit ip host 1.0.1.0 host 255.255.255.0
+route-map as1_to_as2 permit 1
+ match ip address 101
+ set metric 50
+ set community 1:2 additive
+route-map as2_to_as1 permit 100
+ match community as2_community
+ set local-preference 350
+";
+
+    let tree = hier_config_core::config_from_text(Platform::CiscoIos, cfg).expect("parse ios");
+    let lowered = lower_tree(&tree).expect("lower ios");
+
+    assert!(lowered.model.ospf_processes[0].redistribute_connected);
+    let bgp = &lowered.model.bgp_processes[0];
+    assert_eq!(bgp.peer_groups.len(), 2);
+    assert_eq!(bgp.maximum_paths_eibgp, Some(5));
+    assert_eq!(bgp.aggregates.len(), 1);
+    assert!(bgp.aggregates[0].summary_only);
+
+    let ibgp_nbr = bgp
+        .neighbors
+        .get(&IpAddr::V4(Ipv4Addr::new(1, 10, 1, 1)))
+        .expect("ibgp neighbor");
+    assert_eq!(ibgp_nbr.peer_group.as_deref(), Some("as1"));
+    assert_eq!(ibgp_nbr.remote_as, Some(1));
+    assert_eq!(ibgp_nbr.update_source.as_deref(), Some("Loopback0"));
+    assert!(ibgp_nbr.route_reflector_client && ibgp_nbr.next_hop_self && ibgp_nbr.send_community);
+    assert_eq!(ibgp_nbr.activated, Some(true));
+
+    let ebgp_nbr = bgp
+        .neighbors
+        .get(&IpAddr::V4(Ipv4Addr::new(10, 12, 11, 2)))
+        .expect("ebgp neighbor");
+    assert_eq!(ebgp_nbr.remote_as, Some(2));
+    assert_eq!(ebgp_nbr.import_policy.as_deref(), Some("as2_to_as1"));
+    assert_eq!(ebgp_nbr.export_policy.as_deref(), Some("as1_to_as2"));
+
+    // Lossless round-trip: re-lowering rendered output yields the exact same NeutralConfig.
+    let rendered = render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render");
+    let relowered = lower_tree(&rendered.tree).expect("relower");
+    assert_eq!(lowered.model, relowered.model);
+}
+
+#[test]
+fn cisco_ios_expanded_community_and_acl_route_map_matching() {
+    use hier_config_ir::{acl_matches_route_prefix, evaluate_route_policy_with_acls};
+
+    let cfg = "\
+hostname r1
+ip community-list expanded as2_community permit _2:
+access-list 101 permit ip host 1.0.1.0 host 255.255.255.0
+route-map as1_to_as2 permit 1
+ match ip address 101
+ set metric 50
+ set community 1:2 additive
+";
+    let tree = hier_config_core::config_from_text(Platform::CiscoIos, cfg).expect("parse ios");
+    let lowered = lower_tree(&tree).expect("lower ios");
+
+    let cl = lowered
+        .model
+        .community_lists
+        .get("as2_community")
+        .expect("expanded cl");
+    assert!(cl.expanded);
+    assert!(cl.matches(&BTreeSet::from(["2:1".to_string()])));
+    assert!(cl.matches(&BTreeSet::from(["1:2".to_string(), "2:3".to_string()])));
+    assert!(!cl.matches(&BTreeSet::from(["1:2".to_string()])));
+    assert!(!cl.matches(&BTreeSet::from(["12:1".to_string()])));
+
+    let acl_101 = lowered.model.ipv4_acls.get("101").expect("acl 101");
+    assert!(acl_matches_route_prefix(
+        acl_101,
+        "1.0.1.0/24".parse().expect("p")
+    ));
+    assert!(!acl_matches_route_prefix(
+        acl_101,
+        "1.0.1.0/25".parse().expect("p")
+    ));
+    assert!(!acl_matches_route_prefix(
+        acl_101,
+        "1.0.2.0/24".parse().expect("p")
+    ));
+
+    let rm_out = lowered
+        .model
+        .route_policies
+        .get("as1_to_as2")
+        .expect("rm out");
+    let mut ctx = RoutePolicyContext {
+        prefix: "1.0.1.0/24".parse().expect("p"),
+        local_preference: 100,
+        metric: 0,
+        as_path: Vec::new(),
+        communities: BTreeSet::new(),
+        next_hop: None,
+    };
+    assert!(evaluate_route_policy_with_acls(
+        rm_out,
+        &mut ctx,
+        &lowered.model.prefix_lists,
+        &lowered.model.community_lists,
+        &lowered.model.as_path_lists,
+        &lowered.model.ipv4_acls,
+    ));
+    assert_eq!(ctx.metric, 50);
+    assert!(ctx.communities.contains("1:2"));
+}
+
+#[test]
+fn arista_eos_and_junos_bgp_peer_group_inheritance_roundtrip() {
+    let eos_cfg = "\
+hostname eos-rr
+router bgp 65002
+ router-id 2.2.2.2
+ neighbor IBGP peer group
+ neighbor IBGP remote-as 65002
+ neighbor IBGP update-source Loopback0
+ neighbor IBGP route-reflector-client
+ neighbor IBGP send-community
+ neighbor 2.2.2.10 peer group IBGP
+";
+    let eos_tree =
+        hier_config_core::config_from_text(Platform::AristaEos, eos_cfg).expect("parse eos");
+    let eos_lowered = lower_tree(&eos_tree).expect("lower eos");
+    let eos_nbr = eos_lowered.model.bgp_processes[0]
+        .neighbors
+        .get(&IpAddr::V4(Ipv4Addr::new(2, 2, 2, 10)))
+        .expect("eos nbr");
+    assert_eq!(eos_nbr.remote_as, Some(65002));
+    assert_eq!(eos_nbr.update_source.as_deref(), Some("Loopback0"));
+    assert!(eos_nbr.route_reflector_client);
+    assert!(eos_nbr.send_community);
+    let eos_rendered =
+        render_tree(&eos_lowered, Platform::AristaEos, RenderMode::Strict).expect("render eos");
+    let eos_relowered = lower_tree(&eos_rendered.tree).expect("relower eos");
+    assert_eq!(eos_lowered.model, eos_relowered.model);
+
+    let junos_cfg = "\
+set system host-name junos-rr
+set routing-options router-id 3.3.3.3
+set routing-options autonomous-system 65003
+set protocols bgp group RR-CLIENTS type internal
+set protocols bgp group RR-CLIENTS peer-as 65003
+set protocols bgp group RR-CLIENTS cluster 3.3.3.3
+set protocols bgp group RR-CLIENTS neighbor 3.3.3.10
+";
+    let junos_tree =
+        hier_config_core::config_from_text(Platform::JuniperJunos, junos_cfg).expect("parse junos");
+    let junos_lowered = lower_tree(&junos_tree).expect("lower junos");
+    let junos_nbr = junos_lowered.model.bgp_processes[0]
+        .neighbors
+        .get(&IpAddr::V4(Ipv4Addr::new(3, 3, 3, 10)))
+        .expect("junos nbr");
+    assert_eq!(junos_nbr.remote_as, Some(65003));
+    assert!(junos_nbr.route_reflector_client);
+}
+
+#[test]
+fn ios_and_eos_full_peer_group_attributes_and_overrides_roundtrip() {
+    let ios_cfg = "\
+hostname ios-pg
+router bgp 65100
+ bgp router-id 10.1.1.1
+ neighbor FULL peer-group
+ neighbor FULL description full peer group
+ neighbor FULL remote-as 65200
+ neighbor FULL update-source Loopback0
+ neighbor FULL ebgp-multihop 5
+ neighbor FULL password 0 secretpw
+ neighbor FULL route-map RM_IN in
+ neighbor FULL route-map RM_OUT out
+ neighbor FULL next-hop-self
+ neighbor FULL route-reflector-client
+ neighbor FULL send-community
+ neighbor FULL shutdown
+ neighbor 10.2.2.2 peer-group FULL
+ neighbor 10.2.2.2 description override desc
+ neighbor 10.2.2.2 update-source GigabitEthernet0/0
+ neighbor 10.2.2.2 ebgp-multihop 10
+ neighbor 10.2.2.2 password 7 012345
+ neighbor 10.2.2.2 route-map RM_IN2 in
+ neighbor 10.2.2.2 route-map RM_OUT2 out
+ neighbor 10.2.2.2 activate
+ maximum-paths 4
+ aggregate-address 192.168.0.0 255.255.0.0
+";
+    let ios_tree = hier_config_core::config_from_text(Platform::CiscoIos, ios_cfg).expect("ios");
+    let ios_low = lower_tree(&ios_tree).expect("lower ios");
+    let ios_ren = render_tree(&ios_low, Platform::CiscoIos, RenderMode::Strict).expect("ren ios");
+    let ios_re = lower_tree(&ios_ren.tree).expect("re ios");
+    assert_eq!(ios_low.model, ios_re.model);
+
+    let eos_cfg = "\
+hostname eos-pg
+router bgp 65100
+ router-id 10.1.1.1
+ neighbor FULL peer group
+ neighbor FULL description full eos group
+ neighbor FULL remote-as 65200
+ neighbor FULL update-source Loopback0
+ neighbor FULL ebgp-multihop 5
+ neighbor FULL password 0 secretpw
+ neighbor FULL route-map RM_IN in
+ neighbor FULL route-map RM_OUT out
+ neighbor FULL next-hop-self
+ neighbor FULL route-reflector-client
+ neighbor FULL send-community
+ neighbor FULL shutdown
+ neighbor 10.2.2.2 peer group FULL
+ neighbor 10.2.2.2 description override desc
+ neighbor 10.2.2.2 update-source Ethernet1
+ neighbor 10.2.2.2 ebgp-multihop 10
+ neighbor 10.2.2.2 password 7 012345
+ neighbor 10.2.2.2 route-map RM_IN2 in
+ neighbor 10.2.2.2 route-map RM_OUT2 out
+ neighbor 10.2.2.2 activate
+";
+    let eos_tree = hier_config_core::config_from_text(Platform::AristaEos, eos_cfg).expect("eos");
+    let eos_low = lower_tree(&eos_tree).expect("lower eos");
+    let eos_ren = render_tree(&eos_low, Platform::AristaEos, RenderMode::Strict).expect("ren eos");
+    let eos_re = lower_tree(&eos_ren.tree).expect("re eos");
+    assert_eq!(eos_low.model, eos_re.model);
 }

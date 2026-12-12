@@ -15,7 +15,7 @@ pub mod runner;
 
 pub use loader::{
     BatfishSnapshotLoader, DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES, LoadedSnapshot,
-    SnapshotLoadConfig, SnapshotLoadError, detect_platform,
+    SnapshotLoadConfig, SnapshotLoadError, detect_platform, parse_iptables_filter_table,
 };
 pub use runner::{
     BatfishRefTestRunner, CanonicalSpec, CanonicalSpecBundle, CaseResult, CaseStatus, ParityReport,
