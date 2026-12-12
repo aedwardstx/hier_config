@@ -311,3 +311,113 @@ def test_audit_selector_variants_and_validation_errors() -> None:
 
     with pytest.raises(ValueError, match="unknown adjacency protocol"):
         NetworkAuditSuite().assert_no_protocol_adjacency("bad_proto", "rip", "r1", "r2")
+
+
+def test_snapshot_batfish_rib_and_ip_owner_questions() -> None:
+    """Thin FFI bindings expose ip_owners, lpm_routes, and bgp_rib queries."""
+    snap = _bgp_and_ospf_snapshot()
+
+    owners = snap.ip_owners()
+    assert owners.question == "ip_owners"
+    assert any(
+        row["node"] == "r1" and row["ip"] == "192.0.2.1" for row in owners.rows()
+    )
+
+    lpm = snap.lpm_routes("198.51.100.2", node="r1", vrf="default")
+    assert lpm.question == "lpm_routes"
+    assert len(lpm) >= 1
+    assert all(row["node"] == "r1" and row["vrf"] == "default" for row in lpm.rows())
+
+    with pytest.raises(ValueError, match="invalid IP address"):
+        snap.lpm_routes("not-an-ip")
+
+    bgp_rib = snap.bgp_rib()
+    assert bgp_rib.question == "bgp_rib"
+    assert "status" in bgp_rib.columns()
+    filtered_bgp = snap.bgp_rib(node="r1", vrf="default")
+    assert filtered_bgp.question == "bgp_rib"
+    assert all(
+        row["node"] == "r1" and row["vrf"] == "default" for row in filtered_bgp.rows()
+    )
+
+
+def test_snapshot_evpn_vxlan_mlag_fhrp_and_ipsec_questions() -> None:
+    """Thin FFI bindings expose VXLAN, EVPN, MLAG, VRRP/HSRP, and IPsec questions."""
+    leaf1 = HConfig.from_lines(
+        Platform.ARISTA_EOS,
+        (
+            "hostname leaf1",
+            "vlan 10",
+            "interface Loopback1",
+            " ip address 192.0.2.11/32",
+            "interface Vxlan1",
+            " vxlan source-interface Loopback1",
+            " vxlan udp-port 4789",
+            " vxlan vlan 10 vni 10010",
+            " vxlan flood vtep 192.0.2.12",
+            "interface Vlan10",
+            " ip address 198.51.100.2/24",
+            " vrrp 10 ipv4 198.51.100.1",
+            " vrrp 10 priority-level 120",
+            "mlag configuration",
+            " domain-id LEAF_PAIR",
+            " local-interface Vlan4094",
+            " peer-address 203.0.113.2",
+            " peer-link Port-Channel100",
+        ),
+    )
+    leaf2 = HConfig.from_lines(
+        Platform.ARISTA_EOS,
+        (
+            "hostname leaf2",
+            "vlan 10",
+            "interface Loopback1",
+            " ip address 192.0.2.12/32",
+            "interface Vxlan1",
+            " vxlan source-interface Loopback1",
+            " vxlan udp-port 4789",
+            " vxlan vlan 10 vni 10010",
+            " vxlan flood vtep 192.0.2.11",
+            "interface Vlan10",
+            " ip address 198.51.100.3/24",
+            " vrrp 10 ipv4 198.51.100.1",
+            " vrrp 10 priority-level 100",
+            "mlag configuration",
+            " domain-id LEAF_PAIR",
+            " local-interface Vlan4094",
+            " peer-address 203.0.113.1",
+            " peer-link Port-Channel100",
+        ),
+    )
+    snap = NetworkSnapshot()
+    snap.add_hconfig("leaf1", leaf1)
+    snap.add_hconfig("leaf2", leaf2)
+
+    vxlan_edges = snap.vxlan_edges()
+    assert vxlan_edges.question == "vxlan_edges"
+    assert len(vxlan_edges) == 2
+
+    vnis = snap.vxlan_vni_properties()
+    assert vnis.question == "vxlan_vni_properties"
+    assert len(vnis) == 2
+    assert all(row["vni"] == 10010 for row in vnis.rows())
+
+    evpn = snap.evpn_rib(node="leaf1")
+    assert evpn.question == "evpn_rib"
+    assert "route_type" in evpn.columns()
+
+    mlag = snap.mlag_properties()
+    assert mlag.question == "mlag_properties"
+    assert len(mlag) == 2
+    assert all(row["domain_id"] == "LEAF_PAIR" for row in mlag.rows())
+
+    fhrp = snap.vrrp_hsrp_properties()
+    assert fhrp.question == "vrrp_hsrp_properties"
+    assert len(fhrp) == 2
+    assert any(
+        row["node"] == "leaf1" and row["is_active"] is True for row in fhrp.rows()
+    )
+
+    ipsec = snap.ipsec_edges()
+    assert ipsec.question == "ipsec_edges"
+    assert "is_ipsec" in ipsec.columns()

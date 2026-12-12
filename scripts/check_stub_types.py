@@ -492,7 +492,20 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     probes["NetworkSnapshot"].append(snap)
     probes["Flow"].append(flow)
     probes["Trace"].extend(traces)
-    probes["AnswerTable"].append(table)
+    probes["AnswerTable"].extend(
+        [
+            table,
+            snap.ip_owners(),
+            snap.lpm_routes("10.255.0.2", node="r1", vrf="default"),
+            snap.bgp_rib(node="r1", vrf="default"),
+            snap.vxlan_edges(),
+            snap.evpn_rib(node="r1"),
+            snap.vxlan_vni_properties(),
+            snap.mlag_properties(),
+            snap.vrrp_hsrp_properties(),
+            snap.ipsec_edges(),
+        ],
+    )
     probes["AssertionResult"].append(assertion_res)
     audit_suite = NetworkAuditSuite().assert_network_can_reach(
         "r1_to_r2",

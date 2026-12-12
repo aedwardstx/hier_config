@@ -2,7 +2,7 @@
 
 `hier_config` includes an in-process, multi-device network verification engine implemented in pure Rust (`hier_config_topology`, `hier_config_dataplane`, and `hier_config_questions`) and exposed to Python with zero external runtime dependencies beyond `pydantic`.
 
-You can assemble device configurations from multiple vendors into a `NetworkSnapshot`, synthesize Layer 1/2/3 topology graphs, converge static, OSPF, IS-IS, and BGP routing tables, trace concrete packets, run symbolic BDD all-packets reachability and ACL shadowing checks, declare reusable intent checks with `NetworkAuditSuite`, and preview the blast radius of a `WorkflowRemediation` before pushing a change.
+You can assemble device configurations from multiple vendors into a `NetworkSnapshot`, synthesize Layer 1/2/3, VXLAN, MLAG/vPC, VRRP/HSRP, and IPsec/GRE overlay topology graphs, converge static, OSPF (including stub/NSSA areas and E1/E2 external redistribution), IS-IS, BGP (including confederations, dynamic peers, and VRF route-target leaking), and EVPN/VXLAN routing tables, trace concrete packets (with ACL object-groups, NAT, PBR, and object trackers), run symbolic BDD all-packets reachability and ACL shadowing checks, declare reusable intent checks with `NetworkAuditSuite`, and preview the blast radius of a `WorkflowRemediation` before pushing a change.
 
 ## Building a `NetworkSnapshot`
 
@@ -146,10 +146,12 @@ Pass `context_snapshot=snapshot` to clone peer devices, hosts, and Layer 1 wirin
 
 Evaluate ACLs against a specific packet or scan for shadowed / unreachable filter lines across the snapshot:
 
-- `snapshot.test_filters(flow, nodes=None, filters=None)` — evaluates matching IPv4/IPv6 ACLs against `flow` and reports the matching line and action.
+- `snapshot.test_filters(flow, nodes=None, filters=None)` — evaluates matching IPv4/IPv6 ACLs (including expanded object-groups) against `flow` and reports the matching line and action.
 - `snapshot.filter_line_reachability(nodes=None, filters=None, max_bdd_nodes=None)` — uses BDD analysis to detect ACL lines shadowed by earlier entries or independently unmatchable.
 - `snapshot.undefined_references(nodes=None)` — reports references to undefined ACLs, prefix lists, route-maps, or VRFs.
 - `snapshot.unused_structures(nodes=None)` — reports defined structures that are never referenced.
+
+During concrete traceroute and symbolic reachability analysis, the dataplane also evaluates configured static/pool source and destination NAT rules, Policy-Based Routing (PBR) next-hop overrides, and IP SLA / object trackers.
 
 ```python
 shadowed = snapshot.filter_line_reachability()
@@ -157,11 +159,11 @@ undef = snapshot.undefined_references()
 unused = snapshot.unused_structures()
 ```
 
-## OSPF, IS-IS, BGP Convergence, and Session Compatibility
+## OSPF, IS-IS, BGP, EVPN/VXLAN Convergence, and Overlay Inspection
 
-When building the dataplane for a `NetworkSnapshot`, `hier_config_dataplane` runs deterministic fixed-point control-plane convergence across connected routes, static routes, OSPF areas, IS-IS Level 1 / Level 2 areas, and eBGP/iBGP sessions with prefix-list, AS-path, community, and `RoutePolicy` evaluation (bounded by `MAX_CONTROL_PLANE_ITERATIONS` to guard against non-convergent policy cycles).
+When building the dataplane for a `NetworkSnapshot`, `hier_config_dataplane` runs deterministic fixed-point control-plane convergence across connected routes, static routes (with object-tracker gating), OSPF areas (including stub, totally-stubby, NSSA, and E1/E2 external routes), IS-IS Level 1 / Level 2 areas, eBGP/iBGP sessions (including BGP confederations, dynamic peer listen ranges, VRF route-target import/export leaking, and prefix-list / AS-path / community / `RoutePolicy` evaluation), and BGP EVPN Type-2/Type-3/Type-5 overlay routes (bounded by `MAX_CONTROL_PLANE_ITERATIONS` to guard against non-convergent policy cycles).
 
-Query the converged per-VRF RIBs with `snapshot.routes()` (filtering by protocols such as `"connected"`, `"static"`, `"ospf"`, `"ospf_inter_area"`, `"isis_l1"`, `"isis_l2"`, `"ebgp"`, `"ibgp"`):
+Query the converged per-VRF RIBs with `snapshot.routes()` (filtering by protocols such as `"connected"`, `"static"`, `"ospf"`, `"ospf_inter_area"`, `"ospf_e1"`, `"ospf_e2"`, `"isis_l1"`, `"isis_l2"`, `"ebgp"`, `"ibgp"`, `"evpn_type5"`), or use the specialized Batfish-analogous inspection methods:
 
 ```python
 bgp_routes = snapshot.routes(
@@ -171,14 +173,27 @@ bgp_routes = snapshot.routes(
 )
 for row in bgp_routes.rows():
     print(row)
+
+lpm = snapshot.lpm_routes("198.51.100.1", node="r1", vrf="default")
+bgp_rib = snapshot.bgp_rib(node="r1", vrf="default")
+owners = snapshot.ip_owners()
 ```
 
-Inspect routing protocol adjacencies and session establishment health directly from Python:
+Inspect routing protocol adjacencies, RIBs, IP ownership, and fabric overlays directly from Python:
 
+- `snapshot.ip_owners()` — reports active IP-to-`(node, vrf, interface)` ownership across interfaces, hosts, and elected VRRP/HSRP virtual IPs.
+- `snapshot.lpm_routes(ip, *, node=None, vrf=None)` — performs longest-prefix-match lookup for `ip` across `(node, vrf)` main RIBs.
+- `snapshot.bgp_rib(*, node=None, vrf=None)` — returns converged BGP Loc-RIB `BEST` and `BACKUP` routes with AS-path, MED, local preference, communities, and peer metadata.
 - `snapshot.bgp_session_compatibility(nodes=None)` — checks AS alignment, reciprocal neighbor configuration, TCP MD5 password match, administrative status, and L3/RIB peer reachability (`UNIQUE_MATCH`, `NO_REMOTE_AS`, `INCOMPATIBLE`).
 - `snapshot.ospf_session_compatibility(nodes=None)` — checks Layer 3 adjacency, OSPF area agreement, and passive-interface status (`UNIQUE_MATCH`, `PASSIVE`, `AREA_MISMATCH`, `INCOMPATIBLE`).
 - `snapshot.isis_edges(nodes=None)` — returns established Level 1 / Level 2 IS-IS neighbor adjacencies with area IDs, system IDs, levels, and circuit network types.
 - `snapshot.isis_session_compatibility(nodes=None)` — diagnoses IS-IS interface adjacency compatibility (`UNIQUE_MATCH`, `PASSIVE`, `AREA_MISMATCH`, `LEVEL_MISMATCH`, `NETWORK_TYPE_MISMATCH`, `AUTH_MISMATCH`, `INCOMPATIBLE`).
+- `snapshot.vxlan_edges()` — returns directed VXLAN L2/L3 VNI overlay edges between VTEPs.
+- `snapshot.evpn_rib(*, node=None)` — returns converged EVPN Type-2, Type-3, and Type-5 routes per VTEP.
+- `snapshot.vxlan_vni_properties()` — returns configured L2/L3 VXLAN VNI properties (VLAN/VRF bindings, VTEP IPs, flood lists, RDs, and route targets).
+- `snapshot.mlag_properties()` — returns MLAG/vPC domain properties and synthesized peer pairings.
+- `snapshot.vrrp_hsrp_properties()` — returns VRRP/HSRP group configuration and active gateway election state.
+- `snapshot.ipsec_edges()` — returns directed IPsec tunnel overlay edges.
 
 ## Declarative Network Audit DSL (`NetworkAuditSuite`)
 
@@ -267,7 +282,7 @@ assert_zero_undefined_references(
 
 ## Batfish Parity Testing
 
-The `hier_config_batfish_compat` crate loads Batfish-format `testrigs/` snapshots (`configs/`, `hosts/`, `batfish/layer1_topology.json`, and `questions/*.json` + `.ref` expected answers) directly in Rust with no JVM or `pybatfish` dependency.
+The `hier_config_batfish_compat` crate loads Batfish-format `testrigs/` snapshots (`configs/`, `hosts/`, `batfish/layer1_topology.json`, and `questions/*.json` + `.ref` expected answers) directly in Rust with no JVM or `pybatfish` dependency, covering both upstream Batfish Tier 1 core questions (`routes`, `lpmRoutes`, `bgpRib`, `ipOwners`, `uniqueIpAssignments`, `edges`, `testFilters`, `filterLineReachability`, `traceroute`, `reachability`, `undefinedReferences`, `unusedStructures`) and Tier 2 overlay/session questions (`vxlanEdges`, `evpnRib`, `vxlanVniProperties`, `mlagProperties`, `vrrpHsrpProperties`, `ipsecEdges`, `bgpSessionCompatibility`, `ospfSessionCompatibility`, `isisEdges`).
 
 Run the offline smoke suite committed in `testdata/batfish/` using `scripts/run_batfish_parity.py`:
 

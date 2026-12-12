@@ -90,6 +90,15 @@ flow = hier_config.Flow("10.0.0.1", "10.0.0.2")
 assert flow.src_ip == "10.0.0.1"
 routes = snap.routes()
 assert routes.question == "routes"
+assert snap.ip_owners().question == "ip_owners"
+assert snap.lpm_routes("192.0.2.1", node="r1", vrf="default").question == "lpm_routes"
+assert snap.bgp_rib(node="r1", vrf="default").question == "bgp_rib"
+assert snap.vxlan_edges().question == "vxlan_edges"
+assert snap.evpn_rib(node="r1").question == "evpn_rib"
+assert snap.vxlan_vni_properties().question == "vxlan_vni_properties"
+assert snap.mlag_properties().question == "mlag_properties"
+assert snap.vrrp_hsrp_properties().question == "vrrp_hsrp_properties"
+assert snap.ipsec_edges().question == "ipsec_edges"
 assert hier_config.assert_zero_undefined_references(snap.undefined_references()).passed is True
 audit_report = hier_config.NetworkAuditSuite().assert_zero_undefined_references("clean").evaluate(snap)
 assert audit_report.all_passed is True

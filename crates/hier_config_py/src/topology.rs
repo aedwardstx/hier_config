@@ -1,16 +1,18 @@
 //! `PyO3` bindings for multi-device network topology snapshots (`hier_config_topology`)
 //! and snapshot-scoped verification questions (`hier_config_questions`).
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, RwLock};
 
 use hier_config_dataplane::{Dataplane, StartLocation};
 use hier_config_ir::{Ipv4Prefix, Ipv6Prefix};
 use hier_config_questions::{
-    BgpSessionCompatibilityQuestion, DifferentialReachabilityQuestion, EdgesQuestion,
-    FilterLineReachabilityQuestion, IsisEdgesQuestion, IsisSessionCompatibilityQuestion,
-    OspfSessionCompatibilityQuestion, ReachabilityQuestion, RoutesQuestion, TestFiltersQuestion,
-    TracerouteQuestion, UndefinedReferencesQuestion, UnusedStructuresQuestion,
+    BgpRibQuestion, BgpSessionCompatibilityQuestion, DifferentialReachabilityQuestion,
+    EdgesQuestion, EvpnRibQuestion, FilterLineReachabilityQuestion, IpOwnersQuestion,
+    IpsecEdgesQuestion, IsisEdgesQuestion, IsisSessionCompatibilityQuestion, LpmRoutesQuestion,
+    MlagPropertiesQuestion, OspfSessionCompatibilityQuestion, ReachabilityQuestion, RoutesQuestion,
+    TestFiltersQuestion, TracerouteQuestion, UndefinedReferencesQuestion, UnusedStructuresQuestion,
+    VrrpHsrpPropertiesQuestion, VxlanEdgesQuestion, VxlanVniPropertiesQuestion,
 };
 use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
@@ -751,6 +753,152 @@ impl PyNetworkSnapshot {
         if let Some(n) = nodes {
             question = question.with_nodes(n);
         }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns active IP-to-`(node, vrf, interface)` ownership across this snapshot,
+    /// including elected VRRP/HSRP virtual IP owners.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn ip_owners(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = IpOwnersQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Performs longest-prefix-match lookup for `ip` across `(node, vrf)` main RIBs.
+    #[pyo3(signature = (ip, *, node = None, vrf = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn lpm_routes(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] ip: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] node: Option<String>,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] vrf: Option<String>,
+    ) -> PyResult<PyAnswerTable> {
+        let addr: IpAddr = ip
+            .trim()
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("invalid IP address '{ip}': {e}")))?;
+        let mut question = LpmRoutesQuestion::new(addr);
+        if let Some(n) = node {
+            question = question.with_nodes(vec![n]);
+        }
+        if let Some(v) = vrf {
+            question = question.with_vrfs(vec![v]);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns converged BGP Loc-RIB best and backup routes across `(node, vrf)`.
+    #[pyo3(signature = (*, node = None, vrf = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn bgp_rib(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] node: Option<String>,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] vrf: Option<String>,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = BgpRibQuestion::new();
+        if let Some(n) = node {
+            question = question.with_nodes(vec![n]);
+        }
+        if let Some(v) = vrf {
+            question = question.with_vrfs(vec![v]);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns directed VXLAN L2/L3 VNI overlay edges across this snapshot.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn vxlan_edges(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = VxlanEdgesQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns converged EVPN Type-2, Type-3, and Type-5 routes across VTEPs.
+    #[pyo3(signature = (*, node = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn evpn_rib(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] node: Option<String>,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = EvpnRibQuestion::new();
+        if let Some(n) = node {
+            question = question.with_nodes(vec![n]);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns configured L2/L3 VXLAN VNI properties across this snapshot.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn vxlan_vni_properties(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = VxlanVniPropertiesQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns MLAG/vPC domain properties and synthesized peer pairing across this snapshot.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn mlag_properties(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = MlagPropertiesQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns VRRP/HSRP group configuration and active election state across this snapshot.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn vrrp_hsrp_properties(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = VrrpHsrpPropertiesQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns directed `IPsec` tunnel overlay edges across this snapshot.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn ipsec_edges(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = IpsecEdgesQuestion::new();
         let snapshot = self.snapshot_clone()?;
         let table = py.detach(move || {
             let dp = Dataplane::from_snapshot(&snapshot);

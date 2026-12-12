@@ -1156,6 +1156,47 @@ class NetworkSnapshot:
         r"""
         Evaluates IS-IS interface adjacency compatibility across this snapshot.
         """
+    def ip_owners(self) -> AnswerTable:
+        r"""
+        Returns active IP-to-`(node, vrf, interface)` ownership across this snapshot,
+        including elected VRRP/HSRP virtual IP owners.
+        """
+    def lpm_routes(
+        self, ip: str, *, node: str | None = None, vrf: str | None = None
+    ) -> AnswerTable:
+        r"""
+        Performs longest-prefix-match lookup for `ip` across `(node, vrf)` main RIBs.
+        """
+    def bgp_rib(
+        self, *, node: str | None = None, vrf: str | None = None
+    ) -> AnswerTable:
+        r"""
+        Returns converged BGP Loc-RIB best and backup routes across `(node, vrf)`.
+        """
+    def vxlan_edges(self) -> AnswerTable:
+        r"""
+        Returns directed VXLAN L2/L3 VNI overlay edges across this snapshot.
+        """
+    def evpn_rib(self, *, node: str | None = None) -> AnswerTable:
+        r"""
+        Returns converged EVPN Type-2, Type-3, and Type-5 routes across VTEPs.
+        """
+    def vxlan_vni_properties(self) -> AnswerTable:
+        r"""
+        Returns configured L2/L3 VXLAN VNI properties across this snapshot.
+        """
+    def mlag_properties(self) -> AnswerTable:
+        r"""
+        Returns MLAG/vPC domain properties and synthesized peer pairing across this snapshot.
+        """
+    def vrrp_hsrp_properties(self) -> AnswerTable:
+        r"""
+        Returns VRRP/HSRP group configuration and active election state across this snapshot.
+        """
+    def ipsec_edges(self) -> AnswerTable:
+        r"""
+        Returns directed `IPsec` tunnel overlay edges across this snapshot.
+        """
 
 @typing.final
 class NeutralConfig:

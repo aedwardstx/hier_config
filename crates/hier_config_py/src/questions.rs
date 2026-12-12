@@ -150,13 +150,17 @@ pub(crate) fn parse_route_protocol(raw: &str) -> PyResult<RouteProtocol> {
         "static" => Ok(RouteProtocol::Static),
         "ospf" => Ok(RouteProtocol::Ospf),
         "ospf_inter_area" => Ok(RouteProtocol::OspfInterArea),
+        "ospf_e1" => Ok(RouteProtocol::OspfE1),
+        "ospf_e2" => Ok(RouteProtocol::OspfE2),
         "isis_l1" => Ok(RouteProtocol::IsisL1),
         "isis_l2" => Ok(RouteProtocol::IsisL2),
         "ebgp" => Ok(RouteProtocol::Ebgp),
         "ibgp" => Ok(RouteProtocol::Ibgp),
+        "evpn_type5" => Ok(RouteProtocol::EvpnType5),
         other => Err(PyValueError::new_err(format!(
             "unknown route protocol '{other}': expected 'connected', 'static', 'ospf', \
-             'ospf_inter_area', 'isis_l1', 'isis_l2', 'ebgp', or 'ibgp'"
+             'ospf_inter_area', 'ospf_e1', 'ospf_e2', 'isis_l1', 'isis_l2', 'ebgp', \
+             'ibgp', or 'evpn_type5'"
         ))),
     }
 }
