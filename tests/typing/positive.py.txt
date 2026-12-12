@@ -93,6 +93,7 @@ def check_plugins(plugin: RemediationPlugin) -> None:
 
 neutral = NeutralConfig.from_hconfig(config)
 assert_type(neutral, NeutralFacade)
+assert_type(NeutralConfig.from_linux_text("ip addr add 192.0.2.1/24 dev eth0"), NeutralConfig)
 assert_type(neutral.hostname, str | None)
 assert_type(neutral.source_platform, Platform | None)
 assert_type(neutral.has_residuals, bool)
@@ -167,6 +168,29 @@ assert_type(snap.vxlan_vni_properties(), AnswerTable)
 assert_type(snap.mlag_properties(), AnswerTable)
 assert_type(snap.vrrp_hsrp_properties(), AnswerTable)
 assert_type(snap.ipsec_edges(), AnswerTable)
+assert_type(snap.stp_topology(), AnswerTable)
+assert_type(snap.stp_topology(vlans=[10], nodes=["r1"]), AnswerTable)
+assert_type(snap.zone_policies(), AnswerTable)
+assert_type(snap.zone_policies(nodes=["r1"], src_zones=["trust"], dst_zones=["untrust"]), AnswerTable)
+assert_type(snap.virtual_servers(), AnswerTable)
+assert_type(snap.virtual_servers(nodes=["r1"], vips=["203.0.113.10"]), AnswerTable)
+assert_type(snap.nfv_chains(), AnswerTable)
+assert_type(snap.nfv_chains(nodes=["vfw1"]), AnswerTable)
+assert_type(snap.sdwan_paths(), AnswerTable)
+assert_type(snap.sdwan_paths(src_nodes=["r1"], dst_nodes=["r2"], dst_ip="198.51.100.1", dscp=46), AnswerTable)
+assert_type(
+    snap.linux_tc_qos(
+        "r1",
+        "eth0",
+        "192.0.2.10",
+        "198.51.100.10",
+        protocol="tcp",
+        src_port=50000,
+        dst_port=443,
+        dscp=46,
+    ),
+    AnswerTable,
+)
 
 suite = NetworkAuditSuite()
 assert_type(suite, QuestionsNetworkAuditSuite)

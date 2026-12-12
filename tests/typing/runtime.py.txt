@@ -99,6 +99,19 @@ assert snap.vxlan_vni_properties().question == "vxlan_vni_properties"
 assert snap.mlag_properties().question == "mlag_properties"
 assert snap.vrrp_hsrp_properties().question == "vrrp_hsrp_properties"
 assert snap.ipsec_edges().question == "ipsec_edges"
+assert snap.stp_topology().question == "stp_topology"
+assert snap.zone_policies().question == "zone_policies"
+assert snap.virtual_servers().question == "virtual_servers"
+assert snap.nfv_chains().question == "nfv_chains"
+assert snap.sdwan_paths().question == "sdwan_paths"
+assert (
+    snap.linux_tc_qos("r1", "eth0", "192.0.2.10", "198.51.100.10").question
+    == "linux_tc_qos"
+)
+linux_neutral = hier_config.NeutralConfig.from_linux_text(
+    "ip addr add 192.0.2.1/24 dev eth0"
+)
+assert isinstance(linux_neutral, hier_config.NeutralConfig)
 assert hier_config.assert_zero_undefined_references(snap.undefined_references()).passed is True
 audit_report = hier_config.NetworkAuditSuite().assert_zero_undefined_references("clean").evaluate(snap)
 assert audit_report.all_passed is True

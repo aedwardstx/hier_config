@@ -88,6 +88,25 @@ impl PyNeutralConfig {
         })
     }
 
+    /// Parses a Linux networking snippet (`ip`, `iptables-save`, `nftables`, `tc`)
+    /// into a vendor-neutral `NeutralConfig`.
+    #[classmethod]
+    #[pyo3(signature = (text))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn from_linux_text(
+        cls: &Bound<'_, PyType>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
+    ) -> PyResult<Self> {
+        let py = cls.py();
+        let text_owned = text.to_owned();
+        let model = py
+            .detach(move || hier_config_codecs::parse_linux_network_config(&text_owned))
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self {
+            inner: Arc::new(NeutralDeviceConfig::from_model(model)),
+        })
+    }
+
     /// Renders this neutral configuration into a target vendor `HConfig`.
     ///
     /// When rendering across vendors with non-empty residuals, `strict=True`

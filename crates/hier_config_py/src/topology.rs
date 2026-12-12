@@ -4,15 +4,17 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, RwLock};
 
-use hier_config_dataplane::{Dataplane, StartLocation};
+use hier_config_dataplane::{Dataplane, Flow, SlaEvaluator, StartLocation, TcpFlags};
 use hier_config_ir::{Ipv4Prefix, Ipv6Prefix};
 use hier_config_questions::{
     BgpRibQuestion, BgpSessionCompatibilityQuestion, DifferentialReachabilityQuestion,
     EdgesQuestion, EvpnRibQuestion, FilterLineReachabilityQuestion, IpOwnersQuestion,
-    IpsecEdgesQuestion, IsisEdgesQuestion, IsisSessionCompatibilityQuestion, LpmRoutesQuestion,
-    MlagPropertiesQuestion, OspfSessionCompatibilityQuestion, ReachabilityQuestion, RoutesQuestion,
+    IpsecEdgesQuestion, IsisEdgesQuestion, IsisSessionCompatibilityQuestion, LinuxTcQosQuestion,
+    LpmRoutesQuestion, MlagPropertiesQuestion, NfvChainsQuestion, OspfSessionCompatibilityQuestion,
+    ReachabilityQuestion, RoutesQuestion, SdWanPathsQuestion, StpTopologyQuestion,
     TestFiltersQuestion, TracerouteQuestion, UndefinedReferencesQuestion, UnusedStructuresQuestion,
-    VrrpHsrpPropertiesQuestion, VxlanEdgesQuestion, VxlanVniPropertiesQuestion,
+    VirtualServersQuestion, VrrpHsrpPropertiesQuestion, VxlanEdgesQuestion,
+    VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
 };
 use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
@@ -47,6 +49,21 @@ fn build_start_location(node: String, vrf: String, interface: Option<String>) ->
     match interface {
         Some(iface) => StartLocation::interface(node, iface),
         None => StartLocation::node_vrf(node, vrf),
+    }
+}
+
+fn parse_ip_protocol_name(raw: &str) -> PyResult<u8> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "tcp" => Ok(6),
+        "udp" => Ok(17),
+        "icmp" => Ok(1),
+        "icmpv6" => Ok(58),
+        other => other.parse::<u8>().map_err(|_| {
+            PyValueError::new_err(format!(
+                "unknown protocol '{raw}': expected 'tcp', 'udp', 'icmp', 'icmpv6', or 0..=255"
+            ))
+        }),
     }
 }
 
@@ -899,6 +916,227 @@ impl PyNetworkSnapshot {
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn ipsec_edges(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
         let question = IpsecEdgesQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns per-VLAN Spanning Tree Protocol (STP/RSTP/MSTP) root bridge election
+    /// and switchport roles (`root`, `designated`, `blocked`) across this snapshot.
+    #[pyo3(signature = (*, vlans = None, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn stp_topology(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] vlans: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = StpTopologyQuestion::new();
+        if let Some(v) = vlans {
+            question = question.with_vlans(v);
+        }
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns modeled security-zone firewall policy rules across this snapshot.
+    #[pyo3(signature = (*, nodes = None, src_zones = None, dst_zones = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn zone_policies(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] src_zones: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] dst_zones: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = ZonePoliciesQuestion::new();
+        if let Some(node_list) = nodes {
+            for node in node_list {
+                question = question.with_node(node);
+            }
+        }
+        if let Some(zones) = src_zones {
+            for zone in zones {
+                question = question.with_src_zone(zone);
+            }
+        }
+        if let Some(zones) = dst_zones {
+            for zone in zones {
+                question = question.with_dst_zone(zone);
+            }
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns configured load-balancer virtual servers (VIPs), pools, SNAT modes,
+    /// and live healthy backend members across this snapshot.
+    #[pyo3(signature = (*, nodes = None, vips = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn virtual_servers(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] vips: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = VirtualServersQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        if let Some(raw_vips) = vips {
+            let parsed = raw_vips
+                .iter()
+                .map(|raw| {
+                    raw.trim().parse::<IpAddr>().map_err(|e| {
+                        PyValueError::new_err(format!("invalid VIP address '{raw}': {e}"))
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            question = question.with_vips(parsed);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns synthesized transparent L2/SFC inline NFV chains attached to L3 edges.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn nfv_chains(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = NfvChainsQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns active SD-WAN overlay path selections across site pairs in this snapshot.
+    #[pyo3(signature = (*, src_nodes = None, dst_nodes = None, dst_ip = None, dscp = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn sdwan_paths(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] src_nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] dst_nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] dst_ip: Option<String>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] dscp: Option<u8>,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = SdWanPathsQuestion::new();
+        if let Some(s) = src_nodes {
+            question = question.with_src_nodes(s);
+        }
+        if let Some(d) = dst_nodes {
+            question = question.with_dst_nodes(d);
+        }
+        if let Some(raw_ip) = dst_ip {
+            let addr: IpAddr = raw_ip
+                .trim()
+                .parse()
+                .map_err(|e| PyValueError::new_err(format!("invalid dst_ip '{raw_ip}': {e}")))?;
+            question = question.with_dst_ip(addr);
+        }
+        if let Some(codepoint) = dscp {
+            question = question.with_dscp(codepoint);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            let evaluator = SlaEvaluator::new();
+            question.execute(&dp, &evaluator)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Classifies a concrete packet flow through a Linux device interface's egress
+    /// `tc` qdisc/class/filter hierarchy.
+    #[pyo3(signature = (
+        node,
+        egress_iface,
+        src_ip,
+        dst_ip,
+        protocol = "tcp",
+        src_port = None,
+        dst_port = None,
+        dscp = 0,
+        fwmark = 0,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn linux_tc_qos(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] node: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] egress_iface: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] src_ip: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] dst_ip: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] protocol: &str,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] src_port: Option<u16>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] dst_port: Option<u16>,
+        #[gen_stub(override_type(type_repr="int", imports=()))] dscp: u8,
+        #[gen_stub(override_type(type_repr="int", imports=()))] fwmark: u32,
+    ) -> PyResult<PyAnswerTable> {
+        let src: IpAddr = src_ip
+            .trim()
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("invalid src_ip '{src_ip}': {e}")))?;
+        let dst: IpAddr = dst_ip
+            .trim()
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("invalid dst_ip '{dst_ip}': {e}")))?;
+        let ip_protocol = parse_ip_protocol_name(protocol)?;
+        let flow = Flow {
+            src_ip: src,
+            dst_ip: dst,
+            ip_protocol,
+            src_port: src_port.unwrap_or(0),
+            dst_port: dst_port.unwrap_or(0),
+            icmp_type: 0,
+            icmp_code: 0,
+            tcp_flags: TcpFlags::NONE,
+        };
+        let question = LinuxTcQosQuestion::new(node, egress_iface, flow)
+            .with_dscp(dscp)
+            .with_fwmark(fwmark);
         let snapshot = self.snapshot_clone()?;
         let table = py.detach(move || {
             let dp = Dataplane::from_snapshot(&snapshot);

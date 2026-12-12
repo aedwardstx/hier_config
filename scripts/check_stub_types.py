@@ -504,6 +504,12 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
             snap.mlag_properties(),
             snap.vrrp_hsrp_properties(),
             snap.ipsec_edges(),
+            snap.stp_topology(),
+            snap.zone_policies(),
+            snap.virtual_servers(),
+            snap.nfv_chains(),
+            snap.sdwan_paths(),
+            snap.linux_tc_qos("r1", "eth0", "192.0.2.1", "198.51.100.1"),
         ],
     )
     probes["AssertionResult"].append(assertion_res)

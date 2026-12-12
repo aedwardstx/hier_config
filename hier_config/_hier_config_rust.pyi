@@ -1197,6 +1197,61 @@ class NetworkSnapshot:
         r"""
         Returns directed `IPsec` tunnel overlay edges across this snapshot.
         """
+    def stp_topology(
+        self, *, vlans: list[int] | None = None, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Returns per-VLAN Spanning Tree Protocol (STP/RSTP/MSTP) root bridge election
+        and switchport roles (`root`, `designated`, `blocked`) across this snapshot.
+        """
+    def zone_policies(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        src_zones: list[str] | None = None,
+        dst_zones: list[str] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Returns modeled security-zone firewall policy rules across this snapshot.
+        """
+    def virtual_servers(
+        self, *, nodes: list[str] | None = None, vips: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Returns configured load-balancer virtual servers (VIPs), pools, SNAT modes,
+        and live healthy backend members across this snapshot.
+        """
+    def nfv_chains(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns synthesized transparent L2/SFC inline NFV chains attached to L3 edges.
+        """
+    def sdwan_paths(
+        self,
+        *,
+        src_nodes: list[str] | None = None,
+        dst_nodes: list[str] | None = None,
+        dst_ip: str | None = None,
+        dscp: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Returns active SD-WAN overlay path selections across site pairs in this snapshot.
+        """
+    def linux_tc_qos(
+        self,
+        node: str,
+        egress_iface: str,
+        src_ip: str,
+        dst_ip: str,
+        protocol: str = "tcp",
+        src_port: int | None = None,
+        dst_port: int | None = None,
+        dscp: int = 0,
+        fwmark: int = 0,
+    ) -> AnswerTable:
+        r"""
+        Classifies a concrete packet flow through a Linux device interface's egress
+        `tc` qdisc/class/filter hierarchy.
+        """
 
 @typing.final
 class NeutralConfig:
@@ -1230,6 +1285,12 @@ class NeutralConfig:
         r"""
         Lowers a vendor `HConfig` into a vendor-neutral `NeutralConfig` with
         any unmodeled vendor commands preserved in `residual_config`.
+        """
+    @classmethod
+    def from_linux_text(cls, text: str) -> NeutralConfig:
+        r"""
+        Parses a Linux networking snippet (`ip`, `iptables-save`, `nftables`, `tc`)
+        into a vendor-neutral `NeutralConfig`.
         """
     def to_hconfig(
         self, platform: hier_config.models.Platform | str, *, strict: bool = True
