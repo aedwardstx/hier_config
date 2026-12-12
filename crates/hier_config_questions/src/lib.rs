@@ -12,6 +12,7 @@ pub mod batfish_questions;
 pub mod eigrp_rip;
 pub mod evpn;
 pub mod firewall;
+pub mod introspection_questions;
 pub mod isis;
 pub mod linux_tc;
 pub mod load_balancer;
@@ -19,6 +20,7 @@ pub mod minesweeper;
 pub mod nfv_sdwan;
 pub mod questions;
 pub mod routing_sessions;
+pub mod specifiers;
 pub mod stp;
 
 pub use analysis_questions::{
@@ -47,6 +49,17 @@ pub use evpn::{
     VxlanEdgesQuestion, VxlanVniPropertiesQuestion,
 };
 pub use firewall::{ZonePoliciesQuestion, assert_stateful_bidirectional_reachability};
+pub use introspection_questions::{
+    A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion,
+    BgpPeerConfigurationQuestion, BgpProcessConfigurationQuestion, BgpSessionStatusQuestion,
+    CompareSameNameQuestion, DefinedStructuresQuestion, EvpnL3VniPropertiesQuestion,
+    F5BigipVipConfigurationQuestion, FileParseStatusQuestion, InitIssuesQuestion,
+    InterfaceMtuQuestion, IpsecSessionStatusQuestion, MtuComparator, NamedStructuresQuestion,
+    NodePropertiesQuestion, OspfAreaConfigurationQuestion, OspfInterfaceConfigurationQuestion,
+    OspfProcessConfigurationQuestion, OutliersQuestion, ParseWarningQuestion,
+    ReferencedStructuresQuestion, SnmpCommunityClientsQuestion, SwitchedVlanPropertiesQuestion,
+    UserProvidedLayer1EdgesQuestion, ViConversionStatusQuestion, ViConversionWarningQuestion,
+};
 pub use isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
 pub use linux_tc::{LinuxTcQosQuestion, assert_qos_class};
 pub use load_balancer::{VirtualServersQuestion, assert_vip_reaches_backends};
@@ -65,5 +78,11 @@ pub use questions::{
 pub use routing_sessions::{
     BgpSessionCompatibilityQuestion, BgpSessionStatus, OspfSessionCompatibilityQuestion,
     OspfSessionStatus,
+};
+pub use specifiers::{
+    ResolveFilterSpecifierQuestion, ResolveInterfaceSpecifierQuestion, ResolveIpSpecifierQuestion,
+    ResolveIpsOfLocationSpecifierQuestion, ResolveLocationSpecifierQuestion,
+    ResolveNodeSpecifierQuestion, ResolvedLocation, SpecifierExpr, parse_specifier,
+    resolve_interfaces, resolve_locations, resolve_nodes,
 };
 pub use stp::{StpTopologyQuestion, assert_stp_port_state, assert_stp_root_bridge};
