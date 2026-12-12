@@ -9,6 +9,7 @@ pub mod answer;
 pub mod assertions;
 pub mod audit;
 pub mod batfish_questions;
+pub mod eigrp_rip;
 pub mod evpn;
 pub mod firewall;
 pub mod isis;
@@ -40,6 +41,7 @@ pub use batfish_questions::{
     BgpRibQuestion, DifferentialRoutesQuestion, IpOwnersQuestion, LpmRoutesQuestion,
     RoutePolicyDirection, TestRoutePoliciesQuestion, UniqueIpAssignmentsQuestion,
 };
+pub use eigrp_rip::EigrpEdgesQuestion;
 pub use evpn::{
     EvpnRibQuestion, IpsecEdgesQuestion, MlagPropertiesQuestion, VrrpHsrpPropertiesQuestion,
     VxlanEdgesQuestion, VxlanVniPropertiesQuestion,

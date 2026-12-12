@@ -1,5 +1,6 @@
 //! Vendor-neutral device configuration schema (`NeutralConfig` and `NeutralDeviceConfig`).
 
+use crate::eigrp_rip::{EigrpInterfaceConfig, EigrpProcess, RipProcess};
 use crate::evpn::{
     EvpnType2Route, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
@@ -140,6 +141,9 @@ pub struct NeutralInterface {
     /// Optional IS-IS per-interface configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isis: Option<IsisInterfaceConfig>,
+    /// Optional EIGRP / link-metric per-interface configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eigrp: Option<EigrpInterfaceConfig>,
     /// Optional 802.1Q VLAN tag rewrite action on this interface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vlan_rewrite: Option<VlanRewrite>,
@@ -178,6 +182,7 @@ impl NeutralInterface {
             ingress_ipv6_acl: None,
             egress_ipv6_acl: None,
             isis: None,
+            eigrp: None,
             vlan_rewrite: None,
             fhrp_groups: Vec::new(),
             tunnel: None,
@@ -639,6 +644,12 @@ pub struct NeutralConfig {
     /// Configured IS-IS routing processes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub isis_processes: Vec<IsisProcess>,
+    /// Configured EIGRP routing processes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub eigrp_processes: Vec<EigrpProcess>,
+    /// Configured RIP routing processes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rip_processes: Vec<RipProcess>,
     /// Configured BGP routing processes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bgp_processes: Vec<BgpProcess>,

@@ -121,6 +121,12 @@ impl PlatformCodec for CiscoNxosCodec {
         for child_id in root_children {
             lower_nxos_root_node(canonical_tree, child_id, &mut model, consumed);
         }
+        crate::eigrp_rip_codecs::lower_eigrp_rip_and_interface_metrics(
+            canonical_tree,
+            &mut model,
+            consumed,
+            canonicalize_nxos_interface_name,
+        );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
 
         model.structure_references.sort_by(|a, b| {
@@ -146,6 +152,7 @@ impl PlatformCodec for CiscoNxosCodec {
         emit_interfaces(&mut tree, model)?;
         emit_nxos_nve(&mut tree, model)?;
         emit_nxos_vpc_domain(&mut tree, model)?;
+        crate::eigrp_rip_codecs::emit_eigrp_and_rip_processes(&mut tree, model, false)?;
         emit_nxos_bgp_processes(&mut tree, &model.bgp_processes)?;
         emit_nxos_track_objects(&mut tree, &model.track_objects)?;
         emit_global_static_routes(&mut tree, &model.static_routes)?;
@@ -1557,6 +1564,7 @@ fn emit_interface_l2_and_meta(
     emit_fhrp_lines(tree, node, iface, false)?;
     emit_tunnel_lines(tree, node, iface)?;
     emit_stp_interface_lines(tree, node, iface)?;
+    crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, node, iface, false)?;
     Ok(())
 }
 

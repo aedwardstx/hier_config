@@ -1,0 +1,385 @@
+//! Vendor-neutral EIGRP (RFC 7868) and RIP (RFC 2453) routing protocol models.
+//!
+//! Models EIGRP processes ([`EigrpProcess`]), K-value metric weights
+//! ([`EigrpKValues`]), EIGRP network statements ([`EigrpNetwork`]), per-interface
+//! EIGRP/link metrics ([`EigrpInterfaceConfig`]), and RIPv1/v2 processes
+//! ([`RipProcess`]).
+
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::primitives::Ipv4Prefix;
+use crate::schema::DEFAULT_VRF;
+
+/// Default administrative distance for internal EIGRP routes (Cisco/Batfish standard).
+pub const DEFAULT_EIGRP_INTERNAL_AD: u8 = 90;
+
+/// Default administrative distance for external EIGRP routes (Cisco/Batfish standard).
+pub const DEFAULT_EIGRP_EXTERNAL_AD: u8 = 170;
+
+/// Default administrative distance for RIP routes (Cisco/Batfish standard).
+pub const DEFAULT_RIP_ADMIN_DISTANCE: u8 = 120;
+
+/// Default RIP protocol version (`RIPv2`, RFC 2453).
+pub const DEFAULT_RIP_VERSION: u8 = 2;
+
+/// Default interface bandwidth in kilobits per second (1 Gbps) when unconfigured.
+pub const DEFAULT_EIGRP_BANDWIDTH_KBPS: u32 = 1_000_000;
+
+/// Default interface delay in tens of microseconds (100 usec) when unconfigured.
+pub const DEFAULT_EIGRP_DELAY_TENS_USEC: u32 = 10;
+
+fn default_vrf_name() -> String {
+    DEFAULT_VRF.to_string()
+}
+
+const fn default_eigrp_internal_ad() -> u8 {
+    DEFAULT_EIGRP_INTERNAL_AD
+}
+
+const fn default_eigrp_external_ad() -> u8 {
+    DEFAULT_EIGRP_EXTERNAL_AD
+}
+
+const fn default_rip_version() -> u8 {
+    DEFAULT_RIP_VERSION
+}
+
+const fn default_rip_admin_distance() -> u8 {
+    DEFAULT_RIP_ADMIN_DISTANCE
+}
+
+/// EIGRP composite metric weight coefficients (`metric weights 0 k1 k2 k3 k4 k5`).
+///
+/// Defaults to Cisco/RFC 7868 standard weights (`k1 = 1, k2 = 0, k3 = 1, k4 = 0, k5 = 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EigrpKValues {
+    /// Bandwidth weight (default `1`).
+    pub k1: u8,
+    /// Load weight (default `0`).
+    pub k2: u8,
+    /// Delay weight (default `1`).
+    pub k3: u8,
+    /// Reliability weight (default `0`).
+    pub k4: u8,
+    /// MTU / reliability divisor weight (default `0`).
+    pub k5: u8,
+}
+
+impl Default for EigrpKValues {
+    fn default() -> Self {
+        Self {
+            k1: 1,
+            k2: 0,
+            k3: 1,
+            k4: 0,
+            k5: 0,
+        }
+    }
+}
+
+impl EigrpKValues {
+    /// Creates an [`EigrpKValues`] with explicit `k1..=k5` coefficients.
+    #[must_use]
+    pub const fn new(k1: u8, k2: u8, k3: u8, k4: u8, k5: u8) -> Self {
+        Self { k1, k2, k3, k4, k5 }
+    }
+
+    /// Returns `true` if all five K-values equal the RFC 7868 defaults (`1, 0, 1, 0, 0`).
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        self.k1 == 1 && self.k2 == 0 && self.k3 == 1 && self.k4 == 0 && self.k5 == 0
+    }
+}
+
+/// Single `network <prefix>` statement in an [`EigrpProcess`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EigrpNetwork {
+    /// IPv4 network prefix matched against interface addresses.
+    pub prefix: Ipv4Prefix,
+}
+
+impl EigrpNetwork {
+    /// Creates an [`EigrpNetwork`] for `prefix`.
+    #[must_use]
+    pub const fn new(prefix: Ipv4Prefix) -> Self {
+        Self { prefix }
+    }
+}
+
+/// Per-interface EIGRP and link metric configuration attached to [`crate::NeutralInterface`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EigrpInterfaceConfig {
+    /// Optional explicit EIGRP autonomous system number binding on this interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<u32>,
+    /// Whether EIGRP is explicitly passive on this interface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passive: bool,
+    /// Configured interface bandwidth in kilobits per second (`bandwidth <kbps>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_kbps: Option<u32>,
+    /// Configured interface delay in tens of microseconds (`delay <tens-of-usec>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_tens_usec: Option<u32>,
+}
+
+impl EigrpInterfaceConfig {
+    /// Returns `true` if no EIGRP interface fields are configured.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.asn.is_none()
+            && !self.passive
+            && self.bandwidth_kbps.is_none()
+            && self.delay_tens_usec.is_none()
+    }
+}
+
+/// Vendor-neutral EIGRP routing process configuration (`router eigrp <asn>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EigrpProcess {
+    /// VRF owning this EIGRP process (defaults to [`DEFAULT_VRF`]).
+    #[serde(default = "default_vrf_name")]
+    pub vrf: String,
+    /// EIGRP autonomous system number (`1..=65535`).
+    pub asn: u32,
+    /// Explicit EIGRP router ID, if configured (`eigrp router-id <ip>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_id: Option<Ipv4Addr>,
+    /// Composite metric weight coefficients (defaults to `1, 0, 1, 0, 0`).
+    #[serde(default, skip_serializing_if = "EigrpKValues::is_default")]
+    pub k_values: EigrpKValues,
+    /// Network statements enabling EIGRP on matching interfaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<EigrpNetwork>,
+    /// Interfaces explicitly marked passive (`passive-interface <iface>`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub passive_interfaces: BTreeSet<String>,
+    /// Whether `passive-interface default` is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passive_interface_default: bool,
+    /// Interfaces explicitly marked active (`no passive-interface <iface>`) when default is passive.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub active_interfaces: BTreeSet<String>,
+    /// Whether directly connected routes are redistributed as EIGRP external routes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_connected: bool,
+    /// Whether static routes are redistributed as EIGRP external routes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_static: bool,
+    /// Administrative distance for internal EIGRP routes (default `90`).
+    #[serde(default = "default_eigrp_internal_ad")]
+    pub internal_ad: u8,
+    /// Administrative distance for external EIGRP routes (default `170`).
+    #[serde(default = "default_eigrp_external_ad")]
+    pub external_ad: u8,
+}
+
+impl EigrpProcess {
+    /// Creates a new [`EigrpProcess`] in the default VRF with standard RFC 7868 defaults.
+    #[must_use]
+    pub fn new(asn: u32) -> Self {
+        Self {
+            vrf: DEFAULT_VRF.to_string(),
+            asn,
+            router_id: None,
+            k_values: EigrpKValues::default(),
+            networks: Vec::new(),
+            passive_interfaces: BTreeSet::new(),
+            passive_interface_default: false,
+            active_interfaces: BTreeSet::new(),
+            redistribute_connected: false,
+            redistribute_static: false,
+            internal_ad: DEFAULT_EIGRP_INTERNAL_AD,
+            external_ad: DEFAULT_EIGRP_EXTERNAL_AD,
+        }
+    }
+
+    /// Returns `true` if `iface_name` is passive for this EIGRP process.
+    #[must_use]
+    pub fn is_interface_passive(
+        &self,
+        iface_name: &str,
+        iface_cfg: Option<&EigrpInterfaceConfig>,
+    ) -> bool {
+        if iface_cfg.is_some_and(|c| c.passive) {
+            return true;
+        }
+        if self.passive_interface_default {
+            !self.active_interfaces.contains(iface_name)
+        } else {
+            self.passive_interfaces.contains(iface_name)
+        }
+    }
+
+    /// Returns `true` if `addr` is matched by any `network` statement on this EIGRP process.
+    #[must_use]
+    pub fn matches_ipv4(&self, addr: Ipv4Addr) -> bool {
+        self.networks
+            .iter()
+            .any(|net| ipv4_prefix_contains(net.prefix, addr))
+    }
+}
+
+/// Vendor-neutral RIP routing process configuration (`router rip`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RipProcess {
+    /// VRF owning this RIP process (defaults to [`DEFAULT_VRF`]).
+    #[serde(default = "default_vrf_name")]
+    pub vrf: String,
+    /// RIP protocol version (`1` or `2`; defaults to `2`).
+    #[serde(default = "default_rip_version")]
+    pub version: u8,
+    /// Network statements enabling RIP on matching interfaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<Ipv4Prefix>,
+    /// Interfaces explicitly marked passive (`passive-interface <iface>`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub passive_interfaces: BTreeSet<String>,
+    /// Whether `passive-interface default` is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passive_interface_default: bool,
+    /// Interfaces explicitly marked active (`no passive-interface <iface>`) when default is passive.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub active_interfaces: BTreeSet<String>,
+    /// Whether directly connected routes are redistributed into RIP.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_connected: bool,
+    /// Whether static routes are redistributed into RIP.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_static: bool,
+    /// Administrative distance for RIP routes (default `120`).
+    #[serde(default = "default_rip_admin_distance")]
+    pub admin_distance: u8,
+}
+
+impl Default for RipProcess {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RipProcess {
+    /// Creates a new `RIPv2` [`RipProcess`] in the default VRF with AD `120`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            vrf: DEFAULT_VRF.to_string(),
+            version: DEFAULT_RIP_VERSION,
+            networks: Vec::new(),
+            passive_interfaces: BTreeSet::new(),
+            passive_interface_default: false,
+            active_interfaces: BTreeSet::new(),
+            redistribute_connected: false,
+            redistribute_static: false,
+            admin_distance: DEFAULT_RIP_ADMIN_DISTANCE,
+        }
+    }
+
+    /// Returns `true` if `iface_name` is passive for this RIP process.
+    #[must_use]
+    pub fn is_interface_passive(&self, iface_name: &str) -> bool {
+        if self.passive_interface_default {
+            !self.active_interfaces.contains(iface_name)
+        } else {
+            self.passive_interfaces.contains(iface_name)
+        }
+    }
+
+    /// Returns `true` if `addr` is matched by any `network` statement on this RIP process.
+    #[must_use]
+    pub fn matches_ipv4(&self, addr: Ipv4Addr) -> bool {
+        self.networks
+            .iter()
+            .any(|prefix| ipv4_prefix_contains(*prefix, addr))
+    }
+}
+
+/// Returns `true` if `addr` falls within `prefix`.
+#[must_use]
+pub const fn ipv4_prefix_contains(prefix: Ipv4Prefix, addr: Ipv4Addr) -> bool {
+    let len = prefix.prefix_len();
+    if len == 0 {
+        return true;
+    }
+    let mask = u32::MAX << (32 - len);
+    (prefix.addr().to_bits() & mask) == (addr.to_bits() & mask)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eigrp_defaults_and_passive_helpers() {
+        let mut proc = EigrpProcess::new(100);
+        assert_eq!(proc.vrf, DEFAULT_VRF);
+        assert_eq!(proc.asn, 100);
+        assert_eq!(proc.k_values, EigrpKValues::default());
+        assert!(proc.k_values.is_default());
+        assert_eq!(proc.internal_ad, 90);
+        assert_eq!(proc.external_ad, 170);
+
+        proc.passive_interfaces.insert("Loopback0".to_string());
+        assert!(proc.is_interface_passive("Loopback0", None));
+        assert!(!proc.is_interface_passive("GigabitEthernet0/0", None));
+
+        let iface_cfg = EigrpInterfaceConfig {
+            passive: true,
+            ..EigrpInterfaceConfig::default()
+        };
+        assert!(proc.is_interface_passive("GigabitEthernet0/0", Some(&iface_cfg)));
+
+        proc.passive_interface_default = true;
+        proc.active_interfaces
+            .insert("GigabitEthernet0/1".to_string());
+        assert!(proc.is_interface_passive("GigabitEthernet0/0", None));
+        assert!(!proc.is_interface_passive("GigabitEthernet0/1", None));
+
+        proc.networks.push(EigrpNetwork::new(
+            "192.0.2.0/24".parse().expect("valid prefix"),
+        ));
+        assert!(proc.matches_ipv4(Ipv4Addr::new(192, 0, 2, 1)));
+        assert!(!proc.matches_ipv4(Ipv4Addr::new(198, 51, 100, 1)));
+    }
+
+    #[test]
+    fn rip_defaults_and_helpers() {
+        let mut rip = RipProcess::default();
+        assert_eq!(rip.vrf, DEFAULT_VRF);
+        assert_eq!(rip.version, 2);
+        assert_eq!(rip.admin_distance, 120);
+
+        rip.networks
+            .push("198.51.100.0/24".parse().expect("valid prefix"));
+        assert!(rip.matches_ipv4(Ipv4Addr::new(198, 51, 100, 42)));
+        assert!(!rip.matches_ipv4(Ipv4Addr::new(203, 0, 113, 1)));
+
+        rip.passive_interfaces.insert("Loopback0".to_string());
+        assert!(rip.is_interface_passive("Loopback0"));
+        assert!(!rip.is_interface_passive("Ethernet1"));
+
+        rip.passive_interface_default = true;
+        rip.active_interfaces.insert("Ethernet1".to_string());
+        assert!(!rip.is_interface_passive("Ethernet1"));
+        assert!(rip.is_interface_passive("Ethernet2"));
+    }
+
+    #[test]
+    fn serde_round_trip_and_zero_prefix_contains() {
+        let mut proc = EigrpProcess::new(65001);
+        proc.k_values = EigrpKValues::new(1, 0, 1, 1, 0);
+        assert!(!proc.k_values.is_default());
+        let json = serde_json::to_string(&proc).expect("serialize");
+        let back: EigrpProcess = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(proc, back);
+
+        assert!(ipv4_prefix_contains(
+            "0.0.0.0/0".parse().expect("default"),
+            Ipv4Addr::new(203, 0, 113, 9)
+        ));
+        assert!(EigrpInterfaceConfig::default().is_empty());
+    }
+}

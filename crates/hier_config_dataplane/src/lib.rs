@@ -25,6 +25,7 @@ use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 pub mod acl;
 pub mod bdd;
 pub mod control_plane;
+pub mod eigrp_rip;
 pub mod evpn;
 pub mod fib;
 pub mod firewall;
@@ -50,6 +51,10 @@ pub use bdd::{BddArena, BddId, BddLimitError, BddVar, DEFAULT_MAX_BDD_NODES};
 pub use control_plane::{
     BgpRoute, DEFAULT_BGP_LOCAL_PREFERENCE, DataplaneReport, LOCAL_BGP_WEIGHT,
     MAX_CONTROL_PLANE_ITERATIONS, effective_bgp_router_id, resolve_local_bgp_ip,
+};
+pub use eigrp_rip::{
+    EigrpAdjacency, EigrpRouteEntry, EigrpTables, RIP_INFINITY, RIP_MAX_HOPS, RipRouteEntry,
+    RipTables, compute_eigrp_adjacencies, eigrp_composite_metric,
 };
 pub use evpn::{EvpnRib, EvpnTables};
 pub use fib::{FibAction, VrfFib, compile_device_fibs, compile_host_fibs};
@@ -96,10 +101,10 @@ pub use ospf_advanced::{
 };
 pub use rib::{
     CONNECTED_ADMIN_DISTANCE, DEFAULT_STATIC_ADMIN_DISTANCE, EBGP_ADMIN_DISTANCE,
-    EVPN_ADMIN_DISTANCE, IBGP_ADMIN_DISTANCE, ISIS_ADMIN_DISTANCE, MAX_RECURSION_DEPTH,
-    OSPF_ADMIN_DISTANCE, ResolvedNextHop, RibNextHop, RibRoute, RouteProtocol, TrackEvaluator,
-    VrfRib, canonical_prefix, compute_device_ribs, compute_device_ribs_with_tracks,
-    compute_host_ribs, prefix_contains,
+    EIGRP_EXTERNAL_AD, EIGRP_INTERNAL_AD, EVPN_ADMIN_DISTANCE, IBGP_ADMIN_DISTANCE,
+    ISIS_ADMIN_DISTANCE, MAX_RECURSION_DEPTH, OSPF_ADMIN_DISTANCE, RIP_AD, ResolvedNextHop,
+    RibNextHop, RibRoute, RouteProtocol, TrackEvaluator, VrfRib, canonical_prefix,
+    compute_device_ribs, compute_device_ribs_with_tracks, compute_host_ribs, prefix_contains,
 };
 pub use symbolic::{
     DifferentialReachabilityResult, DispositionDiff, ReachabilityResult, SymbolicReachabilityEngine,
@@ -121,6 +126,7 @@ struct DataplaneInner {
     backup_bgp_routes:
         BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>>,
     isis_adjacencies: Vec<IsisAdjacency>,
+    eigrp_adjacencies: Vec<EigrpAdjacency>,
     evpn_ribs: EvpnTables,
     vrf_leaks: BTreeMap<String, Vec<hier_config_ir::CrossVrfRouteProvenance>>,
     fibs: BTreeMap<String, BTreeMap<String, VrfFib>>,
@@ -206,6 +212,7 @@ impl Dataplane {
                 bgp_multipath_ribs: cp.bgp_multipath_ribs,
                 backup_bgp_routes: cp.backup_bgp_routes,
                 isis_adjacencies: cp.isis_adjacencies,
+                eigrp_adjacencies: cp.eigrp_adjacencies,
                 evpn_ribs: cp.evpn_ribs,
                 vrf_leaks: cp.vrf_leaks,
                 fibs,
@@ -264,6 +271,11 @@ impl Dataplane {
     /// Returns all established directed IS-IS L1/L2 adjacencies in this dataplane.
     pub fn isis_adjacencies(&self) -> &[IsisAdjacency] {
         &self.inner.isis_adjacencies
+    }
+
+    /// Returns all established directed EIGRP adjacencies in this dataplane.
+    pub fn eigrp_adjacencies(&self) -> &[EigrpAdjacency] {
+        &self.inner.eigrp_adjacencies
     }
 
     /// Returns all per-device converged EVPN RIBs.

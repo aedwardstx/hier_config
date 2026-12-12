@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod eigrp_rip_codecs;
 pub mod evpn_topo_codecs;
 pub mod firewall_codecs;
 pub mod lb_codecs;

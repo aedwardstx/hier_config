@@ -196,6 +196,12 @@ impl PlatformCodec for CiscoIosCodec {
             consumed,
             canonicalize_interface_name,
         );
+        crate::eigrp_rip_codecs::lower_eigrp_rip_and_interface_metrics(
+            canonical_tree,
+            &mut model,
+            consumed,
+            canonicalize_interface_name,
+        );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
         crate::firewall_codecs::lower_ios_zbfw(canonical_tree, &mut model, consumed);
 
@@ -230,6 +236,7 @@ impl PlatformCodec for CiscoIosCodec {
         emit_interfaces(&mut tree, model)?;
         emit_ospf_processes(&mut tree, model)?;
         emit_isis_processes(&mut tree, model)?;
+        crate::eigrp_rip_codecs::emit_eigrp_and_rip_processes(&mut tree, model, true)?;
         emit_bgp_processes(&mut tree, model)?;
         emit_track_objects(&mut tree, model)?;
         emit_static_routes(&mut tree, model)?;
@@ -1891,6 +1898,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         )?;
 
         emit_interface_isis(tree, iface_id, iface)?;
+        crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, iface_id, iface, true)?;
         emit_vlan_rewrite_line(tree, iface_id, iface, true)?;
         emit_fhrp_lines(tree, iface_id, iface, false)?;
         emit_tunnel_lines(tree, iface_id, iface)?;

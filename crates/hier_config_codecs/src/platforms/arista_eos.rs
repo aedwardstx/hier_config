@@ -147,6 +147,12 @@ impl PlatformCodec for AristaEosCodec {
             consumed,
             canonicalize_eos_interface_name,
         );
+        crate::eigrp_rip_codecs::lower_eigrp_rip_and_interface_metrics(
+            canonical_tree,
+            &mut model,
+            consumed,
+            canonicalize_eos_interface_name,
+        );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
 
         let routed_vrfs = ipv4_routed_vrfs(&model);
@@ -202,6 +208,7 @@ impl PlatformCodec for AristaEosCodec {
 
         emit_ospf_processes(&mut tree, &model.ospf_processes, model)?;
         emit_isis_processes(&mut tree, &model.isis_processes)?;
+        crate::eigrp_rip_codecs::emit_eigrp_and_rip_processes(&mut tree, model, false)?;
         emit_bgp_processes(&mut tree, &model.bgp_processes)?;
         emit_eos_track_objects(&mut tree, &model.track_objects)?;
         emit_static_routes(&mut tree, &model.static_routes)?;
@@ -1757,6 +1764,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
             false,
         )?;
         emit_interface_isis(tree, parent, iface)?;
+        crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, parent, iface, false)?;
         if let Some(mlag) = &model.mlag {
             for (&id, member) in &mlag.member_lags {
                 if member == &iface.name {

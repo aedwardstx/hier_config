@@ -292,6 +292,9 @@ const fn route_protocol_name(protocol: RouteProtocol) -> &'static str {
         RouteProtocol::OspfE2 => "ospf_e2",
         RouteProtocol::IsisL1 => "isis_l1",
         RouteProtocol::IsisL2 => "isis_l2",
+        RouteProtocol::EigrpInternal => "eigrp_internal",
+        RouteProtocol::EigrpExternal => "eigrp_external",
+        RouteProtocol::Rip => "rip",
         RouteProtocol::Ebgp => "ebgp",
         RouteProtocol::Ibgp => "ibgp",
         RouteProtocol::EvpnType5 => "evpn_type5",
@@ -1411,6 +1414,8 @@ pub enum EdgeType {
     Layer2,
     /// Synthesized Layer 3 IPv4/IPv6 peering edges.
     Layer3,
+    /// Established EIGRP neighbor adjacency edges.
+    Eigrp,
 }
 
 /// Batfish-analogous `edges` question returning Layer 1, Layer 2, or Layer 3 topology edges.
@@ -1441,11 +1446,22 @@ impl EdgesQuestion {
     /// Synthesizes topology from `snapshot` and returns matching edges in a sorted [`AnswerTable`].
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let topology = snapshot.synthesize();
+        if self.edge_type == EdgeType::Eigrp {
+            let adjacencies = hier_config_dataplane::compute_eigrp_adjacencies(snapshot, &topology);
+            return crate::eigrp_rip::EigrpEdgesQuestion::new()
+                .with_nodes(self.nodes.clone())
+                .execute_adjacencies(&adjacencies);
+        }
         self.execute_topology(&topology)
     }
 
     /// Extracts matching edges from an already-compiled [`Dataplane`].
     pub fn execute_dataplane(&self, dataplane: &Dataplane) -> AnswerTable {
+        if self.edge_type == EdgeType::Eigrp {
+            return crate::eigrp_rip::EigrpEdgesQuestion::new()
+                .with_nodes(self.nodes.clone())
+                .execute(dataplane);
+        }
         self.execute_topology(dataplane.topology())
     }
 
@@ -1454,6 +1470,9 @@ impl EdgesQuestion {
             EdgeType::Layer1 => self.build_layer1_table(topology),
             EdgeType::Layer2 => self.build_layer2_table(topology),
             EdgeType::Layer3 => self.build_layer3_table(topology),
+            EdgeType::Eigrp => crate::eigrp_rip::EigrpEdgesQuestion::new()
+                .with_nodes(self.nodes.clone())
+                .execute_adjacencies(&[]),
         }
     }
 

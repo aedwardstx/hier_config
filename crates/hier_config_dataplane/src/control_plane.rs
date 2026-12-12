@@ -21,6 +21,10 @@ use hier_config_ir::{
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
+use crate::eigrp_rip::{
+    EigrpAdjacency, EigrpTables, RipTables, append_eigrp_rib_routes, append_rip_rib_routes,
+    compute_eigrp_adjacencies, compute_next_eigrp_tables, compute_next_rip_tables,
+};
 use crate::evpn::{EvpnTables, append_evpn_type5_rib_routes, compute_next_evpn_tables};
 use crate::isis::{
     IsisAdjacency, IsisTables, append_isis_rib_routes, compute_isis_adjacencies,
@@ -101,6 +105,7 @@ pub(crate) struct ControlPlaneOutput {
     pub bgp_multipath_ribs: BTreeMap<String, BTreeMap<String, BTreeMap<IpPrefix, Vec<BgpRoute>>>>,
     pub backup_bgp_routes: BTreeMap<String, BTreeMap<String, BTreeMap<IpPrefix, Vec<BgpRoute>>>>,
     pub isis_adjacencies: Vec<IsisAdjacency>,
+    pub eigrp_adjacencies: Vec<EigrpAdjacency>,
     pub evpn_ribs: EvpnTables,
     pub vrf_leaks: BTreeMap<String, Vec<CrossVrfRouteProvenance>>,
     pub report: DataplaneReport,
@@ -119,6 +124,8 @@ impl<'a> ActiveProtocolFlags<'a> {
     const ISIS: u8 = 1 << 1;
     const BGP: u8 = 1 << 2;
     const EVPN: u8 = 1 << 3;
+    const EIGRP: u8 = 1 << 4;
+    const RIP: u8 = 1 << 5;
 
     fn detect(snapshot: &'a NetworkSnapshot) -> Self {
         let mut mask = 0u8;
@@ -150,6 +157,20 @@ impl<'a> ActiveProtocolFlags<'a> {
             .any(|d| !d.model.vxlan_vnis.is_empty())
         {
             mask |= Self::EVPN;
+        }
+        if snapshot
+            .devices()
+            .values()
+            .any(|d| !d.model.eigrp_processes.is_empty())
+        {
+            mask |= Self::EIGRP;
+        }
+        if snapshot
+            .devices()
+            .values()
+            .any(|d| !d.model.rip_processes.is_empty())
+        {
+            mask |= Self::RIP;
         }
         let leaking_devices = snapshot
             .devices()
@@ -190,6 +211,14 @@ impl<'a> ActiveProtocolFlags<'a> {
 
     const fn has_evpn(&self) -> bool {
         (self.mask & Self::EVPN) != 0
+    }
+
+    const fn has_eigrp(&self) -> bool {
+        (self.mask & Self::EIGRP) != 0
+    }
+
+    const fn has_rip(&self) -> bool {
+        (self.mask & Self::RIP) != 0
     }
 
     fn has_any_dynamic(&self) -> bool {
@@ -247,6 +276,10 @@ struct IterationTables<'a> {
     next_bgp_mp: &'a BgpMultiTable,
     prev_evpn: &'a EvpnTables,
     next_evpn: &'a EvpnTables,
+    prev_eigrp: &'a EigrpTables,
+    next_eigrp: &'a EigrpTables,
+    prev_rip: &'a RipTables,
+    next_rip: &'a RipTables,
 }
 
 fn apply_device_iteration(
@@ -269,6 +302,12 @@ fn apply_device_iteration(
             tables.next_isis,
             tables.next_bgp_mp,
         );
+        if flags.has_eigrp() {
+            append_eigrp_rib_routes(device_name, tables.next_eigrp, &mut dynamic_by_vrf);
+        }
+        if flags.has_rip() {
+            append_rip_rib_routes(device_name, tables.next_rip, &mut dynamic_by_vrf);
+        }
         if flags.has_evpn() {
             append_evpn_type5_rib_routes(device_name, tables.next_evpn, ribs, &mut dynamic_by_vrf);
         }
@@ -304,8 +343,19 @@ fn apply_device_iteration(
                 || device_state_changed(device_name, tables.prev_bgp_all, tables.next_bgp_all));
         let evpn_changed = flags.has_evpn()
             && tables.prev_evpn.get(device_name) != tables.next_evpn.get(device_name);
+        let eigrp_changed = flags.has_eigrp()
+            && device_state_changed(device_name, tables.prev_eigrp, tables.next_eigrp);
+        let rip_table_changed =
+            flags.has_rip() && device_state_changed(device_name, tables.prev_rip, tables.next_rip);
 
-        if rib_changed || ospf_changed || isis_changed || bgp_changed || evpn_changed {
+        if rib_changed
+            || ospf_changed
+            || isis_changed
+            || bgp_changed
+            || evpn_changed
+            || eigrp_changed
+            || rip_table_changed
+        {
             changed_nodes.insert(device_name.clone());
         }
     }
@@ -345,6 +395,7 @@ pub(crate) fn converge_control_plane_with_tracks(
             bgp_multipath_ribs: BTreeMap::new(),
             backup_bgp_routes: BTreeMap::new(),
             isis_adjacencies: Vec::new(),
+            eigrp_adjacencies: Vec::new(),
             evpn_ribs: BTreeMap::new(),
             vrf_leaks: BTreeMap::new(),
             report: DataplaneReport {
@@ -370,9 +421,16 @@ pub(crate) fn converge_control_plane_with_tracks(
     } else {
         Vec::new()
     };
+    let eigrp_adjacencies = if flags.has_eigrp() {
+        compute_eigrp_adjacencies(snapshot, topology)
+    } else {
+        Vec::new()
+    };
 
     let mut ospf_tables: OspfTables = BTreeMap::new();
     let mut isis_tables: IsisTables = BTreeMap::new();
+    let mut eigrp_tables: EigrpTables = BTreeMap::new();
+    let mut rip_tables: RipTables = BTreeMap::new();
     let mut bgp_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>> = BTreeMap::new();
     let mut evpn_tables: EvpnTables = BTreeMap::new();
     let mut vrf_leaks: BTreeMap<String, Vec<CrossVrfRouteProvenance>> = BTreeMap::new();
@@ -414,6 +472,15 @@ pub(crate) fn converge_control_plane_with_tracks(
         } else {
             BTreeMap::new()
         };
+        let (next_eigrp, next_rip) = compute_eigrp_and_rip_step(
+            &flags,
+            snapshot,
+            topology,
+            &eigrp_adjacencies,
+            &ribs,
+            &eigrp_tables,
+            &rip_tables,
+        );
 
         let iter_tables = IterationTables {
             iter,
@@ -428,6 +495,10 @@ pub(crate) fn converge_control_plane_with_tracks(
             next_bgp_mp: &next_bgp_mp,
             prev_evpn: &evpn_tables,
             next_evpn: &next_evpn,
+            prev_eigrp: &eigrp_tables,
+            next_eigrp: &next_eigrp,
+            prev_rip: &rip_tables,
+            next_rip: &next_rip,
         };
         let changed_nodes = apply_device_iteration(
             snapshot,
@@ -443,6 +514,8 @@ pub(crate) fn converge_control_plane_with_tracks(
         isis_tables = next_isis;
         bgp_tables = next_bgp;
         evpn_tables = next_evpn;
+        eigrp_tables = next_eigrp;
+        rip_tables = next_rip;
         bgp_multipath_tables = next_bgp_mp;
         bgp_all_tables = next_bgp_all;
 
@@ -464,6 +537,7 @@ pub(crate) fn converge_control_plane_with_tracks(
         bgp_multipath_ribs,
         backup_bgp_routes,
         isis_adjacencies,
+        eigrp_adjacencies,
         evpn_ribs: evpn_tables,
         vrf_leaks,
         report: DataplaneReport {
@@ -472,6 +546,28 @@ pub(crate) fn converge_control_plane_with_tracks(
             non_convergent_nodes: last_changed_nodes.into_iter().collect(),
         },
     }
+}
+
+fn compute_eigrp_and_rip_step(
+    flags: &ActiveProtocolFlags<'_>,
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    eigrp_adjacencies: &[EigrpAdjacency],
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    eigrp_tables: &EigrpTables,
+    rip_tables: &RipTables,
+) -> (EigrpTables, RipTables) {
+    let next_eigrp = if flags.has_eigrp() {
+        compute_next_eigrp_tables(snapshot, eigrp_adjacencies, ribs, eigrp_tables)
+    } else {
+        BTreeMap::new()
+    };
+    let next_rip = if flags.has_rip() {
+        compute_next_rip_tables(snapshot, topology, ribs, rip_tables)
+    } else {
+        BTreeMap::new()
+    };
+    (next_eigrp, next_rip)
 }
 
 fn group_by_node_vrf<T>(
@@ -1663,6 +1759,9 @@ fn collect_local_bgp_originations(
             ),
             RouteProtocol::IsisL1
             | RouteProtocol::IsisL2
+            | RouteProtocol::EigrpInternal
+            | RouteProtocol::EigrpExternal
+            | RouteProtocol::Rip
             | RouteProtocol::Ebgp
             | RouteProtocol::Ibgp
             | RouteProtocol::EvpnType5 => (false, None),

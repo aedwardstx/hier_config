@@ -26,11 +26,20 @@ pub const DEFAULT_STATIC_ADMIN_DISTANCE: u8 = 1;
 /// Administrative distance for external BGP (eBGP) routes.
 pub const EBGP_ADMIN_DISTANCE: u8 = 20;
 
+/// Administrative distance for internal EIGRP routes.
+pub const EIGRP_INTERNAL_AD: u8 = 90;
+
 /// Administrative distance for OSPF routes.
 pub const OSPF_ADMIN_DISTANCE: u8 = 110;
 
 /// Administrative distance for IS-IS routes.
 pub const ISIS_ADMIN_DISTANCE: u8 = 115;
+
+/// Administrative distance for RIP routes.
+pub const RIP_AD: u8 = 120;
+
+/// Administrative distance for external EIGRP routes.
+pub const EIGRP_EXTERNAL_AD: u8 = 170;
 
 /// Administrative distance for internal BGP (iBGP) routes.
 pub const IBGP_ADMIN_DISTANCE: u8 = 200;
@@ -61,6 +70,12 @@ pub enum RouteProtocol {
     IsisL1,
     /// IS-IS Level 2 (inter-area backbone) route.
     IsisL2,
+    /// EIGRP internal route (default AD 90).
+    EigrpInternal,
+    /// EIGRP external (redistributed) route (default AD 170).
+    EigrpExternal,
+    /// RIP route (default AD 120).
+    Rip,
     /// External BGP (eBGP) route.
     Ebgp,
     /// Internal BGP (iBGP) route.
