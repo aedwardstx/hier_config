@@ -842,9 +842,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             any_peer_dst = arena.or(any_peer_dst, peer_dst)?;
             let to_peer = arena.and(egress_ok, peer_dst)?;
             if !to_peer.is_false() {
-                self.propagate_across_edge(
-                    arena, peer, to_peer, depth, visited, caches, result,
-                )?;
+                self.propagate_across_edge(arena, peer, to_peer, depth, visited, caches, result)?;
             }
         }
 
@@ -978,9 +976,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 return result.record(arena, FlowDisposition::NeighborUnreachable, egress_ok);
             }
             for peer in matching {
-                self.propagate_across_edge(
-                    arena, peer, egress_ok, depth, visited, caches, result,
-                )?;
+                self.propagate_across_edge(arena, peer, egress_ok, depth, visited, caches, result)?;
             }
             return Ok(());
         }
@@ -993,9 +989,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             any_peer_dst = arena.or(any_peer_dst, peer_dst)?;
             let to_peer = arena.and(egress_ok, peer_dst)?;
             if !to_peer.is_false() {
-                self.propagate_across_edge(
-                    arena, peer, to_peer, depth, visited, caches, result,
-                )?;
+                self.propagate_across_edge(arena, peer, to_peer, depth, visited, caches, result)?;
             }
         }
 
