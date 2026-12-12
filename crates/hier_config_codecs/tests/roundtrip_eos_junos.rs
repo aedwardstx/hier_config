@@ -570,6 +570,7 @@ fn unsupported_next_vrf_static_route_returns_error() {
         },
         admin_distance: None,
         tag: None,
+        track_id: None,
     });
     let dev = NeutralDeviceConfig::from_model(model);
 

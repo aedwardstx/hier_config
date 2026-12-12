@@ -631,6 +631,7 @@ fn finalize_vyos_state(
                 next_hop,
                 admin_distance,
                 tag: None,
+                track_id: None,
             });
             consumed.mark(node_id);
         }

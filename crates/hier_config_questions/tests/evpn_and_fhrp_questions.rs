@@ -60,6 +60,7 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
         },
         admin_distance: None,
         tag: None,
+        track_id: None,
     });
 
     let mut l1_vni_l2 = VxlanVniConfig::l2(10010, 10);
@@ -131,6 +132,7 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
         },
         admin_distance: None,
         tag: None,
+        track_id: None,
     });
 
     let mut l2_vni_l2 = VxlanVniConfig::l2(10010, 10);

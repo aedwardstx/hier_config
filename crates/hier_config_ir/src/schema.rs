@@ -7,7 +7,9 @@ use crate::isis::{IsisInterfaceConfig, IsisProcess};
 use crate::policy_fwd::{NatPool, NatRule, NetworkObjectGroup, PbrPolicy, ServiceObjectGroup};
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
 use crate::residual::ResidualConfig;
-use crate::routing::{AsPathAccessList, BgpProcess, CommunityList, OspfProcess};
+use crate::routing::{
+    AsPathAccessList, BgpOrigin, BgpProcess, CommunityList, OspfProcess, TrackObject,
+};
 use crate::secret::{SecretValue, serialize_with_secrets};
 use crate::vrf_leak::{OspfAdvancedConfig, RibGroup, VrfLeakConfig};
 use serde::{Deserialize, Serialize};
@@ -379,6 +381,69 @@ pub struct RoutePolicyStatement {
     /// Communities added to the route's community set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add_communities: Vec<String>,
+    /// Communities or community-list names deleted from the route's community set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delete_communities: Vec<String>,
+    /// Optional BGP ORIGIN override (`set origin igp|egp|incomplete`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_origin: Option<BgpOrigin>,
+    /// Optional administrative route tag override (`set tag <n>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_tag: Option<u32>,
+    /// Optional `continue [seq]` target sequence number (`Some(0)` = next clause).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_seq: Option<u32>,
+    /// Optional sub-policy chained from this statement (`call <name>` / `apply <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_policy: Option<String>,
+    /// Optional RPL minimum AS-path length predicate (`as-path length ge <n>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_as_path_length_ge: Option<u32>,
+    /// Optional RPL maximum AS-path length predicate (`as-path length le <n>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_as_path_length_le: Option<u32>,
+    /// Negated prefix-list predicates (`not destination in <set>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_not_prefix_lists: Vec<String>,
+    /// Negated community predicates (`not community matches-any <set>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_not_communities: Vec<String>,
+    /// Optional negated AS-path regex predicate (`not as-path passes-through ...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_not_as_path_regex: Option<String>,
+}
+
+impl RoutePolicyStatement {
+    /// Creates an empty [`RoutePolicyStatement`] with the given [`RoutePolicyAction`].
+    #[must_use]
+    pub const fn new(action: RoutePolicyAction) -> Self {
+        Self {
+            name: None,
+            sequence: None,
+            action,
+            match_prefix_lists: Vec::new(),
+            match_acls: Vec::new(),
+            match_communities: Vec::new(),
+            match_as_path_lists: Vec::new(),
+            match_as_path_regex: None,
+            set_local_preference: None,
+            set_metric: None,
+            set_next_hop: None,
+            set_as_path_prepend: Vec::new(),
+            set_communities: Vec::new(),
+            add_communities: Vec::new(),
+            delete_communities: Vec::new(),
+            set_origin: None,
+            set_tag: None,
+            continue_seq: None,
+            call_policy: None,
+            match_as_path_length_ge: None,
+            match_as_path_length_le: None,
+            match_not_prefix_lists: Vec::new(),
+            match_not_communities: Vec::new(),
+            match_not_as_path_regex: None,
+        }
+    }
 }
 
 /// Named routing policy (`route-map`, Junos `policy-statement`, etc.).
@@ -437,6 +502,9 @@ pub struct StaticRoute {
     /// Optional route tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<u32>,
+    /// Optional object tracker ID gating installation of this static route (`track <id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<u32>,
 }
 
 /// Kind of named configuration structure tracked for reference analysis.
@@ -559,6 +627,9 @@ pub struct NeutralConfig {
     /// Configured static routes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub static_routes: Vec<StaticRoute>,
+    /// Configured object trackers keyed by numeric track ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub track_objects: BTreeMap<u32, TrackObject>,
     /// Named structures defined in this configuration (for `unusedStructures`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub defined_structures: BTreeSet<StructureId>,

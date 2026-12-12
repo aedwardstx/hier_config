@@ -580,6 +580,7 @@ fn sample_full_neutral_config() -> NeutralConfig {
                     set_as_path_prepend: Vec::new(),
                     set_communities: Vec::new(),
                     add_communities: Vec::new(),
+                    ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
                 }],
             },
         )]),
@@ -591,6 +592,7 @@ fn sample_full_neutral_config() -> NeutralConfig {
             },
             admin_distance: Some(1),
             tag: None,
+            track_id: None,
         }],
         defined_structures: BTreeSet::from([StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN")]),
         structure_references: vec![StructureRef {

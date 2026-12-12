@@ -44,6 +44,7 @@ fn static_ip(vrf: &str, prefix: &str, nh: Ipv4Addr) -> StaticRoute {
         },
         admin_distance: None,
         tag: None,
+        track_id: None,
     }
 }
 
@@ -612,6 +613,7 @@ fn build_pbr_dataplane() -> Dataplane {
         },
         admin_distance: None,
         tag: None,
+        track_id: None,
     });
     r_pbr
         .interfaces

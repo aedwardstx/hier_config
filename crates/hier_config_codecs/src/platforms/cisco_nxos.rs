@@ -20,10 +20,12 @@ use hier_config_ir::primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
 };
 use hier_config_ir::residual::ConsumedNodes;
+use hier_config_ir::routing::{BgpNeighbor, BgpOrigin, BgpProcess, TrackKind, TrackObject};
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
-    NeutralInterface, NeutralVlan, NeutralVrf, StaticRoute, StaticRouteNextHop, StructureId,
-    StructureKind, StructureRef, SwitchportMode,
+    NeutralInterface, NeutralVlan, NeutralVrf, RoutePolicy, RoutePolicyAction,
+    RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
+    StructureRef, SwitchportMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -136,9 +138,12 @@ impl PlatformCodec for CiscoNxosCodec {
         emit_vrfs_and_vrf_routes(&mut tree, model)?;
         emit_ipv4_acls(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_acls(&mut tree, &model.ipv6_acls)?;
+        emit_nxos_route_policies(&mut tree, &model.route_policies)?;
         emit_interfaces(&mut tree, model)?;
         emit_nxos_nve(&mut tree, model)?;
         emit_nxos_vpc_domain(&mut tree, model)?;
+        emit_nxos_bgp_processes(&mut tree, &model.bgp_processes)?;
+        emit_nxos_track_objects(&mut tree, &model.track_objects)?;
         emit_global_static_routes(&mut tree, &model.static_routes)?;
         emit_policy_fwd(&mut tree, model)?;
 
@@ -514,13 +519,32 @@ fn lower_nxos_root_node(
     } else if let Some(rest) = text.strip_prefix("ipv6 access-list ") {
         lower_ipv6_acl_stanza(tree, child_id, rest.trim(), model, consumed);
     } else {
-        let _ = lower_policy_fwd_top_node(
+        if !lower_policy_fwd_top_node(
             tree,
             child_id,
             model,
             consumed,
             canonicalize_nxos_interface_name,
-        );
+        ) {
+            lower_nxos_routing_root(tree, child_id, node.is_leaf(), text, model, consumed);
+        }
+    }
+}
+
+fn lower_nxos_routing_root(
+    tree: &Tree,
+    child_id: NodeId,
+    is_leaf: bool,
+    text: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    if text.starts_with("route-map ") {
+        lower_nxos_route_map(tree, child_id, text, model, consumed);
+    } else if let Some(rest) = text.strip_prefix("router bgp ") {
+        lower_nxos_bgp(tree, child_id, rest.trim(), model, consumed);
+    } else if text.starts_with("track ") && is_leaf && lower_nxos_track(text, model) {
+        consumed.mark(child_id);
     }
 }
 
@@ -938,7 +962,7 @@ fn lower_ipv4_static_route(
     let Ok(prefix) = tokens[0].parse::<Ipv4Prefix>() else {
         return false;
     };
-    let Some((next_hop, admin_distance, tag)) = parse_route_tail(&tokens[1..]) else {
+    let Some((next_hop, admin_distance, tag, track_id)) = parse_route_tail(&tokens[1..]) else {
         return false;
     };
     if let StaticRouteNextHop::Interface { ref interface }
@@ -956,6 +980,7 @@ fn lower_ipv4_static_route(
         next_hop,
         admin_distance,
         tag,
+        track_id,
     });
     true
 }
@@ -973,7 +998,7 @@ fn lower_ipv6_static_route(
     let Ok(prefix) = tokens[0].parse::<Ipv6Prefix>() else {
         return false;
     };
-    let Some((next_hop, admin_distance, tag)) = parse_route_tail(&tokens[1..]) else {
+    let Some((next_hop, admin_distance, tag, track_id)) = parse_route_tail(&tokens[1..]) else {
         return false;
     };
     if let StaticRouteNextHop::Interface { ref interface }
@@ -991,11 +1016,14 @@ fn lower_ipv6_static_route(
         next_hop,
         admin_distance,
         tag,
+        track_id,
     });
     true
 }
 
-fn parse_route_tail(tokens: &[&str]) -> Option<(StaticRouteNextHop, Option<u8>, Option<u32>)> {
+type ParsedRouteTail = (StaticRouteNextHop, Option<u8>, Option<u32>, Option<u32>);
+
+fn parse_route_tail(tokens: &[&str]) -> Option<ParsedRouteTail> {
     if tokens.is_empty() {
         return None;
     }
@@ -1025,10 +1053,14 @@ fn parse_route_tail(tokens: &[&str]) -> Option<(StaticRouteNextHop, Option<u8>, 
 
     let mut admin_distance = None;
     let mut tag = None;
+    let mut track_id = None;
 
     while idx < tokens.len() {
         if tokens[idx] == "tag" && idx + 1 < tokens.len() {
             tag = Some(tokens[idx + 1].parse::<u32>().ok()?);
+            idx += 2;
+        } else if tokens[idx] == "track" && idx + 1 < tokens.len() {
+            track_id = Some(tokens[idx + 1].parse::<u32>().ok()?);
             idx += 2;
         } else if admin_distance.is_none()
             && let Ok(ad) = tokens[idx].parse::<u8>()
@@ -1040,7 +1072,7 @@ fn parse_route_tail(tokens: &[&str]) -> Option<(StaticRouteNextHop, Option<u8>, 
         }
     }
 
-    Some((next_hop, admin_distance, tag))
+    Some((next_hop, admin_distance, tag, track_id))
 }
 
 fn lower_ipv4_acl_stanza(
@@ -1601,6 +1633,9 @@ fn format_static_route(route: &StaticRoute) -> Result<String, RenderError> {
     if let Some(tag) = route.tag {
         let _ = write!(line, " tag {tag}");
     }
+    if let Some(track) = route.track_id {
+        let _ = write!(line, " track {track}");
+    }
     Ok(line)
 }
 
@@ -1850,4 +1885,622 @@ fn append_range(out: &mut String, start: u16, end: u16) {
     } else {
         let _ = write!(out, "{start}-{end}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// NX-OS route-map, router bgp, and track
+// ---------------------------------------------------------------------------
+
+fn lower_nxos_route_map(
+    tree: &Tree,
+    node_id: NodeId,
+    text: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let Some(rest) = text.strip_prefix("route-map ") else {
+        return;
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (name, action, sequence) = match tokens.as_slice() {
+        [name, act_s, seq_s] => {
+            let action = match *act_s {
+                "permit" => RoutePolicyAction::Permit,
+                "deny" => RoutePolicyAction::Deny,
+                _ => return,
+            };
+            let Ok(seq) = seq_s.parse::<u32>() else {
+                return;
+            };
+            (*name, action, Some(seq))
+        }
+        _ => return,
+    };
+    consumed.mark(node_id);
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::RoutePolicy, name));
+    let mut stmt = RoutePolicyStatement {
+        sequence,
+        ..RoutePolicyStatement::new(action)
+    };
+    for cid in tree.arena[node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let line = child.text.trim();
+        let matched = if let Some(pl) = line.strip_prefix("match ip address prefix-list ") {
+            stmt.match_prefix_lists.push(pl.trim().to_string());
+            true
+        } else if let Some(lp_s) = line.strip_prefix("set local-preference ")
+            && let Ok(lp) = lp_s.trim().parse::<u32>()
+        {
+            stmt.set_local_preference = Some(lp);
+            true
+        } else if let Some(med_s) = line.strip_prefix("set metric ")
+            && let Ok(med) = med_s.trim().parse::<u32>()
+        {
+            stmt.set_metric = Some(med);
+            true
+        } else if let Some(del) = line.strip_prefix("set comm-list ") {
+            let toks: Vec<&str> = del.split_whitespace().collect();
+            if let [cl_name, "delete"] = toks.as_slice() {
+                stmt.delete_communities.push((*cl_name).to_string());
+                true
+            } else {
+                false
+            }
+        } else if let Some(origin_s) = line.strip_prefix("set origin ") {
+            match origin_s.trim() {
+                "igp" => {
+                    stmt.set_origin = Some(BgpOrigin::Igp);
+                    true
+                }
+                "egp" => {
+                    stmt.set_origin = Some(BgpOrigin::Egp);
+                    true
+                }
+                "incomplete" => {
+                    stmt.set_origin = Some(BgpOrigin::Incomplete);
+                    true
+                }
+                _ => false,
+            }
+        } else if let Some(tag_s) = line.strip_prefix("set tag ")
+            && let Ok(tag) = tag_s.trim().parse::<u32>()
+        {
+            stmt.set_tag = Some(tag);
+            true
+        } else if line == "continue" {
+            stmt.continue_seq = Some(0);
+            true
+        } else if let Some(seq_s) = line.strip_prefix("continue ")
+            && let Ok(seq) = seq_s.trim().parse::<u32>()
+        {
+            stmt.continue_seq = Some(seq);
+            true
+        } else {
+            false
+        };
+        if matched {
+            consumed.mark(cid);
+        }
+    }
+    model
+        .route_policies
+        .entry(name.to_string())
+        .or_insert_with(|| RoutePolicy {
+            name: name.to_string(),
+            statements: Vec::new(),
+        })
+        .statements
+        .push(stmt);
+}
+
+fn emit_nxos_route_policies(
+    tree: &mut Tree,
+    policies: &BTreeMap<String, RoutePolicy>,
+) -> Result<(), RenderError> {
+    for policy in policies.values() {
+        for (idx, stmt) in policy.statements.iter().enumerate() {
+            let seq = stmt
+                .sequence
+                .unwrap_or_else(|| u32::try_from(idx + 1).unwrap_or(1).saturating_mul(10));
+            let act = match stmt.action {
+                RoutePolicyAction::Permit => "permit",
+                RoutePolicyAction::Deny => "deny",
+            };
+            let rm_id = tree.add_child(
+                tree.root,
+                &format!("route-map {} {act} {seq}", policy.name),
+                false,
+                false,
+            )?;
+            for pl in &stmt.match_prefix_lists {
+                tree.add_child(
+                    rm_id,
+                    &format!("match ip address prefix-list {pl}"),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(lp) = stmt.set_local_preference {
+                tree.add_child(rm_id, &format!("set local-preference {lp}"), false, false)?;
+            }
+            if let Some(med) = stmt.set_metric {
+                tree.add_child(rm_id, &format!("set metric {med}"), false, false)?;
+            }
+            for del in &stmt.delete_communities {
+                tree.add_child(rm_id, &format!("set comm-list {del} delete"), false, false)?;
+            }
+            if let Some(origin) = stmt.set_origin {
+                let origin_s = match origin {
+                    BgpOrigin::Igp => "igp",
+                    BgpOrigin::Egp => "egp",
+                    BgpOrigin::Incomplete => "incomplete",
+                };
+                tree.add_child(rm_id, &format!("set origin {origin_s}"), false, false)?;
+            }
+            if let Some(tag) = stmt.set_tag {
+                tree.add_child(rm_id, &format!("set tag {tag}"), false, false)?;
+            }
+            if let Some(cont) = stmt.continue_seq {
+                let line = if cont == 0 {
+                    "continue".to_string()
+                } else {
+                    format!("continue {cont}")
+                };
+                tree.add_child(rm_id, &line, false, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lower_nxos_bgp(
+    tree: &Tree,
+    node_id: NodeId,
+    as_s: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let Ok(local_as) = as_s.parse::<u32>() else {
+        return;
+    };
+    let mut proc = BgpProcess::new(local_as);
+    let mut all_ok = true;
+
+    for cid in tree.arena[node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let line = child.text.trim();
+        if let Some(rid_s) = line.strip_prefix("router-id ")
+            && let Ok(rid) = rid_s.trim().parse::<Ipv4Addr>()
+        {
+            proc.router_id = Some(rid);
+            consumed.mark(cid);
+        } else if let Some(cid_s) = line
+            .strip_prefix("confederation identifier ")
+            .or_else(|| line.strip_prefix("bgp confederation identifier "))
+            && let Ok(confed_id) = cid_s.trim().parse::<u32>()
+        {
+            proc.confederation_id = Some(confed_id);
+            consumed.mark(cid);
+        } else if let Some(peers_s) = line
+            .strip_prefix("confederation peers ")
+            .or_else(|| line.strip_prefix("bgp confederation peers "))
+        {
+            let parsed: Option<Vec<u32>> = peers_s
+                .split_whitespace()
+                .map(|t| t.parse::<u32>().ok())
+                .collect();
+            if let Some(asns) = parsed
+                && !asns.is_empty()
+            {
+                for asn in asns {
+                    if !proc.confederation_peers.contains(&asn) {
+                        proc.confederation_peers.push(asn);
+                    }
+                }
+                consumed.mark(cid);
+            } else {
+                all_ok = false;
+            }
+        } else if line == "bestpath as-path multipath-relax" {
+            proc.multipath_relax = true;
+            consumed.mark(cid);
+        } else if line == "address-family ipv4 unicast" || line == "address-family ipv6 unicast" {
+            if lower_nxos_bgp_af(tree, cid, &mut proc, consumed) {
+                consumed.mark(cid);
+            } else {
+                all_ok = false;
+            }
+        } else if let Some(ip_s) = line.strip_prefix("neighbor ")
+            && let Ok(peer_ip) = ip_s.trim().parse::<IpAddr>()
+        {
+            if lower_nxos_bgp_neighbor_stanza(tree, cid, peer_ip, &mut proc, consumed) {
+                consumed.mark(cid);
+            } else {
+                all_ok = false;
+            }
+        } else {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        consumed.mark(node_id);
+    }
+    model.bgp_processes.push(proc);
+}
+
+fn lower_nxos_bgp_af(
+    tree: &Tree,
+    af_id: NodeId,
+    proc: &mut BgpProcess,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let mut af_ok = true;
+    for af_cid in tree.arena[af_id].children.iter() {
+        let Some(af_n) = tree.get(af_cid) else {
+            continue;
+        };
+        let af_line = af_n.text.trim();
+        if let Some(net_s) = af_line.strip_prefix("network ")
+            && let Ok(p) = net_s.trim().parse::<IpPrefix>()
+        {
+            proc.networks.push(p);
+            consumed.mark(af_cid);
+        } else if let Some(mp_s) = af_line.strip_prefix("maximum-paths ")
+            && let Ok(mp) = mp_s.trim().parse::<u32>()
+        {
+            proc.maximum_paths = Some(mp);
+            consumed.mark(af_cid);
+        } else if af_line.starts_with("redistribute direct") {
+            proc.redistribute_connected = true;
+            consumed.mark(af_cid);
+        } else if af_line.starts_with("redistribute static") {
+            proc.redistribute_static = true;
+            consumed.mark(af_cid);
+        } else {
+            af_ok = false;
+        }
+    }
+    af_ok
+}
+
+fn lower_nxos_bgp_neighbor_stanza(
+    tree: &Tree,
+    cid: NodeId,
+    peer_ip: IpAddr,
+    proc: &mut BgpProcess,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let mut nbr = BgpNeighbor::new(peer_ip);
+    let mut nbr_ok = true;
+    for ncid in tree.arena[cid].children.iter() {
+        let Some(nc) = tree.get(ncid) else {
+            continue;
+        };
+        if lower_nxos_bgp_neighbor_line(tree, ncid, nc.text.trim(), &mut nbr, consumed) {
+            consumed.mark(ncid);
+        } else {
+            nbr_ok = false;
+        }
+    }
+    proc.neighbors.insert(peer_ip, nbr);
+    nbr_ok
+}
+
+fn lower_nxos_bgp_neighbor_line(
+    tree: &Tree,
+    ncid: NodeId,
+    nline: &str,
+    nbr: &mut BgpNeighbor,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    if let Some(asn_s) = nline.strip_prefix("remote-as ")
+        && let Ok(asn) = asn_s.trim().parse::<u32>()
+    {
+        nbr.remote_as = Some(asn);
+        return true;
+    }
+    if let Some(desc) = nline.strip_prefix("description ") {
+        nbr.description = Some(desc.trim().to_string());
+        return true;
+    }
+    if let Some(src) = nline.strip_prefix("update-source ") {
+        nbr.update_source = Some(canonicalize_nxos_interface_name(src.trim()));
+        return true;
+    }
+    if let Some(ttl_s) = nline.strip_prefix("ebgp-multihop ")
+        && let Ok(ttl) = ttl_s.trim().parse::<u8>()
+    {
+        nbr.ebgp_multihop = Some(ttl);
+        return true;
+    }
+    if let Some(rest) = nline.strip_prefix("local-as ") {
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        if let Some(Ok(asn)) = toks.first().map(|s| s.parse::<u32>()) {
+            nbr.local_as = Some(asn);
+            for tok in &toks[1..] {
+                if *tok == "no-prepend" {
+                    nbr.local_as_no_prepend = true;
+                } else if *tok == "replace-as" {
+                    nbr.local_as_replace_as = true;
+                }
+            }
+            return true;
+        }
+    }
+    if nline == "remove-private-as" {
+        nbr.remove_private_as = true;
+        return true;
+    }
+    if nline == "shutdown" {
+        nbr.enabled = false;
+        return true;
+    }
+    if nline == "address-family ipv4 unicast" || nline == "address-family ipv6 unicast" {
+        return lower_nxos_bgp_neighbor_af(tree, ncid, nbr, consumed);
+    }
+    false
+}
+
+fn lower_nxos_bgp_neighbor_af(
+    tree: &Tree,
+    ncid: NodeId,
+    nbr: &mut BgpNeighbor,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let mut af_ok = true;
+    for af_id in tree.arena[ncid].children.iter() {
+        let Some(af_n) = tree.get(af_id) else {
+            continue;
+        };
+        let toks: Vec<&str> = af_n.text.split_whitespace().collect();
+        let ok = match toks.as_slice() {
+            ["route-map", name, "in"] => {
+                nbr.import_policy = Some((*name).to_string());
+                true
+            }
+            ["route-map", name, "out"] => {
+                nbr.export_policy = Some((*name).to_string());
+                true
+            }
+            ["next-hop-self"] => {
+                nbr.next_hop_self = true;
+                true
+            }
+            ["route-reflector-client"] => {
+                nbr.route_reflector_client = true;
+                true
+            }
+            ["send-community"] | ["send-community", "standard" | "both" | "extended"] => {
+                nbr.send_community = true;
+                true
+            }
+            ["default-originate"] => {
+                nbr.default_originate = true;
+                true
+            }
+            ["default-originate", "route-map", rm] => {
+                nbr.default_originate = true;
+                nbr.default_originate_route_map = Some((*rm).to_string());
+                true
+            }
+            ["allowas-in"] => {
+                nbr.allowas_in = Some(3);
+                true
+            }
+            ["allowas-in", c_s] => c_s.parse::<u8>().is_ok_and(|c| {
+                nbr.allowas_in = Some(c);
+                true
+            }),
+            ["weight", w_s] => w_s.parse::<u32>().is_ok_and(|w| {
+                nbr.weight = Some(w);
+                true
+            }),
+            _ => false,
+        };
+        if ok {
+            consumed.mark(af_id);
+        } else {
+            af_ok = false;
+        }
+    }
+    af_ok
+}
+
+fn emit_nxos_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), RenderError> {
+    for proc in procs {
+        if proc.vrf != DEFAULT_VRF {
+            continue;
+        }
+        let bgp_id = tree.add_child(
+            tree.root,
+            &format!("router bgp {}", proc.local_as),
+            false,
+            false,
+        )?;
+        if let Some(rid) = proc.router_id {
+            tree.add_child(bgp_id, &format!("router-id {rid}"), false, false)?;
+        }
+        if let Some(cid) = proc.confederation_id {
+            tree.add_child(
+                bgp_id,
+                &format!("confederation identifier {cid}"),
+                false,
+                false,
+            )?;
+        }
+        if !proc.confederation_peers.is_empty() {
+            let peers = proc
+                .confederation_peers
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            tree.add_child(
+                bgp_id,
+                &format!("confederation peers {peers}"),
+                false,
+                false,
+            )?;
+        }
+        if proc.multipath_relax {
+            tree.add_child(bgp_id, "bestpath as-path multipath-relax", false, false)?;
+        }
+        if !proc.networks.is_empty()
+            || proc.maximum_paths.is_some()
+            || proc.redistribute_connected
+            || proc.redistribute_static
+        {
+            let af_id = tree.add_child(bgp_id, "address-family ipv4 unicast", false, false)?;
+            if let Some(mp) = proc.maximum_paths {
+                tree.add_child(af_id, &format!("maximum-paths {mp}"), false, false)?;
+            }
+            for net in &proc.networks {
+                tree.add_child(af_id, &format!("network {net}"), false, false)?;
+            }
+            if proc.redistribute_connected {
+                tree.add_child(af_id, "redistribute direct", false, false)?;
+            }
+            if proc.redistribute_static {
+                tree.add_child(af_id, "redistribute static", false, false)?;
+            }
+        }
+        for nbr in proc.neighbors.values() {
+            emit_nxos_bgp_neighbor(tree, bgp_id, nbr)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_nxos_bgp_neighbor(
+    tree: &mut Tree,
+    bgp_id: NodeId,
+    nbr: &BgpNeighbor,
+) -> Result<(), RenderError> {
+    let nbr_id = tree.add_child(bgp_id, &format!("neighbor {}", nbr.peer_ip), false, false)?;
+    if let Some(ras) = nbr.remote_as {
+        tree.add_child(nbr_id, &format!("remote-as {ras}"), false, false)?;
+    }
+    if let Some(desc) = &nbr.description {
+        tree.add_child(nbr_id, &format!("description {desc}"), false, false)?;
+    }
+    if let Some(src) = &nbr.update_source {
+        tree.add_child(nbr_id, &format!("update-source {src}"), false, false)?;
+    }
+    if let Some(ttl) = nbr.ebgp_multihop {
+        tree.add_child(nbr_id, &format!("ebgp-multihop {ttl}"), false, false)?;
+    }
+    if let Some(las) = nbr.local_as {
+        let mut line = format!("local-as {las}");
+        if nbr.local_as_no_prepend {
+            line.push_str(" no-prepend");
+        }
+        if nbr.local_as_replace_as {
+            line.push_str(" replace-as");
+        }
+        tree.add_child(nbr_id, &line, false, false)?;
+    }
+    if nbr.remove_private_as {
+        tree.add_child(nbr_id, "remove-private-as", false, false)?;
+    }
+    if !nbr.enabled {
+        tree.add_child(nbr_id, "shutdown", false, false)?;
+    }
+    emit_nxos_bgp_neighbor_af(tree, nbr_id, nbr)
+}
+
+fn emit_nxos_bgp_neighbor_af(
+    tree: &mut Tree,
+    nbr_id: NodeId,
+    nbr: &BgpNeighbor,
+) -> Result<(), RenderError> {
+    let af_id = tree.add_child(nbr_id, "address-family ipv4 unicast", false, false)?;
+    if let Some(rm) = &nbr.import_policy {
+        tree.add_child(af_id, &format!("route-map {rm} in"), false, false)?;
+    }
+    if let Some(rm) = &nbr.export_policy {
+        tree.add_child(af_id, &format!("route-map {rm} out"), false, false)?;
+    }
+    if nbr.next_hop_self {
+        tree.add_child(af_id, "next-hop-self", false, false)?;
+    }
+    if nbr.route_reflector_client {
+        tree.add_child(af_id, "route-reflector-client", false, false)?;
+    }
+    if nbr.send_community {
+        tree.add_child(af_id, "send-community", false, false)?;
+    }
+    if nbr.default_originate {
+        let line = nbr.default_originate_route_map.as_ref().map_or_else(
+            || "default-originate".to_string(),
+            |rm| format!("default-originate route-map {rm}"),
+        );
+        tree.add_child(af_id, &line, false, false)?;
+    }
+    if let Some(c) = nbr.allowas_in {
+        tree.add_child(af_id, &format!("allowas-in {c}"), false, false)?;
+    }
+    if let Some(w) = nbr.weight {
+        tree.add_child(af_id, &format!("weight {w}"), false, false)?;
+    }
+    Ok(())
+}
+
+fn lower_nxos_track(text: &str, model: &mut NeutralConfig) -> bool {
+    let Some(rest) = text.strip_prefix("track ") else {
+        return false;
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let Some(id) = tokens.first().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let kind = match tokens.get(1..) {
+        Some(["interface", iface, "line-protocol"]) => TrackKind::InterfaceLineProtocol {
+            interface: canonicalize_nxos_interface_name(iface),
+        },
+        Some(["ip", "route", cidr, "reachability"]) => {
+            let Ok(prefix) = cidr.parse::<IpPrefix>() else {
+                return false;
+            };
+            TrackKind::IpRouteReachability { prefix, vrf: None }
+        }
+        Some(["ip", "sla", sla_s, "reachability"]) => {
+            let Ok(sla_id) = sla_s.parse::<u32>() else {
+                return false;
+            };
+            TrackKind::IpSlaReachability {
+                sla_id,
+                target: None,
+            }
+        }
+        _ => return false,
+    };
+    model.track_objects.insert(id, TrackObject::new(id, kind));
+    true
+}
+
+fn emit_nxos_track_objects(
+    tree: &mut Tree,
+    tracks: &BTreeMap<u32, TrackObject>,
+) -> Result<(), RenderError> {
+    for track in tracks.values() {
+        let line = match &track.kind {
+            TrackKind::InterfaceLineProtocol { interface } => {
+                format!("track {} interface {interface} line-protocol", track.id)
+            }
+            TrackKind::IpRouteReachability { prefix, .. } => {
+                format!("track {} ip route {prefix} reachability", track.id)
+            }
+            TrackKind::IpSlaReachability { sla_id, .. } => {
+                format!("track {} ip sla {sla_id} reachability", track.id)
+            }
+        };
+        tree.add_child(tree.root, &line, false, false)?;
+    }
+    Ok(())
 }

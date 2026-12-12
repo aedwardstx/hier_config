@@ -38,6 +38,7 @@ fn static_route(vrf: &str, prefix: &str, next_hop: StaticRouteNextHop) -> Static
         next_hop,
         admin_distance: None,
         tag: None,
+        track_id: None,
     }
 }
 

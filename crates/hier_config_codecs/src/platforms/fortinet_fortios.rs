@@ -534,6 +534,7 @@ fn lower_router_static(
             next_hop,
             admin_distance: distance,
             tag: None,
+            track_id: None,
         });
     }
 }

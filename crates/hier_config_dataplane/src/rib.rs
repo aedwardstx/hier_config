@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hier_config_ir::{
     DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, StaticRoute, StaticRouteNextHop,
-    SwitchportMode,
+    SwitchportMode, TrackKind, TrackObject,
 };
 use hier_config_topology::HostEndpoint;
 use serde::{Deserialize, Serialize};
@@ -310,61 +310,97 @@ impl VrfRib {
     }
 }
 
-/// Computes per-VRF connected and static RIBs for a single [`NeutralConfig`] device.
-pub fn compute_device_ribs(config: &NeutralConfig) -> BTreeMap<String, VrfRib> {
-    let mut vrf_names: BTreeSet<String> = BTreeSet::new();
-    vrf_names.insert(DEFAULT_VRF.to_string());
-    for vrf in config.vrfs.keys() {
-        vrf_names.insert(vrf.clone());
+/// Evaluates [`TrackObject`] health to gate tracked static routes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackEvaluator {
+    /// Optional per-track-ID overrides (`true` = up, `false` = down), used to
+    /// model dynamic IP SLA reachability transitions.
+    overrides: BTreeMap<u32, bool>,
+}
+
+impl TrackEvaluator {
+    /// Creates a new [`TrackEvaluator`] with no overrides (IP SLA trackers use `default_up`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
-    for iface in config.interfaces.values() {
-        if let Some(vrf) = &iface.vrf {
-            vrf_names.insert(vrf.clone());
+
+    /// Sets an explicit up/down state override for `track_id`.
+    #[must_use]
+    pub fn with_override(mut self, track_id: u32, is_up: bool) -> Self {
+        self.overrides.insert(track_id, is_up);
+        self
+    }
+
+    /// Evaluates whether `track` is currently up on `config` given `ribs`.
+    #[must_use]
+    pub fn evaluate_object(
+        &self,
+        track: &TrackObject,
+        config: &NeutralConfig,
+        ribs: &BTreeMap<String, VrfRib>,
+    ) -> bool {
+        if let Some(&forced) = self.overrides.get(&track.id) {
+            return forced;
+        }
+        match &track.kind {
+            TrackKind::InterfaceLineProtocol { interface } => {
+                config.interfaces.get(interface).is_some_and(|i| i.enabled)
+            }
+            TrackKind::IpRouteReachability { prefix, vrf } => {
+                let target_vrf = vrf.as_deref().unwrap_or(DEFAULT_VRF);
+                let Some(rib) = ribs.get(target_vrf) else {
+                    return false;
+                };
+                let canonical = canonical_prefix(*prefix);
+                if let Some(routes) = rib.routes_for_prefix(canonical) {
+                    return routes
+                        .iter()
+                        .any(|r| !matches!(r.next_hop, RibNextHop::Discard));
+                }
+                let addr = match canonical {
+                    IpPrefix::V4(v4) => IpAddr::V4(v4.addr()),
+                    IpPrefix::V6(v6) => IpAddr::V6(v6.addr()),
+                };
+                rib.longest_prefix_match(addr).is_some_and(|(_, routes)| {
+                    routes
+                        .iter()
+                        .any(|r| !matches!(r.next_hop, RibNextHop::Discard))
+                })
+            }
+            TrackKind::IpSlaReachability { .. } => track.default_up,
         }
     }
-    for route in &config.static_routes {
-        vrf_names.insert(route.vrf.clone());
-    }
-    for ospf in &config.ospf_processes {
-        vrf_names.insert(ospf.vrf.clone());
-    }
-    for isis in &config.isis_processes {
-        vrf_names.insert(isis.vrf.clone());
-    }
-    for bgp in &config.bgp_processes {
-        vrf_names.insert(bgp.vrf.clone());
-    }
 
-    let enabled_ifaces: BTreeSet<&str> = config
-        .interfaces
-        .values()
-        .filter(|iface| iface.enabled)
-        .map(|iface| iface.name.as_str())
-        .collect();
-
-    let mut per_vrf_connected: BTreeMap<String, Vec<RibRoute>> = BTreeMap::new();
-    for vrf in &vrf_names {
-        per_vrf_connected.insert(vrf.clone(), Vec::new());
+    /// Evaluates whether track `track_id` is up on `config`. Undefined track IDs default to up.
+    #[must_use]
+    pub fn is_track_up(
+        &self,
+        track_id: u32,
+        config: &NeutralConfig,
+        ribs: &BTreeMap<String, VrfRib>,
+    ) -> bool {
+        if let Some(&forced) = self.overrides.get(&track_id) {
+            return forced;
+        }
+        config
+            .track_objects
+            .get(&track_id)
+            .is_none_or(|t| self.evaluate_object(t, config, ribs))
     }
+}
 
-    collect_connected_routes(config, &mut per_vrf_connected);
+/// Computes per-VRF connected and static RIBs for a single [`NeutralConfig`] device.
+pub fn compute_device_ribs(config: &NeutralConfig) -> BTreeMap<String, VrfRib> {
+    compute_device_ribs_with_dynamic_and_tracks(config, &BTreeMap::new(), &TrackEvaluator::new())
+}
 
-    let mut per_vrf_statics: BTreeMap<String, Vec<&StaticRoute>> = BTreeMap::new();
-    for route in &config.static_routes {
-        per_vrf_statics
-            .entry(route.vrf.clone())
-            .or_default()
-            .push(route);
-    }
-
-    let mut ribs = BTreeMap::new();
-    for vrf in vrf_names {
-        let connected = per_vrf_connected.remove(&vrf).unwrap_or_default();
-        let statics = per_vrf_statics.remove(&vrf).unwrap_or_default();
-        let rib = build_vrf_rib(&vrf, connected, &statics, &enabled_ifaces);
-        ribs.insert(vrf, rib);
-    }
-    ribs
+/// Computes per-VRF connected and static RIBs using an explicit [`TrackEvaluator`].
+pub fn compute_device_ribs_with_tracks(
+    config: &NeutralConfig,
+    tracks: &TrackEvaluator,
+) -> BTreeMap<String, VrfRib> {
+    compute_device_ribs_with_dynamic_and_tracks(config, &BTreeMap::new(), tracks)
 }
 
 /// Computes per-VRF RIBs for a [`HostEndpoint`] (connected subnet + optional default gateway).
@@ -479,15 +515,6 @@ fn collect_connected_routes(
     }
 }
 
-fn build_vrf_rib(
-    vrf: &str,
-    connected: Vec<RibRoute>,
-    statics: &[&StaticRoute],
-    enabled_ifaces: &BTreeSet<&str>,
-) -> VrfRib {
-    build_vrf_rib_with_dynamic(vrf, connected, statics, &[], enabled_ifaces)
-}
-
 /// Builds a [`VrfRib`] combining connected, static, and dynamic (OSPF/BGP) routes,
 /// resolving recursive next-hops against all active candidates.
 pub(crate) fn build_vrf_rib_with_dynamic(
@@ -537,36 +564,30 @@ pub(crate) fn build_vrf_rib_with_dynamic(
     current_rib
 }
 
-/// Recomputes per-VRF RIBs for `config` with additional per-VRF dynamic routes.
-pub(crate) fn compute_device_ribs_with_dynamic(
+fn collect_device_vrf_names(
     config: &NeutralConfig,
     dynamic_by_vrf: &BTreeMap<String, Vec<RibRoute>>,
-) -> BTreeMap<String, VrfRib> {
+) -> BTreeSet<String> {
     let mut vrf_names: BTreeSet<String> = BTreeSet::new();
     vrf_names.insert(DEFAULT_VRF.to_string());
-    for vrf in config.vrfs.keys() {
-        vrf_names.insert(vrf.clone());
-    }
-    for iface in config.interfaces.values() {
-        if let Some(vrf) = &iface.vrf {
-            vrf_names.insert(vrf.clone());
-        }
-    }
-    for route in &config.static_routes {
-        vrf_names.insert(route.vrf.clone());
-    }
-    for ospf in &config.ospf_processes {
-        vrf_names.insert(ospf.vrf.clone());
-    }
-    for isis in &config.isis_processes {
-        vrf_names.insert(isis.vrf.clone());
-    }
-    for bgp in &config.bgp_processes {
-        vrf_names.insert(bgp.vrf.clone());
-    }
-    for vrf in dynamic_by_vrf.keys() {
-        vrf_names.insert(vrf.clone());
-    }
+    vrf_names.extend(config.vrfs.keys().cloned());
+    vrf_names.extend(config.interfaces.values().filter_map(|i| i.vrf.clone()));
+    vrf_names.extend(config.static_routes.iter().map(|r| r.vrf.clone()));
+    vrf_names.extend(config.ospf_processes.iter().map(|p| p.vrf.clone()));
+    vrf_names.extend(config.isis_processes.iter().map(|p| p.vrf.clone()));
+    vrf_names.extend(config.bgp_processes.iter().map(|p| p.vrf.clone()));
+    vrf_names.extend(dynamic_by_vrf.keys().cloned());
+    vrf_names
+}
+
+/// Recomputes per-VRF RIBs for `config` with additional per-VRF dynamic routes
+/// and [`TrackEvaluator`] gating for tracked static routes.
+pub(crate) fn compute_device_ribs_with_dynamic_and_tracks(
+    config: &NeutralConfig,
+    dynamic_by_vrf: &BTreeMap<String, Vec<RibRoute>>,
+    tracks: &TrackEvaluator,
+) -> BTreeMap<String, VrfRib> {
+    let vrf_names = collect_device_vrf_names(config, dynamic_by_vrf);
 
     let enabled_ifaces: BTreeSet<&str> = config
         .interfaces
@@ -581,23 +602,55 @@ pub(crate) fn compute_device_ribs_with_dynamic(
     }
     collect_connected_routes(config, &mut per_vrf_connected);
 
-    let mut per_vrf_statics: BTreeMap<String, Vec<&StaticRoute>> = BTreeMap::new();
+    // First build baseline RIBs with untracked statics + dynamic routes so route-reachability
+    // trackers can evaluate against them cleanly.
+    let mut untracked_statics: BTreeMap<String, Vec<&StaticRoute>> = BTreeMap::new();
+    let mut tracked_statics: Vec<&StaticRoute> = Vec::new();
     for route in &config.static_routes {
-        per_vrf_statics
-            .entry(route.vrf.clone())
-            .or_default()
-            .push(route);
+        if route.track_id.is_some() {
+            tracked_statics.push(route);
+        } else {
+            untracked_statics
+                .entry(route.vrf.clone())
+                .or_default()
+                .push(route);
+        }
     }
 
     let mut ribs = BTreeMap::new();
+    for vrf in &vrf_names {
+        let connected = per_vrf_connected.get(vrf).cloned().unwrap_or_default();
+        let statics = untracked_statics.get(vrf).map_or(&[][..], Vec::as_slice);
+        let dynamic = dynamic_by_vrf.get(vrf).map_or(&[][..], Vec::as_slice);
+        let rib = build_vrf_rib_with_dynamic(vrf, connected, statics, dynamic, &enabled_ifaces);
+        ribs.insert(vrf.clone(), rib);
+    }
+
+    if tracked_statics.is_empty() {
+        return ribs;
+    }
+
+    let mut active_statics = untracked_statics;
+    for route in tracked_statics {
+        if let Some(tid) = route.track_id
+            && tracks.is_track_up(tid, config, &ribs)
+        {
+            active_statics
+                .entry(route.vrf.clone())
+                .or_default()
+                .push(route);
+        }
+    }
+
+    let mut final_ribs = BTreeMap::new();
     for vrf in vrf_names {
         let connected = per_vrf_connected.remove(&vrf).unwrap_or_default();
-        let statics = per_vrf_statics.remove(&vrf).unwrap_or_default();
+        let statics = active_statics.remove(&vrf).unwrap_or_default();
         let dynamic = dynamic_by_vrf.get(&vrf).map_or(&[][..], Vec::as_slice);
         let rib = build_vrf_rib_with_dynamic(&vrf, connected, &statics, dynamic, &enabled_ifaces);
-        ribs.insert(vrf, rib);
+        final_ribs.insert(vrf, rib);
     }
-    ribs
+    final_ribs
 }
 
 fn static_to_rib_route(sr: &StaticRoute, enabled_ifaces: &BTreeSet<&str>) -> Option<RibRoute> {

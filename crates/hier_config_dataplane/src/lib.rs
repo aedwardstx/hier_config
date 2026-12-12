@@ -42,7 +42,7 @@ pub use acl::{
 };
 pub use bdd::{BddArena, BddId, BddLimitError, BddVar, DEFAULT_MAX_BDD_NODES};
 pub use control_plane::{
-    BgpOrigin, BgpRoute, DEFAULT_BGP_LOCAL_PREFERENCE, DataplaneReport,
+    BgpRoute, DEFAULT_BGP_LOCAL_PREFERENCE, DataplaneReport, LOCAL_BGP_WEIGHT,
     MAX_CONTROL_PLANE_ITERATIONS, effective_bgp_router_id, resolve_local_bgp_ip,
 };
 pub use evpn::{EvpnRib, EvpnTables};
@@ -51,6 +51,7 @@ pub use header_space::{
     Flow, HeaderError, HeaderSpace, IpPrefix, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
     TcpFlagsMatch,
 };
+pub use hier_config_ir::BgpOrigin;
 pub use isis::{
     IsisAdjacency, IsisInterfaceBinding, compute_isis_adjacencies, resolve_isis_interface_binding,
 };
@@ -66,8 +67,9 @@ pub use ospf_advanced::{
 pub use rib::{
     CONNECTED_ADMIN_DISTANCE, DEFAULT_STATIC_ADMIN_DISTANCE, EBGP_ADMIN_DISTANCE,
     EVPN_ADMIN_DISTANCE, IBGP_ADMIN_DISTANCE, ISIS_ADMIN_DISTANCE, MAX_RECURSION_DEPTH,
-    OSPF_ADMIN_DISTANCE, ResolvedNextHop, RibNextHop, RibRoute, RouteProtocol, VrfRib,
-    canonical_prefix, compute_device_ribs, compute_host_ribs, prefix_contains,
+    OSPF_ADMIN_DISTANCE, ResolvedNextHop, RibNextHop, RibRoute, RouteProtocol, TrackEvaluator,
+    VrfRib, canonical_prefix, compute_device_ribs, compute_device_ribs_with_tracks,
+    compute_host_ribs, prefix_contains,
 };
 pub use symbolic::{
     DifferentialReachabilityResult, DispositionDiff, ReachabilityResult, SymbolicReachabilityEngine,
@@ -89,6 +91,10 @@ pub struct Dataplane {
     topology: SynthesizedTopology,
     ribs: BTreeMap<String, BTreeMap<String, VrfRib>>,
     bgp_loc_ribs: BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>,
+    bgp_multipath_ribs:
+        BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>>,
+    backup_bgp_routes:
+        BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>>,
     isis_adjacencies: Vec<IsisAdjacency>,
     evpn_ribs: EvpnTables,
     vrf_leaks: BTreeMap<String, Vec<hier_config_ir::CrossVrfRouteProvenance>>,
@@ -103,14 +109,33 @@ impl Dataplane {
         Self::from_snapshot_with_max_iterations(snapshot, MAX_CONTROL_PLANE_ITERATIONS)
     }
 
+    /// Synthesizes topology, converged per-VRF RIBs, and LPM FIBs using an explicit
+    /// [`TrackEvaluator`] for IP SLA / tracker overrides.
+    pub fn from_snapshot_with_tracks(snapshot: &NetworkSnapshot, tracks: &TrackEvaluator) -> Self {
+        Self::from_snapshot_with_options(snapshot, MAX_CONTROL_PLANE_ITERATIONS, tracks)
+    }
+
     /// Synthesizes topology, converged per-VRF RIBs, and LPM FIBs with an explicit
     /// control-plane iteration bound.
     pub fn from_snapshot_with_max_iterations(
         snapshot: &NetworkSnapshot,
         max_iterations: usize,
     ) -> Self {
+        Self::from_snapshot_with_options(snapshot, max_iterations, &TrackEvaluator::new())
+    }
+
+    fn from_snapshot_with_options(
+        snapshot: &NetworkSnapshot,
+        max_iterations: usize,
+        tracks: &TrackEvaluator,
+    ) -> Self {
         let topology = snapshot.synthesize();
-        let cp = control_plane::converge_control_plane(snapshot, &topology, max_iterations);
+        let cp = control_plane::converge_control_plane_with_tracks(
+            snapshot,
+            &topology,
+            max_iterations,
+            tracks,
+        );
         let mut fibs = BTreeMap::new();
 
         for (device_name, device) in snapshot.devices() {
@@ -132,6 +157,8 @@ impl Dataplane {
             topology,
             ribs: cp.ribs,
             bgp_loc_ribs: cp.bgp_loc_ribs,
+            bgp_multipath_ribs: cp.bgp_multipath_ribs,
+            backup_bgp_routes: cp.backup_bgp_routes,
             isis_adjacencies: cp.isis_adjacencies,
             evpn_ribs: cp.evpn_ribs,
             vrf_leaks: cp.vrf_leaks,
@@ -152,6 +179,28 @@ impl Dataplane {
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, BgpRoute>> {
         self.bgp_loc_ribs.get(node).and_then(|vrfs| vrfs.get(vrf))
+    }
+
+    /// Returns the winning BGP multipath/ECMP routes for `(node, vrf)`, if present.
+    pub fn bgp_multipath_routes(
+        &self,
+        node: &str,
+        vrf: &str,
+    ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>> {
+        self.bgp_multipath_ribs
+            .get(node)
+            .and_then(|vrfs| vrfs.get(vrf))
+    }
+
+    /// Returns all ranked BGP candidate routes (best + backups) for `(node, vrf)`, if present.
+    pub fn backup_bgp_routes(
+        &self,
+        node: &str,
+        vrf: &str,
+    ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>> {
+        self.backup_bgp_routes
+            .get(node)
+            .and_then(|vrfs| vrfs.get(vrf))
     }
 
     /// Returns all established directed IS-IS L1/L2 adjacencies in this dataplane.

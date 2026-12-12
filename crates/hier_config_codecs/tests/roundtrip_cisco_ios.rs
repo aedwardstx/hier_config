@@ -406,6 +406,7 @@ fn emit_rejects_unsupported_next_vrf_static_route() {
         },
         admin_distance: None,
         tag: None,
+        track_id: None,
     });
     let err = CISCO_IOS_CODEC.emit(&model).expect_err("must reject");
     assert_eq!(
@@ -779,6 +780,7 @@ fn build_arb_neutral_config(
         },
         admin_distance: Some(10),
         tag: Some(u32::from(vlan_id)),
+        track_id: None,
     });
     model
         .secrets

@@ -19,8 +19,9 @@ use hier_config_ir::primitives::{
 };
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
-    AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpPeerGroup, BgpProcess, CommunityList,
-    CommunityListEntry, OspfArea, OspfNetwork, OspfProcess, parse_ospf_area,
+    AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpDynamicPeerRange, BgpNeighbor,
+    BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, OspfArea, OspfNetwork,
+    OspfProcess, TrackKind, TrackObject, parse_ospf_area,
 };
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
@@ -198,6 +199,7 @@ impl PlatformCodec for AristaEosCodec {
         emit_ospf_processes(&mut tree, &model.ospf_processes, model)?;
         emit_isis_processes(&mut tree, &model.isis_processes)?;
         emit_bgp_processes(&mut tree, &model.bgp_processes)?;
+        emit_eos_track_objects(&mut tree, &model.track_objects)?;
         emit_static_routes(&mut tree, &model.static_routes)?;
         emit_policy_fwd(&mut tree, model)?;
 
@@ -472,6 +474,7 @@ fn canonicalize_acl_line(line: &str, is_v6: bool) -> String {
     out.join(" ")
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn lower_eos_root_node(
     tree: &Tree,
     child_id: NodeId,
@@ -522,6 +525,10 @@ fn lower_eos_root_node(
         }
     } else if let Some(rest) = text.strip_prefix("ipv6 route ") {
         if node.is_leaf() && lower_ipv6_static_route(rest.trim(), text, model) {
+            consumed.mark(child_id);
+        }
+    } else if text.starts_with("track ") {
+        if node.is_leaf() && lower_eos_track_line(text, model) {
             consumed.mark(child_id);
         }
     } else if let Some(rest) = text.strip_prefix("ip access-list ") {
@@ -1019,7 +1026,7 @@ fn lower_ipv4_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
         }
     };
 
-    let Some((admin_distance, tag)) = parse_route_suffix(&tokens[idx..]) else {
+    let Some((admin_distance, tag, track_id)) = parse_route_suffix(&tokens[idx..]) else {
         return false;
     };
 
@@ -1037,6 +1044,7 @@ fn lower_ipv4_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
         next_hop,
         admin_distance,
         tag,
+        track_id,
     });
     true
 }
@@ -1089,7 +1097,7 @@ fn lower_ipv6_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
         }
     };
 
-    let Some((admin_distance, tag)) = parse_route_suffix(&tokens[idx..]) else {
+    let Some((admin_distance, tag, track_id)) = parse_route_suffix(&tokens[idx..]) else {
         return false;
     };
 
@@ -1107,18 +1115,24 @@ fn lower_ipv6_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
         next_hop,
         admin_distance,
         tag,
+        track_id,
     });
     true
 }
 
-fn parse_route_suffix(tokens: &[&str]) -> Option<(Option<u8>, Option<u32>)> {
+fn parse_route_suffix(tokens: &[&str]) -> Option<(Option<u8>, Option<u32>, Option<u32>)> {
     let mut admin_distance = None;
     let mut tag = None;
+    let mut track_id = None;
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i] == "tag" {
             let val = tokens.get(i + 1)?.parse::<u32>().ok()?;
             tag = Some(val);
+            i += 2;
+        } else if tokens[i] == "track" {
+            let val = tokens.get(i + 1)?.parse::<u32>().ok()?;
+            track_id = Some(val);
             i += 2;
         } else if let Ok(ad) = tokens[i].parse::<u8>()
             && admin_distance.is_none()
@@ -1129,7 +1143,7 @@ fn parse_route_suffix(tokens: &[&str]) -> Option<(Option<u8>, Option<u32>)> {
             return None;
         }
     }
-    Some((admin_distance, tag))
+    Some((admin_distance, tag, track_id))
 }
 
 fn lower_ipv4_acl_stanza(
@@ -1890,6 +1904,9 @@ fn emit_static_routes(tree: &mut Tree, routes: &[StaticRoute]) -> Result<(), Ren
         if let Some(tag) = route.tag {
             let _ = write!(line, " tag {tag}");
         }
+        if let Some(track) = route.track_id {
+            let _ = write!(line, " track {track}");
+        }
         tree.add_child(tree.root, &line, false, false)?;
     }
     Ok(())
@@ -2337,20 +2354,8 @@ fn lower_route_map_stanza(
         .insert(StructureId::new(StructureKind::RoutePolicy, name));
 
     let mut stmt = RoutePolicyStatement {
-        name: None,
         sequence,
-        action,
-        match_prefix_lists: Vec::new(),
-        match_acls: Vec::new(),
-        match_communities: Vec::new(),
-        match_as_path_lists: Vec::new(),
-        match_as_path_regex: None,
-        set_local_preference: None,
-        set_metric: None,
-        set_next_hop: None,
-        set_as_path_prepend: Vec::new(),
-        set_communities: Vec::new(),
-        add_communities: Vec::new(),
+        ..RoutePolicyStatement::new(action)
     };
 
     for cid in tree.arena[node_id].children.iter() {
@@ -2377,6 +2382,7 @@ fn lower_route_map_stanza(
         .push(stmt);
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_eos_route_map_child(
     child: &str,
     rm_name: &str,
@@ -2442,6 +2448,53 @@ fn lower_eos_route_map_child(
         }
         if !tokens.is_empty() {
             stmt.set_communities = tokens.iter().map(|s| (*s).to_string()).collect();
+            return true;
+        }
+    } else if let Some(rest) = child.strip_prefix("set community community-list ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let [cl_name, "delete"] = tokens.as_slice() {
+            stmt.delete_communities.push((*cl_name).to_string());
+            return true;
+        }
+    } else if let Some(rest) = child.strip_prefix("set comm-list ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let [cl_name, "delete"] = tokens.as_slice() {
+            stmt.delete_communities.push((*cl_name).to_string());
+            return true;
+        }
+    } else if let Some(origin_s) = child.strip_prefix("set origin ") {
+        let origin = match origin_s.trim() {
+            "igp" => Some(BgpOrigin::Igp),
+            "egp" => Some(BgpOrigin::Egp),
+            "incomplete" => Some(BgpOrigin::Incomplete),
+            _ => None,
+        };
+        if let Some(o) = origin {
+            stmt.set_origin = Some(o);
+            return true;
+        }
+    } else if let Some(tag_s) = child.strip_prefix("set tag ")
+        && let Ok(tag) = tag_s.trim().parse::<u32>()
+    {
+        stmt.set_tag = Some(tag);
+        return true;
+    } else if child == "continue" {
+        stmt.continue_seq = Some(0);
+        return true;
+    } else if let Some(seq_s) = child.strip_prefix("continue ")
+        && let Ok(seq) = seq_s.trim().parse::<u32>()
+    {
+        stmt.continue_seq = Some(seq);
+        return true;
+    } else if let Some(callee) = child.strip_prefix("sub-route-map ") {
+        let callee = callee.trim();
+        if !callee.is_empty() && !callee.contains(char::is_whitespace) {
+            stmt.call_policy = Some(callee.to_string());
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, callee),
+                context: format!("route-map {rm_name} sub-route-map"),
+                line_text: Some(child.to_string()),
+            });
             return true;
         }
     }
@@ -2697,6 +2750,7 @@ fn lower_bgp_stanza(
     model.bgp_processes.extend(vrf_procs.into_values());
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_eos_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureRef>) -> bool {
     if let Some(rid_s) = child
         .strip_prefix("router-id ")
@@ -2706,16 +2760,104 @@ fn lower_eos_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<Struct
         proc.router_id = Some(rid);
         return true;
     }
+    if let Some(cid_s) = child.strip_prefix("bgp confederation identifier ")
+        && let Ok(cid) = cid_s.trim().parse::<u32>()
+    {
+        proc.confederation_id = Some(cid);
+        return true;
+    }
+    if let Some(peers_s) = child.strip_prefix("bgp confederation peers ") {
+        let parsed: Option<Vec<u32>> = peers_s
+            .split_whitespace()
+            .map(|tok| tok.parse::<u32>().ok())
+            .collect();
+        if let Some(asns) = parsed
+            && !asns.is_empty()
+        {
+            for asn in asns {
+                if !proc.confederation_peers.contains(&asn) {
+                    proc.confederation_peers.push(asn);
+                }
+            }
+            return true;
+        }
+    }
+    if let Some(rest) = child.strip_prefix("bgp listen range ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        match tokens.as_slice() {
+            [prefix_s, "peer-group", pg_name, ..] | [prefix_s, "peer", "group", pg_name, ..] => {
+                if let Ok(listen_range) = prefix_s.parse::<IpPrefix>() {
+                    proc.dynamic_peer_ranges.push(BgpDynamicPeerRange {
+                        listen_range,
+                        peer_group: (*pg_name).to_string(),
+                    });
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if child == "bgp bestpath as-path multipath-relax" {
+        proc.multipath_relax = true;
+        return true;
+    }
+    if child == "no bgp bestpath as-path multipath-relax" {
+        proc.multipath_relax = false;
+        return true;
+    }
+    if let Some(rest) = child.strip_prefix("maximum-paths ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let Some(Ok(n)) = tokens.first().map(|s| s.parse::<u32>()) {
+            proc.maximum_paths = Some(n);
+            return true;
+        }
+    }
+    if let Some(rest) = child.strip_prefix("aggregate-address ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        match tokens.as_slice() {
+            [cidr] => {
+                if let Ok(prefix) = cidr.parse::<IpPrefix>() {
+                    proc.aggregates.push(BgpAggregate {
+                        prefix,
+                        summary_only: false,
+                    });
+                    return true;
+                }
+            }
+            [cidr, "summary-only"] => {
+                if let Ok(prefix) = cidr.parse::<IpPrefix>() {
+                    proc.aggregates.push(BgpAggregate {
+                        prefix,
+                        summary_only: true,
+                    });
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
     if let Some(rest) = child.strip_prefix("neighbor ") {
         return lower_eos_bgp_neighbor(rest, child, proc, refs);
     }
     if let Some(rest) = child.strip_prefix("network ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
-        if let [cidr] = tokens.as_slice()
-            && let Ok(prefix) = cidr.parse::<IpPrefix>()
-        {
-            proc.networks.push(prefix);
-            return true;
+        match tokens.as_slice() {
+            [cidr] => {
+                if let Ok(prefix) = cidr.parse::<IpPrefix>() {
+                    proc.networks.push(prefix);
+                    return true;
+                }
+            }
+            [ip_s, "mask", mask_s] => {
+                if let (Ok(ip), Ok(mask)) = (ip_s.parse::<Ipv4Addr>(), mask_s.parse::<Ipv4Addr>())
+                    && let Some(len) = mask_to_prefix_len(mask)
+                    && let Ok(prefix) = Ipv4Prefix::new(ip, len)
+                {
+                    proc.networks.push(IpPrefix::V4(prefix.canonical()));
+                    return true;
+                }
+            }
+            _ => {}
         }
     }
     if let Some(rest) = child.strip_prefix("redistribute ") {
@@ -2803,6 +2945,7 @@ fn lower_eos_bgp_neighbor(
     apply_eos_bgp_peer_group_tokens(peer_s, &tokens, full_line, proc, refs)
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_eos_bgp_peer_group_tokens(
     pg_name: &str,
     tokens: &[&str],
@@ -2884,6 +3027,81 @@ fn apply_eos_bgp_peer_group_tokens(
             pg.send_community = true;
             true
         }
+        ["default-originate"] => {
+            pg.default_originate = true;
+            true
+        }
+        ["default-originate", "route-map", rm_name] => {
+            pg.default_originate = true;
+            pg.default_originate_route_map = Some((*rm_name).to_string());
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *rm_name),
+                context: format!("router bgp {local_as} neighbor {pg_name} default-originate"),
+                line_text: Some(full_line.to_string()),
+            });
+            true
+        }
+        ["additional-paths" | "add-path", "send"] => {
+            pg.add_path_send = true;
+            true
+        }
+        ["additional-paths" | "add-path", "receive"] => {
+            pg.add_path_receive = true;
+            true
+        }
+        ["additional-paths" | "add-path", "send", "receive"]
+        | ["additional-paths" | "add-path", "receive", "send"] => {
+            pg.add_path_send = true;
+            pg.add_path_receive = true;
+            true
+        }
+        ["local-as", asn_s, rest @ ..] => {
+            if let Ok(asn) = asn_s.parse::<u32>() {
+                pg.local_as = Some(asn);
+                for tok in rest {
+                    if *tok == "no-prepend" {
+                        pg.local_as_no_prepend = true;
+                    } else if *tok == "replace-as" {
+                        pg.local_as_replace_as = true;
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        ["allowas-in"] => {
+            pg.allowas_in = Some(3);
+            true
+        }
+        ["allowas-in", count_s] => {
+            if let Ok(c) = count_s.parse::<u8>() {
+                pg.allowas_in = Some(c);
+                true
+            } else {
+                false
+            }
+        }
+        ["remove-private-as" | "remove-private-AS"] => {
+            pg.remove_private_as = true;
+            true
+        }
+        ["weight", w_s] => {
+            if let Ok(w) = w_s.parse::<u32>() {
+                pg.weight = Some(w);
+                true
+            } else {
+                false
+            }
+        }
+        ["distribute-list", acl_name, dir @ ("in" | "out")] => {
+            if *dir == "in" {
+                pg.distribute_list_in = Some((*acl_name).to_string());
+            } else {
+                pg.distribute_list_out = Some((*acl_name).to_string());
+            }
+            true
+        }
         ["shutdown"] => {
             pg.enabled = false;
             true
@@ -2893,6 +3111,7 @@ fn apply_eos_bgp_peer_group_tokens(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_eos_bgp_neighbor_tokens(
     peer_ip: IpAddr,
     tokens: &[&str],
@@ -2972,6 +3191,81 @@ fn apply_eos_bgp_neighbor_tokens(
             nbr.send_community = true;
             true
         }
+        ["default-originate"] => {
+            nbr.default_originate = true;
+            true
+        }
+        ["default-originate", "route-map", rm_name] => {
+            nbr.default_originate = true;
+            nbr.default_originate_route_map = Some((*rm_name).to_string());
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *rm_name),
+                context: format!("router bgp {local_as} neighbor {peer_ip} default-originate"),
+                line_text: Some(full_line.to_string()),
+            });
+            true
+        }
+        ["additional-paths" | "add-path", "send"] => {
+            nbr.add_path_send = true;
+            true
+        }
+        ["additional-paths" | "add-path", "receive"] => {
+            nbr.add_path_receive = true;
+            true
+        }
+        ["additional-paths" | "add-path", "send", "receive"]
+        | ["additional-paths" | "add-path", "receive", "send"] => {
+            nbr.add_path_send = true;
+            nbr.add_path_receive = true;
+            true
+        }
+        ["local-as", asn_s, rest @ ..] => {
+            if let Ok(asn) = asn_s.parse::<u32>() {
+                nbr.local_as = Some(asn);
+                for tok in rest {
+                    if *tok == "no-prepend" {
+                        nbr.local_as_no_prepend = true;
+                    } else if *tok == "replace-as" {
+                        nbr.local_as_replace_as = true;
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        ["allowas-in"] => {
+            nbr.allowas_in = Some(3);
+            true
+        }
+        ["allowas-in", count_s] => {
+            if let Ok(c) = count_s.parse::<u8>() {
+                nbr.allowas_in = Some(c);
+                true
+            } else {
+                false
+            }
+        }
+        ["remove-private-as" | "remove-private-AS"] => {
+            nbr.remove_private_as = true;
+            true
+        }
+        ["weight", w_s] => {
+            if let Ok(w) = w_s.parse::<u32>() {
+                nbr.weight = Some(w);
+                true
+            } else {
+                false
+            }
+        }
+        ["distribute-list", acl_name, dir @ ("in" | "out")] => {
+            if *dir == "in" {
+                nbr.distribute_list_in = Some((*acl_name).to_string());
+            } else {
+                nbr.distribute_list_out = Some((*acl_name).to_string());
+            }
+            true
+        }
         ["activate"] => {
             nbr.activated = Some(true);
             true
@@ -3049,6 +3343,7 @@ fn emit_as_path_lists(
     Ok(())
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn emit_route_policies(
     tree: &mut Tree,
     policies: &BTreeMap<String, RoutePolicy>,
@@ -3116,6 +3411,36 @@ fn emit_route_policies(
                     false,
                 )?;
             }
+            for del in &stmt.delete_communities {
+                tree.add_child(
+                    rm_id,
+                    &format!("set community community-list {del} delete"),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(origin) = stmt.set_origin {
+                let origin_s = match origin {
+                    BgpOrigin::Igp => "igp",
+                    BgpOrigin::Egp => "egp",
+                    BgpOrigin::Incomplete => "incomplete",
+                };
+                tree.add_child(rm_id, &format!("set origin {origin_s}"), false, false)?;
+            }
+            if let Some(tag) = stmt.set_tag {
+                tree.add_child(rm_id, &format!("set tag {tag}"), false, false)?;
+            }
+            if let Some(callee) = &stmt.call_policy {
+                tree.add_child(rm_id, &format!("sub-route-map {callee}"), false, false)?;
+            }
+            if let Some(cont) = stmt.continue_seq {
+                let line = if cont == 0 {
+                    "continue".to_string()
+                } else {
+                    format!("continue {cont}")
+                };
+                tree.add_child(rm_id, &line, false, false)?;
+            }
         }
     }
     Ok(())
@@ -3165,6 +3490,7 @@ fn emit_ospf_processes(
     Ok(())
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn emit_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), RenderError> {
     let mut by_as: BTreeMap<u32, Vec<&BgpProcess>> = BTreeMap::new();
     for proc in procs {
@@ -3181,6 +3507,63 @@ fn emit_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), Rende
             };
             if let Some(rid) = proc.router_id {
                 tree.add_child(parent_id, &format!("router-id {rid}"), false, false)?;
+            }
+            if let Some(cid) = proc.confederation_id {
+                tree.add_child(
+                    parent_id,
+                    &format!("bgp confederation identifier {cid}"),
+                    false,
+                    false,
+                )?;
+            }
+            if !proc.confederation_peers.is_empty() {
+                let peers = proc
+                    .confederation_peers
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                tree.add_child(
+                    parent_id,
+                    &format!("bgp confederation peers {peers}"),
+                    false,
+                    false,
+                )?;
+            }
+            for dyn_range in &proc.dynamic_peer_ranges {
+                tree.add_child(
+                    parent_id,
+                    &format!(
+                        "bgp listen range {} peer-group {}",
+                        dyn_range.listen_range, dyn_range.peer_group
+                    ),
+                    false,
+                    false,
+                )?;
+            }
+            if proc.multipath_relax {
+                tree.add_child(
+                    parent_id,
+                    "bgp bestpath as-path multipath-relax",
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(mp) = proc.maximum_paths {
+                tree.add_child(parent_id, &format!("maximum-paths {mp}"), false, false)?;
+            }
+            for agg in &proc.aggregates {
+                let suffix = if agg.summary_only {
+                    " summary-only"
+                } else {
+                    ""
+                };
+                tree.add_child(
+                    parent_id,
+                    &format!("aggregate-address {}{suffix}", agg.prefix),
+                    false,
+                    false,
+                )?;
             }
             for pg in proc.peer_groups.values() {
                 emit_eos_bgp_peer_group(tree, parent_id, pg)?;
@@ -3221,6 +3604,7 @@ fn emit_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), Rende
     Ok(())
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn emit_eos_bgp_peer_group(
     tree: &mut Tree,
     parent_id: NodeId,
@@ -3309,6 +3693,85 @@ fn emit_eos_bgp_peer_group(
         tree.add_child(
             parent_id,
             &format!("neighbor {name} send-community"),
+            false,
+            false,
+        )?;
+    }
+    if pg.default_originate {
+        let line = pg.default_originate_route_map.as_ref().map_or_else(
+            || format!("neighbor {name} default-originate"),
+            |rm| format!("neighbor {name} default-originate route-map {rm}"),
+        );
+        tree.add_child(parent_id, &line, false, false)?;
+    }
+    if pg.add_path_send && pg.add_path_receive {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} additional-paths send receive"),
+            false,
+            false,
+        )?;
+    } else if pg.add_path_send {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} additional-paths send"),
+            false,
+            false,
+        )?;
+    } else if pg.add_path_receive {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} additional-paths receive"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(las) = pg.local_as {
+        let mut line = format!("neighbor {name} local-as {las}");
+        if pg.local_as_no_prepend {
+            line.push_str(" no-prepend");
+        }
+        if pg.local_as_replace_as {
+            line.push_str(" replace-as");
+        }
+        tree.add_child(parent_id, &line, false, false)?;
+    }
+    if let Some(cnt) = pg.allowas_in {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} allowas-in {cnt}"),
+            false,
+            false,
+        )?;
+    }
+    if pg.remove_private_as {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} remove-private-as"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(w) = pg.weight {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} weight {w}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(dl) = &pg.distribute_list_in {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} distribute-list {dl} in"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(dl) = &pg.distribute_list_out {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} distribute-list {dl} out"),
             false,
             false,
         )?;
@@ -3412,6 +3875,7 @@ fn emit_eos_bgp_neighbor(
     emit_eos_bgp_neighbor_flags(tree, parent_id, nbr, pg)
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn emit_eos_bgp_neighbor_flags(
     tree: &mut Tree,
     parent_id: NodeId,
@@ -3443,11 +3907,160 @@ fn emit_eos_bgp_neighbor_flags(
             false,
         )?;
     }
+    if nbr.default_originate
+        && (!pg.is_some_and(|g| g.default_originate)
+            || pg.and_then(|g| g.default_originate_route_map.as_deref())
+                != nbr.default_originate_route_map.as_deref())
+    {
+        let line = nbr.default_originate_route_map.as_ref().map_or_else(
+            || format!("neighbor {ip} default-originate"),
+            |rm| format!("neighbor {ip} default-originate route-map {rm}"),
+        );
+        tree.add_child(parent_id, &line, false, false)?;
+    }
+    let emit_ap_send = nbr.add_path_send && !pg.is_some_and(|g| g.add_path_send);
+    let emit_ap_recv = nbr.add_path_receive && !pg.is_some_and(|g| g.add_path_receive);
+    if emit_ap_send && emit_ap_recv {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} additional-paths send receive"),
+            false,
+            false,
+        )?;
+    } else if emit_ap_send {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} additional-paths send"),
+            false,
+            false,
+        )?;
+    } else if emit_ap_recv {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} additional-paths receive"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(las) = nbr.local_as
+        && pg.and_then(|g| g.local_as) != Some(las)
+    {
+        let mut line = format!("neighbor {ip} local-as {las}");
+        if nbr.local_as_no_prepend {
+            line.push_str(" no-prepend");
+        }
+        if nbr.local_as_replace_as {
+            line.push_str(" replace-as");
+        }
+        tree.add_child(parent_id, &line, false, false)?;
+    }
+    if let Some(cnt) = nbr.allowas_in
+        && pg.and_then(|g| g.allowas_in) != Some(cnt)
+    {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} allowas-in {cnt}"),
+            false,
+            false,
+        )?;
+    }
+    if nbr.remove_private_as && !pg.is_some_and(|g| g.remove_private_as) {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} remove-private-as"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(w) = nbr.weight
+        && pg.and_then(|g| g.weight) != Some(w)
+    {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} weight {w}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(dl) = &nbr.distribute_list_in
+        && pg.and_then(|g| g.distribute_list_in.as_deref()) != Some(dl.as_str())
+    {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} distribute-list {dl} in"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(dl) = &nbr.distribute_list_out
+        && pg.and_then(|g| g.distribute_list_out.as_deref()) != Some(dl.as_str())
+    {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} distribute-list {dl} out"),
+            false,
+            false,
+        )?;
+    }
     if nbr.activated == Some(true) {
         tree.add_child(parent_id, &format!("neighbor {ip} activate"), false, false)?;
     }
     if !nbr.enabled && pg.is_none_or(|g| g.enabled) {
         tree.add_child(parent_id, &format!("neighbor {ip} shutdown"), false, false)?;
+    }
+    Ok(())
+}
+
+fn lower_eos_track_line(text: &str, model: &mut NeutralConfig) -> bool {
+    let Some(rest) = text.strip_prefix("track ") else {
+        return false;
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let Some(id) = tokens.first().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let kind = match tokens.get(1..) {
+        Some(["interface", iface, "line-protocol"]) => TrackKind::InterfaceLineProtocol {
+            interface: canonicalize_eos_interface_name(iface),
+        },
+        Some(["ip", "route", cidr, "reachability"]) => {
+            let Ok(prefix) = cidr.parse::<IpPrefix>() else {
+                return false;
+            };
+            TrackKind::IpRouteReachability { prefix, vrf: None }
+        }
+        Some(["ip", "sla", sla_s, "reachability"]) => {
+            let Ok(sla_id) = sla_s.parse::<u32>() else {
+                return false;
+            };
+            TrackKind::IpSlaReachability {
+                sla_id,
+                target: None,
+            }
+        }
+        _ => return false,
+    };
+    model.track_objects.insert(id, TrackObject::new(id, kind));
+    true
+}
+
+fn emit_eos_track_objects(
+    tree: &mut Tree,
+    tracks: &BTreeMap<u32, TrackObject>,
+) -> Result<(), RenderError> {
+    for track in tracks.values() {
+        let line = match &track.kind {
+            TrackKind::InterfaceLineProtocol { interface } => {
+                format!("track {} interface {interface} line-protocol", track.id)
+            }
+            TrackKind::IpRouteReachability { prefix, .. } => {
+                format!("track {} ip route {prefix} reachability", track.id)
+            }
+            TrackKind::IpSlaReachability { sla_id, .. } => {
+                format!("track {} ip sla {sla_id} reachability", track.id)
+            }
+        };
+        tree.add_child(tree.root, &line, false, false)?;
     }
     Ok(())
 }

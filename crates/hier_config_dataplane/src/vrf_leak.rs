@@ -82,6 +82,8 @@ fn evaluate_optional_leak_policy(
         as_path: Vec::new(),
         communities: BTreeSet::new(),
         next_hop: None,
+        origin: None,
+        tag: None,
     };
     evaluate_route_policy_with_acls(
         pol,

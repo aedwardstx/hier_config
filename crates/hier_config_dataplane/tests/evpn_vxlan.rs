@@ -63,6 +63,7 @@ fn build_leaf(
         },
         admin_distance: None,
         tag: None,
+        track_id: None,
     });
 
     // L2 VNI 10010 for VLAN 10.

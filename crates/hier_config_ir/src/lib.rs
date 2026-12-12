@@ -41,11 +41,12 @@ pub use primitives::{
 };
 pub use residual::{ConsumedNodes, ResidualConfig};
 pub use routing::{
-    AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpNeighbor, BgpPeerGroup, BgpProcess,
-    CommunityList, CommunityListEntry, OspfArea, OspfNetwork, OspfProcess, RoutePolicyContext,
-    acl_matches_route_prefix, evaluate_route_policy, evaluate_route_policy_with_acls,
-    format_as_path, format_ospf_area_dotted, matches_as_path_regex, parse_ospf_area,
-    prefix_list_matches,
+    AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpDynamicPeerRange, BgpNeighbor,
+    BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, OspfArea, OspfNetwork,
+    OspfProcess, RoutePolicyContext, TrackKind, TrackObject, acl_matches_route_prefix,
+    evaluate_policy_chain, evaluate_route_policy, evaluate_route_policy_full,
+    evaluate_route_policy_with_acls, format_as_path, format_ospf_area_dotted, is_private_as,
+    matches_as_path_regex, parse_ospf_area, prefix_list_matches,
 };
 pub use schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,

@@ -319,6 +319,8 @@ fn seed_redistributed_routes(
             as_path: Vec::new(),
             communities: BTreeSet::new(),
             next_hop: None,
+            origin: None,
+            tag: None,
         };
         if let Some(rm_name) = &policy.route_map {
             let Some(pol) = config.route_policies.get(rm_name) else {
@@ -425,6 +427,8 @@ fn seed_default_information_originate(
         as_path: Vec::new(),
         communities: BTreeSet::new(),
         next_hop: None,
+        origin: None,
+        tag: None,
     };
     if let Some(rm_name) = &def_cfg.route_map {
         let Some(pol) = config.route_policies.get(rm_name) else {
