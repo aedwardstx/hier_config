@@ -85,6 +85,7 @@ nav:
       - Safe Changes & Agent Gating: ideation/safe-changes-and-agent-gating.md
       - Compiler, Optimizer & Ecosystem: ideation/compiler-optimizer-and-ecosystem.md
       - Roadmap & Landscape: ideation/roadmap-and-landscape.md
+      - Remaining Batfish Parity Backlog: ideation/batfish-remaining-parity-backlog.md
   - Maintainer Guide:
       - Releases: admin/releases.md
       - CI & Infrastructure: admin/infrastructure.md

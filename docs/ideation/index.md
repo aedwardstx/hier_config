@@ -57,6 +57,7 @@ By preserving `hier_config_core` untouched:
 | [Safe Changes, Receipts & Agent Gating](safe-changes-and-agent-gating.md) | Cryptographic change gating, safe transition ordering, and bounded AI autonomy | Signed Verification Receipts, **Snowcap**-style multi-step ordering, MOP impact contracts, model-predicted post-checks with auto-rollback, MCP + hooks enforcement, counterexample-guided synthesis loop, earned autonomy, and **Network Bisect** |
 | [Network Compiler, Optimizer & Ecosystem](compiler-optimizer-and-ecosystem.md) | Active intent compilation, migrations, optimization, and developer ergonomics | Intent-to-config compiler with BDD translation validation, equivalence-proven vendor migration & firewall consolidation, failure-robust TE & generative site design, verifiable RL gym, full-stack business impact, WASM build, LSP & open IR |
 | [Phased Adoption Roadmap & Comparable Systems](roadmap-and-landscape.md) | Gated enterprise rollout, KPIs, risk register, and competitive landscape | 5-phase gated roadmap (*Trust → Gate → Resilience → Segmentation → Autonomy*), operational KPIs, risk mitigations, and comparison against commercial, open-source, and hyperscaler twins |
+| [Remaining Batfish Parity Backlog](batfish-remaining-parity-backlog.md) | Unreplicated upstream Batfish tests, cloud models, and long-tail adapters | AWS/Azure `hier_config_cloud` models, PAN-OS/ASA/Check Point/FRR/Cumulus/SONiC/SR OS grammars, BGPv6/OSPFv3/RFC 5549/TrackReachability corner cases, and follow-up testrig waves |
 
 ---
 
