@@ -3,7 +3,7 @@
 //! Provides high-level intent assertions that resolve CIDR prefixes, devices, VRFs,
 //! and interfaces directly against a [`NetworkSnapshot`], verify all-packets
 //! reachability/isolation/multipath consistency via [`SymbolicReachabilityEngine`],
-//! validate BGP/OSPF/L3 adjacencies, detect forwarding loops, shadowed ACL lines,
+//! validate BGP/OSPF/IS-IS/L3 adjacencies, detect forwarding loops, shadowed ACL lines,
 //! undefined references, and differential connectivity regressions across candidate
 //! configuration changes.
 
@@ -16,11 +16,12 @@ use hier_config_dataplane::{
     HeaderSpace, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
     MAX_TRACEROUTE_HOPS, StartLocation, SymbolicReachabilityEngine, Trace, TracerouteEngine,
 };
-use hier_config_ir::{DEFAULT_VRF, IpPrefix, PrefixError, SwitchportMode};
+use hier_config_ir::{DEFAULT_VRF, IpPrefix, IsisLevel, PrefixError, SwitchportMode};
 use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::answer::AnswerValue;
+use crate::isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
 use crate::questions::{
     FilterLineReachabilityQuestion, HeaderConstraint, QuestionError, UndefinedReferencesQuestion,
     disposition_name,
@@ -174,6 +175,8 @@ pub enum AdjacencyProtocol {
     Bgp,
     /// OSPF interface adjacency compatibility.
     Ospf,
+    /// IS-IS L1/L2 interface adjacency compatibility.
+    Isis,
     /// Synthesized Layer 3 IPv4/IPv6 adjacency.
     L3,
 }
@@ -183,6 +186,7 @@ impl fmt::Display for AdjacencyProtocol {
         match self {
             Self::Bgp => f.write_str("bgp"),
             Self::Ospf => f.write_str("ospf"),
+            Self::Isis => f.write_str("isis"),
             Self::L3 => f.write_str("l3"),
         }
     }
@@ -237,6 +241,16 @@ pub enum NetworkAssertion {
         device_b: String,
         /// Optional expected OSPF area ID.
         expected_area: Option<u32>,
+    },
+    /// Asserts that `device_a` and `device_b` have an established IS-IS adjacency,
+    /// optionally verifying the negotiated [`IsisLevel`].
+    IsisAdjacency {
+        /// First IS-IS router device name.
+        device_a: String,
+        /// Second IS-IS router device name.
+        device_b: String,
+        /// Optional expected IS-IS adjacency level (`Level1`, `Level2`, or `Level1_2`).
+        expected_level: Option<IsisLevel>,
     },
     /// Asserts that `device_a` and `device_b` share at least one synthesized Layer 3 edge.
     L3Adjacency {
@@ -565,6 +579,25 @@ impl NetworkAuditSuite {
         )
     }
 
+    /// Asserts that `device_a` and `device_b` have an established IS-IS adjacency.
+    #[must_use]
+    pub fn assert_isis_adjacency(
+        self,
+        name: impl Into<String>,
+        device_a: impl Into<String>,
+        device_b: impl Into<String>,
+        expected_level: Option<IsisLevel>,
+    ) -> Self {
+        self.with_assertion(
+            name,
+            NetworkAssertion::IsisAdjacency {
+                device_a: device_a.into(),
+                device_b: device_b.into(),
+                expected_level,
+            },
+        )
+    }
+
     /// Asserts that `device_a` and `device_b` share a Layer 3 adjacency.
     #[must_use]
     pub fn assert_l3_adjacency(
@@ -723,6 +756,11 @@ impl NetworkAuditSuite {
                 device_b,
                 expected_area,
             } => eval_ospf_adjacency(name, device_a, device_b, *expected_area, dataplane),
+            NetworkAssertion::IsisAdjacency {
+                device_a,
+                device_b,
+                expected_level,
+            } => eval_isis_adjacency(name, device_a, device_b, *expected_level, dataplane),
             NetworkAssertion::L3Adjacency { device_a, device_b } => {
                 eval_l3_adjacency(name, device_a, device_b, dataplane)
             }
@@ -1491,6 +1529,99 @@ fn eval_ospf_adjacency(
     }
 }
 
+fn eval_isis_adjacency(
+    name: &str,
+    device_a: &str,
+    device_b: &str,
+    expected_level: Option<IsisLevel>,
+    dataplane: &Dataplane,
+) -> AuditFinding {
+    let nodes = vec![device_a.to_string(), device_b.to_string()];
+    let edges_table = IsisEdgesQuestion::new()
+        .with_nodes(nodes.clone())
+        .execute(dataplane);
+
+    let mut matched_levels = Vec::new();
+    for row in edges_table.rows() {
+        let node = row.get("node").and_then(AnswerValue::as_str);
+        let remote = row.get("remote_node").and_then(AnswerValue::as_str);
+        let is_pair = (node == Some(device_a) && remote == Some(device_b))
+            || (node == Some(device_b) && remote == Some(device_a));
+        if !is_pair {
+            continue;
+        }
+        if let Some(level) = row.get("level").and_then(AnswerValue::as_str) {
+            matched_levels.push(level);
+        }
+    }
+
+    if let Some(&actual_level) = matched_levels.first() {
+        if let Some(exp_level) = expected_level {
+            let exp_str = exp_level.as_str();
+            if matched_levels.contains(&exp_str) {
+                return AuditFinding::pass(
+                    name,
+                    format!(
+                        "compatible IS-IS adjacency between '{device_a}' and '{device_b}' at level '{exp_str}'"
+                    ),
+                );
+            }
+            return AuditFinding::fail(
+                name,
+                format!(
+                    "IS-IS adjacency between '{device_a}' and '{device_b}' is at level '{actual_level}', expected level '{exp_str}'"
+                ),
+            );
+        }
+        return AuditFinding::pass(
+            name,
+            format!(
+                "compatible IS-IS adjacency between '{device_a}' and '{device_b}' at level '{actual_level}'"
+            ),
+        );
+    }
+
+    let compat_table = IsisSessionCompatibilityQuestion::new()
+        .with_nodes(nodes)
+        .execute(dataplane);
+    let mut diagnostics = Vec::new();
+    for row in compat_table.rows() {
+        let node = row.get("node").and_then(AnswerValue::as_str);
+        let remote = row.get("remote_node").and_then(AnswerValue::as_str);
+        let is_pair = (node == Some(device_a) && remote == Some(device_b))
+            || (node == Some(device_b) && remote == Some(device_a));
+        if !is_pair {
+            continue;
+        }
+        let status = row
+            .get("status")
+            .and_then(AnswerValue::as_str)
+            .unwrap_or("");
+        let reason = row
+            .get("reason")
+            .and_then(AnswerValue::as_str)
+            .unwrap_or("");
+        if status != IsisSessionStatus::UniqueMatch.as_str() {
+            diagnostics.push(format!("{status} ({reason})"));
+        }
+    }
+
+    if diagnostics.is_empty() {
+        AuditFinding::fail(
+            name,
+            format!("no IS-IS adjacency found between '{device_a}' and '{device_b}'"),
+        )
+    } else {
+        AuditFinding::fail(
+            name,
+            format!(
+                "IS-IS adjacency between '{device_a}' and '{device_b}' is not compatible: {}",
+                diagnostics.join("; ")
+            ),
+        )
+    }
+}
+
 fn eval_l3_adjacency(
     name: &str,
     device_a: &str,
@@ -1528,6 +1659,7 @@ fn eval_no_protocol_adjacency(
     let probe = match protocol {
         AdjacencyProtocol::Bgp => eval_bgp_adjacency(name, device_a, device_b, None, dataplane),
         AdjacencyProtocol::Ospf => eval_ospf_adjacency(name, device_a, device_b, None, dataplane),
+        AdjacencyProtocol::Isis => eval_isis_adjacency(name, device_a, device_b, None, dataplane),
         AdjacencyProtocol::L3 => eval_l3_adjacency(name, device_a, device_b, dataplane),
     };
 

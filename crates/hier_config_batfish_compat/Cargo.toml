@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 hier_config_core.workspace = true
 hier_config_ir.workspace = true
+hier_config_codecs.workspace = true
 hier_config_topology.workspace = true
 hier_config_dataplane.workspace = true
 hier_config_questions.workspace = true

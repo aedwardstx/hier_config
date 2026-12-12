@@ -8,9 +8,10 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 
+use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, config_from_text};
 use hier_config_ir::{
-    AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, lower_tree,
+    AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange,
 };
 use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,

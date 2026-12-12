@@ -1,22 +1,26 @@
 //! Bidirectional vendor-neutral codec for set-style Juniper Junos (`Platform::JuniperJunos`).
 
-use crate::codec::{LowerError, PlatformCodec, RenderError};
-use crate::isis::{IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess};
 use crate::platforms::arista_eos::canonicalize_port_token;
-use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
-use crate::residual::ConsumedNodes;
-use crate::routing::{
+use hier_config_core::{NodeId, Platform, Tree};
+use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
+use hier_config_ir::isis::{
+    IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess,
+};
+use hier_config_ir::primitives::{
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
+};
+use hier_config_ir::residual::ConsumedNodes;
+use hier_config_ir::routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess, CommunityList,
     CommunityListEntry, OspfArea, OspfProcess, format_ospf_area_dotted, parse_ospf_area,
 };
-use crate::schema::{
+use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     NeutralInterface, NeutralVlan, NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy,
     RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId,
     StructureKind, StructureRef, SwitchportMode,
 };
-use crate::secret::SecretValue;
-use hier_config_core::{NodeId, Platform, Tree};
+use hier_config_ir::secret::SecretValue;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 

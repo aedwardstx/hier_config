@@ -9,7 +9,7 @@ use std::fmt;
 /// Maximum number of residual command lineages included in [`RenderError::UnmodeledVendorResiduals`].
 pub const MAX_ERROR_SAMPLE_LINEAGES: usize = 20;
 
-/// Controls how [`render_tree`] handles non-empty residuals during cross-vendor rendering.
+/// Controls how [`render_tree_with_codec`] handles non-empty residuals during cross-vendor rendering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderMode {
@@ -206,28 +206,6 @@ pub trait PlatformCodec: Send + Sync {
     fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError>;
 }
 
-/// Looks up the built-in [`PlatformCodec`] for `platform`.
-///
-/// Exhaustively registered for all 14 [`Platform`] variants.
-pub const fn codec_for_platform(platform: Platform) -> Option<&'static dyn PlatformCodec> {
-    match platform {
-        Platform::AristaEos => Some(&crate::platforms::ARISTA_EOS_CODEC),
-        Platform::ArubaAoscx => Some(&crate::platforms::ARUBA_AOSCX_CODEC),
-        Platform::CiscoIos => Some(&crate::platforms::CISCO_IOS_CODEC),
-        Platform::CiscoNxos => Some(&crate::platforms::CISCO_NXOS_CODEC),
-        Platform::CiscoXr => Some(&crate::platforms::CISCO_XR_CODEC),
-        Platform::FortinetFortios => Some(&crate::platforms::FORTINET_FORTIOS_CODEC),
-        Platform::Generic => Some(&crate::platforms::GENERIC_CODEC),
-        Platform::HpComware5 => Some(&crate::platforms::HP_COMWARE5_CODEC),
-        Platform::HpProcurve => Some(&crate::platforms::HP_PROCURVE_CODEC),
-        Platform::HuaweiVrp => Some(&crate::platforms::HUAWEI_VRP_CODEC),
-        Platform::JuniperJunos => Some(&crate::platforms::JUNIPER_JUNOS_CODEC),
-        Platform::NokiaSrl => Some(&crate::platforms::NOKIA_SRL_CODEC),
-        Platform::RuckusFastiron => Some(&crate::platforms::RUCKUS_FASTIRON_CODEC),
-        Platform::Vyos => Some(&crate::platforms::VYOS_CODEC),
-    }
-}
-
 /// Lowers `tree` using an explicit [`PlatformCodec`], returning a
 /// [`NeutralDeviceConfig`] pairing the typed model with all unconsumed residuals.
 ///
@@ -243,19 +221,6 @@ pub fn lower_tree_with_codec(
     let model = codec.lower(&canonical, &mut consumed)?;
     let residual = ResidualConfig::from_unconsumed(&canonical, &consumed)?;
     Ok(NeutralDeviceConfig { model, residual })
-}
-
-/// Lowers `tree` into a [`NeutralDeviceConfig`] using the built-in codec for
-/// `tree.driver.platform`.
-///
-/// # Errors
-///
-/// Returns [`LowerError::UnsupportedPlatform`] if no codec is registered for
-/// `tree.driver.platform`, or propagates errors from [`lower_tree_with_codec`].
-pub fn lower_tree(tree: &Tree) -> Result<NeutralDeviceConfig, LowerError> {
-    let codec = codec_for_platform(tree.driver.platform)
-        .ok_or(LowerError::UnsupportedPlatform(tree.driver.platform))?;
-    lower_tree_with_codec(tree, codec)
 }
 
 /// Renders `config` using an explicit [`PlatformCodec`] and [`RenderMode`].
@@ -319,21 +284,6 @@ pub fn render_tree_with_codec(
             })
         }
     }
-}
-
-/// Renders `config` to `target` using the built-in codec for `target`.
-///
-/// # Errors
-///
-/// Returns [`RenderError::UnsupportedPlatform`] if no codec is registered for
-/// `target`, or propagates errors from [`render_tree_with_codec`].
-pub fn render_tree(
-    config: &NeutralDeviceConfig,
-    target: Platform,
-    mode: RenderMode,
-) -> Result<RenderOutput, RenderError> {
-    let codec = codec_for_platform(target).ok_or(RenderError::UnsupportedPlatform(target))?;
-    render_tree_with_codec(config, codec, mode)
 }
 
 /// Merges `residual` into `dest`, coalescing matching parent stanza headers

@@ -1,0 +1,74 @@
+//! Built-in bidirectional vendor configuration codecs for `hier_config`.
+//!
+//! Translates between vendor-specific [`hier_config_core::Tree`] instances and
+//! the vendor-neutral [`hier_config_ir::NeutralDeviceConfig`] schema across all
+//! 14 supported [`hier_config_core::Platform`] variants.
+
+#![forbid(unsafe_code)]
+
+pub mod platforms;
+
+use hier_config_core::{Platform, Tree};
+use hier_config_ir::{
+    LowerError, NeutralDeviceConfig, PlatformCodec, RenderError, RenderMode, RenderOutput,
+    lower_tree_with_codec, render_tree_with_codec,
+};
+
+pub use platforms::{
+    ARISTA_EOS_CODEC, ARUBA_AOSCX_CODEC, AristaEosCodec, ArubaAoscxCodec, CISCO_IOS_CODEC,
+    CISCO_NXOS_CODEC, CISCO_XR_CODEC, CiscoIosCodec, CiscoNxosCodec, CiscoXrCodec,
+    FORTINET_FORTIOS_CODEC, FortinetFortiosCodec, GENERIC_CODEC, GenericCodec, HP_COMWARE5_CODEC,
+    HP_PROCURVE_CODEC, HUAWEI_VRP_CODEC, HpComware5Codec, HpProcurveCodec, HuaweiVrpCodec,
+    JUNIPER_JUNOS_CODEC, JuniperJunosCodec, NOKIA_SRL_CODEC, NokiaSrlCodec, RUCKUS_FASTIRON_CODEC,
+    RuckusFastironCodec, VYOS_CODEC, VyosCodec,
+};
+
+/// Looks up the built-in [`PlatformCodec`] for `platform`.
+///
+/// Exhaustively registered for all 14 [`Platform`] variants.
+pub const fn codec_for_platform(platform: Platform) -> Option<&'static dyn PlatformCodec> {
+    match platform {
+        Platform::AristaEos => Some(&ARISTA_EOS_CODEC),
+        Platform::ArubaAoscx => Some(&ARUBA_AOSCX_CODEC),
+        Platform::CiscoIos => Some(&CISCO_IOS_CODEC),
+        Platform::CiscoNxos => Some(&CISCO_NXOS_CODEC),
+        Platform::CiscoXr => Some(&CISCO_XR_CODEC),
+        Platform::FortinetFortios => Some(&FORTINET_FORTIOS_CODEC),
+        Platform::Generic => Some(&GENERIC_CODEC),
+        Platform::HpComware5 => Some(&HP_COMWARE5_CODEC),
+        Platform::HpProcurve => Some(&HP_PROCURVE_CODEC),
+        Platform::HuaweiVrp => Some(&HUAWEI_VRP_CODEC),
+        Platform::JuniperJunos => Some(&JUNIPER_JUNOS_CODEC),
+        Platform::NokiaSrl => Some(&NOKIA_SRL_CODEC),
+        Platform::RuckusFastiron => Some(&RUCKUS_FASTIRON_CODEC),
+        Platform::Vyos => Some(&VYOS_CODEC),
+    }
+}
+
+/// Lowers `tree` into a [`NeutralDeviceConfig`] using the built-in codec for
+/// `tree.driver.platform`.
+///
+/// # Errors
+///
+/// Returns [`LowerError::UnsupportedPlatform`] if no codec is registered for
+/// `tree.driver.platform`, or propagates errors from [`lower_tree_with_codec`].
+pub fn lower_tree(tree: &Tree) -> Result<NeutralDeviceConfig, LowerError> {
+    let codec = codec_for_platform(tree.driver.platform)
+        .ok_or(LowerError::UnsupportedPlatform(tree.driver.platform))?;
+    lower_tree_with_codec(tree, codec)
+}
+
+/// Renders `config` to `target` using the built-in codec for `target`.
+///
+/// # Errors
+///
+/// Returns [`RenderError::UnsupportedPlatform`] if no codec is registered for
+/// `target`, or propagates errors from [`render_tree_with_codec`].
+pub fn render_tree(
+    config: &NeutralDeviceConfig,
+    target: Platform,
+    mode: RenderMode,
+) -> Result<RenderOutput, RenderError> {
+    let codec = codec_for_platform(target).ok_or(RenderError::UnsupportedPlatform(target))?;
+    render_tree_with_codec(config, codec, mode)
+}

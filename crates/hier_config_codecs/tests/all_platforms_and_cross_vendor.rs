@@ -2,13 +2,13 @@
 //! cross-vendor translation matrix (`IOS <-> EOS <-> Junos`), and `ConfigView`
 //! differential parity for Cisco NX-OS and Cisco IOS-XR.
 
+use hier_config_codecs::platforms::cisco_nxos::canonicalize_nxos_interface_name;
+use hier_config_codecs::platforms::cisco_xr::canonicalize_xr_interface_name;
+use hier_config_codecs::{codec_for_platform, lower_tree, render_tree};
 use hier_config_core::{Platform, Tree, config_view};
-use hier_config_ir::platforms::cisco_nxos::canonicalize_nxos_interface_name;
-use hier_config_ir::platforms::cisco_xr::canonicalize_xr_interface_name;
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpPrefix, IpProtocol, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig,
-    RenderError, RenderMode, StaticRoute, StaticRouteNextHop, SwitchportMode, codec_for_platform,
-    lower_tree, render_tree,
+    RenderError, RenderMode, StaticRoute, StaticRouteNextHop, SwitchportMode,
 };
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;

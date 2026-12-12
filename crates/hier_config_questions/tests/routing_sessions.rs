@@ -1,9 +1,10 @@
 //! Integration tests for [`BgpSessionCompatibilityQuestion`],
 //! [`OspfSessionCompatibilityQuestion`], and dynamic [`RoutesQuestion`] output.
 
+use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{Dataplane, RouteProtocol};
-use hier_config_ir::{NeutralDeviceConfig, lower_tree};
+use hier_config_ir::NeutralDeviceConfig;
 use hier_config_questions::{
     BgpSessionCompatibilityQuestion, BgpSessionStatus, OspfSessionCompatibilityQuestion,
     OspfSessionStatus, RoutesQuestion,

@@ -104,7 +104,7 @@ impl PyNetworkSnapshot {
         let shared = Arc::clone(&base.tree);
         let device = py.detach(move || {
             let tree = shared.tree.read_py()?;
-            hier_config_ir::lower_tree(&tree).map_err(lower_err_to_py)
+            hier_config_codecs::lower_tree(&tree).map_err(lower_err_to_py)
         })?;
         let mut guard = self.inner.write_py()?;
         let updated = std::mem::take(&mut *guard).with_device(name, device);

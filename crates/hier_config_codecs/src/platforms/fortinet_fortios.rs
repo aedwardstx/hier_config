@@ -4,14 +4,14 @@
 //! (`edit "<name>"` with IPv4, description, admin status, MTU, VDOM/VRF), and
 //! `config router static` / `config router static6`.
 
-use crate::codec::{LowerError, PlatformCodec, RenderError};
-use crate::primitives::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
-use crate::residual::ConsumedNodes;
-use crate::schema::{
+use hier_config_core::{NodeId, Platform, Tree};
+use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
+use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
+use hier_config_ir::residual::ConsumedNodes;
+use hier_config_ir::schema::{
     DEFAULT_VRF, NeutralConfig, NeutralInterface, StaticRoute, StaticRouteNextHop, StructureId,
     StructureKind, StructureRef,
 };
-use hier_config_core::{NodeId, Platform, Tree};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 

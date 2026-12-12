@@ -5,16 +5,18 @@
 //! `Bundle-Ether` membership, `router static` (global and per-VRF IPv4/IPv6),
 //! and `ipv4 access-list` / `ipv6 access-list` definitions.
 
-use crate::codec::{LowerError, PlatformCodec, RenderError};
 use crate::platforms::arista_eos::canonicalize_port_token;
-use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
-use crate::residual::ConsumedNodes;
-use crate::schema::{
+use hier_config_core::{NodeId, Platform, Tree};
+use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
+use hier_config_ir::primitives::{
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
+};
+use hier_config_ir::residual::ConsumedNodes;
+use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     NeutralInterface, NeutralVrf, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
     StructureRef,
 };
-use hier_config_core::{NodeId, Platform, Tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

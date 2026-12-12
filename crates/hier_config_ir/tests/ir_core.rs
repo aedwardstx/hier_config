@@ -8,8 +8,8 @@ use hier_config_ir::{
     NeutralVrf, PlatformCodec, PortRange, PortRangeError, PrefixError, PrefixList, PrefixListEntry,
     REDACTION_PLACEHOLDER, RenderError, RenderMode, ResidualConfig, RoutePolicy, RoutePolicyAction,
     RoutePolicyStatement, SecretValue, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    StructureRef, SwitchportMode, TcpFlags, lower_tree, lower_tree_with_codec, redact_secret_line,
-    render_tree, render_tree_with_codec, serialize_with_secrets,
+    StructureRef, SwitchportMode, TcpFlags, lower_tree_with_codec, redact_secret_line,
+    render_tree_with_codec, serialize_with_secrets,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -604,20 +604,20 @@ fn sample_full_neutral_config() -> NeutralConfig {
 }
 
 #[test]
-fn neutral_config_full_schema_json_roundtrip_and_unregistered_entrypoints() {
+fn neutral_config_full_schema_json_roundtrip_and_mock_codec_entrypoints() {
     let envelope = NeutralDeviceConfig::from_model(sample_full_neutral_config());
     let revealed = envelope.to_json(true).expect("serialize envelope");
     let decoded: NeutralDeviceConfig = serde_json::from_str(&revealed).expect("deserialize");
     assert_eq!(decoded, envelope);
 
-    let tree = Tree::from_str(Platform::Generic, "hostname generic-1\n").expect("parse generic");
-    let lowered = lower_tree(&tree).expect("generic codec must be registered");
-    assert_eq!(lowered.model.hostname.as_deref(), Some("generic-1"));
+    let tree = Tree::from_str(Platform::CiscoIos, "hostname ios-1\n").expect("parse ios");
+    let lowered = lower_tree_with_codec(&tree, &MockIosCodec).expect("lower with mock codec");
+    assert_eq!(lowered.model.hostname.as_deref(), Some("ios-1"));
     assert!(lowered.residual.is_empty());
 
-    let rendered = render_tree(&envelope, Platform::Generic, RenderMode::Strict)
-        .expect("residual-free render to Generic must succeed");
-    assert_eq!(rendered.tree.driver.platform, Platform::Generic);
+    let rendered = render_tree_with_codec(&envelope, &MockIosCodec, RenderMode::Strict)
+        .expect("residual-free render with mock codec must succeed");
+    assert_eq!(rendered.tree.driver.platform, Platform::CiscoIos);
     assert!(rendered.dropped_residual.is_none());
 }
 

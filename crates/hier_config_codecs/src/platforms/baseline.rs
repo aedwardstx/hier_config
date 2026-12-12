@@ -9,13 +9,13 @@
 //! - [`GenericCodec`] (`Platform::Generic`)
 //!
 //! Each codec lowers and emits hostname plus core interface attributes while
-//! preserving all vendor-specific commands losslessly in [`crate::ResidualConfig`].
+//! preserving all vendor-specific commands losslessly in [`hier_config_ir::ResidualConfig`].
 
-use crate::codec::{LowerError, PlatformCodec, RenderError};
-use crate::primitives::{Ipv4Prefix, Ipv6Prefix};
-use crate::residual::ConsumedNodes;
-use crate::schema::{NeutralConfig, NeutralInterface, StructureId, StructureKind};
 use hier_config_core::{NodeId, Platform, Tree};
+use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
+use hier_config_ir::primitives::{Ipv4Prefix, Ipv6Prefix};
+use hier_config_ir::residual::ConsumedNodes;
+use hier_config_ir::schema::{NeutralConfig, NeutralInterface, StructureId, StructureKind};
 use std::net::Ipv4Addr;
 
 // ---------------------------------------------------------------------------

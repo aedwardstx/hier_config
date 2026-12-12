@@ -1,9 +1,10 @@
 //! Integration tests for [`IsisEdgesQuestion`],
 //! [`IsisSessionCompatibilityQuestion`], and IS-IS [`RoutesQuestion`] filtering.
 
+use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{Dataplane, RouteProtocol};
-use hier_config_ir::{NeutralDeviceConfig, lower_tree};
+use hier_config_ir::NeutralDeviceConfig;
 use hier_config_questions::{
     IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus, RoutesQuestion,
 };

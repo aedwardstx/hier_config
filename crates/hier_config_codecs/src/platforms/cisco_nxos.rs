@@ -4,16 +4,18 @@
 //! interfaces, IPv4/IPv6 addresses, dot1q access/trunk settings, LAG membership,
 //! IPv4/IPv6 ACLs, and global/VRF static routes.
 
-use crate::codec::{LowerError, PlatformCodec, RenderError};
 use crate::platforms::arista_eos::canonicalize_port_token;
-use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
-use crate::residual::ConsumedNodes;
-use crate::schema::{
+use hier_config_core::{NodeId, Platform, Tree};
+use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
+use hier_config_ir::primitives::{
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
+};
+use hier_config_ir::residual::ConsumedNodes;
+use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     NeutralInterface, NeutralVlan, NeutralVrf, StaticRoute, StaticRouteNextHop, StructureId,
     StructureKind, StructureRef, SwitchportMode,
 };
-use hier_config_core::{NodeId, Platform, Tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

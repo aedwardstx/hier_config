@@ -1,10 +1,11 @@
 //! Unit and lossless round-trip tests for IS-IS IR modeling and Tier-1
 //! vendor codecs (`CISCO_IOS`, `ARISTA_EOS`, `JUNIPER_JUNOS`).
 
+use hier_config_codecs::{codec_for_platform, lower_tree, render_tree};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
     DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,
-    IsisProcess, REDACTION_PLACEHOLDER, RenderMode, codec_for_platform, lower_tree, render_tree,
+    IsisProcess, REDACTION_PLACEHOLDER, RenderMode,
 };
 
 fn assert_lossless_roundtrip(platform: Platform, raw: &str) -> hier_config_ir::NeutralDeviceConfig {

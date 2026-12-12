@@ -6,13 +6,14 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, config_from_text};
 use hier_config_dataplane::{
     Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
     PortRange as HsPortRange, RouteProtocol, StartLocation, TcpFlags, TcpFlagsMatch,
 };
 use hier_config_ir::{
-    AclAction, IpPrefix as IrIpPrefix, Ipv4Prefix as IrIpv4Prefix, StructureKind, lower_tree,
+    AclAction, IpPrefix as IrIpPrefix, Ipv4Prefix as IrIpv4Prefix, StructureKind,
 };
 use hier_config_questions::{
     AnswerTable, AnswerValue, Assertion, BidirectionalTracerouteQuestion,

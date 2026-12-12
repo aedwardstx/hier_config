@@ -5,14 +5,15 @@
 //! - `proptest` algebraic round-trip laws
 //! - Differential parity against `hier_config_core::config_view`
 
+use hier_config_codecs::platforms::cisco_ios::{canonicalize_interface_name, canonicalize_l4_port};
+use hier_config_codecs::{CISCO_IOS_CODEC, codec_for_platform, lower_tree, render_tree};
 use hier_config_core::{InterfaceDot1qMode, Platform, Tree, config_view};
-use hier_config_ir::platforms::cisco_ios::{canonicalize_interface_name, canonicalize_l4_port};
 use hier_config_ir::{
-    AclAction, AclLine, CISCO_IOS_CODEC, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol,
-    Ipv4Prefix, Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, NeutralVlan, NeutralVrf, PlatformCodec, PortRange, REDACTION_PLACEHOLDER,
-    RenderError, RenderMode, SecretValue, StaticRoute, StaticRouteNextHop, StructureId,
-    StructureKind, SwitchportMode, TcpFlags, codec_for_platform, lower_tree, render_tree,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
+    Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
+    NeutralVlan, NeutralVrf, PlatformCodec, PortRange, REDACTION_PLACEHOLDER, RenderError,
+    RenderMode, SecretValue, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
+    SwitchportMode, TcpFlags,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;

@@ -5,15 +5,15 @@
 //! `set protocols static route` / `route6` (global and per-VRF), and
 //! `set firewall name` / `ipv6-name` rules.
 
-use crate::codec::{LowerError, PlatformCodec, RenderError};
-use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange};
-use crate::residual::ConsumedNodes;
-use crate::schema::{
+use hier_config_core::{NodeId, Platform, Tree};
+use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
+use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange};
+use hier_config_ir::residual::ConsumedNodes;
+use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     NeutralInterface, NeutralVrf, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
     StructureRef,
 };
-use hier_config_core::{NodeId, Platform, Tree};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::IpAddr;

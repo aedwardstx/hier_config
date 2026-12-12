@@ -11,7 +11,6 @@
 
 pub mod codec;
 pub mod isis;
-pub mod platforms;
 pub mod primitives;
 pub mod residual;
 pub mod routing;
@@ -20,13 +19,12 @@ pub mod secret;
 
 pub use codec::{
     LowerError, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec, RenderError, RenderMode, RenderOutput,
-    codec_for_platform, lower_tree, lower_tree_with_codec, render_tree, render_tree_with_codec,
+    lower_tree_with_codec, render_tree_with_codec,
 };
 pub use isis::{
     DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,
     IsisProcess,
 };
-pub use platforms::{CISCO_IOS_CODEC, CiscoIosCodec};
 pub use primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, PortRangeError, PrefixError, TcpFlags,
 };

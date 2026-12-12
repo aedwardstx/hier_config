@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/hier_config_core",
     "crates/hier_config_ir",
+    "crates/hier_config_codecs",
     "crates/hier_config_topology",
     "crates/hier_config_dataplane",
     "crates/hier_config_questions",
@@ -113,6 +114,7 @@ redundant_feature_names = "deny"
 [workspace.dependencies]
 hier_config_core = { path = "crates/hier_config_core" }
 hier_config_ir = { path = "crates/hier_config_ir" }
+hier_config_codecs = { path = "crates/hier_config_codecs" }
 hier_config_topology = { path = "crates/hier_config_topology" }
 hier_config_dataplane = { path = "crates/hier_config_dataplane" }
 hier_config_questions = { path = "crates/hier_config_questions" }

@@ -81,7 +81,7 @@ impl PyNeutralConfig {
         let shared = Arc::clone(&base.tree);
         let device = py.detach(move || {
             let tree = shared.tree.read_py()?;
-            hier_config_ir::lower_tree(&tree).map_err(lower_err_to_py)
+            hier_config_codecs::lower_tree(&tree).map_err(lower_err_to_py)
         })?;
         Ok(Self {
             inner: Arc::new(device),
@@ -110,7 +110,7 @@ impl PyNeutralConfig {
         };
         let inner = Arc::clone(&self.inner);
         let output = py.detach(move || {
-            hier_config_ir::render_tree(&inner, target, mode).map_err(render_err_to_py)
+            hier_config_codecs::render_tree(&inner, target, mode).map_err(render_err_to_py)
         })?;
         let driver_obj = PyHConfig::get_default_driver(py, target)?;
         create_py_hconfig(py, output.tree, target, driver_obj)
@@ -133,7 +133,7 @@ impl PyNeutralConfig {
         let target = parse_platform_arg(platform)?;
         let inner = Arc::clone(&self.inner);
         let output = py.detach(move || {
-            hier_config_ir::render_tree(&inner, target, RenderMode::AuditDropResidual)
+            hier_config_codecs::render_tree(&inner, target, RenderMode::AuditDropResidual)
                 .map_err(render_err_to_py)
         })?;
         let target_driver = PyHConfig::get_default_driver(py, target)?;

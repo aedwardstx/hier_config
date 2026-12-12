@@ -1,15 +1,16 @@
 //! Round-trip, cross-vendor, and `ConfigView` parity tests for
 //! [`AristaEosCodec`] and [`JuniperJunosCodec`].
 
-use hier_config_core::view::InterfaceDot1qMode;
-use hier_config_core::{Platform, Tree, config_view};
-use hier_config_ir::platforms::arista_eos::{
+use hier_config_codecs::platforms::arista_eos::{
     canonicalize_eos_interface_name, canonicalize_port_token,
 };
+use hier_config_codecs::{codec_for_platform, lower_tree, render_tree};
+use hier_config_core::view::InterfaceDot1qMode;
+use hier_config_core::{Platform, Tree, config_view};
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpPrefix, IpProtocol, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig,
     PortRange, REDACTION_PLACEHOLDER, RenderError, RenderMode, StaticRoute, StaticRouteNextHop,
-    StructureId, StructureKind, SwitchportMode, codec_for_platform, lower_tree, render_tree,
+    StructureId, StructureKind, SwitchportMode,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;

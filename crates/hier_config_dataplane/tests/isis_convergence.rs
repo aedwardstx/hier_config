@@ -5,12 +5,13 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
     Dataplane, Flow, FlowDisposition, ISIS_ADMIN_DISTANCE, RouteProtocol, StartLocation, TcpFlags,
     TracerouteEngine,
 };
-use hier_config_ir::{DEFAULT_VRF, IpPrefix, IsisLevel, NeutralDeviceConfig, lower_tree};
+use hier_config_ir::{DEFAULT_VRF, IpPrefix, IsisLevel, NeutralDeviceConfig};
 use hier_config_topology::{Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface};
 
 fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {

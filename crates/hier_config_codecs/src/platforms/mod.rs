@@ -1,4 +1,4 @@
-//! Built-in platform-specific bidirectional [`crate::PlatformCodec`] implementations.
+//! Built-in platform-specific bidirectional [`hier_config_ir::PlatformCodec`] implementations.
 
 pub mod arista_eos;
 pub mod baseline;

@@ -127,6 +127,7 @@ jobs:
         cargo llvm-cov --locked
         --package hier_config_core
         --package hier_config_ir
+        --package hier_config_codecs
         --package hier_config_topology
         --package hier_config_dataplane
         --package hier_config_questions

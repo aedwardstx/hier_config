@@ -650,8 +650,9 @@ impl PyWorkflowRemediation {
             let (future_tree, _) =
                 hier_config_core::remediation::future_with_report(&r_tree, &delta_tree, false)
                     .map_err(to_py_err)?;
-            let ref_device = hier_config_ir::lower_tree(&r_tree).map_err(lower_err_to_py)?;
-            let cand_device = hier_config_ir::lower_tree(&future_tree).map_err(lower_err_to_py)?;
+            let ref_device = hier_config_codecs::lower_tree(&r_tree).map_err(lower_err_to_py)?;
+            let cand_device =
+                hier_config_codecs::lower_tree(&future_tree).map_err(lower_err_to_py)?;
             let ref_snap = base_snapshot
                 .clone()
                 .with_device(device_key.clone(), ref_device);

@@ -5,13 +5,14 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
+use hier_config_codecs::{codec_for_platform, lower_tree, render_tree};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
     AclAction, AsPathAccessList, AsPathAccessListEntry, CommunityList, CommunityListEntry,
     IpPrefix, PrefixList, PrefixListEntry, REDACTION_PLACEHOLDER, RenderMode, RoutePolicy,
-    RoutePolicyAction, RoutePolicyContext, RoutePolicyStatement, codec_for_platform,
-    evaluate_route_policy, format_as_path, format_ospf_area_dotted, lower_tree,
-    matches_as_path_regex, parse_ospf_area, prefix_list_matches, render_tree,
+    RoutePolicyAction, RoutePolicyContext, RoutePolicyStatement, evaluate_route_policy,
+    format_as_path, format_ospf_area_dotted, matches_as_path_regex, parse_ospf_area,
+    prefix_list_matches,
 };
 
 fn assert_lossless_roundtrip(platform: Platform, raw: &str) -> hier_config_ir::NeutralDeviceConfig {

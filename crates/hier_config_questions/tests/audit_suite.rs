@@ -3,9 +3,10 @@
 
 use std::net::Ipv4Addr;
 
+use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{Dataplane, FlowDisposition, PortRange};
-use hier_config_ir::{IpPrefix, Ipv4Prefix, NeutralDeviceConfig, lower_tree};
+use hier_config_ir::{IpPrefix, Ipv4Prefix, IsisLevel, NeutralDeviceConfig};
 use hier_config_questions::{
     AdjacencyProtocol, EndpointSelector, HeaderConstraint, NetworkAuditSuite,
 };
@@ -662,4 +663,195 @@ fn endpoint_selectors_and_error_edge_cases() {
             .expect("f")
             .passed
     );
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_isis_audit_snapshot() -> NetworkSnapshot {
+    // Topology:
+    //   r1 (Arista EOS, Area 49.0001, L1/L2):
+    //     - Eth1 (198.51.100.1/30) -> r2 (Eth1, Area 49.0001, L1/L2): established L1/L2
+    //     - Eth2 (198.51.100.5/30, L1-only) -> r3 (Eth1, Area 49.0001, L1-only): established L1
+    //     - Eth3 (198.51.100.9/30, L2-only) -> r4 (Eth1, Area 49.0002, L2-only): established L2
+    //     - Eth4 (198.51.100.13/30, L1-only) -> r5 (Eth1, Area 49.0002, L1-only): AREA_MISMATCH
+    //     - Eth5 (198.51.100.17/30, L1-only) -> r6 (Eth1, Area 49.0001, L2-only): LEVEL_MISMATCH
+    //     - Eth6 (198.51.100.21/30, passive) -> r7 (Eth1, Area 49.0001, L1/L2): PASSIVE
+    //   r2 and r7 have no link/IS-IS adjacency -> missing
+    let r1 = "\
+hostname r1
+interface Ethernet1
+ no switchport
+ ip address 198.51.100.1/30
+ isis enable CORE
+interface Ethernet2
+ no switchport
+ ip address 198.51.100.5/30
+ isis enable CORE
+ isis circuit-type level-1
+interface Ethernet3
+ no switchport
+ ip address 198.51.100.9/30
+ isis enable CORE
+ isis circuit-type level-2
+interface Ethernet4
+ no switchport
+ ip address 198.51.100.13/30
+ isis enable CORE
+ isis circuit-type level-1
+interface Ethernet5
+ no switchport
+ ip address 198.51.100.17/30
+ isis enable CORE
+ isis circuit-type level-1
+interface Ethernet6
+ no switchport
+ ip address 198.51.100.21/30
+ isis enable CORE
+ isis passive
+router isis CORE
+ net 49.0001.0000.0000.0001.00
+ is-type level-1-2
+";
+
+    let r2 = "\
+hostname r2
+interface Ethernet1
+ no switchport
+ ip address 198.51.100.2/30
+ isis enable CORE
+router isis CORE
+ net 49.0001.0000.0000.0002.00
+ is-type level-1-2
+";
+
+    let r3 = "\
+hostname r3
+interface Ethernet1
+ no switchport
+ ip address 198.51.100.6/30
+ isis enable CORE
+ isis circuit-type level-1
+router isis CORE
+ net 49.0001.0000.0000.0003.00
+ is-type level-1
+";
+
+    let r4 = "\
+hostname r4
+interface Ethernet1
+ no switchport
+ ip address 198.51.100.10/30
+ isis enable CORE
+ isis circuit-type level-2
+router isis CORE
+ net 49.0002.0000.0000.0004.00
+ is-type level-2
+";
+
+    let r5 = "\
+hostname r5
+interface Ethernet1
+ no switchport
+ ip address 198.51.100.14/30
+ isis enable CORE
+ isis circuit-type level-1
+router isis CORE
+ net 49.0002.0000.0000.0005.00
+ is-type level-1
+";
+
+    let r6 = "\
+hostname r6
+interface Ethernet1
+ no switchport
+ ip address 198.51.100.18/30
+ isis enable CORE
+ isis circuit-type level-2
+router isis CORE
+ net 49.0001.0000.0000.0006.00
+ is-type level-2
+";
+
+    let r7 = "\
+hostname r7
+interface Ethernet1
+ no switchport
+ ip address 198.51.100.22/30
+ isis enable CORE
+router isis CORE
+ net 49.0001.0000.0000.0007.00
+ is-type level-1-2
+";
+
+    NetworkSnapshot::new()
+        .with_device("r1", parse_device(Platform::AristaEos, r1))
+        .with_device("r2", parse_device(Platform::AristaEos, r2))
+        .with_device("r3", parse_device(Platform::AristaEos, r3))
+        .with_device("r4", parse_device(Platform::AristaEos, r4))
+        .with_device("r5", parse_device(Platform::AristaEos, r5))
+        .with_device("r6", parse_device(Platform::AristaEos, r6))
+        .with_device("r7", parse_device(Platform::AristaEos, r7))
+}
+
+#[test]
+fn isis_adjacency_and_no_protocol_adjacency_assertions() {
+    let snap = build_isis_audit_snapshot();
+    let dp = Dataplane::from_snapshot(&snap);
+
+    assert_eq!(AdjacencyProtocol::Isis.to_string(), "isis");
+
+    let report = NetworkAuditSuite::new()
+        // Established IS-IS adjacencies (L1/L2, L1, L2, any level)
+        .assert_isis_adjacency("isis_r1_r2_l12", "r1", "r2", Some(IsisLevel::Level1_2))
+        .assert_isis_adjacency("isis_r1_r2_any", "r1", "r2", None)
+        .assert_isis_adjacency("isis_r1_r3_l1", "r1", "r3", Some(IsisLevel::Level1))
+        .assert_isis_adjacency("isis_r1_r4_l2", "r1", "r4", Some(IsisLevel::Level2))
+        // Wrong expected level on established adjacency
+        .assert_isis_adjacency(
+            "isis_r1_r3_wrong_level",
+            "r1",
+            "r3",
+            Some(IsisLevel::Level2),
+        )
+        // Mismatched / passive / missing adjacencies
+        .assert_isis_adjacency("isis_area_mismatch_r1_r5", "r1", "r5", None)
+        .assert_isis_adjacency("isis_level_mismatch_r1_r6", "r1", "r6", None)
+        .assert_isis_adjacency("isis_passive_r1_r7", "r1", "r7", None)
+        .assert_isis_adjacency("isis_missing_r2_r7", "r2", "r7", None)
+        // NoProtocolAdjacency for IS-IS
+        .assert_no_protocol_adjacency("no_isis_r1_r5", AdjacencyProtocol::Isis, "r1", "r5")
+        .assert_no_protocol_adjacency("no_isis_r2_r7", AdjacencyProtocol::Isis, "r2", "r7")
+        .assert_no_protocol_adjacency("unexpected_isis_r1_r2", AdjacencyProtocol::Isis, "r1", "r2")
+        .evaluate(&snap, &dp);
+
+    for name in [
+        "isis_r1_r2_l12",
+        "isis_r1_r2_any",
+        "isis_r1_r3_l1",
+        "isis_r1_r4_l2",
+        "no_isis_r1_r5",
+        "no_isis_r2_r7",
+    ] {
+        assert!(
+            report.finding(name).expect(name).passed,
+            "expected {name} to pass: {:?}",
+            report.finding(name)
+        );
+    }
+
+    for (name, expected_substr) in [
+        ("isis_r1_r3_wrong_level", "expected level 'level_2'"),
+        ("isis_area_mismatch_r1_r5", "AREA_MISMATCH"),
+        ("isis_level_mismatch_r1_r6", "LEVEL_MISMATCH"),
+        ("isis_passive_r1_r7", "PASSIVE"),
+        ("isis_missing_r2_r7", "no IS-IS adjacency"),
+        ("unexpected_isis_r1_r2", "unexpected isis adjacency"),
+    ] {
+        let finding = report.finding(name).expect(name);
+        assert!(!finding.passed, "expected {name} to fail");
+        assert!(
+            finding.summary.contains(expected_substr),
+            "expected {name} summary '{}' to contain '{expected_substr}'",
+            finding.summary
+        );
+    }
 }
