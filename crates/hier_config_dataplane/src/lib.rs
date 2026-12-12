@@ -26,6 +26,7 @@ pub mod bdd;
 pub mod control_plane;
 pub mod evpn;
 pub mod fib;
+pub mod firewall;
 pub mod header_space;
 pub mod isis;
 pub mod load_balancer;
@@ -49,6 +50,11 @@ pub use control_plane::{
 };
 pub use evpn::{EvpnRib, EvpnTables};
 pub use fib::{FibAction, VrfFib, compile_device_fibs, compile_host_fibs};
+pub use firewall::{
+    CompiledZonePolicy, FirewallSessionEntry, FirewallSessionTable, ZonePolicyDecision,
+    build_return_flow, compile_zone_policy_to_bdds, evaluate_zone_transition,
+    interface_security_zone, zone_rule_matches_flow,
+};
 pub use header_space::{
     Flow, HeaderError, HeaderSpace, IpPrefix, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
     TcpFlagsMatch,
@@ -86,8 +92,8 @@ pub use symbolic::{
     DifferentialReachabilityResult, DispositionDiff, ReachabilityResult, SymbolicReachabilityEngine,
 };
 pub use traceroute::{
-    FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation, Trace, TraceHop, TraceHopStep,
-    TracerouteEngine,
+    BidirectionalTraceResult, FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation, Trace, TraceHop,
+    TraceHopStep, TracerouteEngine,
 };
 pub use vrf_leak::has_vrf_leaking;
 

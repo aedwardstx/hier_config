@@ -125,6 +125,7 @@ impl PlatformCodec for JuniperJunosCodec {
         emit_junos_stp(&mut tree, model)?;
         emit_ipv4_filters(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_filters(&mut tree, &model.ipv6_acls)?;
+        crate::firewall_codecs::emit_junos_srx_firewall(&mut tree, model)?;
 
         Ok(tree)
     }
@@ -161,6 +162,8 @@ struct JunosLowerState {
     bgp_dynamic_ranges: Vec<BgpDynamicPeerRange>,
     /// Whether BGP multipath multiple-as (`multipath_relax`) is enabled.
     bgp_multipath_relax: bool,
+    /// Accumulated Junos SRX security zone/policy state.
+    firewall: crate::firewall_codecs::JunosFirewallLowerState,
 }
 
 #[derive(Default)]
@@ -402,6 +405,9 @@ fn lower_set_tokens(
             term_name,
             rest @ ..,
         ] => lower_firewall_tokens(family, filter_name, term_name, rest, node_id, state),
+        ["security", rest @ ..] => {
+            crate::firewall_codecs::lower_junos_security_tokens(rest, model, &mut state.firewall)
+        }
         _ => false,
     }
 }
@@ -991,6 +997,7 @@ fn finalize_junos_state(
         consumed,
     );
     finalize_isis(state.isis, model);
+    crate::firewall_codecs::finalize_junos_firewall(state.firewall, model);
 }
 
 fn finalize_pending_iface_vlans(

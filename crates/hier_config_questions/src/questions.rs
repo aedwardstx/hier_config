@@ -518,7 +518,9 @@ impl BidirectionalTracerouteQuestion {
     pub fn execute_bidirectional(&self, dataplane: &Dataplane) -> Vec<BidirectionalTrace> {
         let engine = TracerouteEngine::new(dataplane)
             .with_max_hops(self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS));
-        let forward_traces = engine.trace(&self.start_location, self.flow);
+        let mut sessions = hier_config_dataplane::FirewallSessionTable::new();
+        let forward_traces =
+            engine.trace_with_sessions(&self.start_location, self.flow, &mut sessions);
         let mut results = Vec::with_capacity(forward_traces.len());
 
         for fwd in forward_traces {
@@ -528,7 +530,9 @@ impl BidirectionalTracerouteQuestion {
                 let rev_flow = build_reverse_flow(self.flow);
                 let rev_start =
                     StartLocation::node_vrf(last_hop.node.clone(), last_hop.vrf.clone());
-                let rev_traces = engine.trace(&rev_start, rev_flow);
+                let mut rev_sessions = sessions.clone();
+                let rev_traces =
+                    engine.trace_with_sessions(&rev_start, rev_flow, &mut rev_sessions);
                 results.push(BidirectionalTrace {
                     forward_flow: self.flow,
                     forward_trace: fwd,

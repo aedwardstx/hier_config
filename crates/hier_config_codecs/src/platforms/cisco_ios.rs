@@ -194,6 +194,7 @@ impl PlatformCodec for CiscoIosCodec {
             canonicalize_interface_name,
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
+        crate::firewall_codecs::lower_ios_zbfw(canonical_tree, &mut model, consumed);
 
         model.structure_references.sort_by(|a, b| {
             a.context
@@ -229,6 +230,7 @@ impl PlatformCodec for CiscoIosCodec {
         emit_track_objects(&mut tree, model)?;
         emit_static_routes(&mut tree, model)?;
         emit_policy_fwd(&mut tree, model)?;
+        crate::firewall_codecs::emit_ios_zbfw(&mut tree, model)?;
 
         Ok(tree)
     }
@@ -1855,6 +1857,12 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         }
 
         emit_interface_l2_and_acl(tree, iface_id, iface, is_subinterface)?;
+        crate::firewall_codecs::emit_ios_interface_zone_member(
+            tree,
+            iface_id,
+            &canonical_name,
+            model,
+        )?;
 
         for ospf in &model.ospf_processes {
             if let Some(&area) = ospf.interface_areas.get(&canonical_name) {

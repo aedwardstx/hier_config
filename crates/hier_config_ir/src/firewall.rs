@@ -1,0 +1,326 @@
+//! Vendor-neutral Security Zone, Zone Policy Rule, and Stateful Firewall Session
+//! configuration primitives.
+
+use crate::primitives::{IpPrefix, IpProtocol, PortRange};
+use crate::schema::AclAction;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_permit() -> AclAction {
+    AclAction::Permit
+}
+
+/// Named security zone grouping one or more interfaces with a shared trust boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityZone {
+    /// Canonical security zone name (e.g. `trust`, `untrust`, `dmz`).
+    pub name: String,
+    /// Canonical member interface names belonging to this zone.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub interfaces: BTreeSet<String>,
+    /// Default action for traffic whose ingress and egress interfaces belong to this same zone.
+    #[serde(default = "default_permit")]
+    pub intra_zone_action: AclAction,
+}
+
+impl SecurityZone {
+    /// Creates a new [`SecurityZone`] with default intra-zone [`AclAction::Permit`].
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            interfaces: BTreeSet::new(),
+            intra_zone_action: AclAction::Permit,
+        }
+    }
+
+    /// Adds a member interface name to this zone.
+    #[must_use]
+    pub fn with_interface(mut self, interface: impl Into<String>) -> Self {
+        self.interfaces.insert(interface.into());
+        self
+    }
+
+    /// Sets the intra-zone default action.
+    #[must_use]
+    pub const fn with_intra_zone_action(mut self, action: AclAction) -> Self {
+        self.intra_zone_action = action;
+        self
+    }
+}
+
+/// Ordered zone-to-zone firewall policy rule.
+///
+/// Empty selector collections (`src_zones`, `dst_zones`, `src_prefixes`, `dst_prefixes`,
+/// `ip_protocols`, `dst_ports`, `applications`) act as wildcards matching any value
+/// for that dimension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZonePolicyRule {
+    /// Policy rule identifier or name.
+    pub name: String,
+    /// Source security zones matched by this rule (empty or `"any"` matches any source zone).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub src_zones: BTreeSet<String>,
+    /// Destination security zones matched by this rule (empty or `"any"` matches any destination zone).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dst_zones: BTreeSet<String>,
+    /// Source IP prefixes matched by this rule (empty matches any source IP).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub src_prefixes: Vec<IpPrefix>,
+    /// Destination IP prefixes matched by this rule (empty matches any destination IP).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dst_prefixes: Vec<IpPrefix>,
+    /// IP protocols matched by this rule (empty matches any protocol).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ip_protocols: Vec<IpProtocol>,
+    /// Destination L4 port ranges matched by this rule (empty matches any destination port).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dst_ports: Vec<PortRange>,
+    /// Named vendor service/application selectors (e.g. `HTTPS`, `junos-ssh`, `ALL`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub applications: BTreeSet<String>,
+    /// Permit or deny decision when this rule matches.
+    pub action: AclAction,
+    /// Whether a forward permit creates a stateful firewall session entry.
+    #[serde(default = "default_true")]
+    pub stateful: bool,
+    /// Whether matches on this rule are logged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log: bool,
+}
+
+impl ZonePolicyRule {
+    /// Creates a new stateful [`ZonePolicyRule`] with the given name and action.
+    pub fn new(name: impl Into<String>, action: AclAction) -> Self {
+        Self {
+            name: name.into(),
+            src_zones: BTreeSet::new(),
+            dst_zones: BTreeSet::new(),
+            src_prefixes: Vec::new(),
+            dst_prefixes: Vec::new(),
+            ip_protocols: Vec::new(),
+            dst_ports: Vec::new(),
+            applications: BTreeSet::new(),
+            action,
+            stateful: true,
+            log: false,
+        }
+    }
+
+    /// Adds a source zone selector.
+    #[must_use]
+    pub fn with_src_zone(mut self, zone: impl Into<String>) -> Self {
+        self.src_zones.insert(zone.into());
+        self
+    }
+
+    /// Adds a destination zone selector.
+    #[must_use]
+    pub fn with_dst_zone(mut self, zone: impl Into<String>) -> Self {
+        self.dst_zones.insert(zone.into());
+        self
+    }
+
+    /// Adds a source IP prefix selector.
+    #[must_use]
+    pub fn with_src_prefix(mut self, prefix: IpPrefix) -> Self {
+        self.src_prefixes.push(prefix);
+        self
+    }
+
+    /// Adds a destination IP prefix selector.
+    #[must_use]
+    pub fn with_dst_prefix(mut self, prefix: IpPrefix) -> Self {
+        self.dst_prefixes.push(prefix);
+        self
+    }
+
+    /// Adds an IP protocol selector.
+    #[must_use]
+    pub fn with_ip_protocol(mut self, protocol: IpProtocol) -> Self {
+        self.ip_protocols.push(protocol);
+        self
+    }
+
+    /// Adds a destination port range selector.
+    #[must_use]
+    pub fn with_dst_port(mut self, port: PortRange) -> Self {
+        self.dst_ports.push(port);
+        self
+    }
+
+    /// Adds a named application/service selector.
+    #[must_use]
+    pub fn with_application(mut self, app: impl Into<String>) -> Self {
+        self.applications.insert(app.into());
+        self
+    }
+
+    /// Sets whether this rule installs stateful return-flow sessions on permit.
+    #[must_use]
+    pub const fn with_stateful(mut self, stateful: bool) -> Self {
+        self.stateful = stateful;
+        self
+    }
+
+    /// Sets whether rule matches are logged.
+    #[must_use]
+    pub const fn with_log(mut self, log: bool) -> Self {
+        self.log = log;
+        self
+    }
+
+    /// Returns `true` if this rule applies to traffic transitioning from `src_zone` to `dst_zone`.
+    pub fn matches_zones(&self, src_zone: &str, dst_zone: &str) -> bool {
+        let src_ok = self.src_zones.is_empty()
+            || self
+                .src_zones
+                .iter()
+                .any(|z| z == src_zone || z.eq_ignore_ascii_case("any"));
+        let dst_ok = self.dst_zones.is_empty()
+            || self
+                .dst_zones
+                .iter()
+                .any(|z| z == dst_zone || z.eq_ignore_ascii_case("any"));
+        src_ok && dst_ok
+    }
+}
+
+/// Device-level stateful firewall session tracking configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FirewallSessionConfig {
+    /// Whether stateful firewall session creation is enabled on this device.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Whether established sessions automatically permit matching return flows.
+    #[serde(default = "default_true")]
+    pub match_return_flows: bool,
+}
+
+impl Default for FirewallSessionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            match_return_flows: true,
+        }
+    }
+}
+
+impl FirewallSessionConfig {
+    /// Returns `true` when this configuration matches [`Self::default`].
+    pub const fn is_default(&self) -> bool {
+        self.enabled && self.match_return_flows
+    }
+}
+
+/// Resolves a well-known vendor service/application name (`FortiOS`, Junos SRX, Cisco IOS)
+/// into its `(IpProtocol, Option<PortRange>)` matcher.
+///
+/// Wildcard tokens (`ALL`, `any`) return `Some((IpProtocol::Any, None))`.
+/// Unknown application names return `None`.
+pub fn resolve_firewall_application(app: &str) -> Option<(IpProtocol, Option<PortRange>)> {
+    let norm = app.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "all" | "any" | "ip" => Some((IpProtocol::Any, None)),
+        "tcp" => Some((IpProtocol::Tcp, None)),
+        "udp" => Some((IpProtocol::Udp, None)),
+        "icmp" | "ping" | "all_icmp" | "junos-icmp-all" | "junos-ping" => {
+            Some((IpProtocol::Icmp, None))
+        }
+        "icmpv6" | "all_icmp6" | "junos-icmp6-all" => Some((IpProtocol::Icmpv6, None)),
+        "http" | "www" | "junos-http" => Some((IpProtocol::Tcp, Some(PortRange::single(80)))),
+        "https" | "junos-https" => Some((IpProtocol::Tcp, Some(PortRange::single(443)))),
+        "ssh" | "junos-ssh" => Some((IpProtocol::Tcp, Some(PortRange::single(22)))),
+        "telnet" | "junos-telnet" => Some((IpProtocol::Tcp, Some(PortRange::single(23)))),
+        "smtp" | "junos-smtp" => Some((IpProtocol::Tcp, Some(PortRange::single(25)))),
+        "dns" | "junos-dns-udp" => Some((IpProtocol::Udp, Some(PortRange::single(53)))),
+        "junos-dns-tcp" => Some((IpProtocol::Tcp, Some(PortRange::single(53)))),
+        "ntp" | "junos-ntp" => Some((IpProtocol::Udp, Some(PortRange::single(123)))),
+        "snmp" | "junos-snmp" => Some((IpProtocol::Udp, Some(PortRange::single(161)))),
+        "bgp" | "junos-bgp" => Some((IpProtocol::Tcp, Some(PortRange::single(179)))),
+        "syslog" | "junos-syslog" => Some((IpProtocol::Udp, Some(PortRange::single(514)))),
+        "ftp" | "junos-ftp" => Some((IpProtocol::Tcp, Some(PortRange::single(21)))),
+        "rdp" | "junos-rdp" => Some((IpProtocol::Tcp, Some(PortRange::single(3389)))),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::Ipv4Prefix;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn zone_and_policy_builders_and_serde_roundtrip() {
+        let zone = SecurityZone::new("trust")
+            .with_interface("GigabitEthernet0/0")
+            .with_intra_zone_action(AclAction::Permit);
+        assert_eq!(zone.name, "trust");
+        assert!(zone.interfaces.contains("GigabitEthernet0/0"));
+        assert_eq!(zone.intra_zone_action, AclAction::Permit);
+
+        let pfx = IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24).expect("prefix"));
+        let dst = IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24).expect("dst"));
+        let rule = ZonePolicyRule::new("allow-web", AclAction::Permit)
+            .with_src_zone("trust")
+            .with_dst_zone("untrust")
+            .with_src_prefix(pfx)
+            .with_dst_prefix(dst)
+            .with_ip_protocol(IpProtocol::Tcp)
+            .with_dst_port(PortRange::single(443))
+            .with_application("HTTPS")
+            .with_stateful(true)
+            .with_log(true);
+
+        assert!(rule.matches_zones("trust", "untrust"));
+        assert!(!rule.matches_zones("untrust", "trust"));
+
+        let json = serde_json::to_string(&rule).expect("serialize");
+        let back: ZonePolicyRule = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, rule);
+
+        let cfg = FirewallSessionConfig::default();
+        assert!(cfg.is_default());
+        assert!(cfg.enabled);
+        assert!(cfg.match_return_flows);
+    }
+
+    #[test]
+    fn resolve_well_known_applications() {
+        for (name, expected_proto, expected_port) in [
+            ("ALL", IpProtocol::Any, None),
+            ("tcp", IpProtocol::Tcp, None),
+            ("udp", IpProtocol::Udp, None),
+            ("PING", IpProtocol::Icmp, None),
+            ("junos-icmp6-all", IpProtocol::Icmpv6, None),
+            ("HTTP", IpProtocol::Tcp, Some(PortRange::single(80))),
+            ("HTTPS", IpProtocol::Tcp, Some(PortRange::single(443))),
+            ("junos-ssh", IpProtocol::Tcp, Some(PortRange::single(22))),
+            ("telnet", IpProtocol::Tcp, Some(PortRange::single(23))),
+            ("smtp", IpProtocol::Tcp, Some(PortRange::single(25))),
+            ("DNS", IpProtocol::Udp, Some(PortRange::single(53))),
+            (
+                "junos-dns-tcp",
+                IpProtocol::Tcp,
+                Some(PortRange::single(53)),
+            ),
+            ("ntp", IpProtocol::Udp, Some(PortRange::single(123))),
+            ("snmp", IpProtocol::Udp, Some(PortRange::single(161))),
+            ("bgp", IpProtocol::Tcp, Some(PortRange::single(179))),
+            ("syslog", IpProtocol::Udp, Some(PortRange::single(514))),
+            ("ftp", IpProtocol::Tcp, Some(PortRange::single(21))),
+            ("rdp", IpProtocol::Tcp, Some(PortRange::single(3389))),
+        ] {
+            assert_eq!(
+                resolve_firewall_application(name),
+                Some((expected_proto, expected_port)),
+                "mismatch for application {name}"
+            );
+        }
+        assert_eq!(resolve_firewall_application("custom-unknown-app"), None);
+    }
+}

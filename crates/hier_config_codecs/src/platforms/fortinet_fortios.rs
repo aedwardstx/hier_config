@@ -54,6 +54,16 @@ impl PlatformCodec for FortinetFortiosCodec {
                 "config router static6" => {
                     canonicalize_router_static(tree, child_id, &mut out, new_parent, true)?;
                 }
+                "config system zone" => {
+                    crate::firewall_codecs::canonicalize_fortios_system_zone(
+                        tree, child_id, &mut out, new_parent,
+                    )?;
+                }
+                "config firewall policy" => {
+                    crate::firewall_codecs::canonicalize_fortios_firewall_policy(
+                        tree, child_id, &mut out, new_parent,
+                    )?;
+                }
                 _ => {
                     copy_children_strip_delimiters(tree, child_id, &mut out, new_parent)?;
                 }
@@ -95,6 +105,8 @@ impl PlatformCodec for FortinetFortiosCodec {
             }
         }
 
+        crate::firewall_codecs::lower_fortios_firewall(canonical_tree, &mut model, consumed);
+
         model.structure_references.sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
         });
@@ -117,6 +129,7 @@ impl PlatformCodec for FortinetFortiosCodec {
 
         emit_interfaces(&mut tree, &model.interfaces)?;
         emit_static_routes(&mut tree, &model.static_routes)?;
+        crate::firewall_codecs::emit_fortios_firewall(&mut tree, model)?;
 
         Ok(tree)
     }

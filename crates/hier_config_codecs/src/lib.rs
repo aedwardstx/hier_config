@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod evpn_topo_codecs;
+pub mod firewall_codecs;
 pub mod lb_codecs;
 pub mod ospf_vrf_codecs;
 pub mod platforms;

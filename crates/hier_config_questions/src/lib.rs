@@ -9,6 +9,7 @@ pub mod assertions;
 pub mod audit;
 pub mod batfish_questions;
 pub mod evpn;
+pub mod firewall;
 pub mod isis;
 pub mod load_balancer;
 pub mod nfv_sdwan;
@@ -34,6 +35,7 @@ pub use evpn::{
     EvpnRibQuestion, IpsecEdgesQuestion, MlagPropertiesQuestion, VrrpHsrpPropertiesQuestion,
     VxlanEdgesQuestion, VxlanVniPropertiesQuestion,
 };
+pub use firewall::{ZonePoliciesQuestion, assert_stateful_bidirectional_reachability};
 pub use isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
 pub use load_balancer::{VirtualServersQuestion, assert_vip_reaches_backends};
 pub use nfv_sdwan::{NfvChainsQuestion, SdWanPathsQuestion, assert_traffic_traverses_nfv};

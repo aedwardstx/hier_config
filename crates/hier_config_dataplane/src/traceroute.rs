@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::Dataplane;
 use crate::acl::{FilterResult, test_filter, test_ipv6_filter};
 use crate::fib::FibAction;
+use crate::firewall::{FirewallSessionTable, build_return_flow, evaluate_zone_transition};
 use crate::header_space::Flow;
 use crate::load_balancer::{ConcreteLbDecision, eval_concrete_lb};
 use crate::nat_pbr::{
@@ -130,6 +131,29 @@ pub enum TraceHopStep {
         vrf: String,
         /// Chosen FIB action for this branch.
         action: FibAction,
+    },
+    /// Packet was permitted by a security-zone policy or active stateful session.
+    PermittedByZonePolicy {
+        /// Ingress security zone name.
+        src_zone: String,
+        /// Egress security zone name.
+        dst_zone: String,
+        /// Matching policy rule name, if any (`None` for implicit intra-zone permit).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_name: Option<String>,
+        /// `true` if permitted via an existing stateful return-flow session.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        matched_session: bool,
+    },
+    /// Packet was denied by a security-zone policy (explicit rule or implicit zone deny).
+    DeniedByZonePolicy {
+        /// Ingress security zone name.
+        src_zone: String,
+        /// Egress security zone name.
+        dst_zone: String,
+        /// Matching deny rule name, if any (`None` for implicit zone deny).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_name: Option<String>,
     },
     /// Packet was permitted by an egress ACL.
     PermittedByEgressAcl {
@@ -251,6 +275,22 @@ pub struct Trace {
     pub hops: Vec<TraceHop>,
 }
 
+/// Paired forward and stateful return-flow traces returned by
+/// [`TracerouteEngine::trace_bidirectional`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BidirectionalTraceResult {
+    /// Forward packet header.
+    pub forward_flow: Flow,
+    /// Forward trace path.
+    pub forward_trace: Trace,
+    /// Reverse packet header, if the forward trace succeeded.
+    pub reverse_flow: Option<Flow>,
+    /// Reverse trace branches evaluated with stateful sessions installed by the forward trace.
+    pub reverse_traces: Vec<Trace>,
+    /// Stateful firewall sessions installed during forward traversal.
+    pub sessions: FirewallSessionTable,
+}
+
 type VisitKey = (String, String, Option<String>);
 
 /// Concrete hop-by-hop packet traceroute simulator over a [`Dataplane`].
@@ -278,6 +318,63 @@ impl<'a> TracerouteEngine<'a> {
 
     /// Traces `flow` starting at `start`, returning all deterministic ECMP [`Trace`] branches.
     pub fn trace(&self, start: &StartLocation, flow: Flow) -> Vec<Trace> {
+        self.trace_internal(start, flow, None)
+    }
+
+    /// Traces `flow` starting at `start` while recording new stateful firewall sessions
+    /// and matching return flows against `sessions`.
+    pub fn trace_with_sessions(
+        &self,
+        start: &StartLocation,
+        flow: Flow,
+        sessions: &mut FirewallSessionTable,
+    ) -> Vec<Trace> {
+        self.trace_internal(start, flow, Some(sessions))
+    }
+
+    /// Traces `flow` in the forward direction, captures stateful firewall sessions created
+    /// along the forward path, and automatically traces the return flow so stateful return
+    /// traffic succeeds even without an explicit reverse zone policy.
+    pub fn trace_bidirectional(
+        &self,
+        start: &StartLocation,
+        flow: Flow,
+    ) -> Vec<BidirectionalTraceResult> {
+        let mut sessions = FirewallSessionTable::new();
+        let forward_traces = self.trace_with_sessions(start, flow, &mut sessions);
+        let mut out = Vec::with_capacity(forward_traces.len());
+
+        for fwd in forward_traces {
+            if let Some(rev_start) = reverse_start_for_trace(&fwd) {
+                let rev_flow = build_return_flow(flow);
+                let mut rev_sessions = sessions.clone();
+                let rev_traces = self.trace_with_sessions(&rev_start, rev_flow, &mut rev_sessions);
+                out.push(BidirectionalTraceResult {
+                    forward_flow: flow,
+                    forward_trace: fwd,
+                    reverse_flow: Some(rev_flow),
+                    reverse_traces: rev_traces,
+                    sessions: rev_sessions,
+                });
+            } else {
+                out.push(BidirectionalTraceResult {
+                    forward_flow: flow,
+                    forward_trace: fwd,
+                    reverse_flow: None,
+                    reverse_traces: Vec::new(),
+                    sessions: sessions.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    fn trace_internal(
+        &self,
+        start: &StartLocation,
+        flow: Flow,
+        sessions: Option<&mut FirewallSessionTable>,
+    ) -> Vec<Trace> {
         if flow.src_ip.is_ipv6() != flow.dst_ip.is_ipv6() {
             return vec![Trace {
                 disposition: FlowDisposition::InsufficientInfo,
@@ -304,6 +401,7 @@ impl<'a> TracerouteEngine<'a> {
             &mut visited,
             &mut hops,
             &mut results,
+            sessions,
         );
         results
     }
@@ -338,7 +436,7 @@ impl<'a> TracerouteEngine<'a> {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn visit_hop(
         &self,
         node: &str,
@@ -349,6 +447,7 @@ impl<'a> TracerouteEngine<'a> {
         visited: &mut BTreeSet<VisitKey>,
         hops: &mut Vec<TraceHop>,
         results: &mut Vec<Trace>,
+        mut sessions: Option<&mut FirewallSessionTable>,
     ) {
         let key: VisitKey = (
             node.to_string(),
@@ -414,7 +513,17 @@ impl<'a> TracerouteEngine<'a> {
             && let Some(pbr_action) = eval_concrete_pbr(self.dataplane, node, vrf, iface, flow)
         {
             self.execute_pbr_action(
-                node, vrf, pbr_action, flow, depth, &steps, visited, hops, results,
+                node,
+                vrf,
+                ingress_iface,
+                pbr_action,
+                flow,
+                depth,
+                &steps,
+                visited,
+                hops,
+                results,
+                sessions.as_deref_mut(),
             );
             visited.remove(&key);
             return;
@@ -424,18 +533,31 @@ impl<'a> TracerouteEngine<'a> {
             self.execute_lb_decision(
                 node,
                 vrf,
+                ingress_iface,
                 lb_decision,
                 depth,
                 &steps,
                 visited,
                 hops,
                 results,
+                sessions.as_deref_mut(),
             );
             visited.remove(&key);
             return;
         }
 
-        self.route_via_fib(node, vrf, flow, depth, &steps, visited, hops, results);
+        self.route_via_fib(
+            node,
+            vrf,
+            ingress_iface,
+            flow,
+            depth,
+            &steps,
+            visited,
+            hops,
+            results,
+            sessions,
+        );
         visited.remove(&key);
     }
 
@@ -444,12 +566,14 @@ impl<'a> TracerouteEngine<'a> {
         &self,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         flow: Flow,
         depth: usize,
         steps: &[TraceHopStep],
         visited: &mut BTreeSet<VisitKey>,
         hops: &mut Vec<TraceHop>,
         results: &mut Vec<Trace>,
+        mut sessions: Option<&mut FirewallSessionTable>,
     ) {
         let actions = self
             .dataplane
@@ -474,7 +598,17 @@ impl<'a> TracerouteEngine<'a> {
 
         for action in actions {
             self.execute_fib_action(
-                node, vrf, action, flow, depth, steps, visited, hops, results,
+                node,
+                vrf,
+                ingress_iface,
+                action,
+                flow,
+                depth,
+                steps,
+                visited,
+                hops,
+                results,
+                sessions.as_deref_mut(),
             );
         }
     }
@@ -484,12 +618,14 @@ impl<'a> TracerouteEngine<'a> {
         &self,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         decision: ConcreteLbDecision,
         depth: usize,
         base_steps: &[TraceHopStep],
         visited: &mut BTreeSet<VisitKey>,
         hops: &mut Vec<TraceHop>,
         results: &mut Vec<Trace>,
+        mut sessions: Option<&mut FirewallSessionTable>,
     ) {
         match decision {
             ConcreteLbDecision::DeniedBySourceAcl {
@@ -525,6 +661,7 @@ impl<'a> TracerouteEngine<'a> {
                         self.execute_fib_action(
                             node,
                             vrf,
+                            ingress_iface,
                             action,
                             branch.rewritten_flow,
                             depth,
@@ -532,6 +669,7 @@ impl<'a> TracerouteEngine<'a> {
                             visited,
                             hops,
                             results,
+                            sessions.as_deref_mut(),
                         );
                     } else {
                         steps.push(TraceHopStep::NoRoute {
@@ -549,6 +687,7 @@ impl<'a> TracerouteEngine<'a> {
         &self,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         pbr_action: ResolvedPbrAction,
         flow: Flow,
         depth: usize,
@@ -556,12 +695,14 @@ impl<'a> TracerouteEngine<'a> {
         visited: &mut BTreeSet<VisitKey>,
         hops: &mut Vec<TraceHop>,
         results: &mut Vec<Trace>,
+        mut sessions: Option<&mut FirewallSessionTable>,
     ) {
         match pbr_action {
             ResolvedPbrAction::Drop => {
                 self.execute_fib_action(
                     node,
                     vrf,
+                    ingress_iface,
                     &FibAction::DropNullRoute,
                     flow,
                     depth,
@@ -569,12 +710,14 @@ impl<'a> TracerouteEngine<'a> {
                     visited,
                     hops,
                     results,
+                    sessions.as_deref_mut(),
                 );
             }
             ResolvedPbrAction::NextVrf(next_vrf) => {
                 self.execute_fib_action(
                     node,
                     vrf,
+                    ingress_iface,
                     &FibAction::NextVrf(next_vrf),
                     flow,
                     depth,
@@ -582,12 +725,23 @@ impl<'a> TracerouteEngine<'a> {
                     visited,
                     hops,
                     results,
+                    sessions.as_deref_mut(),
                 );
             }
             ResolvedPbrAction::Forward(pbr_actions) => {
                 for action in &pbr_actions {
                     self.execute_fib_action(
-                        node, vrf, action, flow, depth, steps, visited, hops, results,
+                        node,
+                        vrf,
+                        ingress_iface,
+                        action,
+                        flow,
+                        depth,
+                        steps,
+                        visited,
+                        hops,
+                        results,
+                        sessions.as_deref_mut(),
                     );
                 }
             }
@@ -599,6 +753,7 @@ impl<'a> TracerouteEngine<'a> {
         &self,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         action: &FibAction,
         flow: Flow,
         depth: usize,
@@ -606,6 +761,7 @@ impl<'a> TracerouteEngine<'a> {
         visited: &mut BTreeSet<VisitKey>,
         hops: &mut Vec<TraceHop>,
         results: &mut Vec<Trace>,
+        mut sessions: Option<&mut FirewallSessionTable>,
     ) {
         let mut steps = base_steps.to_vec();
         steps.push(TraceHopStep::Routed {
@@ -641,12 +797,23 @@ impl<'a> TracerouteEngine<'a> {
                     visited,
                     hops,
                     results,
+                    sessions.as_deref_mut(),
                 );
                 hops.pop();
             }
             FibAction::DeliverToSubnet { iface } => {
                 self.handle_deliver_to_subnet(
-                    node, vrf, iface, flow, depth, steps, visited, hops, results,
+                    node,
+                    vrf,
+                    ingress_iface,
+                    iface,
+                    flow,
+                    depth,
+                    steps,
+                    visited,
+                    hops,
+                    results,
+                    sessions.as_deref_mut(),
                 );
             }
             FibAction::Forward {
@@ -656,6 +823,7 @@ impl<'a> TracerouteEngine<'a> {
                 self.handle_forward(
                     node,
                     vrf,
+                    ingress_iface,
                     egress_iface,
                     *arp_ip,
                     flow,
@@ -664,6 +832,7 @@ impl<'a> TracerouteEngine<'a> {
                     visited,
                     hops,
                     results,
+                    sessions,
                 );
             }
         }
@@ -674,6 +843,7 @@ impl<'a> TracerouteEngine<'a> {
         &self,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         iface: &str,
         flow: Flow,
         depth: usize,
@@ -681,7 +851,19 @@ impl<'a> TracerouteEngine<'a> {
         visited: &mut BTreeSet<VisitKey>,
         hops: &mut Vec<TraceHop>,
         results: &mut Vec<Trace>,
+        mut sessions: Option<&mut FirewallSessionTable>,
     ) {
+        if !self.check_zone_policy(
+            node,
+            ingress_iface,
+            iface,
+            flow,
+            sessions.as_deref_mut(),
+            &mut steps,
+        ) {
+            push_terminal(results, hops, node, vrf, steps, FlowDisposition::DeniedOut);
+            return;
+        }
         let flow = self.apply_nat_step(
             node,
             vrf,
@@ -731,14 +913,16 @@ impl<'a> TracerouteEngine<'a> {
             visited,
             hops,
             results,
+            sessions,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn handle_forward(
         &self,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         egress_iface: &str,
         arp_ip: Option<IpAddr>,
         flow: Flow,
@@ -747,7 +931,19 @@ impl<'a> TracerouteEngine<'a> {
         visited: &mut BTreeSet<VisitKey>,
         hops: &mut Vec<TraceHop>,
         results: &mut Vec<Trace>,
+        mut sessions: Option<&mut FirewallSessionTable>,
     ) {
+        if !self.check_zone_policy(
+            node,
+            ingress_iface,
+            egress_iface,
+            flow,
+            sessions.as_deref_mut(),
+            &mut steps,
+        ) {
+            push_terminal(results, hops, node, vrf, steps, FlowDisposition::DeniedOut);
+            return;
+        }
         let flow = self.apply_nat_step(
             node,
             vrf,
@@ -803,6 +999,7 @@ impl<'a> TracerouteEngine<'a> {
                 visited,
                 hops,
                 results,
+                sessions.as_deref_mut(),
             );
             return;
         }
@@ -840,6 +1037,7 @@ impl<'a> TracerouteEngine<'a> {
             visited,
             hops,
             results,
+            sessions,
         );
     }
 
@@ -856,6 +1054,7 @@ impl<'a> TracerouteEngine<'a> {
         visited: &mut BTreeSet<VisitKey>,
         hops: &mut Vec<TraceHop>,
         results: &mut Vec<Trace>,
+        mut sessions: Option<&mut FirewallSessionTable>,
     ) {
         for peer in peers {
             let mut steps = base_steps.to_vec();
@@ -897,12 +1096,52 @@ impl<'a> TracerouteEngine<'a> {
                 visited,
                 hops,
                 results,
+                sessions.as_deref_mut(),
             );
             if pushed_nfv_hops > 0 {
                 hops.truncate(hops.len() - pushed_nfv_hops);
             }
             hops.pop();
         }
+    }
+
+    fn check_zone_policy(
+        &self,
+        node: &str,
+        ingress_iface: Option<&str>,
+        egress_iface: &str,
+        flow: Flow,
+        sessions: Option<&mut FirewallSessionTable>,
+        steps: &mut Vec<TraceHopStep>,
+    ) -> bool {
+        let Some(device) = self.dataplane.snapshot().device(node) else {
+            return true;
+        };
+        let Some(decision) = evaluate_zone_transition(
+            node,
+            &device.model,
+            ingress_iface,
+            egress_iface,
+            flow,
+            sessions,
+        ) else {
+            return true;
+        };
+        if decision.action == AclAction::Deny {
+            steps.push(TraceHopStep::DeniedByZonePolicy {
+                src_zone: decision.src_zone,
+                dst_zone: decision.dst_zone,
+                rule_name: decision.rule_name,
+            });
+            return false;
+        }
+        steps.push(TraceHopStep::PermittedByZonePolicy {
+            src_zone: decision.src_zone,
+            dst_zone: decision.dst_zone,
+            rule_name: decision.rule_name,
+            matched_session: decision.matched_session,
+        });
+        true
     }
 
     fn check_egress_acl(
@@ -1016,6 +1255,27 @@ impl<'a> TracerouteEngine<'a> {
             };
         }
         None
+    }
+}
+
+fn reverse_start_for_trace(trace: &Trace) -> Option<StartLocation> {
+    let last_hop = trace.hops.last()?;
+    match trace.disposition {
+        FlowDisposition::Accepted => Some(StartLocation::node_vrf(
+            last_hop.node.clone(),
+            last_hop.vrf.clone(),
+        )),
+        FlowDisposition::DeliveredToSubnet | FlowDisposition::ExitsNetwork => {
+            last_hop.steps.iter().rev().find_map(|step| match step {
+                TraceHopStep::DeliveredToSubnet { egress_iface }
+                | TraceHopStep::ExitsNetwork { egress_iface } => Some(StartLocation::interface(
+                    last_hop.node.clone(),
+                    egress_iface.clone(),
+                )),
+                _ => None,
+            })
+        }
+        _ => None,
     }
 }
 

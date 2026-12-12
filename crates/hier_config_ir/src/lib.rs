@@ -11,6 +11,7 @@
 
 pub mod codec;
 pub mod evpn;
+pub mod firewall;
 pub mod isis;
 pub mod load_balancer;
 pub mod nfv_sdwan;
@@ -30,6 +31,9 @@ pub use codec::{
 pub use evpn::{
     DEFAULT_FHRP_PRIORITY, DEFAULT_VXLAN_UDP_PORT, EvpnType2Route, EvpnType3Route, EvpnType5Route,
     FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
+};
+pub use firewall::{
+    FirewallSessionConfig, SecurityZone, ZonePolicyRule, resolve_firewall_application,
 };
 pub use isis::{
     DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,

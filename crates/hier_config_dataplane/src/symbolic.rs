@@ -18,6 +18,7 @@ use crate::Dataplane;
 use crate::acl::{CompiledAcl, compile_acl_to_bdds, compile_ipv6_acl_to_bdds};
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::fib::FibAction;
+use crate::firewall::{CompiledZonePolicy, compile_zone_policy_to_bdds, interface_security_zone};
 use crate::header_space::{
     Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
 };
@@ -31,6 +32,13 @@ use crate::traceroute::{FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation};
 
 type VisitKey = (String, String, Option<String>);
 type AclCacheKey = (String, String, bool, bool);
+type ZoneCacheKey = (String, String, String);
+
+#[derive(Default)]
+struct SymbolicCaches {
+    acls: FxHashMap<AclCacheKey, CompiledAcl>,
+    zones: FxHashMap<ZoneCacheKey, CompiledZonePolicy>,
+}
 
 /// Symbolic reachability result partitioning the queried header space by [`FlowDisposition`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -192,7 +200,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return Ok(result);
         };
 
-        let mut acl_cache: FxHashMap<AclCacheKey, CompiledAcl> = FxHashMap::default();
+        let mut caches = SymbolicCaches::default();
         let mut visited = BTreeSet::new();
         self.propagate(
             arena,
@@ -202,7 +210,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             header_constraint,
             0,
             &mut visited,
-            &mut acl_cache,
+            &mut caches,
             &mut result,
         )?;
         Ok(result)
@@ -307,7 +315,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         flows: BddId,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
         if flows.is_false() {
@@ -325,7 +333,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
 
         let after_ingress = if let Some(iface) = ingress_iface {
             let (permitted, denied) =
-                self.apply_interface_acl(arena, node, iface, true, flows, acl_cache)?;
+                self.apply_interface_acl(arena, node, iface, true, flows, &mut caches.acls)?;
             result.record(arena, FlowDisposition::DeniedIn, denied)?;
             permitted
         } else {
@@ -358,7 +366,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     depth,
                     &key,
                     visited,
-                    acl_cache,
+                    caches,
                     &mut sub_result,
                 )?;
                 pullback_nat_result(arena, &m, &sub_result, result)?;
@@ -372,7 +380,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 depth,
                 &key,
                 visited,
-                acl_cache,
+                caches,
                 result,
             );
         }
@@ -386,12 +394,12 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             depth,
             &key,
             visited,
-            acl_cache,
+            caches,
             result,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn route_after_dnat(
         &self,
         arena: &mut BddArena,
@@ -402,7 +410,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         depth: usize,
         key: &VisitKey,
         visited: &mut BTreeSet<VisitKey>,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
         if flows.is_false() {
@@ -431,7 +439,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                             pbr_flows,
                             depth + 1,
                             visited,
-                            acl_cache,
+                            caches,
                             result,
                         )?;
                     }
@@ -439,14 +447,32 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                         for action in &actions {
                             if !v4_pbr.is_false() {
                                 self.execute_symbolic_action(
-                                    arena, node, vrf, action, v4_pbr, false, depth, visited,
-                                    acl_cache, result,
+                                    arena,
+                                    node,
+                                    vrf,
+                                    ingress_iface,
+                                    action,
+                                    v4_pbr,
+                                    false,
+                                    depth,
+                                    visited,
+                                    caches,
+                                    result,
                                 )?;
                             }
                             if !v6_pbr.is_false() {
                                 self.execute_symbolic_action(
-                                    arena, node, vrf, action, v6_pbr, true, depth, visited,
-                                    acl_cache, result,
+                                    arena,
+                                    node,
+                                    vrf,
+                                    ingress_iface,
+                                    action,
+                                    v6_pbr,
+                                    true,
+                                    depth,
+                                    visited,
+                                    caches,
+                                    result,
                                 )?;
                             }
                         }
@@ -464,7 +490,15 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         }
 
         let after_lb = self.apply_symbolic_lb(
-            arena, node, vrf, fib_flows, depth, visited, acl_cache, result,
+            arena,
+            node,
+            vrf,
+            ingress_iface,
+            fib_flows,
+            depth,
+            visited,
+            caches,
+            result,
         )?;
         if after_lb.is_false() {
             visited.remove(key);
@@ -484,12 +518,30 @@ impl<'a> SymbolicReachabilityEngine<'a> {
 
         if !v4_flows.is_false() {
             self.route_ipv4_fib(
-                arena, node, vrf, fib, v4_flows, depth, visited, acl_cache, result,
+                arena,
+                node,
+                vrf,
+                ingress_iface,
+                fib,
+                v4_flows,
+                depth,
+                visited,
+                caches,
+                result,
             )?;
         }
         if !v6_flows.is_false() {
             self.route_ipv6_fib(
-                arena, node, vrf, fib, v6_flows, depth, visited, acl_cache, result,
+                arena,
+                node,
+                vrf,
+                ingress_iface,
+                fib,
+                v6_flows,
+                depth,
+                visited,
+                caches,
+                result,
             )?;
         }
 
@@ -503,10 +555,11 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         arena: &mut BddArena,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         flows: BddId,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<BddId, BddLimitError> {
         let lb_part = partition_symbolic_lb(arena, self.dataplane, node, vrf, flows)?;
@@ -522,12 +575,13 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 arena,
                 node,
                 vrf,
+                ingress_iface,
                 action,
                 branch.transformed,
                 branch.member_ip.is_ipv6(),
                 depth,
                 visited,
-                acl_cache,
+                caches,
                 &mut sub_result,
             )?;
             for (&disp, &post_bdd) in sub_result.dispositions() {
@@ -544,11 +598,12 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         arena: &mut BddArena,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         fib: &crate::fib::VrfFib,
         mut remaining: BddId,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
         for (prefix, actions) in fib.ipv4_entries_most_specific_first() {
@@ -566,7 +621,17 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             remaining = arena.diff(remaining, prefix_bdd)?;
             for action in actions {
                 self.execute_symbolic_action(
-                    arena, node, vrf, action, matched, false, depth, visited, acl_cache, result,
+                    arena,
+                    node,
+                    vrf,
+                    ingress_iface,
+                    action,
+                    matched,
+                    false,
+                    depth,
+                    visited,
+                    caches,
+                    result,
                 )?;
             }
         }
@@ -579,11 +644,12 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         arena: &mut BddArena,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         fib: &crate::fib::VrfFib,
         mut remaining: BddId,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
         for (prefix, actions) in fib.ipv6_entries_most_specific_first() {
@@ -601,7 +667,17 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             remaining = arena.diff(remaining, prefix_bdd)?;
             for action in actions {
                 self.execute_symbolic_action(
-                    arena, node, vrf, action, matched, true, depth, visited, acl_cache, result,
+                    arena,
+                    node,
+                    vrf,
+                    ingress_iface,
+                    action,
+                    matched,
+                    true,
+                    depth,
+                    visited,
+                    caches,
+                    result,
                 )?;
             }
         }
@@ -614,12 +690,13 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         arena: &mut BddArena,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         action: &FibAction,
         flows: BddId,
         is_v6: bool,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
         match action {
@@ -633,11 +710,21 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 flows,
                 depth + 1,
                 visited,
-                acl_cache,
+                caches,
                 result,
             ),
             FibAction::DeliverToSubnet { iface } => self.symbolic_deliver_to_subnet(
-                arena, node, vrf, iface, flows, is_v6, depth, visited, acl_cache, result,
+                arena,
+                node,
+                vrf,
+                ingress_iface,
+                iface,
+                flows,
+                is_v6,
+                depth,
+                visited,
+                caches,
+                result,
             ),
             FibAction::Forward {
                 egress_iface,
@@ -646,13 +733,14 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 arena,
                 node,
                 vrf,
+                ingress_iface,
                 egress_iface,
                 *arp_ip,
                 flows,
                 is_v6,
                 depth,
                 visited,
-                acl_cache,
+                caches,
                 result,
             ),
         }
@@ -664,14 +752,21 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         arena: &mut BddArena,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         iface: &str,
         flows: BddId,
         is_v6: bool,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
+        let (flows, zone_denied) =
+            self.apply_zone_policy(arena, node, ingress_iface, iface, flows, &mut caches.zones)?;
+        result.record(arena, FlowDisposition::DeniedOut, zone_denied)?;
+        if flows.is_false() {
+            return Ok(());
+        }
         if !is_v6
             && let Some(device) = self.dataplane.snapshot().device(node)
             && !device.model.nat_rules.is_empty()
@@ -694,17 +789,17 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     is_v6,
                     depth,
                     visited,
-                    acl_cache,
+                    caches,
                     &mut sub_result,
                 )?;
                 pullback_nat_result(arena, &m, &sub_result, result)?;
             }
             return self.symbolic_deliver_to_subnet_inner(
-                arena, node, iface, unmatched, is_v6, depth, visited, acl_cache, result,
+                arena, node, iface, unmatched, is_v6, depth, visited, caches, result,
             );
         }
         self.symbolic_deliver_to_subnet_inner(
-            arena, node, iface, flows, is_v6, depth, visited, acl_cache, result,
+            arena, node, iface, flows, is_v6, depth, visited, caches, result,
         )
     }
 
@@ -718,14 +813,14 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         is_v6: bool,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
         if flows.is_false() {
             return Ok(());
         }
         let (egress_ok, denied) =
-            self.apply_interface_acl(arena, node, iface, false, flows, acl_cache)?;
+            self.apply_interface_acl(arena, node, iface, false, flows, &mut caches.acls)?;
         result.record(arena, FlowDisposition::DeniedOut, denied)?;
         if egress_ok.is_false() {
             return Ok(());
@@ -748,7 +843,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             let to_peer = arena.and(egress_ok, peer_dst)?;
             if !to_peer.is_false() {
                 self.propagate_across_edge(
-                    arena, peer, to_peer, depth, visited, acl_cache, result,
+                    arena, peer, to_peer, depth, visited, caches, result,
                 )?;
             }
         }
@@ -763,15 +858,28 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         arena: &mut BddArena,
         node: &str,
         vrf: &str,
+        ingress_iface: Option<&str>,
         egress_iface: &str,
         arp_ip: Option<IpAddr>,
         flows: BddId,
         is_v6: bool,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
+        let (flows, zone_denied) = self.apply_zone_policy(
+            arena,
+            node,
+            ingress_iface,
+            egress_iface,
+            flows,
+            &mut caches.zones,
+        )?;
+        result.record(arena, FlowDisposition::DeniedOut, zone_denied)?;
+        if flows.is_false() {
+            return Ok(());
+        }
         if !is_v6
             && let Some(device) = self.dataplane.snapshot().device(node)
             && !device.model.nat_rules.is_empty()
@@ -795,7 +903,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     is_v6,
                     depth,
                     visited,
-                    acl_cache,
+                    caches,
                     &mut sub_result,
                 )?;
                 pullback_nat_result(arena, &m, &sub_result, result)?;
@@ -809,7 +917,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 is_v6,
                 depth,
                 visited,
-                acl_cache,
+                caches,
                 result,
             );
         }
@@ -822,7 +930,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             is_v6,
             depth,
             visited,
-            acl_cache,
+            caches,
             result,
         )
     }
@@ -838,14 +946,14 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         is_v6: bool,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
         if flows.is_false() {
             return Ok(());
         }
         let (egress_ok, denied) =
-            self.apply_interface_acl(arena, node, egress_iface, false, flows, acl_cache)?;
+            self.apply_interface_acl(arena, node, egress_iface, false, flows, &mut caches.acls)?;
         result.record(arena, FlowDisposition::DeniedOut, denied)?;
         if egress_ok.is_false() {
             return Ok(());
@@ -871,7 +979,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             }
             for peer in matching {
                 self.propagate_across_edge(
-                    arena, peer, egress_ok, depth, visited, acl_cache, result,
+                    arena, peer, egress_ok, depth, visited, caches, result,
                 )?;
             }
             return Ok(());
@@ -886,7 +994,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             let to_peer = arena.and(egress_ok, peer_dst)?;
             if !to_peer.is_false() {
                 self.propagate_across_edge(
-                    arena, peer, to_peer, depth, visited, acl_cache, result,
+                    arena, peer, to_peer, depth, visited, caches, result,
                 )?;
             }
         }
@@ -899,7 +1007,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return result.record(arena, FlowDisposition::ExitsNetwork, unmatched);
         }
         for peer in peers {
-            self.propagate_across_edge(arena, peer, unmatched, depth, visited, acl_cache, result)?;
+            self.propagate_across_edge(arena, peer, unmatched, depth, visited, caches, result)?;
         }
         Ok(())
     }
@@ -912,7 +1020,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         flows: BddId,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
         let forwarded = if peer.inline_nfv_chain.is_empty() {
@@ -941,9 +1049,53 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             forwarded,
             depth + 1,
             visited,
-            acl_cache,
+            caches,
             result,
         )
+    }
+
+    fn apply_zone_policy(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        ingress_iface: Option<&str>,
+        egress_iface: &str,
+        flows: BddId,
+        zone_cache: &mut FxHashMap<ZoneCacheKey, CompiledZonePolicy>,
+    ) -> Result<(BddId, BddId), BddLimitError> {
+        let Some(ingress) = ingress_iface else {
+            return Ok((flows, BddId::FALSE));
+        };
+        let Some(device) = self.dataplane.snapshot().device(node) else {
+            return Ok((flows, BddId::FALSE));
+        };
+        if device.model.security_zones.is_empty() && device.model.zone_policies.is_empty() {
+            return Ok((flows, BddId::FALSE));
+        }
+        let Some(src_zone) = interface_security_zone(&device.model, ingress) else {
+            return Ok((flows, BddId::FALSE));
+        };
+        let Some(dst_zone) = interface_security_zone(&device.model, egress_iface) else {
+            return Ok((flows, BddId::FALSE));
+        };
+
+        let key = (
+            node.to_string(),
+            src_zone.name.clone(),
+            dst_zone.name.clone(),
+        );
+        let compiled = if let Some(&cached) = zone_cache.get(&key) {
+            cached
+        } else {
+            let c =
+                compile_zone_policy_to_bdds(arena, &device.model, &src_zone.name, &dst_zone.name)?;
+            zone_cache.insert(key, c);
+            c
+        };
+
+        let permitted = arena.and(flows, compiled.permit_bdd)?;
+        let denied = arena.and(flows, compiled.deny_bdd)?;
+        Ok((permitted, denied))
     }
 
     fn apply_interface_acl(
