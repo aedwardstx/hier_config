@@ -132,7 +132,11 @@ impl Layer2Topology {
 
         // 2b. Run IEEE 802.1D/802.1w per-VLAN STP election and prune blocked alternate ports
         // before constructing L2 broadcast domains and L3 SVI adjacencies.
-        let stp = StpTopology::synthesize(snapshot, &raw_edges);
+        let stp = if raw_edges.is_empty() {
+            StpTopology::new()
+        } else {
+            StpTopology::synthesize(snapshot, &raw_edges)
+        };
         for edge in raw_edges {
             let blocked1 = edge
                 .node1
@@ -150,10 +154,12 @@ impl Layer2Topology {
         }
 
         // 3. Merge multi-chassis LAGs (MLAG / vPC) across peer-link domains.
-        let mlag_pairs = synthesize_mlag_pairs(snapshot, active_l1);
-        for mlag_edge in mlag_member_l2_edges(snapshot, &mlag_pairs) {
-            uf.union(&mlag_edge.node1, &mlag_edge.node2);
-            edges.insert(mlag_edge);
+        if snapshot.devices().values().any(|d| d.model.mlag.is_some()) {
+            let mlag_pairs = synthesize_mlag_pairs(snapshot, active_l1);
+            for mlag_edge in mlag_member_l2_edges(snapshot, &mlag_pairs) {
+                uf.union(&mlag_edge.node1, &mlag_edge.node2);
+                edges.insert(mlag_edge);
+            }
         }
 
         let broadcast_domains = uf.into_broadcast_domains();

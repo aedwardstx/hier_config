@@ -18,7 +18,7 @@ use hier_config_dataplane::{
     HeaderError, HeaderSpace, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
     Ipv6Prefix as HsIpv6Prefix, MAX_TRACEROUTE_HOPS, PortRange as HsPortRange, RibNextHop,
     RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch, Trace,
-    TracerouteEngine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups,
+    TracerouteEngine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups_cow,
     filter_line_reachability, ipv6_filter_line_reachability, test_filter, test_ipv6_filter,
 };
 use hier_config_ir::{
@@ -697,8 +697,8 @@ impl ReachabilityQuestion {
         ];
 
         let mut rows = Vec::new();
-        for start in &starts {
-            let result = sym_engine.reachability(&mut arena, start, header_bdd)?;
+        let all_results = sym_engine.reachability_many(&mut arena, &starts, header_bdd)?;
+        for (start, result) in starts.iter().zip(all_results.iter()) {
             let start_label = format_start_location(start);
             for (&disp, &bdd) in result.dispositions() {
                 if !self.actions.is_empty() && !self.actions.contains(&disp) {
@@ -992,7 +992,7 @@ impl TestFiltersQuestion {
                     if !matches_filter_list(&self.filters, acl_name) {
                         continue;
                     }
-                    let expanded = expand_object_groups(&device.model, acl);
+                    let expanded = expand_object_groups_cow(&device.model, acl);
                     let res = test_filter(&expanded, self.flow);
                     rows.push(
                         AnswerRow::new()
@@ -1074,8 +1074,8 @@ impl FilterLineReachabilityQuestion {
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
-        let mut arena =
-            BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
+        let mut arena: Option<BddArena> = None;
+        let max_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
         let columns = vec![
             AnswerColumn::new("node", AnswerColumnType::String),
             AnswerColumn::new("filter_name", AnswerColumnType::String),
@@ -1095,8 +1095,9 @@ impl FilterLineReachabilityQuestion {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
-                let expanded = expand_object_groups(&device.model, acl);
-                for shadowed in filter_line_reachability(&mut arena, &expanded)? {
+                let bdd = arena.get_or_insert_with(|| BddArena::with_max_nodes(max_nodes));
+                let expanded = expand_object_groups_cow(&device.model, acl);
+                for shadowed in filter_line_reachability(bdd, &expanded)? {
                     rows.push(shadowed_line_row(node_name, acl_name, "ipv4", &shadowed));
                 }
             }
@@ -1104,7 +1105,8 @@ impl FilterLineReachabilityQuestion {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
-                for shadowed in ipv6_filter_line_reachability(&mut arena, acl)? {
+                let bdd = arena.get_or_insert_with(|| BddArena::with_max_nodes(max_nodes));
+                for shadowed in ipv6_filter_line_reachability(bdd, acl)? {
                     rows.push(shadowed_line_row(node_name, acl_name, "ipv6", &shadowed));
                 }
             }
@@ -1222,7 +1224,7 @@ impl SearchFiltersQuestion {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
-                let expanded = expand_object_groups(&device.model, acl);
+                let expanded = expand_object_groups_cow(&device.model, acl);
                 let compiled = compile_acl_to_bdds(&mut arena, &expanded)?;
                 let target_bdd = match self.action {
                     AclAction::Permit => compiled.permit_bdd,

@@ -2,14 +2,15 @@
 //! support, strict VRF isolation, `/32`/`/128` loopback exclusion, and optional
 //! L1/L2 broadcast-domain scoping.
 
-use crate::advanced::{synthesize_tunnel_edges, synthesize_tunnel_l3_edges};
+use crate::advanced::{TunnelEdge, synthesize_tunnel_edges, synthesize_tunnel_l3_edges};
+use crate::layer1::Layer1Topology;
 use crate::layer2::Layer2Topology;
 use crate::nfv_sdwan::{InlineNfvHop, synthesize_transparent_nfv_l3_edges};
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, SwitchportMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Directed Layer 3 adjacency between two IP-configured interfaces or hosts.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -82,6 +83,27 @@ impl Layer3Topology {
     /// topology is supplied, peering falls back to global shared-subnet
     /// matching across distinct nodes (matching Batfish's default L3 inference).
     pub fn synthesize(snapshot: &NetworkSnapshot, layer2: &Layer2Topology) -> Self {
+        let active_l1 = snapshot.synthesize_layer1();
+        let has_tunnels = snapshot.devices().values().any(|d| {
+            d.model
+                .interfaces
+                .values()
+                .any(|i| i.enabled && i.tunnel.is_some())
+        });
+        let tunnel_edges = if has_tunnels {
+            synthesize_tunnel_edges(snapshot)
+        } else {
+            Vec::new()
+        };
+        Self::synthesize_with_context(snapshot, layer2, active_l1.as_ref(), &tunnel_edges)
+    }
+
+    pub(crate) fn synthesize_with_context(
+        snapshot: &NetworkSnapshot,
+        layer2: &Layer2Topology,
+        active_l1: Option<&Layer1Topology>,
+        tunnel_edges: &[TunnelEdge],
+    ) -> Self {
         let scoped_by_l1 = snapshot.raw_layer1().is_some();
         let buckets = collect_subnet_buckets(snapshot);
         let mut edges = BTreeSet::new();
@@ -112,13 +134,20 @@ impl Layer3Topology {
             }
         }
 
-        for te_l3 in synthesize_tunnel_l3_edges(snapshot, &synthesize_tunnel_edges(snapshot)) {
-            edges.insert(te_l3);
+        if !tunnel_edges.is_empty() {
+            for te_l3 in synthesize_tunnel_l3_edges(snapshot, tunnel_edges) {
+                edges.insert(te_l3);
+            }
         }
 
-        let active_l1 = snapshot.synthesize_layer1();
-        for nfv_l3 in synthesize_transparent_nfv_l3_edges(snapshot, active_l1.as_ref()) {
-            edges.insert(nfv_l3);
+        let has_nfv = snapshot
+            .devices()
+            .values()
+            .any(|d| !d.model.transparent_bridges.is_empty());
+        if has_nfv {
+            for nfv_l3 in synthesize_transparent_nfv_l3_edges(snapshot, active_l1) {
+                edges.insert(nfv_l3);
+            }
         }
 
         Self { edges }
@@ -141,18 +170,38 @@ impl Layer3Topology {
 
     /// Returns `true` if a directed Layer 3 adjacency exists from `node1` to `node2`.
     pub fn contains_endpoints(&self, node1: &NodeInterface, node2: &NodeInterface) -> bool {
+        let lower = min_edge_for_pair(node1.clone(), node2.clone());
         self.edges
-            .iter()
-            .any(|edge| &edge.node1 == node1 && &edge.node2 == node2)
+            .range(lower..)
+            .take_while(|edge| &edge.node1 == node1 && &edge.node2 == node2)
+            .next()
+            .is_some()
     }
 
     /// Returns all outgoing Layer 3 edges originating from `endpoint`.
     pub fn neighbors(&self, endpoint: &NodeInterface) -> Vec<&Layer3Edge> {
+        let lower = min_edge_for_pair(
+            endpoint.clone(),
+            NodeInterface::new(String::new(), String::new()),
+        );
         self.edges
-            .iter()
-            .filter(|edge| &edge.node1 == endpoint)
+            .range(lower..)
+            .take_while(|edge| &edge.node1 == endpoint)
             .collect()
     }
+}
+
+fn min_edge_for_pair(node1: NodeInterface, node2: NodeInterface) -> Layer3Edge {
+    let min_prefix =
+        IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0).unwrap_or_else(|_| unreachable!()));
+    Layer3Edge::new(
+        node1,
+        node2,
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        min_prefix,
+        String::new(),
+    )
 }
 
 #[derive(Debug, Clone)]

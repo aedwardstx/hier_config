@@ -547,6 +547,9 @@ pub(crate) fn build_vrf_rib_with_dynamic(
     }
 
     let mut current_rib = rank_routes(vrf, &direct_candidates);
+    if recursive_candidates.is_empty() {
+        return current_rib;
+    }
     for _ in 0..=MAX_RECURSION_DEPTH {
         let mut active_candidates = direct_candidates.clone();
         for route in &recursive_candidates {

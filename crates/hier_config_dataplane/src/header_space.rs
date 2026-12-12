@@ -525,8 +525,7 @@ impl HeaderSpace {
             let bit_mask = 1u8 << (7 - i);
             if (flags_match.mask() & bit_mask) != 0 {
                 let expected = (flags_match.value() & bit_mask) != 0;
-                let lit = arena.literal(var, expected)?;
-                acc = arena.and(lit, acc)?;
+                acc = arena.conj_var_above(var, expected, acc)?;
             }
         }
         Ok(acc)
@@ -655,11 +654,9 @@ fn encode_ipv4_prefix(
     let mut acc = BddId::TRUE;
     for i in (0..u16::from(prefix.prefix_len())).rev() {
         let bit = ((bits >> (31 - i)) & 1) != 0;
-        let lit = arena.literal(var_fn(i), bit)?;
-        acc = arena.and(lit, acc)?;
+        acc = arena.conj_var_above(var_fn(i), bit, acc)?;
     }
-    let v4 = arena.literal(VAR_IP_VERSION, false)?;
-    arena.and(v4, acc)
+    arena.conj_var_above(VAR_IP_VERSION, false, acc)
 }
 
 fn encode_ipv6_prefix(
@@ -671,11 +668,9 @@ fn encode_ipv6_prefix(
     let mut acc = BddId::TRUE;
     for i in (0..u16::from(prefix.prefix_len())).rev() {
         let bit = ((bits >> (127 - i)) & 1) != 0;
-        let lit = arena.literal(var_fn(i), bit)?;
-        acc = arena.and(lit, acc)?;
+        acc = arena.conj_var_above(var_fn(i), bit, acc)?;
     }
-    let v6 = arena.literal(VAR_IP_VERSION, true)?;
-    arena.and(v6, acc)
+    arena.conj_var_above(VAR_IP_VERSION, true, acc)
 }
 
 fn encode_u8_eq(
@@ -686,8 +681,7 @@ fn encode_u8_eq(
     let mut acc = BddId::TRUE;
     for (i, &var) in vars.iter().enumerate().rev() {
         let bit = ((value >> (7 - i)) & 1) != 0;
-        let lit = arena.literal(var, bit)?;
-        acc = arena.and(lit, acc)?;
+        acc = arena.conj_var_above(var, bit, acc)?;
     }
     Ok(acc)
 }
@@ -700,8 +694,7 @@ fn encode_u16_eq(
     let mut acc = BddId::TRUE;
     for (i, &var) in vars.iter().enumerate().rev() {
         let bit = ((value >> (15 - i)) & 1) != 0;
-        let lit = arena.literal(var, bit)?;
-        acc = arena.and(lit, acc)?;
+        acc = arena.conj_var_above(var, bit, acc)?;
     }
     Ok(acc)
 }

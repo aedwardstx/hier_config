@@ -17,8 +17,8 @@ pub mod stp_codecs;
 
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
-    LowerError, NeutralDeviceConfig, PlatformCodec, RenderError, RenderMode, RenderOutput,
-    lower_tree_with_codec, render_tree_with_codec,
+    LowerError, NeutralConfig, NeutralDeviceConfig, PlatformCodec, RenderError, RenderMode,
+    RenderOutput, lower_tree_model_only_with_codec, lower_tree_with_codec, render_tree_with_codec,
 };
 
 pub use lb_codecs::{
@@ -71,6 +71,19 @@ pub fn lower_tree(tree: &Tree) -> Result<NeutralDeviceConfig, LowerError> {
     let codec = codec_for_platform(tree.driver.platform)
         .ok_or(LowerError::UnsupportedPlatform(tree.driver.platform))?;
     lower_tree_with_codec(tree, codec)
+}
+
+/// Lowers an owned `tree` into a [`NeutralConfig`] model without building a
+/// [`hier_config_ir::ResidualConfig`] tree, using the built-in codec for `tree.driver.platform`.
+///
+/// # Errors
+///
+/// Returns [`LowerError::UnsupportedPlatform`] if no codec is registered for
+/// `tree.driver.platform`, or propagates errors from [`lower_tree_model_only_with_codec`].
+pub fn lower_tree_model_only(tree: Tree) -> Result<NeutralConfig, LowerError> {
+    let codec = codec_for_platform(tree.driver.platform)
+        .ok_or(LowerError::UnsupportedPlatform(tree.driver.platform))?;
+    lower_tree_model_only_with_codec(tree, codec)
 }
 
 /// Renders `config` to `target` using the built-in codec for `target`.

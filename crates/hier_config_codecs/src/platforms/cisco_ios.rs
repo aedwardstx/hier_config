@@ -152,14 +152,17 @@ impl PlatformCodec for CiscoIosCodec {
     }
 
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
-        let mut cloned = tree.clone();
-        canonicalize_numbered_acls(&mut cloned)?;
+        self.canonicalize_owned_tree(tree.clone())
+    }
 
-        let top_ids: Vec<NodeId> = cloned.arena[cloned.root].children.iter().collect();
+    fn canonicalize_owned_tree(&self, mut tree: Tree) -> Result<Tree, LowerError> {
+        canonicalize_numbered_acls(&mut tree)?;
+
+        let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
         for id in top_ids {
-            canonicalize_top_node(&mut cloned, id)?;
+            canonicalize_top_node(&mut tree, id)?;
         }
-        Ok(cloned)
+        Ok(tree)
     }
 
     fn lower(
@@ -207,7 +210,8 @@ impl PlatformCodec for CiscoIosCodec {
     }
 
     fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError> {
-        let mut tree = Tree::for_platform(Platform::CiscoIos);
+        let mut tree =
+            Tree::new((*hier_config_core::Driver::cached_for_platform(Platform::CiscoIos)).clone());
 
         if let Some(hostname) = &model.hostname {
             tree.add_child(tree.root, &format!("hostname {hostname}"), true, true)?;

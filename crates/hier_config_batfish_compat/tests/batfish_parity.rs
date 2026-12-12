@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hier_config_batfish_compat::{
-    BatfishRefTestRunner, BatfishSnapshotLoader, CanonicalSpec, CanonicalSpecBundle, CaseStatus,
-    ParityReport, SnapshotLoadConfig, SnapshotLoadError, detect_platform,
+    BatfishRefTestRunner, BatfishSnapshotCache, BatfishSnapshotLoader, CanonicalSpec,
+    CanonicalSpecBundle, CaseStatus, ParityReport, SnapshotLoadConfig, SnapshotLoadError,
+    detect_platform,
 };
 use hier_config_core::Platform;
 use serde_json::{Map, Value, json};
@@ -634,6 +635,23 @@ test tests/mini/err.ref -error get error
     );
     assert_eq!(report.summary.passed, 4);
     assert_eq!(report.summary.skipped_unmodeled, 1);
+
+    let mut cache = BatfishSnapshotCache::new();
+    assert!(cache.is_empty());
+    assert_eq!(cache.len(), 0);
+    let first = cache
+        .get_or_load(runner.loader(), &snap_dir)
+        .expect("load cached");
+    assert!(!cache.is_empty());
+    assert_eq!(cache.len(), 1);
+    let second = cache
+        .get_or_load(runner.loader(), &snap_dir)
+        .expect("cache hit");
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    let cached_report = runner
+        .run_commands_file_with_cache(&tmp_dir.join("tests/mini/commands"), &tmp_dir, &mut cache)
+        .expect("run commands file with cache");
+    assert_eq!(cached_report, report);
 
     fs::remove_dir_all(&tmp_dir).ok();
 }

@@ -8,7 +8,7 @@
 //! consumed.
 
 use crate::secret::redact_lineage;
-use hier_config_core::{NodeId, Platform, Tree, TreeError};
+use hier_config_core::{Driver, DriverRules, NodeId, Platform, Tree, TreeError};
 use serde::{Deserialize, Serialize};
 
 /// Compact bitset tracking which [`NodeId`]s in a canonicalized [`Tree`] were
@@ -101,17 +101,24 @@ impl Default for ResidualConfig {
 impl ResidualConfig {
     /// Creates an empty [`ResidualConfig`] with no associated source platform.
     pub fn empty() -> Self {
+        let driver = Driver {
+            platform: Platform::Generic,
+            rules: DriverRules::default(),
+            negation_prefix: "no ".to_string(),
+            declaration_prefix: String::new(),
+        };
         Self {
             source_platform: None,
-            tree: Tree::for_platform(Platform::Generic),
+            tree: Tree::new(driver),
         }
     }
 
     /// Creates an empty [`ResidualConfig`] tagged with `platform`.
     pub fn empty_for_platform(platform: Platform) -> Self {
+        let driver = (*Driver::cached_for_platform(platform)).clone();
         Self {
             source_platform: Some(platform),
-            tree: Tree::for_platform(platform),
+            tree: Tree::new(driver),
         }
     }
 

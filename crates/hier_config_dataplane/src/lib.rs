@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 
@@ -75,7 +76,7 @@ pub use load_balancer::{
 };
 pub use nat_pbr::{
     NatTransformResult, ResolvedPbrAction, SymbolicNatMatch, apply_concrete_nat, eval_concrete_pbr,
-    expand_object_groups, partition_symbolic_nat, partition_symbolic_pbr,
+    expand_object_groups, expand_object_groups_cow, partition_symbolic_nat, partition_symbolic_pbr,
     resolve_network_object_group, resolve_service_object_group, symbolic_preimage_ipv4,
     symbolic_rewrite_ipv4,
 };
@@ -102,13 +103,8 @@ pub use traceroute::{
 };
 pub use vrf_leak::has_vrf_leaking;
 
-/// Compiled multi-device dataplane synthesized from a [`NetworkSnapshot`].
-///
-/// Holds the synthesized L1/L2/L3 topology, per-`(node, vrf)` connected/static RIBs,
-/// and LPM prefix-trie FIBs ready for concrete [`TracerouteEngine`] and symbolic
-/// [`SymbolicReachabilityEngine`] queries.
-#[derive(Debug, Clone)]
-pub struct Dataplane {
+#[derive(Debug)]
+struct DataplaneInner {
     snapshot: NetworkSnapshot,
     topology: SynthesizedTopology,
     ribs: BTreeMap<String, BTreeMap<String, VrfRib>>,
@@ -123,6 +119,25 @@ pub struct Dataplane {
     fibs: BTreeMap<String, BTreeMap<String, VrfFib>>,
     tracks: TrackEvaluator,
     report: DataplaneReport,
+}
+
+/// Compiled multi-device dataplane synthesized from a [`NetworkSnapshot`].
+///
+/// Holds the synthesized L1/L2/L3 topology, per-`(node, vrf)` connected/static RIBs,
+/// and LPM prefix-trie FIBs ready for concrete [`TracerouteEngine`] and symbolic
+/// [`SymbolicReachabilityEngine`] queries. Internally reference-counted via [`Arc`]
+/// so cloning a [`Dataplane`] across queries is `O(1)`.
+#[derive(Debug)]
+pub struct Dataplane {
+    inner: Arc<DataplaneInner>,
+}
+
+impl Clone for Dataplane {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl Dataplane {
@@ -176,29 +191,31 @@ impl Dataplane {
         }
 
         Self {
-            snapshot: snapshot.clone(),
-            topology,
-            ribs: cp.ribs,
-            bgp_loc_ribs: cp.bgp_loc_ribs,
-            bgp_multipath_ribs: cp.bgp_multipath_ribs,
-            backup_bgp_routes: cp.backup_bgp_routes,
-            isis_adjacencies: cp.isis_adjacencies,
-            evpn_ribs: cp.evpn_ribs,
-            vrf_leaks: cp.vrf_leaks,
-            fibs,
-            tracks: tracks.clone(),
-            report: cp.report,
+            inner: Arc::new(DataplaneInner {
+                snapshot: snapshot.clone(),
+                topology,
+                ribs: cp.ribs,
+                bgp_loc_ribs: cp.bgp_loc_ribs,
+                bgp_multipath_ribs: cp.bgp_multipath_ribs,
+                backup_bgp_routes: cp.backup_bgp_routes,
+                isis_adjacencies: cp.isis_adjacencies,
+                evpn_ribs: cp.evpn_ribs,
+                vrf_leaks: cp.vrf_leaks,
+                fibs,
+                tracks: tracks.clone(),
+                report: cp.report,
+            }),
         }
     }
 
     /// Returns the control-plane convergence report for this dataplane.
-    pub const fn report(&self) -> &DataplaneReport {
-        &self.report
+    pub fn report(&self) -> &DataplaneReport {
+        &self.inner.report
     }
 
     /// Returns the [`TrackEvaluator`] used to build this dataplane.
-    pub const fn tracks(&self) -> &TrackEvaluator {
-        &self.tracks
+    pub fn tracks(&self) -> &TrackEvaluator {
+        &self.inner.tracks
     }
 
     /// Returns the converged BGP Loc-RIB for `(node, vrf)`, if present.
@@ -207,7 +224,10 @@ impl Dataplane {
         node: &str,
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, BgpRoute>> {
-        self.bgp_loc_ribs.get(node).and_then(|vrfs| vrfs.get(vrf))
+        self.inner
+            .bgp_loc_ribs
+            .get(node)
+            .and_then(|vrfs| vrfs.get(vrf))
     }
 
     /// Returns the winning BGP multipath/ECMP routes for `(node, vrf)`, if present.
@@ -216,7 +236,8 @@ impl Dataplane {
         node: &str,
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>> {
-        self.bgp_multipath_ribs
+        self.inner
+            .bgp_multipath_ribs
             .get(node)
             .and_then(|vrfs| vrfs.get(vrf))
     }
@@ -227,76 +248,75 @@ impl Dataplane {
         node: &str,
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>> {
-        self.backup_bgp_routes
+        self.inner
+            .backup_bgp_routes
             .get(node)
             .and_then(|vrfs| vrfs.get(vrf))
     }
 
     /// Returns all established directed IS-IS L1/L2 adjacencies in this dataplane.
     pub fn isis_adjacencies(&self) -> &[IsisAdjacency] {
-        &self.isis_adjacencies
+        &self.inner.isis_adjacencies
     }
 
     /// Returns all per-device converged EVPN RIBs.
-    pub const fn evpn_ribs(&self) -> &EvpnTables {
-        &self.evpn_ribs
+    pub fn evpn_ribs(&self) -> &EvpnTables {
+        &self.inner.evpn_ribs
     }
 
     /// Returns the converged [`EvpnRib`] for `node`, if present.
     pub fn evpn_rib(&self, node: &str) -> Option<&EvpnRib> {
-        self.evpn_ribs.get(node)
+        self.inner.evpn_ribs.get(node)
     }
 
     /// Returns all cross-VRF leaked route provenance records per device.
-    pub const fn vrf_leaks(
-        &self,
-    ) -> &BTreeMap<String, Vec<hier_config_ir::CrossVrfRouteProvenance>> {
-        &self.vrf_leaks
+    pub fn vrf_leaks(&self) -> &BTreeMap<String, Vec<hier_config_ir::CrossVrfRouteProvenance>> {
+        &self.inner.vrf_leaks
     }
 
     /// Returns the cross-VRF leaked route provenance records for `node`.
     pub fn vrf_leak_provenance(&self, node: &str) -> &[hier_config_ir::CrossVrfRouteProvenance] {
-        self.vrf_leaks.get(node).map_or(&[], Vec::as_slice)
+        self.inner.vrf_leaks.get(node).map_or(&[], Vec::as_slice)
     }
 
     /// Returns the underlying [`NetworkSnapshot`].
-    pub const fn snapshot(&self) -> &NetworkSnapshot {
-        &self.snapshot
+    pub fn snapshot(&self) -> &NetworkSnapshot {
+        &self.inner.snapshot
     }
 
     /// Returns the synthesized L1/L2/L3 topology.
-    pub const fn topology(&self) -> &SynthesizedTopology {
-        &self.topology
+    pub fn topology(&self) -> &SynthesizedTopology {
+        &self.inner.topology
     }
 
     /// Returns all per-node, per-VRF RIBs.
-    pub const fn ribs(&self) -> &BTreeMap<String, BTreeMap<String, VrfRib>> {
-        &self.ribs
+    pub fn ribs(&self) -> &BTreeMap<String, BTreeMap<String, VrfRib>> {
+        &self.inner.ribs
     }
 
     /// Returns all per-node, per-VRF FIBs.
-    pub const fn fibs(&self) -> &BTreeMap<String, BTreeMap<String, VrfFib>> {
-        &self.fibs
+    pub fn fibs(&self) -> &BTreeMap<String, BTreeMap<String, VrfFib>> {
+        &self.inner.fibs
     }
 
     /// Returns all VRF RIBs for `node`, if present.
     pub fn device_ribs(&self, node: &str) -> Option<&BTreeMap<String, VrfRib>> {
-        self.ribs.get(node)
+        self.inner.ribs.get(node)
     }
 
     /// Returns the [`VrfRib`] for `(node, vrf)`, if present.
     pub fn vrf_rib(&self, node: &str, vrf: &str) -> Option<&VrfRib> {
-        self.ribs.get(node).and_then(|vrfs| vrfs.get(vrf))
+        self.inner.ribs.get(node).and_then(|vrfs| vrfs.get(vrf))
     }
 
     /// Returns all VRF FIBs for `node`, if present.
     pub fn device_fibs(&self, node: &str) -> Option<&BTreeMap<String, VrfFib>> {
-        self.fibs.get(node)
+        self.inner.fibs.get(node)
     }
 
     /// Returns the [`VrfFib`] for `(node, vrf)`, if present.
     pub fn vrf_fib(&self, node: &str, vrf: &str) -> Option<&VrfFib> {
-        self.fibs.get(node).and_then(|vrfs| vrfs.get(vrf))
+        self.inner.fibs.get(node).and_then(|vrfs| vrfs.get(vrf))
     }
 
     /// Convenience helper running [`TracerouteEngine::trace`] with default settings.

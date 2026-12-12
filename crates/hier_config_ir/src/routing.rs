@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, OnceLock, RwLock};
 
 const fn default_true() -> bool {
     true
@@ -806,9 +807,24 @@ pub fn matches_as_path_regex(pattern: &str, as_path: &[u32]) -> bool {
     matches_as_path_regex_formatted(pattern, &formatted)
 }
 
-fn matches_as_path_regex_formatted(pattern: &str, formatted: &str) -> bool {
+fn cached_as_path_regex(pattern: &str) -> Option<Arc<Regex>> {
+    static CACHE: OnceLock<RwLock<BTreeMap<String, Option<Arc<Regex>>>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| RwLock::new(BTreeMap::new()));
+    if let Ok(guard) = lock.read()
+        && let Some(entry) = guard.get(pattern)
+    {
+        return entry.as_ref().map(Arc::clone);
+    }
     let translated = translate_as_path_regex(pattern);
-    Regex::new(&translated).is_ok_and(|re| re.is_match(formatted))
+    let compiled = Regex::new(&translated).ok().map(Arc::new);
+    if let Ok(mut guard) = lock.write() {
+        guard.insert(pattern.to_string(), compiled.as_ref().map(Arc::clone));
+    }
+    compiled
+}
+
+fn matches_as_path_regex_formatted(pattern: &str, formatted: &str) -> bool {
+    cached_as_path_regex(pattern).is_some_and(|re| re.is_match(formatted))
 }
 
 fn translate_as_path_regex(pattern: &str) -> String {

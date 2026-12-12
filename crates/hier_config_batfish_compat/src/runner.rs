@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use hier_config_dataplane::{
     Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
@@ -273,6 +274,60 @@ impl From<QuestionError> for RefTestError {
     }
 }
 
+/// Reusable cache of loaded Batfish snapshots and their converged [`Dataplane`]s.
+///
+/// Mirrors Batfish's per-snapshot `DataPlane` caching across multi-question
+/// sessions without mutating the stateless [`BatfishRefTestRunner`] handle.
+#[derive(Debug, Clone, Default)]
+pub struct BatfishSnapshotCache {
+    entries: BTreeMap<PathBuf, Arc<(LoadedSnapshot, Dataplane)>>,
+}
+
+impl BatfishSnapshotCache {
+    /// Creates an empty [`BatfishSnapshotCache`].
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the number of cached snapshots.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the cache contains no snapshots.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Loads and converges `snapshot_dir` on cache miss, or returns the cached
+    /// `Arc<(LoadedSnapshot, Dataplane)>` on cache hit.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotLoadError`] if loading `snapshot_dir` fails.
+    pub fn get_or_load(
+        &mut self,
+        loader: BatfishSnapshotLoader,
+        snapshot_dir: &Path,
+    ) -> Result<Arc<(LoadedSnapshot, Dataplane)>, SnapshotLoadError> {
+        let canonical = fs::canonicalize(snapshot_dir).map_err(|err| {
+            SnapshotLoadError::InvalidSnapshotRoot {
+                path: snapshot_dir.to_path_buf(),
+                reason: err.to_string(),
+            }
+        })?;
+        if let Some(existing) = self.entries.get(&canonical) {
+            return Ok(Arc::clone(existing));
+        }
+        let snap = loader.load(&canonical)?;
+        let dataplane = Dataplane::from_snapshot(&snap.snapshot);
+        let entry = Arc::new((snap, dataplane));
+        self.entries.insert(canonical, Arc::clone(&entry));
+        Ok(entry)
+    }
+}
+
 /// Executes declarative Batfish `questions/*.json` + `.ref` files and canonical
 /// JSON spec bundles against `hier_config_questions`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -385,7 +440,7 @@ impl BatfishRefTestRunner {
                 reason: err.to_string(),
             })?;
 
-        let mut cache: BTreeMap<String, (LoadedSnapshot, Dataplane)> = BTreeMap::new();
+        let mut cache = BatfishSnapshotCache::new();
         let mut cases = Vec::with_capacity(bundle.specs.len());
 
         for spec in &bundle.specs {
@@ -400,30 +455,24 @@ impl BatfishRefTestRunner {
                 continue;
             };
 
-            if !cache.contains_key(testrig_rel) {
-                let confined_dir = self
-                    .loader
-                    .confine_path(&canonical_root, Path::new(testrig_rel))?;
-                let loaded = self.loader.load(&confined_dir)?;
-                let dataplane = Dataplane::from_snapshot(&loaded.snapshot);
-                cache.insert(testrig_rel.to_string(), (loaded, dataplane));
-            }
-
-            if let Some((loaded, dataplane)) = cache.get(testrig_rel) {
-                let result = execute_case(
-                    &spec.spec_id,
-                    Some(testrig_rel.to_string()),
-                    &spec.question_kind,
-                    spec.differential,
-                    &spec.parameters,
-                    &spec.expected_rows,
-                    None,
-                    loaded,
-                    dataplane,
-                    None,
-                );
-                cases.push(result);
-            }
+            let confined_dir = self
+                .loader
+                .confine_path(&canonical_root, Path::new(testrig_rel))?;
+            let entry = cache.get_or_load(self.loader, &confined_dir)?;
+            let (loaded, dataplane) = entry.as_ref();
+            let result = execute_case(
+                &spec.spec_id,
+                Some(testrig_rel.to_string()),
+                &spec.question_kind,
+                spec.differential,
+                &spec.parameters,
+                &spec.expected_rows,
+                None,
+                loaded,
+                dataplane,
+                None,
+            );
+            cases.push(result);
         }
 
         Ok(ParityReport::from_cases(cases))
@@ -444,6 +493,23 @@ impl BatfishRefTestRunner {
         commands_path: &Path,
         corpus_root: &Path,
     ) -> Result<ParityReport, RefTestError> {
+        let mut cache = BatfishSnapshotCache::new();
+        self.run_commands_file_with_cache(commands_path, corpus_root, &mut cache)
+    }
+
+    /// Executes an upstream Batfish `commands` ref-test script reusing an explicit
+    /// [`BatfishSnapshotCache`] across snapshots.
+    ///
+    /// # Errors
+    /// Returns [`RefTestError`] if `corpus_root` or `commands_path` cannot be read
+    /// or if a referenced snapshot fails to load.
+    #[allow(clippy::too_many_lines)]
+    pub fn run_commands_file_with_cache(
+        &self,
+        commands_path: &Path,
+        corpus_root: &Path,
+        cache: &mut BatfishSnapshotCache,
+    ) -> Result<ParityReport, RefTestError> {
         let canonical_root =
             fs::canonicalize(corpus_root).map_err(|err| RefTestError::InvalidRoot {
                 path: corpus_root.to_path_buf(),
@@ -459,9 +525,9 @@ impl BatfishRefTestRunner {
             message: err.to_string(),
         })?;
 
-        let mut active: Option<(String, LoadedSnapshot, Dataplane)> = None;
-        let mut reference: Option<(String, LoadedSnapshot, Dataplane)> = None;
-        let mut named_snapshots: BTreeMap<String, (String, LoadedSnapshot, Dataplane)> =
+        let mut active: Option<(String, Arc<(LoadedSnapshot, Dataplane)>)> = None;
+        let mut reference: Option<(String, Arc<(LoadedSnapshot, Dataplane)>)> = None;
+        let mut named_snapshots: BTreeMap<String, (String, Arc<(LoadedSnapshot, Dataplane)>)> =
             BTreeMap::new();
         let mut cases = Vec::new();
 
@@ -486,15 +552,11 @@ impl BatfishRefTestRunner {
                     let confined_dir = self
                         .loader
                         .confine_path(&canonical_root, Path::new(&snapshot_rel))?;
-                    let loaded = self.loader.load(&confined_dir)?;
-                    let dataplane = Dataplane::from_snapshot(&loaded.snapshot);
+                    let entry = cache.get_or_load(self.loader, &confined_dir)?;
                     if let Some(name) = snapshot_name {
-                        named_snapshots.insert(
-                            name,
-                            (snapshot_rel.clone(), loaded.clone(), dataplane.clone()),
-                        );
+                        named_snapshots.insert(name, (snapshot_rel.clone(), Arc::clone(&entry)));
                     }
-                    active = Some((snapshot_rel, loaded, dataplane));
+                    active = Some((snapshot_rel, entry));
                 }
                 BatfishCommand::InitReferenceSnapshot {
                     snapshot_rel,
@@ -508,19 +570,15 @@ impl BatfishRefTestRunner {
                     let confined_dir = self
                         .loader
                         .confine_path(&canonical_root, Path::new(&snapshot_rel))?;
-                    let loaded = self.loader.load(&confined_dir)?;
-                    let dataplane = Dataplane::from_snapshot(&loaded.snapshot);
+                    let entry = cache.get_or_load(self.loader, &confined_dir)?;
                     if let Some(name) = snapshot_name {
-                        named_snapshots.insert(
-                            name,
-                            (snapshot_rel.clone(), loaded.clone(), dataplane.clone()),
-                        );
+                        named_snapshots.insert(name, (snapshot_rel.clone(), Arc::clone(&entry)));
                     }
-                    reference = Some((snapshot_rel, loaded, dataplane));
+                    reference = Some((snapshot_rel, entry));
                 }
                 BatfishCommand::SetReferenceSnapshot { snapshot_name } => {
-                    if let Some(found) = named_snapshots.get(&snapshot_name) {
-                        reference = Some(found.clone());
+                    if let Some((rel, entry)) = named_snapshots.get(&snapshot_name) {
+                        reference = Some((rel.clone(), Arc::clone(entry)));
                     }
                 }
                 BatfishCommand::GetPojoTopology { ref_rel } => {
@@ -528,8 +586,8 @@ impl BatfishRefTestRunner {
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .map_or_else(|| format!("line-{}", line_idx + 1), ToString::to_string);
-                    let testrig_name = active.as_ref().map(|(name, _, _)| name.clone());
-                    let Some((_, loaded, dataplane)) = active.as_ref() else {
+                    let testrig_name = active.as_ref().map(|(name, _)| name.clone());
+                    let Some((_, entry)) = active.as_ref() else {
                         cases.push(skipped_case(
                             &case_id,
                             None,
@@ -538,6 +596,7 @@ impl BatfishRefTestRunner {
                         ));
                         continue;
                     };
+                    let (loaded, dataplane) = entry.as_ref();
                     let ref_path = canonical_root.join(&ref_rel);
                     let ref_payload = if ref_path.is_file() {
                         let confined_ref = self.loader.confine_path(&canonical_root, &ref_path)?;
@@ -574,7 +633,7 @@ impl BatfishRefTestRunner {
                         .and_then(|s| s.to_str())
                         .map_or_else(|| format!("line-{}", line_idx + 1), ToString::to_string);
                     let question_kind = map_question_class(&question);
-                    let testrig_name = active.as_ref().map(|(name, _, _)| name.clone());
+                    let testrig_name = active.as_ref().map(|(name, _)| name.clone());
 
                     if is_error {
                         cases.push(skipped_case(
@@ -586,7 +645,7 @@ impl BatfishRefTestRunner {
                         continue;
                     }
 
-                    let Some((_, loaded, dataplane)) = active.as_ref() else {
+                    let Some((_, entry)) = active.as_ref() else {
                         cases.push(skipped_case(
                             &case_id,
                             None,
@@ -595,6 +654,7 @@ impl BatfishRefTestRunner {
                         ));
                         continue;
                     };
+                    let (loaded, dataplane) = entry.as_ref();
 
                     let differential = params
                         .get("differential")
@@ -620,7 +680,7 @@ impl BatfishRefTestRunner {
                         ref_payload.as_ref(),
                         loaded,
                         dataplane,
-                        reference.as_ref().map(|(_, _, dp)| dp),
+                        reference.as_ref().map(|(_, r)| &r.1),
                     ));
                 }
             }

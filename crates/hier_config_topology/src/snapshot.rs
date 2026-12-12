@@ -13,10 +13,11 @@ use hier_config_ir::{
     BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix,
     NeutralDeviceConfig, NeutralInterface,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 const fn default_true() -> bool {
     true
@@ -249,10 +250,8 @@ const fn default_originator_ip() -> Ipv4Addr {
     Ipv4Addr::UNSPECIFIED
 }
 
-/// Immutable collection of named device configurations, end-hosts, and
-/// optional explicit Layer 1 physical wiring.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NetworkSnapshot {
+struct NetworkSnapshotData {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     devices: BTreeMap<String, NeutralDeviceConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -263,83 +262,154 @@ pub struct NetworkSnapshot {
     external_bgp_announcements: Vec<ExternalBgpAnnouncement>,
 }
 
+impl NetworkSnapshotData {
+    fn is_empty(&self) -> bool {
+        self.devices.is_empty()
+            && self.hosts.is_empty()
+            && self.layer1.is_none()
+            && self.external_bgp_announcements.is_empty()
+    }
+}
+
+static EMPTY_DEVICES: BTreeMap<String, NeutralDeviceConfig> = BTreeMap::new();
+static EMPTY_HOSTS: BTreeMap<String, HostEndpoint> = BTreeMap::new();
+
+/// Immutable collection of named device configurations, end-hosts, and
+/// optional explicit Layer 1 physical wiring.
+///
+/// Internally reference-counted via [`Arc`] with copy-on-write mutation so
+/// cloning a [`NetworkSnapshot`] into [`SynthesizedTopology`] or `Dataplane`
+/// is an `O(1)` zero-copy operation.
+#[derive(Debug, Default)]
+pub struct NetworkSnapshot {
+    inner: Option<Arc<NetworkSnapshotData>>,
+}
+
+impl Clone for NetworkSnapshot {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.as_ref().map(Arc::clone),
+        }
+    }
+}
+
+impl PartialEq for NetworkSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            (Some(data), None) | (None, Some(data)) => data.is_empty(),
+        }
+    }
+}
+
+impl Eq for NetworkSnapshot {}
+
+impl Serialize for NetworkSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.inner {
+            Some(data) => data.serialize(serializer),
+            None => NetworkSnapshotData::default().serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NetworkSnapshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let data = NetworkSnapshotData::deserialize(deserializer)?;
+        if data.is_empty() {
+            Ok(Self::new())
+        } else {
+            Ok(Self {
+                inner: Some(Arc::new(data)),
+            })
+        }
+    }
+}
+
 impl NetworkSnapshot {
     /// Creates an empty [`NetworkSnapshot`].
     pub const fn new() -> Self {
-        Self {
-            devices: BTreeMap::new(),
-            hosts: BTreeMap::new(),
-            layer1: None,
-            external_bgp_announcements: Vec::new(),
-        }
+        Self { inner: None }
+    }
+
+    fn data_mut(&mut self) -> &mut NetworkSnapshotData {
+        let arc = self
+            .inner
+            .get_or_insert_with(|| Arc::new(NetworkSnapshotData::default()));
+        Arc::make_mut(arc)
     }
 
     /// Inserts a named [`NeutralDeviceConfig`] into this snapshot.
     #[must_use]
     pub fn with_device(mut self, name: impl Into<String>, config: NeutralDeviceConfig) -> Self {
-        self.devices.insert(name.into(), config);
+        self.data_mut().devices.insert(name.into(), config);
         self
     }
 
     /// Inserts a [`HostEndpoint`] keyed by its [`HostEndpoint::name`].
     #[must_use]
     pub fn with_host(mut self, host: HostEndpoint) -> Self {
-        self.hosts.insert(host.name.clone(), host);
+        self.data_mut().hosts.insert(host.name.clone(), host);
         self
     }
 
     /// Attaches an explicit raw [`Layer1Topology`] to this snapshot.
     #[must_use]
     pub fn with_layer1(mut self, layer1: Layer1Topology) -> Self {
-        self.layer1 = Some(layer1);
+        self.data_mut().layer1 = Some(layer1);
         self
     }
 
     /// Appends an [`ExternalBgpAnnouncement`] to this snapshot.
     #[must_use]
     pub fn with_external_bgp_announcement(mut self, announcement: ExternalBgpAnnouncement) -> Self {
-        self.external_bgp_announcements.push(announcement);
+        self.data_mut()
+            .external_bgp_announcements
+            .push(announcement);
         self
     }
 
     /// Returns all external BGP route announcements attached to this snapshot.
     pub fn external_bgp_announcements(&self) -> &[ExternalBgpAnnouncement] {
-        &self.external_bgp_announcements
+        self.inner
+            .as_deref()
+            .map_or(&[], |d| d.external_bgp_announcements.as_slice())
     }
 
     /// Returns mutable access to all device configurations keyed by canonical device name.
-    pub const fn devices_mut(&mut self) -> &mut BTreeMap<String, NeutralDeviceConfig> {
-        &mut self.devices
+    pub fn devices_mut(&mut self) -> &mut BTreeMap<String, NeutralDeviceConfig> {
+        &mut self.data_mut().devices
     }
 
     /// Returns all device configurations keyed by canonical device name.
-    pub const fn devices(&self) -> &BTreeMap<String, NeutralDeviceConfig> {
-        &self.devices
+    pub fn devices(&self) -> &BTreeMap<String, NeutralDeviceConfig> {
+        self.inner.as_deref().map_or(&EMPTY_DEVICES, |d| &d.devices)
     }
 
     /// Looks up a device configuration by name.
     pub fn device(&self, name: &str) -> Option<&NeutralDeviceConfig> {
-        self.devices.get(name)
+        self.devices().get(name)
     }
 
     /// Returns all host endpoints keyed by host name.
-    pub const fn hosts(&self) -> &BTreeMap<String, HostEndpoint> {
-        &self.hosts
+    pub fn hosts(&self) -> &BTreeMap<String, HostEndpoint> {
+        self.inner.as_deref().map_or(&EMPTY_HOSTS, |d| &d.hosts)
     }
 
     /// Looks up a host endpoint by name.
     pub fn host(&self, name: &str) -> Option<&HostEndpoint> {
-        self.hosts.get(name)
+        self.hosts().get(name)
     }
 
     /// Returns the raw (unfiltered) explicit Layer 1 topology, if supplied.
-    pub const fn raw_layer1(&self) -> Option<&Layer1Topology> {
-        self.layer1.as_ref()
+    pub fn raw_layer1(&self) -> Option<&Layer1Topology> {
+        self.inner.as_deref().and_then(|d| d.layer1.as_ref())
     }
 
     /// Looks up a device's [`NeutralInterface`] by [`NodeInterface`].
     pub fn interface(&self, endpoint: &NodeInterface) -> Option<&NeutralInterface> {
-        self.devices
+        self.devices()
             .get(&endpoint.node)
             .and_then(|device| device.model.interfaces.get(&endpoint.interface))
     }
@@ -350,7 +420,7 @@ impl NetworkSnapshot {
         if let Some(iface) = self.interface(endpoint) {
             return iface.enabled;
         }
-        if let Some(device) = self.devices.get(&endpoint.node) {
+        if let Some(device) = self.devices().get(&endpoint.node) {
             let subiface_prefix = format!("{}.", endpoint.interface);
             if device
                 .model
@@ -361,7 +431,7 @@ impl NetworkSnapshot {
                 return true;
             }
         }
-        if let Some(host) = self.hosts.get(&endpoint.node) {
+        if let Some(host) = self.hosts().get(&endpoint.node) {
             return host.enabled && host.interface == endpoint.interface;
         }
         false
@@ -372,7 +442,7 @@ impl NetworkSnapshot {
     /// A VLAN that is not explicitly declared in `NeutralConfig::vlans` is
     /// treated as active unless explicitly configured with `active = false`.
     pub fn is_vlan_active(&self, device_name: &str, vlan_id: u16) -> bool {
-        self.devices
+        self.devices()
             .get(device_name)
             .and_then(|device| device.model.vlans.get(&vlan_id))
             .is_none_or(|vlan| vlan.active)
@@ -381,7 +451,7 @@ impl NetworkSnapshot {
     /// Synthesizes the active [`Layer1Topology`] by filtering raw Layer 1 edges
     /// against administrative interface status on both endpoints.
     pub fn synthesize_layer1(&self) -> Option<Layer1Topology> {
-        self.layer1.as_ref().map(|raw| raw.filter_active(self))
+        self.raw_layer1().map(|raw| raw.filter_active(self))
     }
 
     /// Synthesizes the [`Layer2Topology`] from this snapshot's active Layer 1
@@ -404,12 +474,44 @@ impl NetworkSnapshot {
     pub fn synthesize(&self) -> SynthesizedTopology {
         let layer1 = self.synthesize_layer1();
         let layer2 = Layer2Topology::synthesize(self, layer1.as_ref());
-        let layer3 = Layer3Topology::synthesize(self, &layer2);
-        let vxlan_edges = synthesize_vxlan_edges(self);
-        let tunnel_edges = synthesize_tunnel_edges(self);
-        let mlag_pairs = synthesize_mlag_pairs(self, layer1.as_ref());
+        let has_tunnels = self.devices().values().any(|d| {
+            d.model
+                .interfaces
+                .values()
+                .any(|i| i.enabled && i.tunnel.is_some())
+        });
+        let tunnel_edges = if has_tunnels {
+            synthesize_tunnel_edges(self)
+        } else {
+            Vec::new()
+        };
+        let layer3 =
+            Layer3Topology::synthesize_with_context(self, &layer2, layer1.as_ref(), &tunnel_edges);
+        let has_vxlan = self
+            .devices()
+            .values()
+            .any(|d| !d.model.vxlan_vnis.is_empty());
+        let vxlan_edges = if has_vxlan {
+            synthesize_vxlan_edges(self)
+        } else {
+            Vec::new()
+        };
+        let has_mlag = self.devices().values().any(|d| d.model.mlag.is_some());
+        let mlag_pairs = if has_mlag {
+            synthesize_mlag_pairs(self, layer1.as_ref())
+        } else {
+            Vec::new()
+        };
         let ip_owners = IpOwners::synthesize(self, &layer2);
-        let sdwan_overlay_edges = synthesize_sdwan_overlay_edges(self);
+        let has_sdwan = self
+            .devices()
+            .values()
+            .any(|d| d.model.sdwan_overlay.is_some());
+        let sdwan_overlay_edges = if has_sdwan {
+            synthesize_sdwan_overlay_edges(self)
+        } else {
+            Vec::new()
+        };
         let stp = layer2.stp().clone();
         SynthesizedTopology {
             layer1,

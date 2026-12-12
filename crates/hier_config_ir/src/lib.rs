@@ -27,7 +27,7 @@ pub mod vrf_leak;
 
 pub use codec::{
     LowerError, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec, RenderError, RenderMode, RenderOutput,
-    lower_tree_with_codec, render_tree_with_codec,
+    lower_tree_model_only_with_codec, lower_tree_with_codec, render_tree_with_codec,
 };
 pub use evpn::{
     DEFAULT_FHRP_PRIORITY, DEFAULT_VXLAN_UDP_PORT, EvpnType2Route, EvpnType3Route, EvpnType5Route,

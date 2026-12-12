@@ -8,11 +8,11 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, config_from_text};
+use hier_config_codecs::lower_tree_model_only;
+use hier_config_core::{Driver, Platform, parse_tree, reject_structured_format};
 use hier_config_ir::{
     AclAction, AclLine, BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
-    Ipv6Prefix, PortRange,
+    Ipv6Prefix, NeutralDeviceConfig, PortRange,
 };
 use hier_config_topology::{
     ExternalBgpAnnouncement, HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot,
@@ -394,18 +394,28 @@ impl BatfishSnapshotLoader {
             let raw_text = tracker.read_utf8_file(&confined_file)?;
             let platform = detect_platform(&raw_text, Some(file_name));
             let cleaned_text = preprocess_batfish_config(platform, &raw_text);
-            let tree = config_from_text(platform, &cleaned_text).map_err(|err| {
+            reject_structured_format(&cleaned_text).map_err(|err| {
                 SnapshotLoadError::ConfigParse {
                     path: confined_file.clone(),
                     platform,
                     message: err.to_string(),
                 }
             })?;
-            let device = lower_tree(&tree).map_err(|err| SnapshotLoadError::ConfigLower {
-                path: confined_file.clone(),
-                platform,
-                message: err.to_string(),
+            let driver = (*Driver::cached_for_platform(platform)).clone();
+            let tree = parse_tree(driver, &cleaned_text).map_err(|err| {
+                SnapshotLoadError::ConfigParse {
+                    path: confined_file.clone(),
+                    platform,
+                    message: err.to_string(),
+                }
             })?;
+            let model =
+                lower_tree_model_only(tree).map_err(|err| SnapshotLoadError::ConfigLower {
+                    path: confined_file.clone(),
+                    platform,
+                    message: err.to_string(),
+                })?;
+            let device = NeutralDeviceConfig::from_model(model);
             let fallback_name = entry_path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -419,7 +429,7 @@ impl BatfishSnapshotLoader {
                 .unwrap_or(fallback_name);
 
             device_platforms.insert(device_name.clone(), platform);
-            *snapshot = std::mem::take(snapshot).with_device(device_name, device);
+            snapshot.devices_mut().insert(device_name, device);
         }
 
         Ok(())

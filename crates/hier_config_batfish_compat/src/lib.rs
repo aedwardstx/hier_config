@@ -18,6 +18,6 @@ pub use loader::{
     SnapshotLoadConfig, SnapshotLoadError, detect_platform, parse_iptables_filter_table,
 };
 pub use runner::{
-    BatfishRefTestRunner, CanonicalSpec, CanonicalSpecBundle, CaseResult, CaseStatus, ParityReport,
-    ParitySummary, RefTestError, SpecAssertion,
+    BatfishRefTestRunner, BatfishSnapshotCache, CanonicalSpec, CanonicalSpecBundle, CaseResult,
+    CaseStatus, ParityReport, ParitySummary, RefTestError, SpecAssertion,
 };

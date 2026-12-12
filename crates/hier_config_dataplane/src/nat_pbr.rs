@@ -2,6 +2,7 @@
 //! Policy-Based Routing (PBR) evaluation helpers for [`crate::TracerouteEngine`]
 //! and [`crate::SymbolicReachabilityEngine`].
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -90,6 +91,24 @@ pub fn expand_object_groups(config: &NeutralConfig, acl: &IpAccessList) -> IpAcc
         name: acl.name.clone(),
         lines: expanded_lines,
     }
+}
+
+/// Returns a borrowed [`IpAccessList`] when no line references an object-group,
+/// or expands object-group references into an owned [`IpAccessList`] otherwise.
+#[must_use]
+pub fn expand_object_groups_cow<'a>(
+    config: &NeutralConfig,
+    acl: &'a IpAccessList,
+) -> Cow<'a, IpAccessList> {
+    let has_any_ref = acl.lines.iter().any(|line| {
+        line.src_object_group.is_some()
+            || line.dst_object_group.is_some()
+            || line.service_object_group.is_some()
+    });
+    if !has_any_ref {
+        return Cow::Borrowed(acl);
+    }
+    Cow::Owned(expand_object_groups(config, acl))
 }
 
 /// Resolves a named [`hier_config_ir::NetworkObjectGroup`] recursively with

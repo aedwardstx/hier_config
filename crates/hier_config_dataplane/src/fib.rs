@@ -5,7 +5,7 @@
 //! deterministic ECMP sets of [`FibAction`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 use hier_config_ir::{
     DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, SwitchportMode,
@@ -104,35 +104,6 @@ impl<T> PrefixTrie<T> {
         }
         best
     }
-
-    fn entries(&self) -> Vec<(u128, u8, &T)> {
-        let mut out = Vec::new();
-        self.collect_entries(0, 0, 0, &mut out);
-        out
-    }
-
-    fn collect_entries<'a>(
-        &'a self,
-        node_idx: usize,
-        prefix_bits: u128,
-        depth: u8,
-        out: &mut Vec<(u128, u8, &'a T)>,
-    ) {
-        let node = &self.nodes[node_idx];
-        if let Some(val) = node.value.as_ref() {
-            out.push((prefix_bits, depth, val));
-        }
-        if depth >= self.max_bits {
-            return;
-        }
-        let shift = u32::from(self.max_bits - 1 - depth);
-        if let Some(left) = node.children[0] {
-            self.collect_entries(left, prefix_bits, depth + 1, out);
-        }
-        if let Some(right) = node.children[1] {
-            self.collect_entries(right, prefix_bits | (1u128 << shift), depth + 1, out);
-        }
-    }
 }
 
 /// Immutable per-VRF Forwarding Information Base backed by IPv4 and IPv6 LPM tries.
@@ -141,6 +112,8 @@ pub struct VrfFib {
     vrf: String,
     v4: PrefixTrie<Vec<FibAction>>,
     v6: PrefixTrie<Vec<FibAction>>,
+    v4_sorted: Vec<(Ipv4Prefix, Vec<FibAction>)>,
+    v6_sorted: Vec<(Ipv6Prefix, Vec<FibAction>)>,
 }
 
 impl VrfFib {
@@ -150,6 +123,8 @@ impl VrfFib {
             vrf: vrf.into(),
             v4: PrefixTrie::new(32),
             v6: PrefixTrie::new(128),
+            v4_sorted: Vec::new(),
+            v6_sorted: Vec::new(),
         }
     }
 
@@ -195,18 +170,35 @@ impl VrfFib {
             let action_vec: Vec<FibAction> = actions.into_iter().collect();
             match prefix {
                 IpPrefix::V4(v4) => {
+                    let canon = v4.canonical();
                     fib.v4.insert(
-                        u128::from(v4.network().to_bits()),
-                        v4.prefix_len(),
-                        action_vec,
+                        u128::from(canon.network().to_bits()),
+                        canon.prefix_len(),
+                        action_vec.clone(),
                     );
+                    fib.v4_sorted.push((canon, action_vec));
                 }
                 IpPrefix::V6(v6) => {
-                    fib.v6
-                        .insert(v6.network().to_bits(), v6.prefix_len(), action_vec);
+                    let canon = v6.canonical();
+                    fib.v6.insert(
+                        canon.network().to_bits(),
+                        canon.prefix_len(),
+                        action_vec.clone(),
+                    );
+                    fib.v6_sorted.push((canon, action_vec));
                 }
             }
         }
+        fib.v4_sorted.sort_by(|(a, _), (b, _)| {
+            b.prefix_len()
+                .cmp(&a.prefix_len())
+                .then_with(|| a.addr().cmp(&b.addr()))
+        });
+        fib.v6_sorted.sort_by(|(a, _), (b, _)| {
+            b.prefix_len()
+                .cmp(&a.prefix_len())
+                .then_with(|| a.addr().cmp(&b.addr()))
+        });
         fib
     }
 
@@ -218,43 +210,28 @@ impl VrfFib {
         }
     }
 
+    pub(crate) fn ipv4_sorted_entries(&self) -> &[(Ipv4Prefix, Vec<FibAction>)] {
+        &self.v4_sorted
+    }
+
+    pub(crate) fn ipv6_sorted_entries(&self) -> &[(Ipv6Prefix, Vec<FibAction>)] {
+        &self.v6_sorted
+    }
+
     /// Returns all IPv4 FIB entries sorted from most-specific (`/32`) to least-specific (`/0`).
     pub fn ipv4_entries_most_specific_first(&self) -> Vec<(Ipv4Prefix, &[FibAction])> {
-        let mut entries: Vec<(Ipv4Prefix, &[FibAction])> = self
-            .v4
-            .entries()
-            .into_iter()
-            .filter_map(|(bits, len, actions)| {
-                let raw = u32::try_from(bits).ok()?;
-                let prefix = Ipv4Prefix::new(Ipv4Addr::from_bits(raw), len).ok()?;
-                Some((prefix, actions.as_slice()))
-            })
-            .collect();
-        entries.sort_by(|(a, _), (b, _)| {
-            b.prefix_len()
-                .cmp(&a.prefix_len())
-                .then_with(|| a.addr().cmp(&b.addr()))
-        });
-        entries
+        self.v4_sorted
+            .iter()
+            .map(|(prefix, actions)| (*prefix, actions.as_slice()))
+            .collect()
     }
 
     /// Returns all IPv6 FIB entries sorted from most-specific (`/128`) to least-specific (`/0`).
     pub fn ipv6_entries_most_specific_first(&self) -> Vec<(Ipv6Prefix, &[FibAction])> {
-        let mut entries: Vec<(Ipv6Prefix, &[FibAction])> = self
-            .v6
-            .entries()
-            .into_iter()
-            .filter_map(|(bits, len, actions)| {
-                let prefix = Ipv6Prefix::new(Ipv6Addr::from_bits(bits), len).ok()?;
-                Some((prefix, actions.as_slice()))
-            })
-            .collect();
-        entries.sort_by(|(a, _), (b, _)| {
-            b.prefix_len()
-                .cmp(&a.prefix_len())
-                .then_with(|| a.addr().cmp(&b.addr()))
-        });
-        entries
+        self.v6_sorted
+            .iter()
+            .map(|(prefix, actions)| (*prefix, actions.as_slice()))
+            .collect()
     }
 }
 

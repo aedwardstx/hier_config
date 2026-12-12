@@ -19,7 +19,7 @@ use crate::header_space::{
     Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
     PortRange as HsPortRange, TcpFlagsMatch,
 };
-use crate::nat_pbr::expand_object_groups;
+use crate::nat_pbr::expand_object_groups_cow;
 
 /// Result of evaluating a concrete [`Flow`] against an ACL (`testFilters`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -90,7 +90,7 @@ pub fn test_filter_with_config(
     acl: &IpAccessList,
     flow: Flow,
 ) -> FilterResult {
-    let expanded = expand_object_groups(config, acl);
+    let expanded = expand_object_groups_cow(config, acl);
     test_filter(&expanded, flow)
 }
 
@@ -163,7 +163,7 @@ pub fn compile_acl_to_bdds_with_config(
     config: &NeutralConfig,
     acl: &IpAccessList,
 ) -> Result<CompiledAcl, BddLimitError> {
-    let expanded = expand_object_groups(config, acl);
+    let expanded = expand_object_groups_cow(config, acl);
     compile_acl_to_bdds(arena, &expanded)
 }
 
@@ -229,7 +229,7 @@ pub fn filter_line_reachability_with_config(
     config: &NeutralConfig,
     acl: &IpAccessList,
 ) -> Result<Vec<ShadowedLine>, BddLimitError> {
-    let expanded = expand_object_groups(config, acl);
+    let expanded = expand_object_groups_cow(config, acl);
     filter_line_reachability(arena, &expanded)
 }
 

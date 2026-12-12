@@ -13,7 +13,9 @@
 use std::error::Error;
 use std::fmt;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
+
+const INITIAL_ARENA_CAPACITY: usize = 512;
 
 /// Variable index in a [`BddArena`]. Smaller indices appear closer to the root.
 pub type BddVar = u16;
@@ -122,12 +124,16 @@ impl BddArena {
             low: BddId::TRUE,
             high: BddId::TRUE,
         };
+        let cap = max_nodes.min(INITIAL_ARENA_CAPACITY);
+        let mut nodes = Vec::with_capacity(cap.saturating_add(2));
+        nodes.push(sentinel_false);
+        nodes.push(sentinel_true);
         Self {
-            nodes: vec![sentinel_false, sentinel_true],
-            unique: FxHashMap::default(),
-            not_cache: FxHashMap::default(),
-            and_cache: FxHashMap::default(),
-            or_cache: FxHashMap::default(),
+            nodes,
+            unique: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher),
+            not_cache: FxHashMap::with_capacity_and_hasher(cap / 2, FxBuildHasher),
+            and_cache: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher),
+            or_cache: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher),
             xor_cache: FxHashMap::default(),
             ite_cache: FxHashMap::default(),
             max_nodes,
@@ -517,6 +523,26 @@ impl BddArena {
         };
         cache.insert(id, res);
         Ok(res)
+    }
+
+    /// Conjoins `(var == value)` onto `tail` when `var` is strictly above every
+    /// variable in `tail` (`var < top_var(tail)`), constructing the reduced node
+    /// directly via `mk` without intermediate single-literal allocations.
+    pub(crate) fn conj_var_above(
+        &mut self,
+        var: BddVar,
+        value: bool,
+        tail: BddId,
+    ) -> Result<BddId, BddLimitError> {
+        if tail.is_false() {
+            return Ok(BddId::FALSE);
+        }
+        debug_assert!(self.node_var(tail).is_none_or(|tv| var < tv));
+        if value {
+            self.mk(var, BddId::FALSE, tail)
+        } else {
+            self.mk(var, tail, BddId::FALSE)
+        }
     }
 
     fn mk(&mut self, var: BddVar, low: BddId, high: BddId) -> Result<BddId, BddLimitError> {

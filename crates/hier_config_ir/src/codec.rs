@@ -2,7 +2,7 @@
 
 use crate::residual::{ConsumedNodes, ResidualConfig};
 use crate::schema::{NeutralConfig, NeutralDeviceConfig};
-use hier_config_core::{Platform, Tree, TreeError};
+use hier_config_core::{DriverRules, Platform, Tree, TreeError};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -186,6 +186,16 @@ pub trait PlatformCodec: Send + Sync {
         Ok(tree.clone())
     }
 
+    /// Normalizes an owned [`Tree`] before lowering, avoiding a full clone when
+    /// the codec can canonicalize in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LowerError`] if canonicalization fails.
+    fn canonicalize_owned_tree(&self, tree: Tree) -> Result<Tree, LowerError> {
+        self.canonicalize_tree(&tree)
+    }
+
     /// Lowers a canonicalized [`Tree`] into a [`NeutralConfig`], marking every
     /// consumed [`hier_config_core::NodeId`] in `consumed`.
     ///
@@ -221,6 +231,32 @@ pub fn lower_tree_with_codec(
     let model = codec.lower(&canonical, &mut consumed)?;
     let residual = ResidualConfig::from_unconsumed(&canonical, &consumed)?;
     Ok(NeutralDeviceConfig { model, residual })
+}
+
+/// Lowers an owned `tree` into a [`NeutralConfig`] model without projecting an
+/// unmodeled [`ResidualConfig`] tree.
+///
+/// Used by analysis-only consumers (such as multi-device topology and Batfish
+/// snapshot loaders) that never re-emit vendor CLI text, avoiding residual tree
+/// construction and retaining zero per-device [`DriverRules`] copies in memory.
+///
+/// # Errors
+///
+/// Returns [`LowerError`] if canonicalization or lowering fails.
+pub fn lower_tree_model_only_with_codec(
+    mut tree: Tree,
+    codec: &dyn PlatformCodec,
+) -> Result<NeutralConfig, LowerError> {
+    let parent_dup = std::mem::take(&mut tree.driver.rules.parent_allows_duplicate_child);
+    let indentation = tree.driver.rules.indentation;
+    tree.driver.rules = DriverRules {
+        indentation,
+        parent_allows_duplicate_child: parent_dup,
+        ..DriverRules::default()
+    };
+    let canonical = codec.canonicalize_owned_tree(tree)?;
+    let mut consumed = ConsumedNodes::for_tree(&canonical);
+    codec.lower(&canonical, &mut consumed)
 }
 
 /// Renders `config` using an explicit [`PlatformCodec`] and [`RenderMode`].
