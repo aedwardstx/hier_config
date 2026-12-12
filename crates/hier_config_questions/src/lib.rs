@@ -7,6 +7,7 @@
 pub mod answer;
 pub mod assertions;
 pub mod audit;
+pub mod evpn;
 pub mod isis;
 pub mod questions;
 pub mod routing_sessions;
@@ -20,6 +21,10 @@ pub use assertions::{
 pub use audit::{
     AdjacencyProtocol, AuditFinding, AuditReport, EndpointSelector, NetworkAssertion,
     NetworkAuditSuite,
+};
+pub use evpn::{
+    EvpnRibQuestion, IpsecEdgesQuestion, MlagPropertiesQuestion, VrrpHsrpPropertiesQuestion,
+    VxlanEdgesQuestion, VxlanVniPropertiesQuestion,
 };
 pub use isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
 pub use questions::{

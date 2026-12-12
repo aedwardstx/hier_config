@@ -24,6 +24,7 @@ use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 pub mod acl;
 pub mod bdd;
 pub mod control_plane;
+pub mod evpn;
 pub mod fib;
 pub mod header_space;
 pub mod isis;
@@ -40,6 +41,7 @@ pub use control_plane::{
     BgpOrigin, BgpRoute, DEFAULT_BGP_LOCAL_PREFERENCE, DataplaneReport,
     MAX_CONTROL_PLANE_ITERATIONS, effective_bgp_router_id, resolve_local_bgp_ip,
 };
+pub use evpn::{EvpnRib, EvpnTables};
 pub use fib::{FibAction, VrfFib, compile_device_fibs, compile_host_fibs};
 pub use header_space::{
     Flow, HeaderError, HeaderSpace, IpPrefix, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
@@ -50,9 +52,9 @@ pub use isis::{
 };
 pub use rib::{
     CONNECTED_ADMIN_DISTANCE, DEFAULT_STATIC_ADMIN_DISTANCE, EBGP_ADMIN_DISTANCE,
-    IBGP_ADMIN_DISTANCE, ISIS_ADMIN_DISTANCE, MAX_RECURSION_DEPTH, OSPF_ADMIN_DISTANCE,
-    ResolvedNextHop, RibNextHop, RibRoute, RouteProtocol, VrfRib, canonical_prefix,
-    compute_device_ribs, compute_host_ribs, prefix_contains,
+    EVPN_ADMIN_DISTANCE, IBGP_ADMIN_DISTANCE, ISIS_ADMIN_DISTANCE, MAX_RECURSION_DEPTH,
+    OSPF_ADMIN_DISTANCE, ResolvedNextHop, RibNextHop, RibRoute, RouteProtocol, VrfRib,
+    canonical_prefix, compute_device_ribs, compute_host_ribs, prefix_contains,
 };
 pub use symbolic::{
     DifferentialReachabilityResult, DispositionDiff, ReachabilityResult, SymbolicReachabilityEngine,
@@ -74,6 +76,7 @@ pub struct Dataplane {
     ribs: BTreeMap<String, BTreeMap<String, VrfRib>>,
     bgp_loc_ribs: BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>,
     isis_adjacencies: Vec<IsisAdjacency>,
+    evpn_ribs: EvpnTables,
     fibs: BTreeMap<String, BTreeMap<String, VrfFib>>,
     report: DataplaneReport,
 }
@@ -115,6 +118,7 @@ impl Dataplane {
             ribs: cp.ribs,
             bgp_loc_ribs: cp.bgp_loc_ribs,
             isis_adjacencies: cp.isis_adjacencies,
+            evpn_ribs: cp.evpn_ribs,
             fibs,
             report: cp.report,
         }
@@ -137,6 +141,16 @@ impl Dataplane {
     /// Returns all established directed IS-IS L1/L2 adjacencies in this dataplane.
     pub fn isis_adjacencies(&self) -> &[IsisAdjacency] {
         &self.isis_adjacencies
+    }
+
+    /// Returns all per-device converged EVPN RIBs.
+    pub const fn evpn_ribs(&self) -> &EvpnTables {
+        &self.evpn_ribs
+    }
+
+    /// Returns the converged [`EvpnRib`] for `node`, if present.
+    pub fn evpn_rib(&self, node: &str) -> Option<&EvpnRib> {
+        self.evpn_ribs.get(node)
     }
 
     /// Returns the underlying [`NetworkSnapshot`].

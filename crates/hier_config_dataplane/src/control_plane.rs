@@ -19,6 +19,7 @@ use hier_config_ir::{
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
+use crate::evpn::{EvpnTables, append_evpn_type5_rib_routes, compute_next_evpn_tables};
 use crate::isis::{
     IsisAdjacency, IsisTables, append_isis_rib_routes, compute_isis_adjacencies,
     compute_next_isis_tables,
@@ -104,10 +105,12 @@ pub(crate) struct ControlPlaneOutput {
     pub ribs: BTreeMap<String, BTreeMap<String, VrfRib>>,
     pub bgp_loc_ribs: BTreeMap<String, BTreeMap<String, BTreeMap<IpPrefix, BgpRoute>>>,
     pub isis_adjacencies: Vec<IsisAdjacency>,
+    pub evpn_ribs: EvpnTables,
     pub report: DataplaneReport,
 }
 
-/// Runs bounded iterative OSPF + BGP convergence over `snapshot` and `topology`.
+/// Runs bounded iterative OSPF + BGP + IS-IS + EVPN convergence over `snapshot` and `topology`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn converge_control_plane(
     snapshot: &NetworkSnapshot,
     topology: &SynthesizedTopology,
@@ -127,12 +130,14 @@ pub(crate) fn converge_control_plane(
         !d.model.ospf_processes.is_empty()
             || !d.model.isis_processes.is_empty()
             || !d.model.bgp_processes.is_empty()
+            || !d.model.vxlan_vnis.is_empty()
     });
     if !has_dynamic_routing {
         return ControlPlaneOutput {
             ribs,
             bgp_loc_ribs: BTreeMap::new(),
             isis_adjacencies: Vec::new(),
+            evpn_ribs: BTreeMap::new(),
             report: DataplaneReport {
                 converged: true,
                 iterations: 1,
@@ -148,6 +153,7 @@ pub(crate) fn converge_control_plane(
     let mut ospf_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, Vec<OspfRoute>>> = BTreeMap::new();
     let mut isis_tables: IsisTables = BTreeMap::new();
     let mut bgp_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>> = BTreeMap::new();
+    let mut evpn_tables: EvpnTables = BTreeMap::new();
 
     let mut last_changed_nodes: BTreeSet<String> = BTreeSet::new();
     let mut converged = false;
@@ -164,18 +170,20 @@ pub(crate) fn converge_control_plane(
             &ip_owner_index,
             &direct_l3_pairs,
         );
+        let next_evpn = compute_next_evpn_tables(snapshot, &ribs);
 
         let mut next_ribs = ribs.clone();
         let mut changed_nodes = BTreeSet::new();
 
         for (device_name, device) in snapshot.devices() {
-            let dynamic_by_vrf = collect_dynamic_rib_routes(
+            let mut dynamic_by_vrf = collect_dynamic_rib_routes(
                 device_name,
                 &device.model,
                 &next_ospf,
                 &next_isis,
                 &next_bgp,
             );
+            append_evpn_type5_rib_routes(device_name, &next_evpn, &ribs, &mut dynamic_by_vrf);
             let updated_device_ribs =
                 compute_device_ribs_with_dynamic(&device.model, &dynamic_by_vrf);
 
@@ -183,8 +191,9 @@ pub(crate) fn converge_control_plane(
             let ospf_changed = device_state_changed(device_name, &ospf_tables, &next_ospf);
             let isis_changed = device_state_changed(device_name, &isis_tables, &next_isis);
             let bgp_changed = device_state_changed(device_name, &bgp_tables, &next_bgp);
+            let evpn_changed = evpn_tables.get(device_name) != next_evpn.get(device_name);
 
-            if rib_changed || ospf_changed || isis_changed || bgp_changed {
+            if rib_changed || ospf_changed || isis_changed || bgp_changed || evpn_changed {
                 changed_nodes.insert(device_name.clone());
             }
             next_ribs.insert(device_name.clone(), updated_device_ribs);
@@ -194,6 +203,7 @@ pub(crate) fn converge_control_plane(
         ospf_tables = next_ospf;
         isis_tables = next_isis;
         bgp_tables = next_bgp;
+        evpn_tables = next_evpn;
 
         if changed_nodes.is_empty() {
             converged = true;
@@ -215,6 +225,7 @@ pub(crate) fn converge_control_plane(
         ribs,
         bgp_loc_ribs,
         isis_adjacencies,
+        evpn_ribs: evpn_tables,
         report: DataplaneReport {
             converged,
             iterations: iterations_run,
@@ -856,7 +867,8 @@ fn collect_local_bgp_originations(
             RouteProtocol::IsisL1
             | RouteProtocol::IsisL2
             | RouteProtocol::Ebgp
-            | RouteProtocol::Ibgp => (false, None),
+            | RouteProtocol::Ibgp
+            | RouteProtocol::EvpnType5 => (false, None),
         };
         if !enabled {
             continue;

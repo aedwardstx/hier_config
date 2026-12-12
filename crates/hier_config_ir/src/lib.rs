@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+pub mod evpn;
 pub mod isis;
 pub mod primitives;
 pub mod residual;
@@ -20,6 +21,10 @@ pub mod secret;
 pub use codec::{
     LowerError, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec, RenderError, RenderMode, RenderOutput,
     lower_tree_with_codec, render_tree_with_codec,
+};
+pub use evpn::{
+    DEFAULT_FHRP_PRIORITY, DEFAULT_VXLAN_UDP_PORT, EvpnType2Route, EvpnType3Route, EvpnType5Route,
+    FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
 pub use isis::{
     DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,

@@ -4,6 +4,11 @@
 //! interfaces, IPv4/IPv6 addresses, dot1q access/trunk settings, LAG membership,
 //! IPv4/IPv6 ACLs, and global/VRF static routes.
 
+use crate::evpn_topo_codecs::{
+    emit_fhrp_lines, emit_nxos_nve, emit_nxos_vpc_domain, emit_tunnel_lines,
+    emit_vlan_rewrite_line, lower_fhrp_line, lower_nxos_nve_stanza, lower_nxos_vpc_domain,
+    lower_tunnel_line, lower_vlan_rewrite_line,
+};
 use crate::platforms::arista_eos::canonicalize_port_token;
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
@@ -122,11 +127,13 @@ impl PlatformCodec for CiscoNxosCodec {
             tree.add_child(tree.root, &format!("hostname {hostname}"), false, false)?;
         }
 
-        emit_vlans(&mut tree, &model.vlans)?;
+        emit_vlans(&mut tree, model)?;
         emit_vrfs_and_vrf_routes(&mut tree, model)?;
         emit_ipv4_acls(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_acls(&mut tree, &model.ipv6_acls)?;
-        emit_interfaces(&mut tree, &model.interfaces)?;
+        emit_interfaces(&mut tree, model)?;
+        emit_nxos_nve(&mut tree, model)?;
+        emit_nxos_vpc_domain(&mut tree, model)?;
         emit_global_static_routes(&mut tree, &model.static_routes)?;
 
         Ok(tree)
@@ -481,7 +488,13 @@ fn lower_nxos_root_node(
     } else if let Some(rest) = text.strip_prefix("vlan ") {
         lower_vlan_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("interface ") {
-        lower_interface_stanza(tree, child_id, rest.trim(), model, consumed);
+        if rest.trim().to_ascii_lowercase().starts_with("nve") {
+            lower_nxos_nve_stanza(tree, child_id, model, consumed);
+        } else {
+            lower_interface_stanza(tree, child_id, rest.trim(), model, consumed);
+        }
+    } else if let Some(rest) = text.strip_prefix("vpc domain ") {
+        lower_nxos_vpc_domain(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("ip route ") {
         if node.is_leaf() && lower_ipv4_static_route(DEFAULT_VRF, rest.trim(), text, model) {
             consumed.mark(child_id);
@@ -542,6 +555,16 @@ fn lower_vrf_stanza(
                 vrf.route_distinguisher = Some(rd.trim().to_string());
                 consumed.mark(child_id);
             }
+        } else if let Some(vni_s) = text.strip_prefix("vni ")
+            && let Ok(vni) = vni_s.trim().parse::<u32>()
+        {
+            let entry = model
+                .vxlan_vnis
+                .entry(vni)
+                .or_insert_with(|| hier_config_ir::VxlanVniConfig::l3(vni, vrf_name));
+            entry.is_l3 = true;
+            entry.vrf = Some(vrf_name.to_string());
+            consumed.mark(child_id);
         } else if let Some(rest) = text.strip_prefix("ip route ") {
             if lower_ipv4_static_route(vrf_name, rest.trim(), text, model) {
                 consumed.mark(child_id);
@@ -599,6 +622,16 @@ fn lower_vlan_stanza(
         } else if text == "state active" || text == "no shutdown" {
             vlan.active = true;
             consumed.mark(child_id);
+        } else if let Some(vni_s) = text.strip_prefix("vn-segment ")
+            && let Ok(vni) = vni_s.trim().parse::<u32>()
+        {
+            let entry = model
+                .vxlan_vnis
+                .entry(vni)
+                .or_insert_with(|| hier_config_ir::VxlanVniConfig::l2(vni, vlan_id));
+            entry.is_l3 = false;
+            entry.vlan = Some(vlan_id);
+            consumed.mark(child_id);
         }
     }
 }
@@ -630,6 +663,8 @@ fn lower_interface_stanza(
     }
 
     let mut refs = Vec::new();
+    let mut vpc_peer_link = false;
+    let mut vpc_id: Option<u32> = None;
     for child_id in children {
         let Some(child) = tree.get(child_id) else {
             continue;
@@ -640,7 +675,28 @@ fn lower_interface_stanza(
         let text = child.text.trim();
         if lower_interface_leaf(text, &name, iface, &mut refs) {
             consumed.mark(child_id);
+        } else if text == "vpc peer-link" {
+            vpc_peer_link = true;
+            consumed.mark(child_id);
+        } else if let Some(id_s) = text.strip_prefix("vpc ")
+            && let Ok(id) = id_s.trim().parse::<u32>()
+        {
+            vpc_id = Some(id);
+            consumed.mark(child_id);
         }
+    }
+    if vpc_peer_link {
+        model
+            .mlag
+            .get_or_insert_with(hier_config_ir::MlagDomain::default)
+            .peer_link = Some(name.clone());
+    }
+    if let Some(id) = vpc_id {
+        model
+            .mlag
+            .get_or_insert_with(hier_config_ir::MlagDomain::default)
+            .member_lags
+            .insert(id, name);
     }
     model.structure_references.extend(refs);
 }
@@ -652,6 +708,12 @@ fn lower_interface_leaf(
     refs: &mut Vec<StructureRef>,
 ) -> bool {
     if lower_interface_l3_leaf(text, iface_name, iface, refs) {
+        return true;
+    }
+    if lower_fhrp_line(text, iface)
+        || lower_tunnel_line(text, iface)
+        || lower_vlan_rewrite_line(text, iface)
+    {
         return true;
     }
     lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs)
@@ -1283,14 +1345,21 @@ fn parse_acl_tail(tokens: &[&str], protocol: IpProtocol) -> Option<AclTail> {
 // Emission helpers
 // ---------------------------------------------------------------------------
 
-fn emit_vlans(tree: &mut Tree, vlans: &BTreeMap<u16, NeutralVlan>) -> Result<(), RenderError> {
-    for vlan in vlans.values() {
+fn emit_vlans(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for vlan in model.vlans.values() {
         let node = tree.add_child(tree.root, &format!("vlan {}", vlan.id), false, false)?;
         if let Some(name) = &vlan.name {
             tree.add_child(node, &format!("name {name}"), false, false)?;
         }
         if !vlan.active {
             tree.add_child(node, "state suspend", false, false)?;
+        }
+        if let Some(vni) = model
+            .vxlan_vnis
+            .values()
+            .find(|v| !v.is_l3 && v.vlan == Some(vlan.id))
+        {
+            tree.add_child(node, &format!("vn-segment {}", vni.vni), false, false)?;
         }
     }
     Ok(())
@@ -1314,6 +1383,13 @@ fn emit_vrfs_and_vrf_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<()
                 tree.add_child(node, &format!("rd {rd}"), false, false)?;
             }
         }
+        if let Some(vni) = model
+            .vxlan_vnis
+            .values()
+            .find(|v| v.is_l3 && v.vrf.as_deref() == Some(vrf_name.as_str()))
+        {
+            tree.add_child(node, &format!("vni {}", vni.vni), false, false)?;
+        }
         for route in model.static_routes.iter().filter(|r| r.vrf == vrf_name) {
             let line = format_static_route(route)?;
             tree.add_child(node, &line, false, false)?;
@@ -1322,11 +1398,8 @@ fn emit_vrfs_and_vrf_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<()
     Ok(())
 }
 
-fn emit_interfaces(
-    tree: &mut Tree,
-    interfaces: &BTreeMap<String, NeutralInterface>,
-) -> Result<(), RenderError> {
-    for iface in interfaces.values() {
+fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for iface in model.interfaces.values() {
         let node = tree.add_child(
             tree.root,
             &format!("interface {}", iface.name),
@@ -1335,6 +1408,16 @@ fn emit_interfaces(
         )?;
         emit_interface_l2_and_meta(tree, node, iface)?;
         emit_interface_l3_and_acl(tree, node, iface)?;
+        if let Some(mlag) = &model.mlag {
+            if mlag.peer_link.as_deref() == Some(iface.name.as_str()) {
+                tree.add_child(node, "vpc peer-link", false, false)?;
+            }
+            for (&id, member) in &mlag.member_lags {
+                if member == &iface.name {
+                    tree.add_child(node, &format!("vpc {id}"), false, false)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1397,6 +1480,9 @@ fn emit_interface_l2_and_meta(
             false,
         )?;
     }
+    emit_vlan_rewrite_line(tree, node, iface, false)?;
+    emit_fhrp_lines(tree, node, iface, false)?;
+    emit_tunnel_lines(tree, node, iface)?;
     Ok(())
 }
 

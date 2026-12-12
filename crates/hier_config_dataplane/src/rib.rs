@@ -35,6 +35,9 @@ pub const ISIS_ADMIN_DISTANCE: u8 = 115;
 /// Administrative distance for internal BGP (iBGP) routes.
 pub const IBGP_ADMIN_DISTANCE: u8 = 200;
 
+/// Administrative distance for EVPN Type-5 (symmetric IRB) routes.
+pub const EVPN_ADMIN_DISTANCE: u8 = 200;
+
 /// Maximum recursive next-hop resolution depth to prevent unbounded recursion.
 pub const MAX_RECURSION_DEPTH: usize = 16;
 
@@ -58,6 +61,8 @@ pub enum RouteProtocol {
     Ebgp,
     /// Internal BGP (iBGP) route.
     Ibgp,
+    /// BGP EVPN Type-5 (IP prefix / symmetric IRB) route.
+    EvpnType5,
 }
 
 /// Forwarding target stored in a [`RibRoute`].

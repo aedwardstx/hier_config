@@ -18,11 +18,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod advanced;
 pub mod layer1;
 pub mod layer2;
 pub mod layer3;
 pub mod snapshot;
 
+pub use advanced::{
+    FhrpActiveOwner, IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, match_vlan_rewrite_pairs,
+    resolve_fhrp_active_owners, resolve_vtep_ip, synthesize_mlag_pairs, synthesize_tunnel_edges,
+    synthesize_tunnel_l3_edges, synthesize_vxlan_edges,
+};
 pub use layer1::{Layer1Edge, Layer1Topology};
 pub use layer2::{Layer2Edge, Layer2Node, Layer2Topology};
 pub use layer3::{Layer3Edge, Layer3Topology};

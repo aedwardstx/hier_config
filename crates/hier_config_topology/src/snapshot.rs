@@ -1,5 +1,9 @@
 //! Immutable multi-device network snapshot and host endpoint definitions.
 
+use crate::advanced::{
+    IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, synthesize_mlag_pairs, synthesize_tunnel_edges,
+    synthesize_vxlan_edges,
+};
 use crate::layer1::Layer1Topology;
 use crate::layer2::Layer2Topology;
 use crate::layer3::Layer3Topology;
@@ -169,6 +173,18 @@ pub struct SynthesizedTopology {
     pub layer2: Layer2Topology,
     /// Derived Layer 3 IPv4/IPv6 adjacency topology.
     pub layer3: Layer3Topology,
+    /// Synthesized VXLAN L2/L3 VNI overlay edges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vxlan_edges: Vec<VxlanEdge>,
+    /// Synthesized GRE / `IPsec` tunnel overlay edges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_edges: Vec<TunnelEdge>,
+    /// Synthesized MLAG / vPC peer-link domain pairs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mlag_pairs: Vec<MlagPeerPair>,
+    /// Synthesized IP ownership table including elected VRRP/HSRP virtual IP owners.
+    #[serde(default)]
+    pub ip_owners: IpOwners,
 }
 
 /// Immutable collection of named device configurations, end-hosts, and
@@ -291,15 +307,23 @@ impl NetworkSnapshot {
         Layer3Topology::synthesize(self, &layer2)
     }
 
-    /// Synthesizes all three topology layers (L1, L2, L3) in one pass.
+    /// Synthesizes all topology layers (L1, L2, L3, VXLAN, tunnels, MLAG, IP owners) in one pass.
     pub fn synthesize(&self) -> SynthesizedTopology {
         let layer1 = self.synthesize_layer1();
         let layer2 = Layer2Topology::synthesize(self, layer1.as_ref());
         let layer3 = Layer3Topology::synthesize(self, &layer2);
+        let vxlan_edges = synthesize_vxlan_edges(self);
+        let tunnel_edges = synthesize_tunnel_edges(self);
+        let mlag_pairs = synthesize_mlag_pairs(self, layer1.as_ref());
+        let ip_owners = IpOwners::synthesize(self, &layer2);
         SynthesizedTopology {
             layer1,
             layer2,
             layer3,
+            vxlan_edges,
+            tunnel_edges,
+            mlag_pairs,
+            ip_owners,
         }
     }
 }

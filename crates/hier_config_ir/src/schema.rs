@@ -1,5 +1,8 @@
 //! Vendor-neutral device configuration schema (`NeutralConfig` and `NeutralDeviceConfig`).
 
+use crate::evpn::{
+    EvpnType2Route, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
+};
 use crate::isis::{IsisInterfaceConfig, IsisProcess};
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
 use crate::residual::ResidualConfig;
@@ -128,6 +131,15 @@ pub struct NeutralInterface {
     /// Optional IS-IS per-interface configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isis: Option<IsisInterfaceConfig>,
+    /// Optional 802.1Q VLAN tag rewrite action on this interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan_rewrite: Option<VlanRewrite>,
+    /// First-Hop Redundancy Protocol (VRRP/HSRP) groups configured on this interface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fhrp_groups: Vec<FirstHopRedundancyGroup>,
+    /// Optional GRE/IPsec tunnel configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<TunnelConfig>,
 }
 
 impl NeutralInterface {
@@ -151,6 +163,9 @@ impl NeutralInterface {
             ingress_ipv6_acl: None,
             egress_ipv6_acl: None,
             isis: None,
+            vlan_rewrite: None,
+            fhrp_groups: Vec::new(),
+            tunnel: None,
         }
     }
 }
@@ -514,6 +529,15 @@ pub struct NeutralConfig {
     /// Modeled credentials/secrets keyed by logical identifier, redacted by default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, SecretValue>,
+    /// VXLAN L2/L3 VNI mappings keyed by VNI ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vxlan_vnis: BTreeMap<u32, VxlanVniConfig>,
+    /// Optional MLAG / Cisco NX-OS vPC domain configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mlag: Option<MlagDomain>,
+    /// Locally originated EVPN Type-2 (MAC/IP) advertisements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_evpn_type2_routes: Vec<EvpnType2Route>,
 }
 
 impl NeutralConfig {

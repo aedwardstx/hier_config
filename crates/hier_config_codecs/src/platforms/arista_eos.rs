@@ -1,5 +1,10 @@
 //! Bidirectional vendor-neutral codec for Arista EOS (`Platform::AristaEos`).
 
+use crate::evpn_topo_codecs::{
+    emit_eos_mlag, emit_eos_vxlan, emit_fhrp_lines, emit_tunnel_lines, emit_vlan_rewrite_line,
+    lower_eos_mlag_stanza, lower_eos_vxlan_stanza, lower_fhrp_line, lower_tunnel_line,
+    lower_vlan_rewrite_line,
+};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::isis::{
@@ -164,6 +169,8 @@ impl PlatformCodec for AristaEosCodec {
         emit_as_path_lists(&mut tree, &model.as_path_lists)?;
         emit_route_policies(&mut tree, &model.route_policies)?;
         emit_interfaces(&mut tree, model)?;
+        emit_eos_vxlan(&mut tree, model)?;
+        emit_eos_mlag(&mut tree, model)?;
 
         let routed_vrfs = ipv4_routed_vrfs(model);
         for vrf_name in model.vrfs.keys() {
@@ -486,7 +493,7 @@ fn lower_eos_root_node(
     } else if let Some(rest) = text.strip_prefix("vlan ") {
         lower_vlan_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("interface ") {
-        lower_interface_stanza(
+        lower_eos_interface_or_vxlan(
             tree,
             child_id,
             rest.trim(),
@@ -495,6 +502,8 @@ fn lower_eos_root_node(
             pending_ospf_costs,
             pending_ospf_areas,
         );
+    } else if text == "mlag configuration" {
+        lower_eos_mlag_stanza(tree, child_id, model, consumed);
     } else if let Some(rest) = text.strip_prefix("ip route ") {
         if node.is_leaf() && lower_ipv4_static_route(rest.trim(), text, model) {
             consumed.mark(child_id);
@@ -641,6 +650,30 @@ fn lower_vlan_stanza(
     }
 }
 
+fn lower_eos_interface_or_vxlan(
+    tree: &Tree,
+    node_id: NodeId,
+    raw_name: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+    pending_ospf_costs: &mut Vec<(String, u32, NodeId)>,
+    pending_ospf_areas: &mut Vec<(String, u32, NodeId)>,
+) {
+    if raw_name.to_ascii_lowercase().starts_with("vxlan") {
+        lower_eos_vxlan_stanza(tree, node_id, model, consumed);
+    } else {
+        lower_interface_stanza(
+            tree,
+            node_id,
+            raw_name,
+            model,
+            consumed,
+            pending_ospf_costs,
+            pending_ospf_areas,
+        );
+    }
+}
+
 fn lower_interface_stanza(
     tree: &Tree,
     node_id: NodeId,
@@ -670,6 +703,7 @@ fn lower_interface_stanza(
     }
 
     let mut refs: Vec<StructureRef> = Vec::new();
+    let mut mlag_id: Option<u32> = None;
     for child_id in children {
         let Some(child) = tree.get(child_id) else {
             continue;
@@ -680,6 +714,11 @@ fn lower_interface_stanza(
         let text = child.text.trim();
         if lower_interface_leaf(text, &name, iface, &mut refs) {
             consumed.mark(child_id);
+        } else if let Some(id_s) = text.strip_prefix("mlag ")
+            && let Ok(id) = id_s.trim().parse::<u32>()
+        {
+            mlag_id = Some(id);
+            consumed.mark(child_id);
         } else if let Some(cost_s) = text.strip_prefix("ip ospf cost ")
             && let Ok(cost) = cost_s.trim().parse::<u32>()
         {
@@ -689,6 +728,13 @@ fn lower_interface_stanza(
         {
             pending_ospf_areas.push((name.clone(), area, child_id));
         }
+    }
+    if let Some(id) = mlag_id {
+        model
+            .mlag
+            .get_or_insert_with(hier_config_ir::MlagDomain::default)
+            .member_lags
+            .insert(id, name);
     }
     model.structure_references.extend(refs);
 }
@@ -703,6 +749,12 @@ fn lower_interface_leaf(
         return true;
     }
     if lower_interface_isis_leaf(text, iface) {
+        return true;
+    }
+    if lower_fhrp_line(text, iface)
+        || lower_tunnel_line(text, iface)
+        || lower_vlan_rewrite_line(text, iface)
+    {
         return true;
     }
     lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs)
@@ -1624,6 +1676,13 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
             }
         }
         emit_interface_isis(tree, parent, iface)?;
+        if let Some(mlag) = &model.mlag {
+            for (&id, member) in &mlag.member_lags {
+                if member == &iface.name {
+                    tree.add_child(parent, &format!("mlag {id}"), false, false)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1687,6 +1746,9 @@ fn emit_interface_l2_and_general(
             false,
         )?;
     }
+    emit_vlan_rewrite_line(tree, parent, iface, false)?;
+    emit_fhrp_lines(tree, parent, iface, true)?;
+    emit_tunnel_lines(tree, parent, iface)?;
     Ok(())
 }
 

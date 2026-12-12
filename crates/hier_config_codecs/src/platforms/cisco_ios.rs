@@ -4,6 +4,10 @@
 //! normalization, VRF/ACL header unification), lowering to [`NeutralConfig`]
 //! with [`ConsumedNodes`] tracking, and canonical Cisco IOS [`Tree`] emission.
 
+use crate::evpn_topo_codecs::{
+    emit_fhrp_lines, emit_tunnel_lines, emit_vlan_rewrite_line, lower_fhrp_line, lower_tunnel_line,
+    lower_vlan_rewrite_line,
+};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::isis::{
@@ -648,6 +652,12 @@ fn lower_interface_child(
     }
     if trimmed == "no shutdown" {
         iface.enabled = true;
+        return true;
+    }
+    if lower_fhrp_line(trimmed, iface)
+        || lower_tunnel_line(trimmed, iface)
+        || lower_vlan_rewrite_line(trimmed, iface)
+    {
         return true;
     }
     if let Some(vrf) = child
@@ -1770,6 +1780,9 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         }
 
         emit_interface_isis(tree, iface_id, iface)?;
+        emit_vlan_rewrite_line(tree, iface_id, iface, true)?;
+        emit_fhrp_lines(tree, iface_id, iface, false)?;
+        emit_tunnel_lines(tree, iface_id, iface)?;
 
         if !iface.enabled {
             tree.add_child(iface_id, "shutdown", true, true)?;

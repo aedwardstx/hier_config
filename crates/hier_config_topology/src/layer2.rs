@@ -1,6 +1,7 @@
 //! Layer 2 switching, LAG/Port-Channel aggregation, 802.1Q VLAN intersection,
 //! SVI attachment, and broadcast-domain synthesis.
 
+use crate::advanced::{match_vlan_rewrite_pairs, mlag_member_l2_edges, synthesize_mlag_pairs};
 use crate::layer1::Layer1Topology;
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{NeutralInterface, SwitchportMode};
@@ -122,6 +123,13 @@ impl Layer2Topology {
                 }
                 connect_logical_link(snapshot, &pair.0, &pair.1, &mut edges, &mut uf);
             }
+        }
+
+        // 3. Merge multi-chassis LAGs (MLAG / vPC) across peer-link domains.
+        let mlag_pairs = synthesize_mlag_pairs(snapshot, active_l1);
+        for mlag_edge in mlag_member_l2_edges(snapshot, &mlag_pairs) {
+            uf.union(&mlag_edge.node1, &mlag_edge.node2);
+            edges.insert(mlag_edge);
         }
 
         let broadcast_domains = uf.into_broadcast_domains();
@@ -411,6 +419,19 @@ fn connect_logical_link(
         edges.insert(Layer2Edge::new(n1.clone(), n2.clone()));
         edges.insert(Layer2Edge::new(n2, n1));
     };
+
+    let has_rewrite = snapshot
+        .interface(ep1)
+        .is_some_and(|i| i.vlan_rewrite.is_some())
+        || snapshot
+            .interface(ep2)
+            .is_some_and(|i| i.vlan_rewrite.is_some());
+    if has_rewrite {
+        for (v1, v2) in match_vlan_rewrite_pairs(snapshot, ep1, ep2) {
+            add_pair(v1, v2);
+        }
+        return;
+    }
 
     match (f1, f2) {
         (PortFraming::Untagged, PortFraming::Untagged) => add_pair(None, None),

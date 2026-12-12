@@ -2,6 +2,7 @@
 //! support, strict VRF isolation, `/32`/`/128` loopback exclusion, and optional
 //! L1/L2 broadcast-domain scoping.
 
+use crate::advanced::{synthesize_tunnel_edges, synthesize_tunnel_l3_edges};
 use crate::layer2::Layer2Topology;
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, SwitchportMode};
@@ -99,6 +100,10 @@ impl Layer3Topology {
             }
         }
 
+        for te_l3 in synthesize_tunnel_l3_edges(snapshot, &synthesize_tunnel_edges(snapshot)) {
+            edges.insert(te_l3);
+        }
+
         Self { edges }
     }
 
@@ -146,7 +151,7 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> BTreeMap<SubnetKey, Vec
 
     for (device_name, device) in snapshot.devices() {
         for iface in device.model.interfaces.values() {
-            if !iface.enabled || iface.bundle_id.is_some() {
+            if !iface.enabled || iface.bundle_id.is_some() || iface.tunnel.is_some() {
                 continue;
             }
             if matches!(

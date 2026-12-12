@@ -1,5 +1,6 @@
 //! Bidirectional vendor-neutral codec for set-style Juniper Junos (`Platform::JuniperJunos`).
 
+use crate::evpn_topo_codecs::{emit_junos_unit_evpn_topo, lower_junos_unit_evpn_topo};
 use crate::platforms::arista_eos::canonicalize_port_token;
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
@@ -476,16 +477,21 @@ fn lower_unit_tokens(
                 false
             }
         }
-        ["family", family, family_rest @ ..] => lower_unit_family_tokens(
-            logical_name,
-            family,
-            family_rest,
-            line_text,
-            node_id,
-            model,
-            state,
-        ),
-        _ => false,
+        ["family", family, family_rest @ ..] => {
+            if lower_junos_unit_evpn_topo(rest, ensure_interface(model, logical_name)) {
+                return true;
+            }
+            lower_unit_family_tokens(
+                logical_name,
+                family,
+                family_rest,
+                line_text,
+                node_id,
+                model,
+                state,
+            )
+        }
+        _ => lower_junos_unit_evpn_topo(rest, ensure_interface(model, logical_name)),
     }
 }
 
@@ -1271,6 +1277,7 @@ fn emit_unit_interface(
         )?;
     }
     emit_unit_families(tree, phys, unit, iface)?;
+    emit_junos_unit_evpn_topo(tree, phys, unit, iface)?;
     Ok(())
 }
 

@@ -292,6 +292,7 @@ const fn route_protocol_name(protocol: RouteProtocol) -> &'static str {
         RouteProtocol::IsisL2 => "isis_l2",
         RouteProtocol::Ebgp => "ebgp",
         RouteProtocol::Ibgp => "ibgp",
+        RouteProtocol::EvpnType5 => "evpn_type5",
     }
 }
 

@@ -1,0 +1,320 @@
+//! EVPN Type-2 (MAC/IP), Type-3 (IMET flood-list), and Type-5 (IP prefix) RIB
+//! convergence and symmetric IRB L3 VNI route installation into tenant VRF RIBs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+
+use hier_config_ir::{
+    DEFAULT_VRF, EvpnType2Route, EvpnType3Route, EvpnType5Route, NeutralConfig, VxlanVniConfig,
+};
+use hier_config_topology::{NetworkSnapshot, resolve_vtep_ip};
+use serde::{Deserialize, Serialize};
+
+use crate::rib::{
+    EVPN_ADMIN_DISTANCE, ResolvedNextHop, RibNextHop, RibRoute, RouteProtocol, VrfRib,
+};
+
+/// Per-device converged EVPN Routing Information Base holding Type-2, Type-3,
+/// and Type-5 EVPN routes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvpnRib {
+    /// Converged EVPN Type-2 (MAC/IP advertisement) routes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub type2_routes: BTreeSet<EvpnType2Route>,
+    /// Converged EVPN Type-3 (Inclusive Multicast Ethernet Tag / IMET) routes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub type3_routes: BTreeSet<EvpnType3Route>,
+    /// Converged EVPN Type-5 (IP prefix / symmetric IRB) routes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub type5_routes: BTreeSet<EvpnType5Route>,
+}
+
+impl EvpnRib {
+    /// Returns `true` if this EVPN RIB contains no Type-2, Type-3, or Type-5 routes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.type2_routes.is_empty() && self.type3_routes.is_empty() && self.type5_routes.is_empty()
+    }
+
+    /// Returns the learned remote VTEP flood-list IPs for L2 `vni` derived from Type-3 IMET routes.
+    #[must_use]
+    pub fn flood_list_for_vni(&self, vni: u32) -> BTreeSet<IpAddr> {
+        self.type3_routes
+            .iter()
+            .filter(|r| r.vni == vni)
+            .map(|r| r.vtep_ip)
+            .collect()
+    }
+}
+
+/// Converged EVPN RIBs keyed by device name.
+pub type EvpnTables = BTreeMap<String, EvpnRib>;
+
+#[derive(Default)]
+struct OriginatedEvpnRoutes {
+    type2: Vec<EvpnType2Route>,
+    type3: Vec<EvpnType3Route>,
+    type5: Vec<EvpnType5Route>,
+}
+
+/// Computes the next-iteration EVPN Type-2, Type-3, and Type-5 RIBs across all
+/// VXLAN-enabled devices in `snapshot`.
+#[must_use]
+pub(crate) fn compute_next_evpn_tables(
+    snapshot: &NetworkSnapshot,
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+) -> EvpnTables {
+    let originated = originate_evpn_routes(snapshot, ribs);
+    import_evpn_routes(snapshot, &originated)
+}
+
+fn originate_evpn_routes(
+    snapshot: &NetworkSnapshot,
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+) -> OriginatedEvpnRoutes {
+    let mut out = OriginatedEvpnRoutes::default();
+    for (device_name, device) in snapshot.devices() {
+        let model = &device.model;
+        for (&vni, cfg) in &model.vxlan_vnis {
+            let Some(vtep_ip) = resolve_vtep_ip(model, cfg) else {
+                continue;
+            };
+            let rd = effective_rd(model, cfg, vtep_ip);
+            let export_rts = effective_export_rts(model, cfg);
+
+            if !cfg.is_l3 {
+                originate_l2_vni_routes(
+                    device_name,
+                    model,
+                    vni,
+                    vtep_ip,
+                    &rd,
+                    &export_rts,
+                    &mut out,
+                );
+            } else if let Some(vrf_name) = &cfg.vrf
+                && let Some(vrf_rib) = ribs.get(device_name).and_then(|m| m.get(vrf_name))
+            {
+                originate_l3_vni_routes(
+                    device_name,
+                    vni,
+                    vrf_name,
+                    vtep_ip,
+                    &rd,
+                    &export_rts,
+                    vrf_rib,
+                    &mut out.type5,
+                );
+            }
+        }
+    }
+    out
+}
+
+fn originate_l2_vni_routes(
+    device_name: &str,
+    model: &NeutralConfig,
+    vni: u32,
+    vtep_ip: IpAddr,
+    rd: &str,
+    export_rts: &BTreeSet<String>,
+    out: &mut OriginatedEvpnRoutes,
+) {
+    out.type3.push(EvpnType3Route {
+        vni,
+        vtep_ip,
+        route_distinguisher: rd.to_string(),
+        route_targets: export_rts.clone(),
+        origin_node: device_name.to_string(),
+    });
+
+    for local_t2 in &model.local_evpn_type2_routes {
+        if local_t2.vni != vni {
+            continue;
+        }
+        let mut route = local_t2.clone();
+        if route.route_distinguisher.is_empty() {
+            route.route_distinguisher = rd.to_string();
+        }
+        if route.route_targets.is_empty() {
+            route.route_targets.clone_from(export_rts);
+        }
+        if route.origin_node.is_empty() {
+            route.origin_node = device_name.to_string();
+        }
+        out.type2.push(route);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn originate_l3_vni_routes(
+    device_name: &str,
+    vni: u32,
+    vrf_name: &str,
+    vtep_ip: IpAddr,
+    rd: &str,
+    export_rts: &BTreeSet<String>,
+    vrf_rib: &VrfRib,
+    out_type5: &mut Vec<EvpnType5Route>,
+) {
+    for rib_route in vrf_rib.all_routes() {
+        if rib_route.protocol == RouteProtocol::EvpnType5
+            || matches!(rib_route.next_hop, RibNextHop::Discard)
+        {
+            continue;
+        }
+        out_type5.push(EvpnType5Route {
+            vni,
+            vrf: vrf_name.to_string(),
+            prefix: rib_route.prefix,
+            vtep_ip,
+            route_distinguisher: rd.to_string(),
+            route_targets: export_rts.clone(),
+            origin_node: device_name.to_string(),
+            metric: rib_route.metric,
+        });
+    }
+}
+
+fn import_evpn_routes(snapshot: &NetworkSnapshot, originated: &OriginatedEvpnRoutes) -> EvpnTables {
+    let mut tables: EvpnTables = BTreeMap::new();
+    for (device_name, device) in snapshot.devices() {
+        let model = &device.model;
+        if model.vxlan_vnis.is_empty() {
+            continue;
+        }
+        let mut evpn_rib = EvpnRib::default();
+        for (&vni, cfg) in &model.vxlan_vnis {
+            if resolve_vtep_ip(model, cfg).is_none() {
+                continue;
+            }
+            let import_rts = effective_import_rts(model, cfg);
+            import_vni_routes(vni, cfg, &import_rts, originated, &mut evpn_rib);
+        }
+        if !evpn_rib.is_empty() {
+            tables.insert(device_name.clone(), evpn_rib);
+        }
+    }
+    tables
+}
+
+fn import_vni_routes(
+    vni: u32,
+    cfg: &VxlanVniConfig,
+    import_rts: &BTreeSet<String>,
+    originated: &OriginatedEvpnRoutes,
+    evpn_rib: &mut EvpnRib,
+) {
+    if !cfg.is_l3 {
+        for r2 in &originated.type2 {
+            if r2.vni == vni && !r2.route_targets.is_disjoint(import_rts) {
+                evpn_rib.type2_routes.insert(r2.clone());
+            }
+        }
+        for r3 in &originated.type3 {
+            if r3.vni == vni && !r3.route_targets.is_disjoint(import_rts) {
+                evpn_rib.type3_routes.insert(r3.clone());
+            }
+        }
+    } else if let Some(dst_vrf) = &cfg.vrf {
+        for r5 in &originated.type5 {
+            if r5.vni == vni && !r5.route_targets.is_disjoint(import_rts) {
+                let mut imported = r5.clone();
+                imported.vrf.clone_from(dst_vrf);
+                evpn_rib.type5_routes.insert(imported);
+            }
+        }
+    }
+}
+
+/// Appends remote EVPN Type-5 routes (symmetric IRB) into `dynamic_by_vrf` for
+/// `device_name`, verifying underlay reachability to each advertising VTEP IP
+/// in the device's `DEFAULT_VRF` RIB.
+pub(crate) fn append_evpn_type5_rib_routes(
+    device_name: &str,
+    evpn_tables: &EvpnTables,
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
+) {
+    let Some(evpn_rib) = evpn_tables.get(device_name) else {
+        return;
+    };
+    let underlay_rib = ribs.get(device_name).and_then(|m| m.get(DEFAULT_VRF));
+
+    for r5 in &evpn_rib.type5_routes {
+        if r5.origin_node == device_name {
+            continue;
+        }
+        let Some(egress_iface) = resolve_underlay_egress(underlay_rib, r5.vtep_ip) else {
+            continue;
+        };
+        dynamic_by_vrf
+            .entry(r5.vrf.clone())
+            .or_default()
+            .push(RibRoute {
+                prefix: r5.prefix,
+                protocol: RouteProtocol::EvpnType5,
+                admin_distance: EVPN_ADMIN_DISTANCE,
+                metric: r5.metric,
+                next_hop: RibNextHop::InterfaceAndIp {
+                    interface: egress_iface,
+                    address: r5.vtep_ip,
+                },
+                tag: Some(r5.vni),
+            });
+    }
+}
+
+fn resolve_underlay_egress(underlay_rib: Option<&VrfRib>, vtep_ip: IpAddr) -> Option<String> {
+    let rib = underlay_rib?;
+    let (_prefix, routes) = rib.longest_prefix_match(vtep_ip)?;
+    for route in routes {
+        for resolved in rib.resolve_route(route) {
+            match resolved {
+                ResolvedNextHop::Forward { egress_iface, .. } => return Some(egress_iface),
+                ResolvedNextHop::DeliverToSubnet { iface } => return Some(iface),
+                ResolvedNextHop::DropNullRoute | ResolvedNextHop::NextVrf { .. } => {}
+            }
+        }
+    }
+    None
+}
+
+fn effective_rd(model: &NeutralConfig, cfg: &VxlanVniConfig, vtep_ip: IpAddr) -> String {
+    if let Some(rd) = &cfg.route_distinguisher {
+        return rd.clone();
+    }
+    if let Some(vrf_name) = &cfg.vrf
+        && let Some(vrf) = model.vrfs.get(vrf_name)
+        && let Some(rd) = &vrf.route_distinguisher
+    {
+        return rd.clone();
+    }
+    format!("{vtep_ip}:{}", cfg.vni)
+}
+
+fn effective_export_rts(model: &NeutralConfig, cfg: &VxlanVniConfig) -> BTreeSet<String> {
+    if !cfg.export_rts.is_empty() {
+        return cfg.export_rts.clone();
+    }
+    if let Some(vrf_name) = &cfg.vrf
+        && let Some(vrf) = model.vrfs.get(vrf_name)
+        && !vrf.export_route_targets.is_empty()
+    {
+        return vrf.export_route_targets.clone();
+    }
+    BTreeSet::from([format!("auto:{}", cfg.vni)])
+}
+
+fn effective_import_rts(model: &NeutralConfig, cfg: &VxlanVniConfig) -> BTreeSet<String> {
+    if !cfg.import_rts.is_empty() {
+        return cfg.import_rts.clone();
+    }
+    if let Some(vrf_name) = &cfg.vrf
+        && let Some(vrf) = model.vrfs.get(vrf_name)
+        && !vrf.import_route_targets.is_empty()
+    {
+        return vrf.import_route_targets.clone();
+    }
+    BTreeSet::from([format!("auto:{}", cfg.vni)])
+}
