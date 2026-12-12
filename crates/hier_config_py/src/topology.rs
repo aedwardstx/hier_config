@@ -4,16 +4,24 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, RwLock};
 
-use hier_config_dataplane::{Dataplane, Flow, SlaEvaluator, StartLocation, TcpFlags};
-use hier_config_ir::{Ipv4Prefix, Ipv6Prefix};
+use hier_config_dataplane::{
+    BgpRouteConstraints, Dataplane, Flow, PrefixSpaceConstraint, SlaEvaluator, StartLocation,
+    TcpFlags,
+};
+use hier_config_ir::{AclAction, IpPrefix, Ipv4Prefix, Ipv6Prefix, RoutePolicyAction};
 use hier_config_questions::{
     BgpRibQuestion, BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion,
-    DifferentialReachabilityQuestion, EdgesQuestion, EvpnRibQuestion,
-    FilterLineReachabilityQuestion, IpOwnersQuestion, IpsecEdgesQuestion, IsisEdgesQuestion,
-    IsisSessionCompatibilityQuestion, LinuxTcQosQuestion, LpmRoutesQuestion,
-    MlagPropertiesQuestion, NfvChainsQuestion, OspfSessionCompatibilityQuestion,
-    ReachabilityQuestion, RoutesQuestion, SdWanPathsQuestion, StpTopologyQuestion,
-    TestFiltersQuestion, TracerouteQuestion, UndefinedReferencesQuestion, UnusedStructuresQuestion,
+    CompareFiltersQuestion, CompareRoutePoliciesQuestion, CompareSameNameQuestion,
+    DefinedStructuresQuestion, DetectLoopsQuestion, DifferentialReachabilityQuestion,
+    EdgesQuestion, EigrpEdgesQuestion, EvpnRibQuestion, FileParseStatusQuestion,
+    FilterLineReachabilityQuestion, FindMatchingFilterLinesQuestion, IpOwnersQuestion,
+    IpsecEdgesQuestion, IsisEdgesQuestion, IsisSessionCompatibilityQuestion, LinuxTcQosQuestion,
+    LpmRoutesQuestion, MlagPropertiesQuestion, MultipathConsistencyQuestion, NfvChainsQuestion,
+    NodePropertiesQuestion, OspfSessionCompatibilityQuestion, OutliersQuestion,
+    PrefixTracerQuestion, ReachabilityQuestion, ReferencedStructuresQuestion,
+    ResolveInterfaceSpecifierQuestion, ResolveNodeSpecifierQuestion, RoutesQuestion,
+    SdWanPathsQuestion, SearchRoutePoliciesQuestion, StpTopologyQuestion, TestFiltersQuestion,
+    TracerouteQuestion, UndefinedReferencesQuestion, UnusedStructuresQuestion,
     VirtualServersQuestion, VrrpHsrpPropertiesQuestion, VxlanEdgesQuestion,
     VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
 };
@@ -65,6 +73,26 @@ fn parse_ip_protocol_name(raw: &str) -> PyResult<u8> {
                 "unknown protocol '{raw}': expected 'tcp', 'udp', 'icmp', 'icmpv6', or 0..=255"
             ))
         }),
+    }
+}
+
+fn parse_acl_action(raw: &str) -> PyResult<AclAction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "permit" => Ok(AclAction::Permit),
+        "deny" => Ok(AclAction::Deny),
+        other => Err(PyValueError::new_err(format!(
+            "unknown ACL action '{other}': expected 'permit' or 'deny'"
+        ))),
+    }
+}
+
+fn parse_route_policy_action(raw: &str) -> PyResult<RoutePolicyAction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "permit" => Ok(RoutePolicyAction::Permit),
+        "deny" => Ok(RoutePolicyAction::Deny),
+        other => Err(PyValueError::new_err(format!(
+            "unknown route policy action '{other}': expected 'permit' or 'deny'"
+        ))),
     }
 }
 
@@ -1172,6 +1200,289 @@ impl PyNetworkSnapshot {
             let dp = Dataplane::from_snapshot(&snapshot);
             question.execute(&dp)
         });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns established directed EIGRP neighbor adjacencies across this snapshot.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn eigrp_edges(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = EigrpEdgesQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Detects Layer 3 forwarding loops across this snapshot via symbolic BDD reachability.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn detect_loops(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = DetectLoopsQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py
+            .detach(move || {
+                let dp = Dataplane::from_snapshot(&snapshot);
+                question.execute(&dp)
+            })
+            .map_err(question_err_to_py)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Detects ECMP multipath forwarding inconsistencies across this snapshot.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn multipath_consistency(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = MultipathConsistencyQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py
+            .detach(move || {
+                let dp = Dataplane::from_snapshot(&snapshot);
+                question.execute(&dp)
+            })
+            .map_err(question_err_to_py)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Compares two IPv4 ACLs (`filter_a` vs `filter_b`) on `node` via symbolic BDD equivalence.
+    #[pyo3(signature = (node, filter_a, filter_b))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn compare_filters(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] node: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] filter_a: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] filter_b: &str,
+    ) -> PyResult<PyAnswerTable> {
+        let question =
+            CompareFiltersQuestion::pair(filter_a, filter_b).with_nodes(vec![node.to_owned()]);
+        let snapshot = self.snapshot_clone()?;
+        let table = py
+            .detach(move || question.execute_same_snapshot(&snapshot))
+            .map_err(question_err_to_py)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Finds ACL lines matching the supplied header and action constraints via BDD analysis.
+    #[pyo3(signature = (
+        node = None,
+        filter_name = None,
+        dst_ips = None,
+        ip_protocols = None,
+        dst_ports = None,
+        action = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn find_matching_filter_lines(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] node: Option<String>,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] filter_name: Option<String>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] dst_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] ip_protocols: Option<
+            Vec<u8>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] dst_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] action: Option<String>,
+    ) -> PyResult<PyAnswerTable> {
+        let headers = build_header_constraint(None, dst_ips, ip_protocols, None, dst_ports, None)?;
+        let mut question = FindMatchingFilterLinesQuestion::new().with_headers(headers);
+        if let Some(n) = node {
+            question = question.with_nodes(vec![n]);
+        }
+        if let Some(f) = filter_name {
+            question = question.with_filters(vec![f]);
+        }
+        if let Some(raw_action) = action {
+            question = question.with_action(parse_acl_action(&raw_action)?);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py
+            .detach(move || question.execute(&snapshot))
+            .map_err(question_err_to_py)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Traces routing installation and BGP propagation decisions for `prefix` across all nodes.
+    #[pyo3(signature = (prefix))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn prefix_tracer(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] prefix: &str,
+    ) -> PyResult<PyAnswerTable> {
+        let parsed = parse_ir_prefix(prefix)?;
+        let question = PrefixTracerQuestion::new(parsed);
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            question.execute(&dp)
+        });
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Symbolically searches `policy_name` via the pure-Rust Minesweeper engine for a BGP route
+    /// witness producing `action` (`"permit"` or `"deny"`).
+    #[pyo3(signature = (
+        policy_name,
+        action = "permit",
+        prefix = None,
+        min_prefix_len = None,
+        max_prefix_len = None,
+        node = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn search_route_policies(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] policy_name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] action: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] prefix: Option<String>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] min_prefix_len: Option<u8>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_prefix_len: Option<u8>,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] node: Option<String>,
+    ) -> PyResult<PyAnswerTable> {
+        let parsed_action = parse_route_policy_action(action)?;
+        let mut constraints = BgpRouteConstraints::new();
+        if let Some(raw_prefix) = prefix {
+            let parsed = parse_ir_prefix(&raw_prefix)?;
+            constraints = constraints.with_prefix(PrefixSpaceConstraint::new(
+                parsed,
+                min_prefix_len,
+                max_prefix_len,
+            ));
+        } else if min_prefix_len.is_some() || max_prefix_len.is_some() {
+            let any_v4 = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            constraints = constraints.with_prefix(PrefixSpaceConstraint::new(
+                IpPrefix::V4(any_v4),
+                min_prefix_len,
+                max_prefix_len,
+            ));
+        }
+        let mut question = SearchRoutePoliciesQuestion::new(constraints, parsed_action)
+            .with_policies(vec![policy_name.to_owned()]);
+        if let Some(n) = node {
+            question = question.with_nodes(vec![n]);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Symbolically proves semantic equivalence of `policy_a` and `policy_b` on `node`
+    /// (returning an empty `AnswerTable` when equivalent, or a concrete divergence witness).
+    #[pyo3(signature = (node, policy_a, policy_b, prefix = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn compare_route_policies(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] node: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] policy_a: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] policy_b: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] prefix: Option<String>,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question =
+            CompareRoutePoliciesQuestion::new(policy_a, policy_b).with_nodes(vec![node.to_owned()]);
+        if let Some(raw_prefix) = prefix {
+            let parsed = parse_ir_prefix(&raw_prefix)?;
+            question = question.with_input_constraints(
+                BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::subtree(parsed)),
+            );
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Reports per-device parse status, detected format, and residual unmodeled line counts.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn file_parse_status(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = FileParseStatusQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Reports per-node configuration properties (DNS/NTP/logging servers, VRFs, counts).
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn node_properties(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = NodePropertiesQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Lists all named configuration structures defined across devices in this snapshot.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn defined_structures(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = DefinedStructuresQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Lists all structure references across devices and whether each resolves to a definition.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn referenced_structures(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = ReferencedStructuresQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Detects devices whose global configuration properties deviate from the fleet majority.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn outliers(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = OutliersQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Compares same-named structures across devices to detect inconsistent definitions.
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn compare_same_name(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
+        let question = CompareSameNameQuestion::new();
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Resolves a Batfish node specifier expression (e.g. `"/r.*/ \\ r3"`) against this snapshot.
+    #[pyo3(signature = (specifier))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn resolve_node_specifier(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] specifier: &str,
+    ) -> PyResult<PyAnswerTable> {
+        let question = ResolveNodeSpecifierQuestion::new(specifier);
+        let snapshot = self.snapshot_clone()?;
+        let table = py
+            .detach(move || question.execute(&snapshot))
+            .map_err(question_err_to_py)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Resolves a Batfish interface specifier expression (e.g. `"r1[/Gi.*/]"`) against this snapshot.
+    #[pyo3(signature = (specifier))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn resolve_interface_specifier(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] specifier: &str,
+    ) -> PyResult<PyAnswerTable> {
+        let question = ResolveInterfaceSpecifierQuestion::new(specifier);
+        let snapshot = self.snapshot_clone()?;
+        let table = py
+            .detach(move || question.execute(&snapshot))
+            .map_err(question_err_to_py)?;
         Ok(PyAnswerTable::from_table(table))
     }
 

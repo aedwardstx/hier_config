@@ -193,6 +193,45 @@ assert_type(
     ),
     AnswerTable,
 )
+assert_type(snap.eigrp_edges(), AnswerTable)
+assert_type(snap.detect_loops(), AnswerTable)
+assert_type(snap.multipath_consistency(), AnswerTable)
+assert_type(snap.compare_filters("r1", "ACL_A", "ACL_B"), AnswerTable)
+assert_type(
+    snap.find_matching_filter_lines(
+        node="r1",
+        filter_name="ACL_A",
+        dst_ips=["198.51.100.0/24"],
+        ip_protocols=[6],
+        dst_ports=[443],
+        action="permit",
+    ),
+    AnswerTable,
+)
+assert_type(snap.prefix_tracer("198.51.100.0/24"), AnswerTable)
+assert_type(
+    snap.search_route_policies(
+        "POL_IN",
+        action="permit",
+        prefix="192.0.2.0/24",
+        min_prefix_len=24,
+        max_prefix_len=25,
+        node="r1",
+    ),
+    AnswerTable,
+)
+assert_type(
+    snap.compare_route_policies("r1", "POL_A", "POL_B", prefix="192.0.2.0/24"),
+    AnswerTable,
+)
+assert_type(snap.file_parse_status(), AnswerTable)
+assert_type(snap.node_properties(), AnswerTable)
+assert_type(snap.defined_structures(), AnswerTable)
+assert_type(snap.referenced_structures(), AnswerTable)
+assert_type(snap.outliers(), AnswerTable)
+assert_type(snap.compare_same_name(), AnswerTable)
+assert_type(snap.resolve_node_specifier("/r.*/"), AnswerTable)
+assert_type(snap.resolve_interface_specifier("r1[/Gi.*/]"), AnswerTable)
 
 suite = NetworkAuditSuite()
 assert_type(suite, QuestionsNetworkAuditSuite)

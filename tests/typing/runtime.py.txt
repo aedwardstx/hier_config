@@ -108,6 +108,31 @@ assert (
     snap.linux_tc_qos("r1", "eth0", "192.0.2.10", "198.51.100.10").question
     == "linux_tc_qos"
 )
+assert snap.eigrp_edges().question == "eigrp_edges"
+assert snap.detect_loops().question == "detect_loops"
+assert snap.multipath_consistency().question == "multipath_consistency"
+assert snap.compare_filters("r1", "ACL_A", "ACL_B").question == "compare_filters"
+assert (
+    snap.find_matching_filter_lines(node="r1").question
+    == "find_matching_filter_lines"
+)
+assert snap.prefix_tracer("198.51.100.0/24").question == "prefix_tracer"
+assert snap.search_route_policies("POL_IN").question == "search_route_policies"
+assert (
+    snap.compare_route_policies("r1", "POL_A", "POL_B").question
+    == "compare_route_policies"
+)
+assert snap.file_parse_status().question == "file_parse_status"
+assert snap.node_properties().question == "node_properties"
+assert snap.defined_structures().question == "defined_structures"
+assert snap.referenced_structures().question == "referenced_structures"
+assert snap.outliers().question == "outliers"
+assert snap.compare_same_name().question == "compare_same_name"
+assert snap.resolve_node_specifier("/r.*/").question == "resolve_node_specifier"
+assert (
+    snap.resolve_interface_specifier("r1[/Gi.*/]").question
+    == "resolve_interface_specifier"
+)
 linux_neutral = hier_config.NeutralConfig.from_linux_text(
     "ip addr add 192.0.2.1/24 dev eth0"
 )

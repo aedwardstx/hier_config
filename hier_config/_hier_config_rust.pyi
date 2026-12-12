@@ -1265,6 +1265,90 @@ class NetworkSnapshot:
         Classifies a concrete packet flow through a Linux device interface's egress
         `tc` qdisc/class/filter hierarchy.
         """
+    def eigrp_edges(self) -> AnswerTable:
+        r"""
+        Returns established directed EIGRP neighbor adjacencies across this snapshot.
+        """
+    def detect_loops(self) -> AnswerTable:
+        r"""
+        Detects Layer 3 forwarding loops across this snapshot via symbolic BDD reachability.
+        """
+    def multipath_consistency(self) -> AnswerTable:
+        r"""
+        Detects ECMP multipath forwarding inconsistencies across this snapshot.
+        """
+    def compare_filters(self, node: str, filter_a: str, filter_b: str) -> AnswerTable:
+        r"""
+        Compares two IPv4 ACLs (`filter_a` vs `filter_b`) on `node` via symbolic BDD equivalence.
+        """
+    def find_matching_filter_lines(
+        self,
+        node: str | None = None,
+        filter_name: str | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        action: str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Finds ACL lines matching the supplied header and action constraints via BDD analysis.
+        """
+    def prefix_tracer(self, prefix: str) -> AnswerTable:
+        r"""
+        Traces routing installation and BGP propagation decisions for `prefix` across all nodes.
+        """
+    def search_route_policies(
+        self,
+        policy_name: str,
+        action: str = "permit",
+        prefix: str | None = None,
+        min_prefix_len: int | None = None,
+        max_prefix_len: int | None = None,
+        node: str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Symbolically searches `policy_name` via the pure-Rust Minesweeper engine for a BGP route
+        witness producing `action` (`"permit"` or `"deny"`).
+        """
+    def compare_route_policies(
+        self, node: str, policy_a: str, policy_b: str, prefix: str | None = None
+    ) -> AnswerTable:
+        r"""
+        Symbolically proves semantic equivalence of `policy_a` and `policy_b` on `node`
+        (returning an empty `AnswerTable` when equivalent, or a concrete divergence witness).
+        """
+    def file_parse_status(self) -> AnswerTable:
+        r"""
+        Reports per-device parse status, detected format, and residual unmodeled line counts.
+        """
+    def node_properties(self) -> AnswerTable:
+        r"""
+        Reports per-node configuration properties (DNS/NTP/logging servers, VRFs, counts).
+        """
+    def defined_structures(self) -> AnswerTable:
+        r"""
+        Lists all named configuration structures defined across devices in this snapshot.
+        """
+    def referenced_structures(self) -> AnswerTable:
+        r"""
+        Lists all structure references across devices and whether each resolves to a definition.
+        """
+    def outliers(self) -> AnswerTable:
+        r"""
+        Detects devices whose global configuration properties deviate from the fleet majority.
+        """
+    def compare_same_name(self) -> AnswerTable:
+        r"""
+        Compares same-named structures across devices to detect inconsistent definitions.
+        """
+    def resolve_node_specifier(self, specifier: str) -> AnswerTable:
+        r"""
+        Resolves a Batfish node specifier expression (e.g. `"/r.*/ \\ r3"`) against this snapshot.
+        """
+    def resolve_interface_specifier(self, specifier: str) -> AnswerTable:
+        r"""
+        Resolves a Batfish interface specifier expression (e.g. `"r1[/Gi.*/]"`) against this snapshot.
+        """
 
 @typing.final
 class NeutralConfig:
