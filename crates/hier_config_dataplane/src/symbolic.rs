@@ -25,6 +25,7 @@ use crate::nat_pbr::{
     ResolvedPbrAction, SymbolicNatMatch, expand_object_groups, partition_symbolic_nat,
     partition_symbolic_pbr, symbolic_preimage_ipv4,
 };
+use crate::nfv_sdwan::apply_symbolic_inline_nfv_chain;
 use crate::traceroute::{FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation};
 
 type VisitKey = (String, String, Option<String>);
@@ -696,19 +697,8 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             any_peer_dst = arena.or(any_peer_dst, peer_dst)?;
             let to_peer = arena.and(egress_ok, peer_dst)?;
             if !to_peer.is_false() {
-                let next_vrf = self
-                    .interface_vrf(&peer.node2.node, &peer.node2.interface)
-                    .unwrap_or_else(|| peer.vrf.clone());
-                self.propagate(
-                    arena,
-                    &peer.node2.node,
-                    &next_vrf,
-                    Some(&peer.node2.interface),
-                    to_peer,
-                    depth + 1,
-                    visited,
-                    acl_cache,
-                    result,
+                self.propagate_across_edge(
+                    arena, peer, to_peer, depth, visited, acl_cache, result,
                 )?;
             }
         }
@@ -830,19 +820,8 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 return result.record(arena, FlowDisposition::NeighborUnreachable, egress_ok);
             }
             for peer in matching {
-                let next_vrf = self
-                    .interface_vrf(&peer.node2.node, &peer.node2.interface)
-                    .unwrap_or_else(|| peer.vrf.clone());
-                self.propagate(
-                    arena,
-                    &peer.node2.node,
-                    &next_vrf,
-                    Some(&peer.node2.interface),
-                    egress_ok,
-                    depth + 1,
-                    visited,
-                    acl_cache,
-                    result,
+                self.propagate_across_edge(
+                    arena, peer, egress_ok, depth, visited, acl_cache, result,
                 )?;
             }
             return Ok(());
@@ -856,19 +835,8 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             any_peer_dst = arena.or(any_peer_dst, peer_dst)?;
             let to_peer = arena.and(egress_ok, peer_dst)?;
             if !to_peer.is_false() {
-                let next_vrf = self
-                    .interface_vrf(&peer.node2.node, &peer.node2.interface)
-                    .unwrap_or_else(|| peer.vrf.clone());
-                self.propagate(
-                    arena,
-                    &peer.node2.node,
-                    &next_vrf,
-                    Some(&peer.node2.interface),
-                    to_peer,
-                    depth + 1,
-                    visited,
-                    acl_cache,
-                    result,
+                self.propagate_across_edge(
+                    arena, peer, to_peer, depth, visited, acl_cache, result,
                 )?;
             }
         }
@@ -881,22 +849,51 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return result.record(arena, FlowDisposition::ExitsNetwork, unmatched);
         }
         for peer in peers {
-            let next_vrf = self
-                .interface_vrf(&peer.node2.node, &peer.node2.interface)
-                .unwrap_or_else(|| peer.vrf.clone());
-            self.propagate(
-                arena,
-                &peer.node2.node,
-                &next_vrf,
-                Some(&peer.node2.interface),
-                unmatched,
-                depth + 1,
-                visited,
-                acl_cache,
-                result,
-            )?;
+            self.propagate_across_edge(arena, peer, unmatched, depth, visited, acl_cache, result)?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propagate_across_edge(
+        &self,
+        arena: &mut BddArena,
+        peer: &Layer3Edge,
+        flows: BddId,
+        depth: usize,
+        visited: &mut BTreeSet<VisitKey>,
+        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        let forwarded = if peer.inline_nfv_chain.is_empty() {
+            flows
+        } else {
+            let (permitted, denied) = apply_symbolic_inline_nfv_chain(
+                arena,
+                self.dataplane,
+                &peer.inline_nfv_chain,
+                flows,
+            )?;
+            result.record(arena, FlowDisposition::DeniedIn, denied)?;
+            permitted
+        };
+        if forwarded.is_false() {
+            return Ok(());
+        }
+        let next_vrf = self
+            .interface_vrf(&peer.node2.node, &peer.node2.interface)
+            .unwrap_or_else(|| peer.vrf.clone());
+        self.propagate(
+            arena,
+            &peer.node2.node,
+            &next_vrf,
+            Some(&peer.node2.interface),
+            forwarded,
+            depth + 1,
+            visited,
+            acl_cache,
+            result,
+        )
     }
 
     fn apply_interface_acl(

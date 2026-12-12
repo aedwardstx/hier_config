@@ -4,6 +4,7 @@
 
 use crate::advanced::{synthesize_tunnel_edges, synthesize_tunnel_l3_edges};
 use crate::layer2::Layer2Topology;
+use crate::nfv_sdwan::{InlineNfvHop, synthesize_transparent_nfv_l3_edges};
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, SwitchportMode};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,9 @@ pub struct Layer3Edge {
     pub prefix: IpPrefix,
     /// VRF shared by both endpoints.
     pub vrf: String,
+    /// Ordered transparent L2/SFC inline NFV hops traversed along this adjacency.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_nfv_chain: Vec<InlineNfvHop>,
 }
 
 impl Layer3Edge {
@@ -44,7 +48,15 @@ impl Layer3Edge {
             ip2,
             prefix,
             vrf,
+            inline_nfv_chain: Vec::new(),
         }
+    }
+
+    /// Attaches an ordered transparent inline NFV hop chain to this [`Layer3Edge`].
+    #[must_use]
+    pub fn with_inline_nfv_chain(mut self, inline_nfv_chain: Vec<InlineNfvHop>) -> Self {
+        self.inline_nfv_chain = inline_nfv_chain;
+        self
     }
 }
 
@@ -102,6 +114,11 @@ impl Layer3Topology {
 
         for te_l3 in synthesize_tunnel_l3_edges(snapshot, &synthesize_tunnel_edges(snapshot)) {
             edges.insert(te_l3);
+        }
+
+        let active_l1 = snapshot.synthesize_layer1();
+        for nfv_l3 in synthesize_transparent_nfv_l3_edges(snapshot, active_l1.as_ref()) {
+            edges.insert(nfv_l3);
         }
 
         Self { edges }

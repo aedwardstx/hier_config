@@ -4,6 +4,7 @@ use crate::evpn::{
     EvpnType2Route, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
 use crate::isis::{IsisInterfaceConfig, IsisProcess};
+use crate::nfv_sdwan::{SdWanOverlayConfig, TransparentBridgeChain};
 use crate::policy_fwd::{NatPool, NatRule, NetworkObjectGroup, PbrPolicy, ServiceObjectGroup};
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
 use crate::residual::ResidualConfig;
@@ -648,6 +649,12 @@ pub struct NeutralConfig {
     /// Locally originated EVPN Type-2 (MAC/IP) advertisements.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_evpn_type2_routes: Vec<EvpnType2Route>,
+    /// Transparent L2/SFC bump-in-the-wire NFV bridge chains configured on this device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transparent_bridges: Vec<TransparentBridgeChain>,
+    /// Optional SD-WAN overlay and application-aware path selection configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdwan_overlay: Option<SdWanOverlayConfig>,
 }
 
 impl NeutralConfig {

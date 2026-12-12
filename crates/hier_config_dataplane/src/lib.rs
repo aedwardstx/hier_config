@@ -29,6 +29,7 @@ pub mod fib;
 pub mod header_space;
 pub mod isis;
 pub mod nat_pbr;
+pub mod nfv_sdwan;
 pub mod ospf_advanced;
 pub mod rib;
 pub mod symbolic;
@@ -60,6 +61,10 @@ pub use nat_pbr::{
     expand_object_groups, partition_symbolic_nat, partition_symbolic_pbr,
     resolve_network_object_group, resolve_service_object_group, symbolic_preimage_ipv4,
     symbolic_rewrite_ipv4,
+};
+pub use nfv_sdwan::{
+    InlineNfvEvalResult, SdWanPathSelection, SlaEvaluator, apply_symbolic_inline_nfv_chain,
+    eval_concrete_inline_nfv_chain,
 };
 pub use ospf_advanced::{
     OSPF_DEFAULT_ORIGINATE_METRIC, OSPF_DEFAULT_REDISTRIBUTE_METRIC, OSPF_MAX_METRIC_COST,

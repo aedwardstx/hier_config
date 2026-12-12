@@ -22,6 +22,7 @@ pub mod advanced;
 pub mod layer1;
 pub mod layer2;
 pub mod layer3;
+pub mod nfv_sdwan;
 pub mod snapshot;
 
 pub use advanced::{
@@ -32,6 +33,10 @@ pub use advanced::{
 pub use layer1::{Layer1Edge, Layer1Topology};
 pub use layer2::{Layer2Edge, Layer2Node, Layer2Topology};
 pub use layer3::{Layer3Edge, Layer3Topology};
+pub use nfv_sdwan::{
+    InlineNfvHop, MAX_INLINE_NFV_CHAIN_DEPTH, SdWanOverlayEdge, synthesize_sdwan_overlay_edges,
+    synthesize_transparent_nfv_l3_edges,
+};
 pub use snapshot::{
     ExternalBgpAnnouncement, HostEndpoint, NetworkSnapshot, NodeInterface, SynthesizedTopology,
 };

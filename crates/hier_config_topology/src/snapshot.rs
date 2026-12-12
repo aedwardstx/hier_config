@@ -7,6 +7,7 @@ use crate::advanced::{
 use crate::layer1::Layer1Topology;
 use crate::layer2::Layer2Topology;
 use crate::layer3::Layer3Topology;
+use crate::nfv_sdwan::{SdWanOverlayEdge, synthesize_sdwan_overlay_edges};
 use hier_config_ir::{
     BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix,
     NeutralDeviceConfig, NeutralInterface,
@@ -185,6 +186,9 @@ pub struct SynthesizedTopology {
     /// Synthesized IP ownership table including elected VRRP/HSRP virtual IP owners.
     #[serde(default)]
     pub ip_owners: IpOwners,
+    /// Synthesized SD-WAN overlay tunnel edges across matching transport colors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sdwan_overlay_edges: Vec<SdWanOverlayEdge>,
 }
 
 /// External BGP route announcement injected into a snapshot (Batfish
@@ -401,6 +405,7 @@ impl NetworkSnapshot {
         let tunnel_edges = synthesize_tunnel_edges(self);
         let mlag_pairs = synthesize_mlag_pairs(self, layer1.as_ref());
         let ip_owners = IpOwners::synthesize(self, &layer2);
+        let sdwan_overlay_edges = synthesize_sdwan_overlay_edges(self);
         SynthesizedTopology {
             layer1,
             layer2,
@@ -409,6 +414,7 @@ impl NetworkSnapshot {
             tunnel_edges,
             mlag_pairs,
             ip_owners,
+            sdwan_overlay_edges,
         }
     }
 }

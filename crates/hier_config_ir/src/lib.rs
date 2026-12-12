@@ -12,6 +12,7 @@
 pub mod codec;
 pub mod evpn;
 pub mod isis;
+pub mod nfv_sdwan;
 pub mod policy_fwd;
 pub mod primitives;
 pub mod residual;
@@ -31,6 +32,10 @@ pub use evpn::{
 pub use isis::{
     DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,
     IsisProcess,
+};
+pub use nfv_sdwan::{
+    LinkSlaMetrics, SdWanOverlayConfig, SdWanPathPolicy, SdWanSlaClass, SdWanTopologyMode,
+    TransparentBridgeChain,
 };
 pub use policy_fwd::{
     NatDirection, NatKind, NatPool, NatRule, NetworkObjectGroup, PbrEntry, PbrPolicy,

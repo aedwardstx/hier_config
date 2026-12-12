@@ -19,6 +19,7 @@ use crate::header_space::Flow;
 use crate::nat_pbr::{
     ResolvedPbrAction, apply_concrete_nat, eval_concrete_pbr, expand_object_groups,
 };
+use crate::nfv_sdwan::eval_concrete_inline_nfv_chain;
 
 /// Default hard cap on hop count per trace branch to guarantee termination.
 pub const MAX_TRACEROUTE_HOPS: usize = 32;
@@ -196,6 +197,18 @@ pub enum TraceHopStep {
         original_ip: IpAddr,
         /// Translated IP address after translation.
         translated_ip: IpAddr,
+    },
+    /// Packet traversed a transparent L2/SFC inline NFV bump-in-the-wire bridge.
+    TransparentNfvBridge {
+        /// Name of the `TransparentBridgeChain` traversed.
+        chain_name: String,
+        /// Ingress interface on the NFV node.
+        ingress_iface: String,
+        /// Egress interface on the NFV node.
+        egress_iface: String,
+        /// Optional DSCP rewrite applied by the NFV chain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rewrite_dscp: Option<u8>,
     },
     /// Forwarding loop or max-hop limit was encountered.
     LoopDetected,
@@ -747,6 +760,22 @@ impl<'a> TracerouteEngine<'a> {
                 vrf: vrf.to_string(),
                 steps,
             });
+            let mut pushed_nfv_hops = 0usize;
+            if !peer.inline_nfv_chain.is_empty() {
+                let nfv_eval =
+                    eval_concrete_inline_nfv_chain(self.dataplane, &peer.inline_nfv_chain, flow);
+                pushed_nfv_hops = nfv_eval.hops.len();
+                hops.extend(nfv_eval.hops);
+                if !nfv_eval.permitted {
+                    results.push(Trace {
+                        disposition: FlowDisposition::DeniedIn,
+                        hops: hops.clone(),
+                    });
+                    hops.truncate(hops.len() - pushed_nfv_hops);
+                    hops.pop();
+                    continue;
+                }
+            }
             let next_vrf = self
                 .interface_vrf(&peer.node2.node, &peer.node2.interface)
                 .unwrap_or_else(|| peer.vrf.clone());
@@ -760,6 +789,9 @@ impl<'a> TracerouteEngine<'a> {
                 hops,
                 results,
             );
+            if pushed_nfv_hops > 0 {
+                hops.truncate(hops.len() - pushed_nfv_hops);
+            }
             hops.pop();
         }
     }
