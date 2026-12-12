@@ -1,0 +1,1914 @@
+//! Batfish-analogous dataplane, reachability, filter, routing propagation, and
+//! table post-processing analysis questions:
+//!
+//! - [`DetectLoopsQuestion`] (`detectLoops`)
+//! - [`MultipathConsistencyQuestion`] (`multipathConsistency`)
+//! - [`LoopbackMultipathConsistencyQuestion`] (`loopbackMultipathConsistency`)
+//! - [`SubnetMultipathConsistencyQuestion`] (`subnetMultipathConsistency`)
+//! - [`CompareFiltersQuestion`] (`compareFilters`)
+//! - [`FindMatchingFilterLinesQuestion`] (`findMatchingFilterLines`)
+//! - [`BidirectionalReachabilityQuestion`] (`bidirectionalReachability`)
+//! - [`PrefixTracerQuestion`] (`prefixTracer`)
+//! - [`FilterTableQuestion`] (`filterTable`)
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use hier_config_core::regex_cache::MatchRegex;
+use hier_config_dataplane::{
+    BddArena, BddId, BddLimitError, BgpRoute, DEFAULT_MAX_BDD_NODES, Dataplane, Flow,
+    FlowDisposition, HeaderSpace, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
+    Ipv6Prefix as HsIpv6Prefix, MAX_TRACEROUTE_HOPS, RibNextHop, RouteProtocol, StartLocation,
+    SymbolicReachabilityEngine, Trace, TracerouteEngine, canonical_prefix, compile_acl_to_bdds,
+    compile_ipv6_acl_to_bdds, expand_object_groups_cow,
+};
+use hier_config_ir::{
+    AclAction, AclLine, BgpNeighbor, BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix as IrIpPrefix,
+    IpProtocol, Ipv6AclLine, NeutralConfig, RoutePolicyContext, StaticRouteNextHop,
+    acl_matches_route_prefix, evaluate_policy_chain, is_loopback_interface_name,
+    prefix_list_matches,
+};
+use hier_config_topology::NetworkSnapshot;
+
+use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::questions::{HeaderConstraint, QuestionError, disposition_name};
+
+const SUCCESS_DISPOSITIONS: [FlowDisposition; 3] = [
+    FlowDisposition::Accepted,
+    FlowDisposition::DeliveredToSubnet,
+    FlowDisposition::ExitsNetwork,
+];
+
+const FAILURE_DISPOSITIONS: [FlowDisposition; 6] = [
+    FlowDisposition::DeniedIn,
+    FlowDisposition::DeniedOut,
+    FlowDisposition::NoRoute,
+    FlowDisposition::NullRouted,
+    FlowDisposition::NeighborUnreachable,
+    FlowDisposition::Loop,
+];
+
+// ============================================================================
+// Shared formatting and collection helpers
+// ============================================================================
+
+const fn acl_action_name(action: AclAction) -> &'static str {
+    match action {
+        AclAction::Permit => "permit",
+        AclAction::Deny => "deny",
+    }
+}
+
+const fn route_protocol_name(protocol: RouteProtocol) -> &'static str {
+    match protocol {
+        RouteProtocol::Connected => "connected",
+        RouteProtocol::Static => "static",
+        RouteProtocol::Ospf => "ospf",
+        RouteProtocol::OspfInterArea => "ospf_inter_area",
+        RouteProtocol::OspfE1 => "ospf_e1",
+        RouteProtocol::OspfE2 => "ospf_e2",
+        RouteProtocol::IsisL1 => "isis_l1",
+        RouteProtocol::IsisL2 => "isis_l2",
+        RouteProtocol::Ebgp => "ebgp",
+        RouteProtocol::Ibgp => "ibgp",
+        RouteProtocol::EvpnType5 => "evpn_type5",
+    }
+}
+
+fn format_start_location(start: &StartLocation) -> String {
+    match start {
+        StartLocation::NodeVrf { node, vrf } => format!("{node}[vrf={vrf}]"),
+        StartLocation::Interface { node, interface } => format!("{node}[{interface}]"),
+    }
+}
+
+fn matches_filter_list(allowed: &[String], candidate: &str) -> bool {
+    allowed.is_empty() || allowed.iter().any(|item| item == candidate)
+}
+
+fn flow_to_value(flow: Flow) -> AnswerValue {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "src_ip".to_string(),
+        AnswerValue::from(flow.src_ip.to_string()),
+    );
+    map.insert(
+        "dst_ip".to_string(),
+        AnswerValue::from(flow.dst_ip.to_string()),
+    );
+    map.insert(
+        "ip_protocol".to_string(),
+        AnswerValue::from(flow.ip_protocol),
+    );
+    map.insert("src_port".to_string(), AnswerValue::from(flow.src_port));
+    map.insert("dst_port".to_string(), AnswerValue::from(flow.dst_port));
+    map.insert("icmp_type".to_string(), AnswerValue::from(flow.icmp_type));
+    map.insert("icmp_code".to_string(), AnswerValue::from(flow.icmp_code));
+    map.insert(
+        "tcp_flags".to_string(),
+        AnswerValue::from(flow.tcp_flags.bits()),
+    );
+    AnswerValue::Map(map)
+}
+
+fn trace_to_value(trace: &Trace) -> AnswerValue {
+    let hops = trace
+        .hops
+        .iter()
+        .map(|h| AnswerValue::from(format!("{}({})", h.node, h.vrf)))
+        .collect();
+    let mut map = BTreeMap::new();
+    map.insert(
+        "disposition".to_string(),
+        AnswerValue::from(disposition_name(trace.disposition)),
+    );
+    map.insert("hops".to_string(), AnswerValue::List(hops));
+    AnswerValue::Map(map)
+}
+
+fn traces_to_value(traces: &[Trace]) -> AnswerValue {
+    AnswerValue::List(traces.iter().map(trace_to_value).collect())
+}
+
+fn all_snapshot_start_locations(snapshot: &NetworkSnapshot) -> Vec<StartLocation> {
+    let mut locs = BTreeSet::new();
+    for (node, device) in snapshot.devices() {
+        locs.insert(StartLocation::node_vrf(node.clone(), DEFAULT_VRF));
+        for vrf in device.model.vrfs.keys() {
+            locs.insert(StartLocation::node_vrf(node.clone(), vrf.clone()));
+        }
+        for iface in device.model.interfaces.values() {
+            if let Some(vrf) = &iface.vrf {
+                locs.insert(StartLocation::node_vrf(node.clone(), vrf.clone()));
+            }
+        }
+    }
+    for (host_name, host) in snapshot.hosts() {
+        locs.insert(StartLocation::node_vrf(
+            host_name.clone(),
+            host.effective_vrf(),
+        ));
+    }
+    locs.into_iter().collect()
+}
+
+fn format_ip_protocol(proto: IpProtocol) -> String {
+    match proto {
+        IpProtocol::Any => "ip".to_string(),
+        IpProtocol::Icmp => "icmp".to_string(),
+        IpProtocol::Icmpv6 => "icmpv6".to_string(),
+        IpProtocol::Igmp => "igmp".to_string(),
+        IpProtocol::Tcp => "tcp".to_string(),
+        IpProtocol::Udp => "udp".to_string(),
+        IpProtocol::Esp => "esp".to_string(),
+        IpProtocol::Ah => "ah".to_string(),
+        IpProtocol::Gre => "gre".to_string(),
+        IpProtocol::Ospf => "ospf".to_string(),
+        IpProtocol::Number(n) => format!("proto-{n}"),
+    }
+}
+
+fn format_port_ranges(ports: &[hier_config_ir::PortRange]) -> String {
+    let mut out = String::new();
+    for (idx, r) in ports.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        if r.start() == r.end() {
+            let _ = write!(out, "{}", r.start());
+        } else {
+            let _ = write!(out, "{}-{}", r.start(), r.end());
+        }
+    }
+    out
+}
+
+fn format_ipv4_acl_line(line: &AclLine) -> String {
+    let mut out = String::new();
+    if let Some(seq) = line.sequence {
+        let _ = write!(out, "{seq} ");
+    }
+    if let Some(name) = &line.name {
+        let _ = write!(out, "[{name}] ");
+    }
+    let _ = write!(
+        out,
+        "{} {}",
+        acl_action_name(line.action),
+        format_ip_protocol(line.protocol)
+    );
+    match line.src_prefix {
+        Some(p) => {
+            let _ = write!(out, " {p}");
+        }
+        None => out.push_str(" any"),
+    }
+    if !line.src_ports.is_empty() {
+        let _ = write!(out, " sport {}", format_port_ranges(&line.src_ports));
+    }
+    match line.dst_prefix {
+        Some(p) => {
+            let _ = write!(out, " {p}");
+        }
+        None => out.push_str(" any"),
+    }
+    if !line.dst_ports.is_empty() {
+        let _ = write!(out, " dport {}", format_port_ranges(&line.dst_ports));
+    }
+    out
+}
+
+fn format_ipv6_acl_line(line: &Ipv6AclLine) -> String {
+    let mut out = String::new();
+    if let Some(seq) = line.sequence {
+        let _ = write!(out, "{seq} ");
+    }
+    if let Some(name) = &line.name {
+        let _ = write!(out, "[{name}] ");
+    }
+    let _ = write!(
+        out,
+        "{} {}",
+        acl_action_name(line.action),
+        format_ip_protocol(line.protocol)
+    );
+    match line.src_prefix {
+        Some(p) => {
+            let _ = write!(out, " {p}");
+        }
+        None => out.push_str(" any"),
+    }
+    if !line.src_ports.is_empty() {
+        let _ = write!(out, " sport {}", format_port_ranges(&line.src_ports));
+    }
+    match line.dst_prefix {
+        Some(p) => {
+            let _ = write!(out, " {p}");
+        }
+        None => out.push_str(" any"),
+    }
+    if !line.dst_ports.is_empty() {
+        let _ = write!(out, " dport {}", format_port_ranges(&line.dst_ports));
+    }
+    out
+}
+
+fn format_rib_next_hop(nh: &RibNextHop) -> String {
+    match nh {
+        RibNextHop::Connected { interface } => format!("connected:{interface}"),
+        RibNextHop::Interface { interface } => interface.clone(),
+        RibNextHop::Ip { address } => address.to_string(),
+        RibNextHop::InterfaceAndIp { interface, address } => format!("{address}@{interface}"),
+        RibNextHop::Discard => "discard".to_string(),
+        RibNextHop::NextVrf { vrf } => format!("vrf:{vrf}"),
+    }
+}
+
+fn format_static_next_hop(nh: &StaticRouteNextHop) -> String {
+    match nh {
+        StaticRouteNextHop::Ip { address } => address.to_string(),
+        StaticRouteNextHop::Interface { interface } => interface.clone(),
+        StaticRouteNextHop::InterfaceAndIp { interface, address } => {
+            format!("{address}@{interface}")
+        }
+        StaticRouteNextHop::Discard => "discard".to_string(),
+        StaticRouteNextHop::NextVrf { vrf } => format!("vrf:{vrf}"),
+    }
+}
+
+fn flow_traces_columns() -> Vec<AnswerColumn> {
+    vec![
+        AnswerColumn::new("Flow", AnswerColumnType::Object),
+        AnswerColumn::new("Traces", AnswerColumnType::List),
+        AnswerColumn::new("TraceCount", AnswerColumnType::Integer),
+    ]
+}
+
+// ============================================================================
+// 1. DetectLoopsQuestion (`detectLoops`)
+// ============================================================================
+
+/// Batfish-analogous `detectLoops` question that runs symbolic reachability across
+/// snapshot devices and VRFs targeting [`FlowDisposition::Loop`], extracting concrete
+/// loop witness flows and traces.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DetectLoopsQuestion {
+    /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
+    pub start_locations: Vec<StartLocation>,
+    /// Symbolic packet header constraint (default matches all packets).
+    pub headers: HeaderConstraint,
+    /// Optional hop-count cap override.
+    pub max_hops: Option<usize>,
+    /// Optional BDD node budget override.
+    pub max_bdd_nodes: Option<usize>,
+}
+
+impl DetectLoopsQuestion {
+    /// Creates a new [`DetectLoopsQuestion`] inspecting all snapshot VRFs and headers.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a [`StartLocation`] to inspect.
+    #[must_use]
+    pub fn with_start_location(mut self, start: StartLocation) -> Self {
+        self.start_locations.push(start);
+        self
+    }
+
+    /// Sets the [`HeaderConstraint`] restricting analyzed packets.
+    #[must_use]
+    pub fn with_headers(mut self, headers: HeaderConstraint) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Overrides the maximum hop count per path.
+    #[must_use]
+    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
+        self.max_hops = Some(max_hops);
+        self
+    }
+
+    /// Overrides the BDD node budget.
+    #[must_use]
+    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
+        self.max_bdd_nodes = Some(max_bdd_nodes);
+        self
+    }
+
+    /// Executes loop detection over `dataplane`, returning an [`AnswerTable`] with
+    /// columns `Flow`, `Traces`, and `TraceCount`.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
+        let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
+        let mut arena =
+            BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
+        let header_bdd = self.headers.encode(&mut arena)?;
+        let starts = if self.start_locations.is_empty() {
+            all_snapshot_start_locations(dataplane.snapshot())
+        } else {
+            self.start_locations.clone()
+        };
+
+        let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
+        let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
+        let results = sym_engine.reachability_many(&mut arena, &starts, header_bdd)?;
+
+        let mut rows = Vec::new();
+        for (start, result) in starts.iter().zip(results.iter()) {
+            let loop_bdd = result.bdd_for(FlowDisposition::Loop);
+            if let Some(witness) = HeaderSpace::sat_flow(&arena, loop_bdd) {
+                let loop_traces: Vec<Trace> = trace_engine
+                    .trace(start, witness)
+                    .into_iter()
+                    .filter(|t| t.disposition == FlowDisposition::Loop)
+                    .collect();
+                rows.push(
+                    AnswerRow::new()
+                        .with_value("Flow", flow_to_value(witness))
+                        .with_value("Traces", traces_to_value(&loop_traces))
+                        .with_value("TraceCount", loop_traces.len()),
+                );
+            }
+        }
+
+        Ok(AnswerTable::new("detect_loops", flow_traces_columns()).with_rows(rows))
+    }
+}
+
+// ============================================================================
+// 2. MultipathConsistencyQuestion, LoopbackMultipathConsistencyQuestion,
+//    SubnetMultipathConsistencyQuestion
+// ============================================================================
+
+fn run_multipath_consistency(
+    question_name: &str,
+    dataplane: &Dataplane,
+    start_locations: &[StartLocation],
+    headers: &HeaderConstraint,
+    max_hops: Option<usize>,
+    max_bdd_nodes: Option<usize>,
+) -> Result<AnswerTable, QuestionError> {
+    let hops = max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
+    let mut arena = BddArena::with_max_nodes(max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
+    let header_bdd = headers.encode(&mut arena)?;
+    let starts = if start_locations.is_empty() {
+        all_snapshot_start_locations(dataplane.snapshot())
+    } else {
+        start_locations.to_vec()
+    };
+
+    let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(hops);
+    let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(hops);
+    let results = sym_engine.reachability_many(&mut arena, &starts, header_bdd)?;
+
+    let mut rows = Vec::new();
+    for (start, result) in starts.iter().zip(results.iter()) {
+        let success_bdd = result.union_for(&mut arena, &SUCCESS_DISPOSITIONS)?;
+        if success_bdd.is_false() {
+            continue;
+        }
+        let failure_bdd = result.union_for(&mut arena, &FAILURE_DISPOSITIONS)?;
+        if failure_bdd.is_false() {
+            continue;
+        }
+        let inconsistent_bdd = arena.and(success_bdd, failure_bdd)?;
+        if let Some(witness) = HeaderSpace::sat_flow(&arena, inconsistent_bdd) {
+            let traces = trace_engine.trace(start, witness);
+            let has_success = traces.iter().any(|t| t.disposition.is_successful());
+            let has_failure = traces
+                .iter()
+                .any(|t| FAILURE_DISPOSITIONS.contains(&t.disposition));
+            if has_success && has_failure {
+                rows.push(
+                    AnswerRow::new()
+                        .with_value("Flow", flow_to_value(witness))
+                        .with_value("Traces", traces_to_value(&traces))
+                        .with_value("TraceCount", traces.len()),
+                );
+            }
+        }
+    }
+
+    Ok(AnswerTable::new(question_name, flow_traces_columns()).with_rows(rows))
+}
+
+/// Batfish-analogous `multipathConsistency` question detecting flows where ECMP
+/// branches produce both at least one successful disposition and at least one
+/// failing disposition.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MultipathConsistencyQuestion {
+    /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
+    pub start_locations: Vec<StartLocation>,
+    /// Symbolic packet header constraint.
+    pub headers: HeaderConstraint,
+    /// Optional hop-count cap override.
+    pub max_hops: Option<usize>,
+    /// Optional BDD node budget override.
+    pub max_bdd_nodes: Option<usize>,
+}
+
+impl MultipathConsistencyQuestion {
+    /// Creates a new [`MultipathConsistencyQuestion`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a [`StartLocation`] to inspect.
+    #[must_use]
+    pub fn with_start_location(mut self, start: StartLocation) -> Self {
+        self.start_locations.push(start);
+        self
+    }
+
+    /// Sets the [`HeaderConstraint`] restricting analyzed packets.
+    #[must_use]
+    pub fn with_headers(mut self, headers: HeaderConstraint) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Overrides the maximum hop count per path.
+    #[must_use]
+    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
+        self.max_hops = Some(max_hops);
+        self
+    }
+
+    /// Overrides the BDD node budget.
+    #[must_use]
+    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
+        self.max_bdd_nodes = Some(max_bdd_nodes);
+        self
+    }
+
+    /// Executes multipath consistency analysis over `dataplane`.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
+        run_multipath_consistency(
+            "multipath_consistency",
+            dataplane,
+            &self.start_locations,
+            &self.headers,
+            self.max_hops,
+            self.max_bdd_nodes,
+        )
+    }
+}
+
+/// Batfish-analogous `loopbackMultipathConsistency` question checking ECMP
+/// disposition consistency for traffic destined to loopback interface IP addresses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoopbackMultipathConsistencyQuestion {
+    /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
+    pub start_locations: Vec<StartLocation>,
+    /// Optional destination device filter whose loopbacks are targeted (empty = all).
+    pub target_nodes: Vec<String>,
+    /// Optional hop-count cap override.
+    pub max_hops: Option<usize>,
+    /// Optional BDD node budget override.
+    pub max_bdd_nodes: Option<usize>,
+}
+
+impl LoopbackMultipathConsistencyQuestion {
+    /// Creates a new [`LoopbackMultipathConsistencyQuestion`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a [`StartLocation`] to inspect.
+    #[must_use]
+    pub fn with_start_location(mut self, start: StartLocation) -> Self {
+        self.start_locations.push(start);
+        self
+    }
+
+    /// Restricts target loopback destinations to the given device names.
+    #[must_use]
+    pub fn with_target_nodes(mut self, nodes: Vec<String>) -> Self {
+        self.target_nodes = nodes;
+        self
+    }
+
+    /// Overrides the maximum hop count per path.
+    #[must_use]
+    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
+        self.max_hops = Some(max_hops);
+        self
+    }
+
+    /// Overrides the BDD node budget.
+    #[must_use]
+    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
+        self.max_bdd_nodes = Some(max_bdd_nodes);
+        self
+    }
+
+    /// Executes loopback multipath consistency analysis over `dataplane`.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
+        let mut dst_prefixes = Vec::new();
+        for (node_name, device) in dataplane.snapshot().devices() {
+            if !matches_filter_list(&self.target_nodes, node_name) {
+                continue;
+            }
+            for iface in device.model.interfaces.values() {
+                if !iface.enabled || !is_loopback_interface_name(&iface.name) {
+                    continue;
+                }
+                for addr in &iface.ipv4_addresses {
+                    if let Ok(p) = HsIpv4Prefix::new(addr.addr(), 32) {
+                        dst_prefixes.push(HsIpPrefix::V4(p));
+                    }
+                }
+                for addr in &iface.ipv6_addresses {
+                    if let Ok(p) = HsIpv6Prefix::new(addr.addr(), 128) {
+                        dst_prefixes.push(HsIpPrefix::V6(p));
+                    }
+                }
+            }
+        }
+
+        if dst_prefixes.is_empty() {
+            return Ok(AnswerTable::new(
+                "loopback_multipath_consistency",
+                flow_traces_columns(),
+            ));
+        }
+
+        let headers = HeaderConstraint {
+            dst_prefixes,
+            ..HeaderConstraint::default()
+        };
+        run_multipath_consistency(
+            "loopback_multipath_consistency",
+            dataplane,
+            &self.start_locations,
+            &headers,
+            self.max_hops,
+            self.max_bdd_nodes,
+        )
+    }
+}
+
+/// Batfish-analogous `subnetMultipathConsistency` question checking ECMP
+/// disposition consistency for traffic destined to non-loopback interface subnets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubnetMultipathConsistencyQuestion {
+    /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
+    pub start_locations: Vec<StartLocation>,
+    /// Optional destination device/host filter whose subnets are targeted (empty = all).
+    pub target_nodes: Vec<String>,
+    /// Optional hop-count cap override.
+    pub max_hops: Option<usize>,
+    /// Optional BDD node budget override.
+    pub max_bdd_nodes: Option<usize>,
+}
+
+impl SubnetMultipathConsistencyQuestion {
+    /// Creates a new [`SubnetMultipathConsistencyQuestion`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a [`StartLocation`] to inspect.
+    #[must_use]
+    pub fn with_start_location(mut self, start: StartLocation) -> Self {
+        self.start_locations.push(start);
+        self
+    }
+
+    /// Restricts target subnet destinations to the given device/host names.
+    #[must_use]
+    pub fn with_target_nodes(mut self, nodes: Vec<String>) -> Self {
+        self.target_nodes = nodes;
+        self
+    }
+
+    /// Overrides the maximum hop count per path.
+    #[must_use]
+    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
+        self.max_hops = Some(max_hops);
+        self
+    }
+
+    /// Overrides the BDD node budget.
+    #[must_use]
+    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
+        self.max_bdd_nodes = Some(max_bdd_nodes);
+        self
+    }
+
+    /// Executes subnet multipath consistency analysis over `dataplane`.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
+        let mut dst_prefixes = Vec::new();
+        for (node_name, device) in dataplane.snapshot().devices() {
+            if !matches_filter_list(&self.target_nodes, node_name) {
+                continue;
+            }
+            for iface in device.model.interfaces.values() {
+                if !iface.enabled || is_loopback_interface_name(&iface.name) {
+                    continue;
+                }
+                for addr in &iface.ipv4_addresses {
+                    if let Ok(p) = HsIpv4Prefix::new(addr.addr(), addr.prefix_len()) {
+                        dst_prefixes.push(HsIpPrefix::V4(p));
+                    }
+                }
+                for addr in &iface.ipv6_addresses {
+                    if let Ok(p) = HsIpv6Prefix::new(addr.addr(), addr.prefix_len()) {
+                        dst_prefixes.push(HsIpPrefix::V6(p));
+                    }
+                }
+            }
+        }
+        for (host_name, host) in dataplane.snapshot().hosts() {
+            if !matches_filter_list(&self.target_nodes, host_name) {
+                continue;
+            }
+            for addr in &host.ipv4_addresses {
+                if let Ok(p) = HsIpv4Prefix::new(addr.addr(), addr.prefix_len()) {
+                    dst_prefixes.push(HsIpPrefix::V4(p));
+                }
+            }
+            for addr in &host.ipv6_addresses {
+                if let Ok(p) = HsIpv6Prefix::new(addr.addr(), addr.prefix_len()) {
+                    dst_prefixes.push(HsIpPrefix::V6(p));
+                }
+            }
+        }
+
+        if dst_prefixes.is_empty() {
+            return Ok(AnswerTable::new(
+                "subnet_multipath_consistency",
+                flow_traces_columns(),
+            ));
+        }
+
+        let headers = HeaderConstraint {
+            dst_prefixes,
+            ..HeaderConstraint::default()
+        };
+        run_multipath_consistency(
+            "subnet_multipath_consistency",
+            dataplane,
+            &self.start_locations,
+            &headers,
+            self.max_hops,
+            self.max_bdd_nodes,
+        )
+    }
+}
+
+// ============================================================================
+// 3. CompareFiltersQuestion (`compareFilters`)
+// ============================================================================
+
+/// Batfish-analogous `compareFilters` question comparing two named IPv4 ACLs
+/// (within a single snapshot or across two snapshots) using BDD compilation and
+/// `BddArena::diff`, returning lines in filter A whose matched header space
+/// changed action in filter B.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompareFiltersQuestion {
+    /// Device name filter (empty matches all devices).
+    pub nodes: Vec<String>,
+    /// Candidate (filter A) ACL name filter (empty matches all IPv4 ACLs in differential mode).
+    pub filters: Vec<String>,
+    /// Optional explicit reference (filter B) ACL name (required for same-snapshot comparison).
+    pub reference_filter: Option<String>,
+    /// Optional BDD node budget override.
+    pub max_bdd_nodes: Option<usize>,
+}
+
+impl CompareFiltersQuestion {
+    /// Creates a new [`CompareFiltersQuestion`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`CompareFiltersQuestion`] comparing `filter_a` against `filter_b`.
+    pub fn pair(filter_a: impl Into<String>, filter_b: impl Into<String>) -> Self {
+        Self {
+            nodes: Vec::new(),
+            filters: vec![filter_a.into()],
+            reference_filter: Some(filter_b.into()),
+            max_bdd_nodes: None,
+        }
+    }
+
+    /// Restricts comparison to the given device names.
+    #[must_use]
+    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
+        self.nodes = nodes;
+        self
+    }
+
+    /// Restricts comparison to the given candidate ACL names.
+    #[must_use]
+    pub fn with_filters(mut self, filters: Vec<String>) -> Self {
+        self.filters = filters;
+        self
+    }
+
+    /// Sets the explicit reference ACL name.
+    #[must_use]
+    pub fn with_reference_filter(mut self, filter_name: impl Into<String>) -> Self {
+        self.reference_filter = Some(filter_name.into());
+        self
+    }
+
+    /// Overrides the BDD node budget.
+    #[must_use]
+    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
+        self.max_bdd_nodes = Some(max_bdd_nodes);
+        self
+    }
+
+    /// Compares filter(s) in `self.filters` against `self.reference_filter` within a
+    /// single [`NetworkSnapshot`].
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::InvalidParameter`] if `reference_filter` or `filters` is missing,
+    /// or [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    pub fn execute_same_snapshot(
+        &self,
+        snapshot: &NetworkSnapshot,
+    ) -> Result<AnswerTable, QuestionError> {
+        let Some(ref_name) = self.reference_filter.as_deref() else {
+            return Err(QuestionError::InvalidParameter(
+                "compareFilters within a single snapshot requires reference_filter".to_string(),
+            ));
+        };
+        if self.filters.is_empty() {
+            return Err(QuestionError::InvalidParameter(
+                "compareFilters within a single snapshot requires at least one filter name"
+                    .to_string(),
+            ));
+        }
+
+        let mut arena =
+            BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
+        let mut rows = Vec::new();
+
+        for (node_name, device) in snapshot.devices() {
+            if !matches_filter_list(&self.nodes, node_name) {
+                continue;
+            }
+            let Some(ref_acl) = device.model.ipv4_acls.get(ref_name) else {
+                continue;
+            };
+            let ref_expanded = expand_object_groups_cow(&device.model, ref_acl);
+            for cand_name in &self.filters {
+                let Some(cand_acl) = device.model.ipv4_acls.get(cand_name) else {
+                    continue;
+                };
+                let cand_expanded = expand_object_groups_cow(&device.model, cand_acl);
+                compare_two_ipv4_acls(
+                    &mut arena,
+                    node_name,
+                    cand_name,
+                    &cand_expanded,
+                    &ref_expanded,
+                    &mut rows,
+                )?;
+            }
+        }
+
+        Ok(AnswerTable::new("compare_filters", compare_filters_columns()).with_rows(rows))
+    }
+
+    /// Compares named IPv4 ACLs in `current` (filter A) against matching ACLs in
+    /// `reference` (filter B) across two snapshots.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    pub fn execute_differential(
+        &self,
+        current: &NetworkSnapshot,
+        reference: &NetworkSnapshot,
+    ) -> Result<AnswerTable, QuestionError> {
+        let mut arena =
+            BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
+        let mut rows = Vec::new();
+
+        for (node_name, cur_device) in current.devices() {
+            if !matches_filter_list(&self.nodes, node_name) {
+                continue;
+            }
+            let Some(ref_device) = reference.device(node_name) else {
+                continue;
+            };
+            for (acl_name, cur_acl) in &cur_device.model.ipv4_acls {
+                if !matches_filter_list(&self.filters, acl_name) {
+                    continue;
+                }
+                let ref_lookup_name = self.reference_filter.as_deref().unwrap_or(acl_name);
+                let Some(ref_acl) = ref_device.model.ipv4_acls.get(ref_lookup_name) else {
+                    continue;
+                };
+                let cur_expanded = expand_object_groups_cow(&cur_device.model, cur_acl);
+                let ref_expanded = expand_object_groups_cow(&ref_device.model, ref_acl);
+                compare_two_ipv4_acls(
+                    &mut arena,
+                    node_name,
+                    acl_name,
+                    &cur_expanded,
+                    &ref_expanded,
+                    &mut rows,
+                )?;
+            }
+        }
+
+        Ok(AnswerTable::new("compare_filters", compare_filters_columns()).with_rows(rows))
+    }
+}
+
+fn compare_filters_columns() -> Vec<AnswerColumn> {
+    vec![
+        AnswerColumn::new("Node", AnswerColumnType::String),
+        AnswerColumn::new("Filter_Name", AnswerColumnType::String),
+        AnswerColumn::new("Line_Index", AnswerColumnType::Integer),
+        AnswerColumn::new("Line_Content", AnswerColumnType::String),
+        AnswerColumn::new("Reference_Line_Index", AnswerColumnType::Integer),
+        AnswerColumn::new("Reference_Line_Content", AnswerColumnType::String),
+    ]
+}
+
+fn union_bdds(arena: &mut BddArena, bdds: &[BddId]) -> Result<BddId, BddLimitError> {
+    let mut acc = BddId::FALSE;
+    for &b in bdds {
+        acc = arena.or(acc, b)?;
+    }
+    Ok(acc)
+}
+
+fn compare_two_ipv4_acls(
+    arena: &mut BddArena,
+    node_name: &str,
+    filter_name: &str,
+    acl_a: &IpAccessList,
+    acl_b: &IpAccessList,
+    rows: &mut Vec<AnswerRow>,
+) -> Result<(), BddLimitError> {
+    let compiled_a = compile_acl_to_bdds(arena, acl_a)?;
+    let compiled_b = compile_acl_to_bdds(arena, acl_b)?;
+    let ipv4_only = HeaderSpace::encode_ipv4_only(arena)?;
+
+    let explicit_a = union_bdds(arena, &compiled_a.effective_line_bdds)?;
+    let implicit_deny_a = arena.diff(ipv4_only, explicit_a)?;
+
+    let explicit_b = union_bdds(arena, &compiled_b.effective_line_bdds)?;
+    let implicit_deny_b = arena.diff(ipv4_only, explicit_b)?;
+
+    for (idx_a, line_a) in acl_a.lines.iter().enumerate() {
+        let eff_a = compiled_a.effective_line_bdds[idx_a];
+        if eff_a.is_false() {
+            continue;
+        }
+        let changed = match line_a.action {
+            AclAction::Permit => arena.diff(eff_a, compiled_b.permit_bdd)?,
+            AclAction::Deny => arena.diff(eff_a, compiled_b.deny_bdd)?,
+        };
+        if changed.is_false() {
+            continue;
+        }
+        emit_changed_reference_matches(
+            arena,
+            node_name,
+            filter_name,
+            Some(idx_a),
+            &format_ipv4_acl_line(line_a),
+            changed,
+            acl_b,
+            &compiled_b.effective_line_bdds,
+            implicit_deny_b,
+            rows,
+        )?;
+    }
+
+    if !implicit_deny_a.is_false() {
+        let changed = arena.diff(implicit_deny_a, compiled_b.deny_bdd)?;
+        if !changed.is_false() {
+            emit_changed_reference_matches(
+                arena,
+                node_name,
+                filter_name,
+                None,
+                "implicit deny",
+                changed,
+                acl_b,
+                &compiled_b.effective_line_bdds,
+                implicit_deny_b,
+                rows,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_changed_reference_matches(
+    arena: &mut BddArena,
+    node_name: &str,
+    filter_name: &str,
+    line_index: Option<usize>,
+    line_content: &str,
+    changed: BddId,
+    acl_b: &IpAccessList,
+    eff_b_lines: &[BddId],
+    implicit_deny_b: BddId,
+    rows: &mut Vec<AnswerRow>,
+) -> Result<(), BddLimitError> {
+    for (idx_b, line_b) in acl_b.lines.iter().enumerate() {
+        let overlap = arena.and(changed, eff_b_lines[idx_b])?;
+        if !overlap.is_false() {
+            rows.push(
+                AnswerRow::new()
+                    .with_value("Node", node_name)
+                    .with_value("Filter_Name", filter_name)
+                    .with_value("Line_Index", line_index)
+                    .with_value("Line_Content", line_content)
+                    .with_value("Reference_Line_Index", Some(idx_b))
+                    .with_value("Reference_Line_Content", format_ipv4_acl_line(line_b)),
+            );
+        }
+    }
+
+    let implicit_overlap = arena.and(changed, implicit_deny_b)?;
+    if !implicit_overlap.is_false() {
+        rows.push(
+            AnswerRow::new()
+                .with_value("Node", node_name)
+                .with_value("Filter_Name", filter_name)
+                .with_value("Line_Index", line_index)
+                .with_value("Line_Content", line_content)
+                .with_value("Reference_Line_Index", AnswerValue::Null)
+                .with_value("Reference_Line_Content", "implicit deny"),
+        );
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// 4. FindMatchingFilterLinesQuestion (`findMatchingFilterLines`)
+// ============================================================================
+
+/// Batfish-analogous `findMatchingFilterLines` question finding every ACL line
+/// whose header space intersects a [`HeaderConstraint`] (optionally filtered by
+/// [`AclAction`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FindMatchingFilterLinesQuestion {
+    /// Device name filter (empty matches all devices).
+    pub nodes: Vec<String>,
+    /// ACL name filter (empty matches all IPv4 and IPv6 ACLs).
+    pub filters: Vec<String>,
+    /// Query packet header constraint.
+    pub headers: HeaderConstraint,
+    /// Optional ACL action filter (`Permit` or `Deny`).
+    pub action: Option<AclAction>,
+    /// Optional BDD node budget override.
+    pub max_bdd_nodes: Option<usize>,
+}
+
+impl FindMatchingFilterLinesQuestion {
+    /// Creates a new [`FindMatchingFilterLinesQuestion`] with unconstrained headers.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Restricts search to the given device names.
+    #[must_use]
+    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
+        self.nodes = nodes;
+        self
+    }
+
+    /// Restricts search to the given ACL names.
+    #[must_use]
+    pub fn with_filters(mut self, filters: Vec<String>) -> Self {
+        self.filters = filters;
+        self
+    }
+
+    /// Sets the [`HeaderConstraint`] to intersect with ACL lines.
+    #[must_use]
+    pub fn with_headers(mut self, headers: HeaderConstraint) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Restricts results to lines matching `action`.
+    #[must_use]
+    pub const fn with_action(mut self, action: AclAction) -> Self {
+        self.action = Some(action);
+        self
+    }
+
+    /// Overrides the BDD node budget.
+    #[must_use]
+    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
+        self.max_bdd_nodes = Some(max_bdd_nodes);
+        self
+    }
+
+    /// Executes the query against `snapshot`, returning an [`AnswerTable`] with
+    /// columns `Node`, `Filter`, `Line`, `Line_Index`, and `Action`.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
+        let mut arena =
+            BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
+        let query_bdd = self.headers.encode(&mut arena)?;
+
+        let columns = vec![
+            AnswerColumn::new("Node", AnswerColumnType::String),
+            AnswerColumn::new("Filter", AnswerColumnType::String),
+            AnswerColumn::new("Line", AnswerColumnType::String),
+            AnswerColumn::new("Line_Index", AnswerColumnType::Integer),
+            AnswerColumn::new("Action", AnswerColumnType::String),
+        ];
+
+        let mut rows = Vec::new();
+        for (node_name, device) in snapshot.devices() {
+            if !matches_filter_list(&self.nodes, node_name) {
+                continue;
+            }
+            for (acl_name, acl) in &device.model.ipv4_acls {
+                if !matches_filter_list(&self.filters, acl_name) {
+                    continue;
+                }
+                let expanded = expand_object_groups_cow(&device.model, acl);
+                let compiled = compile_acl_to_bdds(&mut arena, &expanded)?;
+                for (idx, line) in expanded.lines.iter().enumerate() {
+                    if self.action.is_some_and(|want| want != line.action) {
+                        continue;
+                    }
+                    let overlap = arena.and(compiled.line_bdds[idx], query_bdd)?;
+                    if !overlap.is_false() {
+                        rows.push(
+                            AnswerRow::new()
+                                .with_value("Node", node_name.clone())
+                                .with_value("Filter", acl_name.clone())
+                                .with_value("Line", format_ipv4_acl_line(line))
+                                .with_value("Line_Index", idx)
+                                .with_value("Action", acl_action_name(line.action)),
+                        );
+                    }
+                }
+            }
+            for (acl_name, acl) in &device.model.ipv6_acls {
+                if !matches_filter_list(&self.filters, acl_name) {
+                    continue;
+                }
+                let compiled = compile_ipv6_acl_to_bdds(&mut arena, acl)?;
+                for (idx, line) in acl.lines.iter().enumerate() {
+                    if self.action.is_some_and(|want| want != line.action) {
+                        continue;
+                    }
+                    let overlap = arena.and(compiled.line_bdds[idx], query_bdd)?;
+                    if !overlap.is_false() {
+                        rows.push(
+                            AnswerRow::new()
+                                .with_value("Node", node_name.clone())
+                                .with_value("Filter", acl_name.clone())
+                                .with_value("Line", format_ipv6_acl_line(line))
+                                .with_value("Line_Index", idx)
+                                .with_value("Action", acl_action_name(line.action)),
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(AnswerTable::new("find_matching_filter_lines", columns).with_rows(rows))
+    }
+}
+
+// ============================================================================
+// 5. BidirectionalReachabilityQuestion (`bidirectionalReachability`)
+// ============================================================================
+
+/// Batfish-analogous `bidirectionalReachability` question that computes symbolic
+/// forward reachability to `SUCCESS` dispositions, reverses the concrete return
+/// flow from destination back to source with stateful firewall session support,
+/// and reports flows that succeed in both directions or fail on return.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BidirectionalReachabilityQuestion {
+    /// Start locations to analyze (empty defaults to all devices/VRFs and hosts).
+    pub start_locations: Vec<StartLocation>,
+    /// Symbolic forward packet header constraint.
+    pub headers: HeaderConstraint,
+    /// Optional filter on bidirectional outcome: `Some(true)` keeps only flows that
+    /// succeed in both directions, `Some(false)` keeps only flows that succeed forward
+    /// but fail on return, `None` keeps all forward-succeeding flows.
+    pub require_return_success: Option<bool>,
+    /// Optional hop-count cap override.
+    pub max_hops: Option<usize>,
+    /// Optional BDD node budget override.
+    pub max_bdd_nodes: Option<usize>,
+}
+
+impl BidirectionalReachabilityQuestion {
+    /// Creates a new [`BidirectionalReachabilityQuestion`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a [`StartLocation`] to analyze.
+    #[must_use]
+    pub fn with_start_location(mut self, start: StartLocation) -> Self {
+        self.start_locations.push(start);
+        self
+    }
+
+    /// Sets the forward [`HeaderConstraint`].
+    #[must_use]
+    pub fn with_headers(mut self, headers: HeaderConstraint) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Filters results by whether the return path succeeded (`true`) or failed (`false`).
+    #[must_use]
+    pub const fn with_require_return_success(mut self, require_success: bool) -> Self {
+        self.require_return_success = Some(require_success);
+        self
+    }
+
+    /// Overrides the maximum hop count per path.
+    #[must_use]
+    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
+        self.max_hops = Some(max_hops);
+        self
+    }
+
+    /// Overrides the BDD node budget.
+    #[must_use]
+    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
+        self.max_bdd_nodes = Some(max_bdd_nodes);
+        self
+    }
+
+    /// Executes symbolic forward reachability followed by stateful bidirectional
+    /// return-path verification.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
+        let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
+        let mut arena =
+            BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
+        let header_bdd = self.headers.encode(&mut arena)?;
+        let starts = if self.start_locations.is_empty() {
+            all_snapshot_start_locations(dataplane.snapshot())
+        } else {
+            self.start_locations.clone()
+        };
+
+        let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
+        let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
+        let results = sym_engine.reachability_many(&mut arena, &starts, header_bdd)?;
+
+        let columns = vec![
+            AnswerColumn::new("Start_Location", AnswerColumnType::String),
+            AnswerColumn::new("Forward_Flow", AnswerColumnType::Object),
+            AnswerColumn::new("Reverse_Flow", AnswerColumnType::Object),
+            AnswerColumn::new("Forward_Disposition", AnswerColumnType::String),
+            AnswerColumn::new("Reverse_Disposition", AnswerColumnType::String),
+            AnswerColumn::new("Bidirectional_Success", AnswerColumnType::Boolean),
+            AnswerColumn::new("Sessions_Created", AnswerColumnType::Integer),
+            AnswerColumn::new("Forward_Traces", AnswerColumnType::List),
+            AnswerColumn::new("Reverse_Traces", AnswerColumnType::List),
+        ];
+
+        let mut rows = Vec::new();
+        for (start, result) in starts.iter().zip(results.iter()) {
+            let start_label = format_start_location(start);
+            for &disp in &SUCCESS_DISPOSITIONS {
+                let disp_bdd = result.bdd_for(disp);
+                let Some(witness) = HeaderSpace::sat_flow(&arena, disp_bdd) else {
+                    continue;
+                };
+                let bidir_results = trace_engine.trace_bidirectional(start, witness);
+                for bt in &bidir_results {
+                    if !bt.forward_trace.disposition.is_successful() {
+                        continue;
+                    }
+                    let rev_ok = !bt.reverse_traces.is_empty()
+                        && bt
+                            .reverse_traces
+                            .iter()
+                            .all(|r| r.disposition.is_successful());
+                    if self
+                        .require_return_success
+                        .is_some_and(|want| want != rev_ok)
+                    {
+                        continue;
+                    }
+                    let rev_disp = bt
+                        .reverse_traces
+                        .first()
+                        .map(|r| disposition_name(r.disposition));
+                    rows.push(
+                        AnswerRow::new()
+                            .with_value("Start_Location", start_label.clone())
+                            .with_value("Forward_Flow", flow_to_value(bt.forward_flow))
+                            .with_value("Reverse_Flow", bt.reverse_flow.map(flow_to_value))
+                            .with_value(
+                                "Forward_Disposition",
+                                disposition_name(bt.forward_trace.disposition),
+                            )
+                            .with_value("Reverse_Disposition", rev_disp)
+                            .with_value("Bidirectional_Success", rev_ok)
+                            .with_value("Sessions_Created", bt.sessions.len())
+                            .with_value(
+                                "Forward_Traces",
+                                AnswerValue::List(vec![trace_to_value(&bt.forward_trace)]),
+                            )
+                            .with_value("Reverse_Traces", traces_to_value(&bt.reverse_traces)),
+                    );
+                }
+            }
+        }
+
+        Ok(AnswerTable::new("bidirectional_reachability", columns).with_rows(rows))
+    }
+}
+
+// ============================================================================
+// 6. PrefixTracerQuestion (`prefixTracer`)
+// ============================================================================
+
+/// Batfish-analogous `prefixTracer` question inspecting BGP, OSPF, connected,
+/// static, and IS-IS route propagation plus BGP export/import policy decisions
+/// for a target prefix across all nodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixTracerQuestion {
+    /// Target prefix to trace across the network.
+    pub prefix: IrIpPrefix,
+    /// Optional device name filter (empty inspects all devices).
+    pub nodes: Vec<String>,
+    /// Optional VRF name filter (empty inspects all VRFs).
+    pub vrfs: Vec<String>,
+}
+
+impl PrefixTracerQuestion {
+    /// Creates a new [`PrefixTracerQuestion`] for `prefix`.
+    pub const fn new(prefix: IrIpPrefix) -> Self {
+        Self {
+            prefix,
+            nodes: Vec::new(),
+            vrfs: Vec::new(),
+        }
+    }
+
+    /// Restricts inspection to the given device names.
+    #[must_use]
+    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
+        self.nodes = nodes;
+        self
+    }
+
+    /// Restricts inspection to the given VRF names.
+    #[must_use]
+    pub fn with_vrfs(mut self, vrfs: Vec<String>) -> Self {
+        self.vrfs = vrfs;
+        self
+    }
+
+    /// Executes prefix tracing over `dataplane`, returning an [`AnswerTable`] with
+    /// columns `Node`, `VRF`, `Prefix`, `Protocol`, `Next_Hop`, `Decision`, and `Reason`.
+    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
+        let target = canonical_prefix(self.prefix);
+        let target_str = target.to_string();
+
+        let columns = vec![
+            AnswerColumn::new("Node", AnswerColumnType::String),
+            AnswerColumn::new("VRF", AnswerColumnType::String),
+            AnswerColumn::new("Prefix", AnswerColumnType::String),
+            AnswerColumn::new("Protocol", AnswerColumnType::String),
+            AnswerColumn::new("Next_Hop", AnswerColumnType::String),
+            AnswerColumn::new("Decision", AnswerColumnType::String),
+            AnswerColumn::new("Reason", AnswerColumnType::String),
+        ];
+
+        let mut rows = Vec::new();
+        for (node_name, device) in dataplane.snapshot().devices() {
+            if !matches_filter_list(&self.nodes, node_name) {
+                continue;
+            }
+            trace_rib_routes_for_node(
+                dataplane,
+                node_name,
+                &device.model,
+                target,
+                &target_str,
+                &self.vrfs,
+                &mut rows,
+            );
+            trace_bgp_policies_for_node(
+                dataplane,
+                node_name,
+                &device.model,
+                target,
+                &target_str,
+                &self.vrfs,
+                &mut rows,
+            );
+        }
+
+        AnswerTable::new("prefix_tracer", columns).with_rows(rows)
+    }
+}
+
+const fn rib_install_reason(protocol: RouteProtocol) -> &'static str {
+    match protocol {
+        RouteProtocol::Connected => "originated_connected",
+        RouteProtocol::Static => "originated_static",
+        RouteProtocol::Ospf
+        | RouteProtocol::OspfInterArea
+        | RouteProtocol::OspfE1
+        | RouteProtocol::OspfE2 => "learned_ospf",
+        RouteProtocol::IsisL1 | RouteProtocol::IsisL2 => "learned_isis",
+        RouteProtocol::Ebgp => "learned_ebgp",
+        RouteProtocol::Ibgp => "learned_ibgp",
+        RouteProtocol::EvpnType5 => "learned_evpn_type5",
+    }
+}
+
+fn trace_backup_bgp_for_vrf(
+    dataplane: &Dataplane,
+    node_name: &str,
+    vrf: &str,
+    target: IrIpPrefix,
+    target_str: &str,
+    rows: &mut Vec<AnswerRow>,
+) {
+    let Some(backup_map) = dataplane.backup_bgp_routes(node_name, vrf) else {
+        return;
+    };
+    let Some(candidates) = backup_map.get(&target) else {
+        return;
+    };
+    for bgp_route in candidates.iter().skip(1) {
+        let proto = if bgp_route.is_ebgp { "ebgp" } else { "ibgp" };
+        rows.push(
+            AnswerRow::new()
+                .with_value("Node", node_name)
+                .with_value("VRF", vrf)
+                .with_value("Prefix", target_str)
+                .with_value("Protocol", proto)
+                .with_value("Next_Hop", bgp_route.next_hop.to_string())
+                .with_value("Decision", "backup")
+                .with_value("Reason", "lost_bgp_best_path"),
+        );
+    }
+}
+
+fn trace_rib_routes_for_node(
+    dataplane: &Dataplane,
+    node_name: &str,
+    model: &NeutralConfig,
+    target: IrIpPrefix,
+    target_str: &str,
+    vrf_filter: &[String],
+    rows: &mut Vec<AnswerRow>,
+) {
+    let mut installed_static_vrfs = BTreeSet::new();
+
+    if let Some(device_ribs) = dataplane.device_ribs(node_name) {
+        for (vrf, vrf_rib) in device_ribs {
+            if !matches_filter_list(vrf_filter, vrf) {
+                continue;
+            }
+            if let Some(rib_routes) = vrf_rib.routes().get(&target) {
+                for route in rib_routes {
+                    if route.protocol == RouteProtocol::Static {
+                        installed_static_vrfs.insert(vrf.clone());
+                    }
+                    rows.push(
+                        AnswerRow::new()
+                            .with_value("Node", node_name)
+                            .with_value("VRF", vrf.as_str())
+                            .with_value("Prefix", target_str)
+                            .with_value("Protocol", route_protocol_name(route.protocol))
+                            .with_value("Next_Hop", format_rib_next_hop(&route.next_hop))
+                            .with_value("Decision", "installed")
+                            .with_value("Reason", rib_install_reason(route.protocol)),
+                    );
+                }
+            }
+            trace_backup_bgp_for_vrf(dataplane, node_name, vrf, target, target_str, rows);
+        }
+    }
+
+    for sr in &model.static_routes {
+        let vrf = if sr.vrf.is_empty() {
+            DEFAULT_VRF
+        } else {
+            sr.vrf.as_str()
+        };
+        if !matches_filter_list(vrf_filter, vrf) || canonical_prefix(sr.prefix) != target {
+            continue;
+        }
+        if !installed_static_vrfs.contains(vrf) {
+            let reason = if sr.track_id.is_some() {
+                "tracker_down_or_uninstalled"
+            } else {
+                "superseded_or_unresolved"
+            };
+            rows.push(
+                AnswerRow::new()
+                    .with_value("Node", node_name)
+                    .with_value("VRF", vrf)
+                    .with_value("Prefix", target_str)
+                    .with_value("Protocol", "static")
+                    .with_value("Next_Hop", format_static_next_hop(&sr.next_hop))
+                    .with_value("Decision", "rejected")
+                    .with_value("Reason", reason),
+            );
+        }
+    }
+}
+
+fn resolve_neighbor_policies(
+    bgp: &BgpProcess,
+    neighbor: &BgpNeighbor,
+    is_export: bool,
+) -> (Vec<String>, Option<String>) {
+    let pg = neighbor
+        .peer_group
+        .as_deref()
+        .and_then(|name| bgp.peer_groups.get(name));
+
+    let (chain, single, dist) = if is_export {
+        let chain = if !neighbor.export_policy_chain.is_empty() {
+            neighbor.export_policy_chain.clone()
+        } else if let Some(group) = pg
+            && !group.export_policy_chain.is_empty()
+        {
+            group.export_policy_chain.clone()
+        } else {
+            Vec::new()
+        };
+        let single = neighbor
+            .export_policy
+            .clone()
+            .or_else(|| pg.and_then(|g| g.export_policy.clone()));
+        let dist = neighbor
+            .distribute_list_out
+            .clone()
+            .or_else(|| pg.and_then(|g| g.distribute_list_out.clone()));
+        (chain, single, dist)
+    } else {
+        let chain = if !neighbor.import_policy_chain.is_empty() {
+            neighbor.import_policy_chain.clone()
+        } else if let Some(group) = pg
+            && !group.import_policy_chain.is_empty()
+        {
+            group.import_policy_chain.clone()
+        } else {
+            Vec::new()
+        };
+        let single = neighbor
+            .import_policy
+            .clone()
+            .or_else(|| pg.and_then(|g| g.import_policy.clone()));
+        let dist = neighbor
+            .distribute_list_in
+            .clone()
+            .or_else(|| pg.and_then(|g| g.distribute_list_in.clone()));
+        (chain, single, dist)
+    };
+
+    let policies = if !chain.is_empty() {
+        chain
+    } else if let Some(pol) = single {
+        vec![pol]
+    } else {
+        Vec::new()
+    };
+
+    (policies, dist)
+}
+
+fn bgp_route_to_policy_context(route: &BgpRoute) -> RoutePolicyContext {
+    RoutePolicyContext {
+        prefix: route.prefix,
+        local_preference: route.local_preference,
+        metric: route.med,
+        as_path: route.as_path.clone(),
+        communities: route.communities.clone(),
+        next_hop: Some(route.next_hop),
+        origin: Some(route.origin),
+        tag: route.tag,
+    }
+}
+
+fn evaluate_neighbor_policy(
+    model: &NeutralConfig,
+    policies: &[String],
+    distribute_list: Option<&str>,
+    ctx: &mut RoutePolicyContext,
+    direction_label: &str,
+) -> (&'static str, String) {
+    if let Some(dl_name) = distribute_list {
+        let permitted = if let Some(pl) = model.prefix_lists.get(dl_name) {
+            prefix_list_matches(pl, ctx.prefix)
+        } else if let Some(acl) = model.ipv4_acls.get(dl_name) {
+            acl_matches_route_prefix(acl, ctx.prefix)
+        } else {
+            false
+        };
+        if !permitted {
+            return (
+                "denied",
+                format!("distribute_list_{direction_label}:{dl_name}"),
+            );
+        }
+    }
+
+    if policies.is_empty() {
+        return ("permitted", format!("no_{direction_label}_policy"));
+    }
+
+    let allowed = evaluate_policy_chain(
+        policies,
+        ctx,
+        &model.prefix_lists,
+        &model.community_lists,
+        &model.as_path_lists,
+        &model.ipv4_acls,
+        &model.route_policies,
+    );
+    let joined = policies.join(",");
+    let decision = if allowed { "permitted" } else { "denied" };
+    (decision, format!("{direction_label}_policy:{joined}"))
+}
+
+fn find_peer_bgp_route<'a>(
+    dataplane: &'a Dataplane,
+    vrf: &str,
+    peer_ip: std::net::IpAddr,
+    target: IrIpPrefix,
+) -> Option<&'a BgpRoute> {
+    let owners = dataplane
+        .topology()
+        .ip_owners
+        .owners
+        .get(vrf)?
+        .get(&peer_ip)?;
+    for ep in owners {
+        if let Some(route) = dataplane
+            .bgp_routes(&ep.node, vrf)
+            .and_then(|map| map.get(&target))
+        {
+            return Some(route);
+        }
+    }
+    None
+}
+
+fn trace_bgp_policies_for_node(
+    dataplane: &Dataplane,
+    node_name: &str,
+    model: &NeutralConfig,
+    target: IrIpPrefix,
+    target_str: &str,
+    vrf_filter: &[String],
+    rows: &mut Vec<AnswerRow>,
+) {
+    for bgp in &model.bgp_processes {
+        if !matches_filter_list(vrf_filter, &bgp.vrf) {
+            continue;
+        }
+        let local_route = dataplane
+            .bgp_routes(node_name, &bgp.vrf)
+            .and_then(|map| map.get(&target));
+
+        for neighbor in bgp.neighbors.values() {
+            if !neighbor.enabled {
+                continue;
+            }
+            if let Some(route) = local_route {
+                let (exp_policies, exp_dl) = resolve_neighbor_policies(bgp, neighbor, true);
+                let mut ctx = bgp_route_to_policy_context(route);
+                let (decision, reason) = evaluate_neighbor_policy(
+                    model,
+                    &exp_policies,
+                    exp_dl.as_deref(),
+                    &mut ctx,
+                    "export",
+                );
+                rows.push(
+                    AnswerRow::new()
+                        .with_value("Node", node_name)
+                        .with_value("VRF", bgp.vrf.as_str())
+                        .with_value("Prefix", target_str)
+                        .with_value("Protocol", "bgp_export")
+                        .with_value("Next_Hop", neighbor.peer_ip.to_string())
+                        .with_value("Decision", decision)
+                        .with_value("Reason", reason),
+                );
+            }
+
+            let (imp_policies, imp_dl) = resolve_neighbor_policies(bgp, neighbor, false);
+            if (!imp_policies.is_empty() || imp_dl.is_some())
+                && let Some(peer_route) =
+                    find_peer_bgp_route(dataplane, &bgp.vrf, neighbor.peer_ip, target)
+            {
+                let mut ctx = bgp_route_to_policy_context(peer_route);
+                let (decision, reason) = evaluate_neighbor_policy(
+                    model,
+                    &imp_policies,
+                    imp_dl.as_deref(),
+                    &mut ctx,
+                    "import",
+                );
+                rows.push(
+                    AnswerRow::new()
+                        .with_value("Node", node_name)
+                        .with_value("VRF", bgp.vrf.as_str())
+                        .with_value("Prefix", target_str)
+                        .with_value("Protocol", "bgp_import")
+                        .with_value("Next_Hop", neighbor.peer_ip.to_string())
+                        .with_value("Decision", decision)
+                        .with_value("Reason", reason),
+                );
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. FilterTableQuestion (`filterTable`)
+// ============================================================================
+
+/// Comparison operator supported by [`TablePredicate`] in [`FilterTableQuestion`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TableFilterOp {
+    /// Exact string equality (`column == value`).
+    Equals,
+    /// Exact string inequality (`column != value`).
+    NotEquals,
+    /// Regular expression match (`column ~= regex`).
+    RegexMatch,
+}
+
+/// Structured row predicate for [`FilterTableQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TablePredicate {
+    /// Column name to inspect.
+    pub column: String,
+    /// Comparison operator.
+    pub op: TableFilterOp,
+    /// Right-hand comparison value or regex pattern.
+    pub value: String,
+}
+
+impl TablePredicate {
+    /// Creates a new [`TablePredicate`].
+    pub fn new(column: impl Into<String>, op: TableFilterOp, value: impl Into<String>) -> Self {
+        Self {
+            column: column.into(),
+            op,
+            value: value.into(),
+        }
+    }
+
+    /// Parses a simple predicate expression of the form `column == value`,
+    /// `column != value`, or `column ~= regex`.
+    ///
+    /// Surrounding matching single or double quotes on `value` are stripped.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::InvalidParameter`] if the expression lacks a supported
+    /// operator or specifies an empty column name.
+    pub fn parse(expr: &str) -> Result<Self, QuestionError> {
+        let trimmed = expr.trim();
+        let candidates = [
+            ("==", TableFilterOp::Equals),
+            ("!=", TableFilterOp::NotEquals),
+            ("~=", TableFilterOp::RegexMatch),
+        ];
+
+        let mut best: Option<(usize, &str, TableFilterOp)> = None;
+        for (sym, op) in candidates {
+            if let Some(pos) = trimmed.find(sym)
+                && best.is_none_or(|(best_pos, _, _)| pos < best_pos)
+            {
+                best = Some((pos, sym, op));
+            }
+        }
+
+        let Some((pos, sym, op)) = best else {
+            return Err(QuestionError::InvalidParameter(format!(
+                "filter predicate {expr:?} must contain '==', '!=', or '~='"
+            )));
+        };
+
+        let column = trimmed[..pos].trim();
+        if column.is_empty() {
+            return Err(QuestionError::InvalidParameter(format!(
+                "filter predicate {expr:?} is missing a column name"
+            )));
+        }
+
+        let raw_val = trimmed[pos + sym.len()..].trim();
+        let value = strip_matching_quotes(raw_val).to_string();
+        Ok(Self {
+            column: column.to_string(),
+            op,
+            value,
+        })
+    }
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+/// Batfish-analogous `filterTable` generic post-processor over any [`AnswerTable`],
+/// supporting column projection (`columns`) and simple predicate filtering
+/// (`column == value`, `column != value`, `column ~= regex`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilterTableQuestion {
+    /// Ordered list of columns to project (empty keeps all original columns).
+    pub columns: Vec<String>,
+    /// Optional predicate expression string (`column == value`, `column != value`, `column ~= regex`).
+    pub filter_expr: Option<String>,
+    /// Optional additional structured predicates (AND-combined with `filter_expr`).
+    pub predicates: Vec<TablePredicate>,
+}
+
+impl FilterTableQuestion {
+    /// Creates a new [`FilterTableQuestion`] with no projection or filter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the projected output column names.
+    #[must_use]
+    pub fn with_columns(mut self, columns: Vec<String>) -> Self {
+        self.columns = columns;
+        self
+    }
+
+    /// Sets a predicate expression string (`column == value`, `column != value`, `column ~= regex`).
+    #[must_use]
+    pub fn with_filter(mut self, expr: impl Into<String>) -> Self {
+        self.filter_expr = Some(expr.into());
+        self
+    }
+
+    /// Appends a structured [`TablePredicate`] (AND-combined with other predicates).
+    #[must_use]
+    pub fn with_predicate(mut self, predicate: TablePredicate) -> Self {
+        self.predicates.push(predicate);
+        self
+    }
+
+    /// Applies predicate filtering and column projection to `table`.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::InvalidParameter`] if a predicate expression or regex is
+    /// invalid, or if a requested projected column does not exist in `table`.
+    pub fn execute(&self, table: &AnswerTable) -> Result<AnswerTable, QuestionError> {
+        let mut all_predicates =
+            Vec::with_capacity(self.predicates.len() + usize::from(self.filter_expr.is_some()));
+        if let Some(expr) = &self.filter_expr {
+            all_predicates.push(TablePredicate::parse(expr)?);
+        }
+        all_predicates.extend(self.predicates.iter().cloned());
+
+        let mut compiled_regexes: Vec<Option<MatchRegex>> =
+            Vec::with_capacity(all_predicates.len());
+        for pred in &all_predicates {
+            if pred.op == TableFilterOp::RegexMatch {
+                let re =
+                    MatchRegex::cached(&pred.value).map_err(QuestionError::InvalidParameter)?;
+                compiled_regexes.push(Some(re));
+            } else {
+                compiled_regexes.push(None);
+            }
+        }
+
+        let projected_columns: Vec<AnswerColumn> = if self.columns.is_empty() {
+            table.columns().to_vec()
+        } else {
+            let mut cols = Vec::with_capacity(self.columns.len());
+            for name in &self.columns {
+                let Some(col) = table.columns().iter().find(|c| &c.name == name) else {
+                    return Err(QuestionError::InvalidParameter(format!(
+                        "unknown column {name:?} in table {:?}",
+                        table.question()
+                    )));
+                };
+                cols.push(col.clone());
+            }
+            cols
+        };
+
+        let mut rows = Vec::new();
+        for row in table.rows() {
+            let mut matched = true;
+            for (pred, maybe_re) in all_predicates.iter().zip(compiled_regexes.iter()) {
+                let cell_str = row
+                    .get(&pred.column)
+                    .map_or_else(|| "null".to_string(), ToString::to_string);
+                let ok = match pred.op {
+                    TableFilterOp::Equals => cell_str == pred.value,
+                    TableFilterOp::NotEquals => cell_str != pred.value,
+                    TableFilterOp::RegexMatch => {
+                        let Some(re) = maybe_re else {
+                            return Err(QuestionError::InvalidParameter(
+                                "missing compiled regex".to_string(),
+                            ));
+                        };
+                        re.is_match(&cell_str)
+                            .map_err(QuestionError::InvalidParameter)?
+                    }
+                };
+                if !ok {
+                    matched = false;
+                    break;
+                }
+            }
+            if !matched {
+                continue;
+            }
+
+            if self.columns.is_empty() {
+                rows.push(row.clone());
+            } else {
+                let mut projected = AnswerRow::new();
+                for col in &projected_columns {
+                    let val = row.get(&col.name).cloned().unwrap_or(AnswerValue::Null);
+                    projected.insert(col.name.clone(), val);
+                }
+                rows.push(projected);
+            }
+        }
+
+        Ok(AnswerTable::new(table.question(), projected_columns).with_rows(rows))
+    }
+}

@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod analysis_questions;
 pub mod answer;
 pub mod assertions;
 pub mod audit;
@@ -19,6 +20,12 @@ pub mod questions;
 pub mod routing_sessions;
 pub mod stp;
 
+pub use analysis_questions::{
+    BidirectionalReachabilityQuestion, CompareFiltersQuestion, DetectLoopsQuestion,
+    FilterTableQuestion, FindMatchingFilterLinesQuestion, LoopbackMultipathConsistencyQuestion,
+    MultipathConsistencyQuestion, PrefixTracerQuestion, SubnetMultipathConsistencyQuestion,
+    TableFilterOp, TablePredicate,
+};
 pub use answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
 pub use assertions::{
     Assertion, AssertionResult, assert_all_flows_accepted, assert_disposition_equals,
