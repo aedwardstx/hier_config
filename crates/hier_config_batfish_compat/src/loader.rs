@@ -1158,11 +1158,11 @@ COMMIT
 :INPUT DROP [10:100]
 :FORWARD ACCEPT [0:0]
 :OUTPUT ACCEPT [5:50]
--A INPUT -i eth0 -p tcp -s 10.0.0.0/8 -d 192.0.2.10 --sport 1024:65535 --dport 22 -j ACCEPT
+-A INPUT -i eth0 -p tcp -s 198.51.100.0/24 -d 192.0.2.10 --sport 1024:65535 --dport 22 -j ACCEPT
 -A INPUT -p udp --dport 53 -j ACCEPT
 -A INPUT -p icmp -j ACCEPT
 -A INPUT -p 47 -j DROP
--I OUTPUT -o eth0 -p all -d 2.128.0.101 -m state --state NEW -j REJECT --reject-with icmp-port-unreachable
+-I OUTPUT -o eth0 -p all -d 203.0.113.101 -m state --state NEW -j REJECT --reject-with icmp-port-unreachable
 COMMIT
 
 *nat

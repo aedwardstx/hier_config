@@ -2612,7 +2612,7 @@ mod tests {
         assert!(parse_batfish_command_line("add-batfish-option verbose").is_none());
 
         let kv = parse_command_kv_params(
-            "headers={\"dstIps\": \"1.1.1.1\"}, nodes=\"as2.*\", differential=true, active=false",
+            "headers={\"dstIps\": \"192.0.2.1\"}, nodes=\"as2.*\", differential=true, active=false",
         );
         assert_eq!(kv.get("differential"), Some(&Value::Bool(true)));
         assert_eq!(kv.get("active"), Some(&Value::Bool(false)));
@@ -2642,11 +2642,11 @@ mod tests {
         let mut nh_iface = Map::new();
         nh_iface.insert(
             "Next_Hop".to_string(),
-            json!({"type": "interface", "interface": "Gi0/0", "ip": "1.0.1.2"}),
+            json!({"type": "interface", "interface": "Gi0/0", "ip": "198.51.100.2"}),
         );
         assert_eq!(
             extract_expected_route_next_hop(&nh_iface),
-            ("1.0.1.2", "Gi0/0")
+            ("198.51.100.2", "Gi0/0")
         );
 
         let snap = NetworkSnapshot::new();

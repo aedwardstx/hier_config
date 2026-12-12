@@ -483,18 +483,18 @@ fn host_iptables_and_commands_file_runner_end_to_end() {
         "\
 hostname r1
 interface GigabitEthernet0/0
- ip address 10.0.12.1 255.255.255.0
+ ip address 203.0.113.1 255.255.255.252
 interface GigabitEthernet1/0
  ip address 192.0.2.1 255.255.255.0
  ip access-group HOST_IN in
 router bgp 65001
- bgp router-id 1.1.1.1
+ bgp router-id 203.0.113.1
  neighbor peers peer-group
  neighbor peers remote-as 65002
- neighbor 10.0.12.2 peer-group peers
+ neighbor 203.0.113.2 peer-group peers
  address-family ipv4
   network 192.0.2.0 mask 255.255.255.0
-  neighbor 10.0.12.2 activate
+  neighbor 203.0.113.2 activate
  exit-address-family
 ip access-list extended HOST_IN
  deny ip any any
@@ -508,12 +508,12 @@ ip access-list extended HOST_IN
         "\
 hostname r2
 interface GigabitEthernet0/0
- ip address 10.0.12.2 255.255.255.0
+ ip address 203.0.113.2 255.255.255.252
 interface GigabitEthernet1/0
  ip address 198.51.100.1 255.255.255.0
 router bgp 65002
- bgp router-id 2.2.2.2
- neighbor 10.0.12.1 remote-as 65001
+ bgp router-id 203.0.113.2
+ neighbor 203.0.113.1 remote-as 65001
  network 198.51.100.0 mask 255.255.255.0
 ",
     )
@@ -568,7 +568,7 @@ COMMIT
             "rows": [{
                 "Node": {"name": "r1"},
                 "Remote_Node": {"name": "r2"},
-                "Remote_IP": {"value": "10.0.12.2"},
+                "Remote_IP": {"value": "203.0.113.2"},
                 "Established_Status": "ESTABLISHED"
             }]
         }])
@@ -615,7 +615,7 @@ add-batfish-option haltonparseerror
 test -compareall tests/mini/init.ref init-snapshot networks/mini mini
 test tests/mini/flr.ref get filterLineReachability
 test tests/mini/bgp.ref get bgpsessionstatus nodes=\"r1.*\", remoteNodes=\"r2.*\"
-test tests/mini/tf.ref get testFilters headers={\"dstIps\": \"1.1.1.1\"}, nodes=\"host.*\", filters=\"filter.*\"
+test tests/mini/tf.ref get testFilters headers={\"dstIps\": \"198.51.100.1\"}, nodes=\"host.*\", filters=\"filter.*\"
 test tests/mini/tr.ref get traceroute startLocation=\"@enter(r2)\", headers={\"dstIps\": \"host1\"}
 test tests/mini/err.ref -error get error
 ",

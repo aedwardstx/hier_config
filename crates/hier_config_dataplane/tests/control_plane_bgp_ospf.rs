@@ -372,31 +372,31 @@ router bgp 65003
 #[test]
 #[allow(clippy::too_many_lines)]
 fn bgp_ios_peer_group_route_reflector_acl_and_expanded_community_convergence() {
-    // Mini Batfish example topology:
-    //   as1border1 (AS1) --eBGP-- as2border1 (AS2) --iBGP/OSPF-- as2core1 (RR, AS2)
-    //     --iBGP/OSPF-- as2dist1 (AS2) --eBGP-- as2dept1 (AS65001)
+    // Mini Batfish example topology using RFC 5737 test ranges:
+    //   as1border1 (AS65001) --eBGP-- as2border1 (AS65002) --iBGP/OSPF-- as2core1 (RR, AS65002)
+    //     --iBGP/OSPF-- as2dist1 (AS65002) --eBGP-- as2dept1 (AS65003)
     let as1border1 = "\
 hostname as1border1
 interface Loopback0
- ip address 1.1.1.1 255.255.255.255
+ ip address 192.0.2.1 255.255.255.255
 interface GigabitEthernet0/0
- ip address 1.0.1.1 255.255.255.0
+ ip address 203.0.113.1 255.255.255.192
 interface GigabitEthernet1/0
- ip address 10.12.11.1 255.255.255.0
-router bgp 1
- bgp router-id 1.1.1.1
+ ip address 198.51.100.1 255.255.255.252
+router bgp 65001
+ bgp router-id 192.0.2.1
  neighbor as2 peer-group
- neighbor as2 remote-as 2
- neighbor 10.12.11.2 peer-group as2
+ neighbor as2 remote-as 65002
+ neighbor 198.51.100.2 peer-group as2
  address-family ipv4
-  network 1.0.1.0 mask 255.255.255.0
+  network 203.0.113.0 mask 255.255.255.192
   neighbor as2 send-community
   neighbor as2 route-map as2_to_as1 in
   neighbor as2 route-map as1_to_as2 out
-  neighbor 10.12.11.2 activate
+  neighbor 198.51.100.2 activate
  exit-address-family
 ip community-list expanded as2_community permit _2:
-access-list 101 permit ip host 1.0.1.0 host 255.255.255.0
+access-list 101 permit ip host 203.0.113.0 host 255.255.255.192
 route-map as1_to_as2 permit 1
  match ip address 101
  set metric 50
@@ -409,35 +409,36 @@ route-map as2_to_as1 permit 100
     let as2border1 = "\
 hostname as2border1
 interface Loopback0
- ip address 2.1.1.1 255.255.255.255
+ ip address 192.0.2.2 255.255.255.255
 interface GigabitEthernet0/0
- ip address 10.12.11.2 255.255.255.0
+ ip address 198.51.100.2 255.255.255.252
 interface GigabitEthernet1/0
- ip address 2.12.11.1 255.255.255.0
+ ip address 198.51.100.5 255.255.255.252
 router ospf 1
- router-id 2.1.1.1
+ router-id 192.0.2.2
  redistribute connected subnets
- network 2.0.0.0 0.255.255.255 area 1
-router bgp 2
- bgp router-id 2.1.1.1
+ network 192.0.2.0 0.0.0.255 area 1
+ network 198.51.100.4 0.0.0.3 area 1
+router bgp 65002
+ bgp router-id 192.0.2.2
  neighbor as1 peer-group
- neighbor as1 remote-as 1
+ neighbor as1 remote-as 65001
  neighbor as2 peer-group
- neighbor as2 remote-as 2
- neighbor 2.1.2.1 peer-group as2
- neighbor 2.1.2.1 update-source Loopback0
- neighbor 10.12.11.1 peer-group as1
+ neighbor as2 remote-as 65002
+ neighbor 192.0.2.3 peer-group as2
+ neighbor 192.0.2.3 update-source Loopback0
+ neighbor 198.51.100.1 peer-group as1
  address-family ipv4
-  aggregate-address 2.128.0.0 255.255.0.0 summary-only
+  aggregate-address 203.0.113.128 255.255.255.128 summary-only
   neighbor as1 send-community
   neighbor as1 route-map as1_to_as2 in
   neighbor as1 route-map as2_to_as1 out
   neighbor as2 send-community
-  neighbor 2.1.2.1 activate
-  neighbor 10.12.11.1 activate
+  neighbor 192.0.2.3 activate
+  neighbor 198.51.100.1 activate
  exit-address-family
 ip community-list expanded as1_community permit _1:
-ip prefix-list outbound_routes seq 5 permit 2.128.0.0/9 ge 16
+ip prefix-list outbound_routes seq 5 permit 203.0.113.128/25 ge 25
 route-map as2_to_as1 permit 2
  match ip address prefix-list outbound_routes
  set metric 50
@@ -451,66 +452,68 @@ route-map as1_to_as2 permit 100
     let as2core1 = "\
 hostname as2core1
 interface Loopback0
- ip address 2.1.2.1 255.255.255.255
+ ip address 192.0.2.3 255.255.255.255
 interface GigabitEthernet0/0
- ip address 2.12.11.2 255.255.255.0
+ ip address 198.51.100.6 255.255.255.252
 interface GigabitEthernet2/0
- ip address 2.23.11.2 255.255.255.0
+ ip address 198.51.100.9 255.255.255.252
 router ospf 1
- router-id 2.1.2.1
- network 2.0.0.0 0.255.255.255 area 1
-router bgp 2
- bgp router-id 2.1.2.1
+ router-id 192.0.2.3
+ network 192.0.2.0 0.0.0.255 area 1
+ network 198.51.100.4 0.0.0.3 area 1
+ network 198.51.100.8 0.0.0.3 area 1
+router bgp 65002
+ bgp router-id 192.0.2.3
  neighbor as2 peer-group
- neighbor as2 remote-as 2
- neighbor 2.1.1.1 peer-group as2
- neighbor 2.1.1.1 update-source Loopback0
- neighbor 2.1.3.1 peer-group as2
- neighbor 2.1.3.1 update-source Loopback0
+ neighbor as2 remote-as 65002
+ neighbor 192.0.2.2 peer-group as2
+ neighbor 192.0.2.2 update-source Loopback0
+ neighbor 192.0.2.4 peer-group as2
+ neighbor 192.0.2.4 update-source Loopback0
  address-family ipv4
   neighbor as2 send-community
   neighbor as2 route-reflector-client
-  neighbor 2.1.1.1 activate
-  neighbor 2.1.3.1 activate
+  neighbor 192.0.2.2 activate
+  neighbor 192.0.2.4 activate
  exit-address-family
 ";
 
     let as2dist1 = "\
 hostname as2dist1
 interface Loopback0
- ip address 2.1.3.1 255.255.255.255
+ ip address 192.0.2.4 255.255.255.255
 interface GigabitEthernet0/0
- ip address 2.23.11.3 255.255.255.0
+ ip address 198.51.100.10 255.255.255.252
 interface GigabitEthernet2/0
- ip address 2.34.101.3 255.255.255.0
+ ip address 198.51.100.13 255.255.255.252
 router ospf 1
- router-id 2.1.3.1
+ router-id 192.0.2.4
  redistribute connected subnets
- network 2.1.0.0 0.0.255.255 area 1
- network 2.23.0.0 0.0.255.255 area 1
-router bgp 2
- bgp router-id 2.1.3.1
+ network 192.0.2.0 0.0.0.255 area 1
+ network 198.51.100.8 0.0.0.3 area 1
+router bgp 65002
+ bgp router-id 192.0.2.4
  neighbor as2 peer-group
- neighbor as2 remote-as 2
+ neighbor as2 remote-as 65002
  neighbor dept peer-group
- neighbor dept remote-as 65001
- neighbor 2.1.2.1 peer-group as2
- neighbor 2.1.2.1 update-source Loopback0
- neighbor 2.34.101.4 peer-group dept
+ neighbor dept remote-as 65003
+ neighbor 192.0.2.3 peer-group as2
+ neighbor 192.0.2.3 update-source Loopback0
+ neighbor 198.51.100.14 peer-group dept
  address-family ipv4
   neighbor as2 send-community
   neighbor dept send-community
   neighbor dept route-map dept_to_as2dist in
   neighbor dept route-map as2dist_to_dept out
-  neighbor 2.1.2.1 activate
-  neighbor 2.34.101.4 activate
+  neighbor 192.0.2.3 activate
+  neighbor 198.51.100.14 activate
  exit-address-family
-ip community-list expanded dept_community permit _65001:
-access-list 105 permit ip host 1.0.1.0 host 255.255.255.0
+ip community-list expanded dept_community permit _65003:
+access-list 105 permit ip host 203.0.113.0 host 255.255.255.192
 route-map as2dist_to_dept permit 100
  match ip address 105
  set metric 50
- set community 2:65001 additive
+ set community 2:65003 additive
 route-map dept_to_as2dist permit 100
  match community dept_community
  set local-preference 350
@@ -519,29 +522,29 @@ route-map dept_to_as2dist permit 100
     let as2dept1 = "\
 hostname as2dept1
 interface Loopback0
- ip address 2.1.1.2 255.255.255.255
+ ip address 192.0.2.5 255.255.255.255
 interface GigabitEthernet0/0
- ip address 2.34.101.4 255.255.255.0
+ ip address 198.51.100.14 255.255.255.252
 interface GigabitEthernet2/0
- ip address 2.128.0.1 255.255.255.0
-router bgp 65001
- bgp router-id 2.1.4.1
+ ip address 203.0.113.129 255.255.255.192
+router bgp 65003
+ bgp router-id 192.0.2.5
  neighbor as2 peer-group
- neighbor as2 remote-as 2
- neighbor 2.34.101.3 peer-group as2
+ neighbor as2 remote-as 65002
+ neighbor 198.51.100.13 peer-group as2
  address-family ipv4
-  network 2.128.0.0 mask 255.255.255.0
+  network 203.0.113.128 mask 255.255.255.192
   neighbor as2 send-community
   neighbor as2 route-map as2_to_dept in
   neighbor as2 route-map dept_to_as2 out
-  neighbor 2.34.101.3 activate
+  neighbor 198.51.100.13 activate
  exit-address-family
 ip community-list expanded as2_community permit _2:
-access-list 102 permit ip host 2.128.0.0 host 255.255.255.0
+access-list 102 permit ip host 203.0.113.128 host 255.255.255.192
 route-map dept_to_as2 permit 100
  match ip address 102
  set metric 50
- set community 65001:2 additive
+ set community 65003:2 additive
 route-map as2_to_dept permit 100
  match community as2_community
  set local-preference 350
@@ -557,37 +560,39 @@ route-map as2_to_dept permit 100
     let dp = Dataplane::from_snapshot(&snap);
     assert!(dp.report().converged, "control plane must converge");
 
-    // RR reflection: as2border1 learned 2.128.0.0/24 from as2core1 (reflected from as2dist1)
+    // RR reflection: as2border1 learned 203.0.113.128/26 from as2core1 (reflected from as2dist1)
     let as2b1_bgp = dp.bgp_routes("as2border1", DEFAULT_VRF).expect("as2b1 bgp");
-    let p_24: IpPrefix = "2.128.0.0/24".parse().expect("p24");
-    let p_16: IpPrefix = "2.128.0.0/16".parse().expect("p16");
+    let p_26: IpPrefix = "203.0.113.128/26".parse().expect("p26");
+    let p_25: IpPrefix = "203.0.113.128/25".parse().expect("p25");
     assert!(
-        as2b1_bgp.contains_key(&p_24),
-        "RR reflected /24 to as2border1"
+        as2b1_bgp.contains_key(&p_26),
+        "RR reflected /26 to as2border1"
     );
-    assert!(as2b1_bgp.contains_key(&p_16), "aggregate /16 originated");
+    assert!(as2b1_bgp.contains_key(&p_25), "aggregate /25 originated");
 
-    // Summary-only: as1border1 received /16 (with LP 350 via expanded _2: community-list) and NOT /24
+    // Summary-only: as1border1 received /25 (with LP 350 via expanded _2: community-list) and NOT /26
     let as1b1_bgp = dp.bgp_routes("as1border1", DEFAULT_VRF).expect("as1b1 bgp");
-    let agg_route = as1b1_bgp.get(&p_16).expect("as1border1 learned /16");
+    let agg_route = as1b1_bgp.get(&p_25).expect("as1border1 learned /25");
     assert_eq!(agg_route.local_preference, 350);
     assert!(
-        !as1b1_bgp.contains_key(&p_24),
-        "summary-only suppressed /24"
+        !as1b1_bgp.contains_key(&p_26),
+        "summary-only suppressed /26"
     );
 
-    // Reverse direction: as2dept1 learned 1.0.1.0/24 with LP 350 via RR + ACL 105 + expanded _2:
+    // Reverse direction: as2dept1 learned 203.0.113.0/26 with LP 350 via RR + ACL 105 + expanded _2:
     let dept_bgp = dp.bgp_routes("as2dept1", DEFAULT_VRF).expect("dept bgp");
-    let p_as1: IpPrefix = "1.0.1.0/24".parse().expect("p_as1");
-    let r_as1 = dept_bgp.get(&p_as1).expect("as2dept1 learned 1.0.1.0/24");
+    let p_as1: IpPrefix = "203.0.113.0/26".parse().expect("p_as1");
+    let r_as1 = dept_bgp
+        .get(&p_as1)
+        .expect("as2dept1 learned 203.0.113.0/26");
     assert_eq!(r_as1.local_preference, 350);
 
     // End-to-end forwarding across all 5 hops
     let traces = TracerouteEngine::new(&dp).trace(
         &StartLocation::node_vrf("as1border1", DEFAULT_VRF),
         Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(1, 0, 1, 1)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(2, 128, 0, 1)),
+            src_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 129)),
             ip_protocol: 1,
             src_port: 0,
             dst_port: 0,
