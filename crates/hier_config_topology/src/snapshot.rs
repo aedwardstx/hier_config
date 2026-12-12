@@ -8,6 +8,7 @@ use crate::layer1::Layer1Topology;
 use crate::layer2::Layer2Topology;
 use crate::layer3::Layer3Topology;
 use crate::nfv_sdwan::{SdWanOverlayEdge, synthesize_sdwan_overlay_edges};
+use crate::stp::StpTopology;
 use hier_config_ir::{
     BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix,
     NeutralDeviceConfig, NeutralInterface,
@@ -189,6 +190,9 @@ pub struct SynthesizedTopology {
     /// Synthesized SD-WAN overlay tunnel edges across matching transport colors.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sdwan_overlay_edges: Vec<SdWanOverlayEdge>,
+    /// Converged per-VLAN Spanning Tree Protocol topology.
+    #[serde(default, skip_serializing_if = "StpTopology::is_empty")]
+    pub stp: StpTopology,
 }
 
 /// External BGP route announcement injected into a snapshot (Batfish
@@ -406,6 +410,7 @@ impl NetworkSnapshot {
         let mlag_pairs = synthesize_mlag_pairs(self, layer1.as_ref());
         let ip_owners = IpOwners::synthesize(self, &layer2);
         let sdwan_overlay_edges = synthesize_sdwan_overlay_edges(self);
+        let stp = layer2.stp().clone();
         SynthesizedTopology {
             layer1,
             layer2,
@@ -415,6 +420,7 @@ impl NetworkSnapshot {
             mlag_pairs,
             ip_owners,
             sdwan_overlay_edges,
+            stp,
         }
     }
 }

@@ -11,6 +11,7 @@ pub mod lb_codecs;
 pub mod ospf_vrf_codecs;
 pub mod platforms;
 pub mod policy_fwd;
+pub mod stp_codecs;
 
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{

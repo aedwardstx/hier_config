@@ -12,6 +12,9 @@ use crate::policy_fwd::{
     emit_policy_fwd, lower_interface_pbr_leaf, lower_policy_fwd_top_node,
     parse_acl_network_object_group, parse_acl_service_object_group, synthesize_pbr_policies,
 };
+use crate::stp_codecs::{
+    emit_stp_global, emit_stp_interface_lines, lower_stp_global_line, lower_stp_interface_line,
+};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::isis::{
@@ -212,6 +215,7 @@ impl PlatformCodec for CiscoIosCodec {
         emit_secrets(&mut tree, model)?;
         emit_vrfs(&mut tree, model)?;
         emit_vlans(&mut tree, model)?;
+        emit_stp_global(&mut tree, model, false)?;
         emit_ipv4_acls(&mut tree, model)?;
         emit_ipv6_acls(&mut tree, model)?;
         emit_prefix_lists(&mut tree, model)?;
@@ -683,6 +687,7 @@ fn lower_interface_child(
     if lower_fhrp_line(trimmed, iface)
         || lower_tunnel_line(trimmed, iface)
         || lower_vlan_rewrite_line(trimmed, iface)
+        || lower_stp_interface_line(trimmed, iface)
     {
         return true;
     }
@@ -1877,6 +1882,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         emit_vlan_rewrite_line(tree, iface_id, iface, true)?;
         emit_fhrp_lines(tree, iface_id, iface, false)?;
         emit_tunnel_lines(tree, iface_id, iface)?;
+        emit_stp_interface_lines(tree, iface_id, iface)?;
 
         if !iface.enabled {
             tree.add_child(iface_id, "shutdown", true, true)?;
@@ -3347,6 +3353,8 @@ fn lower_top_node(
         lower_vrf(tree, top_id, model, consumed);
     } else if text.starts_with("vlan ") {
         lower_vlan(tree, top_id, model, consumed);
+    } else if tree.arena[top_id].is_leaf() && lower_stp_global_line(text, model) {
+        consumed.mark(top_id);
     } else if text.starts_with("interface ") {
         lower_interface(
             tree,

@@ -4,6 +4,7 @@
 use crate::advanced::{match_vlan_rewrite_pairs, mlag_member_l2_edges, synthesize_mlag_pairs};
 use crate::layer1::Layer1Topology;
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
+use crate::stp::StpTopology;
 use hier_config_ir::{NeutralInterface, SwitchportMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +73,8 @@ pub struct Layer2Topology {
     logical_interfaces: BTreeMap<String, BTreeMap<String, NodeInterface>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     broadcast_domains: Vec<BTreeSet<NodeInterface>>,
+    #[serde(default, skip_serializing_if = "StpTopology::is_empty")]
+    stp: StpTopology,
 }
 
 impl Layer2Topology {
@@ -81,6 +84,7 @@ impl Layer2Topology {
             edges: BTreeSet::new(),
             logical_interfaces: BTreeMap::new(),
             broadcast_domains: Vec::new(),
+            stp: StpTopology::new(),
         }
     }
 
@@ -95,7 +99,8 @@ impl Layer2Topology {
         // 1. Register intra-device VLAN domains (switchports + SVIs) for every device.
         register_intra_device_vlans(snapshot, &mut uf);
 
-        // 2. Collapse physical L1 links across LAG bundles and compute L2 edges.
+        // 2. Collapse physical L1 links across LAG bundles and compute candidate L2 edges.
+        let mut raw_edges = BTreeSet::new();
         if let Some(l1) = active_l1 {
             let mut seen_logical_pairs: BTreeSet<(NodeInterface, NodeInterface)> = BTreeSet::new();
             for l1_edge in l1.edges() {
@@ -121,8 +126,27 @@ impl Layer2Topology {
                 if !seen_logical_pairs.insert(pair.clone()) {
                     continue;
                 }
-                connect_logical_link(snapshot, &pair.0, &pair.1, &mut edges, &mut uf);
+                connect_logical_link(snapshot, &pair.0, &pair.1, &mut raw_edges);
             }
+        }
+
+        // 2b. Run IEEE 802.1D/802.1w per-VLAN STP election and prune blocked alternate ports
+        // before constructing L2 broadcast domains and L3 SVI adjacencies.
+        let stp = StpTopology::synthesize(snapshot, &raw_edges);
+        for edge in raw_edges {
+            let blocked1 = edge
+                .node1
+                .vlan
+                .is_some_and(|v| stp.is_port_blocked(v, &edge.node1.node_interface()));
+            let blocked2 = edge
+                .node2
+                .vlan
+                .is_some_and(|v| stp.is_port_blocked(v, &edge.node2.node_interface()));
+            if blocked1 || blocked2 {
+                continue;
+            }
+            uf.union(&edge.node1, &edge.node2);
+            edges.insert(edge);
         }
 
         // 3. Merge multi-chassis LAGs (MLAG / vPC) across peer-link domains.
@@ -138,6 +162,7 @@ impl Layer2Topology {
             edges,
             logical_interfaces,
             broadcast_domains,
+            stp,
         }
     }
 
@@ -175,6 +200,12 @@ impl Layer2Topology {
         self.broadcast_domains
             .iter()
             .any(|domain| domain.contains(a) && domain.contains(b))
+    }
+
+    /// Returns the converged per-VLAN Spanning Tree Protocol topology.
+    #[must_use]
+    pub const fn stp(&self) -> &StpTopology {
+        &self.stp
     }
 }
 
@@ -403,7 +434,6 @@ fn connect_logical_link(
     ep1: &NodeInterface,
     ep2: &NodeInterface,
     edges: &mut BTreeSet<Layer2Edge>,
-    uf: &mut UnionFind,
 ) {
     let Some(f1) = port_framing(snapshot, ep1) else {
         return;
@@ -415,7 +445,6 @@ fn connect_logical_link(
     let mut add_pair = |v1: Option<u16>, v2: Option<u16>| {
         let n1 = Layer2Node::from_endpoint(ep1, v1);
         let n2 = Layer2Node::from_endpoint(ep2, v2);
-        uf.union(&n1, &n2);
         edges.insert(Layer2Edge::new(n1.clone(), n2.clone()));
         edges.insert(Layer2Edge::new(n2, n1));
     };

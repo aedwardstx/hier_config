@@ -2,6 +2,7 @@
 
 use crate::evpn_topo_codecs::{emit_junos_unit_evpn_topo, lower_junos_unit_evpn_topo};
 use crate::platforms::arista_eos::canonicalize_port_token;
+use crate::stp_codecs::{emit_junos_stp, lower_junos_stp_tokens};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::isis::{
@@ -121,6 +122,7 @@ impl PlatformCodec for JuniperJunosCodec {
         emit_protocols_ospf(&mut tree, &model.ospf_processes, model)?;
         emit_protocols_isis(&mut tree, model)?;
         emit_protocols_bgp(&mut tree, &model.bgp_processes)?;
+        emit_junos_stp(&mut tree, model)?;
         emit_ipv4_filters(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_filters(&mut tree, &model.ipv6_acls)?;
 
@@ -385,6 +387,11 @@ fn lower_set_tokens(
         ["protocols", "ospf", rest @ ..] => lower_ospf_tokens(rest, model, state),
         ["protocols", "isis", rest @ ..] => lower_isis_tokens(rest, state),
         ["protocols", "bgp", rest @ ..] => lower_bgp_tokens(rest, line_text, model, state),
+        [
+            "protocols",
+            "stp" | "rstp" | "mstp" | "vstp" | "layer2-control",
+            ..,
+        ] => lower_junos_stp_tokens(tokens, model),
         [
             "firewall",
             "family",

@@ -293,13 +293,17 @@ fn assert_eos_mixed_residuals_model(lowered: &NeutralDeviceConfig) {
     );
     assert_eq!(lowered.model.ipv6_acls["INGRESS_V6"].lines.len(), 2);
 
+    assert_eq!(
+        lowered.model.stp.as_ref().map(|s| s.mode),
+        Some(hier_config_ir::StpMode::Mstp)
+    );
+
     let residual_lineages = lowered.residual.leaf_lineages();
-    assert_eq!(residual_lineages.len(), 4);
+    assert_eq!(residual_lineages.len(), 3);
     for expected in [
         vec!["interface Ethernet1", "storm-control broadcast level 10"],
         vec!["vrf instance CUST", "custom-vrf-knob enabled"],
         vec!["ip access-list INGRESS_V4", "remark preserved as residual"],
-        vec!["spanning-tree mode mstp"],
     ] {
         assert!(residual_lineages.iter().any(|l| l == &expected));
     }

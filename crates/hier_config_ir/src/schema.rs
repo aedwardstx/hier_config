@@ -13,6 +13,7 @@ use crate::routing::{
     AsPathAccessList, BgpOrigin, BgpProcess, CommunityList, OspfProcess, TrackObject,
 };
 use crate::secret::{SecretValue, serialize_with_secrets};
+use crate::stp::{DeviceRole, StpConfig, StpInterfaceConfig};
 use crate::vrf_leak::{OspfAdvancedConfig, RibGroup, VrfLeakConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,6 +150,9 @@ pub struct NeutralInterface {
     /// Optional Policy-Based Routing (PBR) policy name applied on ingress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pbr_policy: Option<String>,
+    /// Optional per-interface Spanning Tree Protocol configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stp: Option<StpInterfaceConfig>,
 }
 
 impl NeutralInterface {
@@ -176,6 +180,7 @@ impl NeutralInterface {
             fhrp_groups: Vec::new(),
             tunnel: None,
             pbr_policy: None,
+            stp: None,
         }
     }
 }
@@ -566,6 +571,15 @@ pub struct NeutralConfig {
     /// Device hostname, if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
+    /// Optional functional device role in the network topology.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_role: Option<DeviceRole>,
+    /// Optional explicit IP forwarding toggle (`false` for pure L2 switches / end-hosts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_forwarding: Option<bool>,
+    /// Optional device-level Spanning Tree Protocol configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stp: Option<StpConfig>,
     /// Defined VRF instances keyed by canonical VRF name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vrfs: BTreeMap<String, NeutralVrf>,

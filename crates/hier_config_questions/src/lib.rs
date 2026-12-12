@@ -14,6 +14,7 @@ pub mod load_balancer;
 pub mod nfv_sdwan;
 pub mod questions;
 pub mod routing_sessions;
+pub mod stp;
 
 pub use answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
 pub use assertions::{
@@ -47,3 +48,4 @@ pub use routing_sessions::{
     BgpSessionCompatibilityQuestion, BgpSessionStatus, OspfSessionCompatibilityQuestion,
     OspfSessionStatus,
 };
+pub use stp::{StpTopologyQuestion, assert_stp_port_state, assert_stp_root_bridge};

@@ -14,6 +14,9 @@ use crate::policy_fwd::{
     emit_policy_fwd, lower_interface_pbr_leaf, lower_policy_fwd_top_node,
     parse_acl_network_object_group, parse_acl_service_object_group, synthesize_pbr_policies,
 };
+use crate::stp_codecs::{
+    emit_stp_global, emit_stp_interface_lines, lower_stp_global_line, lower_stp_interface_line,
+};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::primitives::{
@@ -135,6 +138,7 @@ impl PlatformCodec for CiscoNxosCodec {
         }
 
         emit_vlans(&mut tree, model)?;
+        emit_stp_global(&mut tree, model, false)?;
         emit_vrfs_and_vrf_routes(&mut tree, model)?;
         emit_ipv4_acls(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_acls(&mut tree, &model.ipv6_acls)?;
@@ -537,6 +541,10 @@ fn lower_nxos_routing_root(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
+    if is_leaf && lower_stp_global_line(text, model) {
+        consumed.mark(child_id);
+        return;
+    }
     if text.starts_with("route-map ") {
         lower_nxos_route_map(tree, child_id, text, model, consumed);
     } else if let Some(rest) = text.strip_prefix("router bgp ") {
@@ -749,6 +757,7 @@ fn lower_interface_leaf(
     if lower_fhrp_line(text, iface)
         || lower_tunnel_line(text, iface)
         || lower_vlan_rewrite_line(text, iface)
+        || lower_stp_interface_line(text, iface)
         || lower_interface_pbr_leaf(text, iface, refs)
     {
         return true;
@@ -1547,6 +1556,7 @@ fn emit_interface_l2_and_meta(
     emit_vlan_rewrite_line(tree, node, iface, false)?;
     emit_fhrp_lines(tree, node, iface, false)?;
     emit_tunnel_lines(tree, node, iface)?;
+    emit_stp_interface_lines(tree, node, iface)?;
     Ok(())
 }
 

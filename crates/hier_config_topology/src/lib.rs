@@ -24,6 +24,7 @@ pub mod layer2;
 pub mod layer3;
 pub mod nfv_sdwan;
 pub mod snapshot;
+pub mod stp;
 
 pub use advanced::{
     FhrpActiveOwner, IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, match_vlan_rewrite_pairs,
@@ -40,3 +41,4 @@ pub use nfv_sdwan::{
 pub use snapshot::{
     ExternalBgpAnnouncement, HostEndpoint, NetworkSnapshot, NodeInterface, SynthesizedTopology,
 };
+pub use stp::{StpPortRole, StpPortState, StpTopology, StpVlanTopology};

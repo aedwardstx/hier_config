@@ -9,6 +9,9 @@ use crate::policy_fwd::{
     emit_policy_fwd, lower_interface_pbr_leaf, lower_policy_fwd_top_node,
     parse_acl_network_object_group, parse_acl_service_object_group, synthesize_pbr_policies,
 };
+use crate::stp_codecs::{
+    emit_stp_global, emit_stp_interface_lines, lower_stp_global_line, lower_stp_interface_line,
+};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::isis::{
@@ -173,6 +176,7 @@ impl PlatformCodec for AristaEosCodec {
         }
 
         emit_vlans(&mut tree, &model.vlans)?;
+        emit_stp_global(&mut tree, model, true)?;
         emit_vrfs(&mut tree, &model.vrfs)?;
         emit_ipv4_acls(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_acls(&mut tree, &model.ipv6_acls)?;
@@ -507,6 +511,8 @@ fn lower_eos_root_node(
         }
     } else if let Some(rest) = text.strip_prefix("vlan ") {
         lower_vlan_stanza(tree, child_id, rest.trim(), model, consumed);
+    } else if node.is_leaf() && lower_stp_global_line(text, model) {
+        consumed.mark(child_id);
     } else if let Some(rest) = text.strip_prefix("interface ") {
         lower_eos_interface_or_vxlan(
             tree,
@@ -779,6 +785,7 @@ fn lower_interface_leaf(
     if lower_fhrp_line(text, iface)
         || lower_tunnel_line(text, iface)
         || lower_vlan_rewrite_line(text, iface)
+        || lower_stp_interface_line(text, iface)
     {
         return true;
     }
@@ -1823,6 +1830,7 @@ fn emit_interface_l2_and_general(
     emit_vlan_rewrite_line(tree, parent, iface, false)?;
     emit_fhrp_lines(tree, parent, iface, true)?;
     emit_tunnel_lines(tree, parent, iface)?;
+    emit_stp_interface_lines(tree, parent, iface)?;
     Ok(())
 }
 

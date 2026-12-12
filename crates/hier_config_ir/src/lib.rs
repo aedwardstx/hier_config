@@ -20,6 +20,7 @@ pub mod residual;
 pub mod routing;
 pub mod schema;
 pub mod secret;
+pub mod stp;
 pub mod vrf_leak;
 
 pub use codec::{
@@ -63,6 +64,10 @@ pub use schema::{
 };
 pub use secret::{
     REDACTION_PLACEHOLDER, SecretValue, redact_lineage, redact_secret_line, serialize_with_secrets,
+};
+pub use stp::{
+    DEFAULT_STP_BRIDGE_PRIORITY, DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, DeviceRole,
+    StpConfig, StpInterfaceConfig, StpMode,
 };
 pub use vrf_leak::{
     CrossVrfRouteProvenance, OspfAdvancedConfig, OspfAreaType, OspfDefaultOriginate,
