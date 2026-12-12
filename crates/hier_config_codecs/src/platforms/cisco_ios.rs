@@ -477,20 +477,27 @@ fn canonicalize_numbered_acls(tree: &mut Tree) -> Result<(), LowerError> {
         let Some(rest) = text.strip_prefix("access-list ") else {
             continue;
         };
-        let Some((num_s, body)) = rest.split_once(char::is_whitespace) else {
+        let Some((acl_name, body)) = rest.split_once(char::is_whitespace) else {
             continue;
         };
-        let Ok(num) = num_s.parse::<u32>() else {
+        let body_trimmed = body.trim();
+        let (is_standard, effective_body) = if let Ok(num) = acl_name.parse::<u32>() {
+            let is_std = matches!(num, 1..=99 | 1300..=1999);
+            let is_ext = matches!(num, 100..=199 | 2000..=2699);
+            if !is_std && !is_ext {
+                continue;
+            }
+            (is_std, body_trimmed)
+        } else if let Some(ext_body) = body_trimmed.strip_prefix("extended ") {
+            (false, ext_body.trim())
+        } else if let Some(std_body) = body_trimmed.strip_prefix("standard ") {
+            (true, std_body.trim())
+        } else {
             continue;
         };
-        let is_standard = matches!(num, 1..=99 | 1300..=1999);
-        let is_extended = matches!(num, 100..=199 | 2000..=2699);
-        if !is_standard && !is_extended {
-            continue;
-        }
-        if let Some(line) = parse_ipv4_acl_line(body.trim(), is_standard) {
+        if let Some(line) = parse_ipv4_acl_line(effective_body, is_standard) {
             grouped
-                .entry(num_s.to_string())
+                .entry(acl_name.to_string())
                 .or_default()
                 .push((top_id, line));
         }

@@ -256,6 +256,17 @@ pub const fn is_valid_ipv6_peering_address(prefix: Ipv6Prefix) -> bool {
     prefix.addr().to_bits() != prefix.network().to_bits()
 }
 
+fn parent_physical_endpoint(ep: &NodeInterface) -> Option<NodeInterface> {
+    let (parent, _unit) = ep.interface.rsplit_once('.')?;
+    if parent.is_empty()
+        || parent.eq_ignore_ascii_case("irb")
+        || parent.eq_ignore_ascii_case("vlan")
+    {
+        return None;
+    }
+    Some(NodeInterface::new(ep.node.clone(), parent.to_string()))
+}
+
 fn endpoints_can_peer(
     a: &L3Candidate,
     b: &L3Candidate,
@@ -266,7 +277,12 @@ fn endpoints_can_peer(
         return false;
     }
     if scoped_by_l1 {
-        layer2.in_same_broadcast_domain(&a.endpoint, &b.endpoint)
+        if layer2.in_same_broadcast_domain(&a.endpoint, &b.endpoint) {
+            return true;
+        }
+        let pa = parent_physical_endpoint(&a.endpoint).unwrap_or_else(|| a.endpoint.clone());
+        let pb = parent_physical_endpoint(&b.endpoint).unwrap_or_else(|| b.endpoint.clone());
+        (pa != a.endpoint || pb != b.endpoint) && layer2.in_same_broadcast_domain(&pa, &pb)
     } else {
         a.endpoint.node != b.endpoint.node
     }

@@ -7,6 +7,7 @@
 pub mod answer;
 pub mod assertions;
 pub mod audit;
+pub mod batfish_questions;
 pub mod evpn;
 pub mod isis;
 pub mod questions;
@@ -21,6 +22,10 @@ pub use assertions::{
 pub use audit::{
     AdjacencyProtocol, AuditFinding, AuditReport, EndpointSelector, NetworkAssertion,
     NetworkAuditSuite,
+};
+pub use batfish_questions::{
+    BgpRibQuestion, DifferentialRoutesQuestion, IpOwnersQuestion, LpmRoutesQuestion,
+    RoutePolicyDirection, TestRoutePoliciesQuestion, UniqueIpAssignmentsQuestion,
 };
 pub use evpn::{
     EvpnRibQuestion, IpsecEdgesQuestion, MlagPropertiesQuestion, VrrpHsrpPropertiesQuestion,

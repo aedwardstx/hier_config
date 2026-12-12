@@ -128,13 +128,14 @@ pub(crate) fn converge_control_plane_with_tracks(
         ribs.insert(host_name.clone(), compute_host_ribs(host));
     }
 
-    let has_dynamic_routing = snapshot.devices().values().any(|d| {
-        !d.model.ospf_processes.is_empty()
-            || !d.model.isis_processes.is_empty()
-            || !d.model.bgp_processes.is_empty()
-            || !d.model.vxlan_vnis.is_empty()
-            || has_vrf_leaking(&d.model)
-    });
+    let has_dynamic_routing = !snapshot.external_bgp_announcements().is_empty()
+        || snapshot.devices().values().any(|d| {
+            !d.model.ospf_processes.is_empty()
+                || !d.model.isis_processes.is_empty()
+                || !d.model.bgp_processes.is_empty()
+                || !d.model.vxlan_vnis.is_empty()
+                || has_vrf_leaking(&d.model)
+        });
     if !has_dynamic_routing {
         return ControlPlaneOutput {
             ribs,
@@ -399,6 +400,15 @@ fn compute_next_bgp_tables(
                 );
             }
 
+            collect_external_bgp_announcements(
+                device_name,
+                &device.model,
+                bgp,
+                &effective_neighbors,
+                snapshot,
+                &mut candidates,
+            );
+
             let mut best_table = BTreeMap::new();
             let mut mp_table = BTreeMap::new();
             let mut all_table = BTreeMap::new();
@@ -460,6 +470,103 @@ fn compute_next_bgp_tables(
 }
 
 /// Collects explicit neighbors plus dynamically matched peers from `bgp.dynamic_peer_ranges`.
+fn collect_external_bgp_announcements(
+    device_name: &str,
+    device_model: &NeutralConfig,
+    bgp: &BgpProcess,
+    effective_neighbors: &[BgpNeighbor],
+    snapshot: &NetworkSnapshot,
+    candidates: &mut BTreeMap<IpPrefix, Vec<BgpRoute>>,
+) {
+    for ann in snapshot.external_bgp_announcements() {
+        if ann.dst_node != device_name || ann.dst_vrf != bgp.vrf {
+            continue;
+        }
+        let matching_nbr = ann
+            .src_ip
+            .and_then(|src| effective_neighbors.iter().find(|n| n.peer_ip == src));
+        if let Some(nbr) = matching_nbr
+            && !nbr.enabled
+        {
+            continue;
+        }
+
+        let canonical_net = canonical_prefix(ann.network);
+        let mut ctx = RoutePolicyContext {
+            prefix: canonical_net,
+            local_preference: if ann.local_preference == 0 {
+                DEFAULT_BGP_LOCAL_PREFERENCE
+            } else {
+                ann.local_preference
+            },
+            metric: ann.med,
+            as_path: ann.as_path.clone(),
+            communities: ann.communities.clone(),
+            next_hop: Some(ann.next_hop_ip),
+            origin: Some(ann.origin),
+            tag: ann.tag,
+        };
+
+        if let Some(nbr) = matching_nbr {
+            if let Some(dl_in) = &nbr.distribute_list_in {
+                let permitted = device_model
+                    .ipv4_acls
+                    .get(dl_in)
+                    .is_some_and(|acl| acl_matches_route_prefix(acl, canonical_net));
+                if !permitted {
+                    continue;
+                }
+            }
+            if !nbr.import_policy_chain.is_empty() {
+                if !evaluate_policy_chain(
+                    &nbr.import_policy_chain,
+                    &mut ctx,
+                    &device_model.prefix_lists,
+                    &device_model.community_lists,
+                    &device_model.as_path_lists,
+                    &device_model.ipv4_acls,
+                    &device_model.route_policies,
+                ) {
+                    continue;
+                }
+            } else if let Some(pol_name) = &nbr.import_policy {
+                let Some(pol) = device_model.route_policies.get(pol_name) else {
+                    continue;
+                };
+                if !evaluate_route_policy_full(
+                    pol,
+                    &mut ctx,
+                    &device_model.prefix_lists,
+                    &device_model.community_lists,
+                    &device_model.as_path_lists,
+                    &device_model.ipv4_acls,
+                    &device_model.route_policies,
+                ) {
+                    continue;
+                }
+            }
+        }
+
+        let route = BgpRoute {
+            prefix: canonical_net,
+            next_hop: ctx.next_hop.unwrap_or(ann.next_hop_ip),
+            is_ebgp: ann.is_ebgp,
+            weight: matching_nbr.and_then(|n| n.weight).unwrap_or(0),
+            local_preference: ctx.local_preference,
+            as_path: ctx.as_path,
+            confed_as_path: Vec::new(),
+            origin: ctx.origin.unwrap_or(ann.origin),
+            med: ctx.metric,
+            communities: ctx.communities,
+            tag: ctx.tag,
+            origin_router_id: ann.originator_ip,
+            peer_ip: ann.src_ip.unwrap_or(ann.next_hop_ip),
+            locally_originated: false,
+        };
+        candidates.entry(canonical_net).or_default().push(route);
+    }
+}
+
 fn collect_effective_neighbors_with_dynamic(
     device_name: &str,
     device_model: &NeutralConfig,

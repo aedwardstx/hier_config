@@ -1,7 +1,7 @@
 //! Batfish snapshot directory loader with path confinement, resource budgets,
 //! vendor platform detection, and `hier_config_ir` lowering.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -11,12 +11,15 @@ use std::path::{Component, Path, PathBuf};
 use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, config_from_text};
 use hier_config_ir::{
-    AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange,
+    AclAction, AclLine, BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
+    Ipv6Prefix, PortRange,
 };
 use hier_config_topology::{
-    HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
+    ExternalBgpAnnouncement, HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot,
+    NodeInterface,
 };
 use serde::Deserialize;
+use serde_json::Value;
 
 /// Default maximum number of files loaded from a single Batfish snapshot.
 pub const DEFAULT_MAX_SNAPSHOT_FILES: usize = 1_024;
@@ -346,6 +349,8 @@ impl BatfishSnapshotLoader {
             &mut host_extra_filters,
         )?;
         self.load_layer1(&canonical_root, &mut tracker, &mut snapshot)?;
+        self.load_external_bgp_announcements(&canonical_root, &mut tracker, &mut snapshot)?;
+        self.load_runtime_data(&canonical_root, &mut tracker, &mut snapshot)?;
 
         Ok(LoadedSnapshot {
             snapshot,
@@ -382,13 +387,13 @@ impl BatfishSnapshotLoader {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
-            if file_name.starts_with('.') {
+            if file_name.starts_with('.') || file_name == "BUILD" || file_name == "BUILD.bazel" {
                 continue;
             }
 
             let raw_text = tracker.read_utf8_file(&confined_file)?;
             let platform = detect_platform(&raw_text, Some(file_name));
-            let cleaned_text = strip_rancid_headers(&raw_text);
+            let cleaned_text = preprocess_batfish_config(platform, &raw_text);
             let tree = config_from_text(platform, &cleaned_text).map_err(|err| {
                 SnapshotLoadError::ConfigParse {
                     path: confined_file.clone(),
@@ -488,35 +493,99 @@ impl BatfishSnapshotLoader {
         tracker: &mut BudgetTracker,
         snapshot: &mut NetworkSnapshot,
     ) -> Result<(), SnapshotLoadError> {
-        let batfish_dir = canonical_root.join("batfish");
-        if !batfish_dir.exists() {
-            return Ok(());
-        }
-        let confined_dir = self.confine_path(canonical_root, &batfish_dir)?;
-        let l1_path = confined_dir.join("layer1_topology.json");
-        if !l1_path.exists() {
-            return Ok(());
-        }
-        let confined_l1 = self.confine_path(canonical_root, &l1_path)?;
-        if !confined_l1.is_file() {
-            return Ok(());
-        }
-
-        let raw_json = tracker.read_utf8_file(&confined_l1)?;
-        let parsed: BatfishLayer1File =
-            serde_json::from_str(&raw_json).map_err(|err| SnapshotLoadError::Json {
-                path: confined_l1,
-                message: err.to_string(),
-            })?;
-
+        let candidates = [
+            canonical_root.join("batfish/layer1_topology.json"),
+            canonical_root.join("layer1_topology.json"),
+        ];
         let mut layer1 = Layer1Topology::new();
-        for edge in parsed.edges {
-            layer1.add_edge(Layer1Edge::new(
-                NodeInterface::new(edge.node1.hostname, edge.node1.interface_name),
-                NodeInterface::new(edge.node2.hostname, edge.node2.interface_name),
-            ));
+        let mut found = false;
+        for l1_path in candidates {
+            if !l1_path.exists() {
+                continue;
+            }
+            let confined_l1 = self.confine_path(canonical_root, &l1_path)?;
+            if !confined_l1.is_file() {
+                continue;
+            }
+            let raw_json = tracker.read_utf8_file(&confined_l1)?;
+            let parsed: BatfishLayer1File =
+                serde_json::from_str(&raw_json).map_err(|err| SnapshotLoadError::Json {
+                    path: confined_l1,
+                    message: err.to_string(),
+                })?;
+
+            for edge in parsed.edges {
+                layer1.add_edge(Layer1Edge::new(
+                    NodeInterface::new(edge.node1.hostname, edge.node1.interface_name),
+                    NodeInterface::new(edge.node2.hostname, edge.node2.interface_name),
+                ));
+            }
+            found = true;
         }
-        *snapshot = std::mem::take(snapshot).with_layer1(layer1);
+        if found {
+            *snapshot = std::mem::take(snapshot).with_layer1(layer1);
+        }
+        Ok(())
+    }
+
+    fn load_external_bgp_announcements(
+        &self,
+        canonical_root: &Path,
+        tracker: &mut BudgetTracker,
+        snapshot: &mut NetworkSnapshot,
+    ) -> Result<(), SnapshotLoadError> {
+        let candidates = [
+            canonical_root.join("batfish/external_bgp_announcements.json"),
+            canonical_root.join("external_bgp_announcements.json"),
+        ];
+        for path in candidates {
+            if !path.exists() {
+                continue;
+            }
+            let confined = self.confine_path(canonical_root, &path)?;
+            if !confined.is_file() {
+                continue;
+            }
+            let raw_json = tracker.read_utf8_file(&confined)?;
+            let parsed: BatfishBgpAnnouncementsFile =
+                serde_json::from_str(&raw_json).map_err(|err| SnapshotLoadError::Json {
+                    path: confined.clone(),
+                    message: err.to_string(),
+                })?;
+            for entry in parsed.announcements {
+                let ann = build_external_bgp_announcement(&confined, entry)?;
+                *snapshot = std::mem::take(snapshot).with_external_bgp_announcement(ann);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_runtime_data(
+        &self,
+        canonical_root: &Path,
+        tracker: &mut BudgetTracker,
+        snapshot: &mut NetworkSnapshot,
+    ) -> Result<(), SnapshotLoadError> {
+        let candidates = [
+            canonical_root.join("batfish/runtime_data.json"),
+            canonical_root.join("runtime_data.json"),
+        ];
+        for path in candidates {
+            if !path.exists() {
+                continue;
+            }
+            let confined = self.confine_path(canonical_root, &path)?;
+            if !confined.is_file() {
+                continue;
+            }
+            let raw_json = tracker.read_utf8_file(&confined)?;
+            let parsed: BatfishRuntimeDataFile =
+                serde_json::from_str(&raw_json).map_err(|err| SnapshotLoadError::Json {
+                    path: confined,
+                    message: err.to_string(),
+                })?;
+            apply_runtime_data(snapshot, &parsed);
+        }
         Ok(())
     }
 }
@@ -534,6 +603,9 @@ pub fn detect_platform(config_text: &str, filename: Option<&str>) -> Platform {
 
     if looks_like_junos(config_text) {
         return Platform::JuniperJunos;
+    }
+    if looks_like_nxos(config_text) {
+        return Platform::CiscoNxos;
     }
     if looks_like_arista(config_text) {
         return Platform::AristaEos;
@@ -597,6 +669,24 @@ fn looks_like_junos(config_text: &str) -> bool {
             || trimmed.starts_with("set interfaces ")
             || trimmed.starts_with("set routing-options ")
             || trimmed.starts_with("set firewall ")
+            || trimmed.starts_with("set protocols ")
+            || trimmed == "system {"
+            || trimmed == "interfaces {"
+            || trimmed == "protocols {"
+            || trimmed == "routing-options {"
+            || trimmed == "policy-options {"
+    })
+}
+
+fn looks_like_nxos(config_text: &str) -> bool {
+    config_text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "feature bgp"
+            || trimmed == "feature ospf"
+            || trimmed == "feature isis"
+            || trimmed == "feature vpc"
+            || trimmed == "feature nv overlay"
+            || trimmed == "nv overlay evpn"
     })
 }
 
@@ -606,13 +696,26 @@ fn looks_like_arista(config_text: &str) -> bool {
         trimmed.starts_with("vrf instance ")
             || trimmed.starts_with("ip routing vrf ")
             || trimmed == "transceiver qsfp default-mode 4x10G"
+            || trimmed.contains("cEOS")
+            || trimmed.contains("EOS-")
     })
 }
 
-fn strip_rancid_headers(config_text: &str) -> String {
+fn preprocess_batfish_config(platform: Platform, config_text: &str) -> String {
     let mut out = String::with_capacity(config_text.len());
     for line in config_text.lines() {
         if parse_rancid_header(line).is_some() {
+            continue;
+        }
+        let trimmed = line.trim();
+        if platform == Platform::JuniperJunos && trimmed.starts_with('#') {
+            continue;
+        }
+        if matches!(
+            platform,
+            Platform::CiscoIos | Platform::CiscoNxos | Platform::AristaEos
+        ) && trimmed == "exit-address-family"
+        {
             continue;
         }
         out.push_str(line);
@@ -965,6 +1068,178 @@ struct BatfishLayer1Node {
     interface_name: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct BatfishBgpAnnouncementsFile {
+    #[serde(default, alias = "Announcements", alias = "announcements")]
+    announcements: Vec<BatfishBgpAnnouncement>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatfishBgpAnnouncement {
+    #[serde(default, rename = "type")]
+    announcement_type: Option<String>,
+    network: String,
+    #[serde(rename = "nextHopIp")]
+    next_hop_ip: String,
+    #[serde(default, rename = "srcIp")]
+    src_ip: Option<String>,
+    #[serde(rename = "dstNode")]
+    dst_node: String,
+    #[serde(default, rename = "dstVrf")]
+    dst_vrf: Option<String>,
+    #[serde(default, rename = "originType")]
+    origin_type: Option<String>,
+    #[serde(default, rename = "localPreference")]
+    local_preference: u32,
+    #[serde(default)]
+    med: u32,
+    #[serde(default, rename = "originatorIp")]
+    originator_ip: Option<String>,
+    #[serde(default, rename = "asPath")]
+    as_path: Vec<Value>,
+    #[serde(default)]
+    communities: Vec<Value>,
+    #[serde(default)]
+    tag: Option<u32>,
+}
+
+fn build_external_bgp_announcement(
+    path: &Path,
+    raw: BatfishBgpAnnouncement,
+) -> Result<ExternalBgpAnnouncement, SnapshotLoadError> {
+    let network: IpPrefix = raw.network.parse().map_err(|err| SnapshotLoadError::Json {
+        path: path.to_path_buf(),
+        message: format!("invalid announcement network '{}': {err}", raw.network),
+    })?;
+    let next_hop_ip: IpAddr = raw
+        .next_hop_ip
+        .parse()
+        .map_err(|err| SnapshotLoadError::Json {
+            path: path.to_path_buf(),
+            message: format!(
+                "invalid announcement nextHopIp '{}': {err}",
+                raw.next_hop_ip
+            ),
+        })?;
+    let src_ip = match raw.src_ip {
+        Some(ref s) if !s.is_empty() => {
+            Some(s.parse::<IpAddr>().map_err(|err| SnapshotLoadError::Json {
+                path: path.to_path_buf(),
+                message: format!("invalid announcement srcIp '{s}': {err}"),
+            })?)
+        }
+        _ => None,
+    };
+    let originator_ip = match raw.originator_ip {
+        Some(ref s) if !s.is_empty() => {
+            s.parse::<Ipv4Addr>()
+                .map_err(|err| SnapshotLoadError::Json {
+                    path: path.to_path_buf(),
+                    message: format!("invalid announcement originatorIp '{s}': {err}"),
+                })?
+        }
+        _ => Ipv4Addr::UNSPECIFIED,
+    };
+
+    let is_ebgp = raw
+        .announcement_type
+        .as_deref()
+        .is_none_or(|t| !t.to_ascii_lowercase().starts_with("ibgp"));
+
+    let origin = match raw
+        .origin_type
+        .as_deref()
+        .unwrap_or("igp")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "egp" => BgpOrigin::Egp,
+        "incomplete" => BgpOrigin::Incomplete,
+        _ => BgpOrigin::Igp,
+    };
+
+    let mut as_path = Vec::new();
+    for item in &raw.as_path {
+        if let Some(n) = item.as_u64().and_then(|v| u32::try_from(v).ok()) {
+            as_path.push(n);
+        } else if let Some(arr) = item.as_array() {
+            for inner in arr {
+                if let Some(n) = inner.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    as_path.push(n);
+                }
+            }
+        }
+    }
+
+    let mut communities = BTreeSet::new();
+    for comm in &raw.communities {
+        if let Some(s) = comm.as_str() {
+            communities.insert(s.to_string());
+        } else if let Some(n) = comm.as_u64().and_then(|v| u32::try_from(v).ok()) {
+            let high = n >> 16;
+            let low = n & 0xFFFF;
+            communities.insert(format!("{high}:{low}"));
+        }
+    }
+
+    Ok(ExternalBgpAnnouncement {
+        dst_node: raw.dst_node,
+        dst_vrf: raw.dst_vrf.unwrap_or_else(|| DEFAULT_VRF.to_string()),
+        network,
+        next_hop_ip,
+        src_ip,
+        is_ebgp,
+        local_preference: raw.local_preference,
+        med: raw.med,
+        as_path,
+        origin,
+        communities,
+        originator_ip,
+        tag: raw.tag,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct BatfishRuntimeDataFile {
+    #[serde(default, rename = "runtimeData")]
+    runtime_data: BTreeMap<String, BatfishNodeRuntimeData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatfishNodeRuntimeData {
+    #[serde(default)]
+    interfaces: BTreeMap<String, BatfishInterfaceRuntimeData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatfishInterfaceRuntimeData {
+    #[serde(default, rename = "lineUp")]
+    line_up: Option<bool>,
+}
+
+fn apply_runtime_data(snapshot: &mut NetworkSnapshot, data: &BatfishRuntimeDataFile) {
+    for (node_name, node_data) in &data.runtime_data {
+        let Some(dev) = snapshot.devices_mut().get_mut(node_name) else {
+            continue;
+        };
+        for (iface_name, iface_data) in &node_data.interfaces {
+            let Some(line_up) = iface_data.line_up else {
+                continue;
+            };
+            if let Some(iface) = dev.model.interfaces.get_mut(iface_name) {
+                iface.enabled = line_up;
+            } else if let Some((_, iface)) = dev
+                .model
+                .interfaces
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case(iface_name))
+            {
+                iface.enabled = line_up;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1196,5 +1471,89 @@ COMMIT
         assert_eq!(output.lines.len(), 2);
         assert_eq!(output.lines[0].action, AclAction::Deny);
         assert_eq!(output.lines[1].action, AclAction::Permit);
+    }
+
+    #[test]
+    fn loader_parses_external_bgp_announcements_and_runtime_data() {
+        let dir = temp_dir("ext_bgp_runtime");
+        let configs = dir.join("configs");
+        let batfish = dir.join("batfish");
+        fs::create_dir_all(&configs).expect("configs");
+        fs::create_dir_all(&batfish).expect("batfish");
+
+        fs::write(
+            configs.join("r1.cfg"),
+            "\
+hostname r1
+interface GigabitEthernet0/0
+ ip address 192.0.2.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 198.51.100.1 255.255.255.252
+ no shutdown
+",
+        )
+        .expect("r1.cfg");
+
+        fs::write(
+            dir.join("external_bgp_announcements.json"),
+            r#"{
+  "Announcements": [
+    {
+      "type": "ebgp_sent",
+      "network": "203.0.113.0/24",
+      "nextHopIp": "192.0.2.2",
+      "srcIp": "192.0.2.2",
+      "dstNode": "r1",
+      "dstVrf": "default",
+      "originType": "egp",
+      "localPreference": 0,
+      "med": 25,
+      "originatorIp": "0.0.0.0",
+      "asPath": [[65010], [65020, 65030]],
+      "communities": [262145, "65010:99"]
+    }
+  ]
+}"#,
+        )
+        .expect("external_bgp_announcements.json");
+
+        fs::write(
+            batfish.join("runtime_data.json"),
+            r#"{
+  "runtimeData": {
+    "r1": {
+      "interfaces": {
+        "GigabitEthernet0/1": {
+          "lineUp": false
+        }
+      }
+    }
+  }
+}"#,
+        )
+        .expect("runtime_data.json");
+
+        let loader = BatfishSnapshotLoader::new();
+        let snap = loader.load(&dir).expect("load snapshot");
+
+        assert_eq!(snap.snapshot.external_bgp_announcements().len(), 1);
+        let ann = &snap.snapshot.external_bgp_announcements()[0];
+        assert_eq!(ann.dst_node, "r1");
+        assert_eq!(ann.network.to_string(), "203.0.113.0/24");
+        assert_eq!(ann.med, 25);
+        assert_eq!(ann.origin, BgpOrigin::Egp);
+        assert_eq!(ann.as_path, vec![65010, 65020, 65030]);
+        assert!(ann.communities.contains("4:1"));
+        assert!(ann.communities.contains("65010:99"));
+
+        let r1 = snap.snapshot.device("r1").expect("r1");
+        assert!(r1.model.interfaces["GigabitEthernet0/0"].enabled);
+        assert!(
+            !r1.model.interfaces["GigabitEthernet0/1"].enabled,
+            "runtime_data.json lineUp:false must disable interface"
+        );
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

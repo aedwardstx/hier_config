@@ -8,13 +8,13 @@ use crate::layer1::Layer1Topology;
 use crate::layer2::Layer2Topology;
 use crate::layer3::Layer3Topology;
 use hier_config_ir::{
-    DEFAULT_VRF, IpAccessList, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix, NeutralDeviceConfig,
-    NeutralInterface,
+    BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix,
+    NeutralDeviceConfig, NeutralInterface,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const fn default_true() -> bool {
     true
@@ -187,6 +187,60 @@ pub struct SynthesizedTopology {
     pub ip_owners: IpOwners,
 }
 
+/// External BGP route announcement injected into a snapshot (Batfish
+/// `external_bgp_announcements.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalBgpAnnouncement {
+    /// Target device receiving this external BGP advertisement.
+    pub dst_node: String,
+    /// Target VRF on `dst_node` (defaults to [`DEFAULT_VRF`]).
+    #[serde(default = "default_vrf_string")]
+    pub dst_vrf: String,
+    /// Advertised destination prefix.
+    pub network: IpPrefix,
+    /// Advertised BGP next-hop IP address.
+    pub next_hop_ip: IpAddr,
+    /// Optional source peer IP address matching a configured BGP neighbor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_ip: Option<IpAddr>,
+    /// Whether this announcement represents an eBGP (`true`) or iBGP (`false`) update.
+    #[serde(default = "default_true")]
+    pub is_ebgp: bool,
+    /// BGP local preference (`0` means use standard default `100`).
+    #[serde(default)]
+    pub local_preference: u32,
+    /// BGP Multi-Exit Discriminator (MED).
+    #[serde(default)]
+    pub med: u32,
+    /// BGP AS path (flattened sequence of ASNs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub as_path: Vec<u32>,
+    /// BGP ORIGIN attribute.
+    #[serde(default = "default_bgp_origin")]
+    pub origin: BgpOrigin,
+    /// Attached BGP standard community strings (e.g. `"4:1"`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub communities: BTreeSet<String>,
+    /// Originator router ID (defaults to `0.0.0.0`).
+    #[serde(default = "default_originator_ip")]
+    pub originator_ip: Ipv4Addr,
+    /// Optional administrative route tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<u32>,
+}
+
+const fn default_bgp_origin() -> BgpOrigin {
+    BgpOrigin::Igp
+}
+
+fn default_vrf_string() -> String {
+    DEFAULT_VRF.to_string()
+}
+
+const fn default_originator_ip() -> Ipv4Addr {
+    Ipv4Addr::UNSPECIFIED
+}
+
 /// Immutable collection of named device configurations, end-hosts, and
 /// optional explicit Layer 1 physical wiring.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +251,8 @@ pub struct NetworkSnapshot {
     hosts: BTreeMap<String, HostEndpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     layer1: Option<Layer1Topology>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    external_bgp_announcements: Vec<ExternalBgpAnnouncement>,
 }
 
 impl NetworkSnapshot {
@@ -206,6 +262,7 @@ impl NetworkSnapshot {
             devices: BTreeMap::new(),
             hosts: BTreeMap::new(),
             layer1: None,
+            external_bgp_announcements: Vec::new(),
         }
     }
 
@@ -228,6 +285,23 @@ impl NetworkSnapshot {
     pub fn with_layer1(mut self, layer1: Layer1Topology) -> Self {
         self.layer1 = Some(layer1);
         self
+    }
+
+    /// Appends an [`ExternalBgpAnnouncement`] to this snapshot.
+    #[must_use]
+    pub fn with_external_bgp_announcement(mut self, announcement: ExternalBgpAnnouncement) -> Self {
+        self.external_bgp_announcements.push(announcement);
+        self
+    }
+
+    /// Returns all external BGP route announcements attached to this snapshot.
+    pub fn external_bgp_announcements(&self) -> &[ExternalBgpAnnouncement] {
+        &self.external_bgp_announcements
+    }
+
+    /// Returns mutable access to all device configurations keyed by canonical device name.
+    pub const fn devices_mut(&mut self) -> &mut BTreeMap<String, NeutralDeviceConfig> {
+        &mut self.devices
     }
 
     /// Returns all device configurations keyed by canonical device name.
@@ -267,6 +341,17 @@ impl NetworkSnapshot {
     pub fn is_interface_enabled(&self, endpoint: &NodeInterface) -> bool {
         if let Some(iface) = self.interface(endpoint) {
             return iface.enabled;
+        }
+        if let Some(device) = self.devices.get(&endpoint.node) {
+            let subiface_prefix = format!("{}.", endpoint.interface);
+            if device
+                .model
+                .interfaces
+                .values()
+                .any(|iface| iface.enabled && iface.name.starts_with(&subiface_prefix))
+            {
+                return true;
+            }
         }
         if let Some(host) = self.hosts.get(&endpoint.node) {
             return host.enabled && host.interface == endpoint.interface;

@@ -518,16 +518,14 @@ fn lower_nxos_root_node(
         lower_ipv4_acl_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("ipv6 access-list ") {
         lower_ipv6_acl_stanza(tree, child_id, rest.trim(), model, consumed);
-    } else {
-        if !lower_policy_fwd_top_node(
-            tree,
-            child_id,
-            model,
-            consumed,
-            canonicalize_nxos_interface_name,
-        ) {
-            lower_nxos_routing_root(tree, child_id, node.is_leaf(), text, model, consumed);
-        }
+    } else if !lower_policy_fwd_top_node(
+        tree,
+        child_id,
+        model,
+        consumed,
+        canonicalize_nxos_interface_name,
+    ) {
+        lower_nxos_routing_root(tree, child_id, node.is_leaf(), text, model, consumed);
     }
 }
 

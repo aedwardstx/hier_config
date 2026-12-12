@@ -32,4 +32,6 @@ pub use advanced::{
 pub use layer1::{Layer1Edge, Layer1Topology};
 pub use layer2::{Layer2Edge, Layer2Node, Layer2Topology};
 pub use layer3::{Layer3Edge, Layer3Topology};
-pub use snapshot::{HostEndpoint, NetworkSnapshot, NodeInterface, SynthesizedTopology};
+pub use snapshot::{
+    ExternalBgpAnnouncement, HostEndpoint, NetworkSnapshot, NodeInterface, SynthesizedTopology,
+};
