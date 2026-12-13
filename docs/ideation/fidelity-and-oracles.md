@@ -15,14 +15,19 @@ Before treating performance or correctness numbers as production evidence, four 
    - Run head-to-head comparisons against Batfish on the **same hardware and OS** (native JVM vs. native Rust/PyO3) across both the common capability corpus and a **scaling curve** (`10` → `100` → `1,000` → `10,000` devices), measuring cold wall time, warm JIT wall time, OS kernel `maximum resident set size`, and physical `peak memory footprint`.
 2. **Independent Test Authoring:**
    - Code and tests authored in the same AI-assisted session can share blind spots and tacit assumptions. Maintain a strictly separated **independent validation suite** written from vendor RFCs, operational incident postmortems, and live device outputs rather than from the engine's internal data structures.
-3. **Metamorphic Testing:**
+3. **Metamorphic Testing *(initial suite shipped in `metamorphic_invariants.rs`)*:**
    - Verify semantics-preserving transformations automatically without requiring hand-written expected outputs:
      - Reordering non-overlapping ACL/firewall terms must yield **identical** symbolic reachability BDDs.
      - Renaming VRFs, ACLs, route-maps, or prefix-lists consistently across a config must produce isomorphic forwarding graphs.
      - Splitting a `/23` static route into two equivalent `/24` routes with identical next-hops must leave all-packets reachability unchanged.
      - Round-tripping `Vendor Config → NeutralDeviceConfig → Vendor Config` must produce identical dataplane reachability before and after rendering.
-4. **Structure-Aware Parser Fuzzing:**
-   - Run `cargo-fuzz` / LibFuzzer with grammar-aware mutators over Cisco IOS, NX-OS, IOS-XR, Arista EOS, Juniper Junos, FortiOS, and Linux inputs to guarantee panic-free parsing, bounded memory allocation, and deterministic lowering on malformed or adversarial inputs.
+4. **Structure-Aware Parser Fuzzing *(deterministic suite shipped in `parser_fuzz_invariants.rs`)*:**
+   - Run `cargo-fuzz` / LibFuzzer and deterministic grammar-aware mutators over Cisco IOS, NX-OS, IOS-XR, Arista EOS, Juniper Junos, FortiOS, VyOS, and Linux inputs to guarantee panic-free parsing, bounded memory allocation, and deterministic lowering on malformed or adversarial inputs.
+5. **Internal Self-Consistency Cross-Checks:**
+   - **Symbolic-vs.-Concrete Witness Replay:** Whenever the ROBDD engine (`SymbolicReachabilityEngine` / `reachability()`) emits a witness `Flow` for a `FlowDisposition`, automatically replay that concrete `Flow` through `TracerouteEngine` and assert the concrete disposition matches the symbolic disposition (mirroring how `minesweeper` already double-checks against `evaluate_route_policy_full`). Any divergence immediately flags a semantic bug between the symbolic and concrete evaluators with zero external dependencies.
+   - **Bidirectional Session Symmetry Cross-Check:** Assert that forward-plus-reverse symbolic reachability agrees with concrete `trace_bidirectional()` across stateful zone firewalls and NAT devices.
+6. **Live Batfish A/B Differential CI Gate:**
+   - Run `scripts/diff_batfish_oracle.py` against a pinned subset of upstream testrigs in CI and track exact symmetric diff counts (`layer3Edges`, `routes`, `filterLineReachability`) over time so behavioral regressions cannot slip in silently.
 
 ---
 
@@ -44,9 +49,10 @@ Query Verdict Taxonomy
                      sound verdict.
 ```
 
-### Operational Benefits
+### Operational Benefits & Next Integration Steps
 - **Transparent Risk Communication:** Engineers and automated CI gates distinguish *mathematically proven* checks from *conditional* checks at a glance.
-- **Data-Driven Codec Prioritization:** Aggregating the Unknowns Ledger across an entire fleet ranks unmodeled vendor directives by **(number of affected devices × number of critical flows traversing them)**, turning codec roadmap planning into an objective telemetry problem rather than guesswork.
+- **Data-Driven Codec Prioritization:** Aggregating the Unknowns Ledger across an entire fleet (`fleet_unknowns_summary()`) ranks unmodeled vendor directives by **(impact severity × affected devices × occurrences)**, turning codec roadmap planning into an objective telemetry problem rather than guesswork.
+- **Default Verdict Propagation:** Automatically attach the path-scoped `EpistemicVerdict` (`proven` / `conditional` / `unverifiable`) to every `AuditFinding` in `NetworkAuditSuite` and every `reachability()` answer so callers never have to remember a separate ledger query to know whether a verdict is conditional.
 
 ---
 
@@ -74,9 +80,9 @@ Augment scheduled configuration backups with lightweight operational state captu
 
 Every state-rich backup lands as an immutable commit on the `production` branch and automatically triggers the `NetworkAuditSuite` regression check.
 
-### D. Anonymized Fleet Corpus Regression Gate
-- Pass real enterprise snapshots through deterministic, topology-preserving anonymization (`netconan`-style IP/ASN/hostname/secret scrubbing) to build a permanent, shareable **regression corpus**.
-- Run the anonymized corpus on every engine PR to catch parsing regressions, performance spikes, or behavioral drift before release.
+### D. Anonymized Fleet Corpus & Incident Replay Bank
+- **Anonymized Fleet Corpus (`netconan`-style):** Pass real enterprise snapshots through deterministic, topology-preserving anonymization (IP/ASN/hostname/secret scrubbing) to build a permanent, shareable **regression corpus** that exercises messy real-world formatting and interacting features (VRF + NAT + PBR + BGP + stateful firewalls simultaneously) on every PR.
+- **Incident Replay Bank:** Convert every past network outage or near-miss (shadowed ACL, asymmetric stateful firewall drop, route leak, unintended STP root change) into a permanent regression fixture asserting the engine would have caught it pre-change.
 
 ---
 
@@ -104,11 +110,21 @@ Instead of manually reverse-engineering vendor documentation—which is frequent
 
 ### Extensions in the Same Spirit
 - **Differential NOS Fuzzing:** Generate random valid policy combinations (e.g., interacting BGP communities, `continue` clauses, and aggregate suppression) and assert that `hier_config` agrees with Containerlab virtual routers across thousands of randomized cases.
-- **Per-Vendor / Per-Feature Confidence Matrix:** Publish machine-readable confidence metadata (`oracle_verified`, `rfc_modeled`, `heuristic`, `unmodeled`) per `(Platform, Feature)` pair so the Unknowns Ledger can weight verdicts accurately.
+- **Per-Vendor / Per-Feature Confidence Matrix:** Publish machine-readable confidence metadata (`real_nos_verified`, `batfish_oracle_verified`, `rfc_modeled`, `heuristic`, `unmodeled`) per `(Platform, Feature)` pair so the Unknowns Ledger reflects not only *missing* commands, but also *how thoroughly* the modeled commands have been validated.
 
 ---
 
-## 5. High-Value Ingestion Adapters: Breadth vs. Depth
+## 5. Human-Verifiable Explainability ("Show Your Work")
+
+Engineers adopt and trust a verification engine dramatically faster when they can independently verify its reasoning in ten seconds rather than treating a `PASS`/`FAIL` as a black box:
+
+- **BGP Best-Path Reason Codes:** Record and display the exact tie-breaker that selected or rejected each candidate route (`local_pref`, `as_path_len`, `origin`, `med`, `ebgp_over_ibgp`, `igp_metric`, `router_id`).
+- **Exact Drop & Rewrite Provenance:** Surface the exact ACL name and line number, NAT translation rule, or stateful-zone policy responsible for every drop or header rewrite.
+- **Side-by-Side Differential Hop Traces:** In `differential_reachability()`, pair every newly permitted or newly blocked witness flow with a side-by-side before/after hop trace highlighting the exact device and policy line where behavior diverged.
+
+---
+
+## 6. High-Value Ingestion Adapters: Breadth vs. Depth
 
 Rather than chasing dozens of low-usage legacy CLI dialects, prioritize adapters with the highest enterprise security and change-velocity impact:
 
