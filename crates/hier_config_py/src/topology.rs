@@ -14,16 +14,16 @@ use hier_config_questions::{
     CompareFiltersQuestion, CompareRoutePoliciesQuestion, CompareSameNameQuestion,
     DefinedStructuresQuestion, DetectLoopsQuestion, DifferentialReachabilityQuestion,
     EdgesQuestion, EigrpEdgesQuestion, EvpnRibQuestion, FileParseStatusQuestion,
-    FilterLineReachabilityQuestion, FindMatchingFilterLinesQuestion, IpOwnersQuestion,
-    IpsecEdgesQuestion, IsisEdgesQuestion, IsisSessionCompatibilityQuestion, LinuxTcQosQuestion,
-    LpmRoutesQuestion, MlagPropertiesQuestion, MultipathConsistencyQuestion, NfvChainsQuestion,
-    NodePropertiesQuestion, OspfSessionCompatibilityQuestion, OutliersQuestion,
+    FilterLineReachabilityQuestion, FindMatchingFilterLinesQuestion, FleetUnknownsSummaryQuestion,
+    IpOwnersQuestion, IpsecEdgesQuestion, IsisEdgesQuestion, IsisSessionCompatibilityQuestion,
+    LinuxTcQosQuestion, LpmRoutesQuestion, MlagPropertiesQuestion, MultipathConsistencyQuestion,
+    NfvChainsQuestion, NodePropertiesQuestion, OspfSessionCompatibilityQuestion, OutliersQuestion,
     PrefixTracerQuestion, ReachabilityQuestion, ReferencedStructuresQuestion,
     ResolveInterfaceSpecifierQuestion, ResolveNodeSpecifierQuestion, RoutesQuestion,
     SdWanPathsQuestion, SearchRoutePoliciesQuestion, StpTopologyQuestion, TestFiltersQuestion,
-    TracerouteQuestion, UndefinedReferencesQuestion, UnusedStructuresQuestion,
-    VirtualServersQuestion, VrrpHsrpPropertiesQuestion, VxlanEdgesQuestion,
-    VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
+    TracerouteQuestion, UndefinedReferencesQuestion, UnknownsLedger, UnknownsLedgerQuestion,
+    UnusedStructuresQuestion, VirtualServersQuestion, VrrpHsrpPropertiesQuestion,
+    VxlanEdgesQuestion, VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
 };
 use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
@@ -1483,6 +1483,90 @@ impl PyNetworkSnapshot {
         let table = py
             .detach(move || question.execute(&snapshot))
             .map_err(question_err_to_py)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns the Unknowns Ledger (`Verdict`, `Device`, `Platform`, `Category`, `Impact`, `Interface`, `Lineage`)
+    /// for the entire snapshot or an optional subset of `nodes`.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn unknowns_ledger(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut question = UnknownsLedgerQuestion::new();
+        if let Some(node_list) = nodes {
+            question = question.with_nodes(node_list);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns the epistemic verdict (`"proven"`, `"conditional"`, or `"unverifiable"`)
+    /// for the snapshot or an optional subset of `nodes`.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn unknowns_verdict(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<String> {
+        let mut question = UnknownsLedgerQuestion::new();
+        if let Some(node_list) = nodes {
+            question = question.with_nodes(node_list);
+        }
+        let snapshot = self.snapshot_clone()?;
+        let verdict = py.detach(move || question.evaluate(&snapshot).verdict.as_str().to_owned());
+        Ok(verdict)
+    }
+
+    /// Aggregates and ranks unmodeled residual patterns across the fleet by impact severity and device count.
+    #[pyo3(signature = (*, include_benign = false))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn fleet_unknowns_summary(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] include_benign: bool,
+    ) -> PyResult<PyAnswerTable> {
+        let question = FleetUnknownsSummaryQuestion::new().with_include_benign(include_benign);
+        let snapshot = self.snapshot_clone()?;
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Traces a concrete `Flow` and returns the path-scoped Unknowns Ledger covering only
+    /// traversed devices and interfaces.
+    #[pyo3(signature = (start_node, flow, *, start_vrf = "default", start_interface = None, max_hops = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn traceroute_unknowns(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_node: &str,
+        #[gen_stub(override_type(type_repr="Flow", imports=()))] flow: &PyFlow,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_vrf: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] start_interface: Option<
+            String,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
+    ) -> PyResult<PyAnswerTable> {
+        let snapshot = self.snapshot_clone()?;
+        let start =
+            build_start_location(start_node.to_owned(), start_vrf.to_owned(), start_interface);
+        let mut question = TracerouteQuestion::new(start, flow.inner);
+        if let Some(hops) = max_hops {
+            question = question.with_max_hops(hops);
+        }
+        let table = py.detach(move || {
+            let dp = Dataplane::from_snapshot(&snapshot);
+            let traces = question.execute_traces(&dp);
+            UnknownsLedger::for_traces(&snapshot, &traces).to_answer_table()
+        });
         Ok(PyAnswerTable::from_table(table))
     }
 

@@ -22,6 +22,7 @@ pub mod questions;
 pub mod routing_sessions;
 pub mod specifiers;
 pub mod stp;
+pub mod unknowns;
 
 pub use analysis_questions::{
     BidirectionalReachabilityQuestion, CompareFiltersQuestion, DetectLoopsQuestion,
@@ -86,3 +87,8 @@ pub use specifiers::{
     resolve_interfaces, resolve_locations, resolve_nodes,
 };
 pub use stp::{StpTopologyQuestion, assert_stp_port_state, assert_stp_root_bridge};
+pub use unknowns::{
+    EpistemicVerdict, FleetUnknownsSummaryQuestion, RankedUnknown, ResidualCategory,
+    ResidualImpact, UnknownEntry, UnknownsLedger, UnknownsLedgerQuestion,
+    classify_residual_lineage,
+};

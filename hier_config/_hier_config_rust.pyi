@@ -1349,6 +1349,33 @@ class NetworkSnapshot:
         r"""
         Resolves a Batfish interface specifier expression (e.g. `"r1[/Gi.*/]"`) against this snapshot.
         """
+    def unknowns_ledger(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns the Unknowns Ledger (`Verdict`, `Device`, `Platform`, `Category`, `Impact`, `Interface`, `Lineage`)
+        for the entire snapshot or an optional subset of `nodes`.
+        """
+    def unknowns_verdict(self, *, nodes: list[str] | None = None) -> str:
+        r"""
+        Returns the epistemic verdict (`"proven"`, `"conditional"`, or `"unverifiable"`)
+        for the snapshot or an optional subset of `nodes`.
+        """
+    def fleet_unknowns_summary(self, *, include_benign: bool = False) -> AnswerTable:
+        r"""
+        Aggregates and ranks unmodeled residual patterns across the fleet by impact severity and device count.
+        """
+    def traceroute_unknowns(
+        self,
+        start_node: str,
+        flow: Flow,
+        *,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        max_hops: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Traces a concrete `Flow` and returns the path-scoped Unknowns Ledger covering only
+        traversed devices and interfaces.
+        """
 
 @typing.final
 class NeutralConfig:
