@@ -219,6 +219,16 @@ To guide scaling toward **100M–500M+ BMP routes** and **100M+ fleet-wide ACL l
 | **ACL Line (IPv4 / IPv6)** | `AclLine` / `Ipv6AclLine` (`Option<String>` name + object-groups, `Vec<PortRange>`) | `~152–176 B` struct + heap (`~200 B`) | `200M` fleet lines $\approx 40\text{ GB}$ | Content-addressed `Arc<CanonicalAcl>` (`Blake3`/hash dedup on ingest) + interned `ObjectGroupId(u32)` | **`O(unique ACLs)`** (`< 100 MiB` for 200M deployed lines across 5k templates) |
 | **Symbolic Nodes** | `BddNode` (`bdd.rs`) / `FddNode` (`fdd.rs`) | **`16 B` (`BddNode`)** / `24 B + edges` (`FddNode`) | Dense `AtomBitSet` (`Vec<u64>`) at `1M` DFZ DECs = `125 KB`/set | Chunked Roaring-style `HybridBitSet` (run-length / 16-bit container blocks) | **`16 B` node**, `~64–512 B` sparse bitset |
 
+#### D. Shipped 100M+ Scale Engine Benchmarks (`--bmp-scale` & `--acl-scale`, `/usr/bin/time -l`)
+
+Measured on Apple Silicon (`arm64`) using `./target/release/examples/bench_diverse_scale --bmp-scale` and `--acl-scale`:
+
+| Scale Workload | Volume | Wall Time | Peak Max RSS / XNU Footprint | Core Memory Density | Instructions Retired |
+| :--- | :--- | ---: | ---: | :--- | ---: |
+| **Streaming BMP `Adj-RIB-In` + Hot `Loc-RIB`** (`50` peers × `200k` prefixes) | **`10,000,000` BMP routes** | **`1.473 s`** (`6.79M routes/s`) | **`39.88 / 37.97 MiB`** | **`4.18 B/route` RSS** (`6.0 MB` hot `Loc-RIB` + `10.0 MB` arena + `12.0 B/route` cold SoA) | `11.09B` |
+| **Fleet-Wide Content-Addressed ACLs** (`50,000` bindings × `5,000` lines, `100` templates) | **`250,000,000` deployed lines** | `14.39 s` | **`107.92 / 106.81 MiB`** | **`15.27 MiB` interned** (`0.064 B/deployed line`, `unique_acls = 100`) | `95.10B` |
+| **Non-Expanding 3D Object-Group FDD Compile** (`1,000 × 1,000 × 100`) | **`100,000,000` virtual combos** | **`0.0001 s`** (`0.1 ms`) | *(included above)* | **Linear $O(\|S\|+\|D\|+\|P\|)$** — zero Cartesian expansion | — |
+
 ---
 
 ## 7. Reproducing the Benchmarks

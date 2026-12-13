@@ -1394,6 +1394,11 @@ class NetworkSnapshot:
         r"""
         Lowers an Azure cloud JSON snapshot (`VNets`, Subnets, NSGs, UDRs, VMs) into this snapshot.
         """
+    def memory_stats(self) -> dict[str, int]:
+        r"""
+        Returns deterministic memory and deduplication statistics covering
+        interned routes, shared relative FIBs, cold BMP segments, and canonical ACLs.
+        """
 
 @typing.final
 class NeutralConfig:

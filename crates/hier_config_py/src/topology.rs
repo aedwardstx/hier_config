@@ -1567,6 +1567,70 @@ impl PyNetworkSnapshot {
         self.invalidate_cache()
     }
 
+    /// Returns deterministic memory and deduplication statistics covering
+    /// interned routes, shared relative FIBs, cold BMP segments, and canonical ACLs.
+    #[gen_stub(override_return_type(type_repr="dict[str, int]", imports=()))]
+    fn memory_stats(&self, py: Python<'_>) -> PyResult<std::collections::BTreeMap<String, u64>> {
+        let mut snap = self.snapshot_clone()?;
+        let dp = self.dataplane(py)?;
+        let stats = py.detach(move || {
+            snap.intern_device_acls();
+            let dp_stats = dp.memory_stats();
+            let acl_stats = snap.acl_memory_stats();
+            let mut map = std::collections::BTreeMap::new();
+            map.insert(
+                "unique_prefixes".to_owned(),
+                dp_stats.unique_prefixes as u64,
+            );
+            map.insert(
+                "unique_path_attrs".to_owned(),
+                dp_stats.unique_path_attrs as u64,
+            );
+            map.insert(
+                "unique_next_hop_groups".to_owned(),
+                dp_stats.unique_next_hop_groups as u64,
+            );
+            map.insert(
+                "total_rib_routes".to_owned(),
+                dp_stats.total_rib_routes as u64,
+            );
+            map.insert(
+                "total_bmp_routes".to_owned(),
+                dp_stats.total_bmp_routes as u64,
+            );
+            map.insert(
+                "packed_route_bytes".to_owned(),
+                dp_stats.packed_route_bytes as u64,
+            );
+            map.insert("arena_bytes".to_owned(), dp_stats.arena_bytes as u64);
+            map.insert(
+                "compiled_vrf_fibs".to_owned(),
+                dp_stats.compiled_vrf_fibs as u64,
+            );
+            map.insert(
+                "unique_shared_fibs".to_owned(),
+                dp_stats.unique_shared_fibs as u64,
+            );
+            map.insert("cold_bmp_bytes".to_owned(), dp_stats.cold_bmp_bytes);
+            map.insert("unique_acls".to_owned(), acl_stats.unique_acls as u64);
+            map.insert(
+                "total_acl_bindings".to_owned(),
+                acl_stats.total_bindings as u64,
+            );
+            map.insert(
+                "total_deployed_acl_lines".to_owned(),
+                acl_stats.total_deployed_lines as u64,
+            );
+            map.insert("unique_acl_lines".to_owned(), acl_stats.unique_lines as u64);
+            map.insert(
+                "interned_acl_bytes".to_owned(),
+                acl_stats.interned_bytes as u64,
+            );
+            map
+        });
+        Ok(stats)
+    }
+
     #[gen_stub(override_return_type(type_repr="str", imports=()))]
     fn __repr__(&self) -> PyResult<String> {
         let guard = self.inner.read_py()?;

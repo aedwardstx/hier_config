@@ -4,7 +4,7 @@
 
 ## Status
 
-- **State:** Proposed
+- **State:** ✅ Shipped
 - **Owner:** hier_config maintainers
 - **Last updated:** 2026-12-13
 - **Workflow:** proactive

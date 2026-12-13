@@ -22,10 +22,15 @@ use std::time::Instant;
 
 use hier_config_batfish_compat::{BatfishSnapshotLoader, SnapshotLoadConfig};
 use hier_config_dataplane::{
-    BgpRouteConstraints, Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, PortRange,
-    PrefixSpaceConstraint, StartLocation, TcpFlags,
+    BgpPathAttrs, BgpRouteConstraints, BmpFeedIngestor, BmpStoreConfig, Dataplane, FddArena, Flow,
+    FlowDisposition, Ipv4Prefix as HsIpv4Prefix, PortRange, PrefixSpaceConstraint, StartLocation,
+    TcpFlags,
 };
-use hier_config_ir::{DEFAULT_VRF, IpPrefix, RoutePolicyAction};
+use hier_config_ir::{
+    AclAction, AclLine, AclStore, BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol,
+    Ipv4Prefix as IrIpv4Prefix, NetworkObjectGroup, NeutralConfig, PortRange as IrPortRange,
+    RoutePolicyAction, ServiceObjectEntry, ServiceObjectGroup,
+};
 use hier_config_questions::{
     BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion, CompareRoutePoliciesQuestion,
     DetectLoopsQuestion, DifferentialReachabilityQuestion, EdgeType, EdgesQuestion,
@@ -528,10 +533,237 @@ fn run_scale_once(dir: &Path) -> Result<RunOutcome, String> {
     Ok((round4(t0.elapsed().as_secs_f64()), stages, counts))
 }
 
+#[allow(clippy::too_many_lines)]
+fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutcome, String> {
+    let mut stages = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    let t0 = Instant::now();
+
+    let cfg = BmpStoreConfig {
+        max_bmp_routes: peers.saturating_mul(prefixes_per_peer).max(1),
+        max_cold_segment_bytes: 8 * 1024 * 1024 * 1024,
+        page_capacity: 65_536,
+        max_cached_pages: 4,
+        allow_multipath: true,
+    };
+    let mut ingestor = BmpFeedIngestor::new(cfg).map_err(|e| e.to_string())?;
+
+    let attr_templates: Vec<BgpPathAttrs> = (0..200u32)
+        .map(|i| BgpPathAttrs {
+            is_ebgp: true,
+            locally_originated: false,
+            weight: 0,
+            local_pref: 100 + (i % 5) * 10,
+            med: (i % 4) * 50,
+            origin: BgpOrigin::Igp,
+            as_path: vec![65_000 + (i % 20), 65_100 + (i % 50), 65_200 + i].into_boxed_slice(),
+            confed_as_path: Box::new([]),
+            communities: vec![(65_000u64 << 16) | u64::from(100 + (i % 30))].into_boxed_slice(),
+            ext_communities: Box::new([]),
+            tag: None,
+        })
+        .collect();
+
+    let ingest_start = Instant::now();
+    for p in 0..peers {
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(
+            198,
+            51,
+            u8::try_from(p / 250).unwrap_or(0),
+            u8::try_from((p % 250) + 1).unwrap_or(1),
+        ));
+        for k in 0..prefixes_per_peer {
+            let bits = 0x0A00_0000u32.wrapping_add(u32::try_from(k << 8).unwrap_or(0));
+            let prefix = IpPrefix::V4(
+                IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 24).map_err(|e| e.to_string())?,
+            );
+            let attrs = &attr_templates[(p + k) % attr_templates.len()];
+            ingestor
+                .ingest(peer_ip, prefix, attrs.clone())
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    ingestor.flush().map_err(|e| e.to_string())?;
+    stages.insert(
+        "bmp_ingest".to_owned(),
+        round4(ingest_start.elapsed().as_secs_f64()),
+    );
+
+    let stats = ingestor.memory_stats();
+    counts.insert("bmp_routes".to_owned(), stats.total_bmp_routes.into());
+    counts.insert("unique_prefixes".to_owned(), stats.unique_prefixes.into());
+    counts.insert(
+        "unique_path_attrs".to_owned(),
+        stats.unique_path_attrs.into(),
+    );
+    counts.insert(
+        "packed_route_bytes".to_owned(),
+        stats.packed_route_bytes.into(),
+    );
+    counts.insert("arena_bytes".to_owned(), stats.arena_bytes.into());
+    counts.insert("cold_bmp_bytes".to_owned(), stats.cold_bmp_bytes.into());
+
+    Ok((round4(t0.elapsed().as_secs_f64()), stages, counts))
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_acl_scale_once() -> Result<RunOutcome, String> {
+    let mut stages = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    let t0 = Instant::now();
+
+    let templates = 100usize;
+    let lines_per_acl = 5_000usize;
+    let total_bindings = 50_000usize;
+    let mut store = AclStore::new();
+    let mut unique_templates = Vec::with_capacity(templates);
+    for t in 0..templates {
+        let mut lines = Vec::with_capacity(lines_per_acl);
+        for i in 0..lines_per_acl {
+            let src = IrIpv4Prefix::new(
+                Ipv4Addr::new(
+                    10,
+                    u8::try_from(t % 250).unwrap_or(0),
+                    u8::try_from((i / 250) % 250).unwrap_or(0),
+                    u8::try_from(i % 250).unwrap_or(0),
+                ),
+                32,
+            )
+            .map_err(|e| e.to_string())?;
+            lines.push(AclLine {
+                name: None,
+                sequence: Some(u32::try_from((i + 1) * 10).unwrap_or(10)),
+                action: if i % 5 == 0 {
+                    AclAction::Deny
+                } else {
+                    AclAction::Permit
+                },
+                protocol: IpProtocol::Tcp,
+                src_prefix: Some(src),
+                dst_prefix: None,
+                src_ports: Vec::new(),
+                dst_ports: vec![IrPortRange::single(443)],
+                tcp_flags: None,
+                icmp_type: None,
+                icmp_code: None,
+                log: false,
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
+            });
+        }
+        unique_templates.push(IpAccessList {
+            name: format!("ENT_TMPL_{t:03}"),
+            lines,
+        });
+    }
+
+    let intern_start = Instant::now();
+    let mut bindings = Vec::with_capacity(total_bindings);
+    for b in 0..total_bindings {
+        let tmpl = &unique_templates[b % templates];
+        bindings.push(store.intern_ipv4(tmpl));
+    }
+    stages.insert(
+        "acl_intern_250m_lines".to_owned(),
+        round4(intern_start.elapsed().as_secs_f64()),
+    );
+    counts.insert(
+        "deployed_acl_lines".to_owned(),
+        (total_bindings * lines_per_acl).into(),
+    );
+    counts.insert("unique_acls".to_owned(), store.unique_count().into());
+    counts.insert(
+        "interned_acl_bytes".to_owned(),
+        store.total_interned_bytes().into(),
+    );
+    drop(bindings);
+
+    let mut cfg = NeutralConfig::default();
+    let mut src_og = NetworkObjectGroup {
+        name: "SRC_1K".to_owned(),
+        prefixes: Vec::with_capacity(1_000),
+        nested_groups: Vec::new(),
+    };
+    let mut dst_og = NetworkObjectGroup {
+        name: "DST_1K".to_owned(),
+        prefixes: Vec::with_capacity(1_000),
+        nested_groups: Vec::new(),
+    };
+    for i in 0..1_000u32 {
+        src_og.prefixes.push(
+            IrIpv4Prefix::new(Ipv4Addr::from_bits(0x0A01_0000 + (i << 8)), 24)
+                .map_err(|e| e.to_string())?,
+        );
+        dst_og.prefixes.push(
+            IrIpv4Prefix::new(Ipv4Addr::from_bits(0xAC10_0000 + (i << 8)), 24)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    let mut service_group = ServiceObjectGroup {
+        name: "SVC_100".to_owned(),
+        entries: Vec::with_capacity(100),
+        nested_groups: Vec::new(),
+    };
+    for p in 0..100u16 {
+        service_group.entries.push(ServiceObjectEntry {
+            protocol: IpProtocol::Tcp,
+            src_ports: Vec::new(),
+            dst_ports: vec![IrPortRange::single(8000 + p)],
+            icmp_type: None,
+            icmp_code: None,
+        });
+    }
+    cfg.network_object_groups
+        .insert(src_og.name.clone(), src_og);
+    cfg.network_object_groups
+        .insert(dst_og.name.clone(), dst_og);
+    cfg.service_object_groups
+        .insert(service_group.name.clone(), service_group);
+
+    let og_acl = IpAccessList {
+        name: "OG_100M".to_owned(),
+        lines: vec![AclLine {
+            name: None,
+            sequence: Some(10),
+            action: AclAction::Permit,
+            protocol: IpProtocol::Any,
+            src_prefix: None,
+            dst_prefix: None,
+            src_ports: Vec::new(),
+            dst_ports: Vec::new(),
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            log: false,
+            src_object_group: Some("SRC_1K".to_owned()),
+            dst_object_group: Some("DST_1K".to_owned()),
+            service_object_group: Some("SVC_100".to_owned()),
+        }],
+    };
+    let og_start = Instant::now();
+    let mut fdd = FddArena::new();
+    let compiled = fdd.compile_ipv4_acl_with_config(&cfg, &og_acl);
+    stages.insert(
+        "og_100m_fdd_compile".to_owned(),
+        round4(og_start.elapsed().as_secs_f64()),
+    );
+    counts.insert(
+        "og_100m_permit_non_empty".to_owned(),
+        (!compiled.permit.is_false()).into(),
+    );
+
+    Ok((round4(t0.elapsed().as_secs_f64()), stages, counts))
+}
+
 fn main() -> ExitCode {
     let mut dir = PathBuf::from("/tmp/diverse_scale_500");
     let mut iterations: usize = 1;
     let mut heavy = false;
+    let mut bmp_scale = false;
+    let mut acl_scale = false;
+    let mut bmp_peers: usize = 50;
+    let mut bmp_prefixes: usize = 200_000;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -544,13 +776,33 @@ fn main() -> ExitCode {
                 }
             }
             "--heavy" => heavy = true,
+            "--bmp-scale" => bmp_scale = true,
+            "--acl-scale" => acl_scale = true,
+            "--bmp-peers" => {
+                if let Some(val) = args.next()
+                    && let Ok(n) = val.parse::<usize>()
+                {
+                    bmp_peers = n.max(1);
+                }
+            }
+            "--bmp-prefixes" => {
+                if let Some(val) = args.next()
+                    && let Ok(n) = val.parse::<usize>()
+                {
+                    bmp_prefixes = n.max(1);
+                }
+            }
             other => dir = PathBuf::from(other),
         }
     }
 
     let mut runs = Vec::with_capacity(iterations);
     for _ in 0..iterations {
-        let res = if heavy {
+        let res = if bmp_scale {
+            run_bmp_scale_once(bmp_peers, bmp_prefixes)
+        } else if acl_scale {
+            run_acl_scale_once()
+        } else if heavy {
             run_heavy_once(&dir)
         } else {
             run_scale_once(&dir)
