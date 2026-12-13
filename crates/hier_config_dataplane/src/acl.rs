@@ -6,12 +6,14 @@
 //! - Shadowed / unreachable line detection via [`filter_line_reachability`] and
 //!   [`ipv6_filter_line_reachability`]
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_ir::{
-    AclAction, AclLine, IpAccessList, IpProtocol, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
-    PortRange as IrPortRange, TcpFlags as IrTcpFlags,
+    AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix as IrIpv4Prefix, Ipv6AccessList,
+    Ipv6AclLine, NeutralConfig, PortRange as IrPortRange, ServiceObjectEntry,
+    TcpFlags as IrTcpFlags,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::bdd::{BddArena, BddId, BddLimitError};
@@ -83,15 +85,28 @@ pub fn test_filter(acl: &IpAccessList, flow: Flow) -> FilterResult {
     }
 }
 
-/// Evaluates a concrete IPv4 [`Flow`] against an [`IpAccessList`], expanding any
-/// network or service object-group references against `config`.
+/// Evaluates a concrete IPv4 [`Flow`] against an [`IpAccessList`], resolving any
+/// network or service object-group references against `config` directly without
+/// Cartesian expansion.
 pub fn test_filter_with_config(
     config: &NeutralConfig,
     acl: &IpAccessList,
     flow: Flow,
 ) -> FilterResult {
-    let expanded = expand_object_groups_cow(config, acl);
-    test_filter(&expanded, flow)
+    for (idx, line) in acl.lines.iter().enumerate() {
+        if ipv4_line_matches_with_config(config, line, flow) {
+            return FilterResult {
+                action: line.action,
+                matched_line: Some(idx),
+                matched_line_name: line.name.clone(),
+            };
+        }
+    }
+    FilterResult {
+        action: AclAction::Deny,
+        matched_line: None,
+        matched_line_name: None,
+    }
 }
 
 /// Evaluates a concrete IPv6 [`Flow`] against an [`Ipv6AccessList`].
@@ -153,8 +168,9 @@ pub fn compile_acl_to_bdds(
     })
 }
 
-/// Compiles an IPv4 [`IpAccessList`] into header-space BDDs after expanding any
-/// network or service object-group references against `config`.
+/// Compiles an IPv4 [`IpAccessList`] into header-space BDDs, resolving any
+/// network or service object-group references against `config` directly via
+/// memoized per-group BDDs (`O(|S| + |D| + |P|)`) without Cartesian expansion.
 ///
 /// # Errors
 /// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
@@ -163,8 +179,43 @@ pub fn compile_acl_to_bdds_with_config(
     config: &NeutralConfig,
     acl: &IpAccessList,
 ) -> Result<CompiledAcl, BddLimitError> {
-    let expanded = expand_object_groups_cow(config, acl);
-    compile_acl_to_bdds(arena, &expanded)
+    let family_bdd = HeaderSpace::encode_ipv4_only(arena)?;
+    let mut net_og_cache: FxHashMap<(&str, bool), BddId> = FxHashMap::default();
+    let mut svc_og_cache: FxHashMap<&str, BddId> = FxHashMap::default();
+    let mut line_bdds = Vec::with_capacity(acl.lines.len());
+    let mut effective_line_bdds = Vec::with_capacity(acl.lines.len());
+    let mut matched = BddId::FALSE;
+    let mut permit_bdd = BddId::FALSE;
+    let mut deny_bdd = BddId::FALSE;
+
+    for line in &acl.lines {
+        let line_bdd = encode_ipv4_line_with_config(
+            arena,
+            config,
+            line,
+            family_bdd,
+            &mut net_og_cache,
+            &mut svc_og_cache,
+        )?;
+        let effective = arena.diff(line_bdd, matched)?;
+        match line.action {
+            AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
+            AclAction::Deny => deny_bdd = arena.or(deny_bdd, effective)?,
+        }
+        matched = arena.or(matched, line_bdd)?;
+        line_bdds.push(line_bdd);
+        effective_line_bdds.push(effective);
+    }
+
+    let implicit_deny = arena.diff(family_bdd, matched)?;
+    deny_bdd = arena.or(deny_bdd, implicit_deny)?;
+
+    Ok(CompiledAcl {
+        permit_bdd,
+        deny_bdd,
+        line_bdds,
+        effective_line_bdds,
+    })
 }
 
 /// Compiles an IPv6 [`Ipv6AccessList`] into header-space BDDs in a single top-down pass.
@@ -472,4 +523,285 @@ fn encode_common_l4(
         acc = arena.and(acc, bdd)?;
     }
     Ok(acc)
+}
+
+fn ipv4_line_matches_with_config(config: &NeutralConfig, line: &AclLine, flow: Flow) -> bool {
+    if line.src_object_group.is_none()
+        && line.dst_object_group.is_none()
+        && line.service_object_group.is_none()
+    {
+        return ipv4_line_matches(line, flow);
+    }
+    let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
+        return false;
+    };
+    if let Some(ref group_name) = line.src_object_group {
+        let mut visited = FxHashSet::default();
+        if !network_og_contains(config, group_name, src_ip, &mut visited) {
+            return false;
+        }
+    } else if let Some(src_prefix) = line.src_prefix
+        && !src_prefix.contains(src_ip)
+    {
+        return false;
+    }
+
+    if let Some(ref group_name) = line.dst_object_group {
+        let mut visited = FxHashSet::default();
+        if !network_og_contains(config, group_name, dst_ip, &mut visited) {
+            return false;
+        }
+    } else if let Some(dst_prefix) = line.dst_prefix
+        && !dst_prefix.contains(dst_ip)
+    {
+        return false;
+    }
+
+    if let Some(flags) = line.tcp_flags
+        && !flags.matches(flow.tcp_flags.bits())
+    {
+        return false;
+    }
+
+    if let Some(ref group_name) = line.service_object_group {
+        let mut visited = FxHashSet::default();
+        return service_og_matches(config, group_name, flow, &mut visited);
+    }
+
+    common_l4_matches(
+        line.protocol,
+        &line.src_ports,
+        &line.dst_ports,
+        None,
+        line.icmp_type,
+        line.icmp_code,
+        flow,
+    )
+}
+
+fn network_og_contains<'a>(
+    config: &'a NeutralConfig,
+    name: &'a str,
+    ip: Ipv4Addr,
+    visited: &mut FxHashSet<&'a str>,
+) -> bool {
+    if !visited.insert(name) {
+        return false;
+    }
+    let Some(group) = config.network_object_groups.get(name) else {
+        return false;
+    };
+    if group.prefixes.iter().any(|p| p.contains(ip)) {
+        return true;
+    }
+    group
+        .nested_groups
+        .iter()
+        .any(|nested| network_og_contains(config, nested, ip, visited))
+}
+
+fn service_og_matches<'a>(
+    config: &'a NeutralConfig,
+    name: &'a str,
+    flow: Flow,
+    visited: &mut FxHashSet<&'a str>,
+) -> bool {
+    if !visited.insert(name) {
+        return false;
+    }
+    let Some(group) = config.service_object_groups.get(name) else {
+        return false;
+    };
+    if group.entries.iter().any(|entry| {
+        common_l4_matches(
+            entry.protocol,
+            &entry.src_ports,
+            &entry.dst_ports,
+            None,
+            entry.icmp_type,
+            entry.icmp_code,
+            flow,
+        )
+    }) {
+        return true;
+    }
+    group
+        .nested_groups
+        .iter()
+        .any(|nested| service_og_matches(config, nested, flow, visited))
+}
+
+fn encode_ipv4_line_with_config<'a>(
+    arena: &mut BddArena,
+    config: &'a NeutralConfig,
+    line: &'a AclLine,
+    family_bdd: BddId,
+    net_og_cache: &mut FxHashMap<(&'a str, bool), BddId>,
+    svc_og_cache: &mut FxHashMap<&'a str, BddId>,
+) -> Result<BddId, BddLimitError> {
+    if line.src_object_group.is_none()
+        && line.dst_object_group.is_none()
+        && line.service_object_group.is_none()
+    {
+        return encode_ipv4_line(arena, line);
+    }
+
+    let mut acc = family_bdd;
+
+    if let Some(group_name) = line.src_object_group.as_deref() {
+        let src_bdd = compile_network_og_bdd(arena, config, group_name, true, net_og_cache)?;
+        acc = arena.and(acc, src_bdd)?;
+    } else if let Some(src) = line.src_prefix {
+        let Ok(hs) = HsIpv4Prefix::new(src.addr(), src.prefix_len()) else {
+            return Ok(BddId::FALSE);
+        };
+        let bdd = HeaderSpace::encode_src_ipv4_prefix(arena, hs)?;
+        acc = arena.and(acc, bdd)?;
+    }
+    if acc.is_false() {
+        return Ok(BddId::FALSE);
+    }
+
+    if let Some(group_name) = line.dst_object_group.as_deref() {
+        let dst_bdd = compile_network_og_bdd(arena, config, group_name, false, net_og_cache)?;
+        acc = arena.and(acc, dst_bdd)?;
+    } else if let Some(dst) = line.dst_prefix {
+        let Ok(hs) = HsIpv4Prefix::new(dst.addr(), dst.prefix_len()) else {
+            return Ok(BddId::FALSE);
+        };
+        let bdd = HeaderSpace::encode_dst_ipv4_prefix(arena, hs)?;
+        acc = arena.and(acc, bdd)?;
+    }
+    if acc.is_false() {
+        return Ok(BddId::FALSE);
+    }
+
+    if let Some(group_name) = line.service_object_group.as_deref() {
+        let service_bdd = compile_service_og_bdd(arena, config, group_name, svc_og_cache)?;
+        acc = arena.and(acc, service_bdd)?;
+        if let Some(flags) = line.tcp_flags {
+            let flags_bdd =
+                HeaderSpace::encode_tcp_flags(arena, TcpFlagsMatch::new(flags.mask, flags.value))?;
+            acc = arena.and(acc, flags_bdd)?;
+        }
+        return Ok(acc);
+    }
+
+    encode_common_l4(
+        arena,
+        acc,
+        line.protocol,
+        &line.src_ports,
+        &line.dst_ports,
+        line.tcp_flags,
+        line.icmp_type,
+        line.icmp_code,
+    )
+}
+
+fn compile_network_og_bdd<'a>(
+    arena: &mut BddArena,
+    config: &'a NeutralConfig,
+    name: &'a str,
+    is_src: bool,
+    cache: &mut FxHashMap<(&'a str, bool), BddId>,
+) -> Result<BddId, BddLimitError> {
+    if let Some(&cached) = cache.get(&(name, is_src)) {
+        return Ok(cached);
+    }
+    let mut visited = FxHashSet::default();
+    let mut prefixes = Vec::new();
+    collect_network_og_prefixes_bdd(config, name, &mut visited, &mut prefixes);
+    let mut prefix_bdds = Vec::with_capacity(prefixes.len());
+    for prefix in prefixes {
+        if let Ok(hs) = HsIpv4Prefix::new(prefix.addr(), prefix.prefix_len()) {
+            let bdd = if is_src {
+                HeaderSpace::encode_src_ipv4_prefix(arena, hs)?
+            } else {
+                HeaderSpace::encode_dst_ipv4_prefix(arena, hs)?
+            };
+            prefix_bdds.push(bdd);
+        }
+    }
+    let id = or_many_bdds(arena, &prefix_bdds)?;
+    cache.insert((name, is_src), id);
+    Ok(id)
+}
+
+fn compile_service_og_bdd<'a>(
+    arena: &mut BddArena,
+    config: &'a NeutralConfig,
+    name: &'a str,
+    cache: &mut FxHashMap<&'a str, BddId>,
+) -> Result<BddId, BddLimitError> {
+    if let Some(&cached) = cache.get(name) {
+        return Ok(cached);
+    }
+    let mut visited = FxHashSet::default();
+    let mut entries = Vec::new();
+    collect_service_og_entries_bdd(config, name, &mut visited, &mut entries);
+    let mut entry_bdds = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let bdd = encode_common_l4(
+            arena,
+            BddId::TRUE,
+            entry.protocol,
+            &entry.src_ports,
+            &entry.dst_ports,
+            None,
+            entry.icmp_type,
+            entry.icmp_code,
+        )?;
+        entry_bdds.push(bdd);
+    }
+    let id = or_many_bdds(arena, &entry_bdds)?;
+    cache.insert(name, id);
+    Ok(id)
+}
+
+fn or_many_bdds(arena: &mut BddArena, ids: &[BddId]) -> Result<BddId, BddLimitError> {
+    match ids.len() {
+        0 => Ok(BddId::FALSE),
+        1 => Ok(ids[0]),
+        _ => {
+            let mid = ids.len() / 2;
+            let left = or_many_bdds(arena, &ids[..mid])?;
+            let right = or_many_bdds(arena, &ids[mid..])?;
+            arena.or(left, right)
+        }
+    }
+}
+
+fn collect_network_og_prefixes_bdd<'a>(
+    config: &'a NeutralConfig,
+    name: &'a str,
+    visited: &mut FxHashSet<&'a str>,
+    out: &mut Vec<IrIpv4Prefix>,
+) {
+    if !visited.insert(name) {
+        return;
+    }
+    if let Some(group) = config.network_object_groups.get(name) {
+        out.extend_from_slice(&group.prefixes);
+        for nested in &group.nested_groups {
+            collect_network_og_prefixes_bdd(config, nested, visited, out);
+        }
+    }
+}
+
+fn collect_service_og_entries_bdd<'a>(
+    config: &'a NeutralConfig,
+    name: &'a str,
+    visited: &mut FxHashSet<&'a str>,
+    out: &mut Vec<&'a ServiceObjectEntry>,
+) {
+    if !visited.insert(name) {
+        return;
+    }
+    if let Some(group) = config.service_object_groups.get(name) {
+        out.extend(group.entries.iter());
+        for nested in &group.nested_groups {
+            collect_service_og_entries_bdd(config, nested, visited, out);
+        }
+    }
 }
