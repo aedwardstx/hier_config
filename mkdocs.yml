@@ -75,6 +75,7 @@ nav:
       - Performance Roadmap: dev/performance-roadmap.md
   - Architecture Ideation:
       - Overview: ideation/index.md
+      - Priority 1 Implementation Roadmap: ideation/priority-one-roadmap.md
       - Dev Loop, Secrets, Facts & GitOps: ideation/dev-loop-facts-secrets-and-gitops.md
       - Trust, Fidelity & Oracles: ideation/fidelity-and-oracles.md
       - Scaling to 1,000,000 Devices: ideation/million-device-scale.md

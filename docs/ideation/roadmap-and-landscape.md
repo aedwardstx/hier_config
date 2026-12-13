@@ -2,6 +2,8 @@
 
 Introducing formal network verification into an enterprise succeeds when **trust is earned incrementally**—starting in read-only advisory mode backed by live operational oracles before gating changes or enabling agent autonomy.
 
+For the concrete initial engineering execution plan (crate targets, acceptance criteria, and explicit Phase 2+ deferrals for `hier_config.experimental` v4), see the [Priority 1 Implementation Roadmap](priority-one-roadmap.md).
+
 ---
 
 ## 1. Five-Phase Gated Adoption Roadmap
