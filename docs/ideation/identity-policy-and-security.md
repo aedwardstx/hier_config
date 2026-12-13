@@ -14,12 +14,33 @@ Extend `HeaderSpace` in `hier_config_dataplane` with an extensible set of **symb
 | **User / Directory Identity** | `role=dba`, `role=contractor`, `group=pci-admins` | Palo Alto User-ID, FortiGate FSSO, Identity Provider |
 | **Device Role & Posture** | `compliant=true`, `managed=false`, `os=linux` | NAC (ISE / ClearPass / PacketFence), MDM |
 | **NAC Auth Outcome** | `auth_ok`, `mab_fallback`, `critical_auth_vlan`, `guest_vlan` | Switch 802.1X / MAB / Critical-Auth policy |
+| **Workload / Micro-Seg Labels** | `app=checkout`, `tier=db`, `env=pci-prod`, `k8s_ns=payments` | Host Agents, Hypervisor DFW, Cilium / K8s, Cloud Tags |
 
 Because these are standard boolean variables inside the same `BddArena` (or Atomic Predicate space), every existing operation—forward reachability, reverse reachability, differential reachability, and set subtraction—automatically becomes **identity-aware**.
 
+### Rich Host Endpoint & Switchport NAC Modeling
+
+Move beyond passive IP-only `hosts/*.json` stubs to first-class **`EndpointProfile` + `SwitchportNacPolicy`** models:
+
+- **Host Network & Supplicant Profile:** Models multi-NIC hosts (wired `802.1X` + Wi-Fi + VPN split-tunnel), local host firewall (`nftables`/`iptables`/Windows Filtering Platform), listening sockets, and supplicant credentials (`EAP-TLS` machine cert vs. `MAB` MAC-only IoT device).
+- **Switchport NAC State Machine:** Models Cisco IOS-XE IBNS 2.0 / Aruba ClearPass / Juniper 802.1X port policies—including initial pre-auth ACLs, RADIUS CoA (Change of Authorization) dynamic VLAN assignment, downloadable ACLs (`dACL`), SGT assignment, voice-VLAN bypass, and dead-server `critical-auth` / `inaccessible-authentication-bypass` behavior.
+
 ---
 
-## 2. Effective Policy Composition & Layer Disagreement Detection
+## 2. Micro-Segmentation Policy Modeling (Intra-Subnet, Hypervisor & Host)
+
+Traditional router/firewall models are **blind to east-west intra-subnet traffic**: if `host-a` (`10.20.1.11/24`) and `host-b` (`10.20.1.12/24`) sit in the same VLAN/VNI, packets switch at Layer 2 without ever touching the default gateway's L3 ACL or perimeter firewall. First-class micro-segmentation modeling closes this gap across all four enforcement planes:
+
+1. **Access-Layer L2/SGT Isolation:** Private VLANs (`promiscuous` / `isolated` / `community`), port-isolation, 802.1X per-port `dACL`s, and inline Cisco TrustSec / VXLAN Group-Based Policy (`GBP`) SGT enforcement Matrices (`SGACL`).
+2. **Hypervisor Distributed Firewalls (DFW):** VMware NSX / Nutanix Flow vNIC-level stateful rules evaluated on every packet entering or leaving a VM's virtual port—even between two VMs on the same ESXi host and same L2 subnet.
+3. **Host & Container Micro-Segmentation Agents:** Illumio / Guardicore / Linux `nftables` / Cilium eBPF / Kubernetes `NetworkPolicy` label-selector policies (`allow from app=api, env=prod to app=postgres port 5432`).
+4. **Ring-Fencing & Enforcement-Mode Simulation (`Visibility` → `Enforce`):**
+   - Model rules in `visibility_only` (log/alert) vs. `enforced` (drop) modes.
+   - Before flipping a ring-fenced application cohort from `visibility_only` to `enforced`, intersect proposed micro-segmentation label rules against observed flow telemetry (`FlowSet`) and `NetworkAuditSuite` critical paths to prove zero broken application dependencies.
+
+---
+
+## 3. Effective Policy Composition & Layer Disagreement Detection
 
 A packet from an endpoint to an application rarely crosses just one policy point; it traverses a **policy stack**:
 
@@ -39,7 +60,7 @@ EffectivePolicy(flow, identity) =
 
 ---
 
-## 3. Exact Multi-Hop Lateral-Movement & Blast-Radius Graphs
+## 4. Exact Multi-Hop Lateral-Movement & Blast-Radius Graphs
 
 Real attackers pivot across multiple hops (compromising a jump host, management server, or dual-homed appliance before reaching crown-jewel assets):
 
@@ -49,7 +70,7 @@ Real attackers pivot across multiple hops (compromising a jump host, management 
 
 ---
 
-## 4. NAC Failure-Mode Modeling
+## 5. NAC Failure-Mode Modeling
 
 Network Access Control behaves very differently during infrastructure outages than during steady state:
 
@@ -58,17 +79,28 @@ Network Access Control behaves very differently during infrastructure outages th
 
 ---
 
-## 5. Adversarial & Byzantine Routing Modeling
+## 6. Accidental Route Advertisement, Adversarial Routing & Control-Plane Security Assertions
 
-Beyond accidental misconfiguration, model deliberate control-plane attacks inside the same snapshot DAG:
+Most routing incidents stem from **accidental route advertisements** (fat-fingered redistribution or missing exportroute-maps) rather than malice, while deliberate attacks exploit the exact same missing guards. Model both accidental and adversarial control-plane scenarios alongside first-class **Control-Plane Security Assertions**:
 
-1. **More-Specific Prefix Hijacks + RPKI ROV:** Inject a rogue `/24` covering a legitimate `/22` at an external peer and verify whether **RPKI Route Origin Validation (ROV)** (`Invalid` → drop) and max-length prefix filters protect every edge router.
-2. **Route Leaks:** Simulate a dual-homed branch or customer AS re-advertising routes learned from Provider A to Provider B, verifying valley-free export filters and AS-path prefix-limit guards.
-3. **Compromised Edge / Branch Router Injection:** Model a single compromised branch or remote-site router originating rogue OSPF LSAs, BGP prefixes, or default routes (`0.0.0.0/0`), proving that hub/aggregation inbound prefix filters and VRF isolation contain the blast radius to that site alone.
+1. **Resilience to Accidental Route Advertisement ("Fat-Finger" Simulation):**
+   - Automatically test *what-if* fault injections on every edge, branch, and partner router:
+     - Accidental `redistribute connected` / `redistribute static` / `network 0.0.0.0/0` without a route-map.
+     - Accidental advertisement of internal RFC 1918 / `/32` host routes to external eBGP peers, or re-advertising Provider A's full table to Provider B (transit leak).
+     - Advertising a more-specific `/24` from a branch router that hijacks traffic away from a data-center `/16` summary.
+   - Assert that **aggregation/core inbound prefix-lists, `max-prefix` session caps, AS-path filters, community scrubbers, and RPKI ROV** quarantine the mistake locally without blackholing the rest of the enterprise.
+2. **Adversarial Prefix Hijacks & Route Leaks:**
+   - **More-Specific Prefix Hijacks + RPKI ROV:** Inject a rogue `/24` covering a legitimate `/22` at an external peer and verify whether **RPKI Route Origin Validation (ROV)** (`Invalid` → drop) and max-length prefix filters protect every edge router.
+   - **Compromised Edge / Branch Router Injection:** Model a single compromised branch router originating rogue OSPF LSAs, BGP prefixes, or default routes (`0.0.0.0/0`), proving that hub inbound filters and VRF isolation contain the blast radius to that site alone.
+3. **Declarative Control-Plane Security & Behavior Assertions:**
+   - **Session Hardening:** Assert that every external/internal BGP, OSPF, IS-IS, LDP, and FHRP session enforces cryptographic authentication (`TCP-AO` / `MD5` verified via `$HC_HMAC$` equality tokens), Generalized TTL Security Mechanism (`ttl-security hops`), and explicit `maximum-prefix` limits.
+   - **Bogon, Martian & Anti-Spoofing Guards:** Assert inbound bogon/martian prefix rejection on all external peers and uRPF (`ip verify unicast source reachable-via`) where appropriate.
+   - **Control Plane Policing (CoPP) & Management Plane Isolation:** Verify that every router/switch applies a CoPP policy rate-limiting punt traffic (BGP/OSPF/ARP/TTL-expired/ICMP) and binds SSH/NETCONF/gNMI/SNMP strictly to management VRFs and authorized Bastion source ACLs.
+   - **Deterministic Routing Behavior Invariants:** Assert route-symmetry where required by stateful firewalls, absence of `ebgp-multihop` without explicit next-hop filtering, iBGP full-mesh / route-reflector cluster completeness, and zero undefined/unused route-maps or prefix-lists.
 
 ---
 
-## 6. Continuous Proof-Based Compliance & Attestations
+## 7. Continuous Proof-Based Compliance & Attestations
 
 Manual compliance audits rely on point-in-time screenshots and hand-sampled firewall rules:
 
@@ -78,7 +110,7 @@ Manual compliance audits rely on point-in-time screenshots and hand-sampled fire
 
 ---
 
-## 7. Additional Enhancements in the Same Spirit
+## 8. Additional Enhancements in the Same Spirit
 
 - **Attack-Surface Cardinality Trend Tracking:** Track the exact BDD cardinality of `excess_reachability` (see [Excess Reachability & Policy Synthesis](excess-reachability-and-policy-synthesis.md)) across every commit so security teams get a quantitative *"attack surface delta"* on every PR.
 - **Cross-Layer Shadowed Policy Detection:** Generalize single-ACL `filterLineReachability` across the entire multi-hop path to identify firewall rules that are globally unreachable because an upstream router or NGFW already blocks every packet matching them.

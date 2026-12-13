@@ -45,7 +45,51 @@ Verifying only the *initial* state $S_0$ and the *final* state $S_n$ is insuffic
 
 ---
 
-## 4. Agent Enforcement Architecture: MCP, Skills & Hooks
+## 4. Live Operational State for In-Maintenance Awareness
+
+Static configurations often claim a site is dual-homed (`min_cut == 2`) when, in reality, the backup link is currently degraded, taking CRC errors, or flapping. Maintenance execution must fuse **current operational state** into the baseline snapshot before—and between—every MOP step:
+
+| Operational Signal | Pre-Step & Inter-Step Gate Behavior |
+|---|---|
+| **Interface Admin / Oper State** | Override `enabled` in `NetworkSnapshot` with live oper-status; if a peer uplink is actually `down/down` or `err-disabled`, `min_cut` is already `1` → **abort draining the primary**. |
+| **Live Packet Loss & Error Rates** | Annotate links with 5-minute loss %, FCS/CRC rate, and output queue drops; treat any link exceeding loss/error thresholds (e.g. `loss > 0.1%`) as degraded/unavailable for carrying failover load. |
+| **Recent Stability & Flap History** | Ingest `last_flapped`, 24-hour link/BGP/OSPF flap counts, and device uptime. Refuse to shift production traffic onto a backup path whose BGP session or carrier circuit flapped within the stability cool-down window (e.g. `< 60 minutes`). |
+| **Active QoS / Bandwidth Headroom** | Verify via live utilization telemetry + [QoS Contention Modeling](resilience-and-recovery-timing.md) that the surviving path can absorb `100%` of current live traffic without clipping critical queues. |
+
+---
+
+## 5. NOS Upgrade & Traffic-Drain Process Modeling
+
+Device OS upgrades and hardware replacements are multi-step state machines—not single config diffs. Model the full **Drain → Upgrade/Reload → Verify → Undrain** lifecycle explicitly:
+
+1. **Graceful Traffic Drain Verification (`Step 1`):**
+   - Model vendor drain primitives (`system-mode maintenance` on EOS/NX-OS, OSPF `max-metric router-lsa`, IS-IS `set-overload-bit`, BGP `graceful-shutdown` community `65535:0` + local-pref `0`).
+   - Prove via `differential_reachability` and QoS contention that draining `switch-a` shifts **100% of transit flows cleanly** onto `switch-b` with zero blackholes and sufficient bandwidth headroom *before* rebooting `switch-a`.
+2. **Reboot / ISSU Outage Window Simulation (`Step 2`):**
+   - Model the device completely removed from L1/L2/L3 (cold reload) or control-plane frozen with forwarding plane active (ISSU / Non-Stop Forwarding), including **MLAG / vPC orphan-port impact** and **STP topology change** behavior.
+3. **Post-Upgrade Parity & Convergence Gate (`Step 3`):**
+   - Before undraining `switch-a` (and **before moving on to upgrade `switch-b`**!), diff `switch-a`'s post-upgrade config, LLDP neighbors, MLAG state, and RIB route counts against its pre-upgrade baseline—catching silent NOS syntax deprecations or behavior changes introduced by the new OS version.
+4. **Undrain & Symmetry Restoration (`Step 4`):**
+   - Verify clean ECMP restoration and zero BGP wedgies once maintenance mode is removed.
+
+---
+
+## 6. Agent-Assisted Maintenance Window Authoring & Mandatory Step Gating
+
+When engineers use AI assistants to draft Maintenance Operation Plans (MOPs), change tickets, or Ansible/Nornir playbooks, enforce a strict **"Every Step Through the Twin" Contract** via `AGENTS.md` instructions, reusable agent skills, and `hier-config-mcp`:
+
+1. **Mandatory Agent Authoring Protocol (Skill / Rule Contract):**
+   - Any skill that generates a MOP or change plan (`create-mop`, `plan-upgrade`, `deliver-network-change`) **must**:
+     1. Pull the latest redacted fact bundle (`configs` + `LLDP` + `interface_state` + recent stability events).
+     2. Represent the proposed procedure as an ordered list of atomic steps $[S_1, S_2, \dots, S_k]$ AND explicit rollback steps $[R_k, \dots, R_1]$.
+     3. Execute `simulate_mop_sequence([S_0, S_1, ..., S_k])` in `hier-config-mcp`, verifying **every intermediate state** AND **every rollback transition** against `NetworkAuditSuite`, loop freedom, Recovery SLOs, and QoS headroom.
+     4. Attach the machine-generated per-step blast-radius table, redundancy-burn timeline, expected CLI post-check assertions, and cryptographic Verification Receipt ID directly to the MOP artifact.
+2. **Hard Refusal on Unverified Steps:**
+   - The MCP server and CI linter reject any MOP markdown/YAML document containing CLI/API change blocks that lack a corresponding verified step hash—preventing an LLM from "helpfully" inserting an untested manual command at the last minute.
+
+---
+
+## 7. Agent Enforcement Architecture: MCP, Skills & Hooks
 
 AI coding and NetDevOps agents excel at drafting configs, decomposing tickets, and explaining diffs—but **an LLM must never be trusted to assert network facts** (such as *"this ACL won't block traffic"* or *"BGP will still converge"*).
 
@@ -69,7 +113,7 @@ AI coding and NetDevOps agents excel at drafting configs, decomposing tickets, a
 
 ---
 
-## 5. Network Bisect Over the Snapshot DAG
+## 8. Network Bisect Over the Snapshot DAG
 
 Borrowing `git bisect` for network operations:
 
@@ -77,7 +121,7 @@ Borrowing `git bisect` for network operations:
 
 ---
 
-## 6. Additional Enhancements in the Same Spirit
+## 9. Additional Enhancements in the Same Spirit
 
 - **Canary Cohort Selection:** Before rolling a fleet-wide template change across hundreds of sites, rank candidate canary sites by **(lowest blast radius × highest structural representativeness)** using site symmetry clustering so the first canary maximizes signal while minimizing customer risk.
 - **Automated Post-Incident Drift Backporting:** When on-call engineers apply emergency CLI fixes during an incident, diff the post-incident `production` backup against `intended/composite`, verify the emergency fix's reachability impact, and synthesize a clean IaC pull request to reconcile drift without regressing production.
