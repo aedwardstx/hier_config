@@ -33,6 +33,7 @@ use hier_config_ir::schema::{
     StructureKind, StructureRef, SwitchportMode,
 };
 use hier_config_ir::secret::SecretValue;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -50,68 +51,17 @@ impl PlatformCodec for AristaEosCodec {
     }
 
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
-        let mut out = Tree::new(tree.driver.clone());
+        self.canonicalize_owned_tree(tree.clone())
+    }
+
+    fn canonicalize_owned_tree(&self, mut tree: Tree) -> Result<Tree, LowerError> {
         let root_children: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
 
         for child_id in root_children {
-            let Some(node) = tree.get(child_id) else {
-                continue;
-            };
-            let text = node.text.trim();
-            if text.is_empty() {
-                continue;
-            }
-
-            if let Some(rest) = text.strip_prefix("interface ") {
-                let canonical_name = canonicalize_eos_interface_name(rest.trim());
-                let header = format!("interface {canonical_name}");
-                let new_parent = out.add_child(out.root, &header, false, false)?;
-                canonicalize_interface_children(tree, child_id, &mut out, new_parent)?;
-                continue;
-            }
-
-            if text.starts_with("ip access-list ") || text.starts_with("ipv6 access-list ") {
-                let new_parent = out.add_child(out.root, text, false, false)?;
-                canonicalize_acl_children(
-                    tree,
-                    child_id,
-                    &mut out,
-                    new_parent,
-                    text.starts_with("ipv6 "),
-                )?;
-                continue;
-            }
-
-            if text.starts_with("ip route ") || text.starts_with("ipv6 route ") {
-                let canonical_line = canonicalize_static_route_line(text);
-                let new_parent = out.add_child(out.root, &canonical_line, false, false)?;
-                copy_children_verbatim(tree, child_id, &mut out, new_parent)?;
-                continue;
-            }
-
-            if text.starts_with("router ospf ") {
-                let new_parent = out.add_child(out.root, text, false, false)?;
-                canonicalize_ospf_children(tree, child_id, &mut out, new_parent)?;
-                continue;
-            }
-
-            if text.starts_with("router isis ") {
-                let new_parent = out.add_child(out.root, text, false, false)?;
-                canonicalize_isis_children(tree, child_id, &mut out, new_parent)?;
-                continue;
-            }
-
-            if text.starts_with("router bgp ") {
-                let new_parent = out.add_child(out.root, text, false, false)?;
-                canonicalize_bgp_children(tree, child_id, &mut out, new_parent)?;
-                continue;
-            }
-
-            let new_parent = out.add_child(out.root, text, false, false)?;
-            copy_children_verbatim(tree, child_id, &mut out, new_parent)?;
+            canonicalize_eos_root_node_in_place(&mut tree, child_id);
         }
 
-        Ok(out)
+        Ok(tree)
     }
 
     fn lower(
@@ -123,12 +73,8 @@ impl PlatformCodec for AristaEosCodec {
         let mut ip_routing_vrf_nodes: Vec<(NodeId, String)> = Vec::new();
         let mut pending_ospf_costs: Vec<(String, u32, NodeId)> = Vec::new();
         let mut pending_ospf_areas: Vec<(String, u32, NodeId)> = Vec::new();
-        let root_children: Vec<NodeId> = canonical_tree.arena[canonical_tree.root]
-            .children
-            .iter()
-            .collect();
 
-        for child_id in root_children {
+        for child_id in canonical_tree.arena[canonical_tree.root].children.iter() {
             lower_eos_root_node(
                 canonical_tree,
                 child_id,
@@ -218,149 +164,199 @@ impl PlatformCodec for AristaEosCodec {
     }
 }
 
+/// Zero-allocation variant of [`canonicalize_eos_interface_name`].
+pub(crate) fn canonicalize_eos_interface_name_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    let Some(digit_idx) = trimmed.find(|c: char| c.is_ascii_digit()) else {
+        return Cow::Borrowed(trimmed);
+    };
+    let (prefix, suffix) = trimmed.split_at(digit_idx);
+    let canonical = if prefix.eq_ignore_ascii_case("ethernet")
+        || prefix.eq_ignore_ascii_case("eth")
+        || prefix.eq_ignore_ascii_case("et")
+    {
+        "Ethernet"
+    } else if prefix.eq_ignore_ascii_case("port-channel") || prefix.eq_ignore_ascii_case("po") {
+        "Port-Channel"
+    } else if prefix.eq_ignore_ascii_case("loopback") || prefix.eq_ignore_ascii_case("lo") {
+        "Loopback"
+    } else if prefix.eq_ignore_ascii_case("vlan") || prefix.eq_ignore_ascii_case("vl") {
+        "Vlan"
+    } else if prefix.eq_ignore_ascii_case("management")
+        || prefix.eq_ignore_ascii_case("mgmt")
+        || prefix.eq_ignore_ascii_case("ma")
+    {
+        "Management"
+    } else if prefix.eq_ignore_ascii_case("null") {
+        "Null"
+    } else {
+        return Cow::Borrowed(trimmed);
+    };
+    if prefix == canonical {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(format!("{canonical}{suffix}"))
+    }
+}
+
 /// Expands abbreviated Arista EOS interface names to their canonical long form.
 #[must_use]
 pub fn canonicalize_eos_interface_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
+    canonicalize_eos_interface_name_cow(raw).into_owned()
+}
 
-    let prefixes: &[(&str, &str)] = &[
-        ("ethernet", "Ethernet"),
-        ("eth", "Ethernet"),
-        ("et", "Ethernet"),
-        ("port-channel", "Port-Channel"),
-        ("po", "Port-Channel"),
-        ("loopback", "Loopback"),
-        ("lo", "Loopback"),
-        ("vlan", "Vlan"),
-        ("vl", "Vlan"),
-        ("management", "Management"),
-        ("mgmt", "Management"),
-        ("ma", "Management"),
-        ("null", "Null"),
-    ];
-
-    for (abbr, canonical) in prefixes {
-        if let Some(suffix) = lower.strip_prefix(abbr)
-            && suffix.starts_with(|c: char| c.is_ascii_digit())
-        {
-            return format!("{canonical}{suffix}");
-        }
+fn canonicalize_eos_root_node_in_place(tree: &mut Tree, child_id: NodeId) {
+    let trimmed = tree.arena[child_id].text.trim();
+    if trimmed.is_empty() {
+        tree.delete_child(child_id);
+        return;
     }
 
-    trimmed.to_string()
+    if let Some(rest) = trimmed.strip_prefix("interface ") {
+        let raw_name = rest.trim();
+        let canonical_name = canonicalize_eos_interface_name_cow(raw_name);
+        if matches!(canonical_name, Cow::Owned(_))
+            || tree.arena[child_id].text.as_ref() != trimmed
+            || raw_name.len() != rest.len()
+        {
+            let header = format!("interface {canonical_name}");
+            if tree.arena[child_id].text.as_ref() != header {
+                tree.set_text(child_id, &header);
+            }
+        }
+        canonicalize_interface_children_in_place(tree, child_id);
+        return;
+    }
+
+    if trimmed.starts_with("ip route ") || trimmed.starts_with("ipv6 route ") {
+        let canonical = canonicalize_static_route_line_cow(trimmed);
+        if tree.arena[child_id].text.as_ref() != canonical.as_ref() {
+            let owned = canonical.into_owned();
+            tree.set_text(child_id, &owned);
+        }
+        return;
+    }
+
+    if tree.arena[child_id].text.as_ref() != trimmed {
+        let owned = trimmed.to_string();
+        tree.set_text(child_id, &owned);
+    }
+
+    let text = tree.arena[child_id].text.as_ref();
+    if text.starts_with("ip access-list ") || text.starts_with("ipv6 access-list ") {
+        canonicalize_acl_children_in_place(tree, child_id, text.starts_with("ipv6 "));
+    } else if text.starts_with("router ospf ") {
+        canonicalize_ospf_children_in_place(tree, child_id);
+    } else if text.starts_with("router isis ") {
+        canonicalize_isis_children_in_place(tree, child_id);
+    } else if text.starts_with("router bgp ") {
+        canonicalize_bgp_children_in_place(tree, child_id);
+    }
+}
+
+const EOS_PORT_ALIASES: &[(&str, &str)] = &[
+    ("ftp-data", "20"),
+    ("ftp", "21"),
+    ("ssh", "22"),
+    ("telnet", "23"),
+    ("smtp", "25"),
+    ("domain", "53"),
+    ("dns", "53"),
+    ("bootps", "67"),
+    ("bootpc", "68"),
+    ("tftp", "69"),
+    ("www", "80"),
+    ("http", "80"),
+    ("pop3", "110"),
+    ("ntp", "123"),
+    ("snmp", "161"),
+    ("snmptrap", "162"),
+    ("bgp", "179"),
+    ("ldap", "389"),
+    ("https", "443"),
+    ("syslog", "514"),
+    ("ldaps", "636"),
+];
+
+/// Zero-allocation variant of [`canonicalize_port_token`].
+pub(crate) fn canonicalize_port_token_cow(token: &str) -> Cow<'_, str> {
+    if token.bytes().all(|b| b.is_ascii_digit()) {
+        return Cow::Borrowed(token);
+    }
+    for &(alias, num) in EOS_PORT_ALIASES {
+        if token.eq_ignore_ascii_case(alias) {
+            return Cow::Borrowed(num);
+        }
+    }
+    Cow::Borrowed(token)
 }
 
 /// Maps well-known Arista EOS L4 port aliases to their canonical numeric ports.
 #[must_use]
 pub fn canonicalize_port_token(token: &str) -> String {
-    let lower = token.to_ascii_lowercase();
-    let mapped = match lower.as_str() {
-        "ftp-data" => Some(20_u16),
-        "ftp" => Some(21),
-        "ssh" => Some(22),
-        "telnet" => Some(23),
-        "smtp" => Some(25),
-        "domain" | "dns" => Some(53),
-        "bootps" => Some(67),
-        "bootpc" => Some(68),
-        "tftp" => Some(69),
-        "www" | "http" => Some(80),
-        "pop3" => Some(110),
-        "ntp" => Some(123),
-        "snmp" => Some(161),
-        "snmptrap" => Some(162),
-        "bgp" => Some(179),
-        "ldap" => Some(389),
-        "https" => Some(443),
-        "syslog" => Some(514),
-        "ldaps" => Some(636),
-        _ => None,
-    };
-    mapped.map_or_else(|| token.to_string(), |p| p.to_string())
+    canonicalize_port_token_cow(token).into_owned()
 }
 
-fn copy_children_verbatim(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
-    for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let new_id = dest.add_child(dst_parent, &node.text, false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
-        }
-    }
-    Ok(())
-}
-
-fn canonicalize_interface_children(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
+fn canonicalize_interface_children_in_place(tree: &mut Tree, parent_id: NodeId) {
+    let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
     let has_explicit_switchport_mode = children.iter().any(|&id| {
-        source.get(id).is_some_and(|n| {
-            let t = n.text.trim();
-            t == "switchport mode access" || t == "switchport mode trunk"
-        })
+        let t = tree.arena[id].text.trim();
+        t == "switchport mode access" || t == "switchport mode trunk"
     });
 
     for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let text = node.text.trim();
+        let text = tree.arena[child_id].text.trim();
 
         if text == "no shutdown" {
+            tree.delete_child(child_id);
             continue;
         }
         if text == "switchport" {
-            if !has_explicit_switchport_mode {
-                dest.add_child(dst_parent, "switchport mode access", false, false)?;
+            if has_explicit_switchport_mode {
+                tree.delete_child(child_id);
+            } else {
+                tree.set_text(child_id, "switchport mode access");
             }
             continue;
         }
 
-        let canonical_line = if let Some(rest) = text.strip_prefix("vrf forwarding ") {
-            format!("vrf {}", rest.trim())
+        let canonical_line: Cow<'_, str> = if let Some(rest) = text.strip_prefix("vrf forwarding ")
+        {
+            Cow::Owned(format!("vrf {}", rest.trim()))
         } else if let Some(rest) = text.strip_prefix("ip address ") {
-            canonicalize_ip_address_line(rest.trim())
+            canonicalize_ip_address_line_cow(text, rest.trim())
         } else if let Some(rest) = text.strip_prefix("switchport trunk allowed vlan ") {
-            canonicalize_allowed_vlan_line(rest.trim())
+            Cow::Owned(canonicalize_allowed_vlan_line(rest.trim()))
         } else {
-            text.to_string()
+            Cow::Borrowed(text)
         };
 
-        let new_id = dest.add_child(dst_parent, &canonical_line, false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
+        if tree.arena[child_id].text.as_ref() != canonical_line.as_ref() {
+            let owned = canonical_line.into_owned();
+            tree.set_text(child_id, &owned);
         }
     }
-    Ok(())
 }
 
-fn canonicalize_ip_address_line(rest: &str) -> String {
-    let tokens: Vec<&str> = rest.split_whitespace().collect();
-    if tokens.len() >= 2
-        && let (Ok(ip), Ok(mask)) = (tokens[0].parse::<Ipv4Addr>(), tokens[1].parse::<Ipv4Addr>())
+fn canonicalize_ip_address_line_cow<'a>(full_line: &'a str, rest: &str) -> Cow<'a, str> {
+    let mut iter = rest.split_whitespace();
+    let Some(first) = iter.next() else {
+        return Cow::Borrowed(full_line);
+    };
+    let Some(second) = iter.next() else {
+        return Cow::Borrowed(full_line);
+    };
+    if let (Ok(ip), Ok(mask)) = (first.parse::<Ipv4Addr>(), second.parse::<Ipv4Addr>())
         && let Some(prefix_len) = mask_to_prefix_len(mask)
     {
         let mut line = format!("ip address {ip}/{prefix_len}");
-        for extra in &tokens[2..] {
+        for extra in iter {
             line.push(' ');
             line.push_str(extra);
         }
-        return line;
+        return Cow::Owned(line);
     }
-    format!("ip address {rest}")
+    Cow::Borrowed(full_line)
 }
 
 fn canonicalize_allowed_vlan_line(rest: &str) -> String {
@@ -376,113 +372,181 @@ fn canonicalize_allowed_vlan_line(rest: &str) -> String {
     format!("switchport trunk allowed vlan {rest}")
 }
 
-fn canonicalize_static_route_line(text: &str) -> String {
+fn canonicalize_static_route_line_cow(text: &str) -> Cow<'_, str> {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.len() < 4 {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     let is_v6 = tokens[0] == "ipv6";
     let mut idx = 2;
-    let mut out = vec![tokens[0].to_string(), tokens[1].to_string()];
-
     if tokens.get(idx) == Some(&"vrf") && idx + 1 < tokens.len() {
-        out.push("vrf".to_string());
-        out.push(tokens[idx + 1].to_string());
         idx += 2;
+    }
+
+    let needs_mask_conv = !is_v6
+        && idx + 1 < tokens.len()
+        && tokens[idx].parse::<Ipv4Addr>().is_ok()
+        && tokens[idx + 1]
+            .parse::<Ipv4Addr>()
+            .ok()
+            .and_then(mask_to_prefix_len)
+            .is_some();
+    let nh_idx = if needs_mask_conv { idx + 2 } else { idx + 1 };
+    let needs_nh_conv = nh_idx < tokens.len()
+        && tokens[nh_idx].parse::<IpAddr>().is_err()
+        && matches!(
+            canonicalize_eos_interface_name_cow(tokens[nh_idx]),
+            Cow::Owned(_)
+        );
+
+    if !needs_mask_conv && !needs_nh_conv && !text.contains("  ") && !text.contains('\t') {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    out.push_str(tokens[0]);
+    out.push(' ');
+    out.push_str(tokens[1]);
+
+    let mut cur = 2;
+    if tokens.get(cur) == Some(&"vrf") && cur + 1 < tokens.len() {
+        out.push_str(" vrf ");
+        out.push_str(tokens[cur + 1]);
+        cur += 2;
     }
 
     if !is_v6
-        && idx + 1 < tokens.len()
+        && cur + 1 < tokens.len()
         && let (Ok(net), Ok(mask)) = (
-            tokens[idx].parse::<Ipv4Addr>(),
-            tokens[idx + 1].parse::<Ipv4Addr>(),
+            tokens[cur].parse::<Ipv4Addr>(),
+            tokens[cur + 1].parse::<Ipv4Addr>(),
         )
         && let Some(prefix_len) = mask_to_prefix_len(mask)
     {
-        out.push(format!("{net}/{prefix_len}"));
-        idx += 2;
-    } else if idx < tokens.len() {
-        out.push(tokens[idx].to_string());
-        idx += 1;
+        let _ = write!(out, " {net}/{prefix_len}");
+        cur += 2;
+    } else if cur < tokens.len() {
+        out.push(' ');
+        out.push_str(tokens[cur]);
+        cur += 1;
     }
 
-    if idx < tokens.len() {
-        let nh = tokens[idx];
+    if cur < tokens.len() {
+        let nh = tokens[cur];
+        out.push(' ');
         if nh.parse::<IpAddr>().is_ok() {
-            out.push(nh.to_string());
+            out.push_str(nh);
         } else {
-            out.push(canonicalize_eos_interface_name(nh));
+            out.push_str(&canonicalize_eos_interface_name_cow(nh));
         }
-        idx += 1;
+        cur += 1;
     }
 
-    for extra in &tokens[idx..] {
-        out.push((*extra).to_string());
+    for extra in &tokens[cur..] {
+        out.push(' ');
+        out.push_str(extra);
     }
 
-    out.join(" ")
+    Cow::Owned(out)
 }
 
-fn canonicalize_acl_children(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-    is_v6: bool,
-) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
+fn canonicalize_acl_children_in_place(tree: &mut Tree, parent_id: NodeId, is_v6: bool) {
+    let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
     for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let canonical_line = canonicalize_acl_line(node.text.trim(), is_v6);
-        let new_id = dest.add_child(dst_parent, &canonical_line, false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
+        let canonical_line = canonicalize_acl_line_cow(tree.arena[child_id].text.trim(), is_v6);
+        if tree.arena[child_id].text.as_ref() != canonical_line.as_ref() {
+            let owned = canonical_line.into_owned();
+            tree.set_text(child_id, &owned);
         }
     }
-    Ok(())
 }
 
-fn canonicalize_acl_line(line: &str, is_v6: bool) -> String {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.is_empty() {
-        return String::new();
-    }
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+fn acl_tokens_need_canonicalization(tokens: &[&str], is_v6: bool) -> bool {
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i];
         if tok == "host" && i + 1 < tokens.len() {
             let next = tokens[i + 1];
+            if (!is_v6 && next.parse::<Ipv4Addr>().is_ok())
+                || (is_v6 && next.parse::<Ipv6Addr>().is_ok())
+            {
+                return true;
+            }
+        } else if matches!(tok, "eq" | "neq" | "lt" | "gt") && i + 1 < tokens.len() {
+            if canonicalize_port_token_cow(tokens[i + 1]).as_ref() != tokens[i + 1] {
+                return true;
+            }
+            i += 2;
+            continue;
+        } else if tok == "range" && i + 2 < tokens.len() {
+            if canonicalize_port_token_cow(tokens[i + 1]).as_ref() != tokens[i + 1]
+                || canonicalize_port_token_cow(tokens[i + 2]).as_ref() != tokens[i + 2]
+            {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn canonicalize_acl_line_cow(line: &str, is_v6: bool) -> Cow<'_, str> {
+    if line.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let changed = line.contains("  ")
+        || line.contains('\t')
+        || acl_tokens_need_canonicalization(&tokens, is_v6);
+    if !changed {
+        return Cow::Borrowed(line);
+    }
+
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut i = 0;
+    while i < tokens.len() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let tok = tokens[i];
+        if tok == "host" && i + 1 < tokens.len() {
+            let next = tokens[i + 1];
             if !is_v6 && next.parse::<Ipv4Addr>().is_ok() {
-                out.push(format!("{next}/32"));
+                let _ = write!(out, "{next}/32");
                 i += 2;
                 continue;
             }
             if is_v6 && next.parse::<Ipv6Addr>().is_ok() {
-                out.push(format!("{next}/128"));
+                let _ = write!(out, "{next}/128");
                 i += 2;
                 continue;
             }
         }
         if matches!(tok, "eq" | "neq" | "lt" | "gt") && i + 1 < tokens.len() {
-            out.push(tok.to_string());
-            out.push(canonicalize_port_token(tokens[i + 1]));
+            out.push_str(tok);
+            out.push(' ');
+            out.push_str(&canonicalize_port_token_cow(tokens[i + 1]));
             i += 2;
             continue;
         }
         if tok == "range" && i + 2 < tokens.len() {
-            out.push(tok.to_string());
-            out.push(canonicalize_port_token(tokens[i + 1]));
-            out.push(canonicalize_port_token(tokens[i + 2]));
+            out.push_str(tok);
+            out.push(' ');
+            out.push_str(&canonicalize_port_token_cow(tokens[i + 1]));
+            out.push(' ');
+            out.push_str(&canonicalize_port_token_cow(tokens[i + 2]));
             i += 3;
             continue;
         }
-        out.push(tok.to_string());
+        out.push_str(tok);
         i += 1;
     }
-    out.join(" ")
+    Cow::Owned(out)
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -2010,44 +2074,40 @@ fn extract_trailing_digits(s: &str) -> Option<&str> {
 // EOS Routing canonicalization, lowering, and emission (OSPF, BGP, Policies)
 // ---------------------------------------------------------------------------
 
-fn canonicalize_ospf_children(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
+fn canonicalize_ospf_children_in_place(tree: &mut Tree, parent_id: NodeId) {
+    let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
     for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let text = node.text.trim();
-        let canonical = if let Some(rest) = text.strip_prefix("passive-interface ") {
+        let text = tree.arena[child_id].text.trim();
+        let canonical: Cow<'_, str> = if let Some(rest) = text.strip_prefix("passive-interface ") {
             let trimmed = rest.trim();
             if trimmed == "default" {
-                text.to_string()
+                Cow::Borrowed(text)
             } else {
-                format!(
-                    "passive-interface {}",
-                    canonicalize_eos_interface_name(trimmed)
-                )
+                let canon_if = canonicalize_eos_interface_name_cow(trimmed);
+                if matches!(canon_if, Cow::Borrowed(_)) && trimmed.len() == rest.len() {
+                    Cow::Borrowed(text)
+                } else {
+                    Cow::Owned(format!("passive-interface {canon_if}"))
+                }
             }
         } else if let Some(rest) = text.strip_prefix("no passive-interface ") {
-            format!(
-                "no passive-interface {}",
-                canonicalize_eos_interface_name(rest.trim())
-            )
+            let trimmed = rest.trim();
+            let canon_if = canonicalize_eos_interface_name_cow(trimmed);
+            if matches!(canon_if, Cow::Borrowed(_)) && trimmed.len() == rest.len() {
+                Cow::Borrowed(text)
+            } else {
+                Cow::Owned(format!("no passive-interface {canon_if}"))
+            }
         } else if let Some(rest) = text.strip_prefix("network ") {
-            canonicalize_eos_ospf_network(rest).unwrap_or_else(|| text.to_string())
+            canonicalize_eos_ospf_network(rest).map_or(Cow::Borrowed(text), Cow::Owned)
         } else {
-            text.to_string()
+            Cow::Borrowed(text)
         };
-        let new_id = dest.add_child(dst_parent, &canonical, false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
+        if tree.arena[child_id].text.as_ref() != canonical.as_ref() {
+            let owned = canonical.into_owned();
+            tree.set_text(child_id, &owned);
         }
     }
-    Ok(())
 }
 
 fn canonicalize_eos_ospf_network(rest: &str) -> Option<String> {
@@ -2070,25 +2130,23 @@ fn canonicalize_eos_ospf_network(rest: &str) -> Option<String> {
     }
 }
 
-fn canonicalize_bgp_children(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
+fn canonicalize_bgp_children_in_place(tree: &mut Tree, parent_id: NodeId) {
+    let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
     for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let text = node.text.trim();
-        let canonical = canonicalize_eos_bgp_line(text).unwrap_or_else(|| text.to_string());
-        let new_id = dest.add_child(dst_parent, &canonical, false, false)?;
-        if node.is_branch() {
-            canonicalize_bgp_children(source, child_id, dest, new_id)?;
+        let text = tree.arena[child_id].text.trim();
+        let canonical = canonicalize_eos_bgp_line(text);
+        if let Some(canon) = canonical {
+            if tree.arena[child_id].text.as_ref() != canon {
+                tree.set_text(child_id, &canon);
+            }
+        } else if tree.arena[child_id].text.as_ref() != text {
+            let owned = text.to_string();
+            tree.set_text(child_id, &owned);
+        }
+        if tree.arena[child_id].is_branch() {
+            canonicalize_bgp_children_in_place(tree, child_id);
         }
     }
-    Ok(())
 }
 
 fn canonicalize_eos_bgp_line(text: &str) -> Option<String> {
@@ -4085,27 +4143,19 @@ fn emit_eos_track_objects(
 // IS-IS lowering and canonical emission
 // ---------------------------------------------------------------------------
 
-fn canonicalize_isis_children(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
+fn canonicalize_isis_children_in_place(tree: &mut Tree, parent_id: NodeId) {
+    let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
     for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let text = node.text.trim();
+        let text = tree.arena[child_id].text.trim();
         if text == "is-type level-1-2" {
+            tree.delete_child(child_id);
             continue;
         }
-        let new_id = dest.add_child(dst_parent, text, false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
+        if tree.arena[child_id].text.as_ref() != text {
+            let owned = text.to_string();
+            tree.set_text(child_id, &owned);
         }
     }
-    Ok(())
 }
 
 fn parse_eos_isis_level(token: &str) -> Option<IsisLevel> {

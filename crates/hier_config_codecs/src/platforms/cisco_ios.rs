@@ -36,6 +36,7 @@ use hier_config_ir::schema::{
     StructureKind, StructureRef, SwitchportMode,
 };
 use hier_config_ir::secret::SecretValue;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -51,34 +52,85 @@ const MIN_VLAN_ID: u16 = 1;
 const MAX_VLAN_ID: u16 = 4094;
 const ACL_SEQ_STEP: u32 = 10;
 
+fn canonicalize_interface_name_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    let Some(digit_idx) = trimmed.find(|c: char| c.is_ascii_digit()) else {
+        return Cow::Borrowed(trimmed);
+    };
+    let (prefix, suffix) = trimmed.split_at(digit_idx);
+    let prefix_trimmed = prefix.trim_end();
+    let canonical_prefix = if prefix_trimmed.eq_ignore_ascii_case("fa")
+        || prefix_trimmed.eq_ignore_ascii_case("fast")
+        || prefix_trimmed.eq_ignore_ascii_case("fastethernet")
+    {
+        "FastEthernet"
+    } else if prefix_trimmed.eq_ignore_ascii_case("gi")
+        || prefix_trimmed.eq_ignore_ascii_case("gig")
+        || prefix_trimmed.eq_ignore_ascii_case("gigabitethernet")
+    {
+        "GigabitEthernet"
+    } else if prefix_trimmed.eq_ignore_ascii_case("te")
+        || prefix_trimmed.eq_ignore_ascii_case("ten")
+        || prefix_trimmed.eq_ignore_ascii_case("tengigabitethernet")
+    {
+        "TenGigabitEthernet"
+    } else if prefix_trimmed.eq_ignore_ascii_case("twe")
+        || prefix_trimmed.eq_ignore_ascii_case("twentyfivegige")
+        || prefix_trimmed.eq_ignore_ascii_case("twentyfivegigabitethernet")
+    {
+        "TwentyFiveGigE"
+    } else if prefix_trimmed.eq_ignore_ascii_case("fo")
+        || prefix_trimmed.eq_ignore_ascii_case("forty")
+        || prefix_trimmed.eq_ignore_ascii_case("fortygigabitethernet")
+    {
+        "FortyGigabitEthernet"
+    } else if prefix_trimmed.eq_ignore_ascii_case("hu")
+        || prefix_trimmed.eq_ignore_ascii_case("hundred")
+        || prefix_trimmed.eq_ignore_ascii_case("hundredgige")
+        || prefix_trimmed.eq_ignore_ascii_case("hundredgigabitethernet")
+    {
+        "HundredGigE"
+    } else if prefix_trimmed.eq_ignore_ascii_case("po")
+        || prefix_trimmed.eq_ignore_ascii_case("port-channel")
+        || prefix_trimmed.eq_ignore_ascii_case("portchannel")
+    {
+        "Port-channel"
+    } else if prefix_trimmed.eq_ignore_ascii_case("lo")
+        || prefix_trimmed.eq_ignore_ascii_case("loopback")
+    {
+        "Loopback"
+    } else if prefix_trimmed.eq_ignore_ascii_case("vl")
+        || prefix_trimmed.eq_ignore_ascii_case("vlan")
+    {
+        "Vlan"
+    } else if prefix_trimmed.eq_ignore_ascii_case("tu")
+        || prefix_trimmed.eq_ignore_ascii_case("tunnel")
+    {
+        "Tunnel"
+    } else if prefix_trimmed.eq_ignore_ascii_case("e")
+        || prefix_trimmed.eq_ignore_ascii_case("eth")
+        || prefix_trimmed.eq_ignore_ascii_case("ethernet")
+    {
+        "Ethernet"
+    } else if prefix_trimmed.eq_ignore_ascii_case("null") {
+        "Null"
+    } else {
+        return Cow::Borrowed(trimmed);
+    };
+    if prefix == canonical_prefix {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(format!("{canonical_prefix}{suffix}"))
+    }
+}
+
 /// Expands abbreviated Cisco IOS interface names to canonical full names.
 ///
 /// Covers standard IOS prefixes (`Fa`, `Gi`, `Te`, `Twe`, `Fo`, `Hu`, `Po`,
 /// `Lo`, `Vl`, `Tu`, `Eth`) and normalizes casing (including `Port-channel`).
 /// Names without a recognized prefix or numeric suffix are returned unchanged.
 pub fn canonicalize_interface_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let Some(digit_idx) = trimmed.find(|c: char| c.is_ascii_digit()) else {
-        return trimmed.to_string();
-    };
-    let (prefix, suffix) = trimmed.split_at(digit_idx);
-    let prefix_trimmed = prefix.trim_end();
-    let canonical_prefix = match prefix_trimmed.to_ascii_lowercase().as_str() {
-        "fa" | "fast" | "fastethernet" => "FastEthernet",
-        "gi" | "gig" | "gigabitethernet" => "GigabitEthernet",
-        "te" | "ten" | "tengigabitethernet" => "TenGigabitEthernet",
-        "twe" | "twentyfivegige" | "twentyfivegigabitethernet" => "TwentyFiveGigE",
-        "fo" | "forty" | "fortygigabitethernet" => "FortyGigabitEthernet",
-        "hu" | "hundred" | "hundredgige" | "hundredgigabitethernet" => "HundredGigE",
-        "po" | "port-channel" | "portchannel" => "Port-channel",
-        "lo" | "loopback" => "Loopback",
-        "vl" | "vlan" => "Vlan",
-        "tu" | "tunnel" => "Tunnel",
-        "e" | "eth" | "ethernet" => "Ethernet",
-        "null" => "Null",
-        _ => return trimmed.to_string(),
-    };
-    format!("{canonical_prefix}{suffix}")
+    canonicalize_interface_name_cow(raw).into_owned()
 }
 
 /// Resolves a numeric L4 port or common Cisco IOS TCP/UDP port alias to its
@@ -156,7 +208,13 @@ impl PlatformCodec for CiscoIosCodec {
     }
 
     fn canonicalize_owned_tree(&self, mut tree: Tree) -> Result<Tree, LowerError> {
-        canonicalize_numbered_acls(&mut tree)?;
+        let has_numbered_acl = tree.arena[tree.root]
+            .children
+            .iter()
+            .any(|id| tree.arena[id].text.starts_with("access-list "));
+        if has_numbered_acl {
+            canonicalize_numbered_acls(&mut tree)?;
+        }
 
         let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
         for id in top_ids {
@@ -173,12 +231,8 @@ impl PlatformCodec for CiscoIosCodec {
         let mut model = NeutralConfig::new();
         let mut pending_ospf_costs: Vec<(String, u32, NodeId)> = Vec::new();
         let mut pending_ospf_areas: Vec<(String, String, u32, NodeId)> = Vec::new();
-        let top_ids: Vec<NodeId> = canonical_tree.arena[canonical_tree.root]
-            .children
-            .iter()
-            .collect();
 
-        for top_id in top_ids {
+        for top_id in canonical_tree.arena[canonical_tree.root].children.iter() {
             lower_top_node(
                 canonical_tree,
                 top_id,
@@ -404,6 +458,7 @@ fn canonicalize_vlan_stanza(tree: &mut Tree, vlan_id: NodeId) {
     }
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn canonicalize_interface_stanza(tree: &mut Tree, iface_id: NodeId) {
     let child_ids: Vec<NodeId> = tree.arena[iface_id].children.iter().collect();
     let has_shutdown = child_ids
@@ -414,7 +469,7 @@ fn canonicalize_interface_stanza(tree: &mut Tree, iface_id: NodeId) {
     let mut allowed_vlan_nodes: Vec<NodeId> = Vec::new();
 
     for child_id in child_ids {
-        let text = tree.arena[child_id].text.to_string();
+        let text = tree.arena[child_id].text.as_ref();
         if text.trim() == "no shutdown" && !has_shutdown {
             tree.delete_child(child_id);
         } else if let Some(vrf) = text
@@ -422,22 +477,36 @@ fn canonicalize_interface_stanza(tree: &mut Tree, iface_id: NodeId) {
             .or_else(|| text.strip_prefix("vrf "))
             .filter(|v| !v.starts_with("forwarding ") && !v.trim().contains(char::is_whitespace))
         {
-            tree.set_text(child_id, &format!("vrf forwarding {}", vrf.trim()));
-        } else if let Some((prefix, secondary)) = parse_ipv4_interface_addr(&text) {
+            let canonical = format!("vrf forwarding {}", vrf.trim());
+            if tree.arena[child_id].text.as_ref() != canonical {
+                tree.set_text(child_id, &canonical);
+            }
+        } else if let Some((prefix, secondary)) = parse_ipv4_interface_addr(text) {
             let suffix = if secondary { " secondary" } else { "" };
             let canonical = format!("ip address {} {}{suffix}", prefix.addr(), prefix.mask());
-            tree.set_text(child_id, &canonical);
-        } else if let Some(rest) = text.strip_prefix("ipv6 address ") {
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if tokens.len() == 1
-                && let Ok(prefix) = tokens[0].parse::<Ipv6Prefix>()
-            {
-                tree.set_text(child_id, &format!("ipv6 address {prefix}"));
+            if tree.arena[child_id].text.as_ref() != canonical {
+                tree.set_text(child_id, &canonical);
             }
-        } else if let Some(vlan) = parse_dot1q_encap(&text) {
-            tree.set_text(child_id, &format!("encapsulation dot1Q {vlan}"));
-        } else if let Some(group_id) = parse_channel_group(&text) {
-            tree.set_text(child_id, &format!("channel-group {group_id} mode active"));
+        } else if let Some(rest) = text.strip_prefix("ipv6 address ") {
+            let mut iter = rest.split_whitespace();
+            if let (Some(tok), None) = (iter.next(), iter.next())
+                && let Ok(prefix) = tok.parse::<Ipv6Prefix>()
+            {
+                let canonical = format!("ipv6 address {prefix}");
+                if tree.arena[child_id].text.as_ref() != canonical {
+                    tree.set_text(child_id, &canonical);
+                }
+            }
+        } else if let Some(vlan) = parse_dot1q_encap(text) {
+            let canonical = format!("encapsulation dot1Q {vlan}");
+            if tree.arena[child_id].text.as_ref() != canonical {
+                tree.set_text(child_id, &canonical);
+            }
+        } else if let Some(group_id) = parse_channel_group(text) {
+            let canonical = format!("channel-group {group_id} mode active");
+            if tree.arena[child_id].text.as_ref() != canonical {
+                tree.set_text(child_id, &canonical);
+            }
         } else if let Some(spec) = text
             .strip_prefix("switchport trunk allowed vlan add ")
             .or_else(|| text.strip_prefix("switchport trunk allowed vlan "))
@@ -453,7 +522,9 @@ fn canonicalize_interface_stanza(tree: &mut Tree, iface_id: NodeId) {
             "switchport trunk allowed vlan {}",
             format_vlan_list(&allowed_vlans)
         );
-        tree.set_text(first_id, &canonical);
+        if tree.arena[first_id].text.as_ref() != canonical {
+            tree.set_text(first_id, &canonical);
+        }
         for &extra_id in extra_ids {
             tree.delete_child(extra_id);
         }
@@ -463,12 +534,17 @@ fn canonicalize_interface_stanza(tree: &mut Tree, iface_id: NodeId) {
 fn canonicalize_ipv4_acl_stanza(tree: &mut Tree, acl_id: NodeId, is_standard: bool) {
     let child_ids: Vec<NodeId> = tree.arena[acl_id].children.as_slice().to_vec();
     for (idx, &child_id) in child_ids.iter().enumerate() {
-        let text = tree.arena[child_id].text.to_string();
         let default_seq = u32::try_from(idx + 1)
             .unwrap_or(u32::MAX / ACL_SEQ_STEP)
             .saturating_mul(ACL_SEQ_STEP);
-        if let Some(line) = parse_ipv4_acl_line(&text, is_standard) {
-            let canonical = format_ipv4_acl_line(&line, default_seq);
+        let updated = {
+            let text = tree.arena[child_id].text.as_ref();
+            parse_ipv4_acl_line(text, is_standard).and_then(|line| {
+                let canonical = format_ipv4_acl_line(&line, default_seq);
+                (canonical != text).then_some(canonical)
+            })
+        };
+        if let Some(canonical) = updated {
             tree.set_text(child_id, &canonical);
         }
     }
@@ -915,9 +991,10 @@ fn lower_ipv4_acl(
             lines: Vec::new(),
         });
 
+    let mut tokens: Vec<&str> = Vec::with_capacity(16);
     for child_id in tree.arena[acl_id].children.iter() {
         let child = tree.arena[child_id].text.as_ref();
-        if let Some(line) = parse_ipv4_acl_line(child, is_standard) {
+        if let Some(line) = parse_ipv4_acl_line_with_buf(child, is_standard, &mut tokens) {
             acl.lines.push(line);
             consumed.mark(child_id);
         }
@@ -1312,15 +1389,6 @@ fn parse_ipv4_acl_prefix(
     None
 }
 
-fn format_ipv4_acl_prefix(prefix: Option<Ipv4Prefix>) -> String {
-    match prefix {
-        None => "any".to_string(),
-        Some(p) if p.prefix_len() == 0 => "any".to_string(),
-        Some(p) if p.prefix_len() == 32 => format!("host {}", p.addr()),
-        Some(p) => format!("{} {}", p.network(), p.host_mask()),
-    }
-}
-
 fn parse_ipv6_acl_prefix(tokens: &[&str], idx: &mut usize) -> Option<ParsedPrefix<Ipv6Prefix>> {
     let tok = *tokens.get(*idx)?;
     if tok == "any" {
@@ -1503,7 +1571,17 @@ fn append_acl_tail(
 }
 
 fn parse_ipv4_acl_line(text: &str, is_standard: bool) -> Option<AclLine> {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut tokens: Vec<&str> = Vec::with_capacity(16);
+    parse_ipv4_acl_line_with_buf(text, is_standard, &mut tokens)
+}
+
+fn parse_ipv4_acl_line_with_buf<'a>(
+    text: &'a str,
+    is_standard: bool,
+    tokens: &mut Vec<&'a str>,
+) -> Option<AclLine> {
+    tokens.clear();
+    tokens.extend(text.split_whitespace());
     if tokens.is_empty() {
         return None;
     }
@@ -1519,7 +1597,7 @@ fn parse_ipv4_acl_line(text: &str, is_standard: bool) -> Option<AclLine> {
     idx += 1;
 
     if is_standard {
-        let src_prefix = parse_ipv4_acl_prefix(&tokens, &mut idx, true)?.into_option();
+        let src_prefix = parse_ipv4_acl_prefix(tokens, &mut idx, true)?.into_option();
         let log = match tokens.get(idx..) {
             Some([]) => false,
             Some(["log"]) => true,
@@ -1545,7 +1623,7 @@ fn parse_ipv4_acl_line(text: &str, is_standard: bool) -> Option<AclLine> {
     }
 
     let (protocol, service_object_group) =
-        if let Some(svc_grp) = parse_acl_service_object_group(&tokens, &mut idx) {
+        if let Some(svc_grp) = parse_acl_service_object_group(tokens, &mut idx) {
             (IpProtocol::Any, Some(svc_grp))
         } else {
             let p = tokens.get(idx)?.parse::<IpProtocol>().ok()?;
@@ -1554,36 +1632,36 @@ fn parse_ipv4_acl_line(text: &str, is_standard: bool) -> Option<AclLine> {
         };
 
     let (src_prefix, src_object_group) =
-        if let Some(grp) = parse_acl_network_object_group(&tokens, &mut idx) {
+        if let Some(grp) = parse_acl_network_object_group(tokens, &mut idx) {
             (None, Some(grp))
         } else {
             (
-                parse_ipv4_acl_prefix(&tokens, &mut idx, false)?.into_option(),
+                parse_ipv4_acl_prefix(tokens, &mut idx, false)?.into_option(),
                 None,
             )
         };
     let src_ports = if matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) {
-        parse_port_clause(&tokens, &mut idx).unwrap_or_default()
+        parse_port_clause(tokens, &mut idx).unwrap_or_default()
     } else {
         Vec::new()
     };
 
     let (dst_prefix, dst_object_group) =
-        if let Some(grp) = parse_acl_network_object_group(&tokens, &mut idx) {
+        if let Some(grp) = parse_acl_network_object_group(tokens, &mut idx) {
             (None, Some(grp))
         } else {
             (
-                parse_ipv4_acl_prefix(&tokens, &mut idx, false)?.into_option(),
+                parse_ipv4_acl_prefix(tokens, &mut idx, false)?.into_option(),
                 None,
             )
         };
     let dst_ports = if matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) {
-        parse_port_clause(&tokens, &mut idx).unwrap_or_default()
+        parse_port_clause(tokens, &mut idx).unwrap_or_default()
     } else {
         Vec::new()
     };
 
-    let tail = parse_acl_tail(&tokens, &mut idx, protocol)?;
+    let tail = parse_acl_tail(tokens, &mut idx, protocol)?;
 
     Some(AclLine {
         name: None,
@@ -1604,34 +1682,58 @@ fn parse_ipv4_acl_line(text: &str, is_standard: bool) -> Option<AclLine> {
     })
 }
 
-fn format_ipv4_protocol(protocol: IpProtocol) -> String {
-    match protocol {
-        IpProtocol::Any => "ip".to_string(),
-        other => other.to_string(),
+fn append_ipv4_acl_prefix(out: &mut String, prefix: Option<Ipv4Prefix>) {
+    match prefix {
+        None => out.push_str("any"),
+        Some(p) if p.prefix_len() == 0 => out.push_str("any"),
+        Some(p) if p.prefix_len() == 32 => {
+            let _ = write!(out, "host {}", p.addr());
+        }
+        Some(p) => {
+            let _ = write!(out, "{} {}", p.network(), p.host_mask());
+        }
     }
 }
 
 fn format_ipv4_acl_line(line: &AclLine, default_seq: u32) -> String {
     let seq = line.sequence.unwrap_or(default_seq);
-    let proto_str = line.service_object_group.as_ref().map_or_else(
-        || format_ipv4_protocol(line.protocol),
-        |grp| format!("object-group {grp}"),
-    );
-    let src_str = line.src_object_group.as_ref().map_or_else(
-        || format_ipv4_acl_prefix(line.src_prefix),
-        |grp| format!("object-group {grp}"),
-    );
-    let dst_str = line.dst_object_group.as_ref().map_or_else(
-        || format_ipv4_acl_prefix(line.dst_prefix),
-        |grp| format!("object-group {grp}"),
-    );
-    let mut out = format!("{seq} {} {proto_str} {src_str}", format_action(line.action));
-    if let Some(src_p) = format_port_clause(&line.src_ports) {
-        let _ = write!(out, " {src_p}");
+    let mut out = String::with_capacity(64);
+    let _ = write!(out, "{seq} {} ", format_action(line.action));
+    if let Some(grp) = &line.service_object_group {
+        out.push_str("object-group ");
+        out.push_str(grp);
+    } else {
+        match line.protocol {
+            IpProtocol::Any => out.push_str("ip"),
+            IpProtocol::Tcp => out.push_str("tcp"),
+            IpProtocol::Udp => out.push_str("udp"),
+            IpProtocol::Icmp => out.push_str("icmp"),
+            other => {
+                let _ = write!(out, "{other}");
+            }
+        }
     }
-    let _ = write!(out, " {dst_str}");
+    out.push(' ');
+    if let Some(grp) = &line.src_object_group {
+        out.push_str("object-group ");
+        out.push_str(grp);
+    } else {
+        append_ipv4_acl_prefix(&mut out, line.src_prefix);
+    }
+    if let Some(src_p) = format_port_clause(&line.src_ports) {
+        out.push(' ');
+        out.push_str(&src_p);
+    }
+    out.push(' ');
+    if let Some(grp) = &line.dst_object_group {
+        out.push_str("object-group ");
+        out.push_str(grp);
+    } else {
+        append_ipv4_acl_prefix(&mut out, line.dst_prefix);
+    }
     if let Some(dst_p) = format_port_clause(&line.dst_ports) {
-        let _ = write!(out, " {dst_p}");
+        out.push(' ');
+        out.push_str(&dst_p);
     }
     append_acl_tail(
         &mut out,
@@ -3298,19 +3400,27 @@ fn apply_bgp_neighbor_tokens(
 }
 
 fn canonicalize_top_node(cloned: &mut Tree, id: NodeId) -> Result<(), LowerError> {
-    let text = cloned.arena[id].text.to_string();
+    let text = cloned.arena[id].text.as_ref();
     if let Some(rest) = text.strip_prefix("hostname ") {
-        cloned.set_text(id, &format!("hostname {}", rest.trim()));
+        let trimmed = rest.trim();
+        if trimmed.len() != rest.len() {
+            let canonical = format!("hostname {trimmed}");
+            cloned.set_text(id, &canonical);
+        }
     } else if let Some(rest) = text.strip_prefix("interface ") {
-        cloned.set_text(
-            id,
-            &format!("interface {}", canonicalize_interface_name(rest)),
-        );
+        let canon_if = canonicalize_interface_name_cow(rest);
+        if matches!(canon_if, Cow::Owned(_)) || canon_if.len() != rest.len() {
+            let canonical = format!("interface {canon_if}");
+            if cloned.arena[id].text.as_ref() != canonical {
+                cloned.set_text(id, &canonical);
+            }
+        }
         canonicalize_interface_stanza(cloned, id);
     } else if let Some(rest) = text.strip_prefix("ip vrf ") {
         let name = rest.trim();
         if !name.is_empty() && !name.contains(char::is_whitespace) {
-            cloned.set_text(id, &format!("vrf definition {name}"));
+            let canonical = format!("vrf definition {name}");
+            cloned.set_text(id, &canonical);
             canonicalize_vrf_stanza(cloned, id)?;
         }
     } else if text.starts_with("vrf definition ") {
@@ -3318,16 +3428,18 @@ fn canonicalize_top_node(cloned: &mut Tree, id: NodeId) -> Result<(), LowerError
     } else if text.starts_with("vlan ") {
         canonicalize_vlan_stanza(cloned, id);
     } else {
-        canonicalize_top_acl_and_routing(cloned, id, &text);
+        canonicalize_top_acl_and_routing(cloned, id);
     }
     Ok(())
 }
 
-fn canonicalize_top_acl_and_routing(cloned: &mut Tree, id: NodeId, text: &str) {
+fn canonicalize_top_acl_and_routing(cloned: &mut Tree, id: NodeId) {
+    let text = cloned.arena[id].text.as_ref();
     if let Some(rest) = text.strip_prefix("ip access-list standard ") {
         let name = rest.trim();
         if !name.is_empty() {
-            cloned.set_text(id, &format!("ip access-list extended {name}"));
+            let canonical = format!("ip access-list extended {name}");
+            cloned.set_text(id, &canonical);
             canonicalize_ipv4_acl_stanza(cloned, id, true);
         }
     } else if text.starts_with("ip access-list extended ") {
@@ -3337,14 +3449,17 @@ fn canonicalize_top_acl_and_routing(cloned: &mut Tree, id: NodeId, text: &str) {
     } else if text.starts_with("ip route ") {
         if let Some(route) = parse_ipv4_static_route(text)
             && let Ok(canonical) = format_ipv4_static_route(&route)
+            && cloned.arena[id].text.as_ref() != canonical
         {
             cloned.set_text(id, &canonical);
         }
-    } else if text.starts_with("ipv6 route ")
-        && let Some(route) = parse_ipv6_static_route(text)
-        && let Ok(canonical) = format_ipv6_static_route(&route)
-    {
-        cloned.set_text(id, &canonical);
+    } else if text.starts_with("ipv6 route ") {
+        if let Some(route) = parse_ipv6_static_route(text)
+            && let Ok(canonical) = format_ipv6_static_route(&route)
+            && cloned.arena[id].text.as_ref() != canonical
+        {
+            cloned.set_text(id, &canonical);
+        }
     } else if text.starts_with("router ospf ") {
         canonicalize_ospf_stanza(cloned, id);
     } else if text == "router isis" || text.starts_with("router isis ") {

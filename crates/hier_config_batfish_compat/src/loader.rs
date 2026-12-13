@@ -1,12 +1,14 @@
 //! Batfish snapshot directory loader with path confinement, resource budgets,
 //! vendor platform detection, and `hier_config_ir` lowering.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
+use std::thread;
 
 use hier_config_codecs::lower_tree_model_only;
 use hier_config_core::{Driver, Platform, parse_tree, reject_structured_format};
@@ -363,6 +365,38 @@ impl BatfishSnapshotLoader {
         })
     }
 
+    /// Fast confinement check for a direct child entry of an already-canonicalized
+    /// directory inside `canonical_root`.
+    ///
+    /// Regular non-symlink files avoid redundant `canonicalize` + `metadata` syscalls,
+    /// while symlinks fall back to [`Self::confine_path`] for full traversal checks.
+    fn confine_dir_entry(
+        &self,
+        canonical_root: &Path,
+        entry_path: &Path,
+    ) -> Result<Option<(PathBuf, u64)>, SnapshotLoadError> {
+        let meta = fs::symlink_metadata(entry_path).map_err(|err| SnapshotLoadError::Io {
+            path: entry_path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            let confined = self.confine_path(canonical_root, entry_path)?;
+            let target_meta = fs::metadata(&confined).map_err(|err| SnapshotLoadError::Io {
+                path: confined.clone(),
+                message: err.to_string(),
+            })?;
+            if !target_meta.is_file() {
+                return Ok(None);
+            }
+            return Ok(Some((confined, target_meta.len())));
+        }
+        if !file_type.is_file() {
+            return Ok(None);
+        }
+        Ok(Some((entry_path.to_path_buf(), meta.len())))
+    }
+
     fn load_configs(
         &self,
         canonical_root: &Path,
@@ -379,11 +413,17 @@ impl BatfishSnapshotLoader {
             return Ok(());
         }
 
-        for entry_path in collect_sorted_entries(&confined_dir)? {
-            let confined_file = self.confine_path(canonical_root, &entry_path)?;
-            if !confined_file.is_file() {
+        let entries = collect_sorted_entries(&confined_dir)?;
+        let mut tasks = Vec::with_capacity(entries.len());
+        let mut projected_files = tracker.files_loaded;
+        let mut projected_bytes = tracker.bytes_loaded;
+
+        for entry_path in entries {
+            let Some((confined_file, file_len)) =
+                self.confine_dir_entry(canonical_root, &entry_path)?
+            else {
                 continue;
-            }
+            };
             let file_name = entry_path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -392,45 +432,84 @@ impl BatfishSnapshotLoader {
                 continue;
             }
 
-            let raw_text = tracker.read_utf8_file(&confined_file)?;
-            let platform = detect_platform(&raw_text, Some(file_name));
-            let cleaned_text = preprocess_batfish_config(platform, &raw_text);
-            reject_structured_format(&cleaned_text).map_err(|err| {
-                SnapshotLoadError::ConfigParse {
-                    path: confined_file.clone(),
-                    platform,
-                    message: err.to_string(),
-                }
-            })?;
-            let driver = (*Driver::cached_for_platform(platform)).clone();
-            let tree = parse_tree(driver, &cleaned_text).map_err(|err| {
-                SnapshotLoadError::ConfigParse {
-                    path: confined_file.clone(),
-                    platform,
-                    message: err.to_string(),
-                }
-            })?;
-            let model =
-                lower_tree_model_only(tree).map_err(|err| SnapshotLoadError::ConfigLower {
-                    path: confined_file.clone(),
-                    platform,
-                    message: err.to_string(),
-                })?;
-            let device = NeutralDeviceConfig::from_model(model);
-            let fallback_name = entry_path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or(file_name)
-                .to_string();
-            let device_name = device
-                .model
-                .hostname
-                .clone()
-                .filter(|name| !name.is_empty())
-                .unwrap_or(fallback_name);
+            let next_files = projected_files.saturating_add(1);
+            if next_files > self.config.max_files {
+                return Err(SnapshotLoadError::FileLimitExceeded {
+                    limit: self.config.max_files,
+                    attempted: next_files,
+                });
+            }
+            let next_bytes = projected_bytes.saturating_add(file_len);
+            if next_bytes > self.config.max_total_bytes {
+                return Err(SnapshotLoadError::ByteBudgetExceeded {
+                    limit: self.config.max_total_bytes,
+                    attempted: next_bytes,
+                });
+            }
+            projected_files = next_files;
+            projected_bytes = next_bytes;
 
-            device_platforms.insert(device_name.clone(), platform);
-            snapshot.devices_mut().insert(device_name, device);
+            tasks.push(ConfigLoadTask {
+                entry_path,
+                confined_file,
+            });
+        }
+
+        if tasks.is_empty() {
+            return Ok(());
+        }
+
+        let num_threads = thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(tasks.len());
+
+        let loaded_items: Vec<LoadedConfigItem> = if tasks.len() < 4 || num_threads <= 1 {
+            let mut items = Vec::with_capacity(tasks.len());
+            for task in &tasks {
+                items.push(load_single_config_task(task)?);
+            }
+            items
+        } else {
+            let chunk_size = tasks.len().div_ceil(num_threads);
+            let chunk_results: Vec<Result<Vec<LoadedConfigItem>, SnapshotLoadError>> =
+                thread::scope(|scope| {
+                    let handles: Vec<_> = tasks
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for task in chunk {
+                                    out.push(load_single_config_task(task)?);
+                                }
+                                Ok(out)
+                            })
+                        })
+                        .collect();
+
+                    let mut results = Vec::with_capacity(handles.len());
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(res) => results.push(res),
+                            Err(_) => results.push(Err(SnapshotLoadError::Io {
+                                path: confined_dir.clone(),
+                                message: "config loader worker thread panicked".to_string(),
+                            })),
+                        }
+                    }
+                    results
+                });
+
+            let mut items = Vec::with_capacity(tasks.len());
+            for chunk_res in chunk_results {
+                items.extend(chunk_res?);
+            }
+            items
+        };
+
+        for item in loaded_items {
+            tracker.record_loaded_file(item.actual_len)?;
+            device_platforms.insert(item.device_name.clone(), item.platform);
+            snapshot.devices_mut().insert(item.device_name, item.device);
         }
 
         Ok(())
@@ -642,16 +721,33 @@ pub fn detect_platform(config_text: &str, filename: Option<&str>) -> Platform {
         }
     }
 
-    if looks_like_junos(config_text) {
-        return Platform::JuniperJunos;
+    let mut saw_xr = false;
+    let mut saw_nxos = false;
+    let mut saw_arista = false;
+
+    for line in config_text.lines() {
+        let trimmed = line.trim();
+        if is_junos_line(trimmed) {
+            return Platform::JuniperJunos;
+        }
+        if !saw_xr && is_xr_line(trimmed) {
+            saw_xr = true;
+        }
+        if !saw_nxos && is_nxos_line(trimmed) {
+            saw_nxos = true;
+        }
+        if !saw_arista && is_arista_line(trimmed) {
+            saw_arista = true;
+        }
     }
-    if looks_like_xr(config_text) {
+
+    if saw_xr {
         return Platform::CiscoXr;
     }
-    if looks_like_nxos(config_text) {
+    if saw_nxos {
         return Platform::CiscoNxos;
     }
-    if looks_like_arista(config_text) {
+    if saw_arista {
         return Platform::AristaEos;
     }
     if let Some(name) = filename {
@@ -706,76 +802,142 @@ fn map_rancid_vendor(vendor: &str) -> Option<Platform> {
     }
 }
 
-fn looks_like_junos(config_text: &str) -> bool {
-    config_text.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("set system ")
-            || trimmed.starts_with("set interfaces ")
-            || trimmed.starts_with("set routing-options ")
-            || trimmed.starts_with("set firewall ")
-            || trimmed.starts_with("set protocols ")
-            || trimmed == "system {"
-            || trimmed == "interfaces {"
-            || trimmed == "protocols {"
-            || trimmed == "routing-options {"
-            || trimmed == "policy-options {"
-    })
+fn is_junos_line(trimmed: &str) -> bool {
+    trimmed.starts_with("set system ")
+        || trimmed.starts_with("set interfaces ")
+        || trimmed.starts_with("set routing-options ")
+        || trimmed.starts_with("set firewall ")
+        || trimmed.starts_with("set protocols ")
+        || trimmed == "system {"
+        || trimmed == "interfaces {"
+        || trimmed == "protocols {"
+        || trimmed == "routing-options {"
+        || trimmed == "policy-options {"
 }
 
-fn looks_like_xr(config_text: &str) -> bool {
-    config_text.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("!! IOS XR Configuration")
-            || trimmed == "end-policy"
-            || trimmed == "end-set"
-            || trimmed.starts_with("ipv4 address ")
-    })
+fn is_xr_line(trimmed: &str) -> bool {
+    trimmed.starts_with("!! IOS XR Configuration")
+        || trimmed == "end-policy"
+        || trimmed == "end-set"
+        || trimmed.starts_with("ipv4 address ")
 }
 
-fn looks_like_nxos(config_text: &str) -> bool {
-    config_text.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed == "feature bgp"
-            || trimmed == "feature ospf"
-            || trimmed == "feature isis"
-            || trimmed == "feature vpc"
-            || trimmed == "feature nv overlay"
-            || trimmed == "nv overlay evpn"
-    })
+fn is_nxos_line(trimmed: &str) -> bool {
+    trimmed == "feature bgp"
+        || trimmed == "feature ospf"
+        || trimmed == "feature isis"
+        || trimmed == "feature vpc"
+        || trimmed == "feature nv overlay"
+        || trimmed == "nv overlay evpn"
 }
 
-fn looks_like_arista(config_text: &str) -> bool {
-    config_text.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("vrf instance ")
-            || trimmed.starts_with("ip routing vrf ")
-            || trimmed == "transceiver qsfp default-mode 4x10G"
-            || trimmed.contains("cEOS")
-            || trimmed.contains("EOS-")
-    })
+fn is_arista_line(trimmed: &str) -> bool {
+    trimmed.starts_with("vrf instance ")
+        || trimmed.starts_with("ip routing vrf ")
+        || trimmed == "transceiver qsfp default-mode 4x10G"
+        || trimmed.contains("cEOS")
+        || trimmed.contains("EOS-")
 }
 
-fn preprocess_batfish_config(platform: Platform, config_text: &str) -> String {
+fn should_strip_batfish_line(platform: Platform, line: &str) -> bool {
+    if parse_rancid_header(line).is_some() {
+        return true;
+    }
+    let trimmed = line.trim();
+    if platform == Platform::JuniperJunos && trimmed.starts_with('#') {
+        return true;
+    }
+    matches!(
+        platform,
+        Platform::CiscoIos | Platform::CiscoNxos | Platform::AristaEos
+    ) && trimmed == "exit-address-family"
+}
+
+fn preprocess_batfish_config(platform: Platform, config_text: &str) -> Cow<'_, str> {
+    if !config_text
+        .lines()
+        .any(|line| should_strip_batfish_line(platform, line))
+    {
+        return Cow::Borrowed(config_text);
+    }
+
     let mut out = String::with_capacity(config_text.len());
     for line in config_text.lines() {
-        if parse_rancid_header(line).is_some() {
-            continue;
-        }
-        let trimmed = line.trim();
-        if platform == Platform::JuniperJunos && trimmed.starts_with('#') {
-            continue;
-        }
-        if matches!(
-            platform,
-            Platform::CiscoIos | Platform::CiscoNxos | Platform::AristaEos
-        ) && trimmed == "exit-address-family"
-        {
+        if should_strip_batfish_line(platform, line) {
             continue;
         }
         out.push_str(line);
         out.push('\n');
     }
-    out
+    Cow::Owned(out)
+}
+
+struct ConfigLoadTask {
+    entry_path: PathBuf,
+    confined_file: PathBuf,
+}
+
+struct LoadedConfigItem {
+    device_name: String,
+    platform: Platform,
+    device: NeutralDeviceConfig,
+    actual_len: u64,
+}
+
+fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, SnapshotLoadError> {
+    let bytes = fs::read(&task.confined_file).map_err(|err| SnapshotLoadError::Io {
+        path: task.confined_file.clone(),
+        message: err.to_string(),
+    })?;
+    let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let raw_text = String::from_utf8(bytes).map_err(|err| SnapshotLoadError::Io {
+        path: task.confined_file.clone(),
+        message: format!("file is not valid UTF-8: {err}"),
+    })?;
+
+    let file_name = task
+        .entry_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let platform = detect_platform(&raw_text, Some(file_name));
+    let cleaned_text = preprocess_batfish_config(platform, &raw_text);
+    reject_structured_format(&cleaned_text).map_err(|err| SnapshotLoadError::ConfigParse {
+        path: task.confined_file.clone(),
+        platform,
+        message: err.to_string(),
+    })?;
+    let driver = (*Driver::cached_for_platform(platform)).clone();
+    let tree = parse_tree(driver, &cleaned_text).map_err(|err| SnapshotLoadError::ConfigParse {
+        path: task.confined_file.clone(),
+        platform,
+        message: err.to_string(),
+    })?;
+    let model = lower_tree_model_only(tree).map_err(|err| SnapshotLoadError::ConfigLower {
+        path: task.confined_file.clone(),
+        platform,
+        message: err.to_string(),
+    })?;
+    let device = NeutralDeviceConfig::from_model(model);
+    let fallback_name = task
+        .entry_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(file_name)
+        .to_string();
+    let device_name = device
+        .model
+        .hostname
+        .clone()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(fallback_name);
+
+    Ok(LoadedConfigItem {
+        device_name,
+        platform,
+        device,
+        actual_len,
+    })
 }
 
 fn collect_sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, SnapshotLoadError> {
@@ -808,6 +970,26 @@ impl BudgetTracker {
             files_loaded: 0,
             bytes_loaded: 0,
         }
+    }
+
+    const fn record_loaded_file(&mut self, actual_len: u64) -> Result<(), SnapshotLoadError> {
+        let next_files = self.files_loaded.saturating_add(1);
+        if next_files > self.config.max_files {
+            return Err(SnapshotLoadError::FileLimitExceeded {
+                limit: self.config.max_files,
+                attempted: next_files,
+            });
+        }
+        let actual_bytes = self.bytes_loaded.saturating_add(actual_len);
+        if actual_bytes > self.config.max_total_bytes {
+            return Err(SnapshotLoadError::ByteBudgetExceeded {
+                limit: self.config.max_total_bytes,
+                attempted: actual_bytes,
+            });
+        }
+        self.files_loaded = next_files;
+        self.bytes_loaded = actual_bytes;
+        Ok(())
     }
 
     fn read_utf8_file(&mut self, path: &Path) -> Result<String, SnapshotLoadError> {

@@ -120,15 +120,13 @@ pub fn synthesize_pbr_policies(
         .filter_map(|iface| iface.pbr_policy.clone())
         .collect();
 
-    let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
-    for top_id in top_ids {
+    for top_id in tree.arena[tree.root].children.iter() {
         let text = tree.arena[top_id].text.trim();
         let Some((name, is_permit, seq)) = parse_route_map_header(text) else {
             continue;
         };
 
-        let child_ids: Vec<NodeId> = tree.arena[top_id].children.iter().collect();
-        let has_pbr_specific = child_ids.iter().any(|&cid| {
+        let has_pbr_specific = tree.arena[top_id].children.iter().any(|cid| {
             let ctext = tree.arena[cid].text.trim();
             ctext.starts_with("set vrf ")
                 || ctext.starts_with("set ip vrf ")
@@ -148,7 +146,7 @@ pub fn synthesize_pbr_policies(
         let mut drop = false;
         let mut matched_children = Vec::new();
 
-        for cid in child_ids {
+        for cid in tree.arena[top_id].children.iter() {
             let ctext = tree.arena[cid].text.trim();
             if let Some(acl) = ctext.strip_prefix("match ip address ") {
                 let acl_name = acl.trim();

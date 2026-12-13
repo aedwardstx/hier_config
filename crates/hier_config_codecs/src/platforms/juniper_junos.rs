@@ -1,7 +1,7 @@
 //! Bidirectional vendor-neutral codec for set-style Juniper Junos (`Platform::JuniperJunos`).
 
 use crate::evpn_topo_codecs::{emit_junos_unit_evpn_topo, lower_junos_unit_evpn_topo};
-use crate::platforms::arista_eos::canonicalize_port_token;
+use crate::platforms::arista_eos::canonicalize_port_token_cow;
 use crate::stp_codecs::{emit_junos_stp, lower_junos_stp_tokens};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
@@ -24,6 +24,7 @@ use hier_config_ir::schema::{
     StructureKind, StructureRef, SwitchportMode,
 };
 use hier_config_ir::secret::SecretValue;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -40,27 +41,40 @@ impl PlatformCodec for JuniperJunosCodec {
     }
 
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
-        let mut out = Tree::new(tree.driver.clone());
+        self.canonicalize_owned_tree(tree.clone())
+    }
+
+    fn canonicalize_owned_tree(&self, mut tree: Tree) -> Result<Tree, LowerError> {
         let root_children: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
 
         for child_id in root_children {
-            let Some(node) = tree.get(child_id) else {
-                continue;
+            let action = {
+                let raw = tree.arena[child_id].text.as_ref();
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('!')
+                    || trimmed.starts_with('#')
+                    || trimmed.starts_with("set !")
+                    || trimmed.starts_with("set #")
+                {
+                    JunosCanonAction::Delete
+                } else {
+                    let canonical = canonicalize_junos_set_line_cow(trimmed);
+                    if raw == canonical.as_ref() {
+                        JunosCanonAction::Keep
+                    } else {
+                        JunosCanonAction::Replace(canonical.into_owned())
+                    }
+                }
             };
-            let trimmed = node.text.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('!')
-                || trimmed.starts_with('#')
-                || trimmed.starts_with("set !")
-                || trimmed.starts_with("set #")
-            {
-                continue;
+            match action {
+                JunosCanonAction::Delete => tree.delete_child(child_id),
+                JunosCanonAction::Replace(owned) => tree.set_text(child_id, &owned),
+                JunosCanonAction::Keep => {}
             }
-            let canonical_line = canonicalize_junos_set_line(trimmed);
-            out.add_child(out.root, &canonical_line, false, false)?;
         }
 
-        Ok(out)
+        Ok(tree)
     }
 
     fn lower(
@@ -70,13 +84,9 @@ impl PlatformCodec for JuniperJunosCodec {
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
         let mut state = JunosLowerState::default();
+        let mut refs: Vec<&str> = Vec::with_capacity(16);
 
-        let root_children: Vec<NodeId> = canonical_tree.arena[canonical_tree.root]
-            .children
-            .iter()
-            .collect();
-
-        for child_id in root_children {
+        for child_id in canonical_tree.arena[canonical_tree.root].children.iter() {
             let Some(node) = canonical_tree.get(child_id) else {
                 continue;
             };
@@ -84,13 +94,24 @@ impl PlatformCodec for JuniperJunosCodec {
                 continue;
             }
             let text = node.text.trim();
-            let tokens = tokenize_junos_line(text);
-            let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-            if refs.first() != Some(&"set") {
-                continue;
-            }
-            if lower_set_tokens(&refs[1..], text, child_id, &mut model, &mut state) {
-                consumed.mark(child_id);
+            if text.contains('"') {
+                let quoted_tokens = tokenize_junos_line(text);
+                let qrefs: Vec<&str> = quoted_tokens.iter().map(String::as_str).collect();
+                if qrefs.first() != Some(&"set") {
+                    continue;
+                }
+                if lower_set_tokens(&qrefs[1..], text, child_id, &mut model, &mut state) {
+                    consumed.mark(child_id);
+                }
+            } else {
+                refs.clear();
+                refs.extend(text.split_ascii_whitespace());
+                if refs.first() != Some(&"set") {
+                    continue;
+                }
+                if lower_set_tokens(&refs[1..], text, child_id, &mut model, &mut state) {
+                    consumed.mark(child_id);
+                }
             }
         }
 
@@ -262,48 +283,125 @@ impl<P> Default for TermBuilder<P> {
     }
 }
 
-fn canonicalize_junos_set_line(line: &str) -> String {
-    let tokens = tokenize_junos_line(line);
-    let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    if refs.first() != Some(&"set") {
+enum JunosCanonAction {
+    Keep,
+    Delete,
+    Replace(String),
+}
+
+fn canonicalize_junos_set_line_cow(line: &str) -> Cow<'_, str> {
+    if !line.contains('"') {
+        let refs: Vec<&str> = line.split_ascii_whitespace().collect();
+        if refs.first() != Some(&"set") {
+            return Cow::Borrowed(line);
+        }
+
+        let is_port_mode = refs.len() >= 8
+            && refs[1] == "interfaces"
+            && refs[3] == "unit"
+            && refs[5] == "family"
+            && refs[6] == "ethernet-switching"
+            && refs[7] == "port-mode";
+
+        let is_fw_term = refs.len() >= 9
+            && refs[1] == "firewall"
+            && refs[2] == "family"
+            && refs[4] == "filter"
+            && refs[6] == "term";
+        let is_fw_reject = is_fw_term && refs[8] == "then" && refs.get(9) == Some(&"reject");
+        let fw_port_canon = if is_fw_term
+            && refs[8] == "from"
+            && matches!(refs.get(9), Some(&"source-port" | &"destination-port"))
+        {
+            refs.get(10).and_then(|port_tok| {
+                let c = canonicalize_port_range_token_cow(port_tok);
+                (c.as_ref() != *port_tok).then_some(c)
+            })
+        } else {
+            None
+        };
+
+        let is_static_reject =
+            refs.last() == Some(&"reject") && refs.contains(&"static") && refs.contains(&"route");
+
+        if !is_port_mode
+            && !is_fw_reject
+            && fw_port_canon.is_none()
+            && !is_static_reject
+            && !line.contains("  ")
+            && !line.contains('\t')
+        {
+            return Cow::Borrowed(line);
+        }
+
+        let mut out = String::with_capacity(line.len() + 8);
+        let last_idx = refs.len().saturating_sub(1);
+        for (idx, &tok) in refs.iter().enumerate() {
+            if idx > 0 {
+                out.push(' ');
+            }
+            if idx == 7 && is_port_mode {
+                out.push_str("interface-mode");
+            } else if idx == 9 && is_fw_reject {
+                out.push_str("discard");
+            } else if idx == 10
+                && let Some(ref port_c) = fw_port_canon
+            {
+                out.push_str(port_c);
+            } else if idx == last_idx && is_static_reject {
+                out.push_str("discard");
+            } else {
+                out.push_str(tok);
+            }
+        }
+        return Cow::Owned(out);
+    }
+
+    Cow::Owned(canonicalize_junos_set_line_quoted(line))
+}
+
+fn canonicalize_junos_set_line_quoted(line: &str) -> String {
+    let mut out = tokenize_junos_line(line);
+    if out.first().map(String::as_str) != Some("set") {
         return line.to_string();
     }
 
-    let mut out = tokens.clone();
-
     // Normalize legacy `port-mode` -> `interface-mode`
-    if refs.len() >= 8
-        && refs[1] == "interfaces"
-        && refs[3] == "unit"
-        && refs[5] == "family"
-        && refs[6] == "ethernet-switching"
-        && refs[7] == "port-mode"
+    if out.len() >= 8
+        && out[1] == "interfaces"
+        && out[3] == "unit"
+        && out[5] == "family"
+        && out[6] == "ethernet-switching"
+        && out[7] == "port-mode"
     {
         out[7] = "interface-mode".to_string();
     }
 
     // Normalize `then reject` -> `then discard` on firewall filters
-    if refs.len() >= 9
-        && refs[1] == "firewall"
-        && refs[2] == "family"
-        && refs[4] == "filter"
-        && refs[6] == "term"
+    if out.len() >= 9
+        && out[1] == "firewall"
+        && out[2] == "family"
+        && out[4] == "filter"
+        && out[6] == "term"
     {
-        if refs[8] == "then" && refs.get(9) == Some(&"reject") {
+        if out[8] == "then" && out.get(9).map(String::as_str) == Some("reject") {
             out[9] = "discard".to_string();
-        } else if refs[8] == "from"
-            && matches!(refs.get(9), Some(&"source-port" | &"destination-port"))
-            && let Some(port_tok) = refs.get(10)
+        } else if out[8] == "from"
+            && matches!(
+                out.get(9).map(String::as_str),
+                Some("source-port" | "destination-port")
+            )
+            && let Some(port_tok) = out.get(10)
         {
-            out[10] = canonicalize_port_range_token(port_tok);
+            out[10] = canonicalize_port_range_token_cow(port_tok).into_owned();
         }
     }
 
     // Normalize `reject` -> `discard` on static routes
-    if let Some(last) = out.last_mut()
-        && last == "reject"
-        && refs.contains(&"static")
-        && refs.contains(&"route")
+    if out.last().map(String::as_str) == Some("reject")
+        && out.iter().any(|t| t == "static")
+        && out.iter().any(|t| t == "route")
+        && let Some(last) = out.last_mut()
     {
         *last = "discard".to_string();
     }
@@ -311,15 +409,17 @@ fn canonicalize_junos_set_line(line: &str) -> String {
     format_junos_tokens(&out)
 }
 
-fn canonicalize_port_range_token(tok: &str) -> String {
+fn canonicalize_port_range_token_cow(tok: &str) -> Cow<'_, str> {
     if let Some((start, end)) = tok.split_once('-') {
-        format!(
-            "{}-{}",
-            canonicalize_port_token(start),
-            canonicalize_port_token(end)
-        )
+        let cs = canonicalize_port_token_cow(start);
+        let ce = canonicalize_port_token_cow(end);
+        if cs.as_ref() == start && ce.as_ref() == end {
+            Cow::Borrowed(tok)
+        } else {
+            Cow::Owned(format!("{cs}-{ce}"))
+        }
     } else {
-        canonicalize_port_token(tok)
+        canonicalize_port_token_cow(tok)
     }
 }
 
@@ -1181,11 +1281,11 @@ fn finalize_v6_filters(
 
 fn parse_junos_port_range(raw: &str) -> Option<PortRange> {
     if let Some((start_str, end_str)) = raw.split_once('-') {
-        let start = canonicalize_port_token(start_str).parse::<u16>().ok()?;
-        let end = canonicalize_port_token(end_str).parse::<u16>().ok()?;
+        let start = canonicalize_port_token_cow(start_str).parse::<u16>().ok()?;
+        let end = canonicalize_port_token_cow(end_str).parse::<u16>().ok()?;
         PortRange::new(start, end).ok()
     } else {
-        let port = canonicalize_port_token(raw).parse::<u16>().ok()?;
+        let port = canonicalize_port_token_cow(raw).parse::<u16>().ok()?;
         Some(PortRange::single(port))
     }
 }

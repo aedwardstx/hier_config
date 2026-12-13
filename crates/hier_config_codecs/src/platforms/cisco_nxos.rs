@@ -9,7 +9,7 @@ use crate::evpn_topo_codecs::{
     emit_vlan_rewrite_line, lower_fhrp_line, lower_nxos_nve_stanza, lower_nxos_vpc_domain,
     lower_tunnel_line, lower_vlan_rewrite_line,
 };
-use crate::platforms::arista_eos::canonicalize_port_token;
+use crate::platforms::arista_eos::canonicalize_port_token_cow;
 use crate::policy_fwd::{
     emit_policy_fwd, lower_interface_pbr_leaf, lower_policy_fwd_top_node,
     parse_acl_network_object_group, parse_acl_service_object_group, synthesize_pbr_policies,
@@ -30,6 +30,7 @@ use hier_config_ir::schema::{
     RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
     StructureRef, SwitchportMode,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -49,62 +50,17 @@ impl PlatformCodec for CiscoNxosCodec {
     }
 
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
-        let mut out = Tree::new(tree.driver.clone());
+        self.canonicalize_owned_tree(tree.clone())
+    }
+
+    fn canonicalize_owned_tree(&self, mut tree: Tree) -> Result<Tree, LowerError> {
         let root_children: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
 
         for child_id in root_children {
-            let Some(node) = tree.get(child_id) else {
-                continue;
-            };
-            let text = node.text.trim();
-            if text.is_empty() {
-                continue;
-            }
-
-            if let Some(rest) = text.strip_prefix("interface ") {
-                let canonical_name = canonicalize_nxos_interface_name(rest.trim());
-                let header = format!("interface {canonical_name}");
-                let new_parent = out.add_child(out.root, &header, false, false)?;
-                canonicalize_interface_children(tree, child_id, &mut out, new_parent)?;
-                continue;
-            }
-
-            if text.starts_with("vrf context ") {
-                let new_parent = out.add_child(out.root, text, false, false)?;
-                canonicalize_vrf_children(tree, child_id, &mut out, new_parent)?;
-                continue;
-            }
-
-            if text.starts_with("ip access-list ") || text.starts_with("ipv6 access-list ") {
-                let new_parent = out.add_child(out.root, text, false, false)?;
-                canonicalize_acl_children(
-                    tree,
-                    child_id,
-                    &mut out,
-                    new_parent,
-                    text.starts_with("ipv6 "),
-                )?;
-                continue;
-            }
-
-            if text.starts_with("ip route ") || text.starts_with("ipv6 route ") {
-                let canonical_line = canonicalize_static_route_line(text);
-                let new_parent = out.add_child(out.root, &canonical_line, false, false)?;
-                copy_children_verbatim(tree, child_id, &mut out, new_parent)?;
-                continue;
-            }
-
-            if text.starts_with("vlan ") {
-                let new_parent = out.add_child(out.root, text, false, false)?;
-                canonicalize_vlan_children(tree, child_id, &mut out, new_parent)?;
-                continue;
-            }
-
-            let new_parent = out.add_child(out.root, text, false, false)?;
-            copy_children_verbatim(tree, child_id, &mut out, new_parent)?;
+            canonicalize_nxos_root_node_in_place(&mut tree, child_id);
         }
 
-        Ok(out)
+        Ok(tree)
     }
 
     fn lower(
@@ -113,12 +69,8 @@ impl PlatformCodec for CiscoNxosCodec {
         consumed: &mut ConsumedNodes,
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
-        let root_children: Vec<NodeId> = canonical_tree.arena[canonical_tree.root]
-            .children
-            .iter()
-            .collect();
 
-        for child_id in root_children {
+        for child_id in canonical_tree.arena[canonical_tree.root].children.iter() {
             lower_nxos_root_node(canonical_tree, child_id, &mut model, consumed);
         }
         crate::eigrp_rip_codecs::lower_eigrp_rip_and_interface_metrics(
@@ -162,326 +114,408 @@ impl PlatformCodec for CiscoNxosCodec {
     }
 }
 
+fn canonicalize_nxos_root_node_in_place(tree: &mut Tree, child_id: NodeId) {
+    let trimmed = tree.arena[child_id].text.trim();
+    if trimmed.is_empty() {
+        tree.delete_child(child_id);
+        return;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("interface ") {
+        let raw_name = rest.trim();
+        let canonical_name = canonicalize_nxos_interface_name_cow(raw_name);
+        if matches!(canonical_name, Cow::Owned(_))
+            || tree.arena[child_id].text.as_ref() != trimmed
+            || raw_name.len() != rest.len()
+        {
+            let header = format!("interface {canonical_name}");
+            if tree.arena[child_id].text.as_ref() != header {
+                tree.set_text(child_id, &header);
+            }
+        }
+        canonicalize_interface_children_in_place(tree, child_id);
+        return;
+    }
+
+    if trimmed.starts_with("ip route ") || trimmed.starts_with("ipv6 route ") {
+        let canonical = canonicalize_static_route_line_cow(trimmed);
+        if tree.arena[child_id].text.as_ref() != canonical.as_ref() {
+            let owned = canonical.into_owned();
+            tree.set_text(child_id, &owned);
+        }
+        return;
+    }
+
+    if tree.arena[child_id].text.as_ref() != trimmed {
+        let owned = trimmed.to_string();
+        tree.set_text(child_id, &owned);
+    }
+
+    let text = tree.arena[child_id].text.as_ref();
+    if text.starts_with("vrf context ") {
+        canonicalize_vrf_children_in_place(tree, child_id);
+    } else if text.starts_with("ip access-list ") || text.starts_with("ipv6 access-list ") {
+        canonicalize_acl_children_in_place(tree, child_id, text.starts_with("ipv6 "));
+    } else if text.starts_with("vlan ") {
+        canonicalize_vlan_children_in_place(tree, child_id);
+    }
+}
+
+fn canonicalize_nxos_interface_name_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    let Some(digit_idx) = trimmed.find(|c: char| c.is_ascii_digit()) else {
+        return Cow::Borrowed(trimmed);
+    };
+    let (prefix, suffix) = trimmed.split_at(digit_idx);
+    let canonical = if prefix.eq_ignore_ascii_case("ethernet")
+        || prefix.eq_ignore_ascii_case("eth")
+        || prefix.eq_ignore_ascii_case("et")
+    {
+        "Ethernet"
+    } else if prefix.eq_ignore_ascii_case("port-channel")
+        || prefix.eq_ignore_ascii_case("portchannel")
+        || prefix.eq_ignore_ascii_case("po")
+    {
+        "port-channel"
+    } else if prefix.eq_ignore_ascii_case("loopback") || prefix.eq_ignore_ascii_case("lo") {
+        "loopback"
+    } else if prefix.eq_ignore_ascii_case("vlan") || prefix.eq_ignore_ascii_case("vl") {
+        "Vlan"
+    } else if prefix.eq_ignore_ascii_case("mgmt") {
+        "mgmt"
+    } else if prefix.eq_ignore_ascii_case("null") {
+        "Null"
+    } else {
+        return Cow::Borrowed(trimmed);
+    };
+    if prefix == canonical {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(format!("{canonical}{suffix}"))
+    }
+}
+
 /// Expands abbreviated Cisco NX-OS interface names to canonical form.
 ///
 /// Uses `port-channel` (lowercase) to match `CiscoNxosInterfaceOps::bundle_prefix`.
 #[must_use]
 pub fn canonicalize_nxos_interface_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-
-    let prefixes: &[(&str, &str)] = &[
-        ("ethernet", "Ethernet"),
-        ("eth", "Ethernet"),
-        ("et", "Ethernet"),
-        ("port-channel", "port-channel"),
-        ("portchannel", "port-channel"),
-        ("po", "port-channel"),
-        ("loopback", "loopback"),
-        ("lo", "loopback"),
-        ("vlan", "Vlan"),
-        ("vl", "Vlan"),
-        ("mgmt", "mgmt"),
-        ("null", "Null"),
-    ];
-
-    for (abbr, canonical) in prefixes {
-        if let Some(suffix) = lower.strip_prefix(abbr)
-            && suffix.starts_with(|c: char| c.is_ascii_digit())
-        {
-            return format!("{canonical}{suffix}");
-        }
-    }
-
-    trimmed.to_string()
+    canonicalize_nxos_interface_name_cow(raw).into_owned()
 }
 
-fn copy_children_verbatim(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
+fn canonicalize_vlan_children_in_place(tree: &mut Tree, parent_id: NodeId) {
+    let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
     for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let new_id = dest.add_child(dst_parent, &node.text, false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
-        }
-    }
-    Ok(())
-}
-
-fn canonicalize_vlan_children(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
-    for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let text = node.text.trim();
+        let text = tree.arena[child_id].text.trim();
         if text == "no shutdown" || text == "state active" {
+            tree.delete_child(child_id);
             continue;
         }
-        let canonical = if text == "shutdown" {
-            "state suspend"
-        } else {
-            text
-        };
-        let new_id = dest.add_child(dst_parent, canonical, false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
+        if text == "shutdown" {
+            tree.set_text(child_id, "state suspend");
+        } else if tree.arena[child_id].text.as_ref() != text {
+            let owned = text.to_string();
+            tree.set_text(child_id, &owned);
         }
     }
-    Ok(())
 }
 
-fn canonicalize_vrf_children(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
+fn canonicalize_vrf_children_in_place(tree: &mut Tree, parent_id: NodeId) {
+    let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
     for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let text = node.text.trim();
+        let text = tree.arena[child_id].text.trim();
         if text.starts_with("ip route ") || text.starts_with("ipv6 route ") {
-            let canonical_line = canonicalize_static_route_line(text);
-            let new_id = dest.add_child(dst_parent, &canonical_line, false, false)?;
-            if node.is_branch() {
-                copy_children_verbatim(source, child_id, dest, new_id)?;
+            let canonical = canonicalize_static_route_line_cow(text);
+            if tree.arena[child_id].text.as_ref() != canonical.as_ref() {
+                let owned = canonical.into_owned();
+                tree.set_text(child_id, &owned);
             }
             continue;
         }
-        let new_id = dest.add_child(dst_parent, text, false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
+        if tree.arena[child_id].text.as_ref() != text {
+            let owned = text.to_string();
+            tree.set_text(child_id, &owned);
         }
     }
-    Ok(())
 }
 
-fn canonicalize_interface_children(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
+fn canonicalize_interface_children_in_place(tree: &mut Tree, parent_id: NodeId) {
+    let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
     let has_explicit_switchport_mode = children.iter().any(|&id| {
-        source.get(id).is_some_and(|n| {
-            let t = n.text.trim();
-            t == "switchport mode access" || t == "switchport mode trunk"
-        })
+        let t = tree.arena[id].text.trim();
+        t == "switchport mode access" || t == "switchport mode trunk"
     });
 
     let mut allowed_vlans = BTreeSet::new();
-    let mut emitted_allowed = false;
+    let mut allowed_vlan_nodes: Vec<NodeId> = Vec::new();
 
-    for child_id in &children {
-        if let Some(node) = source.get(*child_id)
-            && let Some(rest) = node
-                .text
-                .trim()
-                .strip_prefix("switchport trunk allowed vlan ")
+    for &child_id in &children {
+        if let Some(rest) = tree.arena[child_id]
+            .text
+            .trim()
+            .strip_prefix("switchport trunk allowed vlan ")
         {
             let trimmed = rest.strip_prefix("add ").unwrap_or(rest).trim();
             if let Some(vlans) = parse_vlan_list(trimmed) {
                 allowed_vlans.extend(vlans);
+                allowed_vlan_nodes.push(child_id);
             }
         }
     }
 
+    let first_allowed_id = allowed_vlan_nodes.first().copied();
+
     for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let text = node.text.trim();
+        let text = tree.arena[child_id].text.trim();
 
         if text == "no shutdown" {
+            tree.delete_child(child_id);
             continue;
         }
         if text == "switchport" {
-            if !has_explicit_switchport_mode {
-                dest.add_child(dst_parent, "switchport mode access", false, false)?;
+            if has_explicit_switchport_mode {
+                tree.delete_child(child_id);
+            } else {
+                tree.set_text(child_id, "switchport mode access");
             }
             continue;
         }
-        if let Some(rest) = text.strip_prefix("switchport trunk allowed vlan ") {
-            let trimmed = rest.strip_prefix("add ").unwrap_or(rest).trim();
-            if parse_vlan_list(trimmed).is_some() && !allowed_vlans.is_empty() {
-                if !emitted_allowed {
-                    let canonical = format!(
-                        "switchport trunk allowed vlan {}",
-                        format_vlan_ranges(&allowed_vlans)
-                    );
-                    dest.add_child(dst_parent, &canonical, false, false)?;
-                    emitted_allowed = true;
+        if !allowed_vlans.is_empty() && allowed_vlan_nodes.contains(&child_id) {
+            if first_allowed_id == Some(child_id) {
+                let canonical = format!(
+                    "switchport trunk allowed vlan {}",
+                    format_vlan_ranges(&allowed_vlans)
+                );
+                if tree.arena[child_id].text.as_ref() != canonical {
+                    tree.set_text(child_id, &canonical);
                 }
-                continue;
+            } else {
+                tree.delete_child(child_id);
             }
+            continue;
         }
 
-        let canonical_line = if let Some(rest) = text.strip_prefix("ip address ") {
-            canonicalize_ip_address_line(rest.trim())
+        let canonical_line: Cow<'_, str> = if let Some(rest) = text.strip_prefix("ip address ") {
+            canonicalize_ip_address_line_cow(text, rest.trim())
         } else if let Some(group_id) = parse_channel_group(text) {
-            format!("channel-group {group_id} mode active")
+            Cow::Owned(format!("channel-group {group_id} mode active"))
         } else if let Some(rest) = text.strip_prefix("ipv6 access-group ") {
-            format!("ipv6 traffic-filter {}", rest.trim())
+            Cow::Owned(format!("ipv6 traffic-filter {}", rest.trim()))
         } else {
-            text.to_string()
+            Cow::Borrowed(text)
         };
 
-        let new_id = dest.add_child(dst_parent, &canonical_line, false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
+        if tree.arena[child_id].text.as_ref() != canonical_line.as_ref() {
+            let owned = canonical_line.into_owned();
+            tree.set_text(child_id, &owned);
         }
     }
-    Ok(())
 }
 
-fn canonicalize_ip_address_line(rest: &str) -> String {
-    let tokens: Vec<&str> = rest.split_whitespace().collect();
-    if tokens.len() >= 2
-        && let (Ok(ip), Ok(mask)) = (tokens[0].parse::<Ipv4Addr>(), tokens[1].parse::<Ipv4Addr>())
+fn canonicalize_ip_address_line_cow<'a>(full_line: &'a str, rest: &str) -> Cow<'a, str> {
+    let mut iter = rest.split_whitespace();
+    let Some(first) = iter.next() else {
+        return Cow::Borrowed(full_line);
+    };
+    let Some(second) = iter.next() else {
+        return Cow::Borrowed(full_line);
+    };
+    if let (Ok(ip), Ok(mask)) = (first.parse::<Ipv4Addr>(), second.parse::<Ipv4Addr>())
         && let Some(prefix_len) = mask_to_prefix_len(mask)
     {
         let mut line = format!("ip address {ip}/{prefix_len}");
-        for extra in &tokens[2..] {
+        for extra in iter {
             line.push(' ');
             line.push_str(extra);
         }
-        return line;
+        return Cow::Owned(line);
     }
-    format!("ip address {rest}")
+    Cow::Borrowed(full_line)
 }
 
-fn canonicalize_static_route_line(text: &str) -> String {
+fn canonicalize_static_route_line_cow(text: &str) -> Cow<'_, str> {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.len() < 4 {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     let is_v6 = tokens[0] == "ipv6";
-    let mut idx = 2;
-    let mut out = vec![tokens[0].to_string(), tokens[1].to_string()];
+    let idx = 2;
+    let needs_mask_conv = !is_v6
+        && idx + 1 < tokens.len()
+        && tokens[idx].parse::<Ipv4Addr>().is_ok()
+        && tokens[idx + 1]
+            .parse::<Ipv4Addr>()
+            .ok()
+            .and_then(mask_to_prefix_len)
+            .is_some();
+    let nh_idx = if needs_mask_conv { idx + 2 } else { idx + 1 };
+    let needs_nh_conv = nh_idx < tokens.len()
+        && tokens[nh_idx].parse::<IpAddr>().is_err()
+        && matches!(
+            canonicalize_nxos_interface_name_cow(tokens[nh_idx]),
+            Cow::Owned(_)
+        );
+
+    if !needs_mask_conv && !needs_nh_conv && !text.contains("  ") && !text.contains('\t') {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    out.push_str(tokens[0]);
+    out.push(' ');
+    out.push_str(tokens[1]);
+    let mut cur = 2;
 
     if !is_v6
-        && idx + 1 < tokens.len()
+        && cur + 1 < tokens.len()
         && let (Ok(net), Ok(mask)) = (
-            tokens[idx].parse::<Ipv4Addr>(),
-            tokens[idx + 1].parse::<Ipv4Addr>(),
+            tokens[cur].parse::<Ipv4Addr>(),
+            tokens[cur + 1].parse::<Ipv4Addr>(),
         )
         && let Some(prefix_len) = mask_to_prefix_len(mask)
     {
-        out.push(format!("{net}/{prefix_len}"));
-        idx += 2;
-    } else if idx < tokens.len() {
-        out.push(tokens[idx].to_string());
-        idx += 1;
+        let _ = write!(out, " {net}/{prefix_len}");
+        cur += 2;
+    } else if cur < tokens.len() {
+        out.push(' ');
+        out.push_str(tokens[cur]);
+        cur += 1;
     }
 
-    if idx < tokens.len() {
-        let nh = tokens[idx];
+    if cur < tokens.len() {
+        let nh = tokens[cur];
+        out.push(' ');
         if nh.parse::<IpAddr>().is_ok() {
-            out.push(nh.to_string());
+            out.push_str(nh);
         } else {
-            out.push(canonicalize_nxos_interface_name(nh));
+            out.push_str(&canonicalize_nxos_interface_name_cow(nh));
         }
-        idx += 1;
+        cur += 1;
     }
 
-    for extra in &tokens[idx..] {
-        out.push((*extra).to_string());
+    for extra in &tokens[cur..] {
+        out.push(' ');
+        out.push_str(extra);
     }
 
-    out.join(" ")
+    Cow::Owned(out)
 }
 
-fn canonicalize_acl_children(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-    is_v6: bool,
-) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
-    for (idx, child_id) in children.into_iter().enumerate() {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
+fn canonicalize_acl_children_in_place(tree: &mut Tree, parent_id: NodeId, is_v6: bool) {
+    let children: Vec<NodeId> = tree.arena[parent_id].children.as_slice().to_vec();
+    for (idx, &child_id) in children.iter().enumerate() {
         let default_seq = u32::try_from(idx + 1)
             .unwrap_or(u32::MAX / ACL_SEQ_STEP)
             .saturating_mul(ACL_SEQ_STEP);
-        let canonical_line = canonicalize_acl_line(node.text.trim(), is_v6, default_seq);
-        let new_id = dest.add_child(dst_parent, &canonical_line, false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
+        let updated = {
+            let raw = tree.arena[child_id].text.as_ref();
+            let canonical = canonicalize_acl_line_cow(raw.trim(), is_v6, default_seq);
+            (raw != canonical.as_ref()).then(|| canonical.into_owned())
+        };
+        if let Some(owned) = updated {
+            tree.set_text(child_id, &owned);
         }
     }
-    Ok(())
 }
 
-fn canonicalize_acl_line(line: &str, is_v6: bool, default_seq: u32) -> String {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.is_empty() {
-        return String::new();
-    }
-    let has_seq = tokens[0].parse::<u32>().is_ok();
-    let starts_with_action = matches!(tokens[0], "permit" | "deny");
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len() + 1);
-    if !has_seq && starts_with_action {
-        out.push(default_seq.to_string());
-    }
-
+fn nxos_acl_tokens_need_canonicalization(tokens: &[&str], is_v6: bool) -> bool {
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i];
         if tok == "host" && i + 1 < tokens.len() {
             let next = tokens[i + 1];
+            if (!is_v6 && next.parse::<Ipv4Addr>().is_ok())
+                || (is_v6 && next.parse::<Ipv6Addr>().is_ok())
+            {
+                return true;
+            }
+        } else if matches!(tok, "eq" | "neq" | "lt" | "gt") && i + 1 < tokens.len() {
+            if canonicalize_port_token_cow(tokens[i + 1]).as_ref() != tokens[i + 1] {
+                return true;
+            }
+            i += 2;
+            continue;
+        } else if tok == "range" && i + 2 < tokens.len() {
+            if canonicalize_port_token_cow(tokens[i + 1]).as_ref() != tokens[i + 1]
+                || canonicalize_port_token_cow(tokens[i + 2]).as_ref() != tokens[i + 2]
+            {
+                return true;
+            }
+            i += 3;
+            continue;
+        } else if tok == "established" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn canonicalize_acl_line_cow(line: &str, is_v6: bool, default_seq: u32) -> Cow<'_, str> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let has_seq = tokens[0].parse::<u32>().is_ok();
+    let starts_with_action = matches!(tokens[0], "permit" | "deny");
+    let changed = (!has_seq && starts_with_action)
+        || line.contains("  ")
+        || line.contains('\t')
+        || nxos_acl_tokens_need_canonicalization(&tokens, is_v6);
+
+    if !changed {
+        return Cow::Borrowed(line);
+    }
+
+    let mut out = String::with_capacity(line.len() + 12);
+    if !has_seq && starts_with_action {
+        let _ = write!(out, "{default_seq}");
+    }
+
+    let mut i = 0;
+    while i < tokens.len() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let tok = tokens[i];
+        if tok == "host" && i + 1 < tokens.len() {
+            let next = tokens[i + 1];
             if !is_v6 && next.parse::<Ipv4Addr>().is_ok() {
-                out.push(format!("{next}/32"));
+                let _ = write!(out, "{next}/32");
                 i += 2;
                 continue;
             }
             if is_v6 && next.parse::<Ipv6Addr>().is_ok() {
-                out.push(format!("{next}/128"));
+                let _ = write!(out, "{next}/128");
                 i += 2;
                 continue;
             }
         }
         if matches!(tok, "eq" | "neq" | "lt" | "gt") && i + 1 < tokens.len() {
-            out.push(tok.to_string());
-            out.push(canonicalize_port_token(tokens[i + 1]));
+            out.push_str(tok);
+            out.push(' ');
+            out.push_str(&canonicalize_port_token_cow(tokens[i + 1]));
             i += 2;
             continue;
         }
         if tok == "range" && i + 2 < tokens.len() {
-            out.push(tok.to_string());
-            out.push(canonicalize_port_token(tokens[i + 1]));
-            out.push(canonicalize_port_token(tokens[i + 2]));
+            out.push_str(tok);
+            out.push(' ');
+            out.push_str(&canonicalize_port_token_cow(tokens[i + 1]));
+            out.push(' ');
+            out.push_str(&canonicalize_port_token_cow(tokens[i + 2]));
             i += 3;
             continue;
         }
         if tok == "established" {
-            out.push("rst".to_string());
-            out.push("ack".to_string());
+            out.push_str("rst ack");
             i += 1;
             continue;
         }
-        out.push(tok.to_string());
+        out.push_str(tok);
         i += 1;
     }
-    out.join(" ")
+    Cow::Owned(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -510,10 +544,15 @@ fn lower_nxos_root_node(
     } else if let Some(rest) = text.strip_prefix("vlan ") {
         lower_vlan_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("interface ") {
-        if rest.trim().to_ascii_lowercase().starts_with("nve") {
+        let iface = rest.trim();
+        if iface
+            .as_bytes()
+            .get(..3)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"nve"))
+        {
             lower_nxos_nve_stanza(tree, child_id, model, consumed);
         } else {
-            lower_interface_stanza(tree, child_id, rest.trim(), model, consumed);
+            lower_interface_stanza(tree, child_id, iface, model, consumed);
         }
     } else if let Some(rest) = text.strip_prefix("vpc domain ") {
         lower_nxos_vpc_domain(tree, child_id, rest.trim(), model, consumed);
@@ -1380,7 +1419,7 @@ fn parse_port_matcher(tokens: &[&str], idx: &mut usize) -> Vec<PortRange> {
 }
 
 fn parse_port(tok: &str) -> Option<u16> {
-    canonicalize_port_token(tok).parse::<u16>().ok()
+    canonicalize_port_token_cow(tok).parse::<u16>().ok()
 }
 
 type AclTail = (Option<TcpFlags>, Option<u8>, Option<u8>, bool);

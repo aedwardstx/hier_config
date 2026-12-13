@@ -326,10 +326,7 @@ pub fn lower_ios_eos_ospf_interface_network_types(
         let Some(raw_name) = top_text.strip_prefix("interface ") else {
             continue;
         };
-        let iface_name = canonicalize_iface(raw_name.trim());
-        if iface_name.is_empty() {
-            continue;
-        }
+        let mut iface_name_cache: Option<String> = None;
         for child_id in tree.arena[top_id].children.iter() {
             let child = tree.arena[child_id].text.trim();
             let net_type = match child {
@@ -341,12 +338,16 @@ pub fn lower_ios_eos_ospf_interface_network_types(
             let Some(nt) = net_type else {
                 continue;
             };
+            let iface_name =
+                iface_name_cache.get_or_insert_with(|| canonicalize_iface(raw_name.trim()));
+            if iface_name.is_empty() {
+                break;
+            }
             let iface_vrf = model
                 .interfaces
-                .get(&iface_name)
+                .get(iface_name.as_str())
                 .and_then(|i| i.vrf.as_deref())
-                .unwrap_or(DEFAULT_VRF)
-                .to_string();
+                .unwrap_or(DEFAULT_VRF);
             let proc_key = model
                 .ospf_processes
                 .iter()

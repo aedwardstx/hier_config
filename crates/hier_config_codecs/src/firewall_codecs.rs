@@ -654,12 +654,11 @@ struct IosInspectPolicyEntry {
 /// `interface ... / zone-member security`, `class-map type inspect`,
 /// `policy-map type inspect`, and `zone-pair security`) into `model`.
 pub fn lower_ios_zbfw(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
-    let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
     let mut inspect_classes: BTreeMap<String, IosInspectClass> = BTreeMap::new();
     let mut inspect_policies: BTreeMap<String, Vec<IosInspectPolicyEntry>> = BTreeMap::new();
     let mut zone_pairs: Vec<(String, String, String, Option<String>)> = Vec::new();
 
-    for top_id in top_ids {
+    for top_id in tree.arena[tree.root].children.iter() {
         let Some(node) = tree.get(top_id) else {
             continue;
         };
@@ -699,7 +698,7 @@ fn lower_ios_interface_zone_members(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let iface_name = canonicalize_interface_name(iface_raw);
+    let mut iface_name_cache: Option<String> = None;
     for child_id in tree.arena[iface_id].children.iter() {
         let Some(child) = tree.get(child_id) else {
             continue;
@@ -711,6 +710,8 @@ fn lower_ios_interface_zone_members(
             .map(str::trim)
             && !zone_name.is_empty()
         {
+            let iface_name =
+                iface_name_cache.get_or_insert_with(|| canonicalize_interface_name(iface_raw));
             model
                 .security_zones
                 .entry(zone_name.to_string())

@@ -32,12 +32,16 @@ pub fn lower_eigrp_rip_and_interface_metrics<F>(
 ) where
     F: Fn(&str) -> String,
 {
-    let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
-    for top_id in top_ids {
+    for top_id in tree.arena[tree.root].children.iter() {
         let text = tree.arena[top_id].text.trim();
         if let Some(rest) = text.strip_prefix("interface ") {
-            let canonical_name = canonicalize_iface(rest.trim());
-            lower_interface_eigrp_metrics(tree, top_id, &canonical_name, model, consumed);
+            let raw_trimmed = rest.trim();
+            if model.interfaces.contains_key(raw_trimmed) {
+                lower_interface_eigrp_metrics(tree, top_id, raw_trimmed, model, consumed);
+            } else {
+                let canonical_name = canonicalize_iface(raw_trimmed);
+                lower_interface_eigrp_metrics(tree, top_id, &canonical_name, model, consumed);
+            }
         } else if text.starts_with("router eigrp ") {
             lower_eigrp_process(tree, top_id, model, consumed, &canonicalize_iface);
         } else if text == "router rip" || text.starts_with("router rip ") {
@@ -56,8 +60,7 @@ fn lower_interface_eigrp_metrics(
     let Some(iface) = model.interfaces.get_mut(canonical_name) else {
         return;
     };
-    let children: Vec<NodeId> = tree.arena[iface_id].children.iter().collect();
-    for child_id in children {
+    for child_id in tree.arena[iface_id].children.iter() {
         let text = tree.arena[child_id].text.trim();
         if let Some(rest) = text.strip_prefix("bandwidth ") {
             if let Ok(kbps) = rest.trim().parse::<u32>()
