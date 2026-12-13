@@ -70,15 +70,16 @@ Adopt **Option A**. BGP routes and enterprise ACLs exhibit massive structural re
    - Add `ipv6_unicast_enabled` / per-AF neighbor policy bindings on `BgpProcess` and `Ospfv3Process` IR models, lower/emit Cisco IOS/NX-OS, Arista EOS, and Juniper Junos stanzas, and gate IPv6 convergence behind `ActiveProtocolFlags::{BGP_V6, OSPFV3}`.
 3. **Roaring-Style `HybridBitSet` (`crates/hier_config_dataplane/src/bitset.rs`):**
    - Partition bit indices into `2^16`-bit chunks (`high_key: u16`), storing each chunk as `Chunk::Array(Vec<u16>)` (`<= 512` entries), `Chunk::Runs(Vec<(u16, u16)>)` (contiguous prefix ranges), or `Chunk::Bitmap(Box<[u64; 1024]>)` (`> 512` scattered bits). Drop-in replacement for `AtomBitSet`.
-4. **Interned Route, Path-Attribute & Next-Hop Arenas (`crates/hier_config_dataplane/src/route_arena.rs`):**
+4. **Inheritable Multi-Branch Route, Path-Attribute & Next-Hop Arenas (`crates/hier_config_dataplane/src/route_arena.rs`):**
+   - `RouteArena` is wrapped in `Arc` as an **append-only, copy-on-write inheritable interner pool** so forked branches (`NetworkSnapshot::fork()`) share identical `PrefixId` / `PathAttrId` / `NextHopGroupId` numbering with their parent snapshot without ID remapping during `differentialReachability`.
    - `PrefixArena`: bidirectional `IpPrefix <-> PrefixId(u32)` (`16 B` entry, paid once per unique prefix).
    - `BgpPathAttrArena`: deduplicates `BgpPathAttrs { weight, local_pref, med, origin, as_path: Box<[u32]>, communities: Box<[u64]>, ext_communities: Box<[String]> } -> PathAttrId(u32)`. Standard (`AA:NN`) and 32-bit/large communities pack into `u64` (`0` heap strings for 99.9% of routes).
-   - `NextHopGroupArena`: deduplicates sorted ECMP `Box<[CompactNextHop]> -> NextHopGroupId(u32)` using interned `InterfaceId(u32)` and `VrfId(u16)`.
+   - `NextHopGroupArena`: deduplicates sorted ECMP `Box<[CompactNextHop]> -> NextHopGroupId(u32)` using device-local `IfaceOrdinal(u16)` and `NeighborSlot(u16)` + `VrfId(u16)`.
    - `PackedRibEntry` (`12 B`: `prefix: PrefixId`, `nh_group: NextHopGroupId`, `proto_ad_flags: u16`, `metric_or_idx: u16/u32`) and `PackedBgpEntry` (`12 B`: `prefix: PrefixId`, `attr: PathAttrId`, `peer_nh: u32`) stored in sorted `Arc<[PackedRibEntry]>` slices per VRF.
-   - `Arc<VrfFib>` Equivalence Caching: hash `(Arc::as_ptr(rib_slice) / rib_hash, local_ips_hash)` so VRFs with identical forwarding outcomes share one `Arc<VrfFib>`, and compile FIB tries lazily on first dataplane query for non-transit BMP monitors.
+   - `Arc<VrfFib>` Equivalence Caching: encode FIB forwarding actions relative to **device-local `(IfaceOrdinal(u16), NeighborSlot(u16))`** resolved through a compact per-device neighbor table (`Vec<Option<IpAddr>>`), then hash `(relative_rib_hash, local_ips_shape_hash)` so structurally identical leaf/branch routers share one `Arc<VrfFib>` even with distinct `/30` next-hop IPs. Compile FIB tries lazily on first dataplane query for non-transit BMP monitors.
    - Safe Cold BMP `Adj-RIB-In` Store (`bmp_store.rs`): stream per-peer BMP updates, retain winning/multipath `Loc-RIB` in hot RAM, and write compressed/segmented `PackedBgpEntry` pages to disk read on demand via safe `std::fs::File` block reads.
-5. **Content-Addressed `Arc<CanonicalAcl>` & Non-Expanding Object-Groups (`crates/hier_config_ir`, `dataplane`):**
-   - Intern `IpAccessList` / `Ipv6AccessList` into a snapshot-level `AclStore` keyed by semantic content hash, separating `AclLineMeta` (`name`, `sequence`) from packed match fields (`PackedAclLine`, `32 B` V4 / `56 B` V6).
+5. **Self-Contained `Arc<CanonicalAcl>` & Non-Expanding Object-Groups (`crates/hier_config_ir`, `dataplane`):**
+   - Intern `IpAccessList` / `Ipv6AccessList` into a content-addressed `AclStore` returning **`Arc<CanonicalAcl>`** (`Arc::make_mut` on mutation), keeping `hot_lines: Box<[PackedAclLine]>` (`32 B` V4 / `56 B` V6) and `cold_meta: Box<[AclLineMeta]>` (`name`, `sequence`, object-group refs) **together inside `CanonicalAcl`** so standalone `NeutralDeviceConfig` stays 100% self-contained and lossless for `Vendor -> Neutral -> Vendor` rendering.
    - Replace `expand_object_groups_cow` inside `fdd.rs` and `acl.rs` BDD/FDD compilers with per-device memoized object-group diagrams (`og_net_fdd: FxHashMap<String, FddId>`, `og_svc_fdd: FxHashMap<String, FddId>`), intersecting `src_fdd & dst_fdd & svc_fdd` in $O(|S| + |D| + |P|)$.
 
 ## Visual Overview
@@ -147,23 +148,23 @@ flowchart LR
 - **Feature flag:** none
 - **Risks & mitigations:** Small-fabric overhead when `num_decs < 4,096` -> single-chunk fast path keeps 50–500 device fabrics at or below current `17.1 ms` latency.
 
-#### Phase 5 — Global `PrefixArena`, `BgpPathAttrArena` & `NextHopGroupArena` (`8–12 B/route`) (M)
+#### Phase 5 — Inheritable Multi-Branch `PrefixArena`, `BgpPathAttrArena` & `NextHopGroupArena` (`8–12 B/route`) (M)
 
-- **Scope:** Compress converged RIBs and BGP `Loc-RIB` / multipath tables from `~220–380 B/route` to `8–12 B/route` via interned `u32` IDs and flat sorted slices.
+- **Scope:** Compress converged RIBs and BGP `Loc-RIB` / multipath tables from `~220–380 B/route` to `8–12 B/route` via append-only `Arc`-inheritable interned `u32` IDs and flat sorted slices.
 - **Target files:** `crates/hier_config_dataplane/src/route_arena.rs`, `crates/hier_config_dataplane/src/rib.rs`, `crates/hier_config_dataplane/src/control_plane.rs`
-- **Actions:** Implement snapshot-shared `PrefixArena`, `BgpPathAttrArena` (packing standard `AA:NN` and 32-bit communities into `u64`), and `NextHopGroupArena` (interning `InterfaceId` + `Option<IpAddr>` ECMP sets). Back `VrfRib` and `Dataplane` BGP tables with sorted `Arc<[PackedRibEntry]>` (`12 B`) and `Arc<[PackedBgpEntry]>` (`12 B`), reconstructing `RibRoute` / `BgpRoute` views on demand for callers.
-- **Acceptance criteria:** `std::mem::size_of::<PackedRibEntry>() <= 12` and `std::mem::size_of::<PackedBgpEntry>() <= 12` static assertions pass; `/tmp/scale_2500` (`14.06M` routes) Max RSS drops by `>= 3x` (from `9.46 GiB` to `<= 3.0 GiB`) with identical route counts (`cargo test --locked --package hier_config_dataplane --package hier_config_questions`).
+- **Actions:** Implement an append-only `Arc`-shared `RouteArena` (`PrefixArena`, `BgpPathAttrArena` packing standard `AA:NN` and 32-bit communities into `u64`, and `NextHopGroupArena` interning device-local `(IfaceOrdinal(u16), NeighborSlot(u16))` ECMP sets) inheritable across `fork()`. Back `VrfRib` and `Dataplane` BGP tables with sorted `Arc<[PackedRibEntry]>` (`12 B`) and `Arc<[PackedBgpEntry]>` (`12 B`), reconstructing `RibRoute` / `BgpRoute` views on demand for callers.
+- **Acceptance criteria:** `std::mem::size_of::<PackedRibEntry>() <= 12` and `std::mem::size_of::<PackedBgpEntry>() <= 12` static assertions pass; forked branches preserve parent `PrefixId`/`PathAttrId` identity; `/tmp/scale_2500` (`14.06M` routes) Max RSS drops by `>= 3x` (from `9.46 GiB` to `<= 3.0 GiB`) with identical route counts (`cargo test --locked --package hier_config_dataplane --package hier_config_questions`).
 - **Feature flag:** none
 - **Risks & mitigations:** Non-standard string extended communities (`rt:65000:100`) -> intern rare extended/large string communities into a secondary `ExtCommunityId(u32)` table so common standard communities remain zero-heap `u64`s.
 
-#### Phase 6 — Forwarding Equivalence Class (`Arc<VrfFib>`) Sharing & Lazy FIB Compilation (M)
+#### Phase 6 — Relative-Slot Forwarding Equivalence Class (`Arc<VrfFib>`) Sharing & Lazy FIB Compilation (M)
 
-- **Scope:** Deduplicate identical VRF FIB tries across leaf/branch devices and avoid eager FIB construction for non-transit BMP route-reflector VRFs.
+- **Scope:** Deduplicate structurally identical VRF FIB tries across leaf/branch devices (even when concrete `/30` next-hop IPs differ) and avoid eager FIB construction for non-transit BMP route-reflector VRFs.
 - **Target files:** `crates/hier_config_dataplane/src/fib.rs`, `crates/hier_config_dataplane/src/lib.rs`
-- **Actions:** Compute a deterministic 128-bit hash over `(VrfRib slice hash, sorted local interface IPs)` during FIB compilation to share `Arc<VrfFib>` across equivalent VRFs, and wrap per-VRF FIB slots in `OnceLock<Arc<VrfFib>>` (with parallel eager warmup only when all devices are transit routers).
-- **Acceptance criteria:** 1,000 identical VRF tables share a single `Arc<VrfFib>` allocation (`Arc::strong_count == 1000`), and `cargo test --locked --package hier_config_dataplane` passes with zero regressions.
+- **Actions:** Encode `VrfFib` forwarding actions using device-local `(IfaceOrdinal(u16), NeighborSlot(u16))` resolved via a compact per-device neighbor table, compute a deterministic 128-bit hash over the relative FIB structure to share `Arc<VrfFib>` across equivalent leaf/branch VRFs, and wrap per-VRF FIB slots in `OnceLock<Arc<VrfFib>>` for lazy compilation on non-transit monitors.
+- **Acceptance criteria:** Structurally identical leaf/branch routers with distinct `/30` uplink IPs share a single `Arc<VrfFib>` trie (`Arc::strong_count > 1`), and `cargo test --locked --package hier_config_dataplane` passes with zero regressions.
 - **Feature flag:** none
-- **Risks & mitigations:** Connected interface name differences on otherwise similar leaves -> local `/30` connected routes differ per leaf, while shared VRF-lite / default-route / non-local prefix subtries or identical container/host VRFs deduplicate cleanly; keep hashing $O(|RIB|)$ linear.
+- **Risks & mitigations:** Connected local `/30` / `/32` interface routes differing per leaf -> overlay per-device local `/32` accepted IPs and connected subnets cleanly on top of the shared `Arc<VrfFib>` base trie (or hash the non-local base trie separately), keeping lookup $O(\text{bits})$.
 
 #### Phase 7 — Streaming BMP `Adj-RIB-In` Ingestion & Safe Segmented Cold Store (M)
 
@@ -178,14 +179,14 @@ flowchart LR
 
 - **Exit check:** `cargo test --locked --package hier_config_ir --package hier_config_dataplane --package hier_config_questions`
 
-#### Phase 8 — `Arc<CanonicalAcl>` Dedup, Cold Line Metadata & Linear Object-Group Compilation (M)
+#### Phase 8 — Self-Contained `Arc<CanonicalAcl>` Dedup & Linear Object-Group Compilation (M)
 
-- **Scope:** Compress 100M+ fleet-wide ACL lines to `O(unique ACL templates)` in RAM and eliminate Cartesian `Src × Dst × Service` object-group flattening.
+- **Scope:** Compress 100M+ fleet-wide ACL lines to `O(unique ACL templates)` in RAM while keeping `NeutralDeviceConfig` 100% self-contained for lossless round-tripping, and eliminate Cartesian `Src × Dst × Service` object-group flattening.
 - **Target files:** `crates/hier_config_ir/src/schema.rs`, `crates/hier_config_topology/src/lib.rs`, `crates/hier_config_dataplane/src/{acl,fdd,atomic_predicates}.rs`
 - **Actions:**
-  1. Intern ACLs on `NetworkSnapshot` insertion into a content-addressed `AclStore` (`Arc<CanonicalAcl>`), storing `PackedAclLine` (`32 B` IPv4 / `56 B` IPv6) separately from cold `AclLineMeta` (`Option<String>` name, sequence).
+  1. Intern ACLs on `NetworkSnapshot` insertion into a content-addressed `AclStore` returning `Arc<CanonicalAcl>` (`Arc::make_mut` on edit), keeping `hot_lines: Box<[PackedAclLine]>` (`32 B` IPv4 / `56 B` IPv6) and `cold_meta: Box<[AclLineMeta]>` (`Option<Box<str>>` term name, sequence, object-group refs) **together inside `CanonicalAcl`** so standalone `NeutralDeviceConfig` rendering stays 100% lossless.
   2. In `FddArena` and `BddArena` ACL compilers, precompile each referenced `NetworkObjectGroup` and `ServiceObjectGroup` once per device/hash into a cached `FddId` / `BddId` and intersect `src_og & dst_og & svc_og` directly in $O(|S| + |D| + |P|)$ without calling `expand_object_groups_cow`.
-- **Acceptance criteria:** Loading 50,000 device interfaces referencing 5,000-line templated ACLs (**250M deployed ACL lines** across 100 templates) consumes `< 150 MiB` RSS, and an ACL rule referencing `1,000 × 1,000 × 100` object-group entries (`100M` virtual combinations) compiles in `< 10 ms` with 100% concrete `test_filter` equivalence.
+- **Acceptance criteria:** Loading 50,000 device interfaces referencing 5,000-line templated ACLs (**250M deployed ACL lines** across 100 templates) consumes `< 150 MiB` RSS, standalone `NeutralDeviceConfig` round-trip preserves exact term names/sequences, and an ACL rule referencing `1,000 × 1,000 × 100` object-group entries (`100M` virtual combinations) compiles in `< 10 ms` with 100% concrete `test_filter` equivalence.
 - **Feature flag:** none
 - **Risks & mitigations:** Preserving exact line index reporting in `FilterLineReachabilityQuestion` when object-groups are not flattened -> unexpanded `AclLine`s already map 1:1 to source config ACL line indices, making line-shadowing reporting *more* accurate than expanded lines!
 
