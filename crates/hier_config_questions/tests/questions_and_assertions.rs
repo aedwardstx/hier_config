@@ -713,3 +713,166 @@ fn bdd_budget_exceeded_returns_typed_question_error() {
     assert!(matches!(err, QuestionError::BddLimit(_)));
     assert!(err.to_string().contains("BDD node limit exceeded"));
 }
+
+fn build_dual_stack_dataplane() -> Dataplane {
+    let r1_cfg = "\
+hostname r1
+interface Loopback0
+ ip address 192.0.2.1 255.255.255.255
+ ipv6 address 2001:db8:ff::1/128
+interface GigabitEthernet0/0
+ ip address 198.51.100.1 255.255.255.252
+ ipv6 address 2001:db8:12::1/64
+ no shutdown
+ip route 203.0.113.0 255.255.255.0 198.51.100.2
+ipv6 route 2001:db8:20::/64 2001:db8:12::2
+ipv6 route 2001:db8:dead::/48 Null0
+";
+    let r2_cfg = "\
+hostname r2
+interface GigabitEthernet0/0
+ ip address 198.51.100.2 255.255.255.252
+ ipv6 address 2001:db8:12::2/64
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 203.0.113.1 255.255.255.0
+ ipv6 address 2001:db8:20::1/64
+ no shutdown
+";
+
+    let r1_dev = lower_tree(&config_from_text(Platform::CiscoIos, r1_cfg).expect("parse r1"))
+        .expect("lower r1");
+    let mut r2_dev = lower_tree(&config_from_text(Platform::CiscoIos, r2_cfg).expect("parse r2"))
+        .expect("lower r2");
+    r2_dev.model.ipv6_acls.insert(
+        "V6_IN".to_owned(),
+        hier_config_ir::Ipv6AccessList {
+            name: "V6_IN".to_owned(),
+            lines: vec![hier_config_ir::Ipv6AclLine {
+                name: Some("10".to_owned()),
+                sequence: Some(10),
+                action: AclAction::Permit,
+                protocol: hier_config_ir::IpProtocol::Tcp,
+                src_prefix: None,
+                dst_prefix: None,
+                src_ports: Vec::new(),
+                dst_ports: vec![hier_config_ir::PortRange::new(443, 443).expect("pr")],
+                tcp_flags: None,
+                icmp_type: None,
+                icmp_code: None,
+                log: false,
+            }],
+        },
+    );
+    if let Some(iface) = r2_dev.model.interfaces.get_mut("GigabitEthernet0/0") {
+        iface.ingress_ipv6_acl = Some("V6_IN".to_owned());
+    }
+
+    let snap = NetworkSnapshot::new()
+        .with_device("r1", r1_dev)
+        .with_device("r2", r2_dev);
+    Dataplane::from_snapshot(&snap)
+}
+
+#[test]
+fn dual_stack_reachability_question_dispatches_ipv6_and_merges_v4_v6_witnesses() {
+    let dp = build_dual_stack_dataplane();
+    let start = StartLocation::node_vrf("r1", hier_config_ir::DEFAULT_VRF);
+
+    // 1. HeaderConstraint::encode_ipv6_fdd rejects V4 and encodes V6/any.
+    let mut fdd_arena = hier_config_dataplane::FddArena::new();
+    assert!(
+        HeaderConstraint::ipv4()
+            .encode_ipv6_fdd(&mut fdd_arena)
+            .is_none()
+    );
+    assert!(
+        HeaderConstraint::ipv6()
+            .encode_ipv6_fdd(&mut fdd_arena)
+            .is_some()
+    );
+    assert!(
+        HeaderConstraint::any()
+            .encode_ipv6_fdd(&mut fdd_arena)
+            .is_some()
+    );
+
+    // 2. Unconstrained IPv6 query dispatches to FactoredReachabilityEngine::reachability_v6.
+    let v6_table = ReachabilityQuestion::new()
+        .with_start_location(start.clone())
+        .with_headers(HeaderConstraint::ipv6())
+        .execute(&dp)
+        .expect("v6 reachability");
+    let v6_disps: std::collections::BTreeSet<String> = v6_table
+        .rows()
+        .iter()
+        .filter_map(|r| {
+            r.get("disposition")
+                .and_then(AnswerValue::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    for expected in [
+        "accepted",
+        "delivered_to_subnet",
+        "denied_in",
+        "no_route",
+        "null_routed",
+    ] {
+        assert!(
+            v6_disps.contains(expected),
+            "missing IPv6 disposition {expected}"
+        );
+    }
+
+    // 3. Unconstrained dual-stack query (`ip_version: None`) runs V4 + V6 and merges witnesses
+    //    deterministically (V4-only + V6-only dispositions both present; shared dispositions
+    //    prefer IPv4 witnesses).
+    let dual_table = ReachabilityQuestion::new()
+        .with_start_location(start)
+        .with_headers(HeaderConstraint::any())
+        .execute(&dp)
+        .expect("dual-stack reachability");
+    let mut by_disp: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for row in dual_table.rows() {
+        let disp = row
+            .get("disposition")
+            .and_then(AnswerValue::as_str)
+            .expect("disp")
+            .to_owned();
+        let dst_ip = match row.get("witness_flow") {
+            Some(AnswerValue::Map(m)) => m
+                .get("dst_ip")
+                .and_then(AnswerValue::as_str)
+                .expect("dst_ip")
+                .to_owned(),
+            other => panic!("unexpected witness_flow: {other:?}"),
+        };
+        assert!(
+            by_disp.insert(disp.clone(), dst_ip).is_none(),
+            "duplicate disposition row for {disp}"
+        );
+    }
+
+    // V6-only dispositions (`null_routed`, `denied_in`) must carry IPv6 witnesses.
+    for v6_only in ["null_routed", "denied_in"] {
+        let ip: IpAddr = by_disp
+            .get(v6_only)
+            .unwrap_or_else(|| panic!("missing {v6_only}"))
+            .parse()
+            .expect("valid ip");
+        assert!(
+            ip.is_ipv6(),
+            "expected IPv6 witness for {v6_only}, got {ip}"
+        );
+    }
+    // Shared dispositions (`accepted`, `delivered_to_subnet`, `no_route`) prefer IPv4 witnesses.
+    for shared in ["accepted", "delivered_to_subnet", "no_route"] {
+        let ip: IpAddr = by_disp
+            .get(shared)
+            .unwrap_or_else(|| panic!("missing {shared}"))
+            .parse()
+            .expect("valid ip");
+        assert!(ip.is_ipv4(), "expected IPv4 witness for {shared}, got {ip}");
+    }
+}

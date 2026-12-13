@@ -3,173 +3,73 @@
 //!
 //! Separates two orthogonal packet-space dimensions:
 //!
-//! 1. **Destination Equivalence Classes ([`DecTable`])**: Maximal elementary IPv4
-//!    destination intervals `[lo..=hi]` induced by the converged FIBs across the
-//!    snapshot. Even a 500-device fabric with 567k RIB entries typically has only
-//!    `~6,000–7,000` unique destination intervals (`< 1 KB` per bitset).
+//! 1. **Destination Equivalence Classes ([`DecTableV4`] / [`DecTableV6`])**: Maximal
+//!    elementary IPv4 (`u32`) and IPv6 (`u128`) destination intervals `[lo..=hi]`
+//!    induced by the converged FIBs across the snapshot. Even a 500-device fabric
+//!    with 567k RIB entries typically has only `~6,000–7,000` unique destination
+//!    intervals.
 //! 2. **Policy Atomic Predicates ([`PolicyApBasis`])**: Mutually disjoint equivalence
 //!    classes compiled from unique ACLs and query header constraints using the
-//!    7-level [`FddArena`] (deduplicated by ACL content).
+//!    8-level [`FddArena`] (deduplicated by ACL content).
 //! 3. **Branch-Local Overlays ([`BranchPredicateOverlay`])**: Immutable-base
 //!    refinement tables allowing forked branches (`pr/*`) to split only the handful
 //!    of base atoms touched by modified policies without mutating `production` or
 //!    `intended/composite`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-use hier_config_ir::{AclLine, DEFAULT_VRF, Ipv4Prefix as IrIpv4Prefix, NatDirection};
+use hier_config_ir::{
+    AclLine, DEFAULT_VRF, Ipv4Prefix as IrIpv4Prefix, Ipv6AclLine, Ipv6Prefix as IrIpv6Prefix,
+    NatDirection, NeutralInterface,
+};
 use hier_config_topology::NodeInterface;
 use rustc_hash::FxHashMap;
 
 use crate::Dataplane;
+use crate::bitset::HybridBitSet;
 use crate::fdd::{FddArena, FddField, FddId};
 use crate::fib::FibAction;
 use crate::header_space::Flow;
 use crate::nat_pbr::expand_object_groups_cow;
 use crate::traceroute::{FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation};
 
-/// Compact 64-bit word-packed bitset for `DecId` and `AtomId` sets.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub struct AtomBitSet {
-    words: Vec<u64>,
-}
-
-impl AtomBitSet {
-    /// Creates an empty bitset sized for `num_bits`.
-    pub fn empty(num_bits: usize) -> Self {
-        Self {
-            words: vec![0u64; num_bits.div_ceil(64)],
-        }
-    }
-
-    /// Creates a bitset with bits `0..num_bits` all set.
-    pub fn all(num_bits: usize) -> Self {
-        let mut words = vec![u64::MAX; num_bits.div_ceil(64)];
-        let rem = num_bits % 64;
-        if rem != 0
-            && let Some(last) = words.last_mut()
-        {
-            *last = (1u64 << rem) - 1;
-        }
-        Self { words }
-    }
-
-    /// Sets bit `idx`.
-    pub fn set(&mut self, idx: usize) {
-        let w = idx / 64;
-        if w >= self.words.len() {
-            self.words.resize(w + 1, 0);
-        }
-        self.words[w] |= 1u64 << (idx % 64);
-    }
-
-    /// Returns `true` if bit `idx` is set.
-    pub fn contains(&self, idx: usize) -> bool {
-        let w = idx / 64;
-        w < self.words.len() && ((self.words[w] >> (idx % 64)) & 1) != 0
-    }
-
-    /// Returns `true` if no bits are set.
-    pub fn is_empty(&self) -> bool {
-        self.words.iter().all(|&w| w == 0)
-    }
-
-    /// Returns the number of set bits.
-    pub fn count_ones(&self) -> usize {
-        self.words.iter().map(|w| w.count_ones() as usize).sum()
-    }
-
-    /// Returns the lowest set bit index, if any.
-    pub fn first_one(&self) -> Option<usize> {
-        for (wi, &w) in self.words.iter().enumerate() {
-            if w != 0 {
-                return Some(wi * 64 + w.trailing_zeros() as usize);
-            }
-        }
-        None
-    }
-
-    /// Iterates over all set bit indices in ascending order.
-    pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
-        self.words.iter().enumerate().flat_map(|(wi, &word)| {
-            let base = wi * 64;
-            let mut rem = word;
-            std::iter::from_fn(move || {
-                if rem == 0 {
-                    return None;
-                }
-                let tz = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                Some(base + tz)
-            })
-        })
-    }
-
-    /// Returns `self & other`.
-    #[must_use]
-    pub fn and(&self, other: &Self) -> Self {
-        let len = self.words.len().min(other.words.len());
-        let mut words = Vec::with_capacity(len);
-        for i in 0..len {
-            words.push(self.words[i] & other.words[i]);
-        }
-        Self { words }
-    }
-
-    /// Returns `self | other`.
-    #[must_use]
-    pub fn or(&self, other: &Self) -> Self {
-        let len = self.words.len().max(other.words.len());
-        let mut words = Vec::with_capacity(len);
-        for i in 0..len {
-            let a = self.words.get(i).copied().unwrap_or(0);
-            let b = other.words.get(i).copied().unwrap_or(0);
-            words.push(a | b);
-        }
-        Self { words }
-    }
-
-    /// Returns `self & !other`.
-    #[must_use]
-    pub fn diff(&self, other: &Self) -> Self {
-        let mut words = Vec::with_capacity(self.words.len());
-        for (i, &a) in self.words.iter().enumerate() {
-            let b = other.words.get(i).copied().unwrap_or(0);
-            words.push(a & !b);
-        }
-        Self { words }
-    }
-
-    /// In-place `self |= other`.
-    pub fn union_with(&mut self, other: &Self) {
-        if other.words.len() > self.words.len() {
-            self.words.resize(other.words.len(), 0);
-        }
-        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
-            *dst |= src;
-        }
-    }
-}
+/// Compact Roaring-style bitset for `DecId` and `AtomId` sets.
+pub type AtomBitSet = HybridBitSet;
 
 /// Inclusive IPv4 destination equivalence class `[lo..=hi]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DecInterval {
+pub struct DecIntervalV4 {
     /// Inclusive lower IPv4 bound.
     pub lo: u32,
     /// Inclusive upper IPv4 bound.
     pub hi: u32,
 }
 
+/// Backward-compatible alias for [`DecIntervalV4`].
+pub type DecInterval = DecIntervalV4;
+
+/// Inclusive IPv6 destination equivalence class `[lo..=hi]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DecIntervalV6 {
+    /// Inclusive lower IPv6 bound.
+    pub lo: u128,
+    /// Inclusive upper IPv6 bound.
+    pub hi: u128,
+}
+
 /// Snapshot-wide IPv4 Destination Equivalence Class (DEC) partition built from
 /// converged FIB prefixes.
 #[derive(Debug, Clone)]
-pub struct DecTable {
-    intervals: Vec<DecInterval>,
+pub struct DecTableV4 {
+    intervals: Vec<DecIntervalV4>,
 }
 
-impl DecTable {
+/// Backward-compatible alias for [`DecTableV4`].
+pub type DecTable = DecTableV4;
+
+impl DecTableV4 {
     /// Builds the coarsest elementary IPv4 destination interval partition across all
     /// FIBs in `dataplane`.
     pub fn from_dataplane(dataplane: &Dataplane) -> Self {
@@ -195,7 +95,7 @@ impl DecTable {
             let lo = pair[0] as u32;
             #[allow(clippy::cast_possible_truncation)]
             let hi = (pair[1] - 1) as u32;
-            intervals.push(DecInterval { lo, hi });
+            intervals.push(DecIntervalV4 { lo, hi });
         }
         Self { intervals }
     }
@@ -211,7 +111,7 @@ impl DecTable {
     }
 
     /// Returns the interval at `dec_id`.
-    pub fn interval(&self, dec_id: usize) -> DecInterval {
+    pub fn interval(&self, dec_id: usize) -> DecIntervalV4 {
         self.intervals[dec_id]
     }
 
@@ -226,6 +126,143 @@ impl DecTable {
             bits.set(idx);
         }
         bits
+    }
+}
+
+/// Snapshot-wide IPv6 Destination Equivalence Class (DEC) partition built from
+/// converged FIB prefixes using overflow-safe `u128` boundary events.
+#[derive(Debug, Clone)]
+pub struct DecTableV6 {
+    intervals: Vec<DecIntervalV6>,
+}
+
+impl DecTableV6 {
+    /// Builds the coarsest elementary IPv6 destination interval partition across all
+    /// FIBs in `dataplane` without overflowing at `u128::MAX` (`ffff:.../128`).
+    pub fn from_dataplane(dataplane: &Dataplane) -> Self {
+        let mut prefixes = Vec::new();
+        for vrf_fibs in dataplane.fibs().values() {
+            for fib in vrf_fibs.values() {
+                for (pfx, _) in fib.ipv6_entries_most_specific_first() {
+                    prefixes.push(pfx);
+                }
+            }
+        }
+        Self::from_prefixes(prefixes)
+    }
+
+    /// Builds the coarsest elementary IPv6 destination interval partition from an
+    /// arbitrary iterator of IPv6 prefixes using checked `u128` start boundaries.
+    pub fn from_prefixes(prefixes: impl IntoIterator<Item = IrIpv6Prefix>) -> Self {
+        let mut starts: Vec<u128> = Vec::with_capacity(256);
+        starts.push(0);
+
+        for pfx in prefixes {
+            let (lo, hi) = ipv6_bounds(pfx);
+            starts.push(lo);
+            if let Some(after) = hi.checked_add(1) {
+                starts.push(after);
+            }
+        }
+        starts.sort_unstable();
+        starts.dedup();
+
+        let mut intervals = Vec::with_capacity(starts.len());
+        for i in 0..starts.len() {
+            let lo = starts[i];
+            let hi = if i + 1 < starts.len() {
+                starts[i + 1] - 1
+            } else {
+                u128::MAX
+            };
+            intervals.push(DecIntervalV6 { lo, hi });
+        }
+        Self { intervals }
+    }
+
+    /// Number of elementary IPv6 destination intervals.
+    pub const fn len(&self) -> usize {
+        self.intervals.len()
+    }
+
+    /// Returns `true` if the table has no intervals.
+    pub const fn is_empty(&self) -> bool {
+        self.intervals.is_empty()
+    }
+
+    /// Returns the interval at `dec_id`.
+    pub fn interval(&self, dec_id: usize) -> DecIntervalV6 {
+        self.intervals[dec_id]
+    }
+
+    /// Returns a bitset of all IPv6 DECs overlapping `[lo..=hi]`.
+    pub fn bitset_for_bounds(&self, lo: u128, hi: u128) -> AtomBitSet {
+        let mut bits = AtomBitSet::empty(self.intervals.len());
+        let start = self.intervals.partition_point(|d| d.hi < lo);
+        for (idx, dec) in self.intervals.iter().enumerate().skip(start) {
+            if dec.lo > hi {
+                break;
+            }
+            bits.set(idx);
+        }
+        bits
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DecTableRef<'a> {
+    V4(&'a DecTableV4),
+    V6(&'a DecTableV6),
+}
+
+impl DecTableRef<'_> {
+    const fn len(self) -> usize {
+        match self {
+            Self::V4(t) => t.len(),
+            Self::V6(t) => t.len(),
+        }
+    }
+
+    fn probe_addr(self, dec_id: usize) -> IpAddr {
+        match self {
+            Self::V4(t) => IpAddr::V4(Ipv4Addr::from_bits(t.interval(dec_id).lo)),
+            Self::V6(t) => IpAddr::V6(Ipv6Addr::from_bits(t.interval(dec_id).lo)),
+        }
+    }
+
+    fn bounds_u128(self, dec_id: usize) -> (u128, u128) {
+        match self {
+            Self::V4(t) => {
+                let iv = t.interval(dec_id);
+                (u128::from(iv.lo), u128::from(iv.hi))
+            }
+            Self::V6(t) => {
+                let iv = t.interval(dec_id);
+                (iv.lo, iv.hi)
+            }
+        }
+    }
+
+    fn ingress_acl_name(self, iface: &NeutralInterface) -> Option<&str> {
+        match self {
+            Self::V4(_) => iface.ingress_ipv4_acl.as_deref(),
+            Self::V6(_) => iface.ingress_ipv6_acl.as_deref(),
+        }
+    }
+
+    fn egress_acl_name(self, iface: &NeutralInterface) -> Option<&str> {
+        match self {
+            Self::V4(_) => iface.egress_ipv4_acl.as_deref(),
+            Self::V6(_) => iface.egress_ipv6_acl.as_deref(),
+        }
+    }
+
+    fn peer_matches_nh(self, iface: &NeutralInterface, nh: IpAddr) -> bool {
+        match (self, nh) {
+            (Self::V4(_), IpAddr::V4(v4)) => iface.ipv4_addresses.iter().any(|a| a.addr() == v4),
+            (Self::V6(_), IpAddr::V6(v6)) => iface.ipv6_addresses.iter().any(|a| a.addr() == v6),
+            _ => false,
+        }
     }
 }
 
@@ -421,8 +458,8 @@ pub struct FactoredReachabilityResult {
     pub witnesses: BTreeMap<FlowDisposition, Flow>,
 }
 
-/// Factored `DEC × Policy-AP` reachability engine for high-scale IPv4 topologies
-/// (especially unconstrained `* → *` all-destinations reachability).
+/// Factored `DEC × Policy-AP` reachability engine for high-scale IPv4 and IPv6
+/// topologies (especially unconstrained `* → *` all-destinations reachability).
 #[derive(Debug)]
 pub struct FactoredReachabilityEngine<'a> {
     dataplane: &'a Dataplane,
@@ -446,7 +483,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
     }
 
     /// Returns `true` if `dataplane` is eligible for exact factored `DEC × Policy-AP`
-    /// IPv4 evaluation (no stateful zones, VIPs, DNAT, PBR, Linux tc, or inline NFV).
+    /// evaluation (no stateful zones, VIPs, DNAT, PBR, Linux tc, or inline NFV).
     ///
     /// Pure source NAT (`NatDirection::Source`) on non-transit edge interfaces is
     /// supported when no device rewrites `dst_ip` (`NatDirection::Destination`).
@@ -470,7 +507,6 @@ impl<'a> FactoredReachabilityEngine<'a> {
 
     /// Evaluates IPv4 reachability from `start` over `header_fdd` (encoded in `fdd_arena`)
     /// using factored `DEC × Policy-AP` bitwise propagation.
-    #[allow(clippy::too_many_lines)]
     pub fn reachability(
         &self,
         start: &StartLocation,
@@ -489,10 +525,8 @@ impl<'a> FactoredReachabilityEngine<'a> {
             return FactoredReachabilityResult { witnesses };
         };
 
-        // 1. Build snapshot-wide IPv4 DEC table.
-        let dec_table = DecTable::from_dataplane(self.dataplane);
+        let dec_table = DecTableV4::from_dataplane(self.dataplane);
 
-        // 2. Deduplicate and compile all referenced IPv4 ACLs into `fdd_arena`.
         let mut unique_acls: BTreeMap<usize, Vec<AclCacheEntry>> = BTreeMap::new();
         let mut acl_pred_ids: Vec<FddId> = Vec::new();
         let mut device_acl_pred_idx: FxHashMap<(String, String), usize> = FxHashMap::default();
@@ -516,14 +550,94 @@ impl<'a> FactoredReachabilityEngine<'a> {
             }
         }
 
-        // 3. Build Policy-AP basis over `header_fdd` (already scoped to query!).
-        let basis = PolicyApBasis::build(fdd_arena, header_fdd, &acl_pred_ids);
+        self.run_factored(
+            &start_node,
+            &start_vrf,
+            start_iface.as_deref(),
+            DecTableRef::V4(&dec_table),
+            fdd_arena,
+            header_fdd,
+            &acl_pred_ids,
+            &device_acl_pred_idx,
+        )
+    }
+
+    /// Evaluates IPv6 reachability from `start` over `header_fdd` (encoded in `fdd_arena`)
+    /// using factored 128-bit `DEC × Policy-AP` bitwise propagation.
+    pub fn reachability_v6(
+        &self,
+        start: &StartLocation,
+        mut fdd_arena: FddArena,
+        header_fdd: FddId,
+    ) -> FactoredReachabilityResult {
+        type Ipv6AclCacheEntry = (Vec<Ipv6AclLine>, usize);
+        let mut witnesses = BTreeMap::new();
+        if header_fdd.is_false() {
+            return FactoredReachabilityResult { witnesses };
+        }
+        let Some((start_node, start_vrf, start_iface)) = self.resolve_start(start) else {
+            if let Some(flow) = fdd_arena.sat_flow(header_fdd) {
+                witnesses.insert(FlowDisposition::InsufficientInfo, flow);
+            }
+            return FactoredReachabilityResult { witnesses };
+        };
+
+        let dec_table = DecTableV6::from_dataplane(self.dataplane);
+
+        let mut unique_acls: BTreeMap<usize, Vec<Ipv6AclCacheEntry>> = BTreeMap::new();
+        let mut acl_pred_ids: Vec<FddId> = Vec::new();
+        let mut device_acl_pred_idx: FxHashMap<(String, String), usize> = FxHashMap::default();
+
+        for (node_name, dev) in self.dataplane.snapshot().devices() {
+            for (acl_name, acl) in &dev.model.ipv6_acls {
+                let bucket = unique_acls.entry(acl.lines.len()).or_default();
+                let pred_idx = if let Some((_, existing_idx)) =
+                    bucket.iter().find(|(lines, _)| lines == &acl.lines)
+                {
+                    *existing_idx
+                } else {
+                    let compiled = fdd_arena.compile_ipv6_acl(acl);
+                    let idx = acl_pred_ids.len();
+                    acl_pred_ids.push(compiled.permit);
+                    bucket.push((acl.lines.clone(), idx));
+                    idx
+                };
+                device_acl_pred_idx.insert((node_name.clone(), acl_name.clone()), pred_idx);
+            }
+        }
+
+        self.run_factored(
+            &start_node,
+            &start_vrf,
+            start_iface.as_deref(),
+            DecTableRef::V6(&dec_table),
+            fdd_arena,
+            header_fdd,
+            &acl_pred_ids,
+            &device_acl_pred_idx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_factored(
+        &self,
+        start_node: &str,
+        start_vrf: &str,
+        start_iface: Option<&str>,
+        dec_table: DecTableRef<'_>,
+        fdd_arena: FddArena,
+        header_fdd: FddId,
+        acl_pred_ids: &[FddId],
+        device_acl_pred_idx: &FxHashMap<(String, String), usize>,
+    ) -> FactoredReachabilityResult {
+        let mut witnesses = BTreeMap::new();
+
+        // Build Policy-AP basis over `header_fdd` (already scoped to query).
+        let basis = PolicyApBasis::build(fdd_arena, header_fdd, acl_pred_ids);
         let all_atoms = AtomBitSet::all(basis.atoms().len());
         let all_decs = AtomBitSet::all(dec_table.len());
 
-        // 4. Propagate `(DecBitSet, AtomBitSet)` across the L3 forwarding graph.
-        // Memoize already-explored DECs per `(node, vrf, ingress_iface, atoms)` so
-        // symmetric ECMP reconvergence explores each downstream device at most once.
+        // Propagate `(DecBitSet, AtomBitSet)` across the L3 forwarding graph.
         let mut disp_pairs: BTreeMap<FlowDisposition, Vec<(AtomBitSet, AtomBitSet)>> =
             BTreeMap::new();
         let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
@@ -531,31 +645,27 @@ impl<'a> FactoredReachabilityEngine<'a> {
             FxHashMap::default();
 
         self.propagate(
-            &start_node,
-            &start_vrf,
-            start_iface.as_deref(),
+            start_node,
+            start_vrf,
+            start_iface,
             &all_decs,
             &all_atoms,
             0,
             &mut visited,
             &mut seen_decs,
-            &dec_table,
+            dec_table,
             &basis,
-            &device_acl_pred_idx,
+            device_acl_pred_idx,
             &mut disp_pairs,
         );
 
-        // 5. Extract one exact concrete witness Flow per reached disposition.
+        // Extract one exact concrete witness Flow per reached disposition.
         let mut extract_arena = basis.arena().clone();
         for (disp, pairs) in disp_pairs {
             'pair_loop: for (decs, atoms) in pairs {
                 for dec_id in decs.iter_ones() {
-                    let iv = dec_table.interval(dec_id);
-                    let dec_fdd = extract_arena.encode_interval(
-                        FddField::DstIp,
-                        u128::from(iv.lo),
-                        u128::from(iv.hi),
-                    );
+                    let (lo, hi) = dec_table.bounds_u128(dec_id);
+                    let dec_fdd = extract_arena.encode_interval(FddField::DstIp, lo, hi);
                     for atom_id in atoms.iter_ones() {
                         let combined = extract_arena.and(basis.atoms()[atom_id], dec_fdd);
                         if let Some(flow) = extract_arena.sat_flow(combined) {
@@ -570,7 +680,11 @@ impl<'a> FactoredReachabilityEngine<'a> {
         FactoredReachabilityResult { witnesses }
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::cognitive_complexity
+    )]
     fn propagate(
         &self,
         node: &str,
@@ -581,7 +695,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
         depth: usize,
         visited: &mut BTreeSet<(String, String)>,
         seen_decs: &mut FxHashMap<(String, String, Option<String>, AtomBitSet), AtomBitSet>,
-        dec_table: &DecTable,
+        dec_table: DecTableRef<'_>,
         basis: &PolicyApBasis,
         device_acl_pred_idx: &FxHashMap<(String, String), usize>,
         disp_pairs: &mut BTreeMap<FlowDisposition, Vec<(AtomBitSet, AtomBitSet)>>,
@@ -634,8 +748,9 @@ impl<'a> FactoredReachabilityEngine<'a> {
                 .snapshot()
                 .device(node)
                 .and_then(|d| d.model.interfaces.get(in_if))
-                .and_then(|i| i.ingress_ipv4_acl.as_ref())
-            && let Some(&pred_idx) = device_acl_pred_idx.get(&(node.to_owned(), acl_name.clone()))
+                .and_then(|i| dec_table.ingress_acl_name(i))
+            && let Some(&pred_idx) =
+                device_acl_pred_idx.get(&(node.to_owned(), acl_name.to_owned()))
         {
             let permit_bits = basis.predicate_bitset(pred_idx);
             let denied = active_atoms.diff(permit_bits);
@@ -676,6 +791,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                         &iface,
                         &sub_decs,
                         &active_atoms,
+                        dec_table,
                         basis,
                         device_acl_pred_idx,
                         disp_pairs,
@@ -712,6 +828,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                         &egress_iface,
                         &sub_decs,
                         &active_atoms,
+                        dec_table,
                         basis,
                         device_acl_pred_idx,
                         disp_pairs,
@@ -732,12 +849,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                                     .snapshot()
                                     .device(&edge.node2.node)
                                     .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-                                    .is_some_and(|i| match nh {
-                                        IpAddr::V4(v4) => {
-                                            i.ipv4_addresses.iter().any(|a| a.addr() == v4)
-                                        }
-                                        IpAddr::V6(_) => false,
-                                    })
+                                    .is_some_and(|i| dec_table.peer_matches_nh(i, nh))
                             })
                         })
                         .collect();
@@ -792,6 +904,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
         egress_iface: &str,
         decs: &AtomBitSet,
         atoms: &AtomBitSet,
+        dec_table: DecTableRef<'_>,
         basis: &PolicyApBasis,
         device_acl_pred_idx: &FxHashMap<(String, String), usize>,
         disp_pairs: &mut BTreeMap<FlowDisposition, Vec<(AtomBitSet, AtomBitSet)>>,
@@ -801,8 +914,9 @@ impl<'a> FactoredReachabilityEngine<'a> {
             .snapshot()
             .device(node)
             .and_then(|d| d.model.interfaces.get(egress_iface))
-            .and_then(|i| i.egress_ipv4_acl.as_ref())
-            && let Some(&pred_idx) = device_acl_pred_idx.get(&(node.to_owned(), acl_name.clone()))
+            .and_then(|i| dec_table.egress_acl_name(i))
+            && let Some(&pred_idx) =
+                device_acl_pred_idx.get(&(node.to_owned(), acl_name.to_owned()))
         {
             let permit_bits = basis.predicate_bitset(pred_idx);
             let denied = atoms.diff(permit_bits);
@@ -839,7 +953,7 @@ fn partition_active_decs(
     node: &str,
     vrf: &str,
     active_decs: &AtomBitSet,
-    dec_table: &DecTable,
+    dec_table: DecTableRef<'_>,
 ) -> (Vec<(FibAction, AtomBitSet)>, AtomBitSet) {
     let Some(fib) = dataplane.fibs().get(node).and_then(|m| m.get(vrf)) else {
         return (Vec::new(), active_decs.clone());
@@ -847,8 +961,7 @@ fn partition_active_decs(
     let mut grouped: BTreeMap<FibAction, AtomBitSet> = BTreeMap::new();
     let mut unmatched = AtomBitSet::empty(dec_table.len());
     for dec_id in active_decs.iter_ones() {
-        let iv = dec_table.interval(dec_id);
-        let probe = IpAddr::V4(Ipv4Addr::from_bits(iv.lo));
+        let probe = dec_table.probe_addr(dec_id);
         if let Some(actions) = fib.lookup(probe) {
             for action in actions {
                 grouped
@@ -872,6 +985,19 @@ const fn ipv4_bounds(prefix: IrIpv4Prefix) -> (u32, u32) {
         (base, base)
     } else {
         let host_mask = (1u32 << (32 - len)) - 1;
+        (base, base | host_mask)
+    }
+}
+
+const fn ipv6_bounds(prefix: IrIpv6Prefix) -> (u128, u128) {
+    let base = prefix.canonical().addr().to_bits();
+    let len = prefix.prefix_len();
+    if len == 0 {
+        (0, u128::MAX)
+    } else if len >= 128 {
+        (base, base)
+    } else {
+        let host_mask = (1u128 << (128 - len)) - 1;
         (base, base | host_mask)
     }
 }

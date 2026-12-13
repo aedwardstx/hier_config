@@ -25,6 +25,7 @@ use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 pub mod acl;
 pub mod atomic_predicates;
 pub mod bdd;
+pub mod bitset;
 pub mod control_plane;
 pub mod eigrp_rip;
 pub mod evpn;
@@ -50,10 +51,11 @@ pub use acl::{
     ipv6_filter_line_reachability, test_filter, test_filter_with_config, test_ipv6_filter,
 };
 pub use atomic_predicates::{
-    AtomBitSet, BranchPredicateOverlay, DecInterval, DecTable, FactoredReachabilityEngine,
-    FactoredReachabilityResult, PolicyApBasis,
+    AtomBitSet, BranchPredicateOverlay, DecInterval, DecIntervalV4, DecIntervalV6, DecTable,
+    DecTableV4, DecTableV6, FactoredReachabilityEngine, FactoredReachabilityResult, PolicyApBasis,
 };
 pub use bdd::{BddArena, BddId, BddLimitError, BddVar, DEFAULT_MAX_BDD_NODES};
+pub use bitset::{Chunk, HybridBitSet};
 pub use control_plane::{
     BgpRoute, DEFAULT_BGP_LOCAL_PREFERENCE, DataplaneReport, LOCAL_BGP_WEIGHT,
     MAX_CONTROL_PLANE_ITERATIONS, effective_bgp_router_id, resolve_local_bgp_ip,
