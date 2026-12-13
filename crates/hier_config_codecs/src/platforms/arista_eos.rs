@@ -99,6 +99,12 @@ impl PlatformCodec for AristaEosCodec {
             consumed,
             canonicalize_eos_interface_name,
         );
+        crate::ipv6_routing_codecs::lower_ospfv3_processes_and_interfaces(
+            canonical_tree,
+            &mut model,
+            consumed,
+            canonicalize_eos_interface_name,
+        );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
 
         let routed_vrfs = ipv4_routed_vrfs(&model);
@@ -153,6 +159,7 @@ impl PlatformCodec for AristaEosCodec {
         }
 
         emit_ospf_processes(&mut tree, &model.ospf_processes, model)?;
+        crate::ipv6_routing_codecs::emit_ios_eos_ospfv3_processes(&mut tree, model, false)?;
         emit_isis_processes(&mut tree, &model.isis_processes)?;
         crate::eigrp_rip_codecs::emit_eigrp_and_rip_processes(&mut tree, model, false)?;
         emit_bgp_processes(&mut tree, &model.bgp_processes)?;
@@ -1829,6 +1836,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         )?;
         emit_interface_isis(tree, parent, iface)?;
         crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, parent, iface, false)?;
+        crate::ipv6_routing_codecs::emit_ios_eos_interface_ospfv3(tree, parent, iface, false)?;
         if let Some(mlag) = &model.mlag {
             for (&id, member) in &mlag.member_lags {
                 if member == &iface.name {
@@ -2748,10 +2756,21 @@ fn lower_bgp_stanza(
         let child_text = child.text.trim();
         if matches!(
             child_text,
-            "address-family ipv4"
-                | "address-family ipv4 unicast"
-                | "address-family ipv6"
-                | "address-family ipv6 unicast"
+            "address-family ipv6" | "address-family ipv6 unicast"
+        ) {
+            crate::ipv6_routing_codecs::lower_ios_eos_bgp_ipv6_af(
+                tree,
+                cid,
+                &mut default_proc,
+                &mut model.structure_references,
+                consumed,
+                false,
+            );
+            continue;
+        }
+        if matches!(
+            child_text,
+            "address-family ipv4" | "address-family ipv4 unicast"
         ) {
             let mut all_consumed = true;
             for af_cid in tree.arena[cid].children.iter() {
@@ -3673,6 +3692,9 @@ fn emit_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), Rende
                 );
                 tree.add_child(parent_id, &line, false, false)?;
             }
+            crate::ipv6_routing_codecs::emit_ios_eos_bgp_ipv6_af(
+                tree, parent_id, proc, false, false,
+            )?;
         }
     }
     Ok(())

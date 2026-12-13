@@ -141,6 +141,7 @@ impl PlatformCodec for JuniperJunosCodec {
         emit_routing_instances(&mut tree, model)?;
         emit_policy_options(&mut tree, model)?;
         emit_protocols_ospf(&mut tree, &model.ospf_processes, model)?;
+        crate::ipv6_routing_codecs::emit_junos_ospf3(&mut tree, model)?;
         emit_protocols_isis(&mut tree, model)?;
         emit_protocols_bgp(&mut tree, &model.bgp_processes)?;
         emit_junos_stp(&mut tree, model)?;
@@ -227,6 +228,7 @@ struct JunosBgpGroup {
     remove_private_as: bool,
     add_path_send: bool,
     add_path_receive: bool,
+    family_inet6_unicast: bool,
     neighbors: BTreeMap<IpAddr, BgpNeighbor>,
 }
 
@@ -488,6 +490,9 @@ fn lower_set_tokens(
             lower_policy_options_tokens(rest, line_text, node_id, model, state)
         }
         ["protocols", "ospf", rest @ ..] => lower_ospf_tokens(rest, model, state),
+        ["protocols", "ospf3", rest @ ..] => {
+            crate::ipv6_routing_codecs::lower_junos_ospf3_tokens(rest, model)
+        }
         ["protocols", "isis", rest @ ..] => lower_isis_tokens(rest, state),
         ["protocols", "bgp", rest @ ..] => lower_bgp_tokens(rest, line_text, model, state),
         [
@@ -2277,6 +2282,10 @@ fn lower_bgp_tokens(
             group.add_path_send = true;
             true
         }
+        ["family", "inet6", "unicast"] => {
+            group.family_inet6_unicast = true;
+            true
+        }
         ["authentication-key", key] => {
             group.password = Some(SecretValue::new(*key));
             true
@@ -2508,9 +2517,19 @@ fn finalize_routing_protocols(
 }
 
 fn merge_bgp_group_into_process(group_name: &str, mut group: JunosBgpGroup, bgp: &mut BgpProcess) {
+    let inet6 = group.family_inet6_unicast;
     let neighbors = std::mem::take(&mut group.neighbors);
     for (peer_ip, mut nbr) in neighbors {
         apply_junos_group_defaults(&mut nbr, &group, group_name);
+        if inet6 && peer_ip.is_ipv6() {
+            crate::ipv6_routing_codecs::activate_junos_bgp_ipv6_neighbor(
+                bgp,
+                peer_ip,
+                nbr.import_policy.clone(),
+                nbr.export_policy.clone(),
+                nbr.next_hop_self,
+            );
+        }
         bgp.neighbors.insert(peer_ip, nbr);
     }
 }
@@ -2861,6 +2880,12 @@ fn emit_protocols_bgp(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), Rende
                     &format!("set protocols bgp group {group_name} type {gtype}"),
                     false,
                     false,
+                )?;
+                crate::ipv6_routing_codecs::emit_junos_bgp_ipv6_group_family(
+                    tree,
+                    group_name,
+                    nbr.peer_ip,
+                    proc,
                 )?;
             }
             let base = format!(

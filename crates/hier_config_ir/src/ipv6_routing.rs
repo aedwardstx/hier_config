@@ -1,0 +1,169 @@
+//! Vendor-neutral dynamic IPv6 routing protocol IR models:
+//! - [`Ospfv3Process`] and per-interface [`Ospfv3InterfaceConfig`]
+//! - MP-BGP IPv6 unicast address-family ([`BgpIpv6UnicastConfig`] and [`BgpIpv6Neighbor`])
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use serde::{Deserialize, Serialize};
+
+use crate::primitives::Ipv6Prefix;
+use crate::routing::OspfArea;
+use crate::schema::DEFAULT_VRF;
+
+fn default_vrf_name() -> String {
+    DEFAULT_VRF.to_string()
+}
+
+/// Vendor-neutral `OSPFv3` (RFC 5340) routing process configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ospfv3Process {
+    /// Process identifier (e.g. `"1"` on IOS/EOS/NX-OS, `"default"` on Junos).
+    pub process_id: String,
+    /// VRF owning this `OSPFv3` process (defaults to [`DEFAULT_VRF`]).
+    #[serde(default = "default_vrf_name")]
+    pub vrf: String,
+    /// Explicit 32-bit `OSPFv3` router ID, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_id: Option<Ipv4Addr>,
+    /// Configured `OSPFv3` areas keyed by numeric area ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub areas: BTreeMap<u32, OspfArea>,
+    /// Interfaces explicitly marked passive (advertise prefix, do not form adjacencies).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub passive_interfaces: BTreeSet<String>,
+    /// Whether directly connected IPv6 routes are redistributed into `OSPFv3`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_connected: bool,
+    /// Whether static IPv6 routes are redistributed into `OSPFv3`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_static: bool,
+}
+
+impl Ospfv3Process {
+    /// Creates a new [`Ospfv3Process`] in the default VRF.
+    pub fn new(process_id: impl Into<String>) -> Self {
+        Self {
+            process_id: process_id.into(),
+            vrf: DEFAULT_VRF.to_string(),
+            router_id: None,
+            areas: BTreeMap::new(),
+            passive_interfaces: BTreeSet::new(),
+            redistribute_connected: false,
+            redistribute_static: false,
+        }
+    }
+
+    /// Returns `true` if `iface_name` is passive in this `OSPFv3` process.
+    #[must_use]
+    pub fn is_interface_passive(&self, iface_name: &str) -> bool {
+        self.passive_interfaces.contains(iface_name)
+    }
+}
+
+/// Per-interface `OSPFv3` configuration attached to [`crate::NeutralInterface`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ospfv3InterfaceConfig {
+    /// `OSPFv3` process identifier (e.g. `"1"` or `"default"`).
+    pub process_id: String,
+    /// `OSPFv3` area identifier (`0` = backbone `0.0.0.0`).
+    pub area: u32,
+    /// Optional explicit `OSPFv3` interface cost (`None` defaults to `1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<u32>,
+    /// Whether this interface is passive for `OSPFv3`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passive: bool,
+}
+
+impl Ospfv3InterfaceConfig {
+    /// Creates a new [`Ospfv3InterfaceConfig`] binding an interface to `process_id` and `area`.
+    pub fn new(process_id: impl Into<String>, area: u32) -> Self {
+        Self {
+            process_id: process_id.into(),
+            area,
+            cost: None,
+            passive: false,
+        }
+    }
+}
+
+/// Activated MP-BGP IPv6 unicast neighbor entry inside [`BgpIpv6UnicastConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BgpIpv6Neighbor {
+    /// Peer IPv6 address (global unicast or `fe80::` link-local).
+    pub peer_ip: Ipv6Addr,
+    /// Optional inbound route-policy / route-map name for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_policy_in: Option<String>,
+    /// Optional outbound route-policy / route-map name for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_policy_out: Option<String>,
+    /// Whether `next-hop-self` is enabled for IPv6 unicast advertisements to this peer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub next_hop_self: bool,
+}
+
+impl BgpIpv6Neighbor {
+    /// Creates a newly activated IPv6 unicast neighbor for `peer_ip`.
+    #[must_use]
+    pub const fn new(peer_ip: Ipv6Addr) -> Self {
+        Self {
+            peer_ip,
+            route_policy_in: None,
+            route_policy_out: None,
+            next_hop_self: false,
+        }
+    }
+}
+
+/// MP-BGP `address-family ipv6 unicast` configuration attached to [`crate::BgpProcess`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BgpIpv6UnicastConfig {
+    /// Explicitly advertised IPv6 `network` prefixes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<Ipv6Prefix>,
+    /// Peers activated under `address-family ipv6 unicast`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activated_neighbors: Vec<BgpIpv6Neighbor>,
+    /// Whether directly connected IPv6 routes are redistributed into MP-BGP IPv6 unicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_connected: bool,
+    /// Whether static IPv6 routes are redistributed into MP-BGP IPv6 unicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_static: bool,
+}
+
+impl BgpIpv6UnicastConfig {
+    /// Returns `true` when no IPv6 unicast networks, activated neighbors, or redistributions exist.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.networks.is_empty()
+            && self.activated_neighbors.is_empty()
+            && !self.redistribute_connected
+            && !self.redistribute_static
+    }
+
+    /// Returns a reference to the activated neighbor entry for `peer_ip`, if present.
+    #[must_use]
+    pub fn neighbor(&self, peer_ip: Ipv6Addr) -> Option<&BgpIpv6Neighbor> {
+        self.activated_neighbors
+            .iter()
+            .find(|nbr| nbr.peer_ip == peer_ip)
+    }
+
+    /// Returns a mutable reference to the activated neighbor entry for `peer_ip`,
+    /// inserting a new [`BgpIpv6Neighbor`] if it is not yet activated.
+    pub fn ensure_neighbor_mut(&mut self, peer_ip: Ipv6Addr) -> &mut BgpIpv6Neighbor {
+        if let Some(pos) = self
+            .activated_neighbors
+            .iter()
+            .position(|nbr| nbr.peer_ip == peer_ip)
+        {
+            return &mut self.activated_neighbors[pos];
+        }
+        self.activated_neighbors.push(BgpIpv6Neighbor::new(peer_ip));
+        let last = self.activated_neighbors.len() - 1;
+        &mut self.activated_neighbors[last]
+    }
+}

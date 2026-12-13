@@ -27,6 +27,11 @@ use crate::eigrp_rip::{
     compute_eigrp_adjacencies, compute_next_eigrp_tables, compute_next_rip_tables,
 };
 use crate::evpn::{EvpnTables, append_evpn_type5_rib_routes, compute_next_evpn_tables};
+use crate::ipv6_routing::{
+    BgpV6Tables, Ospfv3Tables, append_bgp_v6_rib_routes, append_ospfv3_rib_routes,
+    compute_next_bgp_v6_tables, compute_next_ospfv3_tables, compute_ospfv3_adjacencies, has_bgp_v6,
+    has_ospfv3,
+};
 use crate::isis::{
     IsisAdjacency, IsisTables, append_isis_rib_routes, compute_isis_adjacencies,
     compute_next_isis_tables,
@@ -129,6 +134,8 @@ impl<'a> ActiveProtocolFlags<'a> {
     const EVPN: u8 = 1 << 3;
     const EIGRP: u8 = 1 << 4;
     const RIP: u8 = 1 << 5;
+    const OSPFV3: u8 = 1 << 6;
+    const BGP_V6: u8 = 1 << 7;
 
     fn detect(snapshot: &'a NetworkSnapshot) -> Self {
         let mut mask = 0u8;
@@ -174,6 +181,12 @@ impl<'a> ActiveProtocolFlags<'a> {
             .any(|d| !d.model.rip_processes.is_empty())
         {
             mask |= Self::RIP;
+        }
+        if has_ospfv3(snapshot) {
+            mask |= Self::OSPFV3;
+        }
+        if has_bgp_v6(snapshot) {
+            mask |= Self::BGP_V6;
         }
         let leaking_devices = snapshot
             .devices()
@@ -224,6 +237,14 @@ impl<'a> ActiveProtocolFlags<'a> {
         (self.mask & Self::RIP) != 0
     }
 
+    const fn has_ospfv3(&self) -> bool {
+        (self.mask & Self::OSPFV3) != 0
+    }
+
+    const fn has_bgp_v6(&self) -> bool {
+        (self.mask & Self::BGP_V6) != 0
+    }
+
     fn has_any_dynamic(&self) -> bool {
         self.mask != 0 || !self.leaking_devices.is_empty()
     }
@@ -259,13 +280,19 @@ fn evaluate_device_iteration(
         && device_state_changed(device_name, tables.prev_eigrp, tables.next_eigrp);
     let rip_table_changed =
         flags.has_rip() && device_state_changed(device_name, tables.prev_rip, tables.next_rip);
+    let ospfv3_changed = flags.has_ospfv3()
+        && device_state_changed(device_name, tables.prev_ospfv3, tables.next_ospfv3);
+    let bgp_v6_changed = flags.has_bgp_v6()
+        && device_state_changed(device_name, tables.prev_bgp_v6, tables.next_bgp_v6);
 
     let any_protocol_changed = ospf_changed
         || isis_changed
         || bgp_changed
         || evpn_changed
         || eigrp_changed
-        || rip_table_changed;
+        || rip_table_changed
+        || ospfv3_changed
+        || bgp_v6_changed;
     let has_leak = flags.leaking_devices.contains(device_name);
     let has_tracked = flags.tracked_route_devices.contains(device_name);
 
@@ -289,6 +316,12 @@ fn evaluate_device_iteration(
     }
     if flags.has_evpn() {
         append_evpn_type5_rib_routes(device_name, tables.next_evpn, ribs, &mut dynamic_by_vrf);
+    }
+    if flags.has_ospfv3() {
+        append_ospfv3_rib_routes(device_name, tables.next_ospfv3, &mut dynamic_by_vrf);
+    }
+    if flags.has_bgp_v6() {
+        append_bgp_v6_rib_routes(device_name, tables.next_bgp_v6, &mut dynamic_by_vrf);
     }
     let leak_update = if has_leak && let Some(current_dev_ribs) = ribs.get(device_name) {
         Some(compute_device_vrf_leaks(
@@ -334,6 +367,10 @@ struct IterationTables<'a> {
     next_eigrp: &'a EigrpTables,
     prev_rip: &'a RipTables,
     next_rip: &'a RipTables,
+    prev_ospfv3: &'a Ospfv3Tables,
+    next_ospfv3: &'a Ospfv3Tables,
+    prev_bgp_v6: &'a BgpV6Tables,
+    next_bgp_v6: &'a BgpV6Tables,
 }
 
 fn apply_device_iteration(
@@ -479,11 +516,18 @@ pub(crate) fn converge_control_plane_with_tracks(
     } else {
         Vec::new()
     };
+    let ospfv3_adjacencies = if flags.has_ospfv3() {
+        compute_ospfv3_adjacencies(snapshot, topology)
+    } else {
+        Vec::new()
+    };
 
     let mut ospf_state = ospf_ctx.as_ref().map(OspfState::empty);
     let mut isis_tables: IsisTables = BTreeMap::new();
     let mut eigrp_tables: EigrpTables = BTreeMap::new();
     let mut rip_tables: RipTables = BTreeMap::new();
+    let mut ospfv3_tables: Ospfv3Tables = BTreeMap::new();
+    let mut bgp_v6_tables: BgpV6Tables = BTreeMap::new();
     let mut bgp_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>> = BTreeMap::new();
     let mut evpn_tables: EvpnTables = BTreeMap::new();
     let mut vrf_leaks: BTreeMap<String, Vec<CrossVrfRouteProvenance>> = BTreeMap::new();
@@ -525,6 +569,15 @@ pub(crate) fn converge_control_plane_with_tracks(
             &rip_tables,
         );
 
+        let (next_ospfv3, next_bgp_v6) = compute_ipv6_routing_step(
+            &flags,
+            snapshot,
+            topology,
+            &ospfv3_adjacencies,
+            &ribs,
+            &bgp_v6_tables,
+        );
+
         let iter_tables = IterationTables {
             iter,
             ospf_ctx: ospf_ctx.as_ref(),
@@ -542,6 +595,10 @@ pub(crate) fn converge_control_plane_with_tracks(
             next_eigrp: &next_eigrp,
             prev_rip: &rip_tables,
             next_rip: &next_rip,
+            prev_ospfv3: &ospfv3_tables,
+            next_ospfv3: &next_ospfv3,
+            prev_bgp_v6: &bgp_v6_tables,
+            next_bgp_v6: &next_bgp_v6,
         };
         let changed_nodes = apply_device_iteration(
             snapshot,
@@ -558,6 +615,8 @@ pub(crate) fn converge_control_plane_with_tracks(
         evpn_tables = next_evpn;
         eigrp_tables = next_eigrp;
         rip_tables = next_rip;
+        ospfv3_tables = next_ospfv3;
+        bgp_v6_tables = next_bgp_v6;
         bgp_multipath_tables = next_bgp_mp;
         bgp_all_tables = next_bgp_all;
 
@@ -567,6 +626,15 @@ pub(crate) fn converge_control_plane_with_tracks(
             break;
         }
         last_changed_nodes = changed_nodes;
+    }
+
+    if flags.has_bgp_v6() {
+        merge_bgp_v6_into_loc_ribs(
+            bgp_v6_tables,
+            &mut bgp_tables,
+            &mut bgp_multipath_tables,
+            &mut bgp_all_tables,
+        );
     }
 
     let bgp_loc_ribs = group_by_node_vrf(bgp_tables);
@@ -610,6 +678,46 @@ fn compute_eigrp_and_rip_step(
         BTreeMap::new()
     };
     (next_eigrp, next_rip)
+}
+
+fn compute_ipv6_routing_step(
+    flags: &ActiveProtocolFlags<'_>,
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    ospfv3_adjacencies: &[crate::ipv6_routing::Ospfv3Adjacency],
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    bgp_v6_tables: &BgpV6Tables,
+) -> (Ospfv3Tables, BgpV6Tables) {
+    let next_ospfv3 = if flags.has_ospfv3() {
+        compute_next_ospfv3_tables(snapshot, ospfv3_adjacencies, ribs)
+    } else {
+        BTreeMap::new()
+    };
+    let next_bgp_v6 = if flags.has_bgp_v6() {
+        compute_next_bgp_v6_tables(snapshot, topology, ribs, bgp_v6_tables)
+    } else {
+        BTreeMap::new()
+    };
+    (next_ospfv3, next_bgp_v6)
+}
+
+fn merge_bgp_v6_into_loc_ribs(
+    bgp_v6_tables: BgpV6Tables,
+    bgp_tables: &mut BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>>,
+    bgp_multipath_tables: &mut BgpMultiTable,
+    bgp_all_tables: &mut BgpMultiTable,
+) {
+    for (nv_key, v6_routes) in bgp_v6_tables {
+        let loc_entry = bgp_tables.entry(nv_key.clone()).or_default();
+        let mp_entry = bgp_multipath_tables.entry(nv_key.clone()).or_default();
+        let all_entry = bgp_all_tables.entry(nv_key).or_default();
+        for (prefix, route) in v6_routes {
+            let v6_route = route.to_bgp_route();
+            loc_entry.insert(prefix, v6_route.clone());
+            mp_entry.insert(prefix, vec![v6_route.clone()]);
+            all_entry.insert(prefix, vec![v6_route]);
+        }
+    }
 }
 
 fn group_by_node_vrf<T>(
