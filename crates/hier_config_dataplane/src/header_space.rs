@@ -1,17 +1,19 @@
 //! Packet header bit-vector encoding over [`BddArena`] and concrete [`Flow`] witness decoding.
 //!
-//! Variable ordering is chosen to keep network policy BDDs compact:
+//! Variable ordering is field-contiguous to optimize FIB partitioning, ACL
+//! compilation, and symbolic SNAT/DNAT existential quantification:
 //!
 //! 1. **IP version** (`0`): discriminates IPv4 (`false`) from IPv6 (`true`) at the root.
-//! 2. **IP protocol** (`1..=8`): 8 bits, MSB-first.
-//! 3. **Source & destination IP** (`9..=264`): 128 interleaved `(src, dst)` bit pairs,
-//!    MSB-first. IPv4 uses the top 32 pairs (`0..32`), keeping prefix and paired
-//!    src/dst predicates linear in node count.
-//! 4. **Source & destination L4 ports** (`265..=296`): 16 interleaved `(src, dst)` bit
-//!    pairs, MSB-first.
-//! 5. **ICMP type** (`297..=304`): 8 bits, MSB-first.
-//! 6. **ICMP code** (`305..=312`): 8 bits, MSB-first.
-//! 7. **TCP flags** (`313..=320`): 8 bits, MSB-first (`CWR..FIN`).
+//! 2. **Destination IP** (`1..=128`): 128 contiguous bits, MSB-first (IPv4 uses `1..=32`).
+//!    Placed directly below IP version so FIB LPM partitioning and SNAT quantification
+//!    over `src_ip` never split destination prefix sub-DAGs.
+//! 3. **IP protocol** (`129..=136`): 8 bits, MSB-first.
+//! 4. **Destination L4 port** (`137..=152`): 16 bits, MSB-first.
+//! 5. **Source IP** (`153..=280`): 128 contiguous bits, MSB-first (IPv4 uses `153..=184`).
+//! 6. **Source L4 port** (`281..=296`): 16 bits, MSB-first.
+//! 7. **ICMP type** (`297..=304`): 8 bits, MSB-first.
+//! 8. **ICMP code** (`305..=312`): 8 bits, MSB-first.
+//! 9. **TCP flags** (`313..=320`): 8 bits, MSB-first (`CWR..FIN`).
 
 use std::error::Error;
 use std::fmt;
@@ -21,12 +23,20 @@ use crate::bdd::{BddArena, BddId, BddLimitError, BddVar};
 
 /// Variable index for IP version (`false` = IPv4, `true` = IPv6).
 pub const VAR_IP_VERSION: BddVar = 0;
+/// Starting variable index for the 128 contiguous destination IP bits.
+pub const VAR_DST_IP_BASE: BddVar = 1;
 /// Starting variable index for the 8-bit IP protocol field.
-pub const VAR_IP_PROTOCOL_BASE: BddVar = 1;
-/// Starting variable index for the 256 interleaved source/destination IP address bits.
-pub const VAR_IP_BASE: BddVar = 9;
-/// Starting variable index for the 32 interleaved source/destination L4 port bits.
-pub const VAR_PORT_BASE: BddVar = 265;
+pub const VAR_IP_PROTOCOL_BASE: BddVar = 129;
+/// Starting variable index for the 16-bit destination L4 port field.
+pub const VAR_DST_PORT_BASE: BddVar = 137;
+/// Starting variable index for the 128 contiguous source IP bits.
+pub const VAR_SRC_IP_BASE: BddVar = 153;
+/// Starting variable index for the 16-bit source L4 port field.
+pub const VAR_SRC_PORT_BASE: BddVar = 281;
+/// Legacy alias pointing to [`VAR_DST_IP_BASE`].
+pub const VAR_IP_BASE: BddVar = VAR_DST_IP_BASE;
+/// Legacy alias pointing to [`VAR_DST_PORT_BASE`].
+pub const VAR_PORT_BASE: BddVar = VAR_DST_PORT_BASE;
 /// Starting variable index for the 8-bit ICMP type field.
 pub const VAR_ICMP_TYPE_BASE: BddVar = 297;
 /// Starting variable index for the 8-bit ICMP code field.
@@ -329,22 +339,22 @@ pub struct HeaderSpace;
 impl HeaderSpace {
     /// Returns the BDD variable for bit `bit_idx` (`0..128`, MSB-first) of `src_ip`.
     pub const fn src_ip_var(bit_idx: u16) -> BddVar {
-        VAR_IP_BASE + bit_idx * 2
+        VAR_SRC_IP_BASE + bit_idx
     }
 
     /// Returns the BDD variable for bit `bit_idx` (`0..128`, MSB-first) of `dst_ip`.
     pub const fn dst_ip_var(bit_idx: u16) -> BddVar {
-        VAR_IP_BASE + bit_idx * 2 + 1
+        VAR_DST_IP_BASE + bit_idx
     }
 
     /// Returns the BDD variable for bit `bit_idx` (`0..16`, MSB-first) of `src_port`.
     pub const fn src_port_var(bit_idx: u16) -> BddVar {
-        VAR_PORT_BASE + bit_idx * 2
+        VAR_SRC_PORT_BASE + bit_idx
     }
 
     /// Returns the BDD variable for bit `bit_idx` (`0..16`, MSB-first) of `dst_port`.
     pub const fn dst_port_var(bit_idx: u16) -> BddVar {
-        VAR_PORT_BASE + bit_idx * 2 + 1
+        VAR_DST_PORT_BASE + bit_idx
     }
 
     /// Returns the 8 BDD variables for `ip_protocol` (MSB-first).
@@ -354,12 +364,12 @@ impl HeaderSpace {
 
     /// Returns the 16 BDD variables for `src_port` (MSB-first).
     pub const fn src_port_vars() -> [BddVar; 16] {
-        interleaved_port_vars(0)
+        var_range_16(VAR_SRC_PORT_BASE)
     }
 
     /// Returns the 16 BDD variables for `dst_port` (MSB-first).
     pub const fn dst_port_vars() -> [BddVar; 16] {
-        interleaved_port_vars(1)
+        var_range_16(VAR_DST_PORT_BASE)
     }
 
     /// Returns the 8 BDD variables for `icmp_type` (MSB-first).
@@ -635,11 +645,11 @@ const fn var_range_8(base: BddVar) -> [BddVar; 8] {
     ]
 }
 
-const fn interleaved_port_vars(offset: BddVar) -> [BddVar; 16] {
+const fn var_range_16(base: BddVar) -> [BddVar; 16] {
     let mut vars = [0; 16];
     let mut i = 0u16;
     while i < 16 {
-        vars[i as usize] = VAR_PORT_BASE + i * 2 + offset;
+        vars[i as usize] = base + i;
         i += 1;
     }
     vars
@@ -755,38 +765,25 @@ const fn flow_bit(flow: Flow, var: BddVar) -> bool {
     if var == VAR_IP_VERSION {
         return flow.src_ip.is_ipv6();
     }
-    if var < VAR_IP_BASE {
+    if var < VAR_IP_PROTOCOL_BASE {
+        let bit_idx = var - VAR_DST_IP_BASE;
+        return ip_addr_bit(flow.dst_ip, bit_idx);
+    }
+    if var < VAR_DST_PORT_BASE {
         let bit_idx = var - VAR_IP_PROTOCOL_BASE;
         return ((flow.ip_protocol >> (7 - bit_idx)) & 1) != 0;
     }
-    if var < VAR_PORT_BASE {
-        let offset = var - VAR_IP_BASE;
-        let bit_idx = offset / 2;
-        let ip = if offset.is_multiple_of(2) {
-            flow.src_ip
-        } else {
-            flow.dst_ip
-        };
-        return match ip {
-            IpAddr::V4(v4) => {
-                if bit_idx < 32 {
-                    ((v4.to_bits() >> (31 - bit_idx)) & 1) != 0
-                } else {
-                    false
-                }
-            }
-            IpAddr::V6(v6) => ((v6.to_bits() >> (127 - bit_idx)) & 1) != 0,
-        };
+    if var < VAR_SRC_IP_BASE {
+        let bit_idx = var - VAR_DST_PORT_BASE;
+        return ((flow.dst_port >> (15 - bit_idx)) & 1) != 0;
+    }
+    if var < VAR_SRC_PORT_BASE {
+        let bit_idx = var - VAR_SRC_IP_BASE;
+        return ip_addr_bit(flow.src_ip, bit_idx);
     }
     if var < VAR_ICMP_TYPE_BASE {
-        let offset = var - VAR_PORT_BASE;
-        let bit_idx = offset / 2;
-        let port = if offset.is_multiple_of(2) {
-            flow.src_port
-        } else {
-            flow.dst_port
-        };
-        return ((port >> (15 - bit_idx)) & 1) != 0;
+        let bit_idx = var - VAR_SRC_PORT_BASE;
+        return ((flow.src_port >> (15 - bit_idx)) & 1) != 0;
     }
     if var < VAR_ICMP_CODE_BASE {
         let bit_idx = var - VAR_ICMP_TYPE_BASE;
@@ -801,6 +798,19 @@ const fn flow_bit(flow: Flow, var: BddVar) -> bool {
         return ((flow.tcp_flags.bits() >> (7 - bit_idx)) & 1) != 0;
     }
     false
+}
+
+const fn ip_addr_bit(ip: IpAddr, bit_idx: u16) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if bit_idx < 32 {
+                ((v4.to_bits() >> (31 - bit_idx)) & 1) != 0
+            } else {
+                false
+            }
+        }
+        IpAddr::V6(v6) => ((v6.to_bits() >> (127 - bit_idx)) & 1) != 0,
+    }
 }
 
 fn decode_assignment(assignment: &[(BddVar, bool)]) -> Flow {
@@ -823,29 +833,24 @@ fn decode_assignment(assignment: &[(BddVar, bool)]) -> Flow {
         if !value {
             continue;
         }
-        if var < VAR_IP_BASE {
-            ip_protocol |= 1u8 << (7 - (var - VAR_IP_PROTOCOL_BASE));
-        } else if var < VAR_PORT_BASE {
-            let offset = var - VAR_IP_BASE;
-            let bit_idx = offset / 2;
+        if var < VAR_IP_PROTOCOL_BASE {
+            let bit_idx = var - VAR_DST_IP_BASE;
             if bit_idx >= 32 {
                 has_high_ip_bit = true;
             }
-            let mask = 1u128 << (127 - bit_idx);
-            if offset.is_multiple_of(2) {
-                src_ip_bits |= mask;
-            } else {
-                dst_ip_bits |= mask;
+            dst_ip_bits |= 1u128 << (127 - bit_idx);
+        } else if var < VAR_DST_PORT_BASE {
+            ip_protocol |= 1u8 << (7 - (var - VAR_IP_PROTOCOL_BASE));
+        } else if var < VAR_SRC_IP_BASE {
+            dst_port |= 1u16 << (15 - (var - VAR_DST_PORT_BASE));
+        } else if var < VAR_SRC_PORT_BASE {
+            let bit_idx = var - VAR_SRC_IP_BASE;
+            if bit_idx >= 32 {
+                has_high_ip_bit = true;
             }
+            src_ip_bits |= 1u128 << (127 - bit_idx);
         } else if var < VAR_ICMP_TYPE_BASE {
-            let offset = var - VAR_PORT_BASE;
-            let bit_idx = offset / 2;
-            let mask = 1u16 << (15 - bit_idx);
-            if offset.is_multiple_of(2) {
-                src_port |= mask;
-            } else {
-                dst_port |= mask;
-            }
+            src_port |= 1u16 << (15 - (var - VAR_SRC_PORT_BASE));
         } else if var < VAR_ICMP_CODE_BASE {
             icmp_type |= 1u8 << (7 - (var - VAR_ICMP_TYPE_BASE));
         } else if var < VAR_TCP_FLAGS_BASE {

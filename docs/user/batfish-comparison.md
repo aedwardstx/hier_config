@@ -110,20 +110,19 @@ With NX-OS interface-level `ip router ospf <tag> area <area>` parity fixed (`566
 
 | Workload / Scale | Engine | Cold Wall (excl. `routes_all`) | Warm p50 Wall | Pure Convergence | Incremental Fork Diff | Instructions Retired | Max RSS / XNU Peak |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **50 dev / 6.3k routes** | **`hier_config` Rust** | **`0.019 s`** *(all 19: `0.047 s`)* | — | **`4.2 ms`** | **`5.6 ms`** | **`0.66B`** | `58.3 / 53.7 MiB` |
+| **50 dev / 6.3k routes** | **`hier_config` Rust** *(all 19 pass)* | **`0.0197 s`** (`* -> *`: `0.8 ms`) | — | **`4.2 ms`** | **`5.3 ms`** | **`0.43B`** | **`31.8 / 27.2 MiB`** |
 | **50 dev / 6.4k routes** | **Batfish JVM** *(3 iters)* | `7.39 s` *(all: `7.99 s`)* | `3.57 s` | `268.9 ms` | `579.1 ms` | `298.1B` *(3 iters)* | `5.14 / 5.12 GiB` |
-| **200 dev / 92.2k routes** | **`hier_config` Rust** | **`0.083 s`** *(all 19: `0.459 s`)* | — | **`19.9 ms`** | **`21.5 ms`** | **`5.29B`** | `307.2 / 302.7 MiB` |
+| **200 dev / 92.2k routes** | **`hier_config` Rust** *(all 19 pass)* | **`0.0924 s`** (`* -> *`: `4.2 ms`) | — | **`21.2 ms`** | **`22.8 ms`** | **`2.58B`** | **`152.0 / 147.3 MiB`** |
 | **200 dev / 92.7k routes** | **Batfish JVM** *(2 iters)* | `13.05 s` *(all: `17.49 s`)* | `9.77 s` | `839.7 ms` | `2.38 s` | `967.2B` *(2 iters)* | `10.05 / 13.56 GiB` |
-| **500 dev / 566.5k routes** | **`hier_config` Rust** *(6 iters)* | **`0.311 s`** *(18 pass: `0.322 s`)* | **`0.295 s`** | **`80.3 ms`** | **`90.8 ms`** | `143.9B` *(6 iters)* | `1.89 / 1.65 GiB`\* |
-| **500 dev / 566.5k routes** | **`hier_config` PyO3** *(6 iters)* | **`0.501 s`** *(18 pass: `0.512 s`)* | **`0.394 s`** | **`80.2 ms`** | **`88.4 ms`** | `150.2B` *(6 iters)* | `1.93 / 1.77 GiB`\* |
+| **500 dev / 566.5k routes** | **`hier_config` Rust** *(6 iters, all 19 pass)* | **`0.3769 s`** (`* -> *`: **`17.1 ms`**) | **`0.3562 s`** | **`81.3 ms`** | **`88.9 ms`** | **`73.9B`** *(6 iters)* | **`727.4 / 709.8 MiB`** |
 | **500 dev / 567.6k routes** | **Batfish JVM** *(2 iters)* | `34.89 s` *(all: `63.38 s`)* | `37.49 s` | `4.14–5.21 s` | `9.61–11.72 s` | `2,917.7B` *(2 iters)* | `11.38 / 16.80 GiB` |
 | **500 dev (Native Single-JVM)** | **Batfish `-snapshotdir`** *(6 core q, 0 Python/pandas)* | `14.32 s` *(zip upload = `0.58 s`)* | — | — | — | `450.5B` | `9.98 / 13.45 GiB` |
-| **1,000 dev / 2.25M routes** | **`hier_config` Rust** | **`1.020 s`** *(18 pass: `1.069 s`)* | — | **`327.4 ms`** | **`294.7 ms`** | `61.5B` | `2.26 / 2.26 GiB` |
-| **2,500 dev / 14.06M routes** | **`hier_config` Rust** | **`8.867 s`** *(18 pass: `9.299 s`)* | — | **`3.414 s`** | **`3.312 s`** | `343.0B` | `10.50 / 11.39 GiB` |
-| **Heavy Policy (32k ACLs, 6 iters)** | **`hier_config` Rust** | **`0.286 s`** | **`0.264 s`** | **`2.1 ms`** | — | `136.1B` *(6 iters)* | **`90.9 / 86.3 MiB`** |
+| **1,000 dev / 2.25M routes** | **`hier_config` Rust** *(all 19 pass)* | **`1.3605 s`** (`* -> *`: **`67.0 ms`**) | — | **`362.9 ms`** | **`349.8 ms`** | **`48.0B`** | **`1.98 / 1.98 GiB`** |
+| **2,500 dev / 14.06M routes** | **`hier_config` Rust** *(all 19 pass)* | **`11.9449 s`** (`* -> *`: **`371.3 ms`**) | — | **`3.775 s`** | **`4.353 s`** | **`318.4B`** | **`9.46 / 11.37 GiB`** |
+| **Heavy Policy (32k ACLs, 6 iters)** | **`hier_config` Rust** | **`0.2607 s`** (`FLR`: **`8.6 ms`**) | **`0.2662 s`** | **`2.2 ms`** | — | `135.3B` *(6 iters)* | **`80.1 / 72.0 MiB`** |
 | **Heavy Policy (32k ACLs, 6 iters)** | **Batfish JVM** | `8.407 s` | `4.584 s` | `115.2 ms` | — | — | *(client `90.1 MiB` + JVM)* |
 
-*\*Honest BDD Trade-off (`reachability_any_dst`, `* → *` with no `dst_ips` filter):* `hier_config` completes unconstrained `* → *` in `27.2 ms` (50 devices) and `374.1 ms` (200 devices), but hits the `8M` BDD node cap at 500+ devices because `BddArena` is append-only (no mark-and-sweep GC), whereas Batfish's `JFactory` garbage-collects dead BDD nodes and completes `* → *` in `0.85 s` at 500 devices. Adding BDD GC or APKeep atomic predicates is tracked in [docs/ideation/million-device-scale.md](../ideation/million-device-scale.md).
+*Symbolic Engine Milestone (`reachability_any_dst`, `* → *` with no `dst_ips` filter):* With the 3-layer symbolic engine (packed 16-byte complement-edge ROBDD with mark-and-sweep GC, factored `DEC × Policy-AP` bitwise propagation with ECMP reconvergence memoization and `BranchPredicateOverlay`, and 7-level interval `FddArena`), `hier_config` completes unconstrained `* → *` in **`0.8 ms`** (50 devices), **`4.2 ms`** (200), **`17.1 ms`** (500 — **50× faster** than Batfish's `0.85 s`), **`67.0 ms`** (1,000), and **`371.3 ms`** (2,500 devices, `14.06M` routes), while cutting 500-device 6-iteration peak RSS from `1.89 GiB` to **`727 MiB`**. See [Multi-Branch Symbolic Engine](../ideation/symbolic-engine-architecture.md).
 
 ---
 

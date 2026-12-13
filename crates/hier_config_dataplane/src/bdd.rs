@@ -1,29 +1,39 @@
-//! Arena-backed Reduced Ordered Binary Decision Diagram (ROBDD) engine.
+//! Arena-backed Reduced Ordered Binary Decision Diagram (ROBDD) engine with
+//! complement edges, packed 16-byte intrusive nodes, bounded direct-mapped
+//! apply caches, and mark-and-sweep garbage collection.
 //!
-//! All decision nodes live in a contiguous arena (`Vec<BddNode>`) deduplicated by a
-//! hash-consed unique table. Every boolean operation maintains the two ROBDD invariants:
+//! Every boolean operation maintains the canonical Brace–Rudell–Bryant (1990)
+//! complement-edge ROBDD invariants:
 //!
 //! 1. **Ordering**: every child of a node with variable `v` is either a terminal or has
 //!    variable `v' > v`.
-//! 2. **Reduction**: no node has `low == high`, and no two nodes share `(var, low, high)`.
+//! 2. **Reduction**: no node has `low == high`, and no two live nodes share `(var, low, high)`.
+//! 3. **Complement Canonicalization**: bit 0 of [`BddId`] is the negation flag; every stored
+//!    node's `high` edge is uncomplemented (`!high.is_complemented()`).
 //!
-//! Consequently, semantically equivalent boolean functions are guaranteed to share the
-//! exact same [`BddId`], making equivalence checks `O(1)` (`a == b`).
+//! Consequently, negation (`not`) is `O(1)` (`id ^ 1`) with zero allocation, `or`/`diff`/
+//! `implies` reuse `and` via De Morgan's laws, and semantically equivalent boolean functions
+//! always share the exact same [`BddId`] (`a == b` in `O(1)`).
 
 use std::error::Error;
 use std::fmt;
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxHashMap;
 
-const INITIAL_ARENA_CAPACITY: usize = 512;
+const INITIAL_BUCKET_CAP: usize = 1024;
+const INITIAL_APPLY_CAP: usize = 1 << 12;
+const MAX_APPLY_CAP: usize = 1 << 19; // 524,288 entries (~6 MiB hard cap)
+const EMPTY_SLOT: u32 = u32::MAX;
 
 /// Variable index in a [`BddArena`]. Smaller indices appear closer to the root.
 pub type BddVar = u16;
 
-/// Default maximum number of non-terminal BDD nodes allowed in a [`BddArena`].
+/// Default maximum number of live non-terminal BDD nodes allowed in a [`BddArena`].
 pub const DEFAULT_MAX_BDD_NODES: usize = 1_000_000;
 
-/// Compact handle identifying a node (or terminal) in a [`BddArena`].
+/// Compact 32-bit handle identifying a node (or terminal) in a [`BddArena`].
+///
+/// Bit 0 is the complement (negation) bit; bits `1..32` store the arena slot index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BddId(u32);
 
@@ -48,16 +58,35 @@ impl BddId {
         self.0 < 2
     }
 
-    /// Returns the underlying arena index.
+    /// Returns `true` if the complement (negation) bit is set.
+    pub const fn is_complemented(self) -> bool {
+        (self.0 & 1) != 0
+    }
+
+    /// Returns the logical negation `!self` in `O(1)` (zero allocation).
+    #[must_use]
+    pub const fn negate(self) -> Self {
+        Self(self.0 ^ 1)
+    }
+
+    /// Returns the underlying uncomplemented arena slot index.
     pub const fn index(self) -> usize {
-        self.0 as usize
+        (self.0 >> 1) as usize
+    }
+
+    const fn from_slot(slot: u32) -> Self {
+        Self(slot << 1)
+    }
+
+    const fn slot(self) -> u32 {
+        self.0 >> 1
     }
 }
 
 /// Error returned when a BDD operation would exceed the arena's configured node budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BddLimitError {
-    /// Configured maximum number of non-terminal decision nodes.
+    /// Configured maximum number of live non-terminal decision nodes.
     pub limit: usize,
     /// Number of non-terminal decision nodes that the operation attempted to reach.
     pub attempted: usize,
@@ -75,23 +104,60 @@ impl fmt::Display for BddLimitError {
 
 impl Error for BddLimitError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Packed 16-byte ROBDD decision node with intrusive hash-chain / free-list link.
+#[derive(Debug, Clone, Copy)]
 struct BddNode {
     var: BddVar,
+    mark_gen: u16,
     low: BddId,
     high: BddId,
+    next_hash: u32,
 }
 
-/// Arena-allocated Reduced Ordered Binary Decision Diagram manager.
+#[derive(Debug, Clone, Copy)]
+struct BinaryCacheEntry {
+    a: BddId,
+    b: BddId,
+    res: BddId,
+}
+
+impl BinaryCacheEntry {
+    const EMPTY: Self = Self {
+        a: BddId(u32::MAX),
+        b: BddId(u32::MAX),
+        res: BddId::FALSE,
+    };
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IteCacheEntry {
+    cond: BddId,
+    then_id: BddId,
+    else_id: BddId,
+    res: BddId,
+}
+
+impl IteCacheEntry {
+    const EMPTY: Self = Self {
+        cond: BddId(u32::MAX),
+        then_id: BddId(u32::MAX),
+        else_id: BddId(u32::MAX),
+        res: BddId::FALSE,
+    };
+}
+
+/// Arena-allocated Complement-Edge Reduced Ordered Binary Decision Diagram manager
+/// with intrusive hash-consing, bounded lossy apply caches, and mark-and-sweep GC.
 #[derive(Debug, Clone)]
 pub struct BddArena {
     nodes: Vec<BddNode>,
-    unique: FxHashMap<(BddVar, BddId, BddId), BddId>,
-    not_cache: FxHashMap<BddId, BddId>,
-    and_cache: FxHashMap<(BddId, BddId), BddId>,
-    or_cache: FxHashMap<(BddId, BddId), BddId>,
-    xor_cache: FxHashMap<(BddId, BddId), BddId>,
-    ite_cache: FxHashMap<(BddId, BddId, BddId), BddId>,
+    buckets: Vec<u32>,
+    free_head: u32,
+    live_nodes: usize,
+    gc_gen: u16,
+    and_cache: Vec<BinaryCacheEntry>,
+    xor_cache: Vec<BinaryCacheEntry>,
+    ite_cache: Vec<IteCacheEntry>,
     max_nodes: usize,
 }
 
@@ -112,55 +178,139 @@ impl BddArena {
         Self::with_max_nodes(DEFAULT_MAX_BDD_NODES)
     }
 
-    /// Creates a new arena allowing at most `max_nodes` non-terminal decision nodes.
+    /// Creates a new arena allowing at most `max_nodes` live non-terminal decision nodes.
     pub fn with_max_nodes(max_nodes: usize) -> Self {
-        let sentinel_false = BddNode {
+        let sentinel = BddNode {
             var: BddVar::MAX,
+            mark_gen: 0,
             low: BddId::FALSE,
             high: BddId::FALSE,
+            next_hash: EMPTY_SLOT,
         };
-        let sentinel_true = BddNode {
-            var: BddVar::MAX,
-            low: BddId::TRUE,
-            high: BddId::TRUE,
-        };
-        let cap = max_nodes.min(INITIAL_ARENA_CAPACITY);
-        let mut nodes = Vec::with_capacity(cap.saturating_add(2));
-        nodes.push(sentinel_false);
-        nodes.push(sentinel_true);
+        let node_cap = max_nodes.min(INITIAL_BUCKET_CAP);
+        let mut nodes = Vec::with_capacity(node_cap.saturating_add(1));
+        nodes.push(sentinel);
+        let bucket_cap = (node_cap.next_power_of_two()).max(64);
+        let apply_cap = INITIAL_APPLY_CAP.min(max_nodes.next_power_of_two().max(64));
         Self {
             nodes,
-            unique: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher),
-            not_cache: FxHashMap::with_capacity_and_hasher(cap / 2, FxBuildHasher),
-            and_cache: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher),
-            or_cache: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher),
-            xor_cache: FxHashMap::default(),
-            ite_cache: FxHashMap::default(),
+            buckets: vec![EMPTY_SLOT; bucket_cap],
+            free_head: EMPTY_SLOT,
+            live_nodes: 0,
+            gc_gen: 1,
+            and_cache: vec![BinaryCacheEntry::EMPTY; apply_cap],
+            xor_cache: Vec::new(),
+            ite_cache: Vec::new(),
             max_nodes,
         }
     }
 
-    /// Returns the number of allocated non-terminal decision nodes.
+    /// Returns the number of live non-terminal decision nodes.
     pub const fn node_count(&self) -> usize {
-        self.nodes.len().saturating_sub(2)
+        self.live_nodes
     }
 
-    /// Returns the configured maximum number of non-terminal decision nodes.
+    /// Returns the configured maximum number of live non-terminal decision nodes.
     pub const fn max_nodes(&self) -> usize {
         self.max_nodes
     }
 
-    /// Updates the maximum number of non-terminal decision nodes allowed.
+    /// Updates the maximum number of live non-terminal decision nodes allowed.
     pub const fn set_max_nodes(&mut self, max_nodes: usize) {
         self.max_nodes = max_nodes;
     }
 
-    /// Returns `(var, low, high)` for a non-terminal node, or `None` for terminals.
+    /// Reclaims all non-terminal nodes unreachable from `roots` via iterative
+    /// mark-and-sweep garbage collection, returning the number of freed nodes.
+    ///
+    /// Live `BddId` handles in `roots` (and all nodes reachable from them) remain
+    /// valid with unchanged indices.
+    pub fn collect_garbage(&mut self, roots: &[BddId]) -> usize {
+        if self.live_nodes == 0 {
+            return 0;
+        }
+        self.gc_gen = self.gc_gen.wrapping_add(1);
+        if self.gc_gen == 0 {
+            for node in &mut self.nodes {
+                node.mark_gen = 0;
+            }
+            self.gc_gen = 1;
+        }
+        let epoch = self.gc_gen;
+
+        let mut stack: Vec<u32> = Vec::with_capacity(roots.len().saturating_mul(2));
+        for &root in roots {
+            if !root.is_terminal() {
+                stack.push(root.slot());
+            }
+        }
+        while let Some(slot) = stack.pop() {
+            let idx = slot as usize;
+            let Some(node) = self.nodes.get_mut(idx) else {
+                continue;
+            };
+            if node.mark_gen == epoch {
+                continue;
+            }
+            node.mark_gen = epoch;
+            let lo = node.low;
+            let hi = node.high;
+            if !lo.is_terminal() {
+                stack.push(lo.slot());
+            }
+            if !hi.is_terminal() {
+                stack.push(hi.slot());
+            }
+        }
+
+        self.buckets.fill(EMPTY_SLOT);
+        self.and_cache.fill(BinaryCacheEntry::EMPTY);
+        if !self.xor_cache.is_empty() {
+            self.xor_cache.fill(BinaryCacheEntry::EMPTY);
+        }
+        if !self.ite_cache.is_empty() {
+            self.ite_cache.fill(IteCacheEntry::EMPTY);
+        }
+
+        let prev_live = self.live_nodes;
+        let mut new_live = 0usize;
+        let mut free_head = EMPTY_SLOT;
+        let mask = self.buckets.len() - 1;
+
+        for idx in 1..self.nodes.len() {
+            #[allow(clippy::cast_possible_truncation)]
+            let slot = idx as u32;
+            let node = self.nodes[idx];
+            if node.mark_gen == epoch {
+                let bucket = hash_node(node.var, node.low, node.high) & mask;
+                self.nodes[idx].next_hash = self.buckets[bucket];
+                self.buckets[bucket] = slot;
+                new_live += 1;
+            } else {
+                self.nodes[idx].mark_gen = 0;
+                self.nodes[idx].next_hash = free_head;
+                free_head = slot;
+            }
+        }
+
+        self.live_nodes = new_live;
+        self.free_head = free_head;
+        prev_live.saturating_sub(new_live)
+    }
+
+    /// Returns `(var, low, high)` for a non-terminal node (with complement edge
+    /// applied to `low` and `high`), or `None` for terminals.
     pub fn node(&self, id: BddId) -> Option<(BddVar, BddId, BddId)> {
         if id.is_terminal() {
             return None;
         }
-        self.nodes.get(id.index()).map(|n| (n.var, n.low, n.high))
+        self.nodes.get(id.index()).map(|n| {
+            if id.is_complemented() {
+                (n.var, n.low.negate(), n.high.negate())
+            } else {
+                (n.var, n.low, n.high)
+            }
+        })
     }
 
     /// Returns `true` if `id` is satisfiable (not equal to [`BddId::FALSE`]).
@@ -193,26 +343,12 @@ impl BddArena {
         }
     }
 
-    /// Returns the logical negation `!id`.
+    /// Returns the logical negation `!id` in `O(1)` without allocating any nodes.
     ///
     /// # Errors
-    /// Returns [`BddLimitError`] if allocating new nodes would exceed `max_nodes`.
-    pub fn not(&mut self, id: BddId) -> Result<BddId, BddLimitError> {
-        if id.is_false() {
-            return Ok(BddId::TRUE);
-        }
-        if id.is_true() {
-            return Ok(BddId::FALSE);
-        }
-        if let Some(&cached) = self.not_cache.get(&id) {
-            return Ok(cached);
-        }
-        let node = self.nodes[id.index()];
-        let low = self.not(node.low)?;
-        let high = self.not(node.high)?;
-        let res = self.mk(node.var, low, high)?;
-        self.not_cache.insert(id, res);
-        Ok(res)
+    /// Never fails with complement edges (signature preserved for API compatibility).
+    pub const fn not(&mut self, id: BddId) -> Result<BddId, BddLimitError> {
+        Ok(id.negate())
     }
 
     /// Returns the logical conjunction `a && b`.
@@ -220,7 +356,7 @@ impl BddArena {
     /// # Errors
     /// Returns [`BddLimitError`] if allocating new nodes would exceed `max_nodes`.
     pub fn and(&mut self, a: BddId, b: BddId) -> Result<BddId, BddLimitError> {
-        if a.is_false() || b.is_false() {
+        if a.is_false() || b.is_false() || a == b.negate() {
             return Ok(BddId::FALSE);
         }
         if a.is_true() {
@@ -229,9 +365,11 @@ impl BddArena {
         if b.is_true() || a == b {
             return Ok(a);
         }
-        let key = ordered_pair(a, b);
-        if let Some(&cached) = self.and_cache.get(&key) {
-            return Ok(cached);
+        let (ka, kb) = ordered_pair(a, b);
+        let slot = hash_pair(ka, kb) & (self.and_cache.len() - 1);
+        let entry = self.and_cache[slot];
+        if entry.a == ka && entry.b == kb {
+            return Ok(entry.res);
         }
         let top = self.top_var_two(a, b);
         let (a_lo, a_hi) = self.split(a, top);
@@ -239,36 +377,17 @@ impl BddArena {
         let low = self.and(a_lo, b_lo)?;
         let high = self.and(a_hi, b_hi)?;
         let res = self.mk(top, low, high)?;
-        self.and_cache.insert(key, res);
+        let write_slot = hash_pair(ka, kb) & (self.and_cache.len() - 1);
+        self.and_cache[write_slot] = BinaryCacheEntry { a: ka, b: kb, res };
         Ok(res)
     }
 
-    /// Returns the logical disjunction `a || b`.
+    /// Returns the logical disjunction `a || b` via De Morgan's law `!(!a && !b)`.
     ///
     /// # Errors
     /// Returns [`BddLimitError`] if allocating new nodes would exceed `max_nodes`.
     pub fn or(&mut self, a: BddId, b: BddId) -> Result<BddId, BddLimitError> {
-        if a.is_true() || b.is_true() {
-            return Ok(BddId::TRUE);
-        }
-        if a.is_false() {
-            return Ok(b);
-        }
-        if b.is_false() || a == b {
-            return Ok(a);
-        }
-        let key = ordered_pair(a, b);
-        if let Some(&cached) = self.or_cache.get(&key) {
-            return Ok(cached);
-        }
-        let top = self.top_var_two(a, b);
-        let (a_lo, a_hi) = self.split(a, top);
-        let (b_lo, b_hi) = self.split(b, top);
-        let low = self.or(a_lo, b_lo)?;
-        let high = self.or(a_hi, b_hi)?;
-        let res = self.mk(top, low, high)?;
-        self.or_cache.insert(key, res);
-        Ok(res)
+        Ok(self.and(a.negate(), b.negate())?.negate())
     }
 
     /// Returns the logical exclusive-or `a ^ b`.
@@ -283,26 +402,39 @@ impl BddArena {
             return Ok(a);
         }
         if a.is_true() {
-            return self.not(b);
+            return Ok(b.negate());
         }
         if b.is_true() {
-            return self.not(a);
+            return Ok(a.negate());
         }
         if a == b {
             return Ok(BddId::FALSE);
         }
-        let key = ordered_pair(a, b);
-        if let Some(&cached) = self.xor_cache.get(&key) {
-            return Ok(cached);
+        if a == b.negate() {
+            return Ok(BddId::TRUE);
         }
-        let top = self.top_var_two(a, b);
-        let (a_lo, a_hi) = self.split(a, top);
-        let (b_lo, b_hi) = self.split(b, top);
+        if self.xor_cache.is_empty() {
+            self.xor_cache = vec![BinaryCacheEntry::EMPTY; self.and_cache.len()];
+        }
+        // Normalize complement bits: (!a) ^ b == !(a ^ b), (!a) ^ (!b) == a ^ b.
+        let flip = a.is_complemented() ^ b.is_complemented();
+        let ua = BddId(a.0 & !1);
+        let ub = BddId(b.0 & !1);
+        let (ka, kb) = ordered_pair(ua, ub);
+        let slot = hash_pair(ka, kb) & (self.xor_cache.len() - 1);
+        let entry = self.xor_cache[slot];
+        if entry.a == ka && entry.b == kb {
+            return Ok(if flip { entry.res.negate() } else { entry.res });
+        }
+        let top = self.top_var_two(ua, ub);
+        let (a_lo, a_hi) = self.split(ua, top);
+        let (b_lo, b_hi) = self.split(ub, top);
         let low = self.xor(a_lo, b_lo)?;
         let high = self.xor(a_hi, b_hi)?;
         let res = self.mk(top, low, high)?;
-        self.xor_cache.insert(key, res);
-        Ok(res)
+        let write_slot = hash_pair(ka, kb) & (self.xor_cache.len() - 1);
+        self.xor_cache[write_slot] = BinaryCacheEntry { a: ka, b: kb, res };
+        Ok(if flip { res.negate() } else { res })
     }
 
     /// Returns the logical implication `a -> b` (`!a || b`).
@@ -310,8 +442,7 @@ impl BddArena {
     /// # Errors
     /// Returns [`BddLimitError`] if allocating new nodes would exceed `max_nodes`.
     pub fn implies(&mut self, a: BddId, b: BddId) -> Result<BddId, BddLimitError> {
-        let not_a = self.not(a)?;
-        self.or(not_a, b)
+        self.or(a.negate(), b)
     }
 
     /// Returns the set difference `a && !b`.
@@ -319,8 +450,7 @@ impl BddArena {
     /// # Errors
     /// Returns [`BddLimitError`] if allocating new nodes would exceed `max_nodes`.
     pub fn diff(&mut self, a: BddId, b: BddId) -> Result<BddId, BddLimitError> {
-        let not_b = self.not(b)?;
-        self.and(a, not_b)
+        self.and(a, b.negate())
     }
 
     /// Returns the if-then-else operation `(cond && then_id) || (!cond && else_id)`.
@@ -336,9 +466,13 @@ impl BddArena {
         if let Some(fast) = self.ite_fast_path(cond, then_id, else_id)? {
             return Ok(fast);
         }
-        let key = (cond, then_id, else_id);
-        if let Some(&cached) = self.ite_cache.get(&key) {
-            return Ok(cached);
+        if self.ite_cache.is_empty() {
+            self.ite_cache = vec![IteCacheEntry::EMPTY; self.and_cache.len()];
+        }
+        let slot = hash_triple(cond, then_id, else_id) & (self.ite_cache.len() - 1);
+        let entry = self.ite_cache[slot];
+        if entry.cond == cond && entry.then_id == then_id && entry.else_id == else_id {
+            return Ok(entry.res);
         }
         let top = self.top_var_three(cond, then_id, else_id);
         let (c_lo, c_hi) = self.split(cond, top);
@@ -347,7 +481,13 @@ impl BddArena {
         let low = self.ite(c_lo, t_lo, e_lo)?;
         let high = self.ite(c_hi, t_hi, e_hi)?;
         let res = self.mk(top, low, high)?;
-        self.ite_cache.insert(key, res);
+        let write_slot = hash_triple(cond, then_id, else_id) & (self.ite_cache.len() - 1);
+        self.ite_cache[write_slot] = IteCacheEntry {
+            cond,
+            then_id,
+            else_id,
+            res,
+        };
         Ok(res)
     }
 
@@ -395,9 +535,8 @@ impl BddArena {
     /// # Errors
     /// Returns [`BddLimitError`] if allocating new nodes would exceed `max_nodes`.
     pub fn forall(&mut self, id: BddId, vars: &[BddVar]) -> Result<BddId, BddLimitError> {
-        let neg = self.not(id)?;
-        let ex = self.exists(neg, vars)?;
-        self.not(ex)
+        let ex = self.exists(id.negate(), vars)?;
+        Ok(ex.negate())
     }
 
     /// Extracts one deterministic satisfying partial assignment for `id`.
@@ -411,13 +550,13 @@ impl BddArena {
         let mut assignment = Vec::new();
         let mut curr = id;
         while !curr.is_terminal() {
-            let node = self.nodes[curr.index()];
-            if node.low.is_false() {
-                assignment.push((node.var, true));
-                curr = node.high;
+            let (var, low, high) = self.node(curr)?;
+            if low.is_false() {
+                assignment.push((var, true));
+                curr = high;
             } else {
-                assignment.push((node.var, false));
-                curr = node.low;
+                assignment.push((var, false));
+                curr = low;
             }
         }
         Some(assignment)
@@ -426,7 +565,11 @@ impl BddArena {
     /// Evaluates `id` under a concrete variable assignment.
     pub fn eval(&self, id: BddId, assignment: impl Fn(BddVar) -> bool) -> bool {
         let mut curr = id;
+        let mut negated = false;
         while !curr.is_terminal() {
+            if curr.is_complemented() {
+                negated = !negated;
+            }
             let node = self.nodes[curr.index()];
             curr = if assignment(node.var) {
                 node.high
@@ -434,7 +577,7 @@ impl BddArena {
                 node.low
             };
         }
-        curr.is_true()
+        curr.is_true() ^ negated
     }
 
     fn ite_fast_path(
@@ -456,7 +599,7 @@ impl BddArena {
             return Ok(Some(cond));
         }
         if then_id.is_false() && else_id.is_true() {
-            return self.not(cond).map(Some);
+            return Ok(Some(cond.negate()));
         }
         if cond == then_id {
             return self.or(cond, else_id).map(Some);
@@ -477,19 +620,21 @@ impl BddArena {
         if id.is_terminal() {
             return Ok(id);
         }
-        let node = self.nodes[id.index()];
-        if node.var > var {
+        let Some((node_var, node_low, node_high)) = self.node(id) else {
+            return Ok(id);
+        };
+        if node_var > var {
             return Ok(id);
         }
-        if node.var == var {
-            return Ok(if value { node.high } else { node.low });
+        if node_var == var {
+            return Ok(if value { node_high } else { node_low });
         }
         if let Some(&cached) = cache.get(&id) {
             return Ok(cached);
         }
-        let low = self.restrict_inner(node.low, var, value, cache)?;
-        let high = self.restrict_inner(node.high, var, value, cache)?;
-        let res = self.mk(node.var, low, high)?;
+        let low = self.restrict_inner(node_low, var, value, cache)?;
+        let high = self.restrict_inner(node_high, var, value, cache)?;
+        let res = self.mk(node_var, low, high)?;
         cache.insert(id, res);
         Ok(res)
     }
@@ -503,8 +648,10 @@ impl BddArena {
         if id.is_terminal() || vars.is_empty() {
             return Ok(id);
         }
-        let node = self.nodes[id.index()];
-        let idx = vars.partition_point(|&v| v < node.var);
+        let Some((node_var, node_low, node_high)) = self.node(id) else {
+            return Ok(id);
+        };
+        let idx = vars.partition_point(|&v| v < node_var);
         let remaining = &vars[idx..];
         if remaining.is_empty() {
             return Ok(id);
@@ -512,14 +659,14 @@ impl BddArena {
         if let Some(&cached) = cache.get(&id) {
             return Ok(cached);
         }
-        let res = if remaining[0] == node.var {
-            let low = self.exists_sorted(node.low, &remaining[1..], cache)?;
-            let high = self.exists_sorted(node.high, &remaining[1..], cache)?;
+        let res = if remaining[0] == node_var {
+            let low = self.exists_sorted(node_low, &remaining[1..], cache)?;
+            let high = self.exists_sorted(node_high, &remaining[1..], cache)?;
             self.or(low, high)?
         } else {
-            let low = self.exists_sorted(node.low, remaining, cache)?;
-            let high = self.exists_sorted(node.high, remaining, cache)?;
-            self.mk(node.var, low, high)?
+            let low = self.exists_sorted(node_low, remaining, cache)?;
+            let high = self.exists_sorted(node_high, remaining, cache)?;
+            self.mk(node_var, low, high)?
         };
         cache.insert(id, res);
         Ok(res)
@@ -562,28 +709,111 @@ impl BddArena {
         if low == high {
             return Ok(low);
         }
-        let key = (var, low, high);
-        if let Some(&existing) = self.unique.get(&key) {
-            return Ok(existing);
-        }
-        let current = self.node_count();
-        let next_idx = self.nodes.len();
-        let Ok(raw_id) = u32::try_from(next_idx) else {
-            return Err(BddLimitError {
-                limit: self.max_nodes,
-                attempted: current.saturating_add(1),
-            });
+        // Complement-edge canonicalization: `high` is always uncomplemented.
+        let (complement, c_low, c_high) = if high.is_complemented() {
+            (true, low.negate(), high.negate())
+        } else {
+            (false, low, high)
         };
-        if current >= self.max_nodes {
+
+        let hash = hash_node(var, c_low, c_high);
+        let bucket = hash & (self.buckets.len() - 1);
+        let mut cur = self.buckets[bucket];
+        while cur != EMPTY_SLOT {
+            let n = self.nodes[cur as usize];
+            if n.var == var && n.low == c_low && n.high == c_high {
+                let id = BddId::from_slot(cur);
+                return Ok(if complement { id.negate() } else { id });
+            }
+            cur = n.next_hash;
+        }
+
+        if self.live_nodes >= self.max_nodes {
             return Err(BddLimitError {
                 limit: self.max_nodes,
-                attempted: current.saturating_add(1),
+                attempted: self.live_nodes.saturating_add(1),
             });
         }
-        let id = BddId(raw_id);
-        self.nodes.push(BddNode { var, low, high });
-        self.unique.insert(key, id);
-        Ok(id)
+
+        if self.live_nodes.saturating_mul(4) >= self.buckets.len().saturating_mul(3) {
+            self.rehash_buckets();
+            self.maybe_grow_apply_caches();
+        }
+
+        let slot = if self.free_head == EMPTY_SLOT {
+            let next_idx = self.nodes.len();
+            // Reserve bit 0 for the complement flag (slot must fit in 31 bits).
+            let Ok(raw_slot) = u32::try_from(next_idx) else {
+                return Err(BddLimitError {
+                    limit: self.max_nodes,
+                    attempted: self.live_nodes.saturating_add(1),
+                });
+            };
+            if raw_slot >= (1u32 << 31) {
+                return Err(BddLimitError {
+                    limit: self.max_nodes,
+                    attempted: self.live_nodes.saturating_add(1),
+                });
+            }
+            self.nodes.push(BddNode {
+                var: 0,
+                mark_gen: 0,
+                low: BddId::FALSE,
+                high: BddId::FALSE,
+                next_hash: EMPTY_SLOT,
+            });
+            raw_slot
+        } else {
+            let recycled = self.free_head;
+            self.free_head = self.nodes[recycled as usize].next_hash;
+            recycled
+        };
+
+        let write_bucket = hash & (self.buckets.len() - 1);
+        self.nodes[slot as usize] = BddNode {
+            var,
+            mark_gen: self.gc_gen,
+            low: c_low,
+            high: c_high,
+            next_hash: self.buckets[write_bucket],
+        };
+        self.buckets[write_bucket] = slot;
+        self.live_nodes += 1;
+
+        let id = BddId::from_slot(slot);
+        Ok(if complement { id.negate() } else { id })
+    }
+
+    fn rehash_buckets(&mut self) {
+        let new_len = self.buckets.len().saturating_mul(2);
+        let mut new_buckets = vec![EMPTY_SLOT; new_len];
+        let mask = new_len - 1;
+        for &head in &self.buckets {
+            let mut cur = head;
+            while cur != EMPTY_SLOT {
+                let node = self.nodes[cur as usize];
+                let next = node.next_hash;
+                let b = hash_node(node.var, node.low, node.high) & mask;
+                self.nodes[cur as usize].next_hash = new_buckets[b];
+                new_buckets[b] = cur;
+                cur = next;
+            }
+        }
+        self.buckets = new_buckets;
+    }
+
+    fn maybe_grow_apply_caches(&mut self) {
+        let cur_len = self.and_cache.len();
+        if cur_len < MAX_APPLY_CAP && self.live_nodes > cur_len {
+            let new_len = (cur_len * 2).min(MAX_APPLY_CAP);
+            self.and_cache = vec![BinaryCacheEntry::EMPTY; new_len];
+            if !self.xor_cache.is_empty() {
+                self.xor_cache = vec![BinaryCacheEntry::EMPTY; new_len];
+            }
+            if !self.ite_cache.is_empty() {
+                self.ite_cache = vec![IteCacheEntry::EMPTY; new_len];
+            }
+        }
     }
 
     fn node_var(&self, id: BddId) -> Option<BddVar> {
@@ -622,7 +852,11 @@ impl BddArena {
         }
         let node = self.nodes[id.index()];
         if node.var == var {
-            (node.low, node.high)
+            if id.is_complemented() {
+                (node.low.negate(), node.high.negate())
+            } else {
+                (node.low, node.high)
+            }
         } else {
             (id, id)
         }
@@ -631,4 +865,33 @@ impl BddArena {
 
 const fn ordered_pair(a: BddId, b: BddId) -> (BddId, BddId) {
     if a.0 <= b.0 { (a, b) } else { (b, a) }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn hash_node(var: BddVar, low: BddId, high: BddId) -> usize {
+    let mut h = (var as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (low.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = h.rotate_left(27);
+    h ^= (high.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    h as usize
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn hash_pair(a: BddId, b: BddId) -> usize {
+    let mut h = ((a.0 as u64) << 32) | (b.0 as u64);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h as usize
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn hash_triple(a: BddId, b: BddId, c: BddId) -> usize {
+    let mut h = (a.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (b.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = h.rotate_left(23);
+    h ^= (c.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 29;
+    h as usize
 }

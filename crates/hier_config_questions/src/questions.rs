@@ -17,11 +17,12 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use hier_config_dataplane::{
-    BddArena, BddId, BddLimitError, DEFAULT_MAX_BDD_NODES, Dataplane, Flow, FlowDisposition,
-    HeaderError, HeaderSpace, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
-    Ipv6Prefix as HsIpv6Prefix, MAX_TRACEROUTE_HOPS, PortRange as HsPortRange, RibNextHop,
-    RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch, Trace,
-    TracerouteEngine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups_cow,
+    BddArena, BddId, BddLimitError, DEFAULT_MAX_BDD_NODES, Dataplane, FactoredReachabilityEngine,
+    FddArena, FddField, FddId, Flow, FlowDisposition, HeaderError, HeaderSpace,
+    IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
+    MAX_TRACEROUTE_HOPS, PortRange as HsPortRange, RibNextHop, RouteProtocol, StartLocation,
+    SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch, Trace, TracerouteEngine,
+    compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups_cow,
     filter_line_reachability, ipv6_filter_line_reachability, test_filter, test_ipv6_filter,
 };
 use hier_config_ir::{
@@ -242,6 +243,71 @@ impl HeaderConstraint {
 
         Ok(acc)
     }
+
+    /// Compiles an IPv4-compatible [`HeaderConstraint`] into a 7-level [`FddArena`] predicate.
+    ///
+    /// Returns `None` if the constraint targets IPv6 packets.
+    pub fn encode_ipv4_fdd(&self, arena: &mut FddArena) -> Option<FddId> {
+        if self.ip_version == Some(IpVersion::V6)
+            || self
+                .src_prefixes
+                .iter()
+                .chain(self.dst_prefixes.iter())
+                .any(|p| matches!(p, HsIpPrefix::V6(_)))
+        {
+            return None;
+        }
+        let mut acc = arena.encode_ipv4_only();
+        acc = fdd_intersect_union(arena, acc, &self.src_prefixes, |a, p| {
+            encode_fdd_v4_prefix(a, FddField::SrcIp, *p)
+        });
+        acc = fdd_intersect_union(arena, acc, &self.dst_prefixes, |a, p| {
+            encode_fdd_v4_prefix(a, FddField::DstIp, *p)
+        });
+        acc = fdd_intersect_union(arena, acc, &self.ip_protocols, |a, &proto| {
+            a.encode_interval(FddField::IpProtocol, u128::from(proto), u128::from(proto))
+        });
+        acc = fdd_intersect_union(arena, acc, &self.src_ports, |a, r| {
+            a.encode_interval(
+                FddField::SrcPort,
+                u128::from(r.start()),
+                u128::from(r.end()),
+            )
+        });
+        acc = fdd_intersect_union(arena, acc, &self.dst_ports, |a, r| {
+            a.encode_interval(
+                FddField::DstPort,
+                u128::from(r.start()),
+                u128::from(r.end()),
+            )
+        });
+        acc = fdd_intersect_union(arena, acc, &self.icmp_types, |a, &ty| {
+            let lo = u128::from(u16::from(ty) << 8);
+            a.encode_interval(FddField::IcmpTypeCode, lo, lo | 0xFF)
+        });
+        acc = fdd_intersect_union(arena, acc, &self.icmp_codes, |a, &code| {
+            encode_fdd_icmp_code(a, code)
+        });
+        if let Some(flags) = self.tcp_flags {
+            let term = encode_fdd_tcp_flags(arena, flags);
+            acc = arena.and(acc, term);
+        }
+        Some(acc)
+    }
+
+    fn is_explicitly_ipv4(&self) -> bool {
+        self.ip_version == Some(IpVersion::V4)
+            || (!self.src_prefixes.is_empty()
+                && self
+                    .src_prefixes
+                    .iter()
+                    .all(|p| matches!(p, HsIpPrefix::V4(_))))
+            || (!self.dst_prefixes.is_empty()
+                && self
+                    .dst_prefixes
+                    .iter()
+                    .all(|p| matches!(p, HsIpPrefix::V4(_))))
+    }
 }
 
 fn intersect_union<T, F>(
@@ -262,6 +328,60 @@ where
         disj = arena.or(disj, bdd)?;
     }
     arena.and(acc, disj)
+}
+
+fn fdd_intersect_union<T, F>(arena: &mut FddArena, acc: FddId, items: &[T], encode_item: F) -> FddId
+where
+    F: Fn(&mut FddArena, &T) -> FddId,
+{
+    if items.is_empty() {
+        return acc;
+    }
+    let mut disj = FddId::FALSE;
+    for item in items {
+        let term = encode_item(arena, item);
+        disj = arena.or(disj, term);
+    }
+    arena.and(acc, disj)
+}
+
+fn encode_fdd_v4_prefix(arena: &mut FddArena, field: FddField, prefix: HsIpPrefix) -> FddId {
+    let HsIpPrefix::V4(v4) = prefix else {
+        return FddId::FALSE;
+    };
+    let lo = v4.addr().to_bits();
+    let hi = if v4.prefix_len() == 0 {
+        u32::MAX
+    } else if v4.prefix_len() >= 32 {
+        lo
+    } else {
+        lo | ((1u32 << (32 - v4.prefix_len())) - 1)
+    };
+    arena.encode_interval(field, u128::from(lo), u128::from(hi))
+}
+
+fn encode_fdd_icmp_code(arena: &mut FddArena, code: u8) -> FddId {
+    let mut disj = FddId::FALSE;
+    for ty in 0u16..=255u16 {
+        let val = u128::from((ty << 8) | u16::from(code));
+        let term = arena.encode_interval(FddField::IcmpTypeCode, val, val);
+        disj = arena.or(disj, term);
+    }
+    disj
+}
+
+fn encode_fdd_tcp_flags(arena: &mut FddArena, flags: TcpFlagsMatch) -> FddId {
+    let mask = flags.mask();
+    let value = flags.value() & mask;
+    let mut disj = FddId::FALSE;
+    for byte in 0u8..=255u8 {
+        if (byte & mask) == value {
+            let term =
+                arena.encode_interval(FddField::TcpFlags, u128::from(byte), u128::from(byte));
+            disj = arena.or(disj, term);
+        }
+    }
+    disj
 }
 
 /// Returns the canonical `snake_case` string label for a [`FlowDisposition`].
@@ -684,16 +804,12 @@ impl ReachabilityQuestion {
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
     pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
         let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
-        let mut arena =
-            BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
-        let header_bdd = self.headers.encode(&mut arena)?;
         let starts = if self.start_locations.is_empty() {
             default_start_locations(dataplane.snapshot())
         } else {
             self.start_locations.clone()
         };
 
-        let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
         let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
 
         let columns = vec![
@@ -703,6 +819,49 @@ impl ReachabilityQuestion {
             AnswerColumn::new("trace_count", AnswerColumnType::Integer),
             AnswerColumn::new("sample_hops", AnswerColumnType::List),
         ];
+
+        // Fast path: unconstrained IPv4 destination (`* -> *`) uses the factored
+        // `DEC × Policy-AP` engine backed by 7-level FDDs to avoid BDD blowup
+        // over large FIB tables.
+        if self.headers.dst_prefixes.is_empty()
+            && self.headers.is_explicitly_ipv4()
+            && starts.len() == 1
+            && FactoredReachabilityEngine::is_eligible(dataplane)
+        {
+            let mut fdd_arena = FddArena::new();
+            if let Some(header_fdd) = self.headers.encode_ipv4_fdd(&mut fdd_arena) {
+                let factored = FactoredReachabilityEngine::new(dataplane).with_max_hops(max_hops);
+                let start = &starts[0];
+                let start_label = format_start_location(start);
+                let result = factored.reachability(start, fdd_arena, header_fdd);
+                let mut rows = Vec::new();
+                for (&disp, &witness) in &result.witnesses {
+                    if !self.actions.is_empty() && !self.actions.contains(&disp) {
+                        continue;
+                    }
+                    let traces = trace_engine.trace(start, witness);
+                    let sample_hops = traces
+                        .iter()
+                        .find(|t| t.disposition == disp)
+                        .or_else(|| traces.first())
+                        .map_or(AnswerValue::Null, trace_hops_to_value);
+                    rows.push(
+                        AnswerRow::new()
+                            .with_value("start_location", start_label.clone())
+                            .with_value("disposition", disposition_name(disp))
+                            .with_value("witness_flow", flow_to_value(witness))
+                            .with_value("trace_count", traces.len())
+                            .with_value("sample_hops", sample_hops),
+                    );
+                }
+                return Ok(AnswerTable::new("reachability", columns).with_rows(rows));
+            }
+        }
+
+        let mut arena =
+            BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
+        let header_bdd = self.headers.encode(&mut arena)?;
+        let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
 
         let mut rows = Vec::new();
         let all_results = sym_engine.reachability_many(&mut arena, &starts, header_bdd)?;

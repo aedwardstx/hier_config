@@ -23,10 +23,12 @@ use std::sync::Arc;
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 
 pub mod acl;
+pub mod atomic_predicates;
 pub mod bdd;
 pub mod control_plane;
 pub mod eigrp_rip;
 pub mod evpn;
+pub mod fdd;
 pub mod fib;
 pub mod firewall;
 pub mod header_space;
@@ -47,6 +49,10 @@ pub use acl::{
     compile_ipv6_acl_to_bdds, filter_line_reachability, filter_line_reachability_with_config,
     ipv6_filter_line_reachability, test_filter, test_filter_with_config, test_ipv6_filter,
 };
+pub use atomic_predicates::{
+    AtomBitSet, BranchPredicateOverlay, DecInterval, DecTable, FactoredReachabilityEngine,
+    FactoredReachabilityResult, PolicyApBasis,
+};
 pub use bdd::{BddArena, BddId, BddLimitError, BddVar, DEFAULT_MAX_BDD_NODES};
 pub use control_plane::{
     BgpRoute, DEFAULT_BGP_LOCAL_PREFERENCE, DataplaneReport, LOCAL_BGP_WEIGHT,
@@ -57,6 +63,7 @@ pub use eigrp_rip::{
     RipTables, compute_eigrp_adjacencies, eigrp_composite_metric,
 };
 pub use evpn::{EvpnRib, EvpnTables};
+pub use fdd::{CompiledFddAcl, FddArena, FddField, FddId, IntervalEdge};
 pub use fib::{FibAction, VrfFib, compile_device_fibs, compile_host_fibs};
 pub use firewall::{
     CompiledZonePolicy, FirewallSessionEntry, FirewallSessionTable, ZonePolicyDecision,

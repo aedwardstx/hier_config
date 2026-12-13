@@ -79,6 +79,7 @@ nav:
       - Dev Loop, Secrets, Facts & GitOps: ideation/dev-loop-facts-secrets-and-gitops.md
       - Trust, Fidelity & Oracles: ideation/fidelity-and-oracles.md
       - Scaling to 1,000,000 Devices: ideation/million-device-scale.md
+      - Multi-Branch Symbolic Engine: ideation/symbolic-engine-architecture.md
       - Query Engine & Fleet Symmetry: ideation/query-engine-and-symmetry.md
       - Topology Branching & Storage: ideation/branching-and-storage.md
       - Programmatic Service Exposure: ideation/service-exposure.md
