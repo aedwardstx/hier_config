@@ -117,28 +117,28 @@ Exercises the majority of common features simultaneously at scale (`scripts/benc
 
 | Metric (`/usr/bin/time -l`) | `hier_config` v4 (Rust `--release`) | `hier_config` v4 (Python `PyO3`) | Batfish `v2026.08.27` JVM Only | Batfish Total (JVM + `pybatfish` Client) | Ratio (`PyO3` / Rust vs. Batfish Total) |
 |---|---:|---:|---:|---:|---|
-| **In-Process Query Wall Time** | **`3.562 s`** | `3.592 s` | `33.624 s` | `33.624 s` | **`9.44x` faster** (`9.36x` PyO3) |
-| **OS Wall Time (`real`)** | `4.29 s` | **`4.04 s`** | `36.22 s` | `36.22 s` | **`8.44x`–`8.97x` faster** |
-| **Total CPU (`user + sys`)** | **`3.59 s`** (`3.43u + 0.16s`) | `3.76 s` (`3.57u + 0.19s`) | `91.10 s` (`71.40u + 19.70s`) | **`97.18 s`** (`77.02u + 20.16s`) | **`27.1x` less CPU** (`25.8x` PyO3) |
-| **Instructions Retired** | **`44.23B`** | `46.07B` | `582.82B` | **`635.64B`** | **`14.4x` fewer** (`13.8x` PyO3) |
-| **CPU Cycles Elapsed** | **`11.07B`** | `11.63B` | `281.04B` | **`300.63B`** | **`27.2x` fewer** (`25.9x` PyO3) |
-| **Max RSS (`ru_maxrss`)** | **`953.4 MiB`** (`0.93 GiB`) | `976.9 MiB` (`0.95 GiB`) | `10,188.2 MiB` (`9.95 GiB`) | **`11,151.2 MiB`** (`10.89 GiB`) | **`11.7x` less RSS** (`11.4x` PyO3) |
-| **XNU Peak Footprint** | **`929.2 MiB`** (`0.91 GiB`) | `942.9 MiB` (`0.92 GiB`) | `16,421.3 MiB` (`16.04 GiB`) | **`17,376.2 MiB`** (`16.97 GiB`) | **`18.7x` smaller** (`18.4x` PyO3) |
+| **In-Process Query Wall Time** | **`0.508 s`** | `0.549 s` | `33.624 s` | `33.624 s` | **`66.1x` faster** (`61.3x` PyO3) |
+| **OS Wall Time (`real`)** | **`0.68 s`** | `0.73 s` | `36.22 s` | `36.22 s` | **`53.3x` faster** (`49.6x` PyO3) |
+| **Total CPU (`user + sys`)** | **`0.53 s`** (`0.45u + 0.08s`) | `0.70 s` (`0.59u + 0.11s`) | `91.10 s` (`71.40u + 19.70s`) | **`97.18 s`** (`77.02u + 20.16s`) | **`183.4x` less CPU** (`138.8x` PyO3) |
+| **Instructions Retired** | **`5.19B`** | `7.03B` | `582.82B` | **`635.64B`** | **`122.5x` fewer** (`90.4x` PyO3) |
+| **CPU Cycles Elapsed** | **`1.69B`** | `2.25B` | `281.04B` | **`300.63B`** | **`177.9x` fewer** (`133.6x` PyO3) |
+| **Max RSS (`ru_maxrss`)** | **`445.5 MiB`** (`0.44 GiB`) | `505.0 MiB` (`0.49 GiB`) | `10,188.2 MiB` (`9.95 GiB`) | **`11,151.2 MiB`** (`10.89 GiB`) | **`25.0x` less RSS** (`22.1x` PyO3) |
+| **XNU Peak Footprint** | **`441.6 MiB`** (`0.43 GiB`) | `491.4 MiB` (`0.48 GiB`) | `16,421.3 MiB` (`16.04 GiB`) | **`17,376.2 MiB`** (`16.97 GiB`) | **`39.3x` smaller** (`35.4x` PyO3) |
 
 #### Per-Stage Wall-Time Breakdown (Workload C)
 
 | Stage / Query | `hier_config` v4 (Rust `--release`) | `hier_config` v4 (Python `PyO3`) | Batfish `v2026.08.27` (`pybatfish`) | Answer Counts (`hier_config` vs. Batfish) |
 |---|---:|---:|---:|---|
-| `load` / `init_snapshot` | **`0.0843 s`** | `0.1296 s` | `5.8395 s` | `500` devices |
-| `layer3Edges` | `0.0025 s` | **`0.0023 s`** | `5.2368 s` | `1,000` vs. `1,000` edges |
-| `dataplane_converge` + `routes` | `3.3447 s` (`2.4362` DP + `0.9085` table) | **`3.3293 s`** | `19.3319 s` | `346,708` vs. `348,312` routes |
-| `bgpSessionCompatibility` | `0.0025 s` | **`0.0023 s`** | `0.3090 s` | `968` vs. `968` sessions |
-| `ospfSessionCompatibility` | `0.0016 s` | **`0.0015 s`** | `0.2830 s` | `1,260` vs. `760` interfaces |
-| `filterLineReachability` | `0.0049 s` | **`0.0047 s`** | `0.2785 s` | `484` per-device vs. `3` deduped |
-| `traceroute` | **`0.0000 s`** | `0.0001 s` | `0.1301 s` | `1` vs. `1` flow |
-| `reachability` | **`0.0001 s`** | `0.0001 s` | `0.8472 s` | `1` vs. `0` rows |
-| `detectLoops` | **`0.1210 s`** | `0.1222 s` | `1.3680 s` | `0` vs. `0` loops |
-| **Total** | **`3.5616 s`** | `3.5922 s` | `33.6240 s` | — |
+| `load` / `init_snapshot` | **`0.0774 s`** | `0.1296 s` | `5.8395 s` | `500` devices |
+| `layer3Edges` | **`0.0025 s`** | `0.0026 s` | `5.2368 s` | `1,000` vs. `1,000` edges |
+| `dataplane_converge` + `routes` | `0.4005 s` (`0.3039` DP + `0.0966` table) | **`0.3876 s`** | `19.3319 s` | `346,708` vs. `348,312` routes |
+| `bgpSessionCompatibility` | **`0.0021 s`** | `0.0023 s` | `0.3090 s` | `968` vs. `968` sessions |
+| `ospfSessionCompatibility` | **`0.0013 s`** | `0.0014 s` | `0.2830 s` | `1,260` vs. `760` interfaces |
+| `filterLineReachability` | `0.0049 s` | **`0.0041 s`** | `0.2785 s` | `484` per-device vs. `3` deduped |
+| `traceroute` | `0.0001 s` | **`0.0000 s`** | `0.1301 s` | `1` vs. `1` flow |
+| `reachability` | `0.0001 s` | **`0.0000 s`** | `0.8472 s` | `1` vs. `0` rows |
+| `detectLoops` | **`0.0195 s`** | `0.0210 s` | `1.3680 s` | `0` vs. `0` loops |
+| **Total** | **`0.5084 s`** | `0.5487 s` | `33.6240 s` | — |
 
 ---
 
