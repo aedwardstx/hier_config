@@ -56,6 +56,7 @@ nav:
       - Config Views: user/config-views.md
       - Vendor-Neutral Configs: user/vendor-neutral-configs.md
       - Network Analysis: user/network-analysis.md
+      - Comparison with Batfish: user/batfish-comparison.md
       - Set-Style Platforms: user/set-style-platforms.md
   - Administrator Guide:
       - Supported Platforms: admin/platforms.md
