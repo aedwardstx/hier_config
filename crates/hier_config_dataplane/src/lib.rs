@@ -115,6 +115,14 @@ pub use traceroute::{
 };
 pub use vrf_leak::has_vrf_leaking;
 
+pub(crate) fn parallel_worker_count(item_count: usize) -> usize {
+    if item_count < 16 {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    cpus.min(item_count / 4).max(1)
+}
+
 #[derive(Debug)]
 struct DataplaneInner {
     snapshot: NetworkSnapshot,
@@ -189,10 +197,55 @@ impl Dataplane {
         );
         let mut fibs = BTreeMap::new();
 
-        for (device_name, device) in snapshot.devices() {
-            if let Some(routing_tables) = cp.ribs.get(device_name) {
-                let forwarding_tables = compile_device_fibs(&device.model, routing_tables);
+        let dev_items: Vec<(
+            &String,
+            &hier_config_ir::NeutralConfig,
+            &BTreeMap<String, VrfRib>,
+        )> = snapshot
+            .devices()
+            .iter()
+            .filter_map(|(device_name, device)| {
+                cp.ribs
+                    .get(device_name)
+                    .map(|routing_tables| (device_name, &device.model, routing_tables))
+            })
+            .collect();
+        let workers = parallel_worker_count(dev_items.len());
+        if workers <= 1 {
+            for (device_name, model, routing_tables) in dev_items {
+                let forwarding_tables = compile_device_fibs(model, routing_tables);
                 fibs.insert(device_name.clone(), forwarding_tables);
+            }
+        } else {
+            let chunk_size = dev_items.len().div_ceil(workers);
+            let chunk_results: Vec<Vec<(String, BTreeMap<String, VrfFib>)>> =
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = dev_items
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            s.spawn(move || {
+                                chunk
+                                    .iter()
+                                    .map(|&(device_name, model, routing_tables)| {
+                                        (
+                                            device_name.clone(),
+                                            compile_device_fibs(model, routing_tables),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    let mut results = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        results.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                    }
+                    results
+                });
+            for chunk in chunk_results {
+                for (device_name, forwarding_tables) in chunk {
+                    fibs.insert(device_name, forwarding_tables);
+                }
             }
         }
 

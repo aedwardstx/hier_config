@@ -680,13 +680,14 @@ pub(crate) fn build_vrf_rib_with_dynamic(
     connected: Vec<RibRoute>,
     statics: &[&StaticRoute],
     dynamic: Vec<RibRoute>,
-    enabled_ifaces: &BTreeSet<&str>,
+    config: &NeutralConfig,
 ) -> VrfRib {
     let mut direct_candidates = connected;
+    direct_candidates.reserve(statics.len() + dynamic.len());
     let mut recursive_candidates = Vec::new();
 
     for &sr in statics {
-        let Some(route) = static_to_rib_route(sr, enabled_ifaces) else {
+        let Some(route) = static_to_rib_route(sr, config) else {
             continue;
         };
         if matches!(route.next_hop, RibNextHop::Ip { .. }) {
@@ -704,14 +705,24 @@ pub(crate) fn build_vrf_rib_with_dynamic(
         }
     }
 
-    let mut current_rib = rank_routes_owned(vrf, direct_candidates);
+    let mut current_rib = rank_routes_vec(vrf, direct_candidates);
     if recursive_candidates.is_empty() {
         return current_rib;
     }
 
-    let mut rec_by_prefix: FxHashMap<IpPrefix, Vec<usize>> = FxHashMap::default();
-    for (idx, r) in recursive_candidates.iter().enumerate() {
-        rec_by_prefix.entry(r.prefix).or_default().push(idx);
+    // Group recursive candidates contiguously by prefix to avoid per-prefix Vec<usize> heap allocations.
+    recursive_candidates.sort_unstable_by_key(|r| r.prefix);
+    let mut rec_by_prefix: FxHashMap<IpPrefix, (usize, usize)> = FxHashMap::default();
+    rec_by_prefix.reserve(recursive_candidates.len());
+    let mut start = 0usize;
+    while start < recursive_candidates.len() {
+        let p = recursive_candidates[start].prefix;
+        let mut end = start + 1;
+        while end < recursive_candidates.len() && recursive_candidates[end].prefix == p {
+            end += 1;
+        }
+        rec_by_prefix.insert(p, (start, end));
+        start = end;
     }
     // Save only the direct routes for prefixes that also have recursive candidates,
     // avoiding cloning the entire direct RIB (hundreds of OSPF/connected routes).
@@ -721,15 +732,17 @@ pub(crate) fn build_vrf_rib_with_dynamic(
         .collect();
 
     let mut prev_active = vec![false; recursive_candidates.len()];
+    let mut next_active = vec![false; recursive_candidates.len()];
     let mut ip_cache: FxHashMap<IpAddr, Option<(IpPrefix, bool)>> = FxHashMap::default();
     let mut touched_prefixes: FxHashSet<IpPrefix> = FxHashSet::default();
 
     for _ in 0..=MAX_RECURSION_DEPTH {
         ip_cache.clear();
-        let (next_active, any_changed) = evaluate_recursive_candidates(
+        let any_changed = evaluate_recursive_candidates(
             &current_rib,
             &recursive_candidates,
             &prev_active,
+            &mut next_active,
             &mut ip_cache,
         );
         if !any_changed {
@@ -744,7 +757,7 @@ pub(crate) fn build_vrf_rib_with_dynamic(
             &next_active,
             &mut touched_prefixes,
         );
-        prev_active = next_active;
+        std::mem::swap(&mut prev_active, &mut next_active);
     }
 
     current_rib
@@ -754,9 +767,9 @@ fn evaluate_recursive_candidates(
     current_rib: &VrfRib,
     recursive_candidates: &[RibRoute],
     prev_active: &[bool],
+    next_active: &mut [bool],
     ip_cache: &mut FxHashMap<IpAddr, Option<(IpPrefix, bool)>>,
-) -> (Vec<bool>, bool) {
-    let mut next_active = vec![false; recursive_candidates.len()];
+) -> bool {
     let mut any_changed = false;
     for (idx, route) in recursive_candidates.iter().enumerate() {
         let resolvable = if let RibNextHop::Ip { address } = route.next_hop {
@@ -784,13 +797,13 @@ fn evaluate_recursive_candidates(
             any_changed = true;
         }
     }
-    (next_active, any_changed)
+    any_changed
 }
 
 fn apply_recursive_prefix_updates(
     current_rib: &mut VrfRib,
     direct_baseline: &FxHashMap<IpPrefix, Vec<RibRoute>>,
-    rec_by_prefix: &FxHashMap<IpPrefix, Vec<usize>>,
+    rec_by_prefix: &FxHashMap<IpPrefix, (usize, usize)>,
     recursive_candidates: &[RibRoute],
     prev_active: &[bool],
     next_active: &[bool],
@@ -811,8 +824,8 @@ fn apply_recursive_prefix_updates(
                 insert_candidate_into_bucket(&mut bucket, r.clone());
             }
         }
-        if let Some(indices) = rec_by_prefix.get(&prefix) {
-            for &idx in indices {
+        if let Some(&(start, end)) = rec_by_prefix.get(&prefix) {
+            for idx in start..end {
                 if next_active[idx] {
                     insert_candidate_into_bucket(&mut bucket, recursive_candidates[idx].clone());
                 }
@@ -865,13 +878,6 @@ pub(crate) fn compute_device_ribs_with_dynamic_and_tracks(
 ) -> BTreeMap<String, VrfRib> {
     let vrf_names = collect_device_vrf_names(config, &dynamic_by_vrf);
 
-    let enabled_ifaces: BTreeSet<&str> = config
-        .interfaces
-        .values()
-        .filter(|iface| iface.enabled)
-        .map(|iface| iface.name.as_str())
-        .collect();
-
     let mut per_vrf_connected: BTreeMap<String, Vec<RibRoute>> = BTreeMap::new();
     for vrf in &vrf_names {
         per_vrf_connected.insert(vrf.clone(), Vec::new());
@@ -899,8 +905,7 @@ pub(crate) fn compute_device_ribs_with_dynamic_and_tracks(
             let connected = per_vrf_connected.remove(&vrf).unwrap_or_default();
             let statics = untracked_statics.remove(&vrf).unwrap_or_default();
             let dynamic = dynamic_by_vrf.remove(&vrf).unwrap_or_default();
-            let rib =
-                build_vrf_rib_with_dynamic(&vrf, connected, &statics, dynamic, &enabled_ifaces);
+            let rib = build_vrf_rib_with_dynamic(&vrf, connected, &statics, dynamic, config);
             ribs.insert(vrf, rib);
         }
         return ribs;
@@ -911,7 +916,7 @@ pub(crate) fn compute_device_ribs_with_dynamic_and_tracks(
         let connected = per_vrf_connected.get(vrf).cloned().unwrap_or_default();
         let statics = untracked_statics.get(vrf).map_or(&[][..], Vec::as_slice);
         let dynamic = dynamic_by_vrf.get(vrf).cloned().unwrap_or_default();
-        let rib = build_vrf_rib_with_dynamic(vrf, connected, statics, dynamic, &enabled_ifaces);
+        let rib = build_vrf_rib_with_dynamic(vrf, connected, statics, dynamic, config);
         ribs.insert(vrf.clone(), rib);
     }
 
@@ -932,17 +937,17 @@ pub(crate) fn compute_device_ribs_with_dynamic_and_tracks(
         let connected = per_vrf_connected.remove(&vrf).unwrap_or_default();
         let statics = active_statics.remove(&vrf).unwrap_or_default();
         let dynamic = dynamic_by_vrf.remove(&vrf).unwrap_or_default();
-        let rib = build_vrf_rib_with_dynamic(&vrf, connected, &statics, dynamic, &enabled_ifaces);
+        let rib = build_vrf_rib_with_dynamic(&vrf, connected, &statics, dynamic, config);
         final_ribs.insert(vrf, rib);
     }
     final_ribs
 }
 
-fn static_to_rib_route(sr: &StaticRoute, enabled_ifaces: &BTreeSet<&str>) -> Option<RibRoute> {
+fn static_to_rib_route(sr: &StaticRoute, config: &NeutralConfig) -> Option<RibRoute> {
     let next_hop = match &sr.next_hop {
         StaticRouteNextHop::Ip { address } => RibNextHop::Ip { address: *address },
         StaticRouteNextHop::Interface { interface } => {
-            if !enabled_ifaces.contains(interface.as_str()) {
+            if !config.interfaces.get(interface).is_some_and(|i| i.enabled) {
                 return None;
             }
             RibNextHop::Interface {
@@ -950,7 +955,7 @@ fn static_to_rib_route(sr: &StaticRoute, enabled_ifaces: &BTreeSet<&str>) -> Opt
             }
         }
         StaticRouteNextHop::InterfaceAndIp { interface, address } => {
-            if !enabled_ifaces.contains(interface.as_str()) {
+            if !config.interfaces.get(interface).is_some_and(|i| i.enabled) {
                 return None;
             }
             RibNextHop::InterfaceAndIp {
@@ -1029,33 +1034,51 @@ fn finalize_prefix_bucket(routes: &mut Vec<RibRoute>) {
     routes.dedup();
 }
 
-fn rank_routes_owned(vrf: &str, candidates: impl IntoIterator<Item = RibRoute>) -> VrfRib {
-    let mut winning: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
+fn rank_routes_vec(vrf: &str, mut candidates: Vec<RibRoute>) -> VrfRib {
     let mut v4_len_mask = 0u64;
     let mut v6_len_mask = [0u64; 3];
-    for route in candidates {
-        let prefix = route.prefix;
-        match winning.entry(prefix) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                record_prefix_len_mask(prefix, &mut v4_len_mask, &mut v6_len_mask);
-                slot.insert(vec![route]);
-            }
-            std::collections::btree_map::Entry::Occupied(mut slot) => {
-                insert_candidate_into_bucket(slot.get_mut(), route);
-            }
-        }
+    if candidates.is_empty() {
+        return VrfRib {
+            vrf: vrf.to_string(),
+            routes: BTreeMap::new(),
+            v4_len_mask,
+            v6_len_mask,
+        };
     }
 
-    for routes in winning.values_mut() {
-        finalize_prefix_bucket(routes);
+    // Sort by prefix so BTreeMap::from_iter bulk-loads in O(N) without random tree splits.
+    candidates.sort_unstable_by_key(|r| r.prefix);
+    let mut grouped: Vec<(IpPrefix, Vec<RibRoute>)> = Vec::with_capacity(candidates.len());
+    let mut iter = candidates.into_iter();
+    if let Some(first) = iter.next() {
+        let mut cur_prefix = first.prefix;
+        record_prefix_len_mask(cur_prefix, &mut v4_len_mask, &mut v6_len_mask);
+        let mut cur_bucket = vec![first];
+        for route in iter {
+            if route.prefix == cur_prefix {
+                insert_candidate_into_bucket(&mut cur_bucket, route);
+            } else {
+                finalize_prefix_bucket(&mut cur_bucket);
+                grouped.push((cur_prefix, cur_bucket));
+                cur_prefix = route.prefix;
+                record_prefix_len_mask(cur_prefix, &mut v4_len_mask, &mut v6_len_mask);
+                cur_bucket = vec![route];
+            }
+        }
+        finalize_prefix_bucket(&mut cur_bucket);
+        grouped.push((cur_prefix, cur_bucket));
     }
 
     VrfRib {
         vrf: vrf.to_string(),
-        routes: winning,
+        routes: grouped.into_iter().collect(),
         v4_len_mask,
         v6_len_mask,
     }
+}
+
+fn rank_routes_owned(vrf: &str, candidates: impl IntoIterator<Item = RibRoute>) -> VrfRib {
+    rank_routes_vec(vrf, candidates.into_iter().collect())
 }
 
 const fn ospf_protocol_rank(protocol: RouteProtocol) -> Option<u8> {
