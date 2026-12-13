@@ -14,6 +14,7 @@ pub mod codec;
 pub mod eigrp_rip;
 pub mod evpn;
 pub mod firewall;
+pub mod ipv6_routing;
 pub mod isis;
 pub mod linux_tc;
 pub mod load_balancer;
@@ -46,6 +47,9 @@ pub use evpn::{
 };
 pub use firewall::{
     FirewallSessionConfig, SecurityZone, ZonePolicyRule, resolve_firewall_application,
+};
+pub use ipv6_routing::{
+    BgpIpv6Neighbor, BgpIpv6UnicastConfig, Ospfv3InterfaceConfig, Ospfv3Process,
 };
 pub use isis::{
     DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,

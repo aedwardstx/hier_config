@@ -5,6 +5,7 @@ use crate::evpn::{
     EvpnType2Route, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
 use crate::firewall::{FirewallSessionConfig, SecurityZone, ZonePolicyRule};
+use crate::ipv6_routing::{Ospfv3InterfaceConfig, Ospfv3Process};
 use crate::isis::{IsisInterfaceConfig, IsisProcess};
 use crate::linux_tc::{LinuxMangleRule, LinuxPolicyRule, LinuxTrafficControl};
 use crate::load_balancer::{LoadBalancerPool, VirtualServer};
@@ -159,6 +160,9 @@ pub struct NeutralInterface {
     /// Optional per-interface Spanning Tree Protocol configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stp: Option<StpInterfaceConfig>,
+    /// Optional per-interface `OSPFv3` configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ospfv3: Option<Ospfv3InterfaceConfig>,
 }
 
 impl NeutralInterface {
@@ -188,6 +192,7 @@ impl NeutralInterface {
             tunnel: None,
             pbr_policy: None,
             stp: None,
+            ospfv3: None,
         }
     }
 }
@@ -632,6 +637,9 @@ pub struct NeutralConfig {
     /// Configured OSPF routing processes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ospf_processes: Vec<OspfProcess>,
+    /// Configured `OSPFv3` (IPv6) routing processes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ospfv3_processes: Vec<Ospfv3Process>,
     /// Advanced OSPF process settings keyed by `ospf_advanced_key(vrf, process_id)`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ospf_advanced: BTreeMap<String, OspfAdvancedConfig>,

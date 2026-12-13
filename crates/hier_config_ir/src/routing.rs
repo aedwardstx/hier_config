@@ -2,6 +2,7 @@
 //! matching primitives (`CommunityList`, `AsPathAccessList`, `PrefixList` matching,
 //! and `RoutePolicy` evaluation).
 
+use crate::ipv6_routing::BgpIpv6UnicastConfig;
 use crate::primitives::{IpPrefix, Ipv4Prefix};
 use crate::schema::{
     AclAction, DEFAULT_VRF, IpAccessList, PrefixList, RoutePolicy, RoutePolicyAction,
@@ -632,6 +633,9 @@ pub struct BgpProcess {
     /// Optional policy applied when redistributing OSPF routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redistribute_ospf_policy: Option<String>,
+    /// Optional MP-BGP IPv6 unicast (`address-family ipv6 unicast`) configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_unicast: Option<BgpIpv6UnicastConfig>,
 }
 
 impl BgpProcess {
@@ -657,6 +661,7 @@ impl BgpProcess {
             redistribute_connected_policy: None,
             redistribute_static_policy: None,
             redistribute_ospf_policy: None,
+            ipv6_unicast: None,
         }
     }
 

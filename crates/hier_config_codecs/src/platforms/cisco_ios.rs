@@ -256,6 +256,12 @@ impl PlatformCodec for CiscoIosCodec {
             consumed,
             canonicalize_interface_name,
         );
+        crate::ipv6_routing_codecs::lower_ospfv3_processes_and_interfaces(
+            canonical_tree,
+            &mut model,
+            consumed,
+            canonicalize_interface_name,
+        );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
         crate::firewall_codecs::lower_ios_zbfw(canonical_tree, &mut model, consumed);
 
@@ -289,6 +295,7 @@ impl PlatformCodec for CiscoIosCodec {
         emit_route_policies(&mut tree, model)?;
         emit_interfaces(&mut tree, model)?;
         emit_ospf_processes(&mut tree, model)?;
+        crate::ipv6_routing_codecs::emit_ios_eos_ospfv3_processes(&mut tree, model, true)?;
         emit_isis_processes(&mut tree, model)?;
         crate::eigrp_rip_codecs::emit_eigrp_and_rip_processes(&mut tree, model, true)?;
         emit_bgp_processes(&mut tree, model)?;
@@ -2001,6 +2008,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
 
         emit_interface_isis(tree, iface_id, iface)?;
         crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, iface_id, iface, true)?;
+        crate::ipv6_routing_codecs::emit_ios_eos_interface_ospfv3(tree, iface_id, iface, true)?;
         emit_vlan_rewrite_line(tree, iface_id, iface, true)?;
         emit_fhrp_lines(tree, iface_id, iface, false)?;
         emit_tunnel_lines(tree, iface_id, iface)?;
@@ -2754,10 +2762,21 @@ fn lower_bgp_process(
         let child_text = tree.arena[child_id].text.trim();
         if matches!(
             child_text,
-            "address-family ipv4"
-                | "address-family ipv4 unicast"
-                | "address-family ipv6"
-                | "address-family ipv6 unicast"
+            "address-family ipv6" | "address-family ipv6 unicast"
+        ) {
+            crate::ipv6_routing_codecs::lower_ios_eos_bgp_ipv6_af(
+                tree,
+                child_id,
+                &mut default_proc,
+                &mut model.structure_references,
+                consumed,
+                true,
+            );
+            continue;
+        }
+        if matches!(
+            child_text,
+            "address-family ipv4" | "address-family ipv4 unicast"
         ) {
             let mut all_consumed = true;
             let mut exit_node: Option<NodeId> = None;
@@ -3902,7 +3921,8 @@ fn emit_bgp_process_body(
     if let Some(mp) = proc.maximum_paths_eibgp {
         tree.add_child(parent_id, &format!("maximum-paths eibgp {mp}"), true, true)?;
     }
-    emit_bgp_redistributions(tree, parent_id, proc, default_ospf_id)
+    emit_bgp_redistributions(tree, parent_id, proc, default_ospf_id)?;
+    crate::ipv6_routing_codecs::emit_ios_eos_bgp_ipv6_af(tree, parent_id, proc, true, true)
 }
 
 fn emit_bgp_redistributions(

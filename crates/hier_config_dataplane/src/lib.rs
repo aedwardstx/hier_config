@@ -33,6 +33,7 @@ pub mod fdd;
 pub mod fib;
 pub mod firewall;
 pub mod header_space;
+pub mod ipv6_routing;
 pub mod isis;
 pub mod linux_tc;
 pub mod load_balancer;
@@ -77,6 +78,10 @@ pub use header_space::{
     TcpFlagsMatch,
 };
 pub use hier_config_ir::BgpOrigin;
+pub use ipv6_routing::{
+    BgpV6Route, BgpV6Tables, OSPFV3_DEFAULT_REDISTRIBUTE_METRIC, Ospfv3Adjacency, Ospfv3RouteEntry,
+    Ospfv3Tables, compute_ospfv3_adjacencies, is_ipv6_link_local,
+};
 pub use isis::{
     IsisAdjacency, IsisInterfaceBinding, compute_isis_adjacencies, resolve_isis_interface_binding,
 };

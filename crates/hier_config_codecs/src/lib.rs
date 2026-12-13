@@ -13,6 +13,7 @@ pub mod evpn_topo_codecs;
 pub mod f5_tmsh_codecs;
 pub mod firewall_codecs;
 pub mod frr_cumulus_codecs;
+pub mod ipv6_routing_codecs;
 pub mod lb_codecs;
 pub mod linux_codecs;
 pub mod ospf_vrf_codecs;

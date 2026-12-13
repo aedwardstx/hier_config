@@ -92,6 +92,12 @@ impl PlatformCodec for CiscoNxosCodec {
             consumed,
             canonicalize_nxos_interface_name,
         );
+        crate::ipv6_routing_codecs::lower_ospfv3_processes_and_interfaces(
+            canonical_tree,
+            &mut model,
+            consumed,
+            canonicalize_nxos_interface_name,
+        );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
 
         model.structure_references.sort_by(|a, b| {
@@ -119,6 +125,7 @@ impl PlatformCodec for CiscoNxosCodec {
         emit_nxos_vpc_domain(&mut tree, model)?;
         crate::eigrp_rip_codecs::emit_eigrp_and_rip_processes(&mut tree, model, false)?;
         emit_nxos_ospf_processes(&mut tree, model)?;
+        crate::ipv6_routing_codecs::emit_nxos_ospfv3_processes(&mut tree, model)?;
         emit_nxos_bgp_processes(&mut tree, &model.bgp_processes)?;
         emit_nxos_track_objects(&mut tree, &model.track_objects)?;
         emit_global_static_routes(&mut tree, &model.static_routes)?;
@@ -1655,6 +1662,7 @@ fn emit_interface_l2_and_meta(
     emit_tunnel_lines(tree, node, iface)?;
     emit_stp_interface_lines(tree, node, iface)?;
     crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, node, iface, false)?;
+    crate::ipv6_routing_codecs::emit_nxos_interface_ospfv3(tree, node, iface)?;
     Ok(())
 }
 
@@ -2163,6 +2171,7 @@ fn emit_nxos_route_policies(
     Ok(())
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn lower_nxos_bgp(
     tree: &Tree,
     node_id: NodeId,
@@ -2216,7 +2225,13 @@ fn lower_nxos_bgp(
         } else if line == "bestpath as-path multipath-relax" {
             proc.multipath_relax = true;
             consumed.mark(cid);
-        } else if line == "address-family ipv4 unicast" || line == "address-family ipv6 unicast" {
+        } else if line == "address-family ipv6 unicast" {
+            if crate::ipv6_routing_codecs::lower_nxos_bgp_ipv6_af(tree, cid, &mut proc, consumed) {
+                consumed.mark(cid);
+            } else {
+                all_ok = false;
+            }
+        } else if line == "address-family ipv4 unicast" {
             if lower_nxos_bgp_af(tree, cid, &mut proc, consumed) {
                 consumed.mark(cid);
             } else {
@@ -2225,7 +2240,14 @@ fn lower_nxos_bgp(
         } else if let Some(ip_s) = line.strip_prefix("neighbor ")
             && let Ok(peer_ip) = ip_s.trim().parse::<IpAddr>()
         {
-            if lower_nxos_bgp_neighbor_stanza(tree, cid, peer_ip, &mut proc, consumed) {
+            if lower_nxos_bgp_neighbor_stanza(
+                tree,
+                cid,
+                peer_ip,
+                &mut proc,
+                &mut model.structure_references,
+                consumed,
+            ) {
                 consumed.mark(cid);
             } else {
                 all_ok = false;
@@ -2280,6 +2302,7 @@ fn lower_nxos_bgp_neighbor_stanza(
     cid: NodeId,
     peer_ip: IpAddr,
     proc: &mut BgpProcess,
+    refs: &mut Vec<StructureRef>,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let mut nbr = BgpNeighbor::new(peer_ip);
@@ -2288,7 +2311,20 @@ fn lower_nxos_bgp_neighbor_stanza(
         let Some(nc) = tree.get(ncid) else {
             continue;
         };
-        if lower_nxos_bgp_neighbor_line(tree, ncid, nc.text.trim(), &mut nbr, consumed) {
+        let nline = nc.text.trim();
+        if nline == "address-family ipv6 unicast"
+            && let IpAddr::V6(v6_peer) = peer_ip
+        {
+            if crate::ipv6_routing_codecs::lower_nxos_bgp_neighbor_ipv6_af(
+                tree, ncid, v6_peer, proc, refs, consumed,
+            ) {
+                consumed.mark(ncid);
+            } else {
+                nbr_ok = false;
+            }
+            continue;
+        }
+        if lower_nxos_bgp_neighbor_line(tree, ncid, nline, &mut nbr, consumed) {
             consumed.mark(ncid);
         } else {
             nbr_ok = false;
@@ -2476,8 +2512,13 @@ fn emit_nxos_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), 
                 tree.add_child(af_id, "redistribute static", false, false)?;
             }
         }
+        crate::ipv6_routing_codecs::emit_nxos_bgp_ipv6_af(tree, bgp_id, proc)?;
         for nbr in proc.neighbors.values() {
-            emit_nxos_bgp_neighbor(tree, bgp_id, nbr)?;
+            let v6_nbr = match nbr.peer_ip {
+                IpAddr::V6(v6) => proc.ipv6_unicast.as_ref().and_then(|c| c.neighbor(v6)),
+                IpAddr::V4(_) => None,
+            };
+            emit_nxos_bgp_neighbor(tree, bgp_id, nbr, v6_nbr)?;
         }
     }
     Ok(())
@@ -2487,6 +2528,7 @@ fn emit_nxos_bgp_neighbor(
     tree: &mut Tree,
     bgp_id: NodeId,
     nbr: &BgpNeighbor,
+    v6_nbr: Option<&hier_config_ir::BgpIpv6Neighbor>,
 ) -> Result<(), RenderError> {
     let nbr_id = tree.add_child(bgp_id, &format!("neighbor {}", nbr.peer_ip), false, false)?;
     if let Some(ras) = nbr.remote_as {
@@ -2517,7 +2559,11 @@ fn emit_nxos_bgp_neighbor(
     if !nbr.enabled {
         tree.add_child(nbr_id, "shutdown", false, false)?;
     }
-    emit_nxos_bgp_neighbor_af(tree, nbr_id, nbr)
+    if let Some(v6) = v6_nbr {
+        crate::ipv6_routing_codecs::emit_nxos_bgp_neighbor_ipv6_af(tree, nbr_id, v6)
+    } else {
+        emit_nxos_bgp_neighbor_af(tree, nbr_id, nbr)
+    }
 }
 
 fn emit_nxos_bgp_neighbor_af(
