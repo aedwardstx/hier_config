@@ -1570,6 +1570,43 @@ impl PyNetworkSnapshot {
         Ok(PyAnswerTable::from_table(table))
     }
 
+    /// Synthesizes virtual ISP routers, inter-ISP peerings, and an `internet` transit node
+    /// into this snapshot from a Batfish `isp_config.json` document.
+    #[pyo3(signature = (json_str))]
+    #[gen_stub(override_return_type(type_repr="list[str]", imports=()))]
+    fn apply_isp_configuration(
+        &self,
+        #[gen_stub(override_type(type_repr="str", imports=()))] json_str: &str,
+    ) -> PyResult<Vec<String>> {
+        let mut guard = self.inner.write_py()?;
+        let summary = hier_config_topology::apply_isp_configuration_json(&mut guard, json_str)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(summary.isp_nodes)
+    }
+
+    /// Lowers an AWS cloud JSON snapshot (VPCs, Subnets, Route Tables, IGW/NAT/TGW,
+    /// Peering, NACLs, Security Groups, ALBs/NLBs, EC2 instances) into this snapshot.
+    #[pyo3(signature = (json_str))]
+    fn load_aws_json(
+        &self,
+        #[gen_stub(override_type(type_repr="str", imports=()))] json_str: &str,
+    ) -> PyResult<()> {
+        let mut guard = self.inner.write_py()?;
+        hier_config_cloud::load_aws_json_into_snapshot(&mut guard, json_str)
+            .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+
+    /// Lowers an Azure cloud JSON snapshot (`VNets`, Subnets, NSGs, UDRs, VMs) into this snapshot.
+    #[pyo3(signature = (json_str))]
+    fn load_azure_json(
+        &self,
+        #[gen_stub(override_type(type_repr="str", imports=()))] json_str: &str,
+    ) -> PyResult<()> {
+        let mut guard = self.inner.write_py()?;
+        hier_config_cloud::load_azure_json_into_snapshot(&mut guard, json_str)
+            .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+
     #[gen_stub(override_return_type(type_repr="str", imports=()))]
     fn __repr__(&self) -> PyResult<String> {
         let guard = self.inner.read_py()?;

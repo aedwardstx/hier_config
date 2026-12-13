@@ -175,6 +175,71 @@ impl PyNeutralConfig {
         }
     }
 
+    /// Parses a Nokia SR OS configuration into a vendor-neutral `NeutralConfig`.
+    #[classmethod]
+    #[pyo3(signature = (text))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn from_nokia_sros_text(
+        cls: &Bound<'_, PyType>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
+    ) -> Self {
+        let py = cls.py();
+        let owned = text.to_owned();
+        let model = py.detach(move || hier_config_codecs::parse_nokia_sros_config(&owned));
+        Self {
+            inner: Arc::new(NeutralDeviceConfig::from_model(model)),
+        }
+    }
+
+    /// Parses a Broadcom FASTPATH configuration into a vendor-neutral `NeutralConfig`.
+    #[classmethod]
+    #[pyo3(signature = (text))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn from_fastpath_text(
+        cls: &Bound<'_, PyType>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
+    ) -> Self {
+        let py = cls.py();
+        let owned = text.to_owned();
+        let model = py.detach(move || hier_config_codecs::parse_fastpath_config(&owned));
+        Self {
+            inner: Arc::new(NeutralDeviceConfig::from_model(model)),
+        }
+    }
+
+    /// Parses an MRV `OptiSwitch` configuration into a vendor-neutral `NeutralConfig`.
+    #[classmethod]
+    #[pyo3(signature = (text))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn from_mrv_text(
+        cls: &Bound<'_, PyType>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
+    ) -> Self {
+        let py = cls.py();
+        let owned = text.to_owned();
+        let model = py.detach(move || hier_config_codecs::parse_mrv_config(&owned));
+        Self {
+            inner: Arc::new(NeutralDeviceConfig::from_model(model)),
+        }
+    }
+
+    /// Parses a structured F5 BIG-IP TMSH (+ optional IMISH) configuration into a
+    /// vendor-neutral `NeutralConfig`.
+    #[classmethod]
+    #[pyo3(signature = (text))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn from_f5_tmsh_text(
+        cls: &Bound<'_, PyType>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
+    ) -> Self {
+        let py = cls.py();
+        let owned = text.to_owned();
+        let model = py.detach(move || hier_config_codecs::parse_f5_tmsh_config(&owned));
+        Self {
+            inner: Arc::new(NeutralDeviceConfig::from_model(model)),
+        }
+    }
+
     /// Deserializes a `NeutralConfig` from JSON (accepting either a full
     /// `NeutralDeviceConfig` envelope from `to_json()` or a bare `NeutralConfig` model).
     #[classmethod]

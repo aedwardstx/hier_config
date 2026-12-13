@@ -10,6 +10,7 @@ pub mod checkpoint_codecs;
 pub mod cisco_asa_codecs;
 pub mod eigrp_rip_codecs;
 pub mod evpn_topo_codecs;
+pub mod f5_tmsh_codecs;
 pub mod firewall_codecs;
 pub mod frr_cumulus_codecs;
 pub mod lb_codecs;
@@ -18,6 +19,7 @@ pub mod ospf_vrf_codecs;
 pub mod palo_alto_codecs;
 pub mod platforms;
 pub mod policy_fwd;
+pub mod sros_and_legacy_codecs;
 pub mod stp_codecs;
 
 use hier_config_core::{Platform, Tree};
@@ -28,6 +30,7 @@ use hier_config_ir::{
 
 pub use checkpoint_codecs::parse_checkpoint_config;
 pub use cisco_asa_codecs::parse_cisco_asa_config;
+pub use f5_tmsh_codecs::parse_f5_tmsh_config;
 pub use frr_cumulus_codecs::parse_frr_cumulus_sonic_config;
 pub use lb_codecs::{
     LbVendor, emit_a10_slb, emit_f5_bigip_lb, emit_haproxy_lb, emit_lb_config, parse_a10_slb,
@@ -45,6 +48,9 @@ pub use platforms::{
     HP_PROCURVE_CODEC, HUAWEI_VRP_CODEC, HpComware5Codec, HpProcurveCodec, HuaweiVrpCodec,
     JUNIPER_JUNOS_CODEC, JuniperJunosCodec, NOKIA_SRL_CODEC, NokiaSrlCodec, RUCKUS_FASTIRON_CODEC,
     RuckusFastironCodec, VYOS_CODEC, VyosCodec, expand_procurve_port_list,
+};
+pub use sros_and_legacy_codecs::{
+    parse_fastpath_config, parse_mrv_config, parse_nokia_sros_config,
 };
 
 /// Looks up the built-in [`PlatformCodec`] for `platform`.

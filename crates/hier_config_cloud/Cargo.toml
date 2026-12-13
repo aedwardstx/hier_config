@@ -1,0 +1,20 @@
+[package]
+name = "hier_config_cloud"
+description = "AWS and Azure public cloud infrastructure modeling onto hier_config_ir and hier_config_topology"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hier_config_ir.workspace = true
+hier_config_topology.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+hier_config_dataplane.workspace = true

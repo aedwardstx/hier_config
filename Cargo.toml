@@ -5,6 +5,7 @@ members = [
     "crates/hier_config_ir",
     "crates/hier_config_codecs",
     "crates/hier_config_topology",
+    "crates/hier_config_cloud",
     "crates/hier_config_dataplane",
     "crates/hier_config_questions",
     "crates/hier_config_batfish_compat",
@@ -116,6 +117,7 @@ hier_config_core = { path = "crates/hier_config_core" }
 hier_config_ir = { path = "crates/hier_config_ir" }
 hier_config_codecs = { path = "crates/hier_config_codecs" }
 hier_config_topology = { path = "crates/hier_config_topology" }
+hier_config_cloud = { path = "crates/hier_config_cloud" }
 hier_config_dataplane = { path = "crates/hier_config_dataplane" }
 hier_config_questions = { path = "crates/hier_config_questions" }
 regex = "1.11"

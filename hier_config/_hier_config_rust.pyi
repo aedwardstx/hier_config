@@ -1376,6 +1376,20 @@ class NetworkSnapshot:
         Traces a concrete `Flow` and returns the path-scoped Unknowns Ledger covering only
         traversed devices and interfaces.
         """
+    def apply_isp_configuration(self, json_str: str) -> list[str]:
+        r"""
+        Synthesizes virtual ISP routers, inter-ISP peerings, and an `internet` transit node
+        into this snapshot from a Batfish `isp_config.json` document.
+        """
+    def load_aws_json(self, json_str: str) -> None:
+        r"""
+        Lowers an AWS cloud JSON snapshot (VPCs, Subnets, Route Tables, IGW/NAT/TGW,
+        Peering, NACLs, Security Groups, ALBs/NLBs, EC2 instances) into this snapshot.
+        """
+    def load_azure_json(self, json_str: str) -> None:
+        r"""
+        Lowers an Azure cloud JSON snapshot (`VNets`, Subnets, NSGs, UDRs, VMs) into this snapshot.
+        """
 
 @typing.final
 class NeutralConfig:
@@ -1438,6 +1452,27 @@ class NeutralConfig:
     def from_checkpoint_text(cls, text: str) -> NeutralConfig:
         r"""
         Parses a Check Point Gaia CLI or Management API JSON configuration into a
+        vendor-neutral `NeutralConfig`.
+        """
+    @classmethod
+    def from_nokia_sros_text(cls, text: str) -> NeutralConfig:
+        r"""
+        Parses a Nokia SR OS configuration into a vendor-neutral `NeutralConfig`.
+        """
+    @classmethod
+    def from_fastpath_text(cls, text: str) -> NeutralConfig:
+        r"""
+        Parses a Broadcom FASTPATH configuration into a vendor-neutral `NeutralConfig`.
+        """
+    @classmethod
+    def from_mrv_text(cls, text: str) -> NeutralConfig:
+        r"""
+        Parses an MRV `OptiSwitch` configuration into a vendor-neutral `NeutralConfig`.
+        """
+    @classmethod
+    def from_f5_tmsh_text(cls, text: str) -> NeutralConfig:
+        r"""
+        Parses a structured F5 BIG-IP TMSH (+ optional IMISH) configuration into a
         vendor-neutral `NeutralConfig`.
         """
     @classmethod

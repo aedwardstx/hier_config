@@ -13,8 +13,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 use hier_config_codecs::{
-    lower_tree, parse_checkpoint_config, parse_cisco_asa_config, parse_frr_cumulus_sonic_config,
-    parse_palo_alto_config,
+    lower_tree, parse_checkpoint_config, parse_cisco_asa_config, parse_f5_tmsh_config,
+    parse_fastpath_config, parse_frr_cumulus_sonic_config, parse_mrv_config,
+    parse_nokia_sros_config, parse_palo_alto_config,
 };
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
@@ -112,6 +113,7 @@ fn hp_procurve_end_to_end_svi_routing_acl_and_fixture_parity() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn palo_alto_and_cisco_asa_end_to_end_dataplane_and_corpus_fixtures() {
     // 1. Live PAN-OS stateful zone firewall verification inside NetworkSnapshot.
     let panos_cfg = concat!(
@@ -221,7 +223,34 @@ fn palo_alto_and_cisco_asa_end_to_end_dataplane_and_corpus_fixtures() {
                 .iter()
                 .any(|p| p.local_as == 65_500)
         );
+
+        let f5_bgp = std::fs::read_to_string(
+            unit_configs.join("f5_bigip/f5_bigip_structured_net_routing_bgp"),
+        )
+        .expect("read upstream f5_bigip_structured_net_routing_bgp");
+        let parsed_f5 = parse_f5_tmsh_config(&f5_bgp);
+        assert_eq!(
+            parsed_f5.hostname.as_deref(),
+            Some("f5_bigip_structured_net_routing_bgp")
+        );
+        assert_eq!(parsed_f5.bgp_processes[0].local_as, 123);
+        assert!(!parsed_f5.bgp_processes[0].neighbors.is_empty());
     }
+
+    let sros = parse_nokia_sros_config(
+        "configure system name \"pe-sros\"\nconfigure router\n autonomous-system 65100\n",
+    );
+    assert_eq!(sros.hostname.as_deref(), Some("pe-sros"));
+    assert_eq!(
+        parse_fastpath_config("hostname \"fp1\"\n")
+            .hostname
+            .as_deref(),
+        Some("fp1")
+    );
+    assert_eq!(
+        parse_mrv_config("hostname \"mrv1\"\n").hostname.as_deref(),
+        Some("mrv1")
+    );
 }
 
 #[test]

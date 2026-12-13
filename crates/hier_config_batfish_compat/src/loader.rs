@@ -349,6 +349,7 @@ impl BatfishSnapshotLoader {
             &mut host_extra_filters,
         )?;
         self.load_layer1(&canonical_root, &mut tracker, &mut snapshot)?;
+        self.load_isp_config(&canonical_root, &mut tracker, &mut snapshot)?;
         self.load_external_bgp_announcements(&canonical_root, &mut tracker, &mut snapshot)?;
         self.load_runtime_data(&canonical_root, &mut tracker, &mut snapshot)?;
 
@@ -534,6 +535,36 @@ impl BatfishSnapshotLoader {
         }
         if found {
             *snapshot = std::mem::take(snapshot).with_layer1(layer1);
+        }
+        Ok(())
+    }
+
+    fn load_isp_config(
+        &self,
+        canonical_root: &Path,
+        tracker: &mut BudgetTracker,
+        snapshot: &mut NetworkSnapshot,
+    ) -> Result<(), SnapshotLoadError> {
+        let candidates = [
+            canonical_root.join("batfish/isp_config.json"),
+            canonical_root.join("batfish/isp_configuration.json"),
+            canonical_root.join("isp_config.json"),
+        ];
+        for isp_path in candidates {
+            if !isp_path.exists() {
+                continue;
+            }
+            let confined = self.confine_path(canonical_root, &isp_path)?;
+            if !confined.is_file() {
+                continue;
+            }
+            let raw_json = tracker.read_utf8_file(&confined)?;
+            hier_config_topology::apply_isp_configuration_json(snapshot, &raw_json).map_err(
+                |err| SnapshotLoadError::Json {
+                    path: confined,
+                    message: err.to_string(),
+                },
+            )?;
         }
         Ok(())
     }
