@@ -275,6 +275,7 @@ dependencies = [
  "hier_config_core",
  "hier_config_ir",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]

@@ -2,7 +2,6 @@
 //!
 //! - [`NokiaSrlCodec`] (`Platform::NokiaSrl`)
 //! - [`ArubaAoscxCodec`] (`Platform::ArubaAoscx`)
-//! - [`HpProcurveCodec`] (`Platform::HpProcurve`)
 //! - [`HpComware5Codec`] (`Platform::HpComware5`)
 //! - [`HuaweiVrpCodec`] (`Platform::HuaweiVrp`)
 //! - [`RuckusFastironCodec`] (`Platform::RuckusFastiron`)
@@ -35,13 +34,6 @@ pub struct ArubaAoscxCodec;
 
 /// Shared static [`ArubaAoscxCodec`] instance.
 pub static ARUBA_AOSCX_CODEC: ArubaAoscxCodec = ArubaAoscxCodec;
-
-/// Baseline [`PlatformCodec`] for HP `ProCurve` (`Platform::HpProcurve`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HpProcurveCodec;
-
-/// Shared static [`HpProcurveCodec`] instance.
-pub static HP_PROCURVE_CODEC: HpProcurveCodec = HpProcurveCodec;
 
 /// Baseline [`PlatformCodec`] for HP Comware 5 (`Platform::HpComware5`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -283,6 +275,7 @@ enum Ipv4Format {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 enum QuoteStyle {
     Plain,
     Quoted,
@@ -313,19 +306,6 @@ const ARUBA_AOSCX_SYNTAX: HierarchicalSyntax = HierarchicalSyntax {
     ipv4_format: Ipv4Format::Cidr,
     supports_ipv6: true,
     supports_mtu: true,
-};
-
-const HP_PROCURVE_SYNTAX: HierarchicalSyntax = HierarchicalSyntax {
-    platform: Platform::HpProcurve,
-    hostname_kw: "hostname",
-    hostname_quote: QuoteStyle::Quoted,
-    desc_kw: "name",
-    desc_quote: QuoteStyle::Quoted,
-    disable_kw: "disable",
-    enable_kw: "enable",
-    ipv4_format: Ipv4Format::Mask,
-    supports_ipv6: false,
-    supports_mtu: false,
 };
 
 const HP_COMWARE5_SYNTAX: HierarchicalSyntax = HierarchicalSyntax {
@@ -407,7 +387,6 @@ macro_rules! impl_hierarchical_baseline_codec {
 }
 
 impl_hierarchical_baseline_codec!(ArubaAoscxCodec, ARUBA_AOSCX_SYNTAX);
-impl_hierarchical_baseline_codec!(HpProcurveCodec, HP_PROCURVE_SYNTAX);
 impl_hierarchical_baseline_codec!(HpComware5Codec, HP_COMWARE5_SYNTAX);
 impl_hierarchical_baseline_codec!(HuaweiVrpCodec, HUAWEI_VRP_SYNTAX);
 impl_hierarchical_baseline_codec!(RuckusFastironCodec, RUCKUS_FASTIRON_SYNTAX);

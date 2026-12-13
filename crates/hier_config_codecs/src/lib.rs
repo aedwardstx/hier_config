@@ -6,12 +6,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod checkpoint_codecs;
+pub mod cisco_asa_codecs;
 pub mod eigrp_rip_codecs;
 pub mod evpn_topo_codecs;
 pub mod firewall_codecs;
+pub mod frr_cumulus_codecs;
 pub mod lb_codecs;
 pub mod linux_codecs;
 pub mod ospf_vrf_codecs;
+pub mod palo_alto_codecs;
 pub mod platforms;
 pub mod policy_fwd;
 pub mod stp_codecs;
@@ -22,6 +26,9 @@ use hier_config_ir::{
     RenderOutput, lower_tree_model_only_with_codec, lower_tree_with_codec, render_tree_with_codec,
 };
 
+pub use checkpoint_codecs::parse_checkpoint_config;
+pub use cisco_asa_codecs::parse_cisco_asa_config;
+pub use frr_cumulus_codecs::parse_frr_cumulus_sonic_config;
 pub use lb_codecs::{
     LbVendor, emit_a10_slb, emit_f5_bigip_lb, emit_haproxy_lb, emit_lb_config, parse_a10_slb,
     parse_f5_bigip_lb, parse_haproxy_lb, parse_lb_config,
@@ -30,13 +37,14 @@ pub use linux_codecs::{
     LinuxParseError, emit_linux_network_config, format_tc_rate, parse_dscp_value,
     parse_linux_network_config, parse_linux_network_config_into, parse_tc_rate_bps,
 };
+pub use palo_alto_codecs::{emit_palo_alto_set, parse_palo_alto_config};
 pub use platforms::{
     ARISTA_EOS_CODEC, ARUBA_AOSCX_CODEC, AristaEosCodec, ArubaAoscxCodec, CISCO_IOS_CODEC,
     CISCO_NXOS_CODEC, CISCO_XR_CODEC, CiscoIosCodec, CiscoNxosCodec, CiscoXrCodec,
     FORTINET_FORTIOS_CODEC, FortinetFortiosCodec, GENERIC_CODEC, GenericCodec, HP_COMWARE5_CODEC,
     HP_PROCURVE_CODEC, HUAWEI_VRP_CODEC, HpComware5Codec, HpProcurveCodec, HuaweiVrpCodec,
     JUNIPER_JUNOS_CODEC, JuniperJunosCodec, NOKIA_SRL_CODEC, NokiaSrlCodec, RUCKUS_FASTIRON_CODEC,
-    RuckusFastironCodec, VYOS_CODEC, VyosCodec,
+    RuckusFastironCodec, VYOS_CODEC, VyosCodec, expand_procurve_port_list,
 };
 
 /// Looks up the built-in [`PlatformCodec`] for `platform`.

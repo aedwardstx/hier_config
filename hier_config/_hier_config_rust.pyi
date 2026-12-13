@@ -1417,6 +1417,30 @@ class NeutralConfig:
         into a vendor-neutral `NeutralConfig`.
         """
     @classmethod
+    def from_palo_alto_text(cls, text: str) -> NeutralConfig:
+        r"""
+        Parses a Palo Alto PAN-OS (`set` or nested curly-brace) or Strata Cloud Manager
+        (SCM) Terraform Plan JSON configuration into a vendor-neutral `NeutralConfig`.
+        """
+    @classmethod
+    def from_cisco_asa_text(cls, text: str) -> NeutralConfig:
+        r"""
+        Parses a Cisco ASA configuration (`nameif`, `security-level`, object-groups,
+        ACLs, `access-group`, and `route`) into a vendor-neutral `NeutralConfig`.
+        """
+    @classmethod
+    def from_frr_cumulus_sonic_text(cls, text: str) -> NeutralConfig:
+        r"""
+        Parses a Cumulus NCLU, FRR (`frr.conf`), or `SONiC` (`config_db.json`)
+        configuration into a vendor-neutral `NeutralConfig`.
+        """
+    @classmethod
+    def from_checkpoint_text(cls, text: str) -> NeutralConfig:
+        r"""
+        Parses a Check Point Gaia CLI or Management API JSON configuration into a
+        vendor-neutral `NeutralConfig`.
+        """
+    @classmethod
     def from_json(cls, json_str: str) -> NeutralConfig:
         r"""
         Deserializes a `NeutralConfig` from JSON (accepting either a full

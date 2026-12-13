@@ -210,6 +210,22 @@ const VENDOR_SEEDS: &[(Platform, &str)] = &[
             "set protocols static route 203.0.113.0/24 next-hop 192.0.2.18\n",
         ),
     ),
+    (
+        Platform::HpProcurve,
+        concat!(
+            "hostname \"procurve-seed\"\n",
+            "ip routing\n",
+            "spanning-tree\n",
+            "vlan 10\n",
+            "  name \"USERS\"\n",
+            "  ip address 192.0.2.21 255.255.255.252\n",
+            "  untagged 1-2\n",
+            "interface 3\n",
+            "  name \"Uplink\"\n",
+            "  tagged vlan 10\n",
+            "ip route 203.0.113.0 255.255.255.0 192.0.2.22\n",
+        ),
+    ),
 ];
 
 #[test]

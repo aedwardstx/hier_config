@@ -107,6 +107,74 @@ impl PyNeutralConfig {
         })
     }
 
+    /// Parses a Palo Alto PAN-OS (`set` or nested curly-brace) or Strata Cloud Manager
+    /// (SCM) Terraform Plan JSON configuration into a vendor-neutral `NeutralConfig`.
+    #[classmethod]
+    #[pyo3(signature = (text))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn from_palo_alto_text(
+        cls: &Bound<'_, PyType>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
+    ) -> Self {
+        let py = cls.py();
+        let owned = text.to_owned();
+        let model = py.detach(move || hier_config_codecs::parse_palo_alto_config(&owned));
+        Self {
+            inner: Arc::new(NeutralDeviceConfig::from_model(model)),
+        }
+    }
+
+    /// Parses a Cisco ASA configuration (`nameif`, `security-level`, object-groups,
+    /// ACLs, `access-group`, and `route`) into a vendor-neutral `NeutralConfig`.
+    #[classmethod]
+    #[pyo3(signature = (text))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn from_cisco_asa_text(
+        cls: &Bound<'_, PyType>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
+    ) -> Self {
+        let py = cls.py();
+        let owned = text.to_owned();
+        let model = py.detach(move || hier_config_codecs::parse_cisco_asa_config(&owned));
+        Self {
+            inner: Arc::new(NeutralDeviceConfig::from_model(model)),
+        }
+    }
+
+    /// Parses a Cumulus NCLU, FRR (`frr.conf`), or `SONiC` (`config_db.json`)
+    /// configuration into a vendor-neutral `NeutralConfig`.
+    #[classmethod]
+    #[pyo3(signature = (text))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn from_frr_cumulus_sonic_text(
+        cls: &Bound<'_, PyType>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
+    ) -> Self {
+        let py = cls.py();
+        let owned = text.to_owned();
+        let model = py.detach(move || hier_config_codecs::parse_frr_cumulus_sonic_config(&owned));
+        Self {
+            inner: Arc::new(NeutralDeviceConfig::from_model(model)),
+        }
+    }
+
+    /// Parses a Check Point Gaia CLI or Management API JSON configuration into a
+    /// vendor-neutral `NeutralConfig`.
+    #[classmethod]
+    #[pyo3(signature = (text))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn from_checkpoint_text(
+        cls: &Bound<'_, PyType>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
+    ) -> Self {
+        let py = cls.py();
+        let owned = text.to_owned();
+        let model = py.detach(move || hier_config_codecs::parse_checkpoint_config(&owned));
+        Self {
+            inner: Arc::new(NeutralDeviceConfig::from_model(model)),
+        }
+    }
+
     /// Deserializes a `NeutralConfig` from JSON (accepting either a full
     /// `NeutralDeviceConfig` envelope from `to_json()` or a bare `NeutralConfig` model).
     #[classmethod]
