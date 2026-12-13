@@ -3,9 +3,16 @@
 //! Compiles each [`VrfRib`] together with the device's local interface addresses into
 //! immutable IPv4 and IPv6 binary prefix tries mapping destination prefixes to
 //! deterministic ECMP sets of [`FibAction`].
+//!
+//! Non-local routes are encoded using device-relative `(IfaceOrdinal, NeighborSlot)` slots
+//! inside a content-addressed [`RelativeVrfFib`] (`SharedFibTrie = Arc<RelativeVrfFib>`),
+//! allowing structurally identical leaf/branch routers with distinct `/30` uplink IPs and
+//! local `/32` loopbacks to share a single `Arc<RelativeVrfFib>` trie while resolving
+//! concrete next-hop IPs through a tiny per-device [`FibDeviceBinding`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use hier_config_ir::{
     DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, SwitchportMode,
@@ -17,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::header_space::{HeaderSpace, VAR_IP_VERSION};
 use crate::rib::{ResolvedNextHop, RibNextHop, VrfRib};
+use crate::route_arena::{IfaceOrdinal, NeighborSlot, VrfId};
 
 /// Forwarding action produced by an LPM FIB lookup.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -43,6 +51,184 @@ pub enum FibAction {
     NextVrf(String),
 }
 
+/// Device-relative forwarding action stored inside a shared [`RelativeVrfFib`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RelativeFibAction {
+    /// Forward out device-local interface ordinal to device-local neighbor slot.
+    Forward {
+        /// Device-local egress interface ordinal.
+        iface: IfaceOrdinal,
+        /// Device-local neighbor slot (`NeighborSlot::NONE` when `arp_ip` is `None`).
+        neighbor: NeighborSlot,
+    },
+    /// Deliver to directly connected subnet on device-local interface ordinal.
+    DeliverToSubnet {
+        /// Device-local egress interface ordinal.
+        iface: IfaceOrdinal,
+    },
+    /// Accept packet locally.
+    Accept,
+    /// Drop packet due to a `Null0` / discard route.
+    DropNullRoute,
+    /// Continue forwarding lookup in another VRF identified by device-local ordinal.
+    NextVrf {
+        /// Device-local target VRF ordinal.
+        vrf: VrfId,
+    },
+}
+
+/// Compact per-device binding table resolving device-relative slots in a shared
+/// [`RelativeVrfFib`] to concrete interface names, neighbor IPs, VRFs, and local IPs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FibDeviceBinding {
+    /// Concrete interface names indexed by [`IfaceOrdinal`].
+    pub ifaces: Vec<String>,
+    /// Concrete next-hop neighbor IPs indexed by [`NeighborSlot`].
+    pub neighbors: Vec<Option<IpAddr>>,
+    /// Concrete target VRF names indexed by [`VrfId`].
+    pub next_vrfs: Vec<String>,
+    /// Sorted locally owned IPv4 `/32` addresses (`FibAction::Accept`).
+    pub local_v4: Vec<Ipv4Addr>,
+    /// Sorted locally owned IPv6 `/128` addresses (`FibAction::Accept`).
+    pub local_v6: Vec<Ipv6Addr>,
+}
+
+impl FibDeviceBinding {
+    /// Resolves a [`RelativeFibAction`] into a concrete [`FibAction`].
+    #[must_use]
+    pub fn resolve_action(&self, action: RelativeFibAction) -> FibAction {
+        match action {
+            RelativeFibAction::Forward { iface, neighbor } => {
+                let egress_iface = self
+                    .ifaces
+                    .get(usize::from(iface.0))
+                    .cloned()
+                    .unwrap_or_default();
+                let arp_ip = if neighbor.is_none() {
+                    None
+                } else {
+                    self.neighbors
+                        .get(usize::from(neighbor.0))
+                        .copied()
+                        .flatten()
+                };
+                FibAction::Forward {
+                    egress_iface,
+                    arp_ip,
+                }
+            }
+            RelativeFibAction::DeliverToSubnet { iface } => FibAction::DeliverToSubnet {
+                iface: self
+                    .ifaces
+                    .get(usize::from(iface.0))
+                    .cloned()
+                    .unwrap_or_default(),
+            },
+            RelativeFibAction::Accept => FibAction::Accept,
+            RelativeFibAction::DropNullRoute => FibAction::DropNullRoute,
+            RelativeFibAction::NextVrf { vrf } => FibAction::NextVrf(
+                self.next_vrfs
+                    .get(usize::from(vrf.0))
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+}
+
+/// Reference-counted shared relative FIB trie (`Arc<RelativeVrfFib>`).
+pub type SharedFibTrie = Arc<RelativeVrfFib>;
+
+/// Shared, content-addressed relative FIB structure storing non-local IPv4/IPv6 LPM tries
+/// parameterized by device-local `(IfaceOrdinal, NeighborSlot)` slots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelativeVrfFib {
+    action_sets: Vec<Vec<RelativeFibAction>>,
+    v4: PrefixTrie,
+    v6: PrefixTrie,
+    v4_entries: Vec<(Ipv4Prefix, u32)>,
+    v6_entries: Vec<(Ipv6Prefix, u32)>,
+    structure_hash: u128,
+}
+
+impl RelativeVrfFib {
+    /// Returns the deterministic 128-bit structural hash of this relative FIB.
+    #[must_use]
+    pub const fn structure_hash(&self) -> u128 {
+        self.structure_hash
+    }
+
+    /// Returns the number of IPv4 prefixes in the shared trie.
+    #[must_use]
+    pub const fn v4_entry_count(&self) -> usize {
+        self.v4_entries.len()
+    }
+
+    /// Returns the number of IPv6 prefixes in the shared trie.
+    #[must_use]
+    pub const fn v6_entry_count(&self) -> usize {
+        self.v6_entries.len()
+    }
+
+    /// Returns the relative action sets indexed by trie node values.
+    #[must_use]
+    pub fn relative_action_sets(&self) -> &[Vec<RelativeFibAction>] {
+        &self.action_sets
+    }
+}
+
+/// Content-addressing cache deduplicating structurally identical [`RelativeVrfFib`] tries
+/// by their deterministic 128-bit hash (with full structural equality verification).
+#[derive(Debug, Default)]
+pub struct SharedFibCache {
+    buckets: FxHashMap<u128, Vec<SharedFibTrie>>,
+}
+
+impl SharedFibCache {
+    /// Creates an empty [`SharedFibCache`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Interns `relative`, returning an existing [`SharedFibTrie`] if an identical structure
+    /// is already cached, or wrapping `relative` in a new [`Arc`].
+    pub fn intern(&mut self, relative: RelativeVrfFib) -> SharedFibTrie {
+        let hash = relative.structure_hash;
+        let bucket = self.buckets.entry(hash).or_default();
+        for existing in bucket.iter() {
+            if existing.as_ref() == &relative {
+                return Arc::clone(existing);
+            }
+        }
+        let arc = Arc::new(relative);
+        bucket.push(Arc::clone(&arc));
+        arc
+    }
+
+    /// Interns an existing [`SharedFibTrie`], replacing it with the canonical cached [`Arc`]
+    /// if an equal structure was already registered.
+    pub fn intern_arc(&mut self, relative: SharedFibTrie) -> SharedFibTrie {
+        let hash = relative.structure_hash;
+        let bucket = self.buckets.entry(hash).or_default();
+        for existing in bucket.iter() {
+            if existing.as_ref() == relative.as_ref() {
+                return Arc::clone(existing);
+            }
+        }
+        bucket.push(Arc::clone(&relative));
+        relative
+    }
+
+    /// Returns the number of unique [`RelativeVrfFib`] tries stored in this cache.
+    #[must_use]
+    pub fn unique_count(&self) -> usize {
+        self.buckets.values().map(Vec::len).sum()
+    }
+}
+
+const ACCEPT_ACTIONS: [FibAction; 1] = [FibAction::Accept];
+
 /// Arena-backed binary prefix trie supporting Longest-Prefix Match (LPM) lookups.
 /// Stores compact `u32` action-set indices (`NO_VALUE` when a node has no entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +244,8 @@ struct TrieNode {
     children: [u32; 2],
     value: u32,
 }
+
+const _: () = assert!(size_of::<TrieNode>() == 12);
 
 impl TrieNode {
     const fn empty() -> Self {
@@ -121,9 +309,11 @@ impl PrefixTrie {
         self.nodes[idx].value = value;
     }
 
-    fn lookup_v4(&self, bits: u32) -> u32 {
+    fn lookup_v4_with_len(&self, bits: u32) -> (i16, u32) {
         let mut idx = 0usize;
-        let mut best = self.nodes[0].value;
+        let root_val = self.nodes[0].value;
+        let mut best_val = root_val;
+        let mut best_len: i16 = if root_val == NO_VALUE { -1 } else { 0 };
         for bit_pos in 0..32u8 {
             let shift = u32::from(31 - bit_pos);
             let bit = usize::from(((bits >> shift) & 1) != 0);
@@ -134,15 +324,18 @@ impl PrefixTrie {
             idx = next as usize;
             let val = self.nodes[idx].value;
             if val != NO_VALUE {
-                best = val;
+                best_val = val;
+                best_len = i16::from(bit_pos) + 1;
             }
         }
-        best
+        (best_len, best_val)
     }
 
-    fn lookup_v6(&self, bits: u128) -> u32 {
+    fn lookup_v6_with_len(&self, bits: u128) -> (i16, u32) {
         let mut idx = 0usize;
-        let mut best = self.nodes[0].value;
+        let root_val = self.nodes[0].value;
+        let mut best_val = root_val;
+        let mut best_len: i16 = if root_val == NO_VALUE { -1 } else { 0 };
         for bit_pos in 0..128u8 {
             let shift = u32::from(127 - bit_pos);
             let bit = usize::from(((bits >> shift) & 1) != 0);
@@ -153,22 +346,26 @@ impl PrefixTrie {
             idx = next as usize;
             let val = self.nodes[idx].value;
             if val != NO_VALUE {
-                best = val;
+                best_val = val;
+                best_len = i16::from(bit_pos) + 1;
             }
         }
-        best
+        (best_len, best_val)
     }
 }
 
-/// Immutable per-VRF Forwarding Information Base backed by IPv4 and IPv6 LPM tries.
+/// Immutable per-VRF Forwarding Information Base backed by a shareable
+/// [`RelativeVrfFib`] (`Arc<RelativeVrfFib>`) plus a compact per-device [`FibDeviceBinding`]
+/// and local connected-subnet overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VrfFib {
     vrf: String,
-    action_sets: Vec<Vec<FibAction>>,
-    v4: PrefixTrie,
-    v6: PrefixTrie,
-    v4_entries: Vec<(Ipv4Prefix, u32)>,
-    v6_entries: Vec<(Ipv6Prefix, u32)>,
+    relative: SharedFibTrie,
+    binding: FibDeviceBinding,
+    resolved_action_sets: Vec<Vec<FibAction>>,
+    local_action_sets: Vec<Vec<FibAction>>,
+    local_connected_v4: Vec<(Ipv4Prefix, u32)>,
+    local_connected_v6: Vec<(Ipv6Prefix, u32)>,
 }
 
 fn is_overridden_by_local(prefix: IpPrefix, local_ips: &BTreeSet<IpAddr>) -> bool {
@@ -179,10 +376,10 @@ fn is_overridden_by_local(prefix: IpPrefix, local_ips: &BTreeSet<IpAddr>) -> boo
     }
 }
 
-fn intern_action_set(
-    action_sets: &mut Vec<Vec<FibAction>>,
-    intern: &mut FxHashMap<Vec<FibAction>, u32>,
-    actions: Vec<FibAction>,
+fn intern_action_set<T: Eq + std::hash::Hash + Clone>(
+    action_sets: &mut Vec<Vec<T>>,
+    intern: &mut FxHashMap<Vec<T>, u32>,
+    actions: Vec<T>,
 ) -> u32 {
     if let Some(&id) = intern.get(&actions) {
         return id;
@@ -193,9 +390,349 @@ fn intern_action_set(
     id
 }
 
-/// Fast-path resolution for a single-route prefix into an interned action-set ID.
-/// Returns `Some(NO_VALUE)` when the route resolves to an empty action set (skip prefix),
-/// `Some(id)` when resolved directly from cache, or `None` to fall back to general resolution.
+/// Deterministic 128-bit FNV-1a-based structural hash (two independent 64-bit lanes).
+#[derive(Debug, Clone, Copy)]
+struct Hasher128 {
+    lo: u64,
+    hi: u64,
+}
+
+impl Hasher128 {
+    const fn new() -> Self {
+        Self {
+            lo: 0xcbf2_9ce4_8422_2325,
+            hi: 0x8422_2325_cbf2_9ce4,
+        }
+    }
+
+    const fn write_u64(&mut self, v: u64) {
+        self.lo ^= v;
+        self.lo = self.lo.wrapping_mul(0x0000_0100_0000_01b3);
+        self.hi ^= v.rotate_left(31) ^ 0x9e37_79b9_7f4a_7c15;
+        self.hi = self.hi.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    const fn write_u128(&mut self, v: u128) {
+        let bytes = v.to_le_bytes();
+        let lo = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        self.write_u64(lo);
+        self.write_u64(hi);
+    }
+
+    const fn finish(self) -> u128 {
+        ((self.hi as u128) << 64) | (self.lo as u128)
+    }
+}
+
+fn compute_relative_fib_hash(
+    action_sets: &[Vec<RelativeFibAction>],
+    v4_entries: &[(Ipv4Prefix, u32)],
+    v6_entries: &[(Ipv6Prefix, u32)],
+) -> u128 {
+    let mut h = Hasher128::new();
+    h.write_u64(action_sets.len() as u64);
+    for set in action_sets {
+        h.write_u64(set.len() as u64);
+        for &act in set {
+            match act {
+                RelativeFibAction::Forward { iface, neighbor } => {
+                    h.write_u64(1);
+                    h.write_u64((u64::from(iface.0) << 16) | u64::from(neighbor.0));
+                }
+                RelativeFibAction::DeliverToSubnet { iface } => {
+                    h.write_u64(2);
+                    h.write_u64(u64::from(iface.0));
+                }
+                RelativeFibAction::Accept => h.write_u64(3),
+                RelativeFibAction::DropNullRoute => h.write_u64(4),
+                RelativeFibAction::NextVrf { vrf } => {
+                    h.write_u64(5);
+                    h.write_u64(u64::from(vrf.0));
+                }
+            }
+        }
+    }
+    h.write_u64(0xA4_0000_0000_0000 | (v4_entries.len() as u64));
+    for &(prefix, id) in v4_entries {
+        h.write_u64((u64::from(prefix.network().to_bits()) << 32) | u64::from(prefix.prefix_len()));
+        h.write_u64(u64::from(id));
+    }
+    h.write_u64(0xA6_0000_0000_0000 | (v6_entries.len() as u64));
+    for &(prefix, id) in v6_entries {
+        h.write_u128(prefix.network().to_bits());
+        h.write_u64((u64::from(prefix.prefix_len()) << 32) | u64::from(id));
+    }
+    h.finish()
+}
+
+struct BindingBuilder {
+    binding: FibDeviceBinding,
+    iface_map: FxHashMap<String, IfaceOrdinal>,
+    neighbor_map: FxHashMap<Option<IpAddr>, NeighborSlot>,
+    vrf_map: FxHashMap<String, VrfId>,
+}
+
+impl BindingBuilder {
+    fn new(local_ips: &BTreeSet<IpAddr>) -> Self {
+        let mut local_v4 = Vec::new();
+        let mut local_v6 = Vec::new();
+        for &ip in local_ips {
+            match ip {
+                IpAddr::V4(v4) => local_v4.push(v4),
+                IpAddr::V6(v6) => local_v6.push(v6),
+            }
+        }
+        Self {
+            binding: FibDeviceBinding {
+                ifaces: Vec::new(),
+                neighbors: Vec::new(),
+                next_vrfs: Vec::new(),
+                local_v4,
+                local_v6,
+            },
+            iface_map: FxHashMap::default(),
+            neighbor_map: FxHashMap::default(),
+            vrf_map: FxHashMap::default(),
+        }
+    }
+
+    fn intern_iface(&mut self, name: &str) -> IfaceOrdinal {
+        if let Some(&ord) = self.iface_map.get(name) {
+            return ord;
+        }
+        let ord = IfaceOrdinal(
+            u16::try_from(self.binding.ifaces.len()).unwrap_or_else(|_| unreachable!()),
+        );
+        self.binding.ifaces.push(name.to_string());
+        self.iface_map.insert(name.to_string(), ord);
+        ord
+    }
+
+    fn intern_neighbor(&mut self, arp_ip: Option<IpAddr>) -> NeighborSlot {
+        let Some(ip) = arp_ip else {
+            return NeighborSlot::NONE;
+        };
+        if let Some(&slot) = self.neighbor_map.get(&Some(ip)) {
+            return slot;
+        }
+        let slot = NeighborSlot(
+            u16::try_from(self.binding.neighbors.len()).unwrap_or_else(|_| unreachable!()),
+        );
+        self.binding.neighbors.push(Some(ip));
+        self.neighbor_map.insert(Some(ip), slot);
+        slot
+    }
+
+    fn intern_vrf(&mut self, vrf: &str) -> VrfId {
+        if let Some(&id) = self.vrf_map.get(vrf) {
+            return id;
+        }
+        let id =
+            VrfId(u16::try_from(self.binding.next_vrfs.len()).unwrap_or_else(|_| unreachable!()));
+        self.binding.next_vrfs.push(vrf.to_string());
+        self.vrf_map.insert(vrf.to_string(), id);
+        id
+    }
+
+    fn relativize(&mut self, actions: &[FibAction]) -> Vec<RelativeFibAction> {
+        let mut out: Vec<RelativeFibAction> = actions
+            .iter()
+            .map(|act| match act {
+                FibAction::Forward {
+                    egress_iface,
+                    arp_ip,
+                } => RelativeFibAction::Forward {
+                    iface: self.intern_iface(egress_iface),
+                    neighbor: self.intern_neighbor(*arp_ip),
+                },
+                FibAction::DeliverToSubnet { iface } => RelativeFibAction::DeliverToSubnet {
+                    iface: self.intern_iface(iface),
+                },
+                FibAction::Accept => RelativeFibAction::Accept,
+                FibAction::DropNullRoute => RelativeFibAction::DropNullRoute,
+                FibAction::NextVrf(vrf) => RelativeFibAction::NextVrf {
+                    vrf: self.intern_vrf(vrf),
+                },
+            })
+            .collect();
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
+        out
+    }
+}
+
+struct BuiltRelativeFib {
+    relative: RelativeVrfFib,
+    binding: FibDeviceBinding,
+    local_action_sets: Vec<Vec<FibAction>>,
+    local_connected_v4: Vec<(Ipv4Prefix, u32)>,
+    local_connected_v6: Vec<(Ipv6Prefix, u32)>,
+}
+
+fn build_relative_fib_components(rib: &VrfRib, local_ips: &BTreeSet<IpAddr>) -> BuiltRelativeFib {
+    let route_count = rib.len();
+    let mut binding_builder = BindingBuilder::new(local_ips);
+
+    let mut concrete_sets: Vec<Vec<FibAction>> = Vec::new();
+    let mut concrete_intern: FxHashMap<Vec<FibAction>, u32> = FxHashMap::default();
+    let mut direct_fwd_cache: FxHashMap<(&str, Option<IpAddr>), u32> = FxHashMap::default();
+    let mut ip_cache: FxHashMap<IpAddr, Option<(IpPrefix, u32)>> = FxHashMap::default();
+    let mut resolved_buf: Vec<ResolvedNextHop> = Vec::new();
+
+    let mut rel_action_sets: Vec<Vec<RelativeFibAction>> = Vec::new();
+    let mut rel_action_intern: FxHashMap<Vec<RelativeFibAction>, u32> = FxHashMap::default();
+    let mut concrete_to_rel: FxHashMap<u32, u32> = FxHashMap::default();
+
+    let mut v4_trie = PrefixTrie::with_capacity(route_count.saturating_mul(2));
+    let mut v6_trie = PrefixTrie::new();
+    let mut v4_entries: Vec<(Ipv4Prefix, u32)> = Vec::with_capacity(route_count);
+    let mut v6_entries: Vec<(Ipv6Prefix, u32)> = Vec::new();
+
+    let mut local_action_sets: Vec<Vec<FibAction>> = Vec::new();
+    let mut local_action_intern: FxHashMap<Vec<FibAction>, u32> = FxHashMap::default();
+    let mut local_connected_v4: Vec<(Ipv4Prefix, u32)> = Vec::new();
+    let mut local_connected_v6: Vec<(Ipv6Prefix, u32)> = Vec::new();
+
+    for (&prefix, routes) in rib.routes() {
+        if is_overridden_by_local(prefix, local_ips) {
+            continue;
+        }
+        let concrete_id = resolve_or_intern_prefix_actions(
+            rib,
+            prefix,
+            routes,
+            &mut concrete_sets,
+            &mut concrete_intern,
+            &mut direct_fwd_cache,
+            &mut ip_cache,
+            &mut resolved_buf,
+        );
+        if concrete_id == NO_VALUE {
+            continue;
+        }
+        let actions = &concrete_sets[concrete_id as usize];
+        if actions
+            .iter()
+            .all(|a| matches!(a, FibAction::DeliverToSubnet { .. }))
+        {
+            let local_id = intern_action_set(
+                &mut local_action_sets,
+                &mut local_action_intern,
+                actions.clone(),
+            );
+            match prefix {
+                IpPrefix::V4(v4) => local_connected_v4.push((v4.canonical(), local_id)),
+                IpPrefix::V6(v6) => local_connected_v6.push((v6.canonical(), local_id)),
+            }
+        } else {
+            let rel_id = *concrete_to_rel.entry(concrete_id).or_insert_with(|| {
+                let rel_acts = binding_builder.relativize(actions);
+                intern_action_set(&mut rel_action_sets, &mut rel_action_intern, rel_acts)
+            });
+            match prefix {
+                IpPrefix::V4(v4) => {
+                    let canon = v4.canonical();
+                    v4_trie.insert_v4(canon.network().to_bits(), canon.prefix_len(), rel_id);
+                    v4_entries.push((canon, rel_id));
+                }
+                IpPrefix::V6(v6) => {
+                    let canon = v6.canonical();
+                    v6_trie.insert_v6(canon.network().to_bits(), canon.prefix_len(), rel_id);
+                    v6_entries.push((canon, rel_id));
+                }
+            }
+        }
+    }
+
+    let structure_hash = compute_relative_fib_hash(&rel_action_sets, &v4_entries, &v6_entries);
+    BuiltRelativeFib {
+        relative: RelativeVrfFib {
+            action_sets: rel_action_sets,
+            v4: v4_trie,
+            v6: v6_trie,
+            v4_entries,
+            v6_entries,
+            structure_hash,
+        },
+        binding: binding_builder.binding,
+        local_action_sets,
+        local_connected_v4,
+        local_connected_v6,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_or_intern_prefix_actions<'a>(
+    rib: &'a VrfRib,
+    prefix: IpPrefix,
+    routes: &'a [crate::rib::RibRoute],
+    concrete_sets: &mut Vec<Vec<FibAction>>,
+    concrete_intern: &mut FxHashMap<Vec<FibAction>, u32>,
+    direct_fwd_cache: &mut FxHashMap<(&'a str, Option<IpAddr>), u32>,
+    ip_cache: &mut FxHashMap<IpAddr, Option<(IpPrefix, u32)>>,
+    resolved_buf: &mut Vec<ResolvedNextHop>,
+) -> u32 {
+    if routes.len() == 1
+        && let Some(id) = try_resolve_single_route_action_id(
+            rib,
+            prefix,
+            &routes[0],
+            concrete_sets,
+            concrete_intern,
+            direct_fwd_cache,
+            ip_cache,
+        )
+    {
+        return id;
+    }
+    let mut action_vec = resolve_prefix_actions(
+        rib,
+        prefix,
+        routes,
+        concrete_sets,
+        concrete_intern,
+        ip_cache,
+        resolved_buf,
+    );
+    if action_vec.is_empty() {
+        return NO_VALUE;
+    }
+    if action_vec.len() > 1 {
+        action_vec.sort();
+        action_vec.dedup();
+    }
+    intern_action_set(concrete_sets, concrete_intern, action_vec)
+}
+
+fn resolve_relative_action_sets(
+    relative: &RelativeVrfFib,
+    binding: &FibDeviceBinding,
+) -> Vec<Vec<FibAction>> {
+    relative
+        .action_sets
+        .iter()
+        .map(|set| {
+            let mut acts: Vec<FibAction> = set
+                .iter()
+                .map(|&rel_act| binding.resolve_action(rel_act))
+                .collect();
+            if acts.len() > 1 {
+                acts.sort();
+                acts.dedup();
+            }
+            acts
+        })
+        .collect()
+}
+
+/// Fast-path resolution for a single-route prefix into an interned concrete action-set ID.
 fn try_resolve_single_route_action_id<'a>(
     rib: &'a VrfRib,
     prefix: IpPrefix,
@@ -261,13 +798,22 @@ fn try_resolve_single_route_action_id<'a>(
 impl VrfFib {
     /// Creates an empty [`VrfFib`] for `vrf`.
     pub fn new(vrf: impl Into<String>) -> Self {
-        Self {
-            vrf: vrf.into(),
+        let empty_rel = RelativeVrfFib {
             action_sets: Vec::new(),
             v4: PrefixTrie::new(),
             v6: PrefixTrie::new(),
             v4_entries: Vec::new(),
             v6_entries: Vec::new(),
+            structure_hash: compute_relative_fib_hash(&[], &[], &[]),
+        };
+        Self {
+            vrf: vrf.into(),
+            relative: Arc::new(empty_rel),
+            binding: FibDeviceBinding::default(),
+            resolved_action_sets: Vec::new(),
+            local_action_sets: Vec::new(),
+            local_connected_v4: Vec::new(),
+            local_connected_v6: Vec::new(),
         }
     }
 
@@ -276,141 +822,200 @@ impl VrfFib {
         &self.vrf
     }
 
+    /// Returns the shared [`RelativeVrfFib`] backing this VRF FIB.
+    #[must_use]
+    pub const fn relative_fib(&self) -> &SharedFibTrie {
+        &self.relative
+    }
+
+    /// Returns the per-device [`FibDeviceBinding`] for this VRF FIB.
+    #[must_use]
+    pub const fn device_binding(&self) -> &FibDeviceBinding {
+        &self.binding
+    }
+
+    /// Replaces the internal [`SharedFibTrie`] handle with a deduplicated canonical [`Arc`]
+    /// from `cache` without changing any lookup semantics.
+    pub(crate) fn dedup_relative_with(&mut self, cache: &mut SharedFibCache) {
+        self.relative = cache.intern_arc(Arc::clone(&self.relative));
+    }
+
     /// Compiles a [`VrfFib`] from a [`VrfRib`] and the set of locally owned IP addresses
     /// in this VRF (which install `/32` or `/128` [`FibAction::Accept`] entries).
     pub fn from_rib(rib: &VrfRib, local_ips: &BTreeSet<IpAddr>) -> Self {
-        let route_count = rib.len();
-        let mut fib = Self {
-            vrf: rib.vrf().to_string(),
-            action_sets: Vec::new(),
-            v4: PrefixTrie::with_capacity(route_count.saturating_mul(2) + local_ips.len() * 4),
-            v6: PrefixTrie::new(),
-            v4_entries: Vec::with_capacity(route_count + local_ips.len()),
-            v6_entries: Vec::new(),
-        };
-
-        let mut action_intern: FxHashMap<Vec<FibAction>, u32> = FxHashMap::default();
-        let mut direct_fwd_cache: FxHashMap<(&str, Option<IpAddr>), u32> = FxHashMap::default();
-        let mut ip_cache: FxHashMap<IpAddr, Option<(IpPrefix, u32)>> = FxHashMap::default();
-        let mut resolved_buf: Vec<ResolvedNextHop> = Vec::new();
-
-        for (&prefix, routes) in rib.routes() {
-            if is_overridden_by_local(prefix, local_ips) {
-                continue;
-            }
-
-            let fast_id = if routes.len() == 1 {
-                try_resolve_single_route_action_id(
-                    rib,
-                    prefix,
-                    &routes[0],
-                    &mut fib.action_sets,
-                    &mut action_intern,
-                    &mut direct_fwd_cache,
-                    &mut ip_cache,
-                )
-            } else {
-                None
-            };
-
-            let action_id = if let Some(id) = fast_id {
-                if id == NO_VALUE {
-                    continue;
-                }
-                id
-            } else {
-                let mut action_vec = resolve_prefix_actions(
-                    rib,
-                    prefix,
-                    routes,
-                    &mut fib.action_sets,
-                    &mut action_intern,
-                    &mut ip_cache,
-                    &mut resolved_buf,
-                );
-                if action_vec.is_empty() {
-                    continue;
-                }
-                if action_vec.len() > 1 {
-                    action_vec.sort();
-                    action_vec.dedup();
-                }
-                intern_action_set(&mut fib.action_sets, &mut action_intern, action_vec)
-            };
-
-            fib.insert_prefix_action(prefix, action_id);
-        }
-
-        // Local interface IPs always win with /32 (IPv4) or /128 (IPv6) Accept entries.
-        if !local_ips.is_empty() {
-            let accept_id = intern_action_set(
-                &mut fib.action_sets,
-                &mut action_intern,
-                vec![FibAction::Accept],
-            );
-            for &ip in local_ips {
-                let prefix = match ip {
-                    IpAddr::V4(v4) => {
-                        IpPrefix::V4(Ipv4Prefix::new(v4, 32).unwrap_or_else(|_| unreachable!()))
-                    }
-                    IpAddr::V6(v6) => {
-                        IpPrefix::V6(Ipv6Prefix::new(v6, 128).unwrap_or_else(|_| unreachable!()))
-                    }
-                };
-                fib.insert_prefix_action(prefix, accept_id);
-            }
-        }
-
-        fib
+        Self::from_rib_inner(rib, local_ips, None)
     }
 
-    fn insert_prefix_action(&mut self, prefix: IpPrefix, action_id: u32) {
-        match prefix {
-            IpPrefix::V4(v4) => {
-                let canon = v4.canonical();
-                self.v4
-                    .insert_v4(canon.network().to_bits(), canon.prefix_len(), action_id);
-                self.v4_entries.push((canon, action_id));
-            }
-            IpPrefix::V6(v6) => {
-                let canon = v6.canonical();
-                self.v6
-                    .insert_v6(canon.network().to_bits(), canon.prefix_len(), action_id);
-                self.v6_entries.push((canon, action_id));
-            }
+    /// Compiles a [`VrfFib`] while deduplicating its non-local [`RelativeVrfFib`] through `cache`.
+    pub fn from_rib_shared(
+        rib: &VrfRib,
+        local_ips: &BTreeSet<IpAddr>,
+        cache: &mut SharedFibCache,
+    ) -> Self {
+        Self::from_rib_inner(rib, local_ips, Some(cache))
+    }
+
+    fn from_rib_inner(
+        rib: &VrfRib,
+        local_ips: &BTreeSet<IpAddr>,
+        cache: Option<&mut SharedFibCache>,
+    ) -> Self {
+        let built = build_relative_fib_components(rib, local_ips);
+        let relative = match cache {
+            Some(c) => c.intern(built.relative),
+            None => Arc::new(built.relative),
+        };
+        let resolved_action_sets = resolve_relative_action_sets(&relative, &built.binding);
+        Self {
+            vrf: rib.vrf().to_string(),
+            relative,
+            binding: built.binding,
+            resolved_action_sets,
+            local_action_sets: built.local_action_sets,
+            local_connected_v4: built.local_connected_v4,
+            local_connected_v6: built.local_connected_v6,
         }
     }
 
     /// Looks up the longest-prefix-matching [`FibAction`] set for `dst_ip`.
     pub fn lookup(&self, dst_ip: IpAddr) -> Option<&[FibAction]> {
-        let id = match dst_ip {
-            IpAddr::V4(v4) => self.v4.lookup_v4(v4.to_bits()),
-            IpAddr::V6(v6) => self.v6.lookup_v6(v6.to_bits()),
-        };
-        (id != NO_VALUE).then(|| self.action_sets[id as usize].as_slice())
+        match dst_ip {
+            IpAddr::V4(v4) => {
+                if self.binding.local_v4.binary_search(&v4).is_ok() {
+                    return Some(&ACCEPT_ACTIONS);
+                }
+                let bits = v4.to_bits();
+                let (shared_len, shared_id) = self.relative.v4.lookup_v4_with_len(bits);
+                let mut local_best_len: i16 = -1;
+                let mut local_best_id = NO_VALUE;
+                for &(prefix, id) in &self.local_connected_v4 {
+                    if prefix.contains(v4) {
+                        let plen = i16::from(prefix.prefix_len());
+                        if plen > local_best_len {
+                            local_best_len = plen;
+                            local_best_id = id;
+                        }
+                    }
+                }
+                if local_best_len >= shared_len && local_best_id != NO_VALUE {
+                    Some(self.local_action_sets[local_best_id as usize].as_slice())
+                } else if shared_id != NO_VALUE {
+                    Some(self.resolved_action_sets[shared_id as usize].as_slice())
+                } else {
+                    None
+                }
+            }
+            IpAddr::V6(v6) => {
+                if self.binding.local_v6.binary_search(&v6).is_ok() {
+                    return Some(&ACCEPT_ACTIONS);
+                }
+                let bits = v6.to_bits();
+                let (shared_len, shared_id) = self.relative.v6.lookup_v6_with_len(bits);
+                let mut local_best_len: i16 = -1;
+                let mut local_best_id = NO_VALUE;
+                for &(prefix, id) in &self.local_connected_v6 {
+                    if prefix.contains(v6) {
+                        let plen = i16::from(prefix.prefix_len());
+                        if plen > local_best_len {
+                            local_best_len = plen;
+                            local_best_id = id;
+                        }
+                    }
+                }
+                if local_best_len >= shared_len && local_best_id != NO_VALUE {
+                    Some(self.local_action_sets[local_best_id as usize].as_slice())
+                } else if shared_id != NO_VALUE {
+                    Some(self.resolved_action_sets[shared_id as usize].as_slice())
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub(crate) fn compile_ipv4_bdd_partition(
         &self,
         arena: &mut BddArena,
     ) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError> {
-        compile_trie_bdd_partition(&self.v4, &self.action_sets, false, arena)
+        if self.local_connected_v4.is_empty() && self.binding.local_v4.is_empty() {
+            return compile_trie_bdd_partition(
+                &self.relative.v4,
+                &self.resolved_action_sets,
+                false,
+                arena,
+            );
+        }
+        let mut merged_trie = self.relative.v4.clone();
+        let mut merged_sets = self.resolved_action_sets.clone();
+        let local_offset = u32::try_from(merged_sets.len()).unwrap_or_else(|_| unreachable!());
+        merged_sets.extend(self.local_action_sets.iter().cloned());
+        for &(prefix, local_id) in &self.local_connected_v4 {
+            merged_trie.insert_v4(
+                prefix.network().to_bits(),
+                prefix.prefix_len(),
+                local_offset + local_id,
+            );
+        }
+        if !self.binding.local_v4.is_empty() {
+            let accept_id = u32::try_from(merged_sets.len()).unwrap_or_else(|_| unreachable!());
+            merged_sets.push(vec![FibAction::Accept]);
+            for &ip in &self.binding.local_v4 {
+                merged_trie.insert_v4(ip.to_bits(), 32, accept_id);
+            }
+        }
+        compile_trie_bdd_partition(&merged_trie, &merged_sets, false, arena)
     }
 
     pub(crate) fn compile_ipv6_bdd_partition(
         &self,
         arena: &mut BddArena,
     ) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError> {
-        compile_trie_bdd_partition(&self.v6, &self.action_sets, true, arena)
+        if self.local_connected_v6.is_empty() && self.binding.local_v6.is_empty() {
+            return compile_trie_bdd_partition(
+                &self.relative.v6,
+                &self.resolved_action_sets,
+                true,
+                arena,
+            );
+        }
+        let mut merged_trie = self.relative.v6.clone();
+        let mut merged_sets = self.resolved_action_sets.clone();
+        let local_offset = u32::try_from(merged_sets.len()).unwrap_or_else(|_| unreachable!());
+        merged_sets.extend(self.local_action_sets.iter().cloned());
+        for &(prefix, local_id) in &self.local_connected_v6 {
+            merged_trie.insert_v6(
+                prefix.network().to_bits(),
+                prefix.prefix_len(),
+                local_offset + local_id,
+            );
+        }
+        if !self.binding.local_v6.is_empty() {
+            let accept_id = u32::try_from(merged_sets.len()).unwrap_or_else(|_| unreachable!());
+            merged_sets.push(vec![FibAction::Accept]);
+            for &ip in &self.binding.local_v6 {
+                merged_trie.insert_v6(ip.to_bits(), 128, accept_id);
+            }
+        }
+        compile_trie_bdd_partition(&merged_trie, &merged_sets, true, arena)
     }
 
     /// Returns all IPv4 FIB entries sorted from most-specific (`/32`) to least-specific (`/0`).
     pub fn ipv4_entries_most_specific_first(&self) -> Vec<(Ipv4Prefix, &[FibAction])> {
-        let mut out: Vec<(Ipv4Prefix, &[FibAction])> = self
-            .v4_entries
-            .iter()
-            .map(|&(prefix, id)| (prefix, self.action_sets[id as usize].as_slice()))
-            .collect();
+        let mut out: Vec<(Ipv4Prefix, &[FibAction])> = Vec::with_capacity(
+            self.relative.v4_entries.len()
+                + self.local_connected_v4.len()
+                + self.binding.local_v4.len(),
+        );
+        for &(prefix, id) in &self.relative.v4_entries {
+            out.push((prefix, self.resolved_action_sets[id as usize].as_slice()));
+        }
+        for &(prefix, id) in &self.local_connected_v4 {
+            out.push((prefix, self.local_action_sets[id as usize].as_slice()));
+        }
+        for &ip in &self.binding.local_v4 {
+            let prefix = Ipv4Prefix::new(ip, 32).unwrap_or_else(|_| unreachable!());
+            out.push((prefix, &ACCEPT_ACTIONS));
+        }
         out.sort_by(|(a, _), (b, _)| {
             b.prefix_len()
                 .cmp(&a.prefix_len())
@@ -421,11 +1026,21 @@ impl VrfFib {
 
     /// Returns all IPv6 FIB entries sorted from most-specific (`/128`) to least-specific (`/0`).
     pub fn ipv6_entries_most_specific_first(&self) -> Vec<(Ipv6Prefix, &[FibAction])> {
-        let mut out: Vec<(Ipv6Prefix, &[FibAction])> = self
-            .v6_entries
-            .iter()
-            .map(|&(prefix, id)| (prefix, self.action_sets[id as usize].as_slice()))
-            .collect();
+        let mut out: Vec<(Ipv6Prefix, &[FibAction])> = Vec::with_capacity(
+            self.relative.v6_entries.len()
+                + self.local_connected_v6.len()
+                + self.binding.local_v6.len(),
+        );
+        for &(prefix, id) in &self.relative.v6_entries {
+            out.push((prefix, self.resolved_action_sets[id as usize].as_slice()));
+        }
+        for &(prefix, id) in &self.local_connected_v6 {
+            out.push((prefix, self.local_action_sets[id as usize].as_slice()));
+        }
+        for &ip in &self.binding.local_v6 {
+            let prefix = Ipv6Prefix::new(ip, 128).unwrap_or_else(|_| unreachable!());
+            out.push((prefix, &ACCEPT_ACTIONS));
+        }
         out.sort_by(|(a, _), (b, _)| {
             b.prefix_len()
                 .cmp(&a.prefix_len())
@@ -435,11 +1050,10 @@ impl VrfFib {
     }
 }
 
-/// Compiles per-VRF FIBs for a device from its [`NeutralConfig`] and computed [`VrfRib`]s.
-pub fn compile_device_fibs(
+/// Collects locally owned interface IP addresses per VRF for `config`.
+pub(crate) fn collect_device_local_ips(
     config: &NeutralConfig,
-    ribs: &BTreeMap<String, VrfRib>,
-) -> BTreeMap<String, VrfFib> {
+) -> BTreeMap<String, BTreeSet<IpAddr>> {
     let mut local_ips_by_vrf: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
     for iface in config.interfaces.values() {
         if !iface.enabled || iface.bundle_id.is_some() {
@@ -460,21 +1074,11 @@ pub fn compile_device_fibs(
             ips.insert(IpAddr::V6(p.addr()));
         }
     }
-
-    let empty = BTreeSet::new();
-    let mut fibs = BTreeMap::new();
-    for (vrf, rib) in ribs {
-        let local_ips = local_ips_by_vrf.get(vrf).unwrap_or(&empty);
-        fibs.insert(vrf.clone(), VrfFib::from_rib(rib, local_ips));
-    }
-    fibs
+    local_ips_by_vrf
 }
 
-/// Compiles per-VRF FIBs for a [`HostEndpoint`].
-pub fn compile_host_fibs(
-    host: &HostEndpoint,
-    ribs: &BTreeMap<String, VrfRib>,
-) -> BTreeMap<String, VrfFib> {
+/// Collects locally owned IP addresses for a [`HostEndpoint`].
+pub(crate) fn collect_host_local_ips(host: &HostEndpoint) -> BTreeSet<IpAddr> {
     let mut local_ips = BTreeSet::new();
     if host.enabled {
         for &p in &host.ipv4_addresses {
@@ -484,10 +1088,63 @@ pub fn compile_host_fibs(
             local_ips.insert(IpAddr::V6(p.addr()));
         }
     }
+    local_ips
+}
 
+/// Compiles per-VRF FIBs for a device from its [`NeutralConfig`] and computed [`VrfRib`]s.
+pub fn compile_device_fibs(
+    config: &NeutralConfig,
+    ribs: &BTreeMap<String, VrfRib>,
+) -> BTreeMap<String, VrfFib> {
+    let local_ips_by_vrf = collect_device_local_ips(config);
+    let empty = BTreeSet::new();
+    let mut fibs = BTreeMap::new();
+    for (vrf, rib) in ribs {
+        let local_ips = local_ips_by_vrf.get(vrf).unwrap_or(&empty);
+        fibs.insert(vrf.clone(), VrfFib::from_rib(rib, local_ips));
+    }
+    fibs
+}
+
+/// Compiles per-VRF FIBs for a device while sharing [`RelativeVrfFib`] tries via `cache`.
+pub fn compile_device_fibs_shared(
+    config: &NeutralConfig,
+    ribs: &BTreeMap<String, VrfRib>,
+    cache: &mut SharedFibCache,
+) -> BTreeMap<String, VrfFib> {
+    let local_ips_by_vrf = collect_device_local_ips(config);
+    let empty = BTreeSet::new();
+    let mut fibs = BTreeMap::new();
+    for (vrf, rib) in ribs {
+        let local_ips = local_ips_by_vrf.get(vrf).unwrap_or(&empty);
+        fibs.insert(vrf.clone(), VrfFib::from_rib_shared(rib, local_ips, cache));
+    }
+    fibs
+}
+
+/// Compiles per-VRF FIBs for a [`HostEndpoint`].
+pub fn compile_host_fibs(
+    host: &HostEndpoint,
+    ribs: &BTreeMap<String, VrfRib>,
+) -> BTreeMap<String, VrfFib> {
+    let local_ips = collect_host_local_ips(host);
     let mut fibs = BTreeMap::new();
     for (vrf, rib) in ribs {
         fibs.insert(vrf.clone(), VrfFib::from_rib(rib, &local_ips));
+    }
+    fibs
+}
+
+/// Compiles per-VRF FIBs for a [`HostEndpoint`] while sharing [`RelativeVrfFib`] tries via `cache`.
+pub fn compile_host_fibs_shared(
+    host: &HostEndpoint,
+    ribs: &BTreeMap<String, VrfRib>,
+    cache: &mut SharedFibCache,
+) -> BTreeMap<String, VrfFib> {
+    let local_ips = collect_host_local_ips(host);
+    let mut fibs = BTreeMap::new();
+    for (vrf, rib) in ribs {
+        fibs.insert(vrf.clone(), VrfFib::from_rib_shared(rib, &local_ips, cache));
     }
     fibs
 }

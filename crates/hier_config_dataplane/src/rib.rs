@@ -210,6 +210,30 @@ impl VrfRib {
         }
     }
 
+    /// Constructs a [`VrfRib`] from a pre-built canonical prefix-to-routes map.
+    pub(crate) fn from_routes_map(
+        vrf: impl Into<String>,
+        routes: BTreeMap<IpPrefix, Vec<RibRoute>>,
+    ) -> Self {
+        let mut rib = Self {
+            vrf: vrf.into(),
+            routes,
+            v4_len_mask: 0,
+            v6_len_mask: [0; 3],
+        };
+        rib.rebuild_len_masks();
+        rib
+    }
+
+    /// Packs this RIB into a compact [`crate::route_arena::PackedVrfRib`] backed by `arena`.
+    #[must_use]
+    pub fn to_packed(
+        &self,
+        arena: &mut crate::route_arena::RouteArena,
+    ) -> crate::route_arena::PackedVrfRib {
+        crate::route_arena::PackedVrfRib::from_vrf_rib(self, arena)
+    }
+
     fn rebuild_len_masks(&mut self) {
         self.v4_len_mask = 0;
         self.v6_len_mask = [0; 3];
