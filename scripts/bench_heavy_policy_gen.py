@@ -1,0 +1,305 @@
+"""Heavy Enterprise Policy snapshot generator for ``scripts/bench_diverse_scale.py``."""
+
+from __future__ import annotations
+
+import shutil
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import pathlib
+
+
+def _write_heavy_spines(configs_dir: pathlib.Path) -> int:
+    total_lines = 0
+    for spine_idx in range(1, 5):
+        lines = [
+            "!RANCID-CONTENT-TYPE: arista",
+            f"hostname heavy-spine-{spine_idx:02d}",
+            "ip routing",
+            "ip as-path access-list AS_PARTNERS permit _6510[0-9]_",
+            "ip as-path access-list AS_BLOCK permit _65999_",
+            "ip community-list standard COMM_GOLD permit 65000:100",
+            "ip community-list standard COMM_SILVER permit 65000:200",
+        ]
+        lines.extend(
+            f"ip prefix-list PL_ENT_{p_i:02d} seq 10 permit 10.{p_i}.0.0/16 le 24"
+            for p_i in range(1, 21)
+        )
+        lines.extend(["route-map RM_ENT_POLICY deny 10", "  match as-path AS_BLOCK"])
+        for seq_i in range(2, 16):
+            seq = seq_i * 10
+            lines.extend(
+                [
+                    f"route-map RM_ENT_POLICY permit {seq}",
+                    f"  match ip address prefix-list PL_ENT_{seq_i:02d}",
+                    f"  set local-preference {100 + seq}",
+                    f"  set metric {seq}",
+                ],
+            )
+        lines.extend(
+            [
+                "route-map RM_ENT_POLICY permit 160",
+                "  match community COMM_GOLD",
+                "  set local-preference 300",
+                "route-map RM_ENT_POLICY permit 200",
+                "route-map RM_ENT_POLICY_ALT deny 10",
+                "  match as-path AS_BLOCK",
+                "route-map RM_ENT_POLICY_ALT permit 20",
+                "  match ip address prefix-list PL_ENT_02",
+                "  set local-preference 250",
+                "route-map RM_ENT_POLICY_ALT permit 200",
+                "interface Loopback0",
+                f"  ip address 10.255.0.{spine_idx}/32",
+            ],
+        )
+        ospf_nets = [f"10.255.0.{spine_idx}/32"]
+        eth_idx = 1
+        for edge_i in range(1, 5):
+            global_edge = (spine_idx - 1) * 4 + edge_i
+            lines.extend(
+                [
+                    f"interface Ethernet{eth_idx}",
+                    "  no switchport",
+                    f"  ip address 10.200.{global_edge}.1/30",
+                    "  no shutdown",
+                ],
+            )
+            ospf_nets.append(f"10.200.{global_edge}.0/30")
+            eth_idx += 1
+        prev_s = 4 if spine_idx == 1 else spine_idx - 1
+        lines.extend(
+            [
+                f"interface Ethernet{eth_idx}",
+                "  no switchport",
+                f"  ip address 10.250.{spine_idx}.1/30",
+                "  no shutdown",
+                f"interface Ethernet{eth_idx + 1}",
+                "  no switchport",
+                f"  ip address 10.250.{prev_s}.2/30",
+                "  no shutdown",
+            ],
+        )
+        ospf_nets.extend([f"10.250.{spine_idx}.0/30", f"10.250.{prev_s}.0/30"])
+        lines.extend(["router ospf 1", f"  router-id 10.255.0.{spine_idx}"])
+        lines.extend(f"  network {net} area 0.0.0.0" for net in ospf_nets)
+        lines.extend(["router bgp 65000", f"  router-id 10.255.0.{spine_idx}"])
+        for edge_i in range(1, 5):
+            global_edge = (spine_idx - 1) * 4 + edge_i
+            lines.extend(
+                [
+                    f"  neighbor 10.200.{global_edge}.2 remote-as {65100 + global_edge}",
+                    f"  neighbor 10.200.{global_edge}.2 route-map RM_ENT_POLICY out",
+                ],
+            )
+        text = "\n".join((*lines, ""))
+        (configs_dir / f"heavy-spine-{spine_idx:02d}.cfg").write_text(
+            text,
+            encoding="utf-8",
+        )
+        total_lines += text.count("\n")
+    return total_lines
+
+
+def _write_heavy_edges(configs_dir: pathlib.Path) -> int:
+    total_lines = 0
+    for edge_idx in range(1, 17):
+        lines = [
+            f"hostname heavy-edge-{edge_idx:02d}",
+            "object-group network OG_DC",
+            " 10.1.0.0 255.255.0.0",
+            " 10.2.0.0 255.255.0.0",
+            "object-group network OG_BRANCH",
+            " 10.3.0.0 255.255.0.0",
+            " 10.4.0.0 255.255.0.0",
+            "object-group network OG_CORP_ALL",
+            " group-object OG_DC",
+            " group-object OG_BRANCH",
+            "object-group service OG_WEB",
+            " tcp eq 443",
+            " tcp eq 80",
+            "ip access-list extended HEAVY_IN",
+            " permit tcp object-group OG_CORP_ALL any eq 443",
+            " permit tcp 10.255.0.0 0.0.255.255 any eq 443",
+        ]
+        lines.extend(
+            f" permit {'tcp' if r_i % 2 == 0 else 'udp'} "
+            f"172.{16 + (r_i // 250)}.{(r_i % 250) + 1}.0 0.0.0.255 "
+            f"any eq {10000 + (r_i % 2000)}"
+            for r_i in range(1, 1997)
+        )
+        lines.extend(
+            [
+                " deny tcp 10.1.1.0 0.0.0.255 any eq 443",
+                " deny ip any any",
+                "interface Loopback0",
+                f" ip address 10.254.0.{edge_idx} 255.255.255.255",
+                "interface GigabitEthernet0/0",
+                f" ip address 10.200.{edge_idx}.2 255.255.255.252",
+                " ip access-group HEAVY_IN in",
+                " no shutdown",
+                "interface GigabitEthernet0/1",
+                f" ip address 172.30.{edge_idx}.1 255.255.255.0",
+                " no shutdown",
+                "router ospf 1",
+                f" router-id 10.254.0.{edge_idx}",
+                f" network 10.200.{edge_idx}.0 0.0.0.3 area 0",
+                f" network 172.30.{edge_idx}.0 0.0.0.255 area 0",
+                f"router bgp {65100 + edge_idx}",
+                f" bgp router-id 10.254.0.{edge_idx}",
+                f" neighbor 10.200.{edge_idx}.1 remote-as 65000",
+                f" network 172.30.{edge_idx}.0 mask 255.255.255.0",
+            ],
+        )
+        text = "\n".join((*lines, ""))
+        (configs_dir / f"heavy-edge-{edge_idx:02d}.cfg").write_text(
+            text,
+            encoding="utf-8",
+        )
+        total_lines += text.count("\n")
+    return total_lines
+
+
+def _branch_p2p(branch_idx: int) -> tuple[int, int]:
+    return 120 + (branch_idx // 64), (branch_idx % 64) * 4
+
+
+def _edge_p2p(edge_idx: int) -> tuple[int, int]:
+    return 160 + (edge_idx // 64), (edge_idx % 64) * 4
+
+
+def branch_lan_prefix(branch_idx: int) -> str:
+    """Return the LAN /24 prefix base for branch ``branch_idx``."""
+    return f"172.{24 + (branch_idx // 250)}.{branch_idx % 250 + 1}"
+
+
+def generate_branches(
+    configs_dir: pathlib.Path,
+    n_branches: int,
+) -> tuple[int, int, int]:
+    """Write Cisco IOS branch configs (OSPF, eBGP, EIGRP, NAT, shadowed ACLs)."""
+    total_lines = 0
+    total_acls = 0
+    total_routes = 0
+    for branch_idx in range(1, n_branches + 1):
+        octet_b, octet_c = _branch_p2p(branch_idx)
+        lan_base = branch_lan_prefix(branch_idx)
+        lines = [
+            f"hostname branch-{branch_idx:04d}",
+            "ip access-list extended BRANCH_EDGE_IN",
+            " permit tcp 10.0.0.0 0.255.255.255 any eq 443",
+            " permit tcp 10.0.0.0 0.255.255.255 any eq 80",
+            " permit icmp any any",
+        ]
+        lines.extend(
+            f" permit udp 10.{rule_i}.0.0 0.0.255.255 any eq {5000 + rule_i}"
+            for rule_i in range(1, 20)
+        )
+        lines.extend(
+            [
+                " deny tcp 10.10.0.0 0.0.255.255 any eq 443",
+                " deny ip any any",
+                "interface Loopback0",
+                f" ip address 10.253.{branch_idx // 250}.{branch_idx % 250 + 1} 255.255.255.255",
+                "interface GigabitEthernet0/0",
+                f" ip address 10.{octet_b}.{octet_c}.2 255.255.255.252",
+                " ip access-group BRANCH_EDGE_IN in",
+                " ip nat outside",
+                " no shutdown",
+                "interface GigabitEthernet0/1",
+                f" ip address {lan_base}.1 255.255.255.0",
+                " ip nat inside",
+                " no shutdown",
+                f"ip nat inside source static {lan_base}.10 198.51.{100 + (branch_idx // 250)}.{branch_idx % 250 + 1}",
+                f"ip route 100.{64 + (branch_idx // 250)}.{branch_idx % 250 + 1}.0 255.255.255.0 Null0",
+            ],
+        )
+        total_acls += 24
+        for route_i in range(1, 11):
+            lines.append(
+                f"ip route 100.{80 + (branch_idx // 250)}.{branch_idx % 250 + 1}.{route_i * 16} 255.255.255.240 {lan_base}.254",
+            )
+            total_routes += 1
+        lines.extend(
+            [
+                "router ospf 1",
+                f" router-id 10.253.{branch_idx // 250}.{branch_idx % 250 + 1}",
+                f" network 10.{octet_b}.{octet_c}.0 0.0.0.3 area 0",
+                f" network {lan_base}.0 0.0.0.255 area 0",
+                "router eigrp 100",
+                f" network {lan_base}.0 0.0.0.255",
+                f"router bgp {65500 + (branch_idx % 400)}",
+                f" bgp router-id 10.253.{branch_idx // 250}.{branch_idx % 250 + 1}",
+                f" neighbor 10.{octet_b}.{octet_c}.1 remote-as 65000",
+                f" network {lan_base}.0 mask 255.255.255.0",
+            ],
+        )
+        text = "\n".join((*lines, ""))
+        (configs_dir / f"branch-{branch_idx:04d}.cfg").write_text(
+            text,
+            encoding="utf-8",
+        )
+        total_lines += text.count("\n")
+    return total_lines, total_acls, total_routes
+
+
+def generate_wan_edges(
+    configs_dir: pathlib.Path,
+    n_edges: int,
+) -> tuple[int, int, int]:
+    """Write Juniper Junos set-format WAN edge configs."""
+    total_lines = 0
+    total_acls = 0
+    total_routes = 0
+    for edge_idx in range(1, n_edges + 1):
+        octet_b, octet_c = _edge_p2p(edge_idx)
+        lan_base = f"172.{30 + (edge_idx // 250)}.{edge_idx % 250 + 1}"
+        lines = [
+            f"set system host-name edge-{edge_idx:04d}",
+            f"set interfaces lo0 unit 0 family inet address 10.252.{edge_idx // 250}.{edge_idx % 250 + 1}/32",
+            f"set interfaces ge-0/0/0 unit 0 family inet address 10.{octet_b}.{octet_c}.2/30",
+            "set interfaces ge-0/0/0 unit 0 family inet filter input EDGE_FILTER",
+            f"set interfaces ge-0/0/1 unit 0 family inet address {lan_base}.1/24",
+            f"set routing-options router-id 10.252.{edge_idx // 250}.{edge_idx % 250 + 1}",
+            f"set routing-options autonomous-system {65900 + (edge_idx % 400)}",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/1.0",
+            "set protocols bgp group EBGP type external",
+            f"set protocols bgp group EBGP neighbor 10.{octet_b}.{octet_c}.1 peer-as 65000",
+            "set firewall family inet filter EDGE_FILTER term allow-https from protocol tcp",
+            "set firewall family inet filter EDGE_FILTER term allow-https from destination-port 443",
+            "set firewall family inet filter EDGE_FILTER term allow-https then accept",
+            "set firewall family inet filter EDGE_FILTER term allow-icmp from protocol icmp",
+            "set firewall family inet filter EDGE_FILTER term allow-icmp then accept",
+            "set firewall family inet filter EDGE_FILTER term shadow-https from source-address 10.0.0.0/8",
+            "set firewall family inet filter EDGE_FILTER term shadow-https from protocol tcp",
+            "set firewall family inet filter EDGE_FILTER term shadow-https from destination-port 443",
+            "set firewall family inet filter EDGE_FILTER term shadow-https then discard",
+            "set firewall family inet filter EDGE_FILTER term default-allow then accept",
+        ]
+        total_acls += 4
+        for route_i in range(1, 11):
+            lines.append(
+                f"set routing-options static route 100.{100 + (edge_idx // 250)}.{edge_idx % 250 + 1}.{route_i * 16}/28 "
+                f"next-hop {lan_base}.254",
+            )
+            total_routes += 1
+        text = "\n".join((*lines, ""))
+        (configs_dir / f"edge-{edge_idx:04d}.cfg").write_text(text, encoding="utf-8")
+        total_lines += text.count("\n")
+    return total_lines, total_acls, total_routes
+
+
+def generate_heavy_policy_snapshot(out_dir: pathlib.Path) -> dict[str, object]:
+    """Generate a 20-device Heavy Enterprise Policy snapshot (32k ACL lines + deep BGP route-maps)."""
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    configs_dir = out_dir / "configs"
+    configs_dir.mkdir(parents=True)
+    total_lines = _write_heavy_spines(configs_dir) + _write_heavy_edges(configs_dir)
+    return {
+        "devices": 20,
+        "total_lines": total_lines,
+        "acl_lines_per_edge": 2000,
+        "total_acl_lines": 16 * 2000,
+        "route_map_clauses_per_spine": 17,
+    }

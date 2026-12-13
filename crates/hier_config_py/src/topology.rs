@@ -139,6 +139,15 @@ impl PyNetworkSnapshot {
         }
     }
 
+    /// Returns an `O(1)` copy-on-write fork of this snapshot for incremental change modeling.
+    #[gen_stub(override_return_type(type_repr="NetworkSnapshot", imports=()))]
+    fn fork(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: RwLock::new(self.snapshot_clone()?),
+            cached_dataplane: RwLock::new(None),
+        })
+    }
+
     /// Inserts a named `NeutralConfig` device into this snapshot.
     #[pyo3(signature = (name, neutral_config))]
     #[gen_stub(override_return_type(type_repr="None", imports=()))]

@@ -9,6 +9,10 @@ use crate::evpn_topo_codecs::{
     emit_vlan_rewrite_line, lower_fhrp_line, lower_nxos_nve_stanza, lower_nxos_vpc_domain,
     lower_tunnel_line, lower_vlan_rewrite_line,
 };
+use crate::ospf_vrf_codecs::{
+    emit_ios_eos_interface_ospf_network_type, emit_ios_eos_ospf_advanced_children,
+    lower_ios_eos_ospf_advanced_child, lower_ios_eos_ospf_interface_network_types,
+};
 use crate::platforms::arista_eos::canonicalize_port_token_cow;
 use crate::policy_fwd::{
     emit_policy_fwd, lower_interface_pbr_leaf, lower_policy_fwd_top_node,
@@ -23,7 +27,10 @@ use hier_config_ir::primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
 };
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::routing::{BgpNeighbor, BgpOrigin, BgpProcess, TrackKind, TrackObject};
+use hier_config_ir::routing::{
+    BgpNeighbor, BgpOrigin, BgpProcess, OspfArea, OspfProcess, TrackKind, TrackObject,
+    parse_ospf_area,
+};
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     NeutralInterface, NeutralVlan, NeutralVrf, RoutePolicy, RoutePolicyAction,
@@ -73,6 +80,12 @@ impl PlatformCodec for CiscoNxosCodec {
         for child_id in canonical_tree.arena[canonical_tree.root].children.iter() {
             lower_nxos_root_node(canonical_tree, child_id, &mut model, consumed);
         }
+        lower_ios_eos_ospf_interface_network_types(
+            canonical_tree,
+            &mut model,
+            consumed,
+            canonicalize_nxos_interface_name,
+        );
         crate::eigrp_rip_codecs::lower_eigrp_rip_and_interface_metrics(
             canonical_tree,
             &mut model,
@@ -105,6 +118,7 @@ impl PlatformCodec for CiscoNxosCodec {
         emit_nxos_nve(&mut tree, model)?;
         emit_nxos_vpc_domain(&mut tree, model)?;
         crate::eigrp_rip_codecs::emit_eigrp_and_rip_processes(&mut tree, model, false)?;
+        emit_nxos_ospf_processes(&mut tree, model)?;
         emit_nxos_bgp_processes(&mut tree, &model.bgp_processes)?;
         emit_nxos_track_objects(&mut tree, &model.track_objects)?;
         emit_global_static_routes(&mut tree, &model.static_routes)?;
@@ -593,6 +607,8 @@ fn lower_nxos_routing_root(
     }
     if text.starts_with("route-map ") {
         lower_nxos_route_map(tree, child_id, text, model, consumed);
+    } else if let Some(rest) = text.strip_prefix("router ospf ") {
+        lower_nxos_ospf(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("router bgp ") {
         lower_nxos_bgp(tree, child_id, rest.trim(), model, consumed);
     } else if text.starts_with("track ") && is_leaf && lower_nxos_track(text, model) {
@@ -755,6 +771,9 @@ fn lower_interface_stanza(
     let mut refs = Vec::new();
     let mut vpc_peer_link = false;
     let mut vpc_id: Option<u32> = None;
+    let mut ospf_area_binding: Option<(String, u32)> = None;
+    let mut ospf_cost: Option<u32> = None;
+    let mut ospf_passive: Option<bool> = None;
     for child_id in children {
         let Some(child) = tree.get(child_id) else {
             continue;
@@ -764,6 +783,20 @@ fn lower_interface_stanza(
         }
         let text = child.text.trim();
         if lower_interface_leaf(text, &name, iface, &mut refs) {
+            consumed.mark(child_id);
+        } else if let Some(binding) = parse_nxos_interface_ospf_area(text) {
+            ospf_area_binding = Some(binding);
+            consumed.mark(child_id);
+        } else if let Some(cost_s) = text.strip_prefix("ip ospf cost ")
+            && let Ok(cost) = cost_s.trim().parse::<u32>()
+        {
+            ospf_cost = Some(cost);
+            consumed.mark(child_id);
+        } else if text == "ip ospf passive-interface" {
+            ospf_passive = Some(true);
+            consumed.mark(child_id);
+        } else if text == "no ip ospf passive-interface" {
+            ospf_passive = Some(false);
             consumed.mark(child_id);
         } else if text == "vpc peer-link" {
             vpc_peer_link = true;
@@ -775,6 +808,15 @@ fn lower_interface_stanza(
             consumed.mark(child_id);
         }
     }
+    let iface_vrf = iface.vrf.clone().unwrap_or_else(|| DEFAULT_VRF.to_string());
+    apply_nxos_interface_ospf(
+        model,
+        &name,
+        &iface_vrf,
+        ospf_area_binding,
+        ospf_cost,
+        ospf_passive,
+    );
     if vpc_peer_link {
         model
             .mlag
@@ -1527,6 +1569,15 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         )?;
         emit_interface_l2_and_meta(tree, node, iface)?;
         emit_interface_l3_and_acl(tree, node, iface)?;
+        emit_nxos_interface_ospf(tree, node, iface, model)?;
+        emit_ios_eos_interface_ospf_network_type(
+            tree,
+            node,
+            &iface.name,
+            iface.vrf.as_deref().unwrap_or(DEFAULT_VRF),
+            model,
+            false,
+        )?;
         if let Some(mlag) = &model.mlag {
             if mlag.peer_link.as_deref() == Some(iface.name.as_str()) {
                 tree.add_child(node, "vpc peer-link", false, false)?;
@@ -2556,6 +2607,232 @@ fn emit_nxos_track_objects(
             }
         };
         tree.add_child(tree.root, &line, false, false)?;
+    }
+    Ok(())
+}
+
+fn apply_nxos_interface_ospf(
+    model: &mut NeutralConfig,
+    iface_name: &str,
+    iface_vrf: &str,
+    ospf_area_binding: Option<(String, u32)>,
+    ospf_cost: Option<u32>,
+    ospf_passive: Option<bool>,
+) {
+    let proc = if let Some((pid, area_id)) = ospf_area_binding {
+        let proc = ensure_nxos_ospf_process(model, &pid, iface_vrf);
+        proc.interface_areas.insert(iface_name.to_owned(), area_id);
+        proc.areas.entry(area_id).or_insert(OspfArea {
+            id: area_id,
+            stub: false,
+            nssa: false,
+        });
+        proc
+    } else if (ospf_cost.is_some() || ospf_passive.is_some())
+        && let Some(proc) = model.ospf_processes.iter_mut().find(|p| p.vrf == iface_vrf)
+    {
+        proc
+    } else {
+        return;
+    };
+    if let Some(cost) = ospf_cost {
+        proc.interface_costs.insert(iface_name.to_owned(), cost);
+    }
+    match ospf_passive {
+        Some(true) => {
+            proc.passive_interfaces.insert(iface_name.to_owned());
+        }
+        Some(false) => {
+            proc.active_interfaces.insert(iface_name.to_owned());
+        }
+        None => {}
+    }
+}
+
+fn ensure_nxos_ospf_process<'a>(
+    model: &'a mut NeutralConfig,
+    process_id: &str,
+    vrf: &str,
+) -> &'a mut OspfProcess {
+    if let Some(idx) = model
+        .ospf_processes
+        .iter()
+        .position(|p| p.process_id == process_id && p.vrf == vrf)
+    {
+        return &mut model.ospf_processes[idx];
+    }
+    let mut proc = OspfProcess::new(process_id);
+    proc.vrf = vrf.to_string();
+    model.ospf_processes.push(proc);
+    let last = model.ospf_processes.len() - 1;
+    &mut model.ospf_processes[last]
+}
+
+fn parse_nxos_interface_ospf_area(text: &str) -> Option<(String, u32)> {
+    let rest = text.strip_prefix("ip router ospf ")?;
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() >= 3 && tokens[1] == "area" {
+        let area_id = parse_ospf_area(tokens[2])?;
+        return Some((tokens[0].to_string(), area_id));
+    }
+    None
+}
+
+fn lower_nxos_ospf(
+    tree: &Tree,
+    node_id: NodeId,
+    process_id: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    if process_id.is_empty() || process_id.contains(char::is_whitespace) {
+        return;
+    }
+    let _ = ensure_nxos_ospf_process(model, process_id, DEFAULT_VRF);
+    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
+    if children.is_empty() {
+        consumed.mark(node_id);
+        return;
+    }
+    lower_nxos_ospf_children(tree, &children, process_id, DEFAULT_VRF, model, consumed);
+}
+
+fn lower_nxos_ospf_children(
+    tree: &Tree,
+    children: &[NodeId],
+    process_id: &str,
+    vrf: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for &child_id in children {
+        let Some(child) = tree.get(child_id) else {
+            continue;
+        };
+        let text = child.text.trim();
+        if let Some(vrf_name) = text.strip_prefix("vrf ") {
+            let vrf_name = vrf_name.trim();
+            if !vrf_name.is_empty() && !vrf_name.contains(char::is_whitespace) {
+                let _ = ensure_nxos_ospf_process(model, process_id, vrf_name);
+                let sub: Vec<NodeId> = child.children.iter().collect();
+                if sub.is_empty() {
+                    consumed.mark(child_id);
+                } else {
+                    lower_nxos_ospf_children(tree, &sub, process_id, vrf_name, model, consumed);
+                }
+                continue;
+            }
+        }
+        if !child.is_leaf() {
+            continue;
+        }
+        let mut proc = {
+            let idx = model
+                .ospf_processes
+                .iter()
+                .position(|p| p.process_id == process_id && p.vrf == vrf)
+                .unwrap_or_else(|| {
+                    let mut p = OspfProcess::new(process_id);
+                    p.vrf = vrf.to_string();
+                    model.ospf_processes.push(p);
+                    model.ospf_processes.len() - 1
+                });
+            std::mem::replace(&mut model.ospf_processes[idx], OspfProcess::new(process_id))
+        };
+        let handled = if let Some(rid_s) = text.strip_prefix("router-id ") {
+            rid_s.trim().parse::<Ipv4Addr>().is_ok_and(|rid| {
+                proc.router_id = Some(rid);
+                true
+            })
+        } else if text == "passive-interface default" {
+            proc.passive_interface_default = true;
+            true
+        } else if let Some(iface_s) = text.strip_prefix("passive-interface ") {
+            proc.passive_interfaces
+                .insert(canonicalize_nxos_interface_name(iface_s.trim()));
+            true
+        } else if let Some(iface_s) = text.strip_prefix("no passive-interface ") {
+            proc.active_interfaces
+                .insert(canonicalize_nxos_interface_name(iface_s.trim()));
+            true
+        } else if text == "redistribute direct" || text.starts_with("redistribute direct ") {
+            proc.redistribute_connected = true;
+            true
+        } else if text == "redistribute static" || text.starts_with("redistribute static ") {
+            proc.redistribute_static = true;
+            true
+        } else {
+            lower_ios_eos_ospf_advanced_child(text, &mut proc, model)
+        };
+        if let Some(slot) = model
+            .ospf_processes
+            .iter_mut()
+            .find(|p| p.process_id == process_id && p.vrf == vrf)
+        {
+            *slot = proc;
+        }
+        if handled {
+            consumed.mark(child_id);
+        }
+    }
+}
+
+fn emit_nxos_interface_ospf(
+    tree: &mut Tree,
+    node: NodeId,
+    iface: &NeutralInterface,
+    model: &NeutralConfig,
+) -> Result<(), RenderError> {
+    let iface_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+    for proc in &model.ospf_processes {
+        if proc.vrf != iface_vrf {
+            continue;
+        }
+        if let Some(&area_id) = proc.interface_areas.get(&iface.name) {
+            let area_str = Ipv4Addr::from(area_id);
+            tree.add_child(
+                node,
+                &format!("ip router ospf {} area {area_str}", proc.process_id),
+                false,
+                false,
+            )?;
+        }
+        if let Some(&cost) = proc.interface_costs.get(&iface.name) {
+            tree.add_child(node, &format!("ip ospf cost {cost}"), false, false)?;
+        }
+        if proc.passive_interfaces.contains(&iface.name) {
+            tree.add_child(node, "ip ospf passive-interface", false, false)?;
+        } else if proc.active_interfaces.contains(&iface.name) {
+            tree.add_child(node, "no ip ospf passive-interface", false, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_nxos_ospf_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let mut by_pid: BTreeMap<&str, Vec<&OspfProcess>> = BTreeMap::new();
+    for proc in &model.ospf_processes {
+        by_pid
+            .entry(proc.process_id.as_str())
+            .or_default()
+            .push(proc);
+    }
+    for (pid, procs) in by_pid {
+        let ospf_node = tree.add_child(tree.root, &format!("router ospf {pid}"), false, false)?;
+        for proc in procs {
+            let target = if proc.vrf == DEFAULT_VRF {
+                ospf_node
+            } else {
+                tree.add_child(ospf_node, &format!("vrf {}", proc.vrf), false, false)?
+            };
+            if let Some(rid) = proc.router_id {
+                tree.add_child(target, &format!("router-id {rid}"), false, false)?;
+            }
+            if proc.passive_interface_default {
+                tree.add_child(target, "passive-interface default", false, false)?;
+            }
+            emit_ios_eos_ospf_advanced_children(tree, target, proc, model, false)?;
+        }
     }
     Ok(())
 }

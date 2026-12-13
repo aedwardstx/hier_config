@@ -1225,3 +1225,36 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
         &policies,
     ));
 }
+
+#[test]
+fn cisco_nxos_interface_ospf_roundtrip() {
+    let cfg = "\
+hostname nxos-leaf-01
+interface loopback0
+  ip address 10.254.0.2/32
+  ip router ospf 1 area 0.0.0.0
+interface Ethernet1/1
+  no switchport
+  ip address 10.100.4.2/30
+  ip router ospf 1 area 0.0.0.0
+  ip ospf cost 25
+  ip ospf passive-interface
+router ospf 1
+  router-id 10.254.0.2
+";
+    let tree = hier_config_core::config_from_text(Platform::CiscoNxos, cfg).expect("parse nxos");
+    let lowered = lower_tree(&tree).expect("lower nxos");
+    assert_eq!(lowered.model.ospf_processes.len(), 1);
+    let proc = &lowered.model.ospf_processes[0];
+    assert_eq!(proc.process_id, "1");
+    assert_eq!(proc.router_id, Some("10.254.0.2".parse().expect("rid")));
+    assert_eq!(proc.interface_areas.get("loopback0"), Some(&0));
+    assert_eq!(proc.interface_areas.get("Ethernet1/1"), Some(&0));
+    assert_eq!(proc.interface_costs.get("Ethernet1/1"), Some(&25));
+    assert!(proc.passive_interfaces.contains("Ethernet1/1"));
+
+    let rendered =
+        render_tree(&lowered, Platform::CiscoNxos, RenderMode::Strict).expect("render nxos");
+    let relowered = lower_tree(&rendered.tree).expect("relower nxos");
+    assert_eq!(lowered.model, relowered.model);
+}

@@ -1212,6 +1212,180 @@ fn push_interval_as_cidrs(mut start: u64, end: u64, out: &mut BTreeSet<HsIpv4Pre
 //    SubnetMultipathConsistencyQuestion
 // ============================================================================
 
+/// Returns `true` if `node`/`iface` has zero packet-filtering, NAT, zone, PBR,
+/// VIP, NFV, or `QoS` rules that could drop or rewrite packets on transit.
+fn is_policy_free_transit_hop(
+    dataplane: &Dataplane,
+    node: &str,
+    egress_iface: &str,
+    peer_node: &str,
+    peer_iface: &str,
+) -> bool {
+    let Some(src_dev) = dataplane.snapshot().device(node) else {
+        return false;
+    };
+    let Some(dst_dev) = dataplane.snapshot().device(peer_node) else {
+        return false;
+    };
+    if !src_dev.model.nat_rules.is_empty()
+        || !src_dev.model.security_zones.is_empty()
+        || !src_dev.model.zone_policies.is_empty()
+        || !src_dev.model.virtual_servers.is_empty()
+        || !src_dev.model.linux_tc.is_empty()
+        || !dst_dev.model.nat_rules.is_empty()
+        || !dst_dev.model.security_zones.is_empty()
+        || !dst_dev.model.zone_policies.is_empty()
+        || !dst_dev.model.virtual_servers.is_empty()
+        || !dst_dev.model.pbr_policies.is_empty()
+        || !dst_dev.model.linux_tc.is_empty()
+        || dataplane.topology().layer1.is_some()
+    {
+        return false;
+    }
+    let egress_clean = src_dev.model.interfaces.get(egress_iface).is_some_and(|i| {
+        i.egress_ipv4_acl.is_none() && i.egress_ipv6_acl.is_none() && i.pbr_policy.is_none()
+    });
+    let ingress_clean = dst_dev.model.interfaces.get(peer_iface).is_some_and(|i| {
+        i.ingress_ipv4_acl.is_none() && i.ingress_ipv6_acl.is_none() && i.pbr_policy.is_none()
+    });
+    egress_clean && ingress_clean
+}
+
+/// Checks whether an ECMP FIB entry `(node, vrf, dst_ip, actions)` is provably
+/// disposition-symmetric: every branch traverses only policy-free L3 hops and
+/// reconverges at a common `(target_node, target_vrf)` with equal hop count.
+#[allow(clippy::too_many_lines)]
+fn is_symmetric_ecmp_entry(
+    dataplane: &Dataplane,
+    node: &str,
+    dst_ip: IpAddr,
+    actions: &[FibAction],
+) -> bool {
+    if actions.len() < 2 {
+        return true;
+    }
+    let l3 = &dataplane.topology().layer3;
+    let mut branch_paths: Vec<Vec<(String, String)>> = Vec::with_capacity(actions.len());
+    for action in actions {
+        let FibAction::Forward {
+            egress_iface,
+            arp_ip,
+        } = action
+        else {
+            return false;
+        };
+        let ep = hier_config_topology::NodeInterface::new(node, egress_iface);
+        let mut peer_candidates = l3.neighbors(&ep).into_iter().filter(|edge| {
+            arp_ip.is_none_or(|nh| {
+                dataplane
+                    .snapshot()
+                    .device(&edge.node2.node)
+                    .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                    .is_some_and(|i| match nh {
+                        IpAddr::V4(v4) => i.ipv4_addresses.iter().any(|a| a.addr() == v4),
+                        IpAddr::V6(v6) => i.ipv6_addresses.iter().any(|a| a.addr() == v6),
+                    })
+            })
+        });
+        let Some(first_edge) = peer_candidates.next() else {
+            return false;
+        };
+        if peer_candidates.next().is_some() {
+            return false;
+        }
+        if !is_policy_free_transit_hop(
+            dataplane,
+            node,
+            egress_iface,
+            &first_edge.node2.node,
+            &first_edge.node2.interface,
+        ) {
+            return false;
+        }
+        let mut cur_node = first_edge.node2.node.clone();
+        let mut cur_vrf = dataplane
+            .snapshot()
+            .device(&cur_node)
+            .and_then(|d| d.model.interfaces.get(&first_edge.node2.interface))
+            .and_then(|i| i.vrf.clone())
+            .unwrap_or_else(|| DEFAULT_VRF.to_owned());
+        let mut path = vec![(cur_node.clone(), cur_vrf.clone())];
+        let mut visited = BTreeSet::new();
+        visited.insert(node.to_owned());
+        visited.insert(cur_node.clone());
+        for _ in 0..16 {
+            let Some(fib) = dataplane
+                .fibs()
+                .get(&cur_node)
+                .and_then(|m| m.get(&cur_vrf))
+            else {
+                break;
+            };
+            let Some(next_actions) = fib.lookup(dst_ip) else {
+                break;
+            };
+            if next_actions.len() != 1 {
+                break;
+            }
+            let FibAction::Forward {
+                egress_iface: next_if,
+                arp_ip: next_nh,
+            } = &next_actions[0]
+            else {
+                break;
+            };
+            let next_ep = hier_config_topology::NodeInterface::new(&cur_node, next_if);
+            let mut peers = l3.neighbors(&next_ep).into_iter().filter(|edge| {
+                next_nh.is_none_or(|nh| {
+                    dataplane
+                        .snapshot()
+                        .device(&edge.node2.node)
+                        .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                        .is_some_and(|i| match nh {
+                            IpAddr::V4(v4) => i.ipv4_addresses.iter().any(|a| a.addr() == v4),
+                            IpAddr::V6(v6) => i.ipv6_addresses.iter().any(|a| a.addr() == v6),
+                        })
+                })
+            });
+            let Some(edge) = peers.next() else {
+                break;
+            };
+            if peers.next().is_some()
+                || !visited.insert(edge.node2.node.clone())
+                || !is_policy_free_transit_hop(
+                    dataplane,
+                    &cur_node,
+                    next_if,
+                    &edge.node2.node,
+                    &edge.node2.interface,
+                )
+            {
+                break;
+            }
+            cur_node = edge.node2.node.clone();
+            cur_vrf = dataplane
+                .snapshot()
+                .device(&cur_node)
+                .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                .and_then(|i| i.vrf.clone())
+                .unwrap_or_else(|| DEFAULT_VRF.to_owned());
+            path.push((cur_node.clone(), cur_vrf.clone()));
+        }
+        branch_paths.push(path);
+    }
+
+    // Check if there is a common (node, vrf) at the same hop index across all branches.
+    let min_len = branch_paths.iter().map(Vec::len).min().unwrap_or(0);
+    for hop_idx in 0..min_len {
+        let candidate = &branch_paths[0][hop_idx];
+        if branch_paths[1..].iter().all(|p| &p[hop_idx] == candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn run_multipath_consistency(
     question_name: &str,
     dataplane: &Dataplane,
@@ -1220,9 +1394,78 @@ fn run_multipath_consistency(
     max_hops: Option<usize>,
     max_bdd_nodes: Option<usize>,
 ) -> Result<AnswerTable, QuestionError> {
+    // Quick soundness pre-check: multipath inconsistency requires at least one
+    // non-symmetric ECMP FIB entry (2+ next-hops) or load-balancer VIP.
+    let mut has_ecmp_or_lb = dataplane
+        .snapshot()
+        .devices()
+        .values()
+        .any(|d| !d.model.virtual_servers.is_empty());
+    let mut ecmp_dst_prefixes: Vec<HsIpPrefix> = Vec::new();
+    let has_dnat_or_vip = dataplane.snapshot().devices().values().any(|d| {
+        !d.model.virtual_servers.is_empty()
+            || d.model
+                .nat_rules
+                .iter()
+                .any(|r| matches!(r.direction, NatDirection::Destination))
+    });
+    for (node_name, vrf_fibs) in dataplane.fibs() {
+        for fib in vrf_fibs.values() {
+            for (pfx, actions) in fib.ipv4_entries_most_specific_first() {
+                if actions.len() > 1
+                    && !is_symmetric_ecmp_entry(
+                        dataplane,
+                        node_name,
+                        IpAddr::V4(pfx.addr()),
+                        actions,
+                    )
+                {
+                    has_ecmp_or_lb = true;
+                    if !has_dnat_or_vip
+                        && headers.dst_prefixes.is_empty()
+                        && let Ok(hs_pfx) = HsIpv4Prefix::new(pfx.addr(), pfx.prefix_len())
+                    {
+                        ecmp_dst_prefixes.push(HsIpPrefix::V4(hs_pfx));
+                    }
+                }
+            }
+            for (pfx, actions) in fib.ipv6_entries_most_specific_first() {
+                if actions.len() > 1
+                    && !is_symmetric_ecmp_entry(
+                        dataplane,
+                        node_name,
+                        IpAddr::V6(pfx.addr()),
+                        actions,
+                    )
+                {
+                    has_ecmp_or_lb = true;
+                    if !has_dnat_or_vip
+                        && headers.dst_prefixes.is_empty()
+                        && let Ok(hs_pfx) = HsIpv6Prefix::new(pfx.addr(), pfx.prefix_len())
+                    {
+                        ecmp_dst_prefixes.push(HsIpPrefix::V6(hs_pfx));
+                    }
+                }
+            }
+        }
+    }
+    if !has_ecmp_or_lb {
+        return Ok(AnswerTable::new(question_name, flow_traces_columns()));
+    }
+
+    let effective_headers =
+        if !has_dnat_or_vip && headers.dst_prefixes.is_empty() && !ecmp_dst_prefixes.is_empty() {
+            ecmp_dst_prefixes.sort();
+            ecmp_dst_prefixes.dedup();
+            let mut restricted = headers.clone();
+            restricted.dst_prefixes = ecmp_dst_prefixes;
+            restricted
+        } else {
+            headers.clone()
+        };
+
     let hops = max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
-    let mut arena = BddArena::with_max_nodes(max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
-    let header_bdd = headers.encode(&mut arena)?;
+    let budget = max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
     let starts = if start_locations.is_empty() {
         all_snapshot_start_locations(dataplane.snapshot())
     } else {
@@ -1231,10 +1474,18 @@ fn run_multipath_consistency(
 
     let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(hops);
     let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(hops);
-    let results = sym_engine.reachability_many(&mut arena, &starts, header_bdd)?;
 
+    let mut arena = BddArena::with_max_nodes(budget);
+    let mut header_bdd = effective_headers.encode(&mut arena)?;
     let mut rows = Vec::new();
-    for (start, result) in starts.iter().zip(results.iter()) {
+    for start in &starts {
+        // Periodically recycle the append-only arena on large topologies so
+        // independent start locations never exhaust the node budget.
+        if arena.node_count() > budget / 2 {
+            arena = BddArena::with_max_nodes(budget);
+            header_bdd = effective_headers.encode(&mut arena)?;
+        }
+        let result = sym_engine.reachability(&mut arena, start, header_bdd)?;
         let success_bdd = result.union_for(&mut arena, &SUCCESS_DISPOSITIONS)?;
         if success_bdd.is_false() {
             continue;

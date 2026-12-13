@@ -1082,7 +1082,9 @@ impl FilterLineReachabilityQuestion {
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
-        let mut arena: Option<BddArena> = None;
+        type ShadowedCache<L> =
+            BTreeMap<usize, Vec<(Vec<L>, Vec<hier_config_dataplane::ShadowedLine>)>>;
+
         let max_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
         let columns = vec![
             AnswerColumn::new("node", AnswerColumnType::String),
@@ -1094,6 +1096,8 @@ impl FilterLineReachabilityQuestion {
             AnswerColumn::new("independently_unmatchable", AnswerColumnType::Boolean),
         ];
 
+        let mut v4_cache: ShadowedCache<hier_config_ir::AclLine> = BTreeMap::new();
+        let mut v6_cache: ShadowedCache<hier_config_ir::Ipv6AclLine> = BTreeMap::new();
         let mut rows = Vec::new();
         for (node_name, device) in snapshot.devices() {
             if !matches_filter_list(&self.nodes, node_name) {
@@ -1103,19 +1107,39 @@ impl FilterLineReachabilityQuestion {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
-                let bdd = arena.get_or_insert_with(|| BddArena::with_max_nodes(max_nodes));
                 let expanded = expand_object_groups_cow(&device.model, acl);
-                for shadowed in filter_line_reachability(bdd, &expanded)? {
-                    rows.push(shadowed_line_row(node_name, acl_name, "ipv4", &shadowed));
+                let bucket = v4_cache.entry(expanded.lines.len()).or_default();
+                let shadowed_lines = if let Some((_, cached)) =
+                    bucket.iter().find(|(lines, _)| lines == &expanded.lines)
+                {
+                    cached.clone()
+                } else {
+                    let mut bdd = BddArena::with_max_nodes(max_nodes);
+                    let computed = filter_line_reachability(&mut bdd, &expanded)?;
+                    bucket.push((expanded.lines.clone(), computed.clone()));
+                    computed
+                };
+                for shadowed in &shadowed_lines {
+                    rows.push(shadowed_line_row(node_name, acl_name, "ipv4", shadowed));
                 }
             }
             for (acl_name, acl) in &device.model.ipv6_acls {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
-                let bdd = arena.get_or_insert_with(|| BddArena::with_max_nodes(max_nodes));
-                for shadowed in ipv6_filter_line_reachability(bdd, acl)? {
-                    rows.push(shadowed_line_row(node_name, acl_name, "ipv6", &shadowed));
+                let bucket = v6_cache.entry(acl.lines.len()).or_default();
+                let shadowed_lines = if let Some((_, cached)) =
+                    bucket.iter().find(|(lines, _)| lines == &acl.lines)
+                {
+                    cached.clone()
+                } else {
+                    let mut bdd = BddArena::with_max_nodes(max_nodes);
+                    let computed = ipv6_filter_line_reachability(&mut bdd, acl)?;
+                    bucket.push((acl.lines.clone(), computed.clone()));
+                    computed
+                };
+                for shadowed in &shadowed_lines {
+                    rows.push(shadowed_line_row(node_name, acl_name, "ipv6", shadowed));
                 }
             }
         }

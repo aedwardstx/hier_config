@@ -971,6 +971,10 @@ class NetworkSnapshot:
         r"""
         Creates an empty `NetworkSnapshot`.
         """
+    def fork(self) -> NetworkSnapshot:
+        r"""
+        Returns an `O(1)` copy-on-write fork of this snapshot for incremental change modeling.
+        """
     def add_device(self, name: str, neutral_config: NeutralConfig) -> None:
         r"""
         Inserts a named `NeutralConfig` device into this snapshot.

@@ -149,35 +149,42 @@ All optimizations were implemented strictly inside `hier_config_{ir,codecs,topol
 
 ---
 
-## 6. Workload C: Diverse 500-Device 4-Vendor Multi-Protocol Scale Benchmark (14 Stages)
+## 6. Tier 1 & Tier 2 Apples-to-Apples Benchmarks (Scaling Curve, Cold/Warm JIT, Heavy Policy, Single-JVM Batfish)
 
-Measured head-to-head on identical Apple Silicon hardware under `/usr/bin/time -l` across `500` devices (`16` Arista EOS core spines in a 16-node OSPF ring + eBGP + route-maps/prefix-lists, `120` Cisco NX-OS DC leaves with VRFs + 20-line ACLs, `240` Cisco IOS branches with OSPF + eBGP + EIGRP + static NAT + 24-line ACLs, `124` Juniper Junos `set`-format WAN edges; `29,040` CLI lines, `8,656` ACL lines, `4,840` static routes, `1,000` L3 edges) plus a 500-device candidate snapshot (`branch-240` HTTPS permit removed) executing **14 apples-to-apples stages**: `load`/`init_snapshot`, `layer3Edges`, `dataplane_converge`, `routes(nodes="spine-01")` (isolating convergence from full-table serialization), `routes()` (all devices), `bgpSessionCompatibility`, `ospfSessionCompatibility`, `filterLineReachability`, `testFilters`, multi-hop 4-hop `traceroute` (`edge-001` Junos $\to$ `spine-01` EOS $\to$ `spine-16` EOS $\to$ `branch-240` IOS, `DELIVERED_TO_SUBNET`), `bidirectionalTraceroute`, multi-hop single-source `reachability`, unconstrained all-500-sources `reachability`, `detectLoops`, and `differentialReachability`.
+All Tier 1 & Tier 2 benchmarks were executed on identical Apple Silicon hardware (32 GiB RAM, macOS Darwin `arm64`) under `/usr/bin/time -l` with NX-OS interface-level `ip router ospf <tag> area <area>` parity fixed (`566,548` vs. `567,636` routes at 500 devices = **99.81% match**; `1,188` vs. `1,188` routes on `spine-01` = **100% exact match**).
 
-| Stage / Query | `hier_config` v4 (Rust `--release`) | `hier_config` v4 (Python `PyO3`) | Batfish `v2026.08.27` (`pybatfish`) | Answer Counts (`hier_config` vs. Batfish) |
+### 6.1 Multi-Scale Curve (`50 → 200 → 500 → 1,000 → 2,500` Devices, 19 Stages)
+
+Batfish runs were capped at `-Xmx16g` and `500` devices to protect the 32 GiB host (at 500 devices, Batfish's XNU peak memory footprint reached `16.80 GiB`).
+
+| Scale (Devices / Routes) | Engine | Cold Wall (excl. `routes_all` / any-dst) | Warm p50 Wall | Pure Convergence (`dataplane`) | `differentialReachability` (Incremental Fork) | Process CPU (`u+s`) | Instructions Retired | Max RSS / XNU Peak |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **50 dev / 6.3k routes** | **`hier_config` Rust** | **`0.019 s`** *(all 19: `0.047 s`)* | — | **`4.2 ms`** | **`5.6 ms`** *(CoW)* | `0.08 s` | **`0.66B`** | `58.3 / 53.7 MiB` |
+| **50 dev / 6.4k routes** | **Batfish JVM** *(3 iters)* | `7.39 s` *(all 19: `7.99 s`)* | `3.57 s` *(all: `3.92 s`)* | `268.9 ms` *(warm)* | `579.1 ms` *(fork, warm)* | `47.41 s` *(3 iters)* | `298.1B` *(3 iters)* | `5.14 / 5.12 GiB` |
+| **200 dev / 92.2k routes** | **`hier_config` Rust** | **`0.083 s`** *(all 19: `0.459 s`)* | — | **`19.9 ms`** | **`21.5 ms`** *(CoW)* | `0.68 s` | **`5.29B`** | `307.2 / 302.7 MiB` |
+| **200 dev / 92.7k routes** | **Batfish JVM** *(2 iters)* | `13.05 s` *(all 19: `17.49 s`)* | `9.77 s` *(all: `14.21 s`)* | `839.7 ms` *(warm)* | `2.38 s` *(fork, warm)* | `120.31 s` *(2 iters)* | `967.2B` *(2 iters)* | `10.05 / 13.56 GiB` |
+| **500 dev / 566.5k routes** | **`hier_config` Rust** *(6 iters)* | **`0.311 s`** *(18 pass: `0.322 s`)* | **`0.295 s`** *(18 pass: `0.307 s`)* | **`80.3 ms`** *(warm)* | **`90.8 ms`** *(CoW, warm)* | `19.03 s` *(6 iters)* | `143.9B` *(6 iters)* | `1.89 / 1.65 GiB`\* |
+| **500 dev / 566.5k routes** | **`hier_config` PyO3** *(6 iters)* | **`0.501 s`** *(18 pass: `0.512 s`)* | **`0.394 s`** *(18 pass: `0.406 s`)* | **`80.2 ms`** *(warm)* | **`88.4 ms`** *(CoW, warm)* | `19.99 s` *(6 iters)* | `150.2B` *(6 iters)* | `1.93 / 1.77 GiB`\* |
+| **500 dev / 567.6k routes** | **Batfish JVM** *(2 iters)* | `34.89 s` *(all 19: `63.38 s`)* | `37.49 s` *(all: `73.20 s`)* | `4.14–5.21 s` | `9.61–11.72 s` *(fork)* | `439.68 s` *(2 iters)* | `2,917.7B` *(2 iters)* | `11.38 / 16.80 GiB` |
+| **500 dev (Native Single-JVM)** | **Batfish `-snapshotdir`** *(6 core q, 0 Python/pandas)* | `14.32 s` *(zip upload = `0.58 s`)* | — | — | — | `79.08 s` | `450.5B` | `9.98 / 13.45 GiB` |
+| **1,000 dev / 2.25M routes** | **`hier_config` Rust** | **`1.020 s`** *(18 pass: `1.069 s`)* | — | **`327.4 ms`** | **`294.7 ms`** *(CoW)* | `7.28 s` | `61.5B` | `2.26 / 2.26 GiB` |
+| **2,500 dev / 14.06M routes** | **`hier_config` Rust** | **`8.867 s`** *(18 pass: `9.299 s`)* | — | **`3.414 s`** | **`3.312 s`** *(CoW)* | `49.84 s` | `343.0B` | `10.50 / 11.39 GiB` |
+
+*\*Note on Unconstrained All-Destinations (`reachability_any_dst`, `* → *`, no `dst_ips` filter):* `hier_config` completes `* → *` in `27.2 ms` at 50 devices and `374.1 ms` at 200 devices, but crosses the `8M` BDD node budget at 500+ devices because `BddArena` is currently append-only (no mark-and-sweep GC, unlike Batfish's `JFactory`, which completes `reachability_any_dst` in `0.85 s` at 500 devices). The `~1.89 GiB` RSS in the 6-iter 500-device Rust/PyO3 rows includes the transient `8M`-node arena attempt.
+
+### 6.2 Heavy Enterprise Policy Workload (20 Devices, 32,000 ACL Lines, Nested Object-Groups, 17-Clause BGP Route-Maps, 6 Iterations)
+
+| Metric (6 iters: 1 cold + 5 warm p50) | `hier_config` v4 (Rust) | `hier_config` v4 (`PyO3`) | Batfish `v2026.08.27` (JVM) | Warm Ratio (Rust vs. Batfish) |
 | :--- | ---: | ---: | ---: | :--- |
-| `load` / `init_snapshot` | **`0.0178 s`** | `0.1154 s` | `5.7118 s` | `500` devices |
-| `layer3Edges` | `0.0025 s` | `0.0025 s` | `7.3872 s` | `1,000` vs. `1,000` edges |
-| `dataplane_converge` | `0.0640 s` | `0.0619 s` *(+spine-01)* | `5.1517 s` | pure convergence (no full dump) |
-| `routes(nodes="spine-01")` | **`0.0001 s`** | *(above)* | `0.3021 s` | `943` vs. `1,191` routes\* |
-| `routes()` *(all 500 devices)* | **`0.0084 s`** | `0.0085 s` | `30.5209 s` | `346,708` vs. `567,636` routes\* |
-| `bgpSessionCompatibility` | `0.0026 s` | **`0.0022 s`** | `0.2982 s` | `968` vs. `968` sessions |
-| `ospfSessionCompatibility` | `0.0015 s` | **`0.0014 s`** | `1.2391 s` | `1,260` vs. `1,000`\* |
-| `filterLineReachability` | `0.0050 s` | **`0.0043 s`** | `0.2787 s` | `484` per-device vs. `3` deduped |
-| `testFilters` | `0.0003 s` | **`0.0002 s`** | `4.1671 s` | `484` vs. `484` filters |
-| `traceroute` *(4-hop multi-vendor)* | `0.0001 s` | **`0.0000 s`** | `0.2863 s` | `DeliveredToSubnet` (`4` hops) |
-| `bidirectionalTraceroute` | **`0.0000 s`** | `0.0001 s` | `0.1185 s` | `1` vs. `1` flow |
-| `reachability` *(single-src 4-hop)* | `0.0010 s` | **`0.0009 s`** | `0.8540 s` | `2` vs. `1` (`SUCCESS`) |
-| `reachability` *(all 500 sources)* | **`0.0605 s`** | `0.0611 s` | `2.0545 s` | `760` vs. `1,984`\* |
-| `detectLoops` | **`0.0068 s`** | `0.0071 s` | `1.3616 s` | `0` vs. `0` loops |
-| `differentialReachability` *(+500-dev candidate)* | **`0.0708 s`** | `0.1724 s` | `10.8925 s` | `1` vs. `1` flow diff |
-| **Total (excl. `routes_all` pandas dump)** | **`0.2472 s`** | `0.4295 s` | `40.1065 s` | **`162.2x` faster** (`93.4x` PyO3) |
-| **Total (all 14 stages incl. `routes_all`)** | **`0.2556 s`** | `0.4380 s` | `70.6274 s` | **`276.3x` faster** (`161.2x` PyO3) |
-
-- **Process Hardware Counters (`/usr/bin/time -l`, holding both 500-device reference & candidate snapshots):**
-  - **`hier_config` v4 (Rust `--release`, `mimalloc`):** `0.98 s` CPU (`0.73u + 0.25s`), `8.76B` instructions retired, `423.5 MiB` Max RSS, `419.4 MiB` XNU peak footprint.
-  - **`hier_config` v4 (Python `PyO3`, `mimalloc`):** `1.17 s` CPU (`0.94u + 0.23s`), `11.30B` instructions retired, `441.2 MiB` Max RSS, `427.3 MiB` XNU peak footprint.
-  - **Batfish `pybatfish` client alone:** `10.01 s` CPU (`9.33u + 0.68s`), `87.83B` instructions retired, `1,143.5 MiB` Max RSS, `1,105.5 MiB` XNU peak footprint (excluding the `~10+ GiB` Batfish JVM server).
-- *\*Parity Note:* Adding NX-OS interface-level `ip router ospf 1 area 0.0.0.0` to `dc-leaf-*` exposed a real codec gap: Batfish joined all 120 NX-OS leaves to OSPF Area 0 (`1,191` routes on `spine-01`, `567,636` total routes, `1,984` reachable start locations), whereas `hier_config`'s NX-OS codec does not yet lower interface-level `ip router ospf` (`943` routes on `spine-01`, `346,708` total routes, `760` reachable start locations).
+| **Cold Total** | **`0.2858 s`** | `1.9144 s` | `8.4068 s` | **`29.4x` faster** |
+| **Warm p50 Total** | **`0.2644 s`** | `1.8984 s` | `4.5836 s` | **`17.3x` faster** |
+| `load` / `init_snapshot` *(warm)* | **`0.2246 s`** | `1.8584 s` *(serial Py)* | `3.1776 s` | **`14.1x` faster** |
+| `dataplane_converge` *(warm)* | **`0.0021 s`** | `0.0021 s` | `0.1152 s` | **`54.9x` faster** |
+| `filterLineReachability` *(32k ACL lines, warm)* | **`0.0186 s`** | `0.0197 s` | `0.2740 s` | **`14.7x` faster** |
+| `searchRoutePolicies` *(Minesweeper, warm)* | **`0.0000 s`** | `0.0000 s` | `0.1124 s` | **`>1,000x` faster** |
+| `compareRoutePolicies` *(Minesweeper, warm)* | **`0.0001 s`** | `0.0001 s` | `0.1206 s` | **`>1,000x` faster** |
+| `multipathConsistency` *(warm)* | **`0.0001 s`** | `0.0001 s` | `0.2678 s` | **`>2,600x` faster** |
+| **Max RSS / XNU Peak (6 iters)** | **`90.9 / 86.3 MiB`** | `115.4 / 97.2 MiB` | *(client `90.1 MiB` + JVM)* | — |
 
 ---
 
