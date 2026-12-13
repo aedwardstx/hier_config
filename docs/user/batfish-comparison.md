@@ -104,6 +104,42 @@ Amortizes Batfish's HTTP/zip client-server IPC down to 3 requests (`init_snapsho
 | **Heavy (`~202k` lines, `49k` ACLs, `50k` routes)** | **`hier_config` PyO3** | **`704.0–711.8 ms`** | **`0.84 s`** (`0.79u + 0.05s`) | **`10.54B`** | **`219.66 MiB`** | **`206.86 MiB`** (`184.25 MiB` net) | **`6.1x–6.2x` faster**, **`23.8x` less CPU**, **`6.4x` smaller footprint** |
 | **Heavy (`~202k` lines, `49k` ACLs, `50k` routes)** | **Batfish JVM** | `4,350.4 ms` *(excl. `685 ms` boot)* | `20.02 s` (`18.03u + 1.99s`) | `128.4B` | `1,337.78 MiB` | `1,314.74 MiB` | Baseline |
 
+### Workload C: Diverse 500-Device 4-Vendor Multi-Protocol Enterprise Fabric (9 Stages / 8 Query Families)
+
+Exercises the majority of common features simultaneously at scale (`scripts/bench_diverse_scale.py` + `crates/hier_config_batfish_compat/examples/bench_diverse_scale.rs`) on identical Apple Silicon hardware under `/usr/bin/time -l`:
+
+- **Topology:** `500` devices (`28,680` CLI lines, `8,656` ACL/firewall lines with intentionally shadowed rules, `4,840` static routes, `1,000` L3 edges, `~347k` converged routes):
+  - `16` Arista EOS core spines (OSPF Area 0 + 16-spine ring + eBGP + prefix-lists + route-maps)
+  - `120` Cisco NX-OS DC leaves (VRFs + eBGP + OSPF + 20-line ACLs + static routes)
+  - `240` Cisco IOS branches (OSPF + eBGP + EIGRP AS 100 + 24-line ACLs + static NAT + `Null0` routes)
+  - `124` Juniper Junos WAN edges (`set` format OSPF + eBGP + `firewall family inet filter` + static routes)
+- **9 Stages Executed:** `load/init_snapshot`, `layer3Edges`, `routes` (triggering full control-plane convergence), `bgpSessionCompatibility`, `ospfSessionCompatibility`, `filterLineReachability`, `traceroute`, `reachability`, and `detectLoops`.
+
+| Metric (`/usr/bin/time -l`) | `hier_config` v4 (Rust `--release`) | `hier_config` v4 (Python `PyO3`) | Batfish `v2026.08.27` JVM Only | Batfish Total (JVM + `pybatfish` Client) | Ratio (`PyO3` / Rust vs. Batfish Total) |
+|---|---:|---:|---:|---:|---|
+| **In-Process Query Wall Time** | `4.038 s` | **`3.592 s`** | `33.624 s` | `33.624 s` | **`9.36x` faster** (`8.33x` Rust) |
+| **OS Wall Time (`real`)** | `4.70 s` | **`4.04 s`** | `36.22 s` | `36.22 s` | **`8.97x` faster** (`7.71x` Rust) |
+| **Total CPU (`user + sys`)** | `4.02 s` (`3.76u + 0.26s`) | **`3.76 s`** (`3.57u + 0.19s`) | `91.10 s` (`71.40u + 19.70s`) | **`97.18 s`** (`77.02u + 20.16s`) | **`25.8x` less CPU** (`24.2x` Rust) |
+| **Instructions Retired** | `54.09B` | **`46.07B`** | `582.82B` | **`635.64B`** | **`13.8x` fewer** (`11.8x` Rust) |
+| **CPU Cycles Elapsed** | `12.40B` | **`11.63B`** | `281.04B` | **`300.63B`** | **`25.9x` fewer** (`24.3x` Rust) |
+| **Max RSS (`ru_maxrss`)** | `1,396.7 MiB` (`1.36 GiB`) | **`976.9 MiB`** (`0.95 GiB`) | `10,188.2 MiB` (`9.95 GiB`) | **`11,151.2 MiB`** (`10.89 GiB`) | **`11.4x` less RSS** (`7.98x` Rust) |
+| **XNU Peak Footprint** | **`641.2 MiB`** (`0.63 GiB`) | `942.9 MiB` (`0.92 GiB`) | `16,421.3 MiB` (`16.04 GiB`) | **`17,376.2 MiB`** (`16.97 GiB`) | **`18.4x` smaller** (`27.1x` Rust) |
+
+#### Per-Stage Wall-Time Breakdown (Workload C)
+
+| Stage / Query | `hier_config` v4 (Rust `--release`) | `hier_config` v4 (Python `PyO3`) | Batfish `v2026.08.27` (`pybatfish`) | Answer Counts (`hier_config` vs. Batfish) |
+|---|---:|---:|---:|---|
+| `load` / `init_snapshot` | `0.1428 s` | **`0.1296 s`** | `5.8395 s` | `500` devices |
+| `layer3Edges` | `0.0029 s` | **`0.0023 s`** | `5.2368 s` | `1,000` vs. `1,000` edges |
+| `dataplane_converge` + `routes` | `3.7515 s` (`2.7342` DP + `1.0173` table) | **`3.3293 s`** | `19.3319 s` | `346,708` vs. `348,312` routes |
+| `bgpSessionCompatibility` | `0.0029 s` | **`0.0023 s`** | `0.3090 s` | `968` vs. `968` sessions |
+| `ospfSessionCompatibility` | `0.0017 s` | **`0.0015 s`** | `0.2830 s` | `1,260` vs. `760` interfaces |
+| `filterLineReachability` | `0.0048 s` | **`0.0047 s`** | `0.2785 s` | `484` per-device vs. `3` deduped |
+| `traceroute` | **`0.0000 s`** | `0.0001 s` | `0.1301 s` | `1` vs. `1` flow |
+| `reachability` | `0.0001 s` | **`0.0001 s`** | `0.8472 s` | `1` vs. `0` rows |
+| `detectLoops` | `0.1315 s` | **`0.1222 s`** | `1.3680 s` | `0` vs. `0` loops |
+| **Total** | `4.0381 s` | **`3.5922 s`** | `33.6240 s` | — |
+
 ---
 
 ## 4. What Accounts for the Performance & Memory Differences?

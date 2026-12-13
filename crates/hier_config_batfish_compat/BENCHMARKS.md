@@ -149,7 +149,41 @@ All optimizations were implemented strictly inside `hier_config_{ir,codecs,topol
 
 ---
 
-## 6. Reproducing the Benchmarks
+## 6. Workload C: Diverse 500-Device 4-Vendor Multi-Protocol Scale Benchmark
+
+Measured head-to-head on identical Apple Silicon hardware under `/usr/bin/time -l` across `500` devices (`16` Arista EOS core spines in a 16-node OSPF ring + eBGP + route-maps/prefix-lists, `120` Cisco NX-OS DC leaves with VRFs + 20-line ACLs, `240` Cisco IOS branches with OSPF + eBGP + EIGRP + static NAT + 24-line ACLs, `124` Juniper Junos `set`-format WAN edges; `28,680` CLI lines, `8,656` ACL lines, `4,840` static routes, `1,000` L3 edges, `~347k` converged routes) executing 9 stages (`load`/`init_snapshot`, `layer3Edges`, `routes`, `bgpSessionCompatibility`, `ospfSessionCompatibility`, `filterLineReachability`, `traceroute`, `reachability`, `detectLoops`):
+
+| Engine | Query Wall | OS Wall (`real`) | CPU (`user + sys`) | Instructions Retired | Cycles Elapsed | Max RSS | XNU Peak Footprint |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`hier_config` v4 (Rust `--release`)** | `4.038 s` | `4.70 s` | `4.02 s` (`3.76u + 0.26s`) | `54.09B` | `12.40B` | `1,396.7 MiB` | **`641.2 MiB`** |
+| **`hier_config` v4 (Python `PyO3`)** | **`3.592 s`** | **`4.04 s`** | **`3.76 s`** (`3.57u + 0.19s`) | **`46.07B`** | **`11.63B`** | **`976.9 MiB`** | `942.9 MiB` |
+| **Batfish `v2026.08.27` JVM Only** | `33.624 s` | `36.22 s` | `91.10 s` (`71.40u + 19.70s`) | `582.82B` | `281.04B` | `10,188.2 MiB` | `16,421.3 MiB` |
+| **Batfish `pybatfish` Client** | — | `34.29 s` | `6.08 s` (`5.62u + 0.46s`) | `52.83B` | `19.59B` | `963.0 MiB` | `954.8 MiB` |
+| **Batfish Combined (JVM + Client)** | `33.624 s` | `36.22 s` | `97.18 s` | `635.64B` | `300.63B` | `11,151.2 MiB` | `17,376.2 MiB` |
+
+- **Speedup (`PyO3` vs. Batfish Combined):** **`9.36x` faster wall**, **`25.8x` less CPU**, **`13.8x` fewer retired instructions**, **`25.9x` fewer cycles**.
+- **Memory Reduction:** **`11.4x` lower Max RSS** (`PyO3`), **`18.4x`–`27.1x` smaller XNU peak memory footprint** (`PyO3` / Native Rust).
+
+---
+
+## 7. Reproducing the Benchmarks
+
+### Diverse 500-Device 4-Vendor Multi-Protocol Benchmark
+
+```bash
+# 1. Generate the 500-device 4-vendor snapshot
+uv run --no-sync python scripts/bench_diverse_scale.py generate --dir /tmp/diverse_scale_500
+
+# 2. Run native Rust --release benchmark under /usr/bin/time -l
+cargo build --locked --release --package hier_config_batfish_compat --example bench_diverse_scale
+/usr/bin/time -l ./target/release/examples/bench_diverse_scale /tmp/diverse_scale_500
+
+# 3. Run Python PyO3 benchmark under /usr/bin/time -l
+/usr/bin/time -l uv run --no-sync python scripts/bench_diverse_scale.py hier --dir /tmp/diverse_scale_500
+
+# 4. Run against a live Batfish JVM (pybatfish)
+/usr/bin/time -l .cache/batfish-jvm/venv/bin/python scripts/bench_diverse_scale.py batfish --dir /tmp/diverse_scale_500
+```
 
 ### Standalone Release Rust Benchmark + OS Memory
 

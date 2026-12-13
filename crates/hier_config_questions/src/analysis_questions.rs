@@ -13,10 +13,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_core::regex_cache::MatchRegex;
 use hier_config_dataplane::{
-    BddArena, BddId, BddLimitError, BgpRoute, DEFAULT_MAX_BDD_NODES, Dataplane, Flow,
+    BddArena, BddId, BddLimitError, BgpRoute, DEFAULT_MAX_BDD_NODES, Dataplane, FibAction, Flow,
     FlowDisposition, HeaderSpace, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
     Ipv6Prefix as HsIpv6Prefix, MAX_TRACEROUTE_HOPS, RibNextHop, RouteProtocol, StartLocation,
     SymbolicReachabilityEngine, Trace, TracerouteEngine, canonical_prefix, compile_acl_to_bdds,
@@ -24,11 +25,11 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::{
     AclAction, AclLine, BgpNeighbor, BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix as IrIpPrefix,
-    IpProtocol, Ipv6AclLine, NeutralConfig, RoutePolicyContext, StaticRouteNextHop,
+    IpProtocol, Ipv6AclLine, NatDirection, NeutralConfig, RoutePolicyContext, StaticRouteNextHop,
     acl_matches_route_prefix, evaluate_policy_chain, is_loopback_interface_name,
     prefix_list_matches,
 };
-use hier_config_topology::NetworkSnapshot;
+use hier_config_topology::{NetworkSnapshot, NodeInterface};
 
 use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
 use crate::questions::{HeaderConstraint, QuestionError, disposition_name};
@@ -355,13 +356,38 @@ impl DetectLoopsQuestion {
             self.start_locations.clone()
         };
 
+        // Pre-prune provably loop-free IPv4 destination intervals via atomic-interval
+        // forwarding-graph cycle/depth analysis before running exact 5-tuple BDD verification.
+        let prune = prune_loop_free_ipv4_intervals(dataplane, max_hops);
+        if let Some(ref plan) = prune
+            && plan.suspect_v4_prefixes.is_empty()
+            && !plan.has_ipv6
+        {
+            return Ok(AnswerTable::new("detect_loops", flow_traces_columns()));
+        }
+
         let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
         let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
 
         let mut rows = Vec::new();
         for chunk in starts.chunks(LOOP_BATCH_SIZE) {
             let mut arena = BddArena::with_max_nodes(max_bdd_nodes);
-            let header_bdd = self.headers.encode(&mut arena)?;
+            let mut header_bdd = self.headers.encode(&mut arena)?;
+            if let Some(ref plan) = prune {
+                let mut scope_bdd = BddId::FALSE;
+                for &prefix in &plan.suspect_v4_prefixes {
+                    let p_bdd = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, prefix)?;
+                    scope_bdd = arena.or(scope_bdd, p_bdd)?;
+                }
+                if plan.has_ipv6 {
+                    let v6_bdd = HeaderSpace::encode_ipv6_only(&mut arena)?;
+                    scope_bdd = arena.or(scope_bdd, v6_bdd)?;
+                }
+                header_bdd = arena.and(header_bdd, scope_bdd)?;
+                if header_bdd.is_false() {
+                    continue;
+                }
+            }
             let loop_bdds = sym_engine.loop_flows_many(&mut arena, chunk, header_bdd)?;
 
             for (start, &loop_bdd) in chunk.iter().zip(loop_bdds.iter()) {
@@ -382,6 +408,334 @@ impl DetectLoopsQuestion {
         }
 
         Ok(AnswerTable::new("detect_loops", flow_traces_columns()).with_rows(rows))
+    }
+}
+
+struct LoopPrunePlan {
+    suspect_v4_prefixes: Vec<HsIpv4Prefix>,
+    has_ipv6: bool,
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Option<LoopPrunePlan> {
+    let snapshot = dataplane.snapshot();
+    let mut suspect_set: BTreeSet<HsIpv4Prefix> = BTreeSet::new();
+
+    for device in snapshot.devices().values() {
+        if !device.model.pbr_policies.is_empty() || !device.model.virtual_servers.is_empty() {
+            return None;
+        }
+        for rule in &device.model.nat_rules {
+            if rule.direction == NatDirection::Destination {
+                if rule.match_acl.is_some() {
+                    return None;
+                }
+                let prefix = rule.match_prefix?;
+                let hs_prefix = HsIpv4Prefix::new(prefix.addr(), prefix.prefix_len()).ok()?;
+                suspect_set.insert(hs_prefix);
+            }
+        }
+    }
+
+    let mut vrf_indices: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut vrf_list: Vec<(&str, &str)> = Vec::new();
+    for (node, vrfs) in dataplane.fibs() {
+        for vrf in vrfs.keys() {
+            let idx = vrf_list.len();
+            vrf_indices.insert((node.as_str(), vrf.as_str()), idx);
+            vrf_list.push((node.as_str(), vrf.as_str()));
+        }
+    }
+    let num_vrfs = vrf_list.len();
+    if num_vrfs == 0 {
+        return Some(LoopPrunePlan {
+            suspect_v4_prefixes: Vec::new(),
+            has_ipv6: false,
+        });
+    }
+
+    let mut target_sets: Vec<Vec<usize>> = Vec::new();
+    let mut target_intern: BTreeMap<Vec<usize>, u32> = BTreeMap::new();
+    let mut intern_targets = |mut targets: Vec<usize>| -> u32 {
+        targets.sort_unstable();
+        targets.dedup();
+        if let Some(&id) = target_intern.get(&targets) {
+            return id;
+        }
+        let id = u32::try_from(target_sets.len()).unwrap_or(u32::MAX);
+        target_sets.push(targets.clone());
+        target_intern.insert(targets, id);
+        id
+    };
+
+    // Map each IPv4 Layer 3 edge endpoint to its target `(node2, vrf2)` index,
+    // and collect peer host IPs so `DeliverToSubnet` peer hops are tracked accurately.
+    let mut deliver_peer_targets: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut events: Vec<(u64, bool, u8, usize, u32)> = Vec::new();
+    let mut has_ipv6 = false;
+
+    for (vrf_idx, &(node, vrf)) in vrf_list.iter().enumerate() {
+        let Some(fib) = dataplane.vrf_fib(node, vrf) else {
+            continue;
+        };
+        if !fib.ipv6_entries_most_specific_first().is_empty() {
+            has_ipv6 = true;
+        }
+        for (prefix, actions) in fib.ipv4_entries_most_specific_first() {
+            let mut targets = Vec::new();
+            for action in actions {
+                match action {
+                    FibAction::Accept | FibAction::DropNullRoute => {}
+                    FibAction::NextVrf(next_vrf) => {
+                        if let Some(&dst_idx) = vrf_indices.get(&(node, next_vrf.as_str())) {
+                            targets.push(dst_idx);
+                        }
+                    }
+                    FibAction::DeliverToSubnet { iface } => {
+                        let ep = NodeInterface::new(node.to_string(), iface.clone());
+                        for edge in dataplane.topology().layer3.neighbors(&ep) {
+                            if let IpAddr::V4(peer_v4) = edge.ip2 {
+                                let dst_vrf = snapshot
+                                    .device(&edge.node2.node)
+                                    .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                                    .and_then(|i| i.vrf.as_deref())
+                                    .unwrap_or(DEFAULT_VRF);
+                                if let Some(&dst_idx) =
+                                    vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf))
+                                {
+                                    deliver_peer_targets
+                                        .entry(peer_v4.to_bits())
+                                        .or_default()
+                                        .push((vrf_idx, dst_idx));
+                                }
+                            }
+                        }
+                    }
+                    FibAction::Forward {
+                        egress_iface,
+                        arp_ip,
+                    } => {
+                        let ep = NodeInterface::new(node.to_string(), egress_iface.clone());
+                        for edge in dataplane.topology().layer3.neighbors(&ep) {
+                            if !edge.ip2.is_ipv4() {
+                                continue;
+                            }
+                            if let Some(want_ip) = arp_ip
+                                && edge.ip2 != *want_ip
+                            {
+                                continue;
+                            }
+                            let dst_vrf = snapshot
+                                .device(&edge.node2.node)
+                                .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                                .and_then(|i| i.vrf.as_deref())
+                                .unwrap_or(DEFAULT_VRF);
+                            if let Some(&dst_idx) =
+                                vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf))
+                            {
+                                targets.push(dst_idx);
+                            }
+                        }
+                    }
+                }
+            }
+            let action_id = intern_targets(targets);
+            let net = u64::from(prefix.network().to_bits());
+            let host_span = 1u64 << u32::from(32 - prefix.prefix_len());
+            let end = net + host_span;
+            events.push((net, true, prefix.prefix_len(), vrf_idx, action_id));
+            events.push((end, false, prefix.prefix_len(), vrf_idx, action_id));
+        }
+    }
+
+    // Add sentinel boundary events for peer host IPs so `DeliverToSubnet` peer hops
+    // are isolated to their exact `/32` intervals.
+    for &peer_bits in deliver_peer_targets.keys() {
+        let p = u64::from(peer_bits);
+        events.push((p, false, 255, usize::MAX, u32::MAX));
+        events.push((p + 1, false, 255, usize::MAX, u32::MAX));
+    }
+
+    events.sort_unstable_by_key(|e| e.0);
+
+    let mut active_stacks: Vec<Vec<(u8, u32)>> = vec![Vec::new(); num_vrfs];
+    let mut cur_action: Vec<Option<u32>> = vec![None; num_vrfs];
+    let mut dfs_state: Vec<u8> = vec![0; num_vrfs];
+    let mut dfs_depth: Vec<usize> = vec![0; num_vrfs];
+
+    let mut idx = 0usize;
+    while idx < events.len() {
+        let pos = events[idx].0;
+        while idx < events.len() && events[idx].0 == pos {
+            let (_, is_enter, plen, vrf_idx, action_id) = events[idx];
+            if vrf_idx != usize::MAX {
+                let stack = &mut active_stacks[vrf_idx];
+                if is_enter {
+                    stack.push((plen, action_id));
+                } else if let Some(pos_in_stack) =
+                    stack.iter().rposition(|&item| item == (plen, action_id))
+                {
+                    stack.swap_remove(pos_in_stack);
+                }
+                cur_action[vrf_idx] = stack.iter().max_by_key(|&&(l, _)| l).map(|&(_, id)| id);
+            }
+            idx += 1;
+        }
+
+        if idx >= events.len() || pos >= (1u64 << 32) {
+            break;
+        }
+        let next_pos = events[idx].0.min(1u64 << 32);
+        if next_pos <= pos {
+            continue;
+        }
+
+        let peer_extra = if next_pos == pos + 1 {
+            u32::try_from(pos)
+                .ok()
+                .and_then(|bits| deliver_peer_targets.get(&bits))
+        } else {
+            None
+        };
+
+        if forwarding_graph_has_loop_or_exceeds_hops(
+            &cur_action,
+            &target_sets,
+            peer_extra.map(Vec::as_slice),
+            max_hops,
+            &mut dfs_state,
+            &mut dfs_depth,
+        ) {
+            push_interval_as_cidrs(pos, next_pos, &mut suspect_set);
+        }
+    }
+
+    Some(LoopPrunePlan {
+        suspect_v4_prefixes: suspect_set.into_iter().collect(),
+        has_ipv6,
+    })
+}
+
+fn forwarding_graph_has_loop_or_exceeds_hops(
+    cur_action: &[Option<u32>],
+    target_sets: &[Vec<usize>],
+    peer_extra: Option<&[(usize, usize)]>,
+    max_hops: usize,
+    state: &mut [u8],
+    depth: &mut [usize],
+) -> bool {
+    state.fill(0);
+    depth.fill(0);
+
+    for start in 0..cur_action.len() {
+        if state[start] != 0 {
+            continue;
+        }
+        if cur_action[start].is_none() && peer_extra.is_none() {
+            state[start] = 2;
+            continue;
+        }
+        if dfs_check_node(
+            start,
+            cur_action,
+            target_sets,
+            peer_extra,
+            max_hops,
+            state,
+            depth,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn dfs_check_node(
+    u: usize,
+    cur_action: &[Option<u32>],
+    target_sets: &[Vec<usize>],
+    peer_extra: Option<&[(usize, usize)]>,
+    max_hops: usize,
+    state: &mut [u8],
+    depth: &mut [usize],
+) -> bool {
+    state[u] = 1;
+    let mut max_child_depth = 0usize;
+
+    if let Some(act_id) = cur_action[u] {
+        for &v in &target_sets[act_id as usize] {
+            if state[v] == 1 {
+                return true;
+            }
+            if state[v] == 0
+                && dfs_check_node(
+                    v,
+                    cur_action,
+                    target_sets,
+                    peer_extra,
+                    max_hops,
+                    state,
+                    depth,
+                )
+            {
+                return true;
+            }
+            max_child_depth = max_child_depth.max(depth[v] + 1);
+            if max_child_depth >= max_hops {
+                return true;
+            }
+        }
+    }
+
+    if let Some(extras) = peer_extra {
+        for &(src, v) in extras {
+            if src != u {
+                continue;
+            }
+            if state[v] == 1 {
+                return true;
+            }
+            if state[v] == 0
+                && dfs_check_node(
+                    v,
+                    cur_action,
+                    target_sets,
+                    peer_extra,
+                    max_hops,
+                    state,
+                    depth,
+                )
+            {
+                return true;
+            }
+            max_child_depth = max_child_depth.max(depth[v] + 1);
+            if max_child_depth >= max_hops {
+                return true;
+            }
+        }
+    }
+
+    depth[u] = max_child_depth;
+    state[u] = 2;
+    false
+}
+
+fn push_interval_as_cidrs(mut start: u64, end: u64, out: &mut BTreeSet<HsIpv4Prefix>) {
+    while start < end {
+        let remaining = end - start;
+        let max_align = if start == 0 {
+            32
+        } else {
+            start.trailing_zeros().min(32)
+        };
+        let size_bits = remaining.ilog2().min(max_align);
+        let prefix_len = u8::try_from(32 - size_bits).unwrap_or(32);
+        if let Ok(addr_u32) = u32::try_from(start)
+            && let Ok(prefix) = HsIpv4Prefix::new(Ipv4Addr::from_bits(addr_u32), prefix_len)
+        {
+            out.insert(prefix);
+        }
+        start += 1u64 << size_bits;
     }
 }
 
@@ -1610,7 +1964,7 @@ fn evaluate_neighbor_policy(
 fn find_peer_bgp_route<'a>(
     dataplane: &'a Dataplane,
     vrf: &str,
-    peer_ip: std::net::IpAddr,
+    peer_ip: IpAddr,
     target: IrIpPrefix,
 ) -> Option<&'a BgpRoute> {
     let owners = dataplane
