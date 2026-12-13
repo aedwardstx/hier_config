@@ -104,40 +104,41 @@ Amortizes Batfish's HTTP/zip client-server IPC down to 3 requests (`init_snapsho
 | **Heavy (`~202k` lines, `49k` ACLs, `50k` routes)** | **`hier_config` PyO3** | **`704.0–711.8 ms`** | **`0.84 s`** (`0.79u + 0.05s`) | **`10.54B`** | **`219.66 MiB`** | **`206.86 MiB`** (`184.25 MiB` net) | **`6.1x–6.2x` faster**, **`23.8x` less CPU**, **`6.4x` smaller footprint** |
 | **Heavy (`~202k` lines, `49k` ACLs, `50k` routes)** | **Batfish JVM** | `4,350.4 ms` *(excl. `685 ms` boot)* | `20.02 s` (`18.03u + 1.99s`) | `128.4B` | `1,337.78 MiB` | `1,314.74 MiB` | Baseline |
 
-### Workload C: Diverse 500-Device 4-Vendor Multi-Protocol Enterprise Fabric (9 Stages / 8 Query Families)
+### Workload C: Diverse 500-Device 4-Vendor Multi-Protocol Enterprise Fabric (14 Stages / 11 Query Families)
 
 Exercises the majority of common features simultaneously at scale (`scripts/bench_diverse_scale.py` + `crates/hier_config_batfish_compat/examples/bench_diverse_scale.rs`) on identical Apple Silicon hardware under `/usr/bin/time -l`:
 
-- **Topology:** `500` devices (`28,680` CLI lines, `8,656` ACL/firewall lines with intentionally shadowed rules, `4,840` static routes, `1,000` L3 edges, `~347k` converged routes):
+- **Topology:** `500` devices (`29,040` CLI lines, `8,656` ACL/firewall lines with intentionally shadowed rules, `4,840` static routes, `1,000` L3 edges) plus a 500-device candidate snapshot (`branch-240` HTTPS permit removed):
   - `16` Arista EOS core spines (OSPF Area 0 + 16-spine ring + eBGP + prefix-lists + route-maps)
   - `120` Cisco NX-OS DC leaves (VRFs + eBGP + OSPF + 20-line ACLs + static routes)
   - `240` Cisco IOS branches (OSPF + eBGP + EIGRP AS 100 + 24-line ACLs + static NAT + `Null0` routes)
   - `124` Juniper Junos WAN edges (`set` format OSPF + eBGP + `firewall family inet filter` + static routes)
-- **9 Stages Executed:** `load/init_snapshot`, `layer3Edges`, `routes` (triggering full control-plane convergence), `bgpSessionCompatibility`, `ospfSessionCompatibility`, `filterLineReachability`, `traceroute`, `reachability`, and `detectLoops`.
-
-| Metric (`/usr/bin/time -l`) | `hier_config` v4 (Rust `--release`) | `hier_config` v4 (Python `PyO3`) | Batfish `v2026.08.27` JVM Only | Batfish Total (JVM + `pybatfish` Client) | Ratio (`PyO3` / Rust vs. Batfish Total) |
-|---|---:|---:|---:|---:|---|
-| **In-Process Query Wall Time** | **`0.109 s`** | `0.205 s` | `33.624 s` | `33.624 s` | **`308.2x` faster** (`164.3x` PyO3) |
-| **OS Wall Time (`real`)** | **`0.28 s`** | `0.39 s` | `36.22 s` | `36.22 s` | **`129.4x` faster** (`92.9x` PyO3) |
-| **Total CPU (`user + sys`)** | **`0.55 s`** (`0.39u + 0.16s`) | `0.70 s` (`0.53u + 0.17s`) | `91.10 s` (`71.40u + 19.70s`) | **`97.18 s`** (`77.02u + 20.16s`) | **`176.7x` less CPU** (`138.8x` PyO3) |
-| **Instructions Retired** | **`4.37B`** | `6.14B` | `582.82B` | **`635.64B`** | **`145.3x` fewer** (`103.5x` PyO3) |
-| **Max RSS (`ru_maxrss`)** | **`263.6 MiB`** (`0.26 GiB`) | `302.2 MiB` (`0.30 GiB`) | `10,188.2 MiB` (`9.95 GiB`) | **`11,151.2 MiB`** (`10.89 GiB`) | **`42.3x` less RSS** (`36.9x` PyO3) |
-| **XNU Peak Footprint** | **`259.6 MiB`** (`0.25 GiB`) | `288.5 MiB` (`0.28 GiB`) | `16,421.3 MiB` (`16.04 GiB`) | **`17,376.2 MiB`** (`16.97 GiB`) | **`66.9x` smaller** (`60.2x` PyO3) |
+- **14 Apples-to-Apples Stages Executed:** `load`/`init_snapshot` (content-based vendor detection), `layer3Edges`, explicit `dataplane_converge`, filtered `routes(nodes="spine-01")` (separating convergence from full-table serialization), full `routes()`, `bgpSessionCompatibility`, `ospfSessionCompatibility`, `filterLineReachability`, `testFilters`, live 4-hop multi-vendor `traceroute` (`edge-001` Junos → `spine-01` → `spine-16` → `branch-240` IOS, `DELIVERED_TO_SUBNET`), `bidirectionalTraceroute`, multi-hop single-source `reachability`, unconstrained all-500-sources `reachability`, `detectLoops`, and `differentialReachability`.
 
 #### Per-Stage Wall-Time Breakdown (Workload C)
 
 | Stage / Query | `hier_config` v4 (Rust `--release`) | `hier_config` v4 (Python `PyO3`) | Batfish `v2026.08.27` (`pybatfish`) | Answer Counts (`hier_config` vs. Batfish) |
 |---|---:|---:|---:|---|
-| `load` / `init_snapshot` | **`0.0147 s`** | `0.1128 s` | `5.8395 s` | `500` devices |
-| `layer3Edges` | `0.0029 s` | **`0.0027 s`** | `5.2368 s` | `1,000` vs. `1,000` edges |
-| `dataplane_converge` + `routes` | `0.0757 s` (`0.0672` DP + `0.0085` table) | **`0.0728 s`** | `19.3319 s` | `346,708` vs. `348,312` routes |
-| `bgpSessionCompatibility` | **`0.0024 s`** | `0.0027 s` | `0.3090 s` | `968` vs. `968` sessions |
-| `ospfSessionCompatibility` | **`0.0015 s`** | `0.0016 s` | `0.2830 s` | `1,260` vs. `760` interfaces |
-| `filterLineReachability` | **`0.0047 s`** | `0.0050 s` | `0.2785 s` | `484` per-device vs. `3` deduped |
-| `traceroute` | `0.0001 s` | **`0.0000 s`** | `0.1301 s` | `1` vs. `1` flow |
-| `reachability` | **`0.0000 s`** | **`0.0000 s`** | `0.8472 s` | `1` vs. `0` rows |
-| `detectLoops` | `0.0073 s` | **`0.0068 s`** | `1.3680 s` | `0` vs. `0` loops |
-| **Total** | **`0.1091 s`** | `0.2046 s` | `33.6240 s` | — |
+| `load` / `init_snapshot` | **`0.0178 s`** | `0.1154 s` | `5.7118 s` | `500` devices |
+| `layer3Edges` | `0.0025 s` | `0.0025 s` | `7.3872 s` | `1,000` vs. `1,000` edges |
+| `dataplane_converge` | `0.0640 s` | `0.0619 s` *(+spine-01)* | `5.1517 s` | pure convergence (no full dump) |
+| `routes(nodes="spine-01")` | **`0.0001 s`** | *(above)* | `0.3021 s` | `943` vs. `1,191` routes\* |
+| `routes()` *(all 500 devices)* | **`0.0084 s`** | `0.0085 s` | `30.5209 s` | `346,708` vs. `567,636` routes\* |
+| `bgpSessionCompatibility` | `0.0026 s` | **`0.0022 s`** | `0.2982 s` | `968` vs. `968` sessions |
+| `ospfSessionCompatibility` | `0.0015 s` | **`0.0014 s`** | `1.2391 s` | `1,260` vs. `1,000`\* |
+| `filterLineReachability` | `0.0050 s` | **`0.0043 s`** | `0.2787 s` | `484` per-device vs. `3` deduped |
+| `testFilters` | `0.0003 s` | **`0.0002 s`** | `4.1671 s` | `484` vs. `484` filters |
+| `traceroute` *(4-hop multi-vendor)* | `0.0001 s` | **`0.0000 s`** | `0.2863 s` | `DeliveredToSubnet` (`4` hops) |
+| `bidirectionalTraceroute` | **`0.0000 s`** | `0.0001 s` | `0.1185 s` | `1` vs. `1` flow |
+| `reachability` *(single-src 4-hop)* | `0.0010 s` | **`0.0009 s`** | `0.8540 s` | `2` vs. `1` (`SUCCESS`) |
+| `reachability` *(all 500 sources)* | **`0.0605 s`** | `0.0611 s` | `2.0545 s` | `760` vs. `1,984`\* |
+| `detectLoops` | **`0.0068 s`** | `0.0071 s` | `1.3616 s` | `0` vs. `0` loops |
+| `differentialReachability` *(+500-dev candidate)* | **`0.0708 s`** | `0.1724 s` | `10.8925 s` | `1` vs. `1` flow diff |
+| **Total (excl. `routes_all` pandas dump)** | **`0.2472 s`** | `0.4295 s` | `40.1065 s` | **`162.2x` faster** (`93.4x` PyO3) |
+| **Total (all 14 stages incl. `routes_all`)** | **`0.2556 s`** | `0.4380 s` | `70.6274 s` | **`276.3x` faster** (`161.2x` PyO3) |
+
+- **Hardware Counters (`/usr/bin/time -l`, holding both 500-device reference & candidate snapshots):** Rust `0.98 s` CPU (`8.76B` instructions, `423.5 MiB` RSS / `419.4 MiB` peak footprint); Python `PyO3` `1.17 s` CPU (`11.30B` instructions, `441.2 MiB` RSS / `427.3 MiB` peak footprint); Batfish `pybatfish` client alone `10.01 s` CPU (`87.83B` instructions, `1,143.5 MiB` RSS) excluding the `~10+ GiB` Batfish JVM server.
+- *\*Parity Note:* Interface-level NX-OS `ip router ospf 1 area 0.0.0.0` is parsed by Batfish (joining all 120 `dc-leaf-*` devices to OSPF Area 0: `1,191` routes on `spine-01`, `567,636` total routes) but is not yet lowered by `hier_config`'s NX-OS codec (`943` routes on `spine-01`, `346,708` total routes).
 
 ---
 

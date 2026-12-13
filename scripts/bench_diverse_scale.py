@@ -26,16 +26,11 @@ import time
 import warnings
 from typing import TYPE_CHECKING
 
-from hier_config import HConfig, Platform
-from hier_config.experimental import (
-    Flow,
-    HierConfigExperimentalWarning,
-    NetworkSnapshot,
-    NeutralConfig,
-)
-
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from hier_config import Platform
+    from hier_config.experimental import NetworkSnapshot
 
 
 def _time_stage(fn: Callable[[], int]) -> tuple[float, int]:
@@ -185,14 +180,17 @@ def _generate_dc_leaves(configs_dir: pathlib.Path) -> tuple[int, int, int]:
                 "  200 permit ip any any",
                 "interface loopback0",
                 f"  ip address 10.254.{leaf_idx // 250}.{leaf_idx % 250 + 1}/32",
+                "  ip router ospf 1 area 0.0.0.0",
                 "interface Ethernet1/1",
                 "  no switchport",
                 f"  ip address 10.{octet_b}.{octet_c}.2/30",
+                "  ip router ospf 1 area 0.0.0.0",
                 "  ip access-group LEAF_IN in",
                 "  no shutdown",
                 "interface Ethernet1/2",
                 "  no switchport",
                 f"  ip address 172.20.{leaf_idx}.1/24",
+                "  ip router ospf 1 area 0.0.0.0",
                 "  no shutdown",
             ],
         )
@@ -332,6 +330,23 @@ def _generate_wan_edges(configs_dir: pathlib.Path) -> tuple[int, int, int]:
     return total_lines, total_acls, total_routes
 
 
+def _write_candidate_snapshot(out_dir: pathlib.Path) -> pathlib.Path:
+    """Create a sibling candidate snapshot with branch-240 HTTPS permit removed."""
+    cand_dir = out_dir.with_name(f"{out_dir.name}_candidate")
+    if cand_dir.exists():
+        shutil.rmtree(cand_dir)
+    shutil.copytree(out_dir, cand_dir)
+    branch_240 = cand_dir / "configs" / "branch-240.cfg"
+    original = branch_240.read_text(encoding="utf-8")
+    updated = original.replace(
+        " permit tcp 10.0.0.0 0.255.255.255 any eq 443\n",
+        "",
+        1,
+    )
+    branch_240.write_text(updated, encoding="utf-8")
+    return cand_dir
+
+
 def generate_diverse_500_snapshot(out_dir: pathlib.Path) -> dict[str, object]:
     """Generate a 500-device 4-vendor (EOS, NX-OS, IOS, Junos) multi-protocol snapshot."""
     if out_dir.exists():
@@ -343,9 +358,11 @@ def generate_diverse_500_snapshot(out_dir: pathlib.Path) -> dict[str, object]:
     leaf_lines, leaf_acls, leaf_routes = _generate_dc_leaves(configs_dir)
     branch_lines, branch_acls, branch_routes = _generate_branches(configs_dir)
     edge_lines, edge_acls, edge_routes = _generate_wan_edges(configs_dir)
+    cand_dir = _write_candidate_snapshot(out_dir)
 
     return {
         "devices": 500,
+        "candidate_dir": str(cand_dir),
         "vendors": {
             "arista_eos": 16,
             "cisco_nxos": 120,
@@ -358,14 +375,42 @@ def generate_diverse_500_snapshot(out_dir: pathlib.Path) -> dict[str, object]:
     }
 
 
-def _platform_for_stem(stem: str) -> Platform:
-    if stem.startswith("spine-"):
-        return Platform.ARISTA_EOS
-    if stem.startswith("dc-leaf-"):
-        return Platform.CISCO_NXOS
-    if stem.startswith("edge-"):
-        return Platform.JUNIPER_JUNOS
-    return Platform.CISCO_IOS
+def _detect_platform_from_content(text: str) -> Platform:
+    """Detect vendor platform from config file contents (no filename hints)."""
+    from hier_config import Platform as _Platform  # ruff: ignore[import-outside-top-level]
+
+    for raw_line in text.splitlines()[:25]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("!RANCID-CONTENT-TYPE: arista"):
+            return _Platform.ARISTA_EOS
+        if line.startswith(("!Command: show running-config", "feature ospf")):
+            return _Platform.CISCO_NXOS
+        if line.startswith(("set system ", "set interfaces ", "set protocols ")):
+            return _Platform.JUNIPER_JUNOS
+    return _Platform.CISCO_IOS
+
+
+def _load_hier_snapshot(snapshot_dir: pathlib.Path) -> NetworkSnapshot:
+    from hier_config import HConfig  # ruff: ignore[import-outside-top-level]
+    from hier_config.experimental import (  # ruff: ignore[import-outside-top-level]
+        NetworkSnapshot as _NetworkSnapshot,
+    )
+    from hier_config.experimental import (  # ruff: ignore[import-outside-top-level]
+        NeutralConfig,
+    )
+
+    snap = _NetworkSnapshot()
+    for cfg in sorted((snapshot_dir / "configs").iterdir()):
+        text = cfg.read_text(encoding="utf-8")
+        snap.add_device(
+            cfg.stem,
+            NeutralConfig.from_hconfig(
+                HConfig.from_text(_detect_platform_from_content(text), text),
+            ),
+        )
+    return snap
 
 
 def run_hier_config(
@@ -373,19 +418,16 @@ def run_hier_config(
     *,
     skip_detect_loops: bool = False,
 ) -> dict[str, object]:
-    """Run the diverse verification suite on ``hier_config`` v4 PyO3."""
+    """Run the 14-stage apples-to-apples suite on ``hier_config`` v4 PyO3."""
+    from hier_config.experimental import (  # ruff: ignore[import-outside-top-level]
+        Flow,
+        HierConfigExperimentalWarning,
+    )
+
     warnings.filterwarnings("ignore", category=HierConfigExperimentalWarning)
 
     t0 = time.perf_counter()
-    snap = NetworkSnapshot()
-    for cfg in sorted((snapshot_dir / "configs").iterdir()):
-        text = cfg.read_text(encoding="utf-8")
-        snap.add_device(
-            cfg.stem,
-            NeutralConfig.from_hconfig(
-                HConfig.from_text(_platform_for_stem(cfg.stem), text),
-            ),
-        )
+    snap = _load_hier_snapshot(snapshot_dir)
     stages: dict[str, float | None] = {
         "load_and_lower": round(time.perf_counter() - t0, 4),
     }
@@ -394,7 +436,12 @@ def run_hier_config(
     stages["layer3Edges"], counts["l3_edges"] = _time_stage(
         lambda: len(snap.edges("layer3")),
     )
-    stages["routes"], counts["routes"] = _time_stage(lambda: len(snap.routes()))
+    # Filtered single-node routes() triggers full 500-device dataplane convergence
+    # while returning only spine-01's RIB (separating convergence from 347k-row dump).
+    stages["converge_plus_routes_spine01"], counts["routes_spine01"] = _time_stage(
+        lambda: len(snap.routes(nodes=["spine-01"])),
+    )
+    stages["routes_all"], counts["routes"] = _time_stage(lambda: len(snap.routes()))
     stages["bgpSessionCompatibility"], counts["bgp_compat"] = _time_stage(
         lambda: len(snap.bgp_session_compatibility()),
     )
@@ -406,24 +453,48 @@ def run_hier_config(
     )
 
     flow = Flow(
-        "172.20.1.10",
-        "172.30.1.10",
+        "10.252.0.1",
+        "172.24.240.10",
         ip_protocol=6,
         src_port=50000,
         dst_port=443,
     )
-    t_tr0 = time.perf_counter()
-    traces = snap.traceroute("dc-leaf-001", flow)
-    stages["traceroute"] = round(time.perf_counter() - t_tr0, 4)
-    counts["traceroute_disp"] = traces[0].disposition if traces else "none"
+    stages["testFilters"], counts["test_filters_rows"] = _time_stage(
+        lambda: len(snap.test_filters(flow)),
+    )
 
-    stages["reachability"], counts["reachability_rows"] = _time_stage(
+    t_tr0 = time.perf_counter()
+    traces = snap.traceroute("edge-001", flow)
+    stages["traceroute"] = round(time.perf_counter() - t_tr0, 4)
+    counts["traceroute_rows"] = len(traces)
+    counts["traceroute_disp"] = traces[0].disposition if traces else "none"
+    counts["traceroute_hops"] = len(traces[0].hops) if traces else 0
+
+    stages["bidirectionalTraceroute"], counts["bidir_traceroute_rows"] = _time_stage(
+        lambda: len(snap.bidirectional_traceroute("edge-001", flow)),
+    )
+
+    stages["reachability_single_src"], counts["reachability_single_rows"] = _time_stage(
         lambda: len(
             snap.reachability(
-                start_node="dc-leaf-001",
-                dst_ips=["172.30.1.0/24"],
+                start_node="edge-001",
+                src_ips=["10.252.0.0/16"],
+                dst_ips=["172.24.240.0/24"],
                 ip_protocols=[6],
                 dst_ports=[443],
+                actions=["delivered_to_subnet", "accepted"],
+            ),
+        ),
+    )
+
+    stages["reachability_all_sources"], counts["reachability_all_rows"] = _time_stage(
+        lambda: len(
+            snap.reachability(
+                src_ips=["10.0.0.0/8"],
+                dst_ips=["172.24.240.0/24"],
+                ip_protocols=[6],
+                dst_ports=[443],
+                actions=["delivered_to_subnet", "accepted"],
             ),
         ),
     )
@@ -435,6 +506,23 @@ def run_hier_config(
         stages["detectLoops"], counts["loops"] = _time_stage(
             lambda: len(snap.detect_loops()),
         )
+
+    cand_dir = snapshot_dir.with_name(f"{snapshot_dir.name}_candidate")
+    if cand_dir.exists():
+        t_diff0 = time.perf_counter()
+        cand_snap = _load_hier_snapshot(cand_dir)
+        diff_rows = len(
+            snap.differential_reachability(
+                cand_snap,
+                start_node="edge-001",
+                src_ips=["10.252.0.0/16"],
+                dst_ips=["172.24.240.0/24"],
+                ip_protocols=[6],
+                dst_ports=[443],
+            ),
+        )
+        stages["differentialReachability"] = round(time.perf_counter() - t_diff0, 4)
+        counts["diff_reachability_rows"] = diff_rows
 
     return {
         "engine": "hier_config_v4_pyo3",
@@ -448,7 +536,7 @@ def run_batfish(
     snapshot_dir: pathlib.Path,
     host: str = "localhost",
 ) -> dict[str, object]:
-    """Run the matching 9-stage diverse suite on a live Batfish JVM via pybatfish."""
+    """Run the matching 14-stage apples-to-apples suite on a live Batfish JVM."""
     session_mod = importlib.import_module("pybatfish.client.session")
     datamodel_mod = importlib.import_module("pybatfish.datamodel")
     header_constraints_cls = datamodel_mod.HeaderConstraints
@@ -461,12 +549,19 @@ def run_batfish(
     stages: dict[str, float] = {
         "init_snapshot": round(time.perf_counter() - t0, 4),
     }
-    counts: dict[str, int] = {}
+    counts: dict[str, object] = {}
 
     stages["layer3Edges"], counts["l3_edges"] = _time_stage(
         lambda: len(bf_session.q.layer3Edges().answer().frame()),
     )
-    stages["routes"], counts["routes"] = _time_stage(
+    t_dp0 = time.perf_counter()
+    bf_session.generate_dataplane()
+    stages["dataplane_converge"] = round(time.perf_counter() - t_dp0, 4)
+
+    stages["routes_spine01"], counts["routes_spine01"] = _time_stage(
+        lambda: len(bf_session.q.routes(nodes="spine-01").answer().frame()),
+    )
+    stages["routes_all"], counts["routes"] = _time_stage(
         lambda: len(bf_session.q.routes().answer().frame()),
     )
     stages["bgpSessionCompatibility"], counts["bgp_compat"] = _time_stage(
@@ -478,13 +573,12 @@ def run_batfish(
     stages["filterLineReachability"], counts["shadowed_acl_lines"] = _time_stage(
         lambda: len(bf_session.q.filterLineReachability().answer().frame()),
     )
-    stages["traceroute"], counts["traceroute_rows"] = _time_stage(
+    stages["testFilters"], counts["test_filters_rows"] = _time_stage(
         lambda: len(
-            bf_session.q.traceroute(
-                startLocation="dc-leaf-001",
+            bf_session.q.testFilters(
                 headers=header_constraints_cls(
-                    srcIps="172.20.1.10",
-                    dstIps="172.30.1.10",
+                    srcIps="10.252.0.1",
+                    dstIps="172.24.240.10",
                     ipProtocols=["TCP"],
                     srcPorts="50000",
                     dstPorts="443",
@@ -494,15 +588,71 @@ def run_batfish(
             .frame(),
         ),
     )
-    stages["reachability"], counts["reachability_rows"] = _time_stage(
+
+    t_tr0 = time.perf_counter()
+    tr_df = (
+        bf_session.q.traceroute(
+            startLocation="edge-001",
+            headers=header_constraints_cls(
+                srcIps="10.252.0.1",
+                dstIps="172.24.240.10",
+                ipProtocols=["TCP"],
+                srcPorts="50000",
+                dstPorts="443",
+            ),
+        )
+        .answer()
+        .frame()
+    )
+    stages["traceroute"] = round(time.perf_counter() - t_tr0, 4)
+    counts["traceroute_rows"] = len(tr_df)
+    if len(tr_df) > 0 and len(tr_df["Traces"].iloc[0]) > 0:
+        first_trace = tr_df["Traces"].iloc[0][0]
+        counts["traceroute_disp"] = str(first_trace.disposition)
+        counts["traceroute_hops"] = len(first_trace.hops)
+
+    stages["bidirectionalTraceroute"], counts["bidir_traceroute_rows"] = _time_stage(
+        lambda: len(
+            bf_session.q.bidirectionalTraceroute(
+                startLocation="edge-001",
+                headers=header_constraints_cls(
+                    srcIps="10.252.0.1",
+                    dstIps="172.24.240.10",
+                    ipProtocols=["TCP"],
+                    srcPorts="50000",
+                    dstPorts="443",
+                ),
+            )
+            .answer()
+            .frame(),
+        ),
+    )
+    stages["reachability_single_src"], counts["reachability_single_rows"] = _time_stage(
         lambda: len(
             bf_session.q.reachability(
-                pathConstraints={"startLocation": "dc-leaf-001"},
+                pathConstraints={"startLocation": "edge-001"},
                 headers=header_constraints_cls(
-                    dstIps="172.30.1.0/24",
+                    srcIps="10.252.0.0/16",
+                    dstIps="172.24.240.0/24",
                     ipProtocols=["TCP"],
                     dstPorts="443",
                 ),
+                actions="SUCCESS",
+            )
+            .answer()
+            .frame(),
+        ),
+    )
+    stages["reachability_all_sources"], counts["reachability_all_rows"] = _time_stage(
+        lambda: len(
+            bf_session.q.reachability(
+                headers=header_constraints_cls(
+                    srcIps="10.0.0.0/8",
+                    dstIps="172.24.240.0/24",
+                    ipProtocols=["TCP"],
+                    dstPorts="443",
+                ),
+                actions="SUCCESS",
             )
             .answer()
             .frame(),
@@ -511,6 +661,30 @@ def run_batfish(
     stages["detectLoops"], counts["loops"] = _time_stage(
         lambda: len(bf_session.q.detectLoops().answer().frame()),
     )
+
+    cand_dir = snapshot_dir.with_name(f"{snapshot_dir.name}_candidate")
+    if cand_dir.exists():
+        t_diff0 = time.perf_counter()
+        bf_session.init_snapshot(
+            str(cand_dir),
+            name="diverse500_candidate",
+            overwrite=True,
+        )
+        diff_df = (
+            bf_session.q.differentialReachability(
+                pathConstraints={"startLocation": "edge-001"},
+                headers=header_constraints_cls(
+                    srcIps="10.252.0.0/16",
+                    dstIps="172.24.240.0/24",
+                    ipProtocols=["TCP"],
+                    dstPorts="443",
+                ),
+            )
+            .answer(snapshot="diverse500_candidate", reference_snapshot="diverse500")
+            .frame()
+        )
+        stages["differentialReachability"] = round(time.perf_counter() - t_diff0, 4)
+        counts["diff_reachability_rows"] = len(diff_df)
 
     return {
         "engine": "batfish_jvm",

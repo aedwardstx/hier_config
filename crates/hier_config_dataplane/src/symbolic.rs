@@ -56,12 +56,14 @@ impl SummaryTracker {
 }
 
 struct VrfSummary {
+    domain: BddId,
     result: ReachabilityResult,
     max_rel_depth: usize,
     touched_vrfs: FxHashMap<VrfKey, BddId>,
 }
 
 struct SymbolicCaches {
+    query_constraint: BddId,
     ipv4_only: BddId,
     ipv6_only: BddId,
     acls: FxHashMap<AclCacheKey, CompiledAcl>,
@@ -79,8 +81,9 @@ struct SymbolicCaches {
 }
 
 impl SymbolicCaches {
-    fn new(arena: &mut BddArena) -> Result<Self, BddLimitError> {
+    fn new(arena: &mut BddArena, query_constraint: BddId) -> Result<Self, BddLimitError> {
         Ok(Self {
+            query_constraint,
             ipv4_only: HeaderSpace::encode_ipv4_only(arena)?,
             ipv6_only: HeaderSpace::encode_ipv6_only(arena)?,
             acls: FxHashMap::default(),
@@ -348,7 +351,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         if header_constraint.is_false() {
             return Ok(ReachabilityResult::default());
         }
-        let mut caches = SymbolicCaches::new(arena)?;
+        let mut caches = SymbolicCaches::new(arena, header_constraint)?;
         self.reachability_with_caches(arena, start, header_constraint, &mut caches)
     }
 
@@ -369,7 +372,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         if header_constraint.is_false() {
             return Ok(vec![ReachabilityResult::default(); starts.len()]);
         }
-        let mut caches = SymbolicCaches::new(arena)?;
+        let mut caches = SymbolicCaches::new(arena, header_constraint)?;
         let mut out = Vec::with_capacity(starts.len());
         for start in starts {
             out.push(self.reachability_with_caches(
@@ -399,7 +402,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         if header_constraint.is_false() {
             return Ok(vec![BddId::FALSE; starts.len()]);
         }
-        let mut caches = SymbolicCaches::new(arena)?;
+        let mut caches = SymbolicCaches::new(arena, header_constraint)?;
         caches.only_loops = true;
         let mut out = Vec::with_capacity(starts.len());
         for start in starts {
@@ -798,12 +801,18 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     local_visited.insert((node.to_string(), vrf.to_string(), None));
                     let mut summary_result = ReachabilityResult::with_only_loops(caches.only_loops);
 
+                    let summary_domain = if caches.query_constraint == BddId::TRUE {
+                        BddId::TRUE
+                    } else {
+                        arena.or(caches.query_constraint, fib_flows)?
+                    };
+
                     let build_res = self.route_vrf_fib_stage_inner(
                         arena,
                         node,
                         vrf,
                         None,
-                        BddId::TRUE,
+                        summary_domain,
                         0,
                         &mut local_visited,
                         caches,
@@ -819,6 +828,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                             caches.unmemoizable_vrf.insert(vrf_key);
                         } else {
                             let summary = Arc::new(VrfSummary {
+                                domain: summary_domain,
                                 result: summary_result,
                                 max_rel_depth: tracker.max_rel_depth,
                                 touched_vrfs: tracker.touched_vrfs,
@@ -870,6 +880,9 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         max_hops: usize,
     ) -> Result<bool, BddLimitError> {
         if depth + summary.max_rel_depth >= max_hops {
+            return Ok(false);
+        }
+        if summary.domain != BddId::TRUE && !arena.diff(flows, summary.domain)?.is_false() {
             return Ok(false);
         }
         for (anc_node, anc_vrf, _) in visited {
