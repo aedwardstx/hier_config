@@ -1,4 +1,4 @@
-"""Vendor-neutral configuration facade backed by `hier_config_ir`."""
+"""Vendor-neutral configuration facade backed by ``hier_config_ir``."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Multi-device network topology snapshot facade backed by `hier_config_topology`."""
+"""Multi-device network topology snapshot facade backed by ``hier_config_topology``."""
 
 from __future__ import annotations
 

@@ -9,10 +9,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use hier_config_ir::{DEFAULT_VRF, IpAccessList, Ipv6AccessList, NatDirection};
 use hier_config_topology::{Layer3Edge, NodeInterface};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Dataplane;
 use crate::acl::{CompiledAcl, compile_acl_to_bdds, compile_ipv6_acl_to_bdds};
@@ -31,8 +32,34 @@ use crate::nfv_sdwan::apply_symbolic_inline_nfv_chain;
 use crate::traceroute::{FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation};
 
 type VisitKey = (String, String, Option<String>);
+type VrfKey = (String, String);
 type AclCacheKey = (String, String, bool, bool);
 type ZoneCacheKey = (String, String, String);
+type FibPartition = Arc<(Vec<(FibAction, BddId)>, BddId)>;
+
+struct SummaryTracker {
+    max_rel_depth: usize,
+    hit_depth_cap: bool,
+    nat_depth: usize,
+    touched_vrfs: FxHashMap<VrfKey, BddId>,
+}
+
+impl SummaryTracker {
+    fn new() -> Self {
+        Self {
+            max_rel_depth: 0,
+            hit_depth_cap: false,
+            nat_depth: 0,
+            touched_vrfs: FxHashMap::default(),
+        }
+    }
+}
+
+struct VrfSummary {
+    result: ReachabilityResult,
+    max_rel_depth: usize,
+    touched_vrfs: FxHashMap<VrfKey, BddId>,
+}
 
 struct SymbolicCaches {
     ipv4_only: BddId,
@@ -41,6 +68,14 @@ struct SymbolicCaches {
     zones: FxHashMap<ZoneCacheKey, CompiledZonePolicy>,
     dst_v4_prefixes: FxHashMap<HsIpv4Prefix, BddId>,
     dst_v6_prefixes: FxHashMap<HsIpv6Prefix, BddId>,
+    fib_v4: FxHashMap<VrfKey, FibPartition>,
+    fib_v6: FxHashMap<VrfKey, FibPartition>,
+    vrf_summaries: FxHashMap<VrfKey, Arc<VrfSummary>>,
+    vrf_visits: FxHashMap<VrfKey, usize>,
+    building_vrf: FxHashSet<VrfKey>,
+    unmemoizable_vrf: FxHashSet<VrfKey>,
+    tracker: Option<SummaryTracker>,
+    only_loops: bool,
 }
 
 impl SymbolicCaches {
@@ -52,7 +87,53 @@ impl SymbolicCaches {
             zones: FxHashMap::default(),
             dst_v4_prefixes: FxHashMap::default(),
             dst_v6_prefixes: FxHashMap::default(),
+            fib_v4: FxHashMap::default(),
+            fib_v6: FxHashMap::default(),
+            vrf_summaries: FxHashMap::default(),
+            vrf_visits: FxHashMap::default(),
+            building_vrf: FxHashSet::default(),
+            unmemoizable_vrf: FxHashSet::default(),
+            tracker: None,
+            only_loops: false,
         })
+    }
+
+    const fn enter_nat(&mut self) {
+        if let Some(t) = self.tracker.as_mut() {
+            t.nat_depth += 1;
+        }
+    }
+
+    const fn exit_nat(&mut self) {
+        if let Some(t) = self.tracker.as_mut() {
+            t.nat_depth = t.nat_depth.saturating_sub(1);
+        }
+    }
+
+    fn record_hop(
+        &mut self,
+        arena: &mut BddArena,
+        node: &str,
+        vrf: &str,
+        depth: usize,
+        max_hops: usize,
+        flows: BddId,
+    ) -> Result<(), BddLimitError> {
+        let Some(t) = self.tracker.as_mut() else {
+            return Ok(());
+        };
+        t.max_rel_depth = t.max_rel_depth.max(depth);
+        if depth >= max_hops {
+            t.hit_depth_cap = true;
+        }
+        let add_bdd = if t.nat_depth == 0 { flows } else { BddId::TRUE };
+        let key = (node.to_string(), vrf.to_string());
+        let prev = t.touched_vrfs.get(&key).copied().unwrap_or(BddId::FALSE);
+        if prev != BddId::TRUE {
+            let merged = arena.or(prev, add_bdd)?;
+            t.touched_vrfs.insert(key, merged);
+        }
+        Ok(())
     }
 
     fn dst_v4_prefix(
@@ -100,12 +181,27 @@ impl SymbolicCaches {
 }
 
 /// Symbolic reachability result partitioning the queried header space by [`FlowDisposition`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ReachabilityResult {
     disposition_bdds: BTreeMap<FlowDisposition, BddId>,
+    only_loops: bool,
 }
 
+impl PartialEq for ReachabilityResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.disposition_bdds == other.disposition_bdds
+    }
+}
+
+impl Eq for ReachabilityResult {}
+
 impl ReachabilityResult {
+    const fn with_only_loops(only_loops: bool) -> Self {
+        Self {
+            disposition_bdds: BTreeMap::new(),
+            only_loops,
+        }
+    }
     /// Returns the BDD of flows that have at least one path ending in `disposition`.
     pub fn bdd_for(&self, disposition: FlowDisposition) -> BddId {
         self.disposition_bdds
@@ -158,7 +254,7 @@ impl ReachabilityResult {
         disposition: FlowDisposition,
         flows: BddId,
     ) -> Result<(), BddLimitError> {
-        if flows.is_false() {
+        if flows.is_false() || (self.only_loops && disposition != FlowDisposition::Loop) {
             return Ok(());
         }
         let prev = self.bdd_for(disposition);
@@ -286,6 +382,34 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         Ok(out)
     }
 
+    /// Computes the [`FlowDisposition::Loop`] header-space BDD for each start in `starts`,
+    /// eliding non-loop disposition unions/NAT preimages and memoizing loop-free VRF subtrees.
+    ///
+    /// # Errors
+    /// Returns [`BddLimitError`] if BDD allocation exceeds `arena.max_nodes()`.
+    pub fn loop_flows_many(
+        &self,
+        arena: &mut BddArena,
+        starts: &[StartLocation],
+        header_constraint: BddId,
+    ) -> Result<Vec<BddId>, BddLimitError> {
+        if starts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if header_constraint.is_false() {
+            return Ok(vec![BddId::FALSE; starts.len()]);
+        }
+        let mut caches = SymbolicCaches::new(arena)?;
+        caches.only_loops = true;
+        let mut out = Vec::with_capacity(starts.len());
+        for start in starts {
+            let res =
+                self.reachability_with_caches(arena, start, header_constraint, &mut caches)?;
+            out.push(res.bdd_for(FlowDisposition::Loop));
+        }
+        Ok(out)
+    }
+
     fn reachability_with_caches(
         &self,
         arena: &mut BddArena,
@@ -293,7 +417,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         header_constraint: BddId,
         caches: &mut SymbolicCaches,
     ) -> Result<ReachabilityResult, BddLimitError> {
-        let mut result = ReachabilityResult::default();
+        let mut result = ReachabilityResult::with_only_loops(caches.only_loops);
         if header_constraint.is_false() {
             return Ok(result);
         }
@@ -424,6 +548,8 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return Ok(());
         }
 
+        caches.record_hop(arena, node, vrf, depth, self.max_hops, flows)?;
+
         let key: VisitKey = (
             node.to_string(),
             vrf.to_string(),
@@ -458,8 +584,9 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 after_ingress,
             )?;
             for m in dnat_matches {
-                let mut sub_result = ReachabilityResult::default();
-                self.route_after_dnat(
+                let mut sub_result = ReachabilityResult::with_only_loops(result.only_loops);
+                caches.enter_nat();
+                let step_res = self.route_after_dnat(
                     arena,
                     node,
                     vrf,
@@ -470,7 +597,9 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     visited,
                     caches,
                     &mut sub_result,
-                )?;
+                );
+                caches.exit_nat();
+                step_res?;
                 pullback_nat_result(arena, &m, &sub_result, result)?;
             }
             return self.route_after_dnat(
@@ -593,6 +722,214 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return Ok(());
         }
 
+        let step_res = self.route_vrf_fib_stage(
+            arena,
+            node,
+            vrf,
+            ingress_iface,
+            fib_flows,
+            depth,
+            visited,
+            caches,
+            result,
+        );
+        visited.remove(key);
+        step_res
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn route_vrf_fib_stage(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        vrf: &str,
+        ingress_iface: Option<&str>,
+        fib_flows: BddId,
+        depth: usize,
+        visited: &mut BTreeSet<VisitKey>,
+        caches: &mut SymbolicCaches,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        let memo_eligible = self.dataplane.snapshot().device(node).is_none_or(|d| {
+            d.model.security_zones.is_empty()
+                && d.model.zone_policies.is_empty()
+                && d.model.nat_rules.is_empty()
+                && d.model.virtual_servers.is_empty()
+        });
+
+        if memo_eligible {
+            let vrf_key = (node.to_string(), vrf.to_string());
+            if let Some(summary) = caches.vrf_summaries.get(&vrf_key).cloned()
+                && Self::can_apply_vrf_summary(
+                    arena,
+                    &summary,
+                    depth,
+                    visited,
+                    fib_flows,
+                    self.max_hops,
+                )?
+            {
+                return Self::apply_vrf_summary(
+                    arena,
+                    &summary,
+                    depth,
+                    self.max_hops,
+                    fib_flows,
+                    caches,
+                    result,
+                );
+            }
+
+            if depth >= 1 {
+                let visits = {
+                    let entry = caches.vrf_visits.entry(vrf_key.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+
+                if visits >= 2
+                    && caches.building_vrf.is_empty()
+                    && !caches.unmemoizable_vrf.contains(&vrf_key)
+                {
+                    caches.building_vrf.insert(vrf_key.clone());
+                    let outer_tracker = caches.tracker.take();
+                    caches.tracker = Some(SummaryTracker::new());
+                    let mut local_visited = BTreeSet::new();
+                    local_visited.insert((node.to_string(), vrf.to_string(), None));
+                    let mut summary_result = ReachabilityResult::with_only_loops(caches.only_loops);
+
+                    let build_res = self.route_vrf_fib_stage_inner(
+                        arena,
+                        node,
+                        vrf,
+                        None,
+                        BddId::TRUE,
+                        0,
+                        &mut local_visited,
+                        caches,
+                        &mut summary_result,
+                    );
+                    let finished_tracker = caches.tracker.take();
+                    caches.tracker = outer_tracker;
+                    caches.building_vrf.remove(&vrf_key);
+                    build_res?;
+
+                    if let Some(tracker) = finished_tracker {
+                        if tracker.hit_depth_cap {
+                            caches.unmemoizable_vrf.insert(vrf_key);
+                        } else {
+                            let summary = Arc::new(VrfSummary {
+                                result: summary_result,
+                                max_rel_depth: tracker.max_rel_depth,
+                                touched_vrfs: tracker.touched_vrfs,
+                            });
+                            caches.vrf_summaries.insert(vrf_key, Arc::clone(&summary));
+                            if Self::can_apply_vrf_summary(
+                                arena,
+                                &summary,
+                                depth,
+                                visited,
+                                fib_flows,
+                                self.max_hops,
+                            )? {
+                                return Self::apply_vrf_summary(
+                                    arena,
+                                    &summary,
+                                    depth,
+                                    self.max_hops,
+                                    fib_flows,
+                                    caches,
+                                    result,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.route_vrf_fib_stage_inner(
+            arena,
+            node,
+            vrf,
+            ingress_iface,
+            fib_flows,
+            depth,
+            visited,
+            caches,
+            result,
+        )
+    }
+
+    fn can_apply_vrf_summary(
+        arena: &mut BddArena,
+        summary: &VrfSummary,
+        depth: usize,
+        visited: &BTreeSet<VisitKey>,
+        flows: BddId,
+        max_hops: usize,
+    ) -> Result<bool, BddLimitError> {
+        if depth + summary.max_rel_depth >= max_hops {
+            return Ok(false);
+        }
+        for (anc_node, anc_vrf, _) in visited {
+            let key = (anc_node.clone(), anc_vrf.clone());
+            if let Some(&anc_bdd) = summary.touched_vrfs.get(&key)
+                && !arena.and(flows, anc_bdd)?.is_false()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn apply_vrf_summary(
+        arena: &mut BddArena,
+        summary: &VrfSummary,
+        depth: usize,
+        max_hops: usize,
+        flows: BddId,
+        caches: &mut SymbolicCaches,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        if let Some(t) = caches.tracker.as_mut() {
+            let sub_max = depth + summary.max_rel_depth;
+            t.max_rel_depth = t.max_rel_depth.max(sub_max);
+            if sub_max >= max_hops {
+                t.hit_depth_cap = true;
+            }
+            for (tk, &tbdd) in &summary.touched_vrfs {
+                let hit = arena.and(flows, tbdd)?;
+                if !hit.is_false() {
+                    let add_bdd = if t.nat_depth == 0 { hit } else { BddId::TRUE };
+                    let prev = t.touched_vrfs.get(tk).copied().unwrap_or(BddId::FALSE);
+                    if prev != BddId::TRUE {
+                        let merged = arena.or(prev, add_bdd)?;
+                        t.touched_vrfs.insert(tk.clone(), merged);
+                    }
+                }
+            }
+        }
+        for (&disp, &disp_bdd) in summary.result.dispositions() {
+            let hit = arena.and(flows, disp_bdd)?;
+            result.record(arena, disp, hit)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_vrf_fib_stage_inner(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        vrf: &str,
+        ingress_iface: Option<&str>,
+        fib_flows: BddId,
+        depth: usize,
+        visited: &mut BTreeSet<VisitKey>,
+        caches: &mut SymbolicCaches,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
         let after_lb = if self
             .dataplane
             .snapshot()
@@ -614,14 +951,11 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             fib_flows
         };
         if after_lb.is_false() {
-            visited.remove(key);
             return Ok(());
         }
 
         let Some(fib) = self.dataplane.vrf_fib(node, vrf) else {
-            result.record(arena, FlowDisposition::NoRoute, after_lb)?;
-            visited.remove(key);
-            return Ok(());
+            return result.record(arena, FlowDisposition::NoRoute, after_lb);
         };
 
         let v4_flows = arena.and(after_lb, caches.ipv4_only)?;
@@ -656,7 +990,6 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             )?;
         }
 
-        visited.remove(key);
         Ok(())
     }
 
@@ -681,8 +1014,9 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 result.record(arena, FlowDisposition::NoRoute, branch.matched)?;
                 continue;
             };
-            let mut sub_result = ReachabilityResult::default();
-            self.execute_symbolic_action(
+            let mut sub_result = ReachabilityResult::with_only_loops(result.only_loops);
+            caches.enter_nat();
+            let step_res = self.execute_symbolic_action(
                 arena,
                 node,
                 vrf,
@@ -694,7 +1028,9 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 visited,
                 caches,
                 &mut sub_result,
-            )?;
+            );
+            caches.exit_nat();
+            step_res?;
             for (&disp, &post_bdd) in sub_result.dispositions() {
                 let pre_bdd = symbolic_lb_pullback(arena, branch, post_bdd)?;
                 result.record(arena, disp, pre_bdd)?;
@@ -711,34 +1047,28 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         vrf: &str,
         ingress_iface: Option<&str>,
         fib: &crate::fib::VrfFib,
-        mut remaining: BddId,
+        remaining: BddId,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
         caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
-        let mut by_action: BTreeMap<&FibAction, BddId> = BTreeMap::new();
-        for (prefix, actions) in fib.ipv4_sorted_entries() {
-            if remaining.is_false() {
-                break;
-            }
-            let Ok(hs_prefix) = HsIpv4Prefix::new(prefix.addr(), prefix.prefix_len()) else {
+        let key = (node.to_string(), vrf.to_string());
+        let partition = if let Some(cached) = caches.fib_v4.get(&key) {
+            Arc::clone(cached)
+        } else {
+            let built = Arc::new(fib.compile_ipv4_bdd_partition(arena)?);
+            caches.fib_v4.insert(key, Arc::clone(&built));
+            built
+        };
+
+        let no_route = arena.and(remaining, partition.1)?;
+        result.record(arena, FlowDisposition::NoRoute, no_route)?;
+        for (action, action_bdd) in &partition.0 {
+            let grouped_flows = arena.and(remaining, *action_bdd)?;
+            if grouped_flows.is_false() {
                 continue;
-            };
-            let prefix_bdd = caches.dst_v4_prefix(arena, hs_prefix)?;
-            let matched = arena.and(remaining, prefix_bdd)?;
-            if matched.is_false() {
-                continue;
             }
-            remaining = arena.diff(remaining, prefix_bdd)?;
-            for action in actions {
-                let prev = by_action.get(action).copied().unwrap_or(BddId::FALSE);
-                let combined = arena.or(prev, matched)?;
-                by_action.insert(action, combined);
-            }
-        }
-        result.record(arena, FlowDisposition::NoRoute, remaining)?;
-        for (action, grouped_flows) in by_action {
             self.execute_symbolic_action(
                 arena,
                 node,
@@ -764,34 +1094,28 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         vrf: &str,
         ingress_iface: Option<&str>,
         fib: &crate::fib::VrfFib,
-        mut remaining: BddId,
+        remaining: BddId,
         depth: usize,
         visited: &mut BTreeSet<VisitKey>,
         caches: &mut SymbolicCaches,
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
-        let mut by_action: BTreeMap<&FibAction, BddId> = BTreeMap::new();
-        for (prefix, actions) in fib.ipv6_sorted_entries() {
-            if remaining.is_false() {
-                break;
-            }
-            let Ok(hs_prefix) = HsIpv6Prefix::new(prefix.addr(), prefix.prefix_len()) else {
+        let key = (node.to_string(), vrf.to_string());
+        let partition = if let Some(cached) = caches.fib_v6.get(&key) {
+            Arc::clone(cached)
+        } else {
+            let built = Arc::new(fib.compile_ipv6_bdd_partition(arena)?);
+            caches.fib_v6.insert(key, Arc::clone(&built));
+            built
+        };
+
+        let no_route = arena.and(remaining, partition.1)?;
+        result.record(arena, FlowDisposition::NoRoute, no_route)?;
+        for (action, action_bdd) in &partition.0 {
+            let grouped_flows = arena.and(remaining, *action_bdd)?;
+            if grouped_flows.is_false() {
                 continue;
-            };
-            let prefix_bdd = caches.dst_v6_prefix(arena, hs_prefix)?;
-            let matched = arena.and(remaining, prefix_bdd)?;
-            if matched.is_false() {
-                continue;
             }
-            remaining = arena.diff(remaining, prefix_bdd)?;
-            for action in actions {
-                let prev = by_action.get(action).copied().unwrap_or(BddId::FALSE);
-                let combined = arena.or(prev, matched)?;
-                by_action.insert(action, combined);
-            }
-        }
-        result.record(arena, FlowDisposition::NoRoute, remaining)?;
-        for (action, grouped_flows) in by_action {
             self.execute_symbolic_action(
                 arena,
                 node,
@@ -905,8 +1229,9 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 flows,
             )?;
             for m in snat_matches {
-                let mut sub_result = ReachabilityResult::default();
-                self.symbolic_deliver_to_subnet_inner(
+                let mut sub_result = ReachabilityResult::with_only_loops(result.only_loops);
+                caches.enter_nat();
+                let step_res = self.symbolic_deliver_to_subnet_inner(
                     arena,
                     node,
                     iface,
@@ -916,7 +1241,9 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     visited,
                     caches,
                     &mut sub_result,
-                )?;
+                );
+                caches.exit_nat();
+                step_res?;
                 pullback_nat_result(arena, &m, &sub_result, result)?;
             }
             return self.symbolic_deliver_to_subnet_inner(
@@ -1016,8 +1343,9 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 flows,
             )?;
             for m in snat_matches {
-                let mut sub_result = ReachabilityResult::default();
-                self.symbolic_forward_inner(
+                let mut sub_result = ReachabilityResult::with_only_loops(result.only_loops);
+                caches.enter_nat();
+                let step_res = self.symbolic_forward_inner(
                     arena,
                     node,
                     egress_iface,
@@ -1028,7 +1356,9 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     visited,
                     caches,
                     &mut sub_result,
-                )?;
+                );
+                caches.exit_nat();
+                step_res?;
                 pullback_nat_result(arena, &m, &sub_result, result)?;
             }
             return self.symbolic_forward_inner(

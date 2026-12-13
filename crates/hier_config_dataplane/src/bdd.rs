@@ -545,6 +545,19 @@ impl BddArena {
         }
     }
 
+    /// Constructs or looks up the canonical ROBDD node `(var, low, high)` when `var`
+    /// is strictly above all variables in `low` and `high`.
+    pub(crate) fn mk_above(
+        &mut self,
+        var: BddVar,
+        low: BddId,
+        high: BddId,
+    ) -> Result<BddId, BddLimitError> {
+        debug_assert!(self.node_var(low).is_none_or(|tv| var < tv));
+        debug_assert!(self.node_var(high).is_none_or(|tv| var < tv));
+        self.mk(var, low, high)
+    }
+
     fn mk(&mut self, var: BddVar, low: BddId, high: BddId) -> Result<BddId, BddLimitError> {
         if low == high {
             return Ok(low);

@@ -1,14 +1,16 @@
 """Each marked misuse must produce the matching diagnostic on that exact line."""
 
 from hier_config import (
-    Flow,
     HConfig,
     HConfigChild,
+    Platform,
+    WorkflowRemediation,
+)
+from hier_config.experimental import (
+    Flow,
     NetworkAuditSuite,
     NetworkSnapshot,
     NeutralConfig,
-    Platform,
-    WorkflowRemediation,
     assert_all_flows_accepted,
 )
 from hier_config.platforms.models import Vlan

@@ -18,7 +18,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
-from hier_config import HConfig, NetworkSnapshot, NeutralConfig, Platform
+from hier_config import HConfig, Platform
+from hier_config.experimental import NetworkSnapshot, NeutralConfig
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -42,6 +43,7 @@ _PLATFORM_MARKERS: tuple[tuple[Platform, tuple[str, ...]], ...] = (
 )
 
 
+# pylint: disable=too-few-public-methods,invalid-name
 class _BatfishFrame(Protocol):
     def iterrows(self) -> Iterator[tuple[object, Mapping[str, object]]]: ...
 
@@ -75,6 +77,9 @@ class _BatfishSession(Protocol):
 
 class _BatfishSessionFactory(Protocol):
     def __call__(self, *, host: str) -> _BatfishSession: ...
+
+
+# pylint: enable=too-few-public-methods,invalid-name
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,9 +349,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             reports.append(_compare_with_live_batfish(snap_dir, args.bf_host))
 
     if args.format == "json":
-        sys.stdout.write(json.dumps([asdict(r) for r in reports], indent=2) + "\n")
+        sys.stdout.write(f"{json.dumps([asdict(r) for r in reports], indent=2)}\n")
     else:
-        sys.stdout.write(format_markdown_report(reports) + "\n")
+        sys.stdout.write(f"{format_markdown_report(reports)}\n")
 
     if args.strict and any(not r.all_matched for r in reports):
         return 1

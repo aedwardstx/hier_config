@@ -6,27 +6,29 @@ import json
 
 import pytest
 
-import hier_config
-from hier_config import (
+from hier_config import HConfig, Platform, WorkflowRemediation
+from hier_config import experimental as hier_experimental
+from hier_config.experimental import (
     AnswerTable,
     AssertionResult,
     Flow,
-    HConfig,
     NetworkSnapshot,
     NeutralConfig,
-    Platform,
     Trace,
-    WorkflowRemediation,
     assert_all_flows_accepted,
     assert_no_flows_accepted,
     assert_no_shadowed_filter_lines,
     assert_zero_undefined_references,
 )
-from hier_config.questions import AnswerTable as QuestionsAnswerTable
-from hier_config.questions import AssertionResult as QuestionsAssertionResult
-from hier_config.questions import Flow as QuestionsFlow
-from hier_config.questions import Trace as QuestionsTrace
-from hier_config.topology import NetworkSnapshot as TopologyNetworkSnapshot
+from hier_config.experimental.questions import AnswerTable as QuestionsAnswerTable
+from hier_config.experimental.questions import (
+    AssertionResult as QuestionsAssertionResult,
+)
+from hier_config.experimental.questions import Flow as QuestionsFlow
+from hier_config.experimental.questions import Trace as QuestionsTrace
+from hier_config.experimental.topology import (
+    NetworkSnapshot as TopologyNetworkSnapshot,
+)
 
 
 def _two_router_snapshot() -> NetworkSnapshot:
@@ -66,11 +68,11 @@ def _two_router_snapshot() -> NetworkSnapshot:
 
 def test_topology_and_questions_exports_share_native_identity() -> None:
     """Public re-exports resolve to the exact native extension classes."""
-    assert hier_config.NetworkSnapshot is TopologyNetworkSnapshot
-    assert hier_config.Flow is QuestionsFlow
-    assert hier_config.Trace is QuestionsTrace
-    assert hier_config.AnswerTable is QuestionsAnswerTable
-    assert hier_config.AssertionResult is QuestionsAssertionResult
+    assert hier_experimental.NetworkSnapshot is TopologyNetworkSnapshot
+    assert hier_experimental.Flow is QuestionsFlow
+    assert hier_experimental.Trace is QuestionsTrace
+    assert hier_experimental.AnswerTable is QuestionsAnswerTable
+    assert hier_experimental.AssertionResult is QuestionsAssertionResult
 
 
 def test_snapshot_topology_edges_and_hosts() -> None:

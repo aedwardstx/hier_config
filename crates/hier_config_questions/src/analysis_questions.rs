@@ -346,10 +346,9 @@ impl DetectLoopsQuestion {
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
     pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
+        const LOOP_BATCH_SIZE: usize = 64;
         let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
-        let mut arena =
-            BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
-        let header_bdd = self.headers.encode(&mut arena)?;
+        let max_bdd_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
         let starts = if self.start_locations.is_empty() {
             all_snapshot_start_locations(dataplane.snapshot())
         } else {
@@ -358,23 +357,27 @@ impl DetectLoopsQuestion {
 
         let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
         let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
-        let results = sym_engine.reachability_many(&mut arena, &starts, header_bdd)?;
 
         let mut rows = Vec::new();
-        for (start, result) in starts.iter().zip(results.iter()) {
-            let loop_bdd = result.bdd_for(FlowDisposition::Loop);
-            if let Some(witness) = HeaderSpace::sat_flow(&arena, loop_bdd) {
-                let loop_traces: Vec<Trace> = trace_engine
-                    .trace(start, witness)
-                    .into_iter()
-                    .filter(|t| t.disposition == FlowDisposition::Loop)
-                    .collect();
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("Flow", flow_to_value(witness))
-                        .with_value("Traces", traces_to_value(&loop_traces))
-                        .with_value("TraceCount", loop_traces.len()),
-                );
+        for chunk in starts.chunks(LOOP_BATCH_SIZE) {
+            let mut arena = BddArena::with_max_nodes(max_bdd_nodes);
+            let header_bdd = self.headers.encode(&mut arena)?;
+            let loop_bdds = sym_engine.loop_flows_many(&mut arena, chunk, header_bdd)?;
+
+            for (start, &loop_bdd) in chunk.iter().zip(loop_bdds.iter()) {
+                if let Some(witness) = HeaderSpace::sat_flow(&arena, loop_bdd) {
+                    let loop_traces: Vec<Trace> = trace_engine
+                        .trace(start, witness)
+                        .into_iter()
+                        .filter(|t| t.disposition == FlowDisposition::Loop)
+                        .collect();
+                    rows.push(
+                        AnswerRow::new()
+                            .with_value("Flow", flow_to_value(witness))
+                            .with_value("Traces", traces_to_value(&loop_traces))
+                            .with_value("TraceCount", loop_traces.len()),
+                    );
+                }
             }
         }
 

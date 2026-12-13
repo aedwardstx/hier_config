@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import pytest
 
-from hier_config import AnswerTable, HConfig, NetworkSnapshot, Platform
+from hier_config import HConfig, Platform
+from hier_config.experimental import AnswerTable, NetworkSnapshot
 
 
 def test_eigrp_edges_and_rip_routes_ffi() -> None:

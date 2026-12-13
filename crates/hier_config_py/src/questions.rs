@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::sync::RwLock;
 
 use hier_config_dataplane::{
-    Dataplane, Flow, FlowDisposition, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
+    Flow, FlowDisposition, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
     Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange, RouteProtocol, TcpFlags, Trace,
 };
 use hier_config_ir::{IpPrefix as IrIpPrefix, IsisLevel};
@@ -1243,10 +1243,8 @@ impl PyNetworkAuditSuite {
     ) -> PyResult<PyAuditReport> {
         let suite = self.suite_clone()?;
         let snap = snapshot.snapshot_clone()?;
-        let report = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snap);
-            suite.evaluate(&snap, &dp)
-        });
+        let dp = snapshot.dataplane(py)?;
+        let report = py.detach(move || suite.evaluate(&snap, &dp));
         Ok(PyAuditReport::from_report(report))
     }
 
@@ -1262,13 +1260,9 @@ impl PyNetworkAuditSuite {
         candidate_snapshot: &PyNetworkSnapshot,
     ) -> PyResult<PyAuditReport> {
         let suite = self.suite_clone()?;
-        let ref_snap = reference_snapshot.snapshot_clone()?;
-        let cand_snap = candidate_snapshot.snapshot_clone()?;
-        let report = py.detach(move || {
-            let ref_dp = Dataplane::from_snapshot(&ref_snap);
-            let cand_dp = Dataplane::from_snapshot(&cand_snap);
-            suite.evaluate_differential(&ref_dp, &cand_dp)
-        });
+        let ref_dp = reference_snapshot.dataplane(py)?;
+        let cand_dp = candidate_snapshot.dataplane(py)?;
+        let report = py.detach(move || suite.evaluate_differential(&ref_dp, &cand_dp));
         Ok(PyAuditReport::from_report(report))
     }
 

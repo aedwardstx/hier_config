@@ -11,8 +11,11 @@ use hier_config_ir::{
     DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, SwitchportMode,
 };
 use hier_config_topology::HostEndpoint;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::bdd::{BddArena, BddId, BddLimitError};
+use crate::header_space::{HeaderSpace, VAR_IP_VERSION};
 use crate::rib::{ResolvedNextHop, VrfRib};
 
 /// Forwarding action produced by an LPM FIB lookup.
@@ -210,12 +213,18 @@ impl VrfFib {
         }
     }
 
-    pub(crate) fn ipv4_sorted_entries(&self) -> &[(Ipv4Prefix, Vec<FibAction>)] {
-        &self.v4_sorted
+    pub(crate) fn compile_ipv4_bdd_partition(
+        &self,
+        arena: &mut BddArena,
+    ) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError> {
+        compile_trie_bdd_partition(&self.v4, false, arena)
     }
 
-    pub(crate) fn ipv6_sorted_entries(&self) -> &[(Ipv6Prefix, Vec<FibAction>)] {
-        &self.v6_sorted
+    pub(crate) fn compile_ipv6_bdd_partition(
+        &self,
+        arena: &mut BddArena,
+    ) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError> {
+        compile_trie_bdd_partition(&self.v6, true, arena)
     }
 
     /// Returns all IPv4 FIB entries sorted from most-specific (`/32`) to least-specific (`/0`).
@@ -305,4 +314,121 @@ fn resolved_to_fib_action(resolved: ResolvedNextHop) -> FibAction {
         ResolvedNextHop::DropNullRoute => FibAction::DropNullRoute,
         ResolvedNextHop::NextVrf { vrf } => FibAction::NextVrf(vrf),
     }
+}
+
+fn compile_trie_bdd_partition(
+    trie: &PrefixTrie<Vec<FibAction>>,
+    is_v6: bool,
+    arena: &mut BddArena,
+) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError> {
+    let mut action_sets: Vec<&[FibAction]> = Vec::new();
+    let mut intern: FxHashMap<&[FibAction], u32> = FxHashMap::default();
+    for node in &trie.nodes {
+        if let Some(actions) = node.value.as_deref()
+            && !intern.contains_key(actions)
+        {
+            let id = u32::try_from(action_sets.len()).unwrap_or(u32::MAX);
+            action_sets.push(actions);
+            intern.insert(actions, id);
+        }
+    }
+
+    let root_entries = eval_trie_bdd(arena, trie, 0, 0, None, &intern)?;
+    let mut no_route = BddId::FALSE;
+    let mut by_action: BTreeMap<FibAction, BddId> = BTreeMap::new();
+
+    for (opt_id, raw_bdd) in root_entries {
+        let wrapped = arena.conj_var_above(VAR_IP_VERSION, is_v6, raw_bdd)?;
+        if let Some(set_id) = opt_id {
+            for action in action_sets[set_id as usize] {
+                let prev = by_action.get(action).copied().unwrap_or(BddId::FALSE);
+                let combined = arena.or(prev, wrapped)?;
+                by_action.insert(action.clone(), combined);
+            }
+        } else {
+            no_route = wrapped;
+        }
+    }
+
+    Ok((by_action.into_iter().collect(), no_route))
+}
+
+fn eval_trie_bdd(
+    arena: &mut BddArena,
+    trie: &PrefixTrie<Vec<FibAction>>,
+    idx: usize,
+    bit_pos: u8,
+    inherited: Option<u32>,
+    intern: &FxHashMap<&[FibAction], u32>,
+) -> Result<Vec<(Option<u32>, BddId)>, BddLimitError> {
+    let effective = trie.nodes[idx]
+        .value
+        .as_deref()
+        .and_then(|actions| intern.get(actions).copied())
+        .or(inherited);
+    let [c0, c1] = trie.nodes[idx].children;
+    if c0.is_none() && c1.is_none() {
+        return Ok(vec![(effective, BddId::TRUE)]);
+    }
+
+    let left = if let Some(l) = c0 {
+        eval_trie_bdd(arena, trie, l, bit_pos + 1, effective, intern)?
+    } else {
+        vec![(effective, BddId::TRUE)]
+    };
+    let right = if let Some(r) = c1 {
+        eval_trie_bdd(arena, trie, r, bit_pos + 1, effective, intern)?
+    } else {
+        vec![(effective, BddId::TRUE)]
+    };
+
+    let var = HeaderSpace::dst_ip_var(u16::from(bit_pos));
+    let mut merged = Vec::with_capacity(left.len().max(right.len()));
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < left.len() && j < right.len() {
+        let (kl, bl) = left[i];
+        let (kr, br) = right[j];
+        match kl.cmp(&kr) {
+            std::cmp::Ordering::Less => {
+                let bdd = arena.mk_above(var, bl, BddId::FALSE)?;
+                if !bdd.is_false() {
+                    merged.push((kl, bdd));
+                }
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                let bdd = arena.mk_above(var, BddId::FALSE, br)?;
+                if !bdd.is_false() {
+                    merged.push((kr, bdd));
+                }
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let bdd = arena.mk_above(var, bl, br)?;
+                if !bdd.is_false() {
+                    merged.push((kl, bdd));
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < left.len() {
+        let (kl, bl) = left[i];
+        let bdd = arena.mk_above(var, bl, BddId::FALSE)?;
+        if !bdd.is_false() {
+            merged.push((kl, bdd));
+        }
+        i += 1;
+    }
+    while j < right.len() {
+        let (kr, br) = right[j];
+        let bdd = arena.mk_above(var, BddId::FALSE, br)?;
+        if !bdd.is_false() {
+            merged.push((kr, bdd));
+        }
+        j += 1;
+    }
+    Ok(merged)
 }

@@ -29,7 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeAlias, cast
 
-from hier_config import HConfig, NetworkSnapshot, NeutralConfig, Platform
+from hier_config import HConfig, Platform
+from hier_config.experimental import NetworkSnapshot, NeutralConfig
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

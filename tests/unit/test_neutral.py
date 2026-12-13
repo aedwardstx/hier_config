@@ -7,19 +7,13 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
-import hier_config
-from hier_config import (
-    HConfig,
-    HierConfigError,
-    NeutralConfig,
-    Platform,
-    UnmodeledResidualError,
+from hier_config import HConfig, HierConfigError, Platform
+from hier_config import experimental as hier_experimental
+from hier_config.experimental import NeutralConfig, UnmodeledResidualError
+from hier_config.experimental.neutral import NeutralConfig as NeutralFacade
+from hier_config.experimental.neutral import (
+    UnmodeledResidualError as NeutralUnmodeledResidualError,
 )
-from hier_config.exceptions import (
-    UnmodeledResidualError as ExceptionsUnmodeledResidualError,
-)
-from hier_config.neutral import NeutralConfig as NeutralFacade
-from hier_config.neutral import UnmodeledResidualError as NeutralUnmodeledResidualError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -27,12 +21,8 @@ if TYPE_CHECKING:
 
 def test_neutral_exports_share_native_identity() -> None:
     """Public re-exports resolve to the exact native extension classes."""
-    assert hier_config.NeutralConfig is NeutralFacade
-    assert (
-        hier_config.UnmodeledResidualError
-        is NeutralUnmodeledResidualError
-        is ExceptionsUnmodeledResidualError
-    )
+    assert hier_experimental.NeutralConfig is NeutralFacade
+    assert hier_experimental.UnmodeledResidualError is NeutralUnmodeledResidualError
     assert issubclass(UnmodeledResidualError, HierConfigError)
 
 

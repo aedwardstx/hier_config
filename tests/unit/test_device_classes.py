@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import pytest
 
-from hier_config import AnswerTable, HConfig, NetworkSnapshot, NeutralConfig, Platform
+from hier_config import HConfig, Platform
+from hier_config.experimental import AnswerTable, NetworkSnapshot, NeutralConfig
 
 
 def test_stp_topology_ffi() -> None:

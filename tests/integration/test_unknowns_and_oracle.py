@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from hier_config import Flow, HConfig, NetworkSnapshot, NeutralConfig, Platform
+from hier_config import HConfig, Platform
+from hier_config.experimental import Flow, NetworkSnapshot, NeutralConfig
 from scripts.diff_batfish_oracle import (
     SnapshotOracleReport,
     compare_string_sets,

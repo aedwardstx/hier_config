@@ -21,10 +21,11 @@ modules = (
     "hier_config.child",
     "hier_config.children",
     "hier_config.exceptions",
-    "hier_config.neutral",
+    "hier_config.experimental",
+    "hier_config.experimental.neutral",
+    "hier_config.experimental.questions",
+    "hier_config.experimental.topology",
     "hier_config.platforms.view_base",
-    "hier_config.questions",
-    "hier_config.topology",
     "hier_config.workflows",
 )
 for name in modules:
@@ -68,25 +69,27 @@ assert config.children[0] is not None
 assert config.children["hostname wheel-consumer"].text == "hostname wheel-consumer"
 assert len(config.children[:]) == 1
 
-assert hier_config.NeutralConfig is native.NeutralConfig
-assert hier_config.UnmodeledResidualError is native.UnmodeledResidualError
-neutral = hier_config.NeutralConfig.from_hconfig(config)
+import hier_config.experimental as experimental
+
+assert experimental.NeutralConfig is native.NeutralConfig
+assert experimental.UnmodeledResidualError is native.UnmodeledResidualError
+neutral = experimental.NeutralConfig.from_hconfig(config)
 assert neutral.hostname == "wheel-consumer"
 assert neutral.source_platform is Platform.CISCO_IOS
 assert neutral.has_residuals is False
 
-assert hier_config.NetworkSnapshot is native.NetworkSnapshot
-assert hier_config.Flow is native.Flow
-assert hier_config.Trace is native.Trace
-assert hier_config.AnswerTable is native.AnswerTable
-assert hier_config.AssertionResult is native.AssertionResult
-assert hier_config.NetworkAuditSuite is native.NetworkAuditSuite
-assert hier_config.AuditReport is native.AuditReport
-assert hier_config.AuditFinding is native.AuditFinding
-snap = hier_config.NetworkSnapshot()
+assert experimental.NetworkSnapshot is native.NetworkSnapshot
+assert experimental.Flow is native.Flow
+assert experimental.Trace is native.Trace
+assert experimental.AnswerTable is native.AnswerTable
+assert experimental.AssertionResult is native.AssertionResult
+assert experimental.NetworkAuditSuite is native.NetworkAuditSuite
+assert experimental.AuditReport is native.AuditReport
+assert experimental.AuditFinding is native.AuditFinding
+snap = experimental.NetworkSnapshot()
 snap.add_device("r1", neutral)
 assert snap.device_names() == ["r1"]
-flow = hier_config.Flow("10.0.0.1", "10.0.0.2")
+flow = experimental.Flow("10.0.0.1", "10.0.0.2")
 assert flow.src_ip == "10.0.0.1"
 routes = snap.routes()
 assert routes.question == "routes"

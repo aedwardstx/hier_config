@@ -191,7 +191,15 @@ def collect_declarations() -> list[Declaration]:
 
 def _namespace() -> dict[str, object]:
     import hier_config
-    from hier_config import children, formats, models, platforms, root, workflows
+    from hier_config import (
+        children,
+        experimental,
+        formats,
+        models,
+        platforms,
+        root,
+        workflows,
+    )
     from hier_config.platforms import models as platform_models
     from hier_config.platforms import view_base
 
@@ -207,6 +215,7 @@ def _namespace() -> dict[str, object]:
     space.update(vars(typing))
     for module in (
         children,
+        experimental,
         platforms,
         platform_models,
         view_base,
@@ -438,12 +447,11 @@ def build_probes() -> dict[str, list[object]]:
 
 def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     """Populate live probes for topology, dataplane, and question bindings."""
-    from hier_config import (
+    from hier_config import HConfig, Platform
+    from hier_config.experimental import (
         Flow,
-        HConfig,
         NetworkAuditSuite,
         NetworkSnapshot,
-        Platform,
         assert_all_flows_accepted,
     )
 
@@ -543,7 +551,7 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
 
 def _neutral_probes(by_platform: dict[str, list[HConfig]]) -> list[object]:
     """Lower supported-platform fixtures into `NeutralConfig` probes."""
-    from hier_config.neutral import NeutralConfig
+    from hier_config.experimental.neutral import NeutralConfig
 
     built: list[object] = []
     for configs in by_platform.values():

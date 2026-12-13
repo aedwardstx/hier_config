@@ -103,11 +103,27 @@ fn parse_route_policy_action(raw: &str) -> PyResult<RoutePolicyAction> {
 #[derive(Debug)]
 pub struct PyNetworkSnapshot {
     inner: RwLock<NetworkSnapshot>,
+    cached_dataplane: RwLock<Option<Dataplane>>,
 }
 
 impl PyNetworkSnapshot {
     pub(crate) fn snapshot_clone(&self) -> PyResult<NetworkSnapshot> {
         self.inner.read_py().map(|guard| guard.clone())
+    }
+
+    pub(crate) fn dataplane(&self, py: Python<'_>) -> PyResult<Dataplane> {
+        if let Some(dp) = self.cached_dataplane.read_py()?.as_ref() {
+            return Ok(dp.clone());
+        }
+        let snapshot = self.snapshot_clone()?;
+        let dp = py.detach(move || Dataplane::from_snapshot(&snapshot));
+        *self.cached_dataplane.write_py()? = Some(dp.clone());
+        Ok(dp)
+    }
+
+    fn invalidate_cache(&self) -> PyResult<()> {
+        *self.cached_dataplane.write_py()? = None;
+        Ok(())
     }
 }
 
@@ -119,6 +135,7 @@ impl PyNetworkSnapshot {
     const fn new() -> Self {
         Self {
             inner: RwLock::new(NetworkSnapshot::new()),
+            cached_dataplane: RwLock::new(None),
         }
     }
 
@@ -135,7 +152,8 @@ impl PyNetworkSnapshot {
         let updated =
             std::mem::take(&mut *guard).with_device(name, (*neutral_config.inner).clone());
         *guard = updated;
-        Ok(())
+        drop(guard);
+        self.invalidate_cache()
     }
 
     /// Lowers a vendor `HConfig` to `NeutralConfig` and inserts it under `name`.
@@ -158,7 +176,8 @@ impl PyNetworkSnapshot {
         let mut guard = self.inner.write_py()?;
         let updated = std::mem::take(&mut *guard).with_device(name, device);
         *guard = updated;
-        Ok(())
+        drop(guard);
+        self.invalidate_cache()
     }
 
     /// Adds an explicit Layer 1 physical link between `(node1, interface1)` and
@@ -187,7 +206,8 @@ impl PyNetworkSnapshot {
         }
         let updated = std::mem::take(&mut *guard).with_layer1(l1);
         *guard = updated;
-        Ok(())
+        drop(guard);
+        self.invalidate_cache()
     }
 
     /// Adds an end-host endpoint (analogous to Batfish `hosts/*.json`) to this snapshot.
@@ -256,7 +276,8 @@ impl PyNetworkSnapshot {
         let mut guard = self.inner.write_py()?;
         let updated = std::mem::take(&mut *guard).with_host(host);
         *guard = updated;
-        Ok(())
+        drop(guard);
+        self.invalidate_cache()
     }
 
     /// Returns the sorted list of device names registered in this snapshot.
@@ -356,17 +377,14 @@ impl PyNetworkSnapshot {
         >,
         #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
     ) -> PyResult<Vec<PyTrace>> {
-        let snapshot = self.snapshot_clone()?;
+        let dp = self.dataplane(py)?;
         let start =
             build_start_location(start_node.to_owned(), start_vrf.to_owned(), start_interface);
         let mut question = TracerouteQuestion::new(start, flow.inner);
         if let Some(hops) = max_hops {
             question = question.with_max_hops(hops);
         }
-        let traces = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute_traces(&dp)
-        });
+        let traces = py.detach(move || question.execute_traces(&dp));
         Ok(traces.into_iter().map(PyTrace::from_trace).collect())
     }
 
@@ -384,17 +402,14 @@ impl PyNetworkSnapshot {
         >,
         #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
     ) -> PyResult<PyAnswerTable> {
-        let snapshot = self.snapshot_clone()?;
+        let dp = self.dataplane(py)?;
         let start =
             build_start_location(start_node.to_owned(), start_vrf.to_owned(), start_interface);
         let mut question = TracerouteQuestion::new(start, flow.inner);
         if let Some(hops) = max_hops {
             question = question.with_max_hops(hops);
         }
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -413,17 +428,14 @@ impl PyNetworkSnapshot {
         >,
         #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
     ) -> PyResult<PyAnswerTable> {
-        let snapshot = self.snapshot_clone()?;
+        let dp = self.dataplane(py)?;
         let start =
             build_start_location(start_node.to_owned(), start_vrf.to_owned(), start_interface);
         let mut question = BidirectionalTracerouteQuestion::new(start, flow.inner);
         if let Some(hops) = max_hops {
             question = question.with_max_hops(hops);
         }
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -504,12 +516,9 @@ impl PyNetworkSnapshot {
         if let Some(limit) = max_bdd_nodes {
             question = question.with_max_bdd_nodes(limit);
         }
-        let snapshot = self.snapshot_clone()?;
+        let dp = self.dataplane(py)?;
         let table = py
-            .detach(move || {
-                let dp = Dataplane::from_snapshot(&snapshot);
-                question.execute(&dp)
-            })
+            .detach(move || question.execute(&dp))
             .map_err(question_err_to_py)?;
         Ok(PyAnswerTable::from_table(table))
     }
@@ -582,10 +591,10 @@ impl PyNetworkSnapshot {
         if let Some(limit) = max_bdd_nodes {
             question = question.with_max_bdd_nodes(limit);
         }
-        let ref_snap = self.snapshot_clone()?;
-        let cand_snap = other_snapshot.snapshot_clone()?;
+        let ref_dp = self.dataplane(py)?;
+        let cand_dp = other_snapshot.dataplane(py)?;
         let table = py
-            .detach(move || question.execute_snapshots(&ref_snap, &cand_snap))
+            .detach(move || question.execute(&ref_dp, &cand_dp))
             .map_err(question_err_to_py)?;
         Ok(PyAnswerTable::from_table(table))
     }
@@ -681,11 +690,8 @@ impl PyNetworkSnapshot {
                 .collect::<PyResult<Vec<_>>>()?;
             question = question.with_protocols(parsed);
         }
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -762,11 +768,8 @@ impl PyNetworkSnapshot {
         if let Some(n) = nodes {
             question = question.with_nodes(n);
         }
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -784,11 +787,8 @@ impl PyNetworkSnapshot {
         if let Some(n) = nodes {
             question = question.with_nodes(n);
         }
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -806,11 +806,8 @@ impl PyNetworkSnapshot {
         if let Some(n) = nodes {
             question = question.with_nodes(n);
         }
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -828,11 +825,8 @@ impl PyNetworkSnapshot {
         if let Some(n) = nodes {
             question = question.with_nodes(n);
         }
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -841,11 +835,8 @@ impl PyNetworkSnapshot {
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn ip_owners(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
         let question = IpOwnersQuestion::new();
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -870,11 +861,8 @@ impl PyNetworkSnapshot {
         if let Some(v) = vrf {
             question = question.with_vrfs(vec![v]);
         }
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -894,11 +882,8 @@ impl PyNetworkSnapshot {
         if let Some(v) = vrf {
             question = question.with_vrfs(vec![v]);
         }
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -906,11 +891,8 @@ impl PyNetworkSnapshot {
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn vxlan_edges(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
         let question = VxlanEdgesQuestion::new();
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -926,11 +908,8 @@ impl PyNetworkSnapshot {
         if let Some(n) = node {
             question = question.with_nodes(vec![n]);
         }
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -938,11 +917,8 @@ impl PyNetworkSnapshot {
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn vxlan_vni_properties(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
         let question = VxlanVniPropertiesQuestion::new();
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -950,11 +926,8 @@ impl PyNetworkSnapshot {
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn mlag_properties(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
         let question = MlagPropertiesQuestion::new();
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -962,11 +935,8 @@ impl PyNetworkSnapshot {
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn vrrp_hsrp_properties(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
         let question = VrrpHsrpPropertiesQuestion::new();
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -974,11 +944,8 @@ impl PyNetworkSnapshot {
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn ipsec_edges(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
         let question = IpsecEdgesQuestion::new();
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -1074,11 +1041,8 @@ impl PyNetworkSnapshot {
                 .collect::<PyResult<Vec<_>>>()?;
             question = question.with_vips(parsed);
         }
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -1096,11 +1060,8 @@ impl PyNetworkSnapshot {
         if let Some(n) = nodes {
             question = question.with_nodes(n);
         }
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -1136,9 +1097,8 @@ impl PyNetworkSnapshot {
         if let Some(codepoint) = dscp {
             question = question.with_dscp(codepoint);
         }
-        let snapshot = self.snapshot_clone()?;
+        let dp = self.dataplane(py)?;
         let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
             let evaluator = SlaEvaluator::new();
             question.execute(&dp, &evaluator)
         });
@@ -1195,11 +1155,8 @@ impl PyNetworkSnapshot {
         let question = LinuxTcQosQuestion::new(node, egress_iface, flow)
             .with_dscp(dscp)
             .with_fwmark(fwmark);
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -1207,11 +1164,8 @@ impl PyNetworkSnapshot {
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn eigrp_edges(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
         let question = EigrpEdgesQuestion::new();
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -1219,12 +1173,9 @@ impl PyNetworkSnapshot {
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn detect_loops(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
         let question = DetectLoopsQuestion::new();
-        let snapshot = self.snapshot_clone()?;
+        let dp = self.dataplane(py)?;
         let table = py
-            .detach(move || {
-                let dp = Dataplane::from_snapshot(&snapshot);
-                question.execute(&dp)
-            })
+            .detach(move || question.execute(&dp))
             .map_err(question_err_to_py)?;
         Ok(PyAnswerTable::from_table(table))
     }
@@ -1233,12 +1184,9 @@ impl PyNetworkSnapshot {
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn multipath_consistency(&self, py: Python<'_>) -> PyResult<PyAnswerTable> {
         let question = MultipathConsistencyQuestion::new();
-        let snapshot = self.snapshot_clone()?;
+        let dp = self.dataplane(py)?;
         let table = py
-            .detach(move || {
-                let dp = Dataplane::from_snapshot(&snapshot);
-                question.execute(&dp)
-            })
+            .detach(move || question.execute(&dp))
             .map_err(question_err_to_py)?;
         Ok(PyAnswerTable::from_table(table))
     }
@@ -1317,11 +1265,8 @@ impl PyNetworkSnapshot {
     ) -> PyResult<PyAnswerTable> {
         let parsed = parse_ir_prefix(prefix)?;
         let question = PrefixTracerQuestion::new(parsed);
-        let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
-            question.execute(&dp)
-        });
+        let dp = self.dataplane(py)?;
+        let table = py.detach(move || question.execute(&dp));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -1556,6 +1501,7 @@ impl PyNetworkSnapshot {
         #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
     ) -> PyResult<PyAnswerTable> {
         let snapshot = self.snapshot_clone()?;
+        let dp = self.dataplane(py)?;
         let start =
             build_start_location(start_node.to_owned(), start_vrf.to_owned(), start_interface);
         let mut question = TracerouteQuestion::new(start, flow.inner);
@@ -1563,7 +1509,6 @@ impl PyNetworkSnapshot {
             question = question.with_max_hops(hops);
         }
         let table = py.detach(move || {
-            let dp = Dataplane::from_snapshot(&snapshot);
             let traces = question.execute_traces(&dp);
             UnknownsLedger::for_traces(&snapshot, &traces).to_answer_table()
         });
@@ -1581,6 +1526,8 @@ impl PyNetworkSnapshot {
         let mut guard = self.inner.write_py()?;
         let summary = hier_config_topology::apply_isp_configuration_json(&mut guard, json_str)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        drop(guard);
+        self.invalidate_cache()?;
         Ok(summary.isp_nodes)
     }
 
@@ -1593,7 +1540,9 @@ impl PyNetworkSnapshot {
     ) -> PyResult<()> {
         let mut guard = self.inner.write_py()?;
         hier_config_cloud::load_aws_json_into_snapshot(&mut guard, json_str)
-            .map_err(|err| PyValueError::new_err(err.to_string()))
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        drop(guard);
+        self.invalidate_cache()
     }
 
     /// Lowers an Azure cloud JSON snapshot (`VNets`, Subnets, NSGs, UDRs, VMs) into this snapshot.
@@ -1604,7 +1553,9 @@ impl PyNetworkSnapshot {
     ) -> PyResult<()> {
         let mut guard = self.inner.write_py()?;
         hier_config_cloud::load_azure_json_into_snapshot(&mut guard, json_str)
-            .map_err(|err| PyValueError::new_err(err.to_string()))
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        drop(guard);
+        self.invalidate_cache()
     }
 
     #[gen_stub(override_return_type(type_repr="str", imports=()))]

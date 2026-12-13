@@ -1,4 +1,4 @@
-"""Network verification questions and assertions facade backed by `hier_config_questions`."""
+"""Network verification questions and assertions backed by ``hier_config_questions``."""
 
 from __future__ import annotations
 

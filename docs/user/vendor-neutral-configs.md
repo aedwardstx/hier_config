@@ -1,5 +1,8 @@
 # Vendor-Neutral Configs
 
+!!! warning "Experimental Preview API (`hier_config.experimental`)"
+    `NeutralConfig` and `UnmodeledResidualError` live under `hier_config.experimental` and emit a one-time `HierConfigExperimentalWarning` (`FutureWarning` subclass) on first import. Silence via `HIER_CONFIG_SILENCE_EXPERIMENTAL=1` or `warnings.filterwarnings("ignore", category=HierConfigExperimentalWarning)`.
+
 `NeutralConfig` is a bidirectional, vendor-neutral intermediate representation (IR) of a network device configuration, backed by the pure-data `hier_config_ir` schema crate and the vendor lowering/rendering codecs in `hier_config_codecs`. Unlike [Config Views](config-views.md) — which provide a read-only facade over an `HConfig` tree — `NeutralConfig` lowers vendor CLI syntax into typed neutral structures *and* renders back into a target vendor `HConfig`.
 
 Commands that are not yet modeled in the neutral IR are never silently discarded. Instead, they are preserved in an attached `residual_config` (`HConfig`) tree under their canonical parent stanzas.
@@ -9,7 +12,8 @@ Commands that are not yet modeled in the neutral IR are never silently discarded
 Use `NeutralConfig.from_hconfig()` to lower any parsed `HConfig`:
 
 ```python
-from hier_config import HConfig, NeutralConfig, Platform
+from hier_config import HConfig, Platform
+from hier_config.experimental import NeutralConfig
 
 ios_text = """\
 hostname edge-rtr1
@@ -36,7 +40,8 @@ Before lowering, the platform codec in `hier_config_codecs` canonicalizes abbrev
 When rendering back to the **same** `source_platform`, `to_hconfig()` emits the modeled neutral constructs and merges `residual_config` back under the matching canonical parent headers:
 
 ```python
-from hier_config import HConfig, NeutralConfig, Platform
+from hier_config import HConfig, Platform
+from hier_config.experimental import NeutralConfig
 
 ios_with_residual = """\
 hostname edge-rtr1
@@ -70,12 +75,8 @@ When translating to a **different** platform (`target != source_platform`), `hie
 - **`to_hconfig_with_audit(platform)`:** returns `(target_hconfig, dropped_residual_hconfig)` so migration pipelines can emit the translated config while logging or reviewing the exact `HConfig` subtree of unmodeled source commands.
 
 ```python
-from hier_config import (
-    HConfig,
-    NeutralConfig,
-    Platform,
-    UnmodeledResidualError,
-)
+from hier_config import HConfig, Platform
+from hier_config.experimental import NeutralConfig, UnmodeledResidualError
 
 ios_cfg = HConfig.from_text(
     Platform.CISCO_IOS,
@@ -112,7 +113,8 @@ Modeled credentials (such as BGP MD5 neighbor passwords) are stored in Rust's `S
 
 ```python
 import json
-from hier_config import HConfig, NeutralConfig, Platform
+from hier_config import HConfig, Platform
+from hier_config.experimental import NeutralConfig
 
 cfg = HConfig.from_text(
     Platform.CISCO_IOS,

@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import time
 
-from hier_config import Flow, NetworkSnapshot, NeutralConfig
+from hier_config.experimental import Flow, NetworkSnapshot, NeutralConfig
 
 LINUX_A_BASELINE = """\
 ip addr add 192.0.2.10/24 dev eth0

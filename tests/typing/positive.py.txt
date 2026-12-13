@@ -6,18 +6,26 @@ from typing_extensions import assert_type
 
 from _hier_config_rust import HConfig as LegacyHConfig
 from hier_config import (
+    HConfig,
+    HConfigChild,
+    Platform,
+    RemediationPlugin,
+    WorkflowRemediation,
+)
+from hier_config._hier_config_rust import HConfig as NativeHConfig
+from hier_config.base import HConfigBase
+from hier_config.child import HConfigChild as ChildFacade
+from hier_config.children import HConfigChildren
+from hier_config.experimental import (
     AnswerTable,
     AssertionResult,
     AuditFinding,
     AuditReport,
     Flow,
-    HConfig,
-    HConfigChild,
+    HierConfigExperimentalWarning,
     NetworkAuditSuite,
     NetworkSnapshot,
     NeutralConfig,
-    Platform,
-    RemediationPlugin,
     Trace,
     UnmodeledResidualError,
     assert_all_flows_accepted,
@@ -25,26 +33,23 @@ from hier_config import (
     assert_no_shadowed_filter_lines,
     assert_zero_undefined_references,
 )
-from hier_config import WorkflowRemediation
-from hier_config._hier_config_rust import HConfig as NativeHConfig
-from hier_config.base import HConfigBase
-from hier_config.child import HConfigChild as ChildFacade
-from hier_config.children import HConfigChildren
-from hier_config.neutral import NeutralConfig as NeutralFacade
+from hier_config.experimental.neutral import NeutralConfig as NeutralFacade
+from hier_config.experimental.questions import AnswerTable as QuestionsAnswerTable
+from hier_config.experimental.questions import AssertionResult as QuestionsAssertionResult
+from hier_config.experimental.questions import AuditFinding as QuestionsAuditFinding
+from hier_config.experimental.questions import AuditReport as QuestionsAuditReport
+from hier_config.experimental.questions import Flow as QuestionsFlow
+from hier_config.experimental.questions import NetworkAuditSuite as QuestionsNetworkAuditSuite
+from hier_config.experimental.questions import Trace as QuestionsTrace
+from hier_config.experimental.topology import NetworkSnapshot as TopologyNetworkSnapshot
 from hier_config.platforms.models import Vlan
 from hier_config.platforms.view_base import ConfigViewInterfaceBase, HConfigViewBase
-from hier_config.questions import AnswerTable as QuestionsAnswerTable
-from hier_config.questions import AssertionResult as QuestionsAssertionResult
-from hier_config.questions import AuditFinding as QuestionsAuditFinding
-from hier_config.questions import AuditReport as QuestionsAuditReport
-from hier_config.questions import Flow as QuestionsFlow
-from hier_config.questions import NetworkAuditSuite as QuestionsNetworkAuditSuite
-from hier_config.questions import Trace as QuestionsTrace
 from hier_config.registry import get_hconfig_driver
 from hier_config.root import HConfig as RootFacade
-from hier_config.topology import NetworkSnapshot as TopologyNetworkSnapshot
 from hier_config.workflows import RemediationTransform
 from hier_config.workflows import WorkflowRemediation as WorkflowFacade
+
+_experimental_warn: type[FutureWarning] = HierConfigExperimentalWarning
 
 config = HConfig.from_lines(Platform.CISCO_IOS, ("hostname router",))
 assert_type(config, HConfig)

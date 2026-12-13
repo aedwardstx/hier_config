@@ -16,13 +16,12 @@ from __future__ import annotations
 
 import time
 
-from hier_config import (
+from hier_config import HConfig, Platform
+from hier_config.experimental import (
     Flow,
-    HConfig,
     NetworkAuditSuite,
     NetworkSnapshot,
     NeutralConfig,
-    Platform,
     assert_all_flows_accepted,
 )
 

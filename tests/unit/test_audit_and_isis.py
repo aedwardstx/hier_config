@@ -6,18 +6,19 @@ import json
 
 import pytest
 
-import hier_config
-from hier_config import (
+from hier_config import HConfig, Platform
+from hier_config import experimental as hier_experimental
+from hier_config.experimental import (
     AuditFinding,
     AuditReport,
-    HConfig,
     NetworkAuditSuite,
     NetworkSnapshot,
-    Platform,
 )
-from hier_config.questions import AuditFinding as QuestionsAuditFinding
-from hier_config.questions import AuditReport as QuestionsAuditReport
-from hier_config.questions import NetworkAuditSuite as QuestionsNetworkAuditSuite
+from hier_config.experimental.questions import AuditFinding as QuestionsAuditFinding
+from hier_config.experimental.questions import AuditReport as QuestionsAuditReport
+from hier_config.experimental.questions import (
+    NetworkAuditSuite as QuestionsNetworkAuditSuite,
+)
 
 
 def _isis_reachability_snapshot(*, block_z: bool = False) -> NetworkSnapshot:
@@ -130,9 +131,9 @@ def _bgp_and_ospf_snapshot() -> NetworkSnapshot:
 
 def test_audit_exports_share_native_identity() -> None:
     """Public audit re-exports resolve to the exact native extension classes."""
-    assert hier_config.NetworkAuditSuite is QuestionsNetworkAuditSuite
-    assert hier_config.AuditReport is QuestionsAuditReport
-    assert hier_config.AuditFinding is QuestionsAuditFinding
+    assert hier_experimental.NetworkAuditSuite is QuestionsNetworkAuditSuite
+    assert hier_experimental.AuditReport is QuestionsAuditReport
+    assert hier_experimental.AuditFinding is QuestionsAuditFinding
 
 
 def test_isis_questions_and_reachability_audit_suite() -> None:

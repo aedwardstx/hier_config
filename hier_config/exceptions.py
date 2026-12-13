@@ -13,7 +13,6 @@ from hier_config._hier_config_rust import (
     DuplicateChildError,
     HierConfigError,
     InvalidConfigError,
-    UnmodeledResidualError,
 )
 
 # Exception classes are message carriers; they have no methods by design.
@@ -34,5 +33,4 @@ __all__ = (
     "HierConfigError",
     "IncompatibleDriverError",
     "InvalidConfigError",
-    "UnmodeledResidualError",
 )

@@ -1,5 +1,8 @@
 # Network Analysis
 
+!!! warning "Experimental Preview API (`hier_config.experimental`)"
+    The vendor-neutral IR, topology, dataplane, and verification APIs live under `hier_config.experimental` and emit a one-time `HierConfigExperimentalWarning` (`FutureWarning` subclass) on first import. Signatures and schemas may change across minor `4.x` releases while this subsystem matures. Silence the warning in scripts/CI via `warnings.filterwarnings("ignore", category=HierConfigExperimentalWarning)` or `HIER_CONFIG_SILENCE_EXPERIMENTAL=1`.
+
 `hier_config` includes an in-process, multi-device network verification engine implemented in pure Rust (`hier_config_topology`, `hier_config_dataplane`, and `hier_config_questions`) and exposed to Python with zero external runtime dependencies beyond `pydantic`.
 
 You can assemble device configurations from multiple vendors into a `NetworkSnapshot`, synthesize Layer 1/2/3, VXLAN, MLAG/vPC, VRRP/HSRP, and IPsec/GRE overlay topology graphs, converge static, OSPF (including stub/NSSA areas and E1/E2 external redistribution), IS-IS, EIGRP, RIP, BGP (including confederations, dynamic peers, and VRF route-target leaking), and EVPN/VXLAN routing tables, trace concrete packets (with ACL object-groups, NAT, PBR, and object trackers), run symbolic BDD all-packets reachability, loop detection, multipath consistency, and ACL equivalence/shadowing checks, verify BGP route policies symbolically with the pure-Rust Minesweeper engine, declare reusable intent checks with `NetworkAuditSuite`, and preview the blast radius of a `WorkflowRemediation` before pushing a change.
@@ -9,7 +12,8 @@ You can assemble device configurations from multiple vendors into a `NetworkSnap
 Add vendor `HConfig` trees directly with `add_hconfig()` (which lowers each device via `NeutralConfig`), or insert pre-built `NeutralConfig` objects with `add_device()`. Optionally register explicit Layer 1 physical cables with `add_layer1_edge()` and end-hosts with `add_host()`:
 
 ```python
-from hier_config import Flow, HConfig, NetworkSnapshot, Platform
+from hier_config import HConfig, Platform
+from hier_config.experimental import Flow, NetworkSnapshot
 
 r1 = HConfig.from_text(
     Platform.CISCO_IOS,
@@ -216,7 +220,7 @@ uv run --no-sync python examples/demo_03_linux_tc_nfv_service_chain_and_sdwan.py
 ```
 
 ```python
-from hier_config import NetworkSnapshot, NeutralConfig
+from hier_config.experimental import NetworkSnapshot, NeutralConfig
 
 linux_cfg = NeutralConfig.from_linux_text(
     """\
@@ -248,7 +252,7 @@ print(qos_table.rows())
 For CI gates and pre-change verification, `NetworkAuditSuite` provides a composable assertion DSL that resolves CIDR prefixes (`"192.0.2.0/24"`), devices (`"device:r1"`), VRFs (`"vrf:r1:default"`), and interfaces (`"iface:r1:Ethernet1"`) directly against a `NetworkSnapshot` and returns a deterministic `AuditReport` of `AuditFinding` entries (complete with concrete witness `Flow` and `Trace` proofs or counterexamples):
 
 ```python
-from hier_config import NetworkAuditSuite
+from hier_config.experimental import NetworkAuditSuite
 
 report = (
     NetworkAuditSuite()
@@ -300,7 +304,7 @@ diff_report.raise_for_failure()
 Every question returns an `AnswerTable` (`question`, `columns()`, `rows()`, `to_json()`, `len()`, `bool()`). Pass an `AnswerTable` to the built-in assertion helpers to get an `AssertionResult` (`passed`, `assertion`, `message`, `failing_rows()`, `raise_for_failure()`):
 
 ```python
-from hier_config import (
+from hier_config.experimental import (
     assert_all_flows_accepted,
     assert_no_flows_accepted,
     assert_no_shadowed_filter_lines,

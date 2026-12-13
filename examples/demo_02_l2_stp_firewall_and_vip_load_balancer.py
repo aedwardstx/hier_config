@@ -15,7 +15,8 @@ from __future__ import annotations
 import json
 import time
 
-from hier_config import Flow, HConfig, NetworkSnapshot, NeutralConfig, Platform
+from hier_config import HConfig, Platform
+from hier_config.experimental import Flow, NetworkSnapshot, NeutralConfig
 
 SW1_BASE = """\
 hostname sw1
