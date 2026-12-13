@@ -1,0 +1,1219 @@
+//! Append-only, `Arc`-inheritable multi-branch interning arenas and compact packed
+//! RIB/BGP route tables (`<= 12 B/route`).
+//!
+//! [`RouteArena`] deduplicates prefixes ([`PrefixId`]), BGP path attributes
+//! ([`PathAttrId`] with zero-heap `u64` standard/32-bit communities), and device-relative
+//! ECMP next-hop groups ([`NextHopGroupId`]) across VRFs, devices, and forked snapshot
+//! branches. Calling [`RouteArena::fork`] freezes the current layer into a shared [`Arc`]
+//! parent so child branches inherit all parent IDs in `O(1)` without remapping.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+
+use hier_config_ir::{BgpOrigin, IpPrefix};
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+use crate::control_plane::BgpRoute;
+use crate::rib::{RibNextHop, RibRoute, RouteProtocol, VrfRib, canonical_prefix};
+
+/// Interned canonical IPv4/IPv6 prefix identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PrefixId(pub u32);
+
+/// Interned BGP path-attribute vector identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PathAttrId(pub u32);
+
+/// Interned device-relative ECMP next-hop group identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NextHopGroupId(pub u32);
+
+/// Interned rare/extended string community identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ExtCommunityId(pub u32);
+
+/// Device-local egress interface ordinal (`0..65535`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IfaceOrdinal(pub u16);
+
+/// Device-local next-hop neighbor IP slot (`u16::MAX` represents no explicit neighbor IP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NeighborSlot(pub u16);
+
+impl NeighborSlot {
+    /// Sentinel value indicating no explicit next-hop IP address (`arp_ip: None`).
+    pub const NONE: Self = Self(u16::MAX);
+
+    /// Returns `true` when this slot is [`Self::NONE`].
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.0 == u16::MAX
+    }
+}
+
+/// Device-local target VRF ordinal for inter-VRF route leaking (`NextVrf`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct VrfId(pub u16);
+
+/// Compact, device-relative next-hop representation stored inside [`NextHopGroupArena`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CompactNextHop {
+    /// Directly connected interface subnet.
+    Connected {
+        /// Device-local interface ordinal.
+        iface: IfaceOrdinal,
+    },
+    /// Forward out `iface`, optionally paired with neighbor IP `neighbor`.
+    Forward {
+        /// Device-local interface ordinal.
+        iface: IfaceOrdinal,
+        /// Device-local neighbor IP slot (`NeighborSlot::NONE` for interface-only routes).
+        neighbor: NeighborSlot,
+    },
+    /// Recursive next-hop IP requiring RIB resolution.
+    Ip {
+        /// Device-local neighbor IP slot.
+        neighbor: NeighborSlot,
+    },
+    /// Discard / `Null0` blackhole route.
+    Discard,
+    /// Inter-VRF route leaking target.
+    NextVrf {
+        /// Device-local target VRF ordinal.
+        vrf: VrfId,
+    },
+}
+
+/// Packed RIB route entry (`12 B`).
+///
+/// Stores interned [`PrefixId`] and [`NextHopGroupId`], packed `(protocol, admin_distance)`,
+/// and either an inline 15-bit metric (`metric < 0x8000` with no tag) or an index into the
+/// owning [`PackedVrfRib`]'s overflow `(metric, tag)` table (when bit 15 is set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(C)]
+pub struct PackedRibEntry {
+    /// Interned destination prefix.
+    pub prefix: PrefixId,
+    /// Interned device-relative ECMP next-hop group.
+    pub nh_group: NextHopGroupId,
+    /// High byte: [`RouteProtocol`] discriminant; low byte: administrative distance.
+    pub proto_ad: u16,
+    /// Inline metric (`0..=32767`) or `0x8000 | overflow_idx` into [`PackedVrfRib`].
+    pub metric_slot: u16,
+}
+
+/// Packed BGP route entry (`12 B`).
+///
+/// Stores interned [`PrefixId`], [`PathAttrId`], and a packed `u32` peer/next-hop handle
+/// (`(peer_slot << 16) | nh_slot`, or a 32-bit peer identifier in streaming BMP feeds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(C)]
+pub struct PackedBgpEntry {
+    /// Interned destination prefix.
+    pub prefix: PrefixId,
+    /// Interned BGP path-attribute vector.
+    pub attr: PathAttrId,
+    /// Packed peer and next-hop handle.
+    pub peer_nh: u32,
+}
+
+const _: () = assert!(size_of::<PackedRibEntry>() <= 12);
+const _: () = assert!(size_of::<PackedBgpEntry>() <= 12);
+
+const OVERFLOW_FLAG: u16 = 0x8000;
+const OVERFLOW_MASK: u16 = 0x7FFF;
+
+const fn protocol_to_u8(proto: RouteProtocol) -> u8 {
+    match proto {
+        RouteProtocol::Connected => 0,
+        RouteProtocol::Static => 1,
+        RouteProtocol::Ospf => 2,
+        RouteProtocol::OspfInterArea => 3,
+        RouteProtocol::OspfE1 => 4,
+        RouteProtocol::OspfE2 => 5,
+        RouteProtocol::IsisL1 => 6,
+        RouteProtocol::IsisL2 => 7,
+        RouteProtocol::EigrpInternal => 8,
+        RouteProtocol::EigrpExternal => 9,
+        RouteProtocol::Rip => 10,
+        RouteProtocol::Ebgp => 11,
+        RouteProtocol::Ibgp => 12,
+        RouteProtocol::EvpnType5 => 13,
+    }
+}
+
+const fn u8_to_protocol(raw: u8) -> RouteProtocol {
+    match raw {
+        0 => RouteProtocol::Connected,
+        1 => RouteProtocol::Static,
+        2 => RouteProtocol::Ospf,
+        3 => RouteProtocol::OspfInterArea,
+        4 => RouteProtocol::OspfE1,
+        5 => RouteProtocol::OspfE2,
+        6 => RouteProtocol::IsisL1,
+        7 => RouteProtocol::IsisL2,
+        8 => RouteProtocol::EigrpInternal,
+        9 => RouteProtocol::EigrpExternal,
+        10 => RouteProtocol::Rip,
+        11 => RouteProtocol::Ebgp,
+        12 => RouteProtocol::Ibgp,
+        _ => RouteProtocol::EvpnType5,
+    }
+}
+
+impl PackedRibEntry {
+    /// Packs `protocol` and `admin_distance` into `proto_ad`.
+    #[must_use]
+    pub const fn pack_proto_ad(protocol: RouteProtocol, admin_distance: u8) -> u16 {
+        ((protocol_to_u8(protocol) as u16) << 8) | (admin_distance as u16)
+    }
+
+    /// Extracts the [`RouteProtocol`].
+    #[must_use]
+    pub const fn protocol(self) -> RouteProtocol {
+        u8_to_protocol((self.proto_ad >> 8) as u8)
+    }
+
+    /// Extracts the administrative distance.
+    #[must_use]
+    pub const fn admin_distance(self) -> u8 {
+        (self.proto_ad & 0x00FF) as u8
+    }
+}
+
+impl PackedBgpEntry {
+    /// Packs a `(peer_slot, nh_slot)` pair into `peer_nh`.
+    #[must_use]
+    pub const fn pack_peer_nh(peer_slot: u16, nh_slot: u16) -> u32 {
+        ((peer_slot as u32) << 16) | (nh_slot as u32)
+    }
+
+    /// Extracts the high 16-bit peer slot.
+    #[must_use]
+    pub const fn peer_slot(self) -> u16 {
+        (self.peer_nh >> 16) as u16
+    }
+
+    /// Extracts the low 16-bit next-hop slot.
+    #[must_use]
+    pub const fn nh_slot(self) -> u16 {
+        (self.peer_nh & 0xFFFF) as u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Community u64 packing (zero heap strings for standard AA:NN & 32-bit ASN:val)
+// ---------------------------------------------------------------------------
+
+const COMM_TAG_SHIFT: u32 = 62;
+const COMM_TAG_STD16: u64 = 0;
+const COMM_TAG_ASN32: u64 = 1;
+const COMM_TAG_WELL_KNOWN: u64 = 2;
+const COMM_ASN32_VAL_BITS: u32 = 30;
+const COMM_ASN32_VAL_MASK: u64 = (1u64 << COMM_ASN32_VAL_BITS) - 1;
+
+const WELL_KNOWN_COMMUNITIES: [&str; 7] = [
+    "no-export",
+    "no-advertise",
+    "no-export-subconfed",
+    "internet",
+    "local-as",
+    "graceful-shutdown",
+    "blackhole",
+];
+
+/// Packs a standard `AA:NN`, 32-bit `ASN:NN`, or well-known BGP community string into `u64`.
+///
+/// Returns `None` for extended/large or non-canonical strings so callers can intern them
+/// into the secondary extended-community table with 100% lossless round-trip fidelity.
+#[must_use]
+pub fn pack_community(community: &str) -> Option<u64> {
+    for (idx, &name) in WELL_KNOWN_COMMUNITIES.iter().enumerate() {
+        if community == name {
+            return Some((COMM_TAG_WELL_KNOWN << COMM_TAG_SHIFT) | (idx as u64));
+        }
+    }
+    let (lhs, rhs) = community.split_once(':')?;
+    if rhs.contains(':') {
+        return None;
+    }
+    // Reject leading zeros (except "0" itself) to guarantee lossless string round-trip.
+    if (lhs.len() > 1 && lhs.starts_with('0')) || (rhs.len() > 1 && rhs.starts_with('0')) {
+        return None;
+    }
+    if let (Ok(aa), Ok(nn)) = (lhs.parse::<u16>(), rhs.parse::<u16>()) {
+        return Some((COMM_TAG_STD16 << COMM_TAG_SHIFT) | (u64::from(aa) << 16) | u64::from(nn));
+    }
+    if let (Ok(aa), Ok(nn)) = (lhs.parse::<u32>(), rhs.parse::<u32>())
+        && u64::from(nn) <= COMM_ASN32_VAL_MASK
+    {
+        return Some(
+            (COMM_TAG_ASN32 << COMM_TAG_SHIFT)
+                | (u64::from(aa) << COMM_ASN32_VAL_BITS)
+                | u64::from(nn),
+        );
+    }
+    None
+}
+
+/// Unpacks a `u64` produced by [`pack_community`] back into its canonical string form.
+#[must_use]
+pub fn unpack_community(packed: u64) -> String {
+    let tag = packed >> COMM_TAG_SHIFT;
+    let payload = packed & ((1u64 << COMM_TAG_SHIFT) - 1);
+    match tag {
+        COMM_TAG_STD16 => {
+            let aa = (payload >> 16) & 0xFFFF;
+            let nn = payload & 0xFFFF;
+            format!("{aa}:{nn}")
+        }
+        COMM_TAG_ASN32 => {
+            let aa = payload >> COMM_ASN32_VAL_BITS;
+            let nn = payload & COMM_ASN32_VAL_MASK;
+            format!("{aa}:{nn}")
+        }
+        COMM_TAG_WELL_KNOWN => WELL_KNOWN_COMMUNITIES
+            .get(usize::try_from(payload).unwrap_or(usize::MAX))
+            .map_or_else(
+                || format!("unknown-community:{payload}"),
+                ToString::to_string,
+            ),
+        _ => format!("packed-community:{packed}"),
+    }
+}
+
+/// Deduplicated BGP path-attribute vector stored inside [`BgpPathAttrArena`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BgpPathAttrs {
+    /// Cisco/EOS BGP weight (higher is preferred).
+    pub weight: u32,
+    /// BGP local preference (higher is preferred).
+    pub local_pref: u32,
+    /// BGP Multi-Exit Discriminator (lower is preferred).
+    pub med: u32,
+    /// BGP ORIGIN attribute (lower is preferred).
+    pub origin: BgpOrigin,
+    /// `true` if learned from an eBGP peer.
+    pub is_ebgp: bool,
+    /// `true` if originated locally.
+    pub locally_originated: bool,
+    /// Optional administrative route tag.
+    pub tag: Option<u32>,
+    /// AS path (most recent AS first).
+    pub as_path: Box<[u32]>,
+    /// Intra-confederation AS path.
+    pub confed_as_path: Box<[u32]>,
+    /// Sorted packed standard/32-bit/well-known communities (`0` heap strings).
+    pub communities: Box<[u64]>,
+    /// Sorted interned rare/extended string community IDs.
+    pub ext_communities: Box<[ExtCommunityId]>,
+}
+
+impl BgpPathAttrs {
+    /// Approximate heap bytes owned by this attribute vector (excluding struct size).
+    #[must_use]
+    pub const fn heap_bytes(&self) -> usize {
+        self.as_path.len() * size_of::<u32>()
+            + self.confed_as_path.len() * size_of::<u32>()
+            + self.communities.len() * size_of::<u64>()
+            + self.ext_communities.len() * size_of::<ExtCommunityId>()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sub-arenas with O(1) Arc-backed parent inheritance
+// ---------------------------------------------------------------------------
+
+/// Bidirectional `IpPrefix <-> PrefixId(u32)` interner supporting `Arc` parent inheritance.
+#[derive(Debug, Clone, Default)]
+pub struct PrefixArena {
+    parent: Option<Arc<Self>>,
+    base_id: u32,
+    entries: Vec<IpPrefix>,
+    index: FxHashMap<IpPrefix, PrefixId>,
+}
+
+impl PrefixArena {
+    /// Creates an empty [`PrefixArena`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_parent(parent: Arc<Self>) -> Self {
+        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
+        Self {
+            parent: Some(parent),
+            base_id,
+            entries: Vec::new(),
+            index: FxHashMap::default(),
+        }
+    }
+
+    /// Freezes local entries (if any) into a shared parent [`Arc`] and returns a forked child.
+    #[must_use]
+    pub fn fork(&mut self) -> Self {
+        if self.entries.is_empty() {
+            return match &self.parent {
+                Some(p) => Self::with_parent(Arc::clone(p)),
+                None => Self::new(),
+            };
+        }
+        let frozen = Arc::new(std::mem::take(self));
+        *self = Self::with_parent(Arc::clone(&frozen));
+        Self::with_parent(frozen)
+    }
+
+    /// Returns the total number of interned prefixes (parent + local).
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.base_id as usize + self.entries.len()
+    }
+
+    /// Returns `true` if no prefixes have been interned.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Looks up an existing [`PrefixId`] for `prefix` without inserting.
+    #[must_use]
+    pub fn lookup(&self, prefix: IpPrefix) -> Option<PrefixId> {
+        let canon = canonical_prefix(prefix);
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if let Some(&id) = layer.index.get(&canon) {
+                return Some(id);
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    /// Interns `prefix` (canonicalized) and returns its stable [`PrefixId`].
+    pub fn intern(&mut self, prefix: IpPrefix) -> PrefixId {
+        let canon = canonical_prefix(prefix);
+        if let Some(id) = self.lookup(canon) {
+            return id;
+        }
+        let id = PrefixId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
+        self.entries.push(canon);
+        self.index.insert(canon, id);
+        id
+    }
+
+    /// Resolves `id` back to its canonical [`IpPrefix`].
+    #[must_use]
+    pub fn get(&self, id: PrefixId) -> Option<IpPrefix> {
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if id.0 >= layer.base_id {
+                return layer.entries.get((id.0 - layer.base_id) as usize).copied();
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    /// Approximate bytes consumed by this arena (including inherited parent layers).
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            total += layer.entries.capacity() * size_of::<IpPrefix>()
+                + layer.index.capacity() * (size_of::<IpPrefix>() + size_of::<PrefixId>() + 1);
+            cursor = layer.parent.as_deref();
+        }
+        total
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExtCommunityArena {
+    parent: Option<Arc<Self>>,
+    base_id: u32,
+    entries: Vec<Box<str>>,
+    index: FxHashMap<Box<str>, ExtCommunityId>,
+}
+
+impl ExtCommunityArena {
+    fn with_parent(parent: Arc<Self>) -> Self {
+        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
+        Self {
+            parent: Some(parent),
+            base_id,
+            entries: Vec::new(),
+            index: FxHashMap::default(),
+        }
+    }
+
+    fn fork(&mut self) -> Self {
+        if self.entries.is_empty() {
+            return match &self.parent {
+                Some(p) => Self::with_parent(Arc::clone(p)),
+                None => Self::default(),
+            };
+        }
+        let frozen = Arc::new(std::mem::take(self));
+        *self = Self::with_parent(Arc::clone(&frozen));
+        Self::with_parent(frozen)
+    }
+
+    const fn len(&self) -> usize {
+        self.base_id as usize + self.entries.len()
+    }
+
+    fn lookup(&self, s: &str) -> Option<ExtCommunityId> {
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if let Some(&id) = layer.index.get(s) {
+                return Some(id);
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    fn intern(&mut self, s: &str) -> ExtCommunityId {
+        if let Some(id) = self.lookup(s) {
+            return id;
+        }
+        let id = ExtCommunityId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
+        let boxed: Box<str> = s.into();
+        self.entries.push(boxed.clone());
+        self.index.insert(boxed, id);
+        id
+    }
+
+    fn get(&self, id: ExtCommunityId) -> Option<&str> {
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if id.0 >= layer.base_id {
+                return layer
+                    .entries
+                    .get((id.0 - layer.base_id) as usize)
+                    .map(Box::as_ref);
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    fn approx_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            let str_bytes: usize = layer.entries.iter().map(|s| s.len()).sum();
+            total += str_bytes
+                + layer.entries.capacity() * size_of::<Box<str>>()
+                + layer.index.capacity()
+                    * (size_of::<Box<str>>() + size_of::<ExtCommunityId>() + 1);
+            cursor = layer.parent.as_deref();
+        }
+        total
+    }
+}
+
+/// Deduplicating BGP path-attribute arena packing standard/32-bit communities into `u64`
+/// and interning rare extended string communities separately.
+#[derive(Debug, Clone, Default)]
+pub struct BgpPathAttrArena {
+    parent: Option<Arc<Self>>,
+    base_id: u32,
+    entries: Vec<BgpPathAttrs>,
+    index: FxHashMap<BgpPathAttrs, PathAttrId>,
+    ext_communities: ExtCommunityArena,
+}
+
+impl BgpPathAttrArena {
+    /// Creates an empty [`BgpPathAttrArena`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_parent(parent: Arc<Self>, ext_communities: ExtCommunityArena) -> Self {
+        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
+        Self {
+            parent: Some(parent),
+            base_id,
+            entries: Vec::new(),
+            index: FxHashMap::default(),
+            ext_communities,
+        }
+    }
+
+    /// Freezes local entries into a shared [`Arc`] parent and returns a forked child.
+    #[must_use]
+    pub fn fork(&mut self) -> Self {
+        let ext_child = self.ext_communities.fork();
+        if self.entries.is_empty() {
+            return match &self.parent {
+                Some(p) => Self::with_parent(Arc::clone(p), ext_child),
+                None => Self {
+                    ext_communities: ext_child,
+                    ..Self::default()
+                },
+            };
+        }
+        let ext_parent = self.ext_communities.fork();
+        let frozen = Arc::new(std::mem::take(self));
+        *self = Self::with_parent(Arc::clone(&frozen), ext_parent);
+        Self::with_parent(frozen, ext_child)
+    }
+
+    /// Returns the total number of unique interned [`BgpPathAttrs`] entries.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.base_id as usize + self.entries.len()
+    }
+
+    /// Returns `true` if no path attributes have been interned.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the number of unique interned rare/extended string communities.
+    #[must_use]
+    pub const fn ext_community_len(&self) -> usize {
+        self.ext_communities.len()
+    }
+
+    /// Interns a rare/extended community string into the secondary table.
+    pub fn intern_ext_community(&mut self, community: &str) -> ExtCommunityId {
+        self.ext_communities.intern(community)
+    }
+
+    /// Resolves an [`ExtCommunityId`] back to its original string.
+    #[must_use]
+    pub fn get_ext_community(&self, id: ExtCommunityId) -> Option<&str> {
+        self.ext_communities.get(id)
+    }
+
+    /// Looks up an existing [`PathAttrId`] without inserting.
+    #[must_use]
+    pub fn lookup(&self, attrs: &BgpPathAttrs) -> Option<PathAttrId> {
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if let Some(&id) = layer.index.get(attrs) {
+                return Some(id);
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    /// Interns `attrs` and returns its stable [`PathAttrId`].
+    pub fn intern(&mut self, attrs: BgpPathAttrs) -> PathAttrId {
+        if let Some(id) = self.lookup(&attrs) {
+            return id;
+        }
+        let id = PathAttrId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
+        self.index.insert(attrs.clone(), id);
+        self.entries.push(attrs);
+        id
+    }
+
+    /// Builds a [`BgpPathAttrs`] from a [`BgpRoute`] (packing standard/32-bit communities
+    /// into `u64` and interning rare strings) and interns it.
+    pub fn intern_from_bgp_route(&mut self, route: &BgpRoute) -> PathAttrId {
+        let mut packed = Vec::new();
+        let mut ext = Vec::new();
+        for comm in &route.communities {
+            if let Some(p) = pack_community(comm) {
+                packed.push(p);
+            } else {
+                ext.push(self.ext_communities.intern(comm));
+            }
+        }
+        packed.sort_unstable();
+        packed.dedup();
+        ext.sort_unstable();
+        ext.dedup();
+        let attrs = BgpPathAttrs {
+            weight: route.weight,
+            local_pref: route.local_preference,
+            med: route.med,
+            origin: route.origin,
+            is_ebgp: route.is_ebgp,
+            locally_originated: route.locally_originated,
+            tag: route.tag,
+            as_path: route.as_path.clone().into_boxed_slice(),
+            confed_as_path: route.confed_as_path.clone().into_boxed_slice(),
+            communities: packed.into_boxed_slice(),
+            ext_communities: ext.into_boxed_slice(),
+        };
+        self.intern(attrs)
+    }
+
+    /// Resolves `id` back to its [`BgpPathAttrs`].
+    #[must_use]
+    pub fn get(&self, id: PathAttrId) -> Option<&BgpPathAttrs> {
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if id.0 >= layer.base_id {
+                return layer.entries.get((id.0 - layer.base_id) as usize);
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    /// Reconstructs the full `BTreeSet<String>` of communities for `attrs`.
+    #[must_use]
+    pub fn reconstruct_communities(&self, attrs: &BgpPathAttrs) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for &packed in &attrs.communities {
+            out.insert(unpack_community(packed));
+        }
+        for &ext_id in &attrs.ext_communities {
+            if let Some(s) = self.ext_communities.get(ext_id) {
+                out.insert(s.to_string());
+            }
+        }
+        out
+    }
+
+    /// Approximate bytes consumed by this arena (including extended communities and parents).
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let mut total = self.ext_communities.approx_bytes();
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            let heap: usize = layer.entries.iter().map(BgpPathAttrs::heap_bytes).sum();
+            total += heap
+                + layer.entries.capacity() * size_of::<BgpPathAttrs>()
+                + layer.index.capacity()
+                    * (size_of::<BgpPathAttrs>() + size_of::<PathAttrId>() + 1);
+            cursor = layer.parent.as_deref();
+        }
+        total
+    }
+}
+
+/// Deduplicating arena for sorted device-relative ECMP [`CompactNextHop`] groups.
+#[derive(Debug, Clone, Default)]
+pub struct NextHopGroupArena {
+    parent: Option<Arc<Self>>,
+    base_id: u32,
+    entries: Vec<Box<[CompactNextHop]>>,
+    index: FxHashMap<Box<[CompactNextHop]>, NextHopGroupId>,
+}
+
+impl NextHopGroupArena {
+    /// Creates an empty [`NextHopGroupArena`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_parent(parent: Arc<Self>) -> Self {
+        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
+        Self {
+            parent: Some(parent),
+            base_id,
+            entries: Vec::new(),
+            index: FxHashMap::default(),
+        }
+    }
+
+    /// Freezes local entries into a shared [`Arc`] parent and returns a forked child.
+    #[must_use]
+    pub fn fork(&mut self) -> Self {
+        if self.entries.is_empty() {
+            return match &self.parent {
+                Some(p) => Self::with_parent(Arc::clone(p)),
+                None => Self::new(),
+            };
+        }
+        let frozen = Arc::new(std::mem::take(self));
+        *self = Self::with_parent(Arc::clone(&frozen));
+        Self::with_parent(frozen)
+    }
+
+    /// Returns the total number of unique interned next-hop groups.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.base_id as usize + self.entries.len()
+    }
+
+    /// Returns `true` if no next-hop groups have been interned.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Looks up an existing [`NextHopGroupId`] for a canonicalized slice without inserting.
+    #[must_use]
+    pub fn lookup(&self, group: &[CompactNextHop]) -> Option<NextHopGroupId> {
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if let Some(&id) = layer.index.get(group) {
+                return Some(id);
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    /// Sorts, deduplicates, and interns `group` into a stable [`NextHopGroupId`].
+    pub fn intern(&mut self, mut group: Vec<CompactNextHop>) -> NextHopGroupId {
+        if group.len() > 1 {
+            group.sort_unstable();
+            group.dedup();
+        }
+        if let Some(id) = self.lookup(&group) {
+            return id;
+        }
+        let boxed = group.into_boxed_slice();
+        let id = NextHopGroupId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
+        self.index.insert(boxed.clone(), id);
+        self.entries.push(boxed);
+        id
+    }
+
+    /// Resolves `id` back to its slice of [`CompactNextHop`]s.
+    #[must_use]
+    pub fn get(&self, id: NextHopGroupId) -> Option<&[CompactNextHop]> {
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if id.0 >= layer.base_id {
+                return layer
+                    .entries
+                    .get((id.0 - layer.base_id) as usize)
+                    .map(Box::as_ref);
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    /// Approximate bytes consumed by this arena (including inherited parent layers).
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            let slice_bytes: usize = layer
+                .entries
+                .iter()
+                .map(|g| g.len() * size_of::<CompactNextHop>())
+                .sum();
+            total += slice_bytes
+                + layer.entries.capacity() * size_of::<Box<[CompactNextHop]>>()
+                + layer.index.capacity()
+                    * (size_of::<Box<[CompactNextHop]>>() + size_of::<NextHopGroupId>() + 1);
+            cursor = layer.parent.as_deref();
+        }
+        total
+    }
+}
+
+/// Snapshot-wide append-only, `Arc`-inheritable route interning pool.
+#[derive(Debug, Clone, Default)]
+pub struct RouteArena {
+    /// Canonical prefix interner (`IpPrefix <-> PrefixId`).
+    pub prefixes: PrefixArena,
+    /// BGP path-attribute interner (`BgpPathAttrs <-> PathAttrId`).
+    pub path_attrs: BgpPathAttrArena,
+    /// Device-relative ECMP next-hop group interner (`[CompactNextHop] <-> NextHopGroupId`).
+    pub next_hop_groups: NextHopGroupArena,
+}
+
+impl RouteArena {
+    /// Creates an empty [`RouteArena`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Freezes all current layers into shared [`Arc`] parents and returns a forked child
+    /// arena that preserves every parent [`PrefixId`], [`PathAttrId`], and [`NextHopGroupId`]
+    /// without remapping.
+    #[must_use]
+    pub fn fork(&mut self) -> Self {
+        Self {
+            prefixes: self.prefixes.fork(),
+            path_attrs: self.path_attrs.fork(),
+            next_hop_groups: self.next_hop_groups.fork(),
+        }
+    }
+
+    /// Approximate memory footprint in bytes across all sub-arenas.
+    #[must_use]
+    pub fn arena_bytes(&self) -> usize {
+        self.prefixes.approx_bytes()
+            + self.path_attrs.approx_bytes()
+            + self.next_hop_groups.approx_bytes()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PackedVrfRib & PackedBgpTable
+// ---------------------------------------------------------------------------
+
+/// Compact arena-backed representation of a [`VrfRib`] using `12 B` [`PackedRibEntry`] slices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedVrfRib {
+    vrf: String,
+    entries: Arc<[PackedRibEntry]>,
+    ifaces: Box<[String]>,
+    neighbors: Box<[IpAddr]>,
+    next_vrfs: Box<[String]>,
+    metric_tag_overflow: Box<[(u32, Option<u32>)]>,
+}
+
+impl PackedVrfRib {
+    /// Packs `rib` into a [`PackedVrfRib`] by interning prefixes and relative next-hop groups
+    /// into `arena`.
+    pub fn from_vrf_rib(rib: &VrfRib, arena: &mut RouteArena) -> Self {
+        let mut ifaces: Vec<String> = Vec::new();
+        let mut iface_map: FxHashMap<&str, IfaceOrdinal> = FxHashMap::default();
+        let mut neighbors: Vec<IpAddr> = Vec::new();
+        let mut neighbor_map: FxHashMap<IpAddr, NeighborSlot> = FxHashMap::default();
+        let mut next_vrfs: Vec<String> = Vec::new();
+        let mut vrf_map: FxHashMap<&str, VrfId> = FxHashMap::default();
+        let mut overflow: Vec<(u32, Option<u32>)> = Vec::new();
+        let mut overflow_map: FxHashMap<(u32, Option<u32>), u16> = FxHashMap::default();
+
+        let mut entries: Vec<PackedRibEntry> = Vec::with_capacity(rib.len());
+
+        for (&prefix, routes) in rib.routes() {
+            let prefix_id = arena.prefixes.intern(prefix);
+            // Group ECMP routes sharing (protocol, admin_distance, metric, tag) into one
+            // PackedRibEntry; if distinct metadata exists for the same prefix, emit one
+            // entry per group to preserve 100% lossless round-trip fidelity.
+            let mut by_meta: BTreeMap<(RouteProtocol, u8, u32, Option<u32>), Vec<CompactNextHop>> =
+                BTreeMap::new();
+            for route in routes {
+                let compact_nh = match &route.next_hop {
+                    RibNextHop::Connected { interface } => CompactNextHop::Connected {
+                        iface: intern_iface(interface, &mut ifaces, &mut iface_map),
+                    },
+                    RibNextHop::Interface { interface } => CompactNextHop::Forward {
+                        iface: intern_iface(interface, &mut ifaces, &mut iface_map),
+                        neighbor: NeighborSlot::NONE,
+                    },
+                    RibNextHop::InterfaceAndIp { interface, address } => CompactNextHop::Forward {
+                        iface: intern_iface(interface, &mut ifaces, &mut iface_map),
+                        neighbor: intern_neighbor(*address, &mut neighbors, &mut neighbor_map),
+                    },
+                    RibNextHop::Ip { address } => CompactNextHop::Ip {
+                        neighbor: intern_neighbor(*address, &mut neighbors, &mut neighbor_map),
+                    },
+                    RibNextHop::Discard => CompactNextHop::Discard,
+                    RibNextHop::NextVrf { vrf } => CompactNextHop::NextVrf {
+                        vrf: intern_vrf(vrf, &mut next_vrfs, &mut vrf_map),
+                    },
+                };
+                by_meta
+                    .entry((
+                        route.protocol,
+                        route.admin_distance,
+                        route.metric,
+                        route.tag,
+                    ))
+                    .or_default()
+                    .push(compact_nh);
+            }
+
+            for ((proto, ad, metric, tag), nhs) in by_meta {
+                let nh_group = arena.next_hop_groups.intern(nhs);
+                let metric_slot = if tag.is_none() && metric < u32::from(OVERFLOW_FLAG) {
+                    u16::try_from(metric).unwrap_or_else(|_| unreachable!())
+                } else {
+                    let idx = *overflow_map.entry((metric, tag)).or_insert_with(|| {
+                        let next = u16::try_from(overflow.len()).unwrap_or_else(|_| unreachable!());
+                        overflow.push((metric, tag));
+                        next
+                    });
+                    OVERFLOW_FLAG | (idx & OVERFLOW_MASK)
+                };
+                entries.push(PackedRibEntry {
+                    prefix: prefix_id,
+                    nh_group,
+                    proto_ad: PackedRibEntry::pack_proto_ad(proto, ad),
+                    metric_slot,
+                });
+            }
+        }
+
+        entries.sort_unstable();
+        Self {
+            vrf: rib.vrf().to_string(),
+            entries: Arc::from(entries),
+            ifaces: ifaces.into_boxed_slice(),
+            neighbors: neighbors.into_boxed_slice(),
+            next_vrfs: next_vrfs.into_boxed_slice(),
+            metric_tag_overflow: overflow.into_boxed_slice(),
+        }
+    }
+
+    /// Reconstructs an equivalent [`VrfRib`] using `arena`.
+    #[must_use]
+    pub fn to_vrf_rib(&self, arena: &RouteArena) -> VrfRib {
+        let mut routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
+        for entry in self.entries.iter() {
+            let Some(prefix) = arena.prefixes.get(entry.prefix) else {
+                continue;
+            };
+            let Some(nhs) = arena.next_hop_groups.get(entry.nh_group) else {
+                continue;
+            };
+            let (metric, tag) = if (entry.metric_slot & OVERFLOW_FLAG) != 0 {
+                let idx = usize::from(entry.metric_slot & OVERFLOW_MASK);
+                self.metric_tag_overflow
+                    .get(idx)
+                    .copied()
+                    .unwrap_or((0, None))
+            } else {
+                (u32::from(entry.metric_slot), None)
+            };
+            let bucket = routes.entry(prefix).or_default();
+            for &nh in nhs {
+                let next_hop = match nh {
+                    CompactNextHop::Connected { iface } => RibNextHop::Connected {
+                        interface: self
+                            .ifaces
+                            .get(usize::from(iface.0))
+                            .cloned()
+                            .unwrap_or_default(),
+                    },
+                    CompactNextHop::Forward { iface, neighbor } => {
+                        let interface = self
+                            .ifaces
+                            .get(usize::from(iface.0))
+                            .cloned()
+                            .unwrap_or_default();
+                        if neighbor.is_none() {
+                            RibNextHop::Interface { interface }
+                        } else if let Some(&address) = self.neighbors.get(usize::from(neighbor.0)) {
+                            RibNextHop::InterfaceAndIp { interface, address }
+                        } else {
+                            RibNextHop::Interface { interface }
+                        }
+                    }
+                    CompactNextHop::Ip { neighbor } => {
+                        let Some(&address) = self.neighbors.get(usize::from(neighbor.0)) else {
+                            continue;
+                        };
+                        RibNextHop::Ip { address }
+                    }
+                    CompactNextHop::Discard => RibNextHop::Discard,
+                    CompactNextHop::NextVrf { vrf } => RibNextHop::NextVrf {
+                        vrf: self
+                            .next_vrfs
+                            .get(usize::from(vrf.0))
+                            .cloned()
+                            .unwrap_or_default(),
+                    },
+                };
+                bucket.push(RibRoute {
+                    prefix,
+                    protocol: entry.protocol(),
+                    admin_distance: entry.admin_distance(),
+                    metric,
+                    next_hop,
+                    tag,
+                });
+            }
+        }
+        for bucket in routes.values_mut() {
+            bucket.sort();
+            bucket.dedup();
+        }
+        VrfRib::from_routes_map(&self.vrf, routes)
+    }
+
+    /// Returns the VRF name.
+    #[must_use]
+    pub fn vrf(&self) -> &str {
+        &self.vrf
+    }
+
+    /// Returns the sorted `12 B` [`PackedRibEntry`] slice.
+    #[must_use]
+    pub const fn entries(&self) -> &Arc<[PackedRibEntry]> {
+        &self.entries
+    }
+
+    /// Returns the number of packed entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the byte size of the packed entry table and device-local binding tables.
+    #[must_use]
+    pub fn packed_bytes(&self) -> usize {
+        let iface_bytes: usize = self.ifaces.iter().map(String::len).sum();
+        let vrf_bytes: usize = self.next_vrfs.iter().map(String::len).sum();
+        self.entries.len() * size_of::<PackedRibEntry>()
+            + self.ifaces.len() * size_of::<String>()
+            + iface_bytes
+            + self.neighbors.len() * size_of::<IpAddr>()
+            + self.next_vrfs.len() * size_of::<String>()
+            + vrf_bytes
+            + self.metric_tag_overflow.len() * size_of::<(u32, Option<u32>)>()
+    }
+}
+
+/// Compact arena-backed BGP table using `12 B` [`PackedBgpEntry`] slices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedBgpTable {
+    entries: Arc<[PackedBgpEntry]>,
+    peers: Box<[(IpAddr, Ipv4Addr)]>,
+    next_hops: Box<[IpAddr]>,
+}
+
+impl PackedBgpTable {
+    /// Packs a `BTreeMap<IpPrefix, BgpRoute>` Loc-RIB into a [`PackedBgpTable`].
+    pub fn from_bgp_loc_rib(routes: &BTreeMap<IpPrefix, BgpRoute>, arena: &mut RouteArena) -> Self {
+        let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
+        let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
+        let mut next_hops: Vec<IpAddr> = Vec::new();
+        let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
+        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(routes.len());
+
+        for (&prefix, route) in routes {
+            let prefix_id = arena.prefixes.intern(prefix);
+            let attr_id = arena.path_attrs.intern_from_bgp_route(route);
+            let peer_slot = *peer_map
+                .entry((route.peer_ip, route.origin_router_id))
+                .or_insert_with(|| {
+                    let idx = u16::try_from(peers.len()).unwrap_or_else(|_| unreachable!());
+                    peers.push((route.peer_ip, route.origin_router_id));
+                    idx
+                });
+            let nh_slot = *nh_map.entry(route.next_hop).or_insert_with(|| {
+                let idx = u16::try_from(next_hops.len()).unwrap_or_else(|_| unreachable!());
+                next_hops.push(route.next_hop);
+                idx
+            });
+            entries.push(PackedBgpEntry {
+                prefix: prefix_id,
+                attr: attr_id,
+                peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
+            });
+        }
+        entries.sort_unstable();
+        Self {
+            entries: Arc::from(entries),
+            peers: peers.into_boxed_slice(),
+            next_hops: next_hops.into_boxed_slice(),
+        }
+    }
+
+    /// Reconstructs the `BTreeMap<IpPrefix, BgpRoute>` Loc-RIB using `arena`.
+    #[must_use]
+    pub fn to_bgp_loc_rib(&self, arena: &RouteArena) -> BTreeMap<IpPrefix, BgpRoute> {
+        let mut out = BTreeMap::new();
+        for entry in self.entries.iter() {
+            let Some(prefix) = arena.prefixes.get(entry.prefix) else {
+                continue;
+            };
+            let Some(attrs) = arena.path_attrs.get(entry.attr) else {
+                continue;
+            };
+            let Some(&(peer_ip, origin_router_id)) = self.peers.get(usize::from(entry.peer_slot()))
+            else {
+                continue;
+            };
+            let Some(&next_hop) = self.next_hops.get(usize::from(entry.nh_slot())) else {
+                continue;
+            };
+            out.insert(
+                prefix,
+                BgpRoute {
+                    prefix,
+                    next_hop,
+                    is_ebgp: attrs.is_ebgp,
+                    weight: attrs.weight,
+                    local_preference: attrs.local_pref,
+                    as_path: attrs.as_path.to_vec(),
+                    confed_as_path: attrs.confed_as_path.to_vec(),
+                    origin: attrs.origin,
+                    med: attrs.med,
+                    communities: arena.path_attrs.reconstruct_communities(attrs),
+                    tag: attrs.tag,
+                    origin_router_id,
+                    peer_ip,
+                    locally_originated: attrs.locally_originated,
+                },
+            );
+        }
+        out
+    }
+
+    /// Returns the sorted `12 B` [`PackedBgpEntry`] slice.
+    #[must_use]
+    pub const fn entries(&self) -> &Arc<[PackedBgpEntry]> {
+        &self.entries
+    }
+
+    /// Returns the number of packed BGP routes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the byte footprint of the packed BGP entries and local tables.
+    #[must_use]
+    pub fn packed_bytes(&self) -> usize {
+        self.entries.len() * size_of::<PackedBgpEntry>()
+            + self.peers.len() * size_of::<(IpAddr, Ipv4Addr)>()
+            + self.next_hops.len() * size_of::<IpAddr>()
+    }
+}
+
+fn intern_iface<'a>(
+    name: &'a str,
+    ifaces: &mut Vec<String>,
+    map: &mut FxHashMap<&'a str, IfaceOrdinal>,
+) -> IfaceOrdinal {
+    *map.entry(name).or_insert_with(|| {
+        let ord = IfaceOrdinal(u16::try_from(ifaces.len()).unwrap_or_else(|_| unreachable!()));
+        ifaces.push(name.to_string());
+        ord
+    })
+}
+
+fn intern_neighbor(
+    ip: IpAddr,
+    neighbors: &mut Vec<IpAddr>,
+    map: &mut FxHashMap<IpAddr, NeighborSlot>,
+) -> NeighborSlot {
+    *map.entry(ip).or_insert_with(|| {
+        let slot = NeighborSlot(u16::try_from(neighbors.len()).unwrap_or_else(|_| unreachable!()));
+        neighbors.push(ip);
+        slot
+    })
+}
+
+fn intern_vrf<'a>(
+    vrf: &'a str,
+    vrfs: &mut Vec<String>,
+    map: &mut FxHashMap<&'a str, VrfId>,
+) -> VrfId {
+    *map.entry(vrf).or_insert_with(|| {
+        let id = VrfId(u16::try_from(vrfs.len()).unwrap_or_else(|_| unreachable!()));
+        vrfs.push(vrf.to_string());
+        id
+    })
+}
