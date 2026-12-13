@@ -8,10 +8,12 @@
 //! - [`RoutesQuestion`], [`EdgesQuestion`] (Layer 1 / Layer 2 / Layer 3), & [`InterfacePropertiesQuestion`]
 //! - [`UndefinedReferencesQuestion`] & [`UnusedStructuresQuestion`]
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
 use hier_config_dataplane::{
     BddArena, BddId, BddLimitError, DEFAULT_MAX_BDD_NODES, Dataplane, Flow, FlowDisposition,
@@ -27,7 +29,9 @@ use hier_config_ir::{
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{
+    AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue, RowSchema,
+};
 
 /// Error returned when executing a symbolic or parameterized question fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1331,6 +1335,22 @@ impl RoutesQuestion {
 
     /// Queries the compiled [`Dataplane`] RIBs and returns a sorted [`AnswerTable`].
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
+        const ROUTES_SCHEMA_COLS: &[&str] = &[
+            "admin_distance",
+            "metric",
+            "network",
+            "next_hop_interface",
+            "next_hop_ip",
+            "next_hop_type",
+            "next_vrf",
+            "node",
+            "protocol",
+            "tag",
+            "vrf",
+        ];
+        // Declared column order after (node, vrf), which are already sorted by `dataplane.ribs()`.
+        const ROUTES_SORT_INDICES: [usize; 9] = [2, 8, 0, 1, 5, 4, 3, 6, 9];
+
         let columns = vec![
             AnswerColumn::new("node", AnswerColumnType::String),
             AnswerColumn::new("vrf", AnswerColumnType::String),
@@ -1345,7 +1365,26 @@ impl RoutesQuestion {
             AnswerColumn::new("tag", AnswerColumnType::Integer),
         ];
 
-        let mut rows = Vec::new();
+        let schema = RowSchema::from_sorted_static(ROUTES_SCHEMA_COLS);
+
+        let mut total_routes = 0usize;
+        if self.prefix.is_none() && self.protocols.is_empty() {
+            for (node_name, vrf_ribs) in dataplane.ribs() {
+                if !matches_filter_list(&self.nodes, node_name) {
+                    continue;
+                }
+                for (vrf_name, rib) in vrf_ribs {
+                    if !matches_filter_list(&self.vrfs, vrf_name) {
+                        continue;
+                    }
+                    for routes in rib.routes().values() {
+                        total_routes += routes.len();
+                    }
+                }
+            }
+        }
+
+        let mut rows = Vec::with_capacity(total_routes);
         for (node_name, vrf_ribs) in dataplane.ribs() {
             if !matches_filter_list(&self.nodes, node_name) {
                 continue;
@@ -1354,7 +1393,8 @@ impl RoutesQuestion {
                 if !matches_filter_list(&self.vrfs, vrf_name) {
                     continue;
                 }
-                for route in rib.all_routes() {
+                let batch_start = rows.len();
+                for route in rib.routes().values().flat_map(|v| v.iter()) {
                     if let Some(target_prefix) = self.prefix
                         && route.prefix != target_prefix
                     {
@@ -1364,25 +1404,107 @@ impl RoutesQuestion {
                         continue;
                     }
                     let (nh_type, nh_ip, nh_iface, next_vrf) = unpack_next_hop(&route.next_hop);
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("node", node_name.clone())
-                            .with_value("vrf", vrf_name.clone())
-                            .with_value("network", route.prefix.to_string())
-                            .with_value("protocol", route_protocol_name(route.protocol))
-                            .with_value("admin_distance", route.admin_distance)
-                            .with_value("metric", route.metric)
-                            .with_value("next_hop_type", nh_type)
-                            .with_value("next_hop_ip", nh_ip)
-                            .with_value("next_hop_interface", nh_iface)
-                            .with_value("next_vrf", next_vrf)
-                            .with_value("tag", route.tag),
-                    );
+                    rows.push(AnswerRow::from_schema_values(
+                        Arc::clone(&schema),
+                        Box::new([
+                            AnswerValue::from(route.admin_distance),
+                            AnswerValue::from(route.metric),
+                            AnswerValue::String(format_ip_prefix_fast(route.prefix)),
+                            AnswerValue::from(nh_iface),
+                            AnswerValue::from(nh_ip),
+                            AnswerValue::String(nh_type.to_owned()),
+                            AnswerValue::from(next_vrf),
+                            AnswerValue::String(node_name.clone()),
+                            AnswerValue::String(route_protocol_name(route.protocol).to_owned()),
+                            AnswerValue::from(route.tag),
+                            AnswerValue::String(vrf_name.clone()),
+                        ]),
+                    ));
                 }
+                rows[batch_start..].sort_unstable_by(|a, b| {
+                    let (Some(va), Some(vb)) = (a.schema_values(&schema), b.schema_values(&schema))
+                    else {
+                        return a.cmp(b);
+                    };
+                    for idx in ROUTES_SORT_INDICES {
+                        let ord = va[idx].cmp(&vb[idx]);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    Ordering::Equal
+                });
             }
         }
 
-        AnswerTable::new("routes", columns).with_rows(rows)
+        AnswerTable::from_sorted_rows("routes", columns, rows)
+    }
+}
+
+#[inline]
+const fn push_u8_dec(buf: &mut [u8], pos: &mut usize, v: u8) {
+    if v >= 100 {
+        buf[*pos] = b'0' + (v / 100);
+        *pos += 1;
+        buf[*pos] = b'0' + ((v / 10) % 10);
+        *pos += 1;
+        buf[*pos] = b'0' + (v % 10);
+    } else if v >= 10 {
+        buf[*pos] = b'0' + (v / 10);
+        *pos += 1;
+        buf[*pos] = b'0' + (v % 10);
+    } else {
+        buf[*pos] = b'0' + v;
+    }
+    *pos += 1;
+}
+
+fn format_ipv4_fast(addr: Ipv4Addr) -> String {
+    let [a, b, c, d] = addr.octets();
+    let mut buf = [0u8; 15];
+    let mut pos = 0usize;
+    push_u8_dec(&mut buf, &mut pos, a);
+    buf[pos] = b'.';
+    pos += 1;
+    push_u8_dec(&mut buf, &mut pos, b);
+    buf[pos] = b'.';
+    pos += 1;
+    push_u8_dec(&mut buf, &mut pos, c);
+    buf[pos] = b'.';
+    pos += 1;
+    push_u8_dec(&mut buf, &mut pos, d);
+    String::from_utf8(buf[..pos].to_vec()).unwrap_or_else(|_| addr.to_string())
+}
+
+fn format_ip_addr_fast(addr: IpAddr) -> String {
+    match addr {
+        IpAddr::V4(v4) => format_ipv4_fast(v4),
+        IpAddr::V6(v6) => v6.to_string(),
+    }
+}
+
+fn format_ip_prefix_fast(prefix: IrIpPrefix) -> String {
+    match prefix {
+        IrIpPrefix::V4(v4_prefix) => {
+            let [o0, o1, o2, o3] = v4_prefix.addr().octets();
+            let mut buf = [0u8; 18];
+            let mut pos = 0usize;
+            push_u8_dec(&mut buf, &mut pos, o0);
+            buf[pos] = b'.';
+            pos += 1;
+            push_u8_dec(&mut buf, &mut pos, o1);
+            buf[pos] = b'.';
+            pos += 1;
+            push_u8_dec(&mut buf, &mut pos, o2);
+            buf[pos] = b'.';
+            pos += 1;
+            push_u8_dec(&mut buf, &mut pos, o3);
+            buf[pos] = b'/';
+            pos += 1;
+            push_u8_dec(&mut buf, &mut pos, v4_prefix.prefix_len());
+            String::from_utf8(buf[..pos].to_vec()).unwrap_or_else(|_| prefix.to_string())
+        }
+        IrIpPrefix::V6(_) => prefix.to_string(),
     }
 }
 
@@ -1391,11 +1513,11 @@ fn unpack_next_hop(
 ) -> (&'static str, Option<String>, Option<String>, Option<String>) {
     match next_hop {
         RibNextHop::Connected { interface } => ("connected", None, Some(interface.clone()), None),
-        RibNextHop::Ip { address } => ("ip", Some(address.to_string()), None, None),
+        RibNextHop::Ip { address } => ("ip", Some(format_ip_addr_fast(*address)), None, None),
         RibNextHop::Interface { interface } => ("interface", None, Some(interface.clone()), None),
         RibNextHop::InterfaceAndIp { interface, address } => (
             "interface_and_ip",
-            Some(address.to_string()),
+            Some(format_ip_addr_fast(*address)),
             Some(interface.clone()),
             None,
         ),

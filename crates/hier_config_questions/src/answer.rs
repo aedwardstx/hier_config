@@ -2,11 +2,15 @@
 //! `AnswerRow`, `AnswerValue`) with canonical sorting and `serde_json`
 //! serialization.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::ser::{SerializeMap, SerializeStruct};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Column data type in an [`AnswerTable`] schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -238,23 +242,236 @@ impl From<BTreeMap<String, Self>> for AnswerValue {
     }
 }
 
+/// Shared, canonically sorted column-name list for schema-backed [`AnswerRow`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RowSchema {
+    columns: Box<[Cow<'static, str>]>,
+}
+
+impl RowSchema {
+    /// Creates a [`RowSchema`] from column names that are already sorted and deduplicated.
+    pub(crate) fn from_sorted_static(columns: &'static [&'static str]) -> Arc<Self> {
+        debug_assert!(columns.windows(2).all(|w| w[0] < w[1]));
+        Arc::new(Self {
+            columns: columns.iter().map(|&s| Cow::Borrowed(s)).collect(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn index_of(&self, column: &str) -> Option<usize> {
+        self.columns
+            .binary_search_by(|c| c.as_ref().cmp(column))
+            .ok()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RowStorage {
+    Entries(Vec<(Cow<'static, str>, AnswerValue)>),
+    Schema {
+        schema: Arc<RowSchema>,
+        values: Box<[AnswerValue]>,
+    },
+}
+
+/// Borrowed iterator over `(column_name, value)` pairs of an [`AnswerRow`] in
+/// canonical sorted column-name order.
+#[derive(Debug, Clone)]
+pub struct AnswerRowValues<'a> {
+    inner: AnswerRowValuesInner<'a>,
+}
+
+#[derive(Debug, Clone)]
+enum AnswerRowValuesInner<'a> {
+    Entries(std::slice::Iter<'a, (Cow<'static, str>, AnswerValue)>),
+    Schema(
+        std::iter::Zip<std::slice::Iter<'a, Cow<'static, str>>, std::slice::Iter<'a, AnswerValue>>,
+    ),
+}
+
+impl<'a> Iterator for AnswerRowValues<'a> {
+    type Item = (&'a str, &'a AnswerValue);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            AnswerRowValuesInner::Entries(it) => it.next().map(|(k, v)| (k.as_ref(), v)),
+            AnswerRowValuesInner::Schema(it) => it.next().map(|(k, v)| (k.as_ref(), v)),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.inner {
+            AnswerRowValuesInner::Entries(it) => it.size_hint(),
+            AnswerRowValuesInner::Schema(it) => it.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for AnswerRowValues<'_> {}
+
+struct RowValuesMapSerializer<'a>(&'a AnswerRow);
+
+impl Serialize for RowValuesMapSerializer<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in self.0.values() {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
 /// Single row in an [`AnswerTable`], keyed by column name.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct AnswerRow {
-    values: BTreeMap<String, AnswerValue>,
+    storage: RowStorage,
+}
+
+impl Default for AnswerRow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for AnswerRow {
+    fn eq(&self, other: &Self) -> bool {
+        if let (
+            RowStorage::Schema {
+                schema: sa,
+                values: va,
+            },
+            RowStorage::Schema {
+                schema: sb,
+                values: vb,
+            },
+        ) = (&self.storage, &other.storage)
+            && Arc::ptr_eq(sa, sb)
+        {
+            return va == vb;
+        }
+        self.len() == other.len() && self.values().eq(other.values())
+    }
+}
+
+impl Eq for AnswerRow {}
+
+impl PartialOrd for AnswerRow {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AnswerRow {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if let (
+            RowStorage::Schema {
+                schema: sa,
+                values: va,
+            },
+            RowStorage::Schema {
+                schema: sb,
+                values: vb,
+            },
+        ) = (&self.storage, &other.storage)
+            && Arc::ptr_eq(sa, sb)
+        {
+            return va.cmp(vb);
+        }
+        self.values().cmp(other.values())
+    }
+}
+
+impl Hash for AnswerRow {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.len().hash(state);
+        for (k, v) in self.values() {
+            k.hash(state);
+            v.hash(state);
+        }
+    }
+}
+
+impl Serialize for AnswerRow {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("AnswerRow", 1)?;
+        s.serialize_field("values", &RowValuesMapSerializer(self))?;
+        s.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for AnswerRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct AnswerRowWire {
+            values: BTreeMap<String, AnswerValue>,
+        }
+        let wire = AnswerRowWire::deserialize(deserializer)?;
+        let entries = wire
+            .values
+            .into_iter()
+            .map(|(k, v)| (Cow::Owned(k), v))
+            .collect();
+        Ok(Self {
+            storage: RowStorage::Entries(entries),
+        })
+    }
 }
 
 impl AnswerRow {
     /// Creates an empty [`AnswerRow`].
     pub const fn new() -> Self {
         Self {
-            values: BTreeMap::new(),
+            storage: RowStorage::Entries(Vec::new()),
+        }
+    }
+
+    /// Creates a compact schema-backed [`AnswerRow`] whose values align 1-to-1 with `schema`.
+    pub(crate) fn from_schema_values(schema: Arc<RowSchema>, values: Box<[AnswerValue]>) -> Self {
+        debug_assert_eq!(schema.columns.len(), values.len());
+        Self {
+            storage: RowStorage::Schema { schema, values },
+        }
+    }
+
+    /// Returns the raw value slice if this row uses `schema`.
+    #[inline]
+    pub(crate) fn schema_values(&self, schema: &Arc<RowSchema>) -> Option<&[AnswerValue]> {
+        match &self.storage {
+            RowStorage::Schema { schema: s, values } if Arc::ptr_eq(s, schema) => Some(values),
+            _ => None,
         }
     }
 
     /// Inserts a `(column, value)` pair into this row.
     pub fn insert(&mut self, column: impl Into<String>, value: impl Into<AnswerValue>) {
-        self.values.insert(column.into(), value.into());
+        let key = column.into();
+        let val = value.into();
+        let entries = match &mut self.storage {
+            RowStorage::Entries(entries) => entries,
+            RowStorage::Schema { schema, values } => {
+                if let Some(idx) = schema.index_of(&key) {
+                    values[idx] = val;
+                    return;
+                }
+                let converted: Vec<(Cow<'static, str>, AnswerValue)> = schema
+                    .columns
+                    .iter()
+                    .cloned()
+                    .zip(std::mem::take(values).into_vec())
+                    .collect();
+                self.storage = RowStorage::Entries(converted);
+                match &mut self.storage {
+                    RowStorage::Entries(entries) => entries,
+                    RowStorage::Schema { .. } => unreachable!(),
+                }
+            }
+        };
+        match entries.binary_search_by(|(k, _)| k.as_ref().cmp(key.as_str())) {
+            Ok(idx) => entries[idx].1 = val,
+            Err(idx) => entries.insert(idx, (Cow::Owned(key), val)),
+        }
     }
 
     /// Builder-style insertion of a `(column, value)` pair.
@@ -266,22 +483,39 @@ impl AnswerRow {
 
     /// Looks up the value for `column`, if present.
     pub fn get(&self, column: &str) -> Option<&AnswerValue> {
-        self.values.get(column)
+        match &self.storage {
+            RowStorage::Entries(entries) => entries
+                .binary_search_by(|(k, _)| k.as_ref().cmp(column))
+                .ok()
+                .map(|idx| &entries[idx].1),
+            RowStorage::Schema { schema, values } => {
+                schema.index_of(column).map(|idx| &values[idx])
+            }
+        }
     }
 
-    /// Returns the underlying ordered map of column values.
-    pub const fn values(&self) -> &BTreeMap<String, AnswerValue> {
-        &self.values
+    /// Returns an iterator over `(column, value)` pairs in canonical sorted column-name order.
+    pub fn values(&self) -> AnswerRowValues<'_> {
+        let inner = match &self.storage {
+            RowStorage::Entries(entries) => AnswerRowValuesInner::Entries(entries.iter()),
+            RowStorage::Schema { schema, values } => {
+                AnswerRowValuesInner::Schema(schema.columns.iter().zip(values.iter()))
+            }
+        };
+        AnswerRowValues { inner }
     }
 
     /// Returns the number of populated columns in this row.
     pub fn len(&self) -> usize {
-        self.values.len()
+        match &self.storage {
+            RowStorage::Entries(entries) => entries.len(),
+            RowStorage::Schema { values, .. } => values.len(),
+        }
     }
 
     /// Returns `true` if this row has no populated columns.
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.len() == 0
     }
 }
 
@@ -311,6 +545,20 @@ impl AnswerTable {
         self
     }
 
+    /// Populates rows that are already canonically sorted according to column order.
+    #[must_use]
+    pub(crate) fn from_sorted_rows(
+        question: impl Into<String>,
+        columns: Vec<AnswerColumn>,
+        rows: Vec<AnswerRow>,
+    ) -> Self {
+        Self {
+            question: question.into(),
+            columns,
+            rows,
+        }
+    }
+
     /// Appends a single row without re-sorting; call [`Self::sort_rows`] afterwards if needed.
     pub fn push_row(&mut self, row: AnswerRow) {
         self.rows.push(row);
@@ -319,10 +567,39 @@ impl AnswerTable {
     /// Canonically sorts all rows by declared column order, breaking ties via
     /// full [`AnswerRow`] lexicographical ordering.
     pub fn sort_rows(&mut self) {
-        let col_names: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
+        if self.rows.len() <= 1 {
+            return;
+        }
+        if let Some(RowStorage::Schema { schema, .. }) = self.rows.first().map(|r| &r.storage)
+            && self.rows.iter().all(|r| r.schema_values(schema).is_some())
+        {
+            let schema = Arc::clone(schema);
+            let col_indices: Vec<Option<usize>> = self
+                .columns
+                .iter()
+                .map(|c| schema.index_of(&c.name))
+                .collect();
+            self.rows.sort_by(|a, b| {
+                let (Some(va), Some(vb)) = (a.schema_values(&schema), b.schema_values(&schema))
+                else {
+                    return a.cmp(b);
+                };
+                for &idx in &col_indices {
+                    if let Some(i) = idx {
+                        let ord = va[i].cmp(&vb[i]);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                }
+                va.cmp(vb)
+            });
+            return;
+        }
+        let columns = &self.columns;
         self.rows.sort_by(|a, b| {
-            for col in &col_names {
-                let ord = a.get(col).cmp(&b.get(col));
+            for col in columns {
+                let ord = a.get(&col.name).cmp(&b.get(&col.name));
                 if ord != Ordering::Equal {
                     return ord;
                 }
@@ -446,5 +723,61 @@ mod tests {
         let map_val = AnswerValue::from(map);
         assert_eq!(map_val.as_map().map(BTreeMap::len), Some(2));
         assert_eq!(map_val.to_string(), "{a: 1, b: false}");
+    }
+
+    #[test]
+    fn schema_backed_rows_match_entry_rows_across_eq_ord_serde_and_mutation() {
+        let schema = RowSchema::from_sorted_static(&["active", "metric", "node"]);
+        let mut s_row = AnswerRow::from_schema_values(
+            Arc::clone(&schema),
+            Box::new([
+                AnswerValue::from(true),
+                AnswerValue::from(5_u32),
+                AnswerValue::from("r1"),
+            ]),
+        );
+        let e_row = AnswerRow::new()
+            .with_value("node", "r1")
+            .with_value("metric", 5_u32)
+            .with_value("active", true);
+
+        assert_eq!(s_row, e_row);
+        assert_eq!(s_row.cmp(&e_row), Ordering::Equal);
+        assert_eq!(s_row.len(), 3);
+        assert!(!s_row.is_empty());
+        assert_eq!(s_row.get("node").and_then(AnswerValue::as_str), Some("r1"));
+        assert_eq!(s_row.get("missing"), None);
+
+        let cols = vec![
+            AnswerColumn::new("node", AnswerColumnType::String),
+            AnswerColumn::new("metric", AnswerColumnType::Integer),
+            AnswerColumn::new("active", AnswerColumnType::Boolean),
+        ];
+        let s_row_b = AnswerRow::from_schema_values(
+            Arc::clone(&schema),
+            Box::new([
+                AnswerValue::from(false),
+                AnswerValue::from(1_u32),
+                AnswerValue::from("r2"),
+            ]),
+        );
+        let table = AnswerTable::new("test", cols).with_rows(vec![s_row_b, s_row.clone()]);
+        assert_eq!(
+            table.rows()[0].get("node").and_then(AnswerValue::as_str),
+            Some("r1")
+        );
+        let json = table.to_json().expect("serialize schema rows");
+        let parsed: AnswerTable = serde_json::from_str(&json).expect("deserialize schema rows");
+        assert_eq!(parsed, table);
+
+        // In-place update on existing schema column and copy-on-write on new column.
+        s_row.insert("metric", 9_u32);
+        assert_eq!(s_row.get("metric").and_then(AnswerValue::as_u64), Some(9));
+        s_row.insert("extra", "val");
+        assert_eq!(s_row.len(), 4);
+        assert_eq!(
+            s_row.get("extra").and_then(AnswerValue::as_str),
+            Some("val")
+        );
     }
 }

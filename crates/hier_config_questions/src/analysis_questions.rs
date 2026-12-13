@@ -11,7 +11,7 @@
 //! - [`PrefixTracerQuestion`] (`prefixTracer`)
 //! - [`FilterTableQuestion`] (`filterTable`)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -29,7 +29,7 @@ use hier_config_ir::{
     acl_matches_route_prefix, evaluate_policy_chain, is_loopback_interface_name,
     prefix_list_matches,
 };
-use hier_config_topology::{NetworkSnapshot, NodeInterface};
+use hier_config_topology::NetworkSnapshot;
 
 use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
 use crate::questions::{HeaderConstraint, QuestionError, disposition_name};
@@ -416,6 +416,41 @@ struct LoopPrunePlan {
     has_ipv6: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SweepEvent {
+    /// Packed `(pos << 9) | (plen << 1) | is_enter`.
+    key: u64,
+    vrf_idx: u32,
+    action_id: u32,
+}
+
+impl SweepEvent {
+    #[inline]
+    const fn new(pos: u64, is_enter: bool, plen: u8, vrf_idx: u32, action_id: u32) -> Self {
+        let key = (pos << 9) | ((plen as u64) << 1) | (is_enter as u64);
+        Self {
+            key,
+            vrf_idx,
+            action_id,
+        }
+    }
+
+    #[inline]
+    const fn pos(self) -> u64 {
+        self.key >> 9
+    }
+
+    #[inline]
+    const fn plen(self) -> u8 {
+        ((self.key >> 1) & 0xff) as u8
+    }
+
+    #[inline]
+    const fn is_enter(self) -> bool {
+        (self.key & 1) != 0
+    }
+}
+
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Option<LoopPrunePlan> {
     let snapshot = dataplane.snapshot();
@@ -437,7 +472,7 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         }
     }
 
-    let mut vrf_indices: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut vrf_indices: HashMap<(&str, &str), usize> = HashMap::new();
     let mut vrf_list: Vec<(&str, &str)> = Vec::new();
     for (node, vrfs) in dataplane.fibs() {
         for vrf in vrfs.keys() {
@@ -453,26 +488,49 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
             has_ipv6: false,
         });
     }
+    if u32::try_from(num_vrfs).is_err()
+        || num_vrfs == usize::try_from(u32::MAX).unwrap_or(usize::MAX)
+    {
+        return None;
+    }
 
-    let mut target_sets: Vec<Vec<usize>> = Vec::new();
-    let mut target_intern: BTreeMap<Vec<usize>, u32> = BTreeMap::new();
-    let mut intern_targets = |mut targets: Vec<usize>| -> u32 {
-        targets.sort_unstable();
-        targets.dedup();
-        if let Some(&id) = target_intern.get(&targets) {
-            return id;
+    // Precompute IPv4 Layer 3 adjacency lookup `node1 -> Vec<(iface1, peer_v4_bits, dst_vrf_idx)>`
+    // once for the whole snapshot, avoiding per-FIB-entry String/NodeInterface allocations and lookups.
+    let mut l3_ipv4_by_node: HashMap<&str, Vec<(&str, u32, usize)>> = HashMap::new();
+    for edge in dataplane.topology().layer3.edges() {
+        let IpAddr::V4(peer_v4) = edge.ip2 else {
+            continue;
+        };
+        let dst_vrf = snapshot
+            .device(&edge.node2.node)
+            .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+            .and_then(|i| i.vrf.as_deref())
+            .unwrap_or(DEFAULT_VRF);
+        if let Some(&dst_idx) = vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf)) {
+            l3_ipv4_by_node
+                .entry(edge.node1.node.as_str())
+                .or_default()
+                .push((edge.node1.interface.as_str(), peer_v4.to_bits(), dst_idx));
         }
-        let id = u32::try_from(target_sets.len()).unwrap_or(u32::MAX);
-        target_sets.push(targets.clone());
-        target_intern.insert(targets, id);
-        id
-    };
+    }
 
-    // Map each IPv4 Layer 3 edge endpoint to its target `(node2, vrf2)` index,
-    // and collect peer host IPs so `DeliverToSubnet` peer hops are tracked accurately.
-    let mut deliver_peer_targets: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
-    let mut events: Vec<(u64, bool, u8, usize, u32)> = Vec::new();
+    // Action ID `0` is always the empty target set (no outgoing forwarding edges).
+    let mut target_sets: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut single_target_action: Vec<u32> = vec![u32::MAX; num_vrfs];
+    let mut multi_target_intern: HashMap<Vec<usize>, u32> = HashMap::new();
+
+    // Estimate total FIB entries to preallocate `events` once.
+    let mut est_fib_entries = 0usize;
+    for &(node, vrf) in &vrf_list {
+        if let Some(fib) = dataplane.vrf_fib(node, vrf) {
+            est_fib_entries += fib.ipv4_entries_most_specific_first().len();
+        }
+    }
+
+    let mut deliver_peer_targets: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+    let mut events: Vec<SweepEvent> = Vec::with_capacity(est_fib_entries.saturating_mul(2) + 64);
     let mut has_ipv6 = false;
+    let mut targets: Vec<usize> = Vec::new();
 
     for (vrf_idx, &(node, vrf)) in vrf_list.iter().enumerate() {
         let Some(fib) = dataplane.vrf_fib(node, vrf) else {
@@ -481,8 +539,10 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         if !fib.ipv6_entries_most_specific_first().is_empty() {
             has_ipv6 = true;
         }
+        let vrf_idx_u32 = u32::try_from(vrf_idx).ok()?;
+        let node_nbrs = l3_ipv4_by_node.get(node).map_or(&[][..], Vec::as_slice);
         for (prefix, actions) in fib.ipv4_entries_most_specific_first() {
-            let mut targets = Vec::new();
+            targets.clear();
             for action in actions {
                 match action {
                     FibAction::Accept | FibAction::DropNullRoute => {}
@@ -492,22 +552,13 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
                         }
                     }
                     FibAction::DeliverToSubnet { iface } => {
-                        let ep = NodeInterface::new(node.to_string(), iface.clone());
-                        for edge in dataplane.topology().layer3.neighbors(&ep) {
-                            if let IpAddr::V4(peer_v4) = edge.ip2 {
-                                let dst_vrf = snapshot
-                                    .device(&edge.node2.node)
-                                    .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-                                    .and_then(|i| i.vrf.as_deref())
-                                    .unwrap_or(DEFAULT_VRF);
-                                if let Some(&dst_idx) =
-                                    vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf))
-                                {
-                                    deliver_peer_targets
-                                        .entry(peer_v4.to_bits())
-                                        .or_default()
-                                        .push((vrf_idx, dst_idx));
-                                }
+                        let iface_str = iface.as_str();
+                        for &(nbr_iface, peer_bits, dst_idx) in node_nbrs {
+                            if nbr_iface == iface_str {
+                                deliver_peer_targets
+                                    .entry(peer_bits)
+                                    .or_default()
+                                    .push((vrf_idx, dst_idx));
                             }
                         }
                     }
@@ -515,69 +566,134 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
                         egress_iface,
                         arp_ip,
                     } => {
-                        let ep = NodeInterface::new(node.to_string(), egress_iface.clone());
-                        for edge in dataplane.topology().layer3.neighbors(&ep) {
-                            if !edge.ip2.is_ipv4() {
-                                continue;
+                        let iface_str = egress_iface.as_str();
+                        match arp_ip {
+                            Some(IpAddr::V4(want_v4)) => {
+                                let want_bits = want_v4.to_bits();
+                                for &(nbr_iface, peer_bits, dst_idx) in node_nbrs {
+                                    if peer_bits == want_bits && nbr_iface == iface_str {
+                                        targets.push(dst_idx);
+                                    }
+                                }
                             }
-                            if let Some(want_ip) = arp_ip
-                                && edge.ip2 != *want_ip
-                            {
-                                continue;
-                            }
-                            let dst_vrf = snapshot
-                                .device(&edge.node2.node)
-                                .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-                                .and_then(|i| i.vrf.as_deref())
-                                .unwrap_or(DEFAULT_VRF);
-                            if let Some(&dst_idx) =
-                                vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf))
-                            {
-                                targets.push(dst_idx);
+                            Some(IpAddr::V6(_)) => {}
+                            None => {
+                                for &(nbr_iface, _, dst_idx) in node_nbrs {
+                                    if nbr_iface == iface_str {
+                                        targets.push(dst_idx);
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            let action_id = intern_targets(targets);
+
+            let action_id = if targets.is_empty() {
+                0
+            } else if targets.len() == 1 {
+                let dst = targets[0];
+                let cached = single_target_action[dst];
+                if cached == u32::MAX {
+                    let id = u32::try_from(target_sets.len()).unwrap_or(u32::MAX);
+                    target_sets.push(vec![dst]);
+                    single_target_action[dst] = id;
+                    id
+                } else {
+                    cached
+                }
+            } else {
+                targets.sort_unstable();
+                targets.dedup();
+                if targets.len() == 1 {
+                    let dst = targets[0];
+                    let cached = single_target_action[dst];
+                    if cached == u32::MAX {
+                        let id = u32::try_from(target_sets.len()).unwrap_or(u32::MAX);
+                        target_sets.push(vec![dst]);
+                        single_target_action[dst] = id;
+                        id
+                    } else {
+                        cached
+                    }
+                } else if let Some(&id) = multi_target_intern.get(targets.as_slice()) {
+                    id
+                } else {
+                    let id = u32::try_from(target_sets.len()).unwrap_or(u32::MAX);
+                    let owned = targets.clone();
+                    target_sets.push(owned.clone());
+                    multi_target_intern.insert(owned, id);
+                    id
+                }
+            };
+
+            let plen = prefix.prefix_len();
             let net = u64::from(prefix.network().to_bits());
-            let host_span = 1u64 << u32::from(32 - prefix.prefix_len());
+            let host_span = 1u64 << u32::from(32 - plen);
             let end = net + host_span;
-            events.push((net, true, prefix.prefix_len(), vrf_idx, action_id));
-            events.push((end, false, prefix.prefix_len(), vrf_idx, action_id));
+            events.push(SweepEvent::new(net, true, plen, vrf_idx_u32, action_id));
+            events.push(SweepEvent::new(end, false, plen, vrf_idx_u32, action_id));
         }
     }
 
     // Add sentinel boundary events for peer host IPs so `DeliverToSubnet` peer hops
     // are isolated to their exact `/32` intervals.
+    events.reserve(deliver_peer_targets.len().saturating_mul(2));
     for &peer_bits in deliver_peer_targets.keys() {
         let p = u64::from(peer_bits);
-        events.push((p, false, 255, usize::MAX, u32::MAX));
-        events.push((p + 1, false, 255, usize::MAX, u32::MAX));
+        events.push(SweepEvent::new(p, false, 255, u32::MAX, u32::MAX));
+        events.push(SweepEvent::new(p + 1, false, 255, u32::MAX, u32::MAX));
     }
 
-    events.sort_unstable_by_key(|e| e.0);
+    events.sort_unstable_by_key(|e| e.key);
 
     let mut active_stacks: Vec<Vec<(u8, u32)>> = vec![Vec::new(); num_vrfs];
-    let mut cur_action: Vec<Option<u32>> = vec![None; num_vrfs];
-    let mut dfs_state: Vec<u8> = vec![0; num_vrfs];
+    let mut cur_action: Vec<u32> = vec![0; num_vrfs];
+    let mut dfs_state: Vec<u32> = vec![0; num_vrfs];
     let mut dfs_depth: Vec<usize> = vec![0; num_vrfs];
+    let mut dfs_epoch: u32 = 0;
+
+    let mut non_empty_vrfs: usize = 0;
+    let mut prev_has_loop = false;
+    let mut prev_had_peer_extra = false;
 
     let mut idx = 0usize;
     while idx < events.len() {
-        let pos = events[idx].0;
-        while idx < events.len() && events[idx].0 == pos {
-            let (_, is_enter, plen, vrf_idx, action_id) = events[idx];
-            if vrf_idx != usize::MAX {
+        let pos = events[idx].pos();
+        let mut graph_changed = false;
+        let mut edge_added_or_modified = false;
+
+        while idx < events.len() && events[idx].pos() == pos {
+            let ev = events[idx];
+            if ev.vrf_idx != u32::MAX {
+                let vrf_idx = ev.vrf_idx as usize;
+                let plen = ev.plen();
+                let action_id = ev.action_id;
                 let stack = &mut active_stacks[vrf_idx];
-                if is_enter {
+                if ev.is_enter() {
                     stack.push((plen, action_id));
                 } else if let Some(pos_in_stack) =
                     stack.iter().rposition(|&item| item == (plen, action_id))
                 {
                     stack.swap_remove(pos_in_stack);
                 }
-                cur_action[vrf_idx] = stack.iter().max_by_key(|&&(l, _)| l).map(|&(_, id)| id);
+                let new_act = stack
+                    .iter()
+                    .max_by_key(|&&(l, _)| l)
+                    .map_or(0, |&(_, id)| id);
+                let old_act = cur_action[vrf_idx];
+                if new_act != old_act {
+                    cur_action[vrf_idx] = new_act;
+                    if old_act == 0 {
+                        non_empty_vrfs += 1;
+                    } else if new_act == 0 {
+                        non_empty_vrfs -= 1;
+                    }
+                    graph_changed = true;
+                    if new_act != 0 {
+                        edge_added_or_modified = true;
+                    }
+                }
             }
             idx += 1;
         }
@@ -585,7 +701,7 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         if idx >= events.len() || pos >= (1u64 << 32) {
             break;
         }
-        let next_pos = events[idx].0.min(1u64 << 32);
+        let next_pos = events[idx].pos().min(1u64 << 32);
         if next_pos <= pos {
             continue;
         }
@@ -598,14 +714,41 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
             None
         };
 
-        if forwarding_graph_has_loop_or_exceeds_hops(
-            &cur_action,
-            &target_sets,
-            peer_extra.map(Vec::as_slice),
-            max_hops,
-            &mut dfs_state,
-            &mut dfs_depth,
-        ) {
+        let has_loop = if peer_extra.is_none() {
+            if non_empty_vrfs == 0 {
+                false
+            } else if !graph_changed && !prev_had_peer_extra {
+                prev_has_loop
+            } else if !prev_has_loop && !edge_added_or_modified {
+                // Removing edges from a loop-free, depth-bounded DAG preserves both properties.
+                false
+            } else {
+                forwarding_graph_has_loop_or_exceeds_hops(
+                    &cur_action,
+                    &target_sets,
+                    None,
+                    max_hops,
+                    &mut dfs_state,
+                    &mut dfs_depth,
+                    &mut dfs_epoch,
+                )
+            }
+        } else {
+            forwarding_graph_has_loop_or_exceeds_hops(
+                &cur_action,
+                &target_sets,
+                peer_extra.map(Vec::as_slice),
+                max_hops,
+                &mut dfs_state,
+                &mut dfs_depth,
+                &mut dfs_epoch,
+            )
+        };
+
+        prev_has_loop = has_loop;
+        prev_had_peer_extra = peer_extra.is_some();
+
+        if has_loop {
             push_interval_as_cidrs(pos, next_pos, &mut suspect_set);
         }
     }
@@ -617,22 +760,27 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
 }
 
 fn forwarding_graph_has_loop_or_exceeds_hops(
-    cur_action: &[Option<u32>],
+    cur_action: &[u32],
     target_sets: &[Vec<usize>],
     peer_extra: Option<&[(usize, usize)]>,
     max_hops: usize,
-    state: &mut [u8],
+    state: &mut [u32],
     depth: &mut [usize],
+    epoch: &mut u32,
 ) -> bool {
-    state.fill(0);
-    depth.fill(0);
+    if *epoch > u32::MAX - 2 {
+        state.fill(0);
+        *epoch = 0;
+    }
+    *epoch += 2;
+    let visiting = *epoch - 1;
+    let done = *epoch;
 
     for start in 0..cur_action.len() {
-        if state[start] != 0 {
+        if state[start] == done {
             continue;
         }
-        if cur_action[start].is_none() && peer_extra.is_none() {
-            state[start] = 2;
+        if cur_action[start] == 0 && peer_extra.is_none() {
             continue;
         }
         if dfs_check_node(
@@ -643,6 +791,8 @@ fn forwarding_graph_has_loop_or_exceeds_hops(
             max_hops,
             state,
             depth,
+            visiting,
+            done,
         ) {
             return true;
         }
@@ -650,24 +800,36 @@ fn forwarding_graph_has_loop_or_exceeds_hops(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dfs_check_node(
     u: usize,
-    cur_action: &[Option<u32>],
+    cur_action: &[u32],
     target_sets: &[Vec<usize>],
     peer_extra: Option<&[(usize, usize)]>,
     max_hops: usize,
-    state: &mut [u8],
+    state: &mut [u32],
     depth: &mut [usize],
+    visiting: u32,
+    done: u32,
 ) -> bool {
-    state[u] = 1;
+    state[u] = visiting;
     let mut max_child_depth = 0usize;
 
-    if let Some(act_id) = cur_action[u] {
+    let act_id = cur_action[u];
+    if act_id != 0 {
         for &v in &target_sets[act_id as usize] {
-            if state[v] == 1 {
+            if cur_action[v] == 0 && peer_extra.is_none() {
+                max_child_depth = max_child_depth.max(1);
+                if max_child_depth >= max_hops {
+                    return true;
+                }
+                continue;
+            }
+            let st = state[v];
+            if st == visiting {
                 return true;
             }
-            if state[v] == 0
+            if st != done
                 && dfs_check_node(
                     v,
                     cur_action,
@@ -676,6 +838,8 @@ fn dfs_check_node(
                     max_hops,
                     state,
                     depth,
+                    visiting,
+                    done,
                 )
             {
                 return true;
@@ -692,10 +856,11 @@ fn dfs_check_node(
             if src != u {
                 continue;
             }
-            if state[v] == 1 {
+            let st = state[v];
+            if st == visiting {
                 return true;
             }
-            if state[v] == 0
+            if st != done
                 && dfs_check_node(
                     v,
                     cur_action,
@@ -704,6 +869,8 @@ fn dfs_check_node(
                     max_hops,
                     state,
                     depth,
+                    visiting,
+                    done,
                 )
             {
                 return true;
@@ -716,7 +883,7 @@ fn dfs_check_node(
     }
 
     depth[u] = max_child_depth;
-    state[u] = 2;
+    state[u] = done;
     false
 }
 
