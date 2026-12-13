@@ -155,14 +155,14 @@ Measured head-to-head on identical Apple Silicon hardware under `/usr/bin/time -
 
 | Engine | Query Wall | OS Wall (`real`) | CPU (`user + sys`) | Instructions Retired | Cycles Elapsed | Max RSS | XNU Peak Footprint |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`hier_config` v4 (Rust `--release`, `mimalloc`)** | **`0.508 s`** | **`0.68 s`** | **`0.53 s`** (`0.45u + 0.08s`) | **`5.19B`** | **`1.69B`** | **`445.5 MiB`** | **`441.6 MiB`** |
-| **`hier_config` v4 (Python `PyO3`, `mimalloc`)** | `0.549 s` | `0.73 s` | `0.70 s` (`0.59u + 0.11s`) | `7.03B` | `2.25B` | `505.0 MiB` | `491.4 MiB` |
+| **`hier_config` v4 (Rust `--release`, `mimalloc`)** | **`0.109 s`** | **`0.28 s`** | **`0.55 s`** (`0.39u + 0.16s`) | **`4.37B`** | `—` | **`263.6 MiB`** | **`259.6 MiB`** |
+| **`hier_config` v4 (Python `PyO3`, `mimalloc`)** | `0.205 s` | `0.39 s` | `0.70 s` (`0.53u + 0.17s`) | `6.14B` | `—` | `302.2 MiB` | `288.5 MiB` |
 | **Batfish `v2026.08.27` JVM Only** | `33.624 s` | `36.22 s` | `91.10 s` (`71.40u + 19.70s`) | `582.82B` | `281.04B` | `10,188.2 MiB` | `16,421.3 MiB` |
 | **Batfish `pybatfish` Client** | — | `34.29 s` | `6.08 s` (`5.62u + 0.46s`) | `52.83B` | `19.59B` | `963.0 MiB` | `954.8 MiB` |
 | **Batfish Combined (JVM + Client)** | `33.624 s` | `36.22 s` | `97.18 s` | `635.64B` | `300.63B` | `11,151.2 MiB` | `17,376.2 MiB` |
 
-- **Speedup (Native Rust vs. Batfish Combined):** **`66.1x` faster wall** (`61.3x` `PyO3`), **`183.4x` less CPU** (`138.8x` `PyO3`), **`122.5x` fewer retired instructions**, **`177.9x` fewer cycles** (**`7.01x` faster** than pre-optimization `3.562 s`).
-- **Memory Reduction:** **`25.0x` lower Max RSS** (`445.5 MiB` vs. `11,151.2 MiB`), **`39.3x` smaller XNU peak memory footprint** (`441.6 MiB` vs. `17,376.2 MiB`).
+- **Speedup (Native Rust vs. Batfish Combined):** **`308.2x` faster wall** (`164.3x` `PyO3`), **`176.7x` less CPU** (`138.8x` `PyO3`), **`145.3x` fewer retired instructions** (**`4.66x` faster** than Wave 1's `0.508 s`; **`32.6x` faster** than baseline `3.562 s`).
+- **Memory Reduction:** **`42.3x` lower Max RSS** (`263.6 MiB` vs. `11,151.2 MiB`), **`66.9x` smaller XNU peak memory footprint** (`259.6 MiB` vs. `17,376.2 MiB`).
 
 ---
 
