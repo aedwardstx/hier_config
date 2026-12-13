@@ -1,5 +1,6 @@
 //! Immutable multi-device network snapshot and host endpoint definitions.
 
+use crate::acl_intern::{AclMemoryStats, SnapshotAclCache};
 use crate::advanced::{
     IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, synthesize_mlag_pairs, synthesize_tunnel_edges,
     synthesize_vxlan_edges,
@@ -10,8 +11,8 @@ use crate::layer3::Layer3Topology;
 use crate::nfv_sdwan::{SdWanOverlayEdge, synthesize_sdwan_overlay_edges};
 use crate::stp::StpTopology;
 use hier_config_ir::{
-    BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix,
-    NeutralDeviceConfig, NeutralInterface,
+    AclStore, BgpOrigin, CanonicalIpv4Acl, CanonicalIpv6Acl, DEFAULT_VRF, IpAccessList, IpPrefix,
+    Ipv4Prefix, Ipv6AccessList, Ipv6Prefix, NeutralDeviceConfig, NeutralInterface,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -260,6 +261,8 @@ struct NetworkSnapshotData {
     layer1: Option<Layer1Topology>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     external_bgp_announcements: Vec<ExternalBgpAnnouncement>,
+    #[serde(skip)]
+    acl_cache: SnapshotAclCache,
 }
 
 impl NetworkSnapshotData {
@@ -273,6 +276,7 @@ impl NetworkSnapshotData {
 
 static EMPTY_DEVICES: BTreeMap<String, NeutralDeviceConfig> = BTreeMap::new();
 static EMPTY_HOSTS: BTreeMap<String, HostEndpoint> = BTreeMap::new();
+static EMPTY_ACL_STORE: AclStore = AclStore::new();
 
 /// Immutable collection of named device configurations, end-hosts, and
 /// optional explicit Layer 1 physical wiring.
@@ -375,6 +379,90 @@ impl NetworkSnapshot {
         self.inner
             .as_deref()
             .map_or(&[], |d| d.external_bgp_announcements.as_slice())
+    }
+
+    /// Returns a shared reference to the snapshot-level content-addressed [`AclStore`].
+    pub fn acl_store(&self) -> &AclStore {
+        self.inner
+            .as_deref()
+            .map_or(&EMPTY_ACL_STORE, |d| d.acl_cache.store())
+    }
+
+    /// Interns all IPv4 and IPv6 ACLs across every device currently in this snapshot
+    /// into the snapshot-level [`AclStore`] and returns the resulting [`AclMemoryStats`].
+    pub fn intern_device_acls(&mut self) -> AclMemoryStats {
+        let data = self.data_mut();
+        data.acl_cache.intern_devices(&data.devices);
+        data.acl_cache.memory_stats()
+    }
+
+    /// Interns a single IPv4 ACL for `device` into the snapshot-level [`AclStore`],
+    /// recording its `(device, acl.name)` binding without duplicating ACL lines.
+    pub fn intern_ipv4_acl(
+        &mut self,
+        device: impl Into<String>,
+        acl: &IpAccessList,
+    ) -> Arc<CanonicalIpv4Acl> {
+        self.data_mut().acl_cache.intern_ipv4(device, acl)
+    }
+
+    /// Interns an already-canonicalized IPv4 ACL for `device` into the snapshot-level
+    /// [`AclStore`], fast-pathing pointer/hash deduplication.
+    pub fn intern_canonical_ipv4_acl(
+        &mut self,
+        device: impl Into<String>,
+        acl: &Arc<CanonicalIpv4Acl>,
+    ) -> Arc<CanonicalIpv4Acl> {
+        self.data_mut().acl_cache.intern_canonical_ipv4(device, acl)
+    }
+
+    /// Interns a single IPv6 ACL for `device` into the snapshot-level [`AclStore`],
+    /// recording its `(device, acl.name)` binding without duplicating ACL lines.
+    pub fn intern_ipv6_acl(
+        &mut self,
+        device: impl Into<String>,
+        acl: &Ipv6AccessList,
+    ) -> Arc<CanonicalIpv6Acl> {
+        self.data_mut().acl_cache.intern_ipv6(device, acl)
+    }
+
+    /// Interns an already-canonicalized IPv6 ACL for `device` into the snapshot-level
+    /// [`AclStore`], fast-pathing pointer/hash deduplication.
+    pub fn intern_canonical_ipv6_acl(
+        &mut self,
+        device: impl Into<String>,
+        acl: &Arc<CanonicalIpv6Acl>,
+    ) -> Arc<CanonicalIpv6Acl> {
+        self.data_mut().acl_cache.intern_canonical_ipv6(device, acl)
+    }
+
+    /// Looks up the interned canonical IPv4 ACL bound to `(device, acl_name)`.
+    pub fn interned_ipv4_acl(
+        &self,
+        device: &str,
+        acl_name: &str,
+    ) -> Option<&Arc<CanonicalIpv4Acl>> {
+        self.inner
+            .as_deref()
+            .and_then(|d| d.acl_cache.get_ipv4(device, acl_name))
+    }
+
+    /// Looks up the interned canonical IPv6 ACL bound to `(device, acl_name)`.
+    pub fn interned_ipv6_acl(
+        &self,
+        device: &str,
+        acl_name: &str,
+    ) -> Option<&Arc<CanonicalIpv6Acl>> {
+        self.inner
+            .as_deref()
+            .and_then(|d| d.acl_cache.get_ipv6(device, acl_name))
+    }
+
+    /// Returns memory and deduplication statistics for interned ACLs in this snapshot.
+    pub fn acl_memory_stats(&self) -> AclMemoryStats {
+        self.inner
+            .as_deref()
+            .map_or_else(AclMemoryStats::default, |d| d.acl_cache.memory_stats())
     }
 
     /// Returns mutable access to all device configurations keyed by canonical device name.

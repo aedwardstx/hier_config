@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod canonical_acl;
 pub mod codec;
 pub mod eigrp_rip;
 pub mod evpn;
@@ -26,6 +27,9 @@ pub mod secret;
 pub mod stp;
 pub mod vrf_leak;
 
+pub use canonical_acl::{
+    AclLineMeta, AclStore, CanonicalIpv4Acl, CanonicalIpv6Acl, PackedIpv4AclLine, PackedIpv6AclLine,
+};
 pub use codec::{
     LowerError, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec, RenderError, RenderMode, RenderOutput,
     lower_tree_model_only_with_codec, lower_tree_with_codec, render_tree_with_codec,

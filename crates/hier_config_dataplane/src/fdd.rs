@@ -21,9 +21,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hier_config_ir::{
     AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix as IrIpv4Prefix, Ipv6AccessList,
-    Ipv6AclLine, Ipv6Prefix as IrIpv6Prefix, PortRange as IrPortRange, TcpFlags as IrTcpFlags,
+    Ipv6AclLine, Ipv6Prefix as IrIpv6Prefix, NeutralConfig, PortRange as IrPortRange,
+    ServiceObjectEntry, TcpFlags as IrTcpFlags,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::header_space::{Flow, TcpFlags};
 
@@ -231,6 +232,68 @@ impl FddArena {
         self.encode_interval(field, u128::from(lo), u128::from(hi))
     }
 
+    /// Encodes a union of IPv4 CIDR prefixes on `field` (`DstIp` or `SrcIp`) in
+    /// a single `O(N log N)` sorted interval sweep without iterative node merging.
+    pub fn encode_ipv4_prefix_set(&mut self, field: FddField, prefixes: &[IrIpv4Prefix]) -> FddId {
+        if prefixes.is_empty() {
+            return FddId::FALSE;
+        }
+        let max_v = field.max_val();
+        let mut intervals: Vec<(u128, u128)> = prefixes
+            .iter()
+            .map(|&p| {
+                let (lo, hi) = ipv4_prefix_bounds(p);
+                (u128::from(lo), u128::from(hi).min(max_v))
+            })
+            .collect();
+        intervals.sort_unstable();
+
+        let mut merged: Vec<(u128, u128)> = Vec::with_capacity(intervals.len());
+        for (lo, hi) in intervals {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1.saturating_add(1)
+            {
+                if hi > last.1 {
+                    last.1 = hi;
+                }
+                continue;
+            }
+            merged.push((lo, hi));
+        }
+
+        let mut edges = Vec::with_capacity(merged.len() * 2 + 1);
+        let mut cursor = 0u128;
+        for (lo, hi) in merged {
+            if lo > cursor {
+                edges.push(IntervalEdge {
+                    lo: cursor,
+                    hi: lo - 1,
+                    child: FddId::FALSE,
+                });
+            }
+            edges.push(IntervalEdge {
+                lo,
+                hi,
+                child: FddId::TRUE,
+            });
+            if hi == max_v {
+                cursor = max_v;
+                break;
+            }
+            cursor = hi + 1;
+        }
+        if let Some(last) = edges.last()
+            && last.hi < max_v
+        {
+            edges.push(IntervalEdge {
+                lo: cursor,
+                hi: max_v,
+                child: FddId::FALSE,
+            });
+        }
+        self.mk(field, edges)
+    }
+
     /// Encodes an IPv6 CIDR prefix on `field` (`DstIp` or `SrcIp`).
     pub fn encode_ipv6_prefix(&mut self, field: FddField, prefix: IrIpv6Prefix) -> FddId {
         let (lo, hi) = ipv6_prefix_bounds(prefix);
@@ -398,6 +461,209 @@ impl FddArena {
             permit,
             deny,
             effective_lines,
+        }
+    }
+
+    /// Compiles an IPv4 [`IpAccessList`] with object-group references resolved
+    /// against `config` directly into FDDs without Cartesian expansion.
+    ///
+    /// Each referenced [`hier_config_ir::NetworkObjectGroup`] and
+    /// [`hier_config_ir::ServiceObjectGroup`] is compiled once with a
+    /// visited-set cycle guard and intersected directly (`src_og & dst_og & svc_og`)
+    /// in `O(|S| + |D| + |P|)` time and space.
+    pub fn compile_ipv4_acl_with_config(
+        &mut self,
+        config: &NeutralConfig,
+        acl: &IpAccessList,
+    ) -> CompiledFddAcl {
+        let ipv4 = self.encode_ipv4_only();
+        let mut net_og_cache: FxHashMap<(&str, FddField), FddId> = FxHashMap::default();
+        let mut svc_og_cache: FxHashMap<&str, FddId> = FxHashMap::default();
+        let mut covered = FddId::FALSE;
+        let mut permit = FddId::FALSE;
+        let mut deny = FddId::FALSE;
+        let mut effective_lines = Vec::with_capacity(acl.lines.len());
+
+        for line in &acl.lines {
+            let raw = self.encode_ipv4_acl_line_with_config(
+                config,
+                line,
+                ipv4,
+                &mut net_og_cache,
+                &mut svc_og_cache,
+            );
+            let effective = self.diff(raw, covered);
+            effective_lines.push(effective);
+            if !effective.is_false() {
+                covered = self.or(covered, effective);
+                match line.action {
+                    AclAction::Permit => permit = self.or(permit, effective),
+                    AclAction::Deny => deny = self.or(deny, effective),
+                }
+            }
+        }
+
+        let implicit_deny = self.diff(ipv4, covered);
+        deny = self.or(deny, implicit_deny);
+        CompiledFddAcl {
+            permit,
+            deny,
+            effective_lines,
+        }
+    }
+
+    fn encode_ipv4_acl_line_with_config<'a>(
+        &mut self,
+        config: &'a NeutralConfig,
+        line: &'a AclLine,
+        ipv4: FddId,
+        net_og_cache: &mut FxHashMap<(&'a str, FddField), FddId>,
+        svc_og_cache: &mut FxHashMap<&'a str, FddId>,
+    ) -> FddId {
+        if line.src_object_group.is_none()
+            && line.dst_object_group.is_none()
+            && line.service_object_group.is_none()
+        {
+            return self.encode_ipv4_acl_line(line);
+        }
+
+        let dst_fdd = match line.dst_object_group.as_deref() {
+            Some(group_name) => {
+                self.compile_network_object_group(config, group_name, FddField::DstIp, net_og_cache)
+            }
+            None => match line.dst_prefix {
+                Some(p) => self.encode_ipv4_prefix(FddField::DstIp, p),
+                None => FddId::TRUE,
+            },
+        };
+        if dst_fdd.is_false() {
+            return FddId::FALSE;
+        }
+
+        let src_fdd = match line.src_object_group.as_deref() {
+            Some(group_name) => {
+                self.compile_network_object_group(config, group_name, FddField::SrcIp, net_og_cache)
+            }
+            None => match line.src_prefix {
+                Some(p) => self.encode_ipv4_prefix(FddField::SrcIp, p),
+                None => FddId::TRUE,
+            },
+        };
+        if src_fdd.is_false() {
+            return FddId::FALSE;
+        }
+
+        let service_fdd = match line.service_object_group.as_deref() {
+            Some(group_name) => self.compile_service_object_group(config, group_name, svc_og_cache),
+            None => self.encode_l4_fields(
+                line.protocol,
+                &line.src_ports,
+                &line.dst_ports,
+                line.icmp_type,
+                line.icmp_code,
+            ),
+        };
+        if service_fdd.is_false() {
+            return FddId::FALSE;
+        }
+
+        let mut acc = self.and(ipv4, dst_fdd);
+        acc = self.and(acc, service_fdd);
+        acc = self.and(acc, src_fdd);
+        if let Some(flags) = line.tcp_flags {
+            let f = self.encode_tcp_flags_mask(flags);
+            acc = self.and(acc, f);
+        }
+        acc
+    }
+
+    fn compile_network_object_group<'a>(
+        &mut self,
+        config: &'a NeutralConfig,
+        name: &'a str,
+        field: FddField,
+        cache: &mut FxHashMap<(&'a str, FddField), FddId>,
+    ) -> FddId {
+        if let Some(&cached) = cache.get(&(name, field)) {
+            return cached;
+        }
+        let mut visited = FxHashSet::default();
+        let mut prefixes = Vec::new();
+        collect_network_og_prefixes(config, name, &mut visited, &mut prefixes);
+        let id = self.encode_ipv4_prefix_set(field, &prefixes);
+        cache.insert((name, field), id);
+        id
+    }
+
+    fn compile_service_object_group<'a>(
+        &mut self,
+        config: &'a NeutralConfig,
+        name: &'a str,
+        cache: &mut FxHashMap<&'a str, FddId>,
+    ) -> FddId {
+        if let Some(&cached) = cache.get(name) {
+            return cached;
+        }
+        let mut visited = FxHashSet::default();
+        let mut entries = Vec::new();
+        collect_service_og_entries(config, name, &mut visited, &mut entries);
+        let entry_fdds: Vec<FddId> = entries
+            .iter()
+            .map(|e| {
+                self.encode_l4_fields(
+                    e.protocol,
+                    &e.src_ports,
+                    &e.dst_ports,
+                    e.icmp_type,
+                    e.icmp_code,
+                )
+            })
+            .collect();
+        let id = self.or_many(&entry_fdds);
+        cache.insert(name, id);
+        id
+    }
+
+    fn encode_l4_fields(
+        &mut self,
+        protocol: IpProtocol,
+        src_ports: &[IrPortRange],
+        dst_ports: &[IrPortRange],
+        icmp_type: Option<u8>,
+        icmp_code: Option<u8>,
+    ) -> FddId {
+        let mut acc = FddId::TRUE;
+        if protocol != IpProtocol::Any
+            && let Some(num) = protocol_number(protocol)
+        {
+            let p = self.encode_interval(FddField::IpProtocol, u128::from(num), u128::from(num));
+            acc = self.and(acc, p);
+        }
+        if !dst_ports.is_empty() {
+            let dp = self.encode_port_ranges(FddField::DstPort, dst_ports);
+            acc = self.and(acc, dp);
+        }
+        if !src_ports.is_empty() {
+            let sp = self.encode_port_ranges(FddField::SrcPort, src_ports);
+            acc = self.and(acc, sp);
+        }
+        if icmp_type.is_some() || icmp_code.is_some() {
+            let ic = self.encode_icmp(icmp_type, icmp_code);
+            acc = self.and(acc, ic);
+        }
+        acc
+    }
+
+    fn or_many(&mut self, ids: &[FddId]) -> FddId {
+        match ids.len() {
+            0 => FddId::FALSE,
+            1 => ids[0],
+            _ => {
+                let mid = ids.len() / 2;
+                let left = self.or_many(&ids[..mid]);
+                let right = self.or_many(&ids[mid..]);
+                self.or(left, right)
+            }
         }
     }
 
@@ -773,5 +1039,39 @@ const fn protocol_number(proto: IpProtocol) -> Option<u8> {
         IpProtocol::Icmpv6 => Some(58),
         IpProtocol::Ospf => Some(89),
         IpProtocol::Number(n) => Some(n),
+    }
+}
+
+fn collect_network_og_prefixes<'a>(
+    config: &'a NeutralConfig,
+    name: &'a str,
+    visited: &mut FxHashSet<&'a str>,
+    out: &mut Vec<IrIpv4Prefix>,
+) {
+    if !visited.insert(name) {
+        return;
+    }
+    if let Some(group) = config.network_object_groups.get(name) {
+        out.extend_from_slice(&group.prefixes);
+        for nested in &group.nested_groups {
+            collect_network_og_prefixes(config, nested, visited, out);
+        }
+    }
+}
+
+fn collect_service_og_entries<'a>(
+    config: &'a NeutralConfig,
+    name: &'a str,
+    visited: &mut FxHashSet<&'a str>,
+    out: &mut Vec<&'a ServiceObjectEntry>,
+) {
+    if !visited.insert(name) {
+        return;
+    }
+    if let Some(group) = config.service_object_groups.get(name) {
+        out.extend(group.entries.iter());
+        for nested in &group.nested_groups {
+            collect_service_og_entries(config, nested, visited, out);
+        }
     }
 }

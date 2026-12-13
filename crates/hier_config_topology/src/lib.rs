@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod acl_intern;
 pub mod advanced;
 pub mod isp;
 pub mod layer1;
@@ -27,6 +28,7 @@ pub mod nfv_sdwan;
 pub mod snapshot;
 pub mod stp;
 
+pub use acl_intern::{AclMemoryStats, SnapshotAclCache};
 pub use advanced::{
     FhrpActiveOwner, IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, match_vlan_rewrite_pairs,
     resolve_fhrp_active_owners, resolve_vtep_ip, synthesize_mlag_pairs, synthesize_tunnel_edges,
