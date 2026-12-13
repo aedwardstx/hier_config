@@ -4,7 +4,9 @@ Standalone, executable Python demonstrations showcasing multi-device topology
 synthesis, control-plane convergence, pre-change remediation impact analysis,
 and device-class verification using RFC 5737 documentation IP ranges.
 
-Run any script directly from the repository root:
+Run any script directly from the repository root using `uv run --no-sync` (each
+script prints incremental stage-by-stage loading, topology synthesis,
+control-plane/policy tables, Unknowns Ledger verdicts, and per-stage timings):
 
 ```bash
 uv run --no-sync python examples/demo_01_multivendor_reachability_and_change_impact.py

@@ -5,20 +5,15 @@ Connects System A (``192.0.2.20``) across a 3-switch RSTP/STP Layer 2 ring
 ``TRUST`` -> ``DMZ``) -> VIP Load Balancer (``lb1``, VIP ``198.51.100.100:443``)
 -> backend servers System Z1 (``203.0.113.11``) and System Z2 (``203.0.113.12``).
 
-Demonstrates:
-1. ``stp_topology()`` root bridge election and loop-preventing blocked port, plus
-   Modification A (trunk shutdown) causing STP reconvergence while preserving
-   end-to-end VIP reachability.
-2. ``zone_policies()`` + ``bidirectional_traceroute()`` proving stateful return
-   traffic succeeds while unsolicited DMZ -> TRUST traffic is denied.
-3. ``virtual_servers()`` + Modification B (firewall lockdown and backend
-   health-check tracker failure) flipping VIP reachability from accepted to
-   unreachable.
+Prints incremental stage-by-stage telemetry covering loading, STP election,
+stateful zone/VIP tables, bidirectional traces, L2 failover, firewall lockdown,
+and backend health-tracker failure.
 """
 
 from __future__ import annotations
 
 import json
+import time
 
 from hier_config import Flow, HConfig, NetworkSnapshot, NeutralConfig, Platform
 
@@ -93,6 +88,10 @@ interface GigabitEthernet0/3
  switchport access vlan 10
  no shutdown
 """
+
+
+def _ms(start_ns: int) -> float:
+    return (time.perf_counter_ns() - start_ns) / 1_000_000.0
 
 
 def _build_firewall(*, permit_https: bool) -> NeutralConfig:
@@ -282,6 +281,7 @@ def _build_snapshot(
 
 def _verify_modifications(https_to_vip: Flow) -> None:
     # Modification A: Shut down active sw1:Gi0/2 trunk -> STP unblocks backup port
+    t0 = time.perf_counter_ns()
     after_l2_fail = _build_snapshot(sw1_text=SW1_LINK_FAIL)
     stp_fail = after_l2_fail.stp_topology(vlans=[10])
     assert all(row["forwarding"] is True for row in stp_fail.rows())
@@ -289,56 +289,145 @@ def _verify_modifications(https_to_vip: Flow) -> None:
     assert len(failover_traces) == 2
     assert all(t.disposition == "accepted" for t in failover_traces)
     print(
-        "[PASS] Modification A (L2 trunk shutdown): STP reconverged, backup port "
-        "unblocked, host-a -> VIP remains accepted",
-    )
-
-    # Modification B1: Tighten firewall zone policy to deny TRUST -> DMZ
-    after_fw_lock = _build_snapshot(permit_https=False)
-    assert (
-        after_fw_lock.traceroute("host-a", https_to_vip)[0].disposition == "denied_out"
+        f"\n[Stage 5] Modification A: L2 Trunk Shutdown (sw1:Gi0/2) ({_ms(t0):.2f} ms)",
     )
     print(
-        "[PASS] Modification B1 (firewall lockdown): host-a -> VIP flipped to denied_out"
+        f"  - Reconverged STP ports ({len(stp_fail)} active): all forwarding=True "
+        "(backup port automatically unblocked)",
     )
+    print(
+        f"  - Failover traces: {len(failover_traces)} ECMP/VIP branches, "
+        f"all ACCEPTED via {' -> '.join(failover_traces[0].hops)}",
+    )
+    print("  [PASS] Ring failover preserved end-to-end VIP reachability")
+
+    # Modification B1: Tighten firewall zone policy to deny TRUST -> DMZ
+    t1 = time.perf_counter_ns()
+    after_fw_lock = _build_snapshot(permit_https=False)
+    fw_trace = after_fw_lock.traceroute("host-a", https_to_vip)[0]
+    assert fw_trace.disposition == "denied_out"
+    print(
+        f"\n[Stage 6] Modification B1: Firewall Lockdown (TRUST -> DMZ deny) "
+        f"({_ms(t1):.2f} ms)",
+    )
+    print(
+        f"  - Path: {' -> '.join(fw_trace.hops)} => {fw_trace.disposition.upper()}",
+    )
+    print("  [PASS] Firewall policy tightening flipped VIP access to denied_out")
 
     # Modification B2: Mark backend health trackers down
+    t2 = time.perf_counter_ns()
     after_health_fail = _build_snapshot(backends_healthy=False)
     degraded_vips = after_health_fail.virtual_servers(nodes=["lb1"])
     assert degraded_vips.rows()[0]["healthy_members"] == 0
     health_fail_traces = after_health_fail.traceroute("host-a", https_to_vip)
     assert all(not t.is_accepted for t in health_fail_traces)
     print(
-        "[PASS] Modification B2 (backend health trackers down): healthy_members=0, "
-        f"host-a -> VIP disposition={health_fail_traces[0].disposition}",
+        f"\n[Stage 7] Modification B2: Backend IP-SLA Health Trackers Down "
+        f"({_ms(t2):.2f} ms)",
     )
+    print(
+        f"  - VIP web-vip healthy_members={degraded_vips.rows()[0]['healthy_members']}/2 "
+        f"=> disposition={health_fail_traces[0].disposition.upper()}",
+    )
+    print("  [PASS] Unhealthy backend pool cleanly fails closed")
+
+
+def _verify_baseline_policy_and_traces(
+    baseline: NetworkSnapshot,
+    https_to_vip: Flow,
+) -> None:
+    t_sec = time.perf_counter_ns()
+    zones = baseline.zone_policies(
+        nodes=["fw1"],
+        src_zones=["TRUST"],
+        dst_zones=["DMZ"],
+    )
+    assert len(zones) == 1
+    assert zones.rows()[0]["action"] == "permit"
+    vips = baseline.virtual_servers(nodes=["lb1"], vips=["198.51.100.100"])
+    assert len(vips) == 1
+    vip_row = vips.rows()[0]
+    assert vip_row["healthy_members"] == 2
+    print(
+        f"\n[Stage 3] Firewall Zone Policies & VIP Pool Inspection "
+        f"({_ms(t_sec):.2f} ms)",
+    )
+    print(
+        f"  - fw1 policy: TRUST -> DMZ rule '{zones.rows()[0]['rule_name']}' "
+        f"action={zones.rows()[0]['action']} stateful={zones.rows()[0]['stateful']}",
+    )
+    print(
+        f"  - lb1 VIP: {vip_row['vip']}:{vip_row['vip_port']} -> pool "
+        f"'{vip_row['pool']}' ({vip_row['healthy_members']} healthy backends, "
+        f"snat={vip_row['snat']})",
+    )
+
+    t_trace = time.perf_counter_ns()
+    bidir = baseline.bidirectional_traceroute("host-a", https_to_vip)
+    assert len(bidir) == 2
+    assert all(row["bidirectional_success"] is True for row in bidir.rows())
+    unsolicited = Flow(
+        "198.51.100.2",
+        "192.0.2.20",
+        ip_protocol=6,
+        src_port=52001,
+        dst_port=443,
+        tcp_flags=2,
+    )
+    unsolicited_trace = baseline.traceroute("lb1", unsolicited)[0]
+    assert unsolicited_trace.disposition == "denied_out"
+    print(
+        f"\n[Stage 4] Stateful Bidirectional Traceroute vs. Unsolicited Return "
+        f"({_ms(t_trace):.2f} ms)",
+    )
+    for idx, row in enumerate(bidir.rows(), start=1):
+        print(
+            f"  - VIP branch {idx}: forward={row['forward_disposition']} | "
+            f"reverse={row['reverse_disposition']} | "
+            f"bidirectional_success={row['bidirectional_success']}",
+        )
+    print(
+        f"  - Unsolicited DMZ -> TRUST probe: "
+        f"{unsolicited_trace.disposition.upper()} at "
+        f"{' -> '.join(unsolicited_trace.hops)}",
+    )
+    print("  [PASS] Stateful return accepted; unsolicited DMZ -> TRUST denied")
 
 
 def main() -> None:
     """Run the L2 STP ring failover, stateful firewall, and VIP LB demonstration."""
+    total_start = time.perf_counter_ns()
     print("=== Demo 2: L2 STP Ring Failover, Stateful Firewall & VIP Load Balancer ===")
 
+    t_load = time.perf_counter_ns()
     baseline = _build_snapshot()
+    verdict = baseline.unknowns_verdict()
+    print(
+        f"\n[Stage 1] Load 3-Switch IOS Ring, Firewall & VIP LB ({_ms(t_load):.2f} ms)"
+    )
+    print(
+        f"  - Devices loaded: {baseline.device_names()} "
+        "+ hosts ['host-a', 'host-z1', 'host-z2']",
+    )
+    print("  - Physical L1 links wired: 8 (3-switch ring + access/FW/LB/backends)")
+    print(f"  - Unknowns Ledger verdict: '{verdict}'")
+
+    t_stp = time.perf_counter_ns()
     stp_base = baseline.stp_topology(vlans=[10])
     assert all(row["root_bridge"] == "sw1" for row in stp_base.rows())
     blocked_base = [row for row in stp_base.rows() if row["role"] == "blocked"]
     assert len(blocked_base) == 1
+    print(f"\n[Stage 2] RSTP/STP Root Election & Loop Pruning ({_ms(t_stp):.2f} ms)")
+    for row in stp_base.rows():
+        print(
+            f"      {row['node']:4s} {row['interface']:18s} "
+            f"role={row['role']:10s} forwarding={row['forwarding']} "
+            f"(root={row['root_bridge']})",
+        )
     print(
-        f"[PASS] STP baseline: root=sw1, loop-preventing blocked port="
+        f"  [PASS] Root=sw1 elected; loop prevented by blocking "
         f"{blocked_base[0]['node']}:{blocked_base[0]['interface']}",
-    )
-
-    zones = baseline.zone_policies(
-        nodes=["fw1"], src_zones=["TRUST"], dst_zones=["DMZ"]
-    )
-    assert len(zones) == 1
-    assert zones.rows()[0]["action"] == "permit"
-
-    vips = baseline.virtual_servers(nodes=["lb1"], vips=["198.51.100.100"])
-    assert len(vips) == 1
-    assert vips.rows()[0]["healthy_members"] == 2
-    print(
-        "[PASS] Firewall zone_policies() and VIP virtual_servers() (2/2 healthy) verified"
     )
 
     https_to_vip = Flow(
@@ -349,26 +438,9 @@ def main() -> None:
         dst_port=443,
         tcp_flags=2,
     )
-    bidir = baseline.bidirectional_traceroute("host-a", https_to_vip)
-    assert len(bidir) == 2
-    assert all(row["bidirectional_success"] is True for row in bidir.rows())
-    print(
-        "[PASS] Stateful bidirectional_traceroute: host-a -> VIP 198.51.100.100:443 "
-        "balanced across both backends with stateful return accepted",
-    )
-
-    unsolicited = Flow(
-        "198.51.100.2",
-        "192.0.2.20",
-        ip_protocol=6,
-        src_port=52001,
-        dst_port=443,
-        tcp_flags=2,
-    )
-    assert baseline.traceroute("lb1", unsolicited)[0].disposition == "denied_out"
-    print("[PASS] Unsolicited DMZ -> TRUST traffic denied_out by stateful firewall")
-
+    _verify_baseline_policy_and_traces(baseline, https_to_vip)
     _verify_modifications(https_to_vip)
+    print(f"\n=== Completed Demo 2 in {_ms(total_start):.2f} ms total ===")
 
 
 if __name__ == "__main__":

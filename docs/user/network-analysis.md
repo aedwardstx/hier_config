@@ -207,7 +207,13 @@ Beyond routers and L3 fabrics, `NetworkSnapshot` exposes five additional device-
 - `snapshot.sdwan_paths(*, src_nodes=None, dst_nodes=None, dst_ip=None, dscp=None)` — evaluates SD-WAN overlay path selections across site pairs under SLA classes and preferred/backup transport colors.
 - `snapshot.linux_tc_qos(node, egress_iface, src_ip, dst_ip, protocol="tcp", src_port=None, dst_port=None, dscp=0, fwmark=0)` — classifies a concrete packet flow through a Linux device interface's egress `tc` qdisc/class/filter hierarchy (`htb`, `tbf`, `fq_codel`, `prio`, `flower`/`u32`/`fw`). Parse Linux `ip`/`iptables-save`/`nftables`/`tc` snippets directly into a `NeutralConfig` with `NeutralConfig.from_linux_text(text)`, or deserialize modeled `NeutralConfig` JSON envelopes via `NeutralConfig.from_json(json_str)`.
 
-Executable end-to-end scripts demonstrating multi-vendor OSPF change-impact analysis, STP ring failover with stateful firewalling and VIP load balancing, and Linux `tc`/SD-WAN/NFV service chaining are included under `examples/` (`demo_01_multivendor_reachability_and_change_impact.py`, `demo_02_l2_stp_firewall_and_vip_load_balancer.py`, `demo_03_linux_tc_nfv_service_chain_and_sdwan.py`).
+Executable end-to-end scripts demonstrating multi-vendor OSPF change-impact analysis, STP ring failover with stateful firewalling and VIP load balancing, and Linux `tc`/SD-WAN/NFV service chaining are included under `examples/`. Each script prints stage-by-stage loading, topology synthesis, control-plane/policy evaluation, Unknowns Ledger verdicts, and per-stage timings:
+
+```bash
+uv run --no-sync python examples/demo_01_multivendor_reachability_and_change_impact.py
+uv run --no-sync python examples/demo_02_l2_stp_firewall_and_vip_load_balancer.py
+uv run --no-sync python examples/demo_03_linux_tc_nfv_service_chain_and_sdwan.py
+```
 
 ```python
 from hier_config import NetworkSnapshot, NeutralConfig
