@@ -15,6 +15,7 @@ use hier_config_ir::{
     SwitchportMode, TrackKind, TrackObject,
 };
 use hier_config_topology::HostEndpoint;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 /// Administrative distance for directly connected routes.
@@ -163,11 +164,39 @@ pub struct RibRoute {
 }
 
 /// Per-VRF Routing Information Base holding active best routes keyed by canonical prefix.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VrfRib {
     vrf: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     routes: BTreeMap<IpPrefix, Vec<RibRoute>>,
+    #[serde(skip)]
+    v4_len_mask: u64,
+    #[serde(skip)]
+    v6_len_mask: [u64; 3],
+}
+
+impl PartialEq for VrfRib {
+    fn eq(&self, other: &Self) -> bool {
+        self.vrf == other.vrf && self.routes == other.routes
+    }
+}
+
+impl Eq for VrfRib {}
+
+const fn record_prefix_len_mask(
+    prefix: IpPrefix,
+    v4_len_mask: &mut u64,
+    v6_len_mask: &mut [u64; 3],
+) {
+    match prefix {
+        IpPrefix::V4(v4) => {
+            *v4_len_mask |= 1u64 << v4.prefix_len();
+        }
+        IpPrefix::V6(v6) => {
+            let len = v6.prefix_len() as usize;
+            v6_len_mask[len / 64] |= 1u64 << (len % 64);
+        }
+    }
 }
 
 impl VrfRib {
@@ -176,6 +205,16 @@ impl VrfRib {
         Self {
             vrf: vrf.into(),
             routes: BTreeMap::new(),
+            v4_len_mask: 0,
+            v6_len_mask: [0; 3],
+        }
+    }
+
+    fn rebuild_len_masks(&mut self) {
+        self.v4_len_mask = 0;
+        self.v6_len_mask = [0; 3];
+        for &prefix in self.routes.keys() {
+            record_prefix_len_mask(prefix, &mut self.v4_len_mask, &mut self.v6_len_mask);
         }
     }
 
@@ -213,79 +252,183 @@ impl VrfRib {
 
     /// Performs a longest-prefix match for `ip` against this RIB.
     pub fn longest_prefix_match(&self, ip: IpAddr) -> Option<(IpPrefix, &[RibRoute])> {
-        let mut best: Option<(IpPrefix, &[RibRoute])> = None;
-        for (&prefix, routes) in &self.routes {
-            if !prefix_contains(prefix, ip) {
-                continue;
+        if self.routes.is_empty() {
+            return None;
+        }
+        match ip {
+            IpAddr::V4(v4) if self.v4_len_mask != 0 => {
+                let ip_bits = v4.to_bits();
+                let mut mask = self.v4_len_mask;
+                while mask != 0 {
+                    let len = u8::try_from(mask.ilog2()).unwrap_or_else(|_| unreachable!());
+                    mask &= !(1u64 << len);
+                    let net_bits = if len == 0 {
+                        0
+                    } else {
+                        ip_bits & (!0u32 << (32 - len))
+                    };
+                    let prefix = IpPrefix::V4(
+                        Ipv4Prefix::new(Ipv4Addr::from_bits(net_bits), len)
+                            .unwrap_or_else(|_| unreachable!()),
+                    );
+                    if let Some(routes) = self.routes.get(&prefix) {
+                        return Some((prefix, routes.as_slice()));
+                    }
+                }
+                None
             }
-            let replace = match best {
-                None => true,
-                Some((best_prefix, _)) => prefix.prefix_len() > best_prefix.prefix_len(),
-            };
-            if replace {
-                best = Some((prefix, routes.as_slice()));
+            IpAddr::V6(v6) if self.v6_len_mask != [0; 3] => {
+                let ip_bits = v6.to_bits();
+                for word_idx in (0..3).rev() {
+                    let mut mask = self.v6_len_mask[word_idx];
+                    while mask != 0 {
+                        let bit = mask.ilog2();
+                        mask &= !(1u64 << bit);
+                        let len = u8::try_from(word_idx * 64 + bit as usize)
+                            .unwrap_or_else(|_| unreachable!());
+                        let net_bits = if len == 0 {
+                            0
+                        } else {
+                            ip_bits & (!0u128 << (128 - len))
+                        };
+                        let prefix = IpPrefix::V6(
+                            Ipv6Prefix::new(Ipv6Addr::from_bits(net_bits), len)
+                                .unwrap_or_else(|_| unreachable!()),
+                        );
+                        if let Some(routes) = self.routes.get(&prefix) {
+                            return Some((prefix, routes.as_slice()));
+                        }
+                    }
+                }
+                None
+            }
+            _ => {
+                // Fallback for VrfRib values deserialized via serde (where masks are 0)
+                // or when the queried address family has no routes in this VRF.
+                if self.v4_len_mask != 0 || self.v6_len_mask != [0; 3] {
+                    return None;
+                }
+                let mut best: Option<(IpPrefix, &[RibRoute])> = None;
+                for (&prefix, routes) in &self.routes {
+                    if !prefix_contains(prefix, ip) {
+                        continue;
+                    }
+                    let replace = match best {
+                        None => true,
+                        Some((best_prefix, _)) => prefix.prefix_len() > best_prefix.prefix_len(),
+                    };
+                    if replace {
+                        best = Some((prefix, routes.as_slice()));
+                    }
+                }
+                best
             }
         }
-        best
     }
 
     /// Resolves a [`RibRoute`] in this RIB into zero or more concrete [`ResolvedNextHop`]s.
     ///
     /// Guards against cyclic recursive next-hops and enforces [`MAX_RECURSION_DEPTH`].
     pub fn resolve_route(&self, route: &RibRoute) -> Vec<ResolvedNextHop> {
-        let mut visited = BTreeSet::new();
-        visited.insert(route.prefix);
-        let mut out = BTreeSet::new();
-        self.resolve_next_hop(&route.next_hop, 0, &mut visited, &mut out);
-        out.into_iter().collect()
+        let mut out = Vec::new();
+        self.resolve_route_into(route, &mut out);
+        if out.len() > 1 {
+            out.sort();
+            out.dedup();
+        }
+        out
     }
 
-    fn resolve_next_hop(
-        &self,
-        next_hop: &RibNextHop,
-        depth: usize,
-        visited: &mut BTreeSet<IpPrefix>,
-        out: &mut BTreeSet<ResolvedNextHop>,
-    ) {
-        if depth > MAX_RECURSION_DEPTH {
-            return;
-        }
-        match next_hop {
+    /// Appends resolved next-hops for `route` into `out` without allocating visited sets.
+    pub(crate) fn resolve_route_into(&self, route: &RibRoute, out: &mut Vec<ResolvedNextHop>) {
+        match &route.next_hop {
             RibNextHop::Connected { interface } => {
-                out.insert(ResolvedNextHop::DeliverToSubnet {
+                out.push(ResolvedNextHop::DeliverToSubnet {
                     iface: interface.clone(),
                 });
             }
             RibNextHop::Interface { interface } => {
-                out.insert(ResolvedNextHop::Forward {
+                out.push(ResolvedNextHop::Forward {
                     egress_iface: interface.clone(),
                     arp_ip: None,
                 });
             }
             RibNextHop::InterfaceAndIp { interface, address } => {
-                out.insert(ResolvedNextHop::Forward {
+                out.push(ResolvedNextHop::Forward {
                     egress_iface: interface.clone(),
                     arp_ip: Some(*address),
                 });
             }
             RibNextHop::Discard => {
-                out.insert(ResolvedNextHop::DropNullRoute);
+                out.push(ResolvedNextHop::DropNullRoute);
             }
             RibNextHop::NextVrf { vrf } => {
-                out.insert(ResolvedNextHop::NextVrf { vrf: vrf.clone() });
+                out.push(ResolvedNextHop::NextVrf { vrf: vrf.clone() });
             }
             RibNextHop::Ip { address } => {
-                self.resolve_recursive_ip(*address, depth, visited, out);
+                let mut visited = [route.prefix; MAX_RECURSION_DEPTH + 2];
+                self.resolve_recursive_ip(*address, 0, &mut visited, 1, out);
             }
         }
+    }
+
+    /// Returns `true` if `route` resolves to at least one concrete next-hop, without allocating.
+    pub(crate) fn can_resolve_route(&self, route: &RibRoute) -> bool {
+        match &route.next_hop {
+            RibNextHop::Connected { .. }
+            | RibNextHop::Interface { .. }
+            | RibNextHop::InterfaceAndIp { .. }
+            | RibNextHop::Discard
+            | RibNextHop::NextVrf { .. } => true,
+            RibNextHop::Ip { address } => {
+                let mut visited = [route.prefix; MAX_RECURSION_DEPTH + 2];
+                self.can_resolve_recursive_ip(*address, 0, &mut visited, 1)
+            }
+        }
+    }
+
+    fn can_resolve_recursive_ip(
+        &self,
+        target_ip: IpAddr,
+        depth: usize,
+        visited: &mut [IpPrefix; MAX_RECURSION_DEPTH + 2],
+        visited_len: usize,
+    ) -> bool {
+        if depth >= MAX_RECURSION_DEPTH {
+            return false;
+        }
+        let Some((matched_prefix, routes)) = self.longest_prefix_match(target_ip) else {
+            return false;
+        };
+        if visited[..visited_len].contains(&matched_prefix) {
+            return false;
+        }
+        visited[visited_len] = matched_prefix;
+        for route in routes {
+            match &route.next_hop {
+                RibNextHop::Connected { .. }
+                | RibNextHop::Interface { .. }
+                | RibNextHop::InterfaceAndIp { .. }
+                | RibNextHop::Discard
+                | RibNextHop::NextVrf { .. } => return true,
+                RibNextHop::Ip { address } => {
+                    if self.can_resolve_recursive_ip(*address, depth + 1, visited, visited_len + 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn resolve_recursive_ip(
         &self,
         target_ip: IpAddr,
         depth: usize,
-        visited: &mut BTreeSet<IpPrefix>,
-        out: &mut BTreeSet<ResolvedNextHop>,
+        visited: &mut [IpPrefix; MAX_RECURSION_DEPTH + 2],
+        visited_len: usize,
+        out: &mut Vec<ResolvedNextHop>,
     ) {
         if depth >= MAX_RECURSION_DEPTH {
             return;
@@ -293,35 +436,35 @@ impl VrfRib {
         let Some((matched_prefix, routes)) = self.longest_prefix_match(target_ip) else {
             return;
         };
-        if !visited.insert(matched_prefix) {
+        if visited[..visited_len].contains(&matched_prefix) {
             return;
         }
+        visited[visited_len] = matched_prefix;
         for route in routes {
             match &route.next_hop {
                 RibNextHop::Connected { interface } | RibNextHop::Interface { interface } => {
-                    out.insert(ResolvedNextHop::Forward {
+                    out.push(ResolvedNextHop::Forward {
                         egress_iface: interface.clone(),
                         arp_ip: Some(target_ip),
                     });
                 }
                 RibNextHop::InterfaceAndIp { interface, address } => {
-                    out.insert(ResolvedNextHop::Forward {
+                    out.push(ResolvedNextHop::Forward {
                         egress_iface: interface.clone(),
                         arp_ip: Some(*address),
                     });
                 }
                 RibNextHop::Discard => {
-                    out.insert(ResolvedNextHop::DropNullRoute);
+                    out.push(ResolvedNextHop::DropNullRoute);
                 }
                 RibNextHop::NextVrf { vrf } => {
-                    out.insert(ResolvedNextHop::NextVrf { vrf: vrf.clone() });
+                    out.push(ResolvedNextHop::NextVrf { vrf: vrf.clone() });
                 }
                 RibNextHop::Ip { address } => {
-                    self.resolve_recursive_ip(*address, depth + 1, visited, out);
+                    self.resolve_recursive_ip(*address, depth + 1, visited, visited_len + 1, out);
                 }
             }
         }
-        visited.remove(&matched_prefix);
     }
 }
 
@@ -407,7 +550,7 @@ impl TrackEvaluator {
 
 /// Computes per-VRF connected and static RIBs for a single [`NeutralConfig`] device.
 pub fn compute_device_ribs(config: &NeutralConfig) -> BTreeMap<String, VrfRib> {
-    compute_device_ribs_with_dynamic_and_tracks(config, &BTreeMap::new(), &TrackEvaluator::new())
+    compute_device_ribs_with_dynamic_and_tracks(config, BTreeMap::new(), &TrackEvaluator::new())
 }
 
 /// Computes per-VRF connected and static RIBs using an explicit [`TrackEvaluator`].
@@ -415,7 +558,7 @@ pub fn compute_device_ribs_with_tracks(
     config: &NeutralConfig,
     tracks: &TrackEvaluator,
 ) -> BTreeMap<String, VrfRib> {
-    compute_device_ribs_with_dynamic_and_tracks(config, &BTreeMap::new(), tracks)
+    compute_device_ribs_with_dynamic_and_tracks(config, BTreeMap::new(), tracks)
 }
 
 /// Computes per-VRF RIBs for a [`HostEndpoint`] (connected subnet + optional default gateway).
@@ -483,7 +626,7 @@ pub fn compute_host_ribs(host: &HostEndpoint) -> BTreeMap<String, VrfRib> {
         });
     }
 
-    ribs.insert(vrf.clone(), rank_routes(&vrf, &candidates));
+    ribs.insert(vrf.clone(), rank_routes_owned(&vrf, candidates));
     ribs
 }
 
@@ -536,7 +679,7 @@ pub(crate) fn build_vrf_rib_with_dynamic(
     vrf: &str,
     connected: Vec<RibRoute>,
     statics: &[&StaticRoute],
-    dynamic: &[RibRoute],
+    dynamic: Vec<RibRoute>,
     enabled_ifaces: &BTreeSet<&str>,
 ) -> VrfRib {
     let mut direct_candidates = connected;
@@ -555,31 +698,146 @@ pub(crate) fn build_vrf_rib_with_dynamic(
 
     for route in dynamic {
         if matches!(route.next_hop, RibNextHop::Ip { .. }) {
-            recursive_candidates.push(route.clone());
+            recursive_candidates.push(route);
         } else {
-            direct_candidates.push(route.clone());
+            direct_candidates.push(route);
         }
     }
 
-    let mut current_rib = rank_routes(vrf, &direct_candidates);
+    let mut current_rib = rank_routes_owned(vrf, direct_candidates);
     if recursive_candidates.is_empty() {
         return current_rib;
     }
+
+    let mut rec_by_prefix: FxHashMap<IpPrefix, Vec<usize>> = FxHashMap::default();
+    for (idx, r) in recursive_candidates.iter().enumerate() {
+        rec_by_prefix.entry(r.prefix).or_default().push(idx);
+    }
+    // Save only the direct routes for prefixes that also have recursive candidates,
+    // avoiding cloning the entire direct RIB (hundreds of OSPF/connected routes).
+    let direct_baseline: FxHashMap<IpPrefix, Vec<RibRoute>> = rec_by_prefix
+        .keys()
+        .filter_map(|&p| current_rib.routes.get(&p).map(|rs| (p, rs.clone())))
+        .collect();
+
+    let mut prev_active = vec![false; recursive_candidates.len()];
+    let mut ip_cache: FxHashMap<IpAddr, Option<(IpPrefix, bool)>> = FxHashMap::default();
+    let mut touched_prefixes: FxHashSet<IpPrefix> = FxHashSet::default();
+
     for _ in 0..=MAX_RECURSION_DEPTH {
-        let mut active_candidates = direct_candidates.clone();
-        for route in &recursive_candidates {
-            if !current_rib.resolve_route(route).is_empty() {
-                active_candidates.push(route.clone());
-            }
-        }
-        let next_rib = rank_routes(vrf, &active_candidates);
-        if next_rib == current_rib {
+        ip_cache.clear();
+        let (next_active, any_changed) = evaluate_recursive_candidates(
+            &current_rib,
+            &recursive_candidates,
+            &prev_active,
+            &mut ip_cache,
+        );
+        if !any_changed {
             break;
         }
-        current_rib = next_rib;
+        apply_recursive_prefix_updates(
+            &mut current_rib,
+            &direct_baseline,
+            &rec_by_prefix,
+            &recursive_candidates,
+            &prev_active,
+            &next_active,
+            &mut touched_prefixes,
+        );
+        prev_active = next_active;
     }
 
     current_rib
+}
+
+fn evaluate_recursive_candidates(
+    current_rib: &VrfRib,
+    recursive_candidates: &[RibRoute],
+    prev_active: &[bool],
+    ip_cache: &mut FxHashMap<IpAddr, Option<(IpPrefix, bool)>>,
+) -> (Vec<bool>, bool) {
+    let mut next_active = vec![false; recursive_candidates.len()];
+    let mut any_changed = false;
+    for (idx, route) in recursive_candidates.iter().enumerate() {
+        let resolvable = if let RibNextHop::Ip { address } = route.next_hop {
+            let cached = *ip_cache.entry(address).or_insert_with(|| {
+                current_rib
+                    .longest_prefix_match(address)
+                    .map(|(matched, rs)| {
+                        let all_direct = !rs.is_empty()
+                            && rs
+                                .iter()
+                                .all(|r| !matches!(r.next_hop, RibNextHop::Ip { .. }));
+                        (matched, all_direct)
+                    })
+            });
+            match cached {
+                None => false,
+                Some((matched, true)) if matched != route.prefix => true,
+                _ => current_rib.can_resolve_route(route),
+            }
+        } else {
+            current_rib.can_resolve_route(route)
+        };
+        next_active[idx] = resolvable;
+        if resolvable != prev_active[idx] {
+            any_changed = true;
+        }
+    }
+    (next_active, any_changed)
+}
+
+fn apply_recursive_prefix_updates(
+    current_rib: &mut VrfRib,
+    direct_baseline: &FxHashMap<IpPrefix, Vec<RibRoute>>,
+    rec_by_prefix: &FxHashMap<IpPrefix, Vec<usize>>,
+    recursive_candidates: &[RibRoute],
+    prev_active: &[bool],
+    next_active: &[bool],
+    touched_prefixes: &mut FxHashSet<IpPrefix>,
+) {
+    touched_prefixes.clear();
+    for (idx, (&was, &now)) in prev_active.iter().zip(next_active.iter()).enumerate() {
+        if was != now {
+            touched_prefixes.insert(recursive_candidates[idx].prefix);
+        }
+    }
+
+    let mut masks_dirty = false;
+    for &prefix in touched_prefixes.iter() {
+        let mut bucket: Vec<RibRoute> = Vec::new();
+        if let Some(direct_routes) = direct_baseline.get(&prefix) {
+            for r in direct_routes {
+                insert_candidate_into_bucket(&mut bucket, r.clone());
+            }
+        }
+        if let Some(indices) = rec_by_prefix.get(&prefix) {
+            for &idx in indices {
+                if next_active[idx] {
+                    insert_candidate_into_bucket(&mut bucket, recursive_candidates[idx].clone());
+                }
+            }
+        }
+        finalize_prefix_bucket(&mut bucket);
+        if bucket.is_empty() {
+            if current_rib.routes.remove(&prefix).is_some() {
+                masks_dirty = true;
+            }
+        } else {
+            let inserted_new = !current_rib.routes.contains_key(&prefix);
+            current_rib.routes.insert(prefix, bucket);
+            if inserted_new {
+                record_prefix_len_mask(
+                    prefix,
+                    &mut current_rib.v4_len_mask,
+                    &mut current_rib.v6_len_mask,
+                );
+            }
+        }
+    }
+    if masks_dirty {
+        current_rib.rebuild_len_masks();
+    }
 }
 
 fn collect_device_vrf_names(
@@ -602,10 +860,10 @@ fn collect_device_vrf_names(
 /// and [`TrackEvaluator`] gating for tracked static routes.
 pub(crate) fn compute_device_ribs_with_dynamic_and_tracks(
     config: &NeutralConfig,
-    dynamic_by_vrf: &BTreeMap<String, Vec<RibRoute>>,
+    mut dynamic_by_vrf: BTreeMap<String, Vec<RibRoute>>,
     tracks: &TrackEvaluator,
 ) -> BTreeMap<String, VrfRib> {
-    let vrf_names = collect_device_vrf_names(config, dynamic_by_vrf);
+    let vrf_names = collect_device_vrf_names(config, &dynamic_by_vrf);
 
     let enabled_ifaces: BTreeSet<&str> = config
         .interfaces
@@ -635,17 +893,26 @@ pub(crate) fn compute_device_ribs_with_dynamic_and_tracks(
         }
     }
 
+    if tracked_statics.is_empty() {
+        let mut ribs = BTreeMap::new();
+        for vrf in vrf_names {
+            let connected = per_vrf_connected.remove(&vrf).unwrap_or_default();
+            let statics = untracked_statics.remove(&vrf).unwrap_or_default();
+            let dynamic = dynamic_by_vrf.remove(&vrf).unwrap_or_default();
+            let rib =
+                build_vrf_rib_with_dynamic(&vrf, connected, &statics, dynamic, &enabled_ifaces);
+            ribs.insert(vrf, rib);
+        }
+        return ribs;
+    }
+
     let mut ribs = BTreeMap::new();
     for vrf in &vrf_names {
         let connected = per_vrf_connected.get(vrf).cloned().unwrap_or_default();
         let statics = untracked_statics.get(vrf).map_or(&[][..], Vec::as_slice);
-        let dynamic = dynamic_by_vrf.get(vrf).map_or(&[][..], Vec::as_slice);
+        let dynamic = dynamic_by_vrf.get(vrf).cloned().unwrap_or_default();
         let rib = build_vrf_rib_with_dynamic(vrf, connected, statics, dynamic, &enabled_ifaces);
         ribs.insert(vrf.clone(), rib);
-    }
-
-    if tracked_statics.is_empty() {
-        return ribs;
     }
 
     let mut active_statics = untracked_statics;
@@ -664,7 +931,7 @@ pub(crate) fn compute_device_ribs_with_dynamic_and_tracks(
     for vrf in vrf_names {
         let connected = per_vrf_connected.remove(&vrf).unwrap_or_default();
         let statics = active_statics.remove(&vrf).unwrap_or_default();
-        let dynamic = dynamic_by_vrf.get(&vrf).map_or(&[][..], Vec::as_slice);
+        let dynamic = dynamic_by_vrf.remove(&vrf).unwrap_or_default();
         let rib = build_vrf_rib_with_dynamic(&vrf, connected, &statics, dynamic, &enabled_ifaces);
         final_ribs.insert(vrf, rib);
     }
@@ -705,40 +972,89 @@ fn static_to_rib_route(sr: &StaticRoute, enabled_ifaces: &BTreeSet<&str>) -> Opt
     })
 }
 
-fn rank_routes(vrf: &str, candidates: &[RibRoute]) -> VrfRib {
-    let mut grouped: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
+fn insert_candidate_into_bucket(bucket: &mut Vec<RibRoute>, route: RibRoute) {
+    if bucket.is_empty() {
+        bucket.push(route);
+        return;
+    }
+    let best_ad = bucket[0].admin_distance;
+    if route.admin_distance > best_ad {
+        return;
+    }
+    if route.admin_distance < best_ad {
+        bucket.clear();
+        bucket.push(route);
+        return;
+    }
+    if bucket.len() == 1 && bucket[0].protocol == route.protocol {
+        match route.metric.cmp(&bucket[0].metric) {
+            std::cmp::Ordering::Greater => return,
+            std::cmp::Ordering::Less => {
+                bucket[0] = route;
+                return;
+            }
+            std::cmp::Ordering::Equal => {
+                if bucket[0] == route {
+                    return;
+                }
+            }
+        }
+    }
+    bucket.push(route);
+}
+
+fn finalize_prefix_bucket(routes: &mut Vec<RibRoute>) {
+    if routes.len() <= 1 {
+        return;
+    }
+    let Some(best_ad) = routes.iter().map(|r| r.admin_distance).min() else {
+        return;
+    };
+    routes.retain(|r| r.admin_distance == best_ad);
+    if let Some(best_ospf_rank) = routes
+        .iter()
+        .filter_map(|r| ospf_protocol_rank(r.protocol))
+        .min()
+    {
+        routes.retain(|r| ospf_protocol_rank(r.protocol).is_none_or(|rk| rk == best_ospf_rank));
+    }
+    if routes.iter().any(|r| r.protocol == RouteProtocol::IsisL1) {
+        routes.retain(|r| r.protocol != RouteProtocol::IsisL2);
+    }
+    let Some(best_metric) = routes.iter().map(|r| r.metric).min() else {
+        return;
+    };
+    routes.retain(|r| r.metric == best_metric);
+    routes.sort();
+    routes.dedup();
+}
+
+fn rank_routes_owned(vrf: &str, candidates: impl IntoIterator<Item = RibRoute>) -> VrfRib {
+    let mut winning: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
+    let mut v4_len_mask = 0u64;
+    let mut v6_len_mask = [0u64; 3];
     for route in candidates {
-        grouped.entry(route.prefix).or_default().push(route.clone());
+        let prefix = route.prefix;
+        match winning.entry(prefix) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                record_prefix_len_mask(prefix, &mut v4_len_mask, &mut v6_len_mask);
+                slot.insert(vec![route]);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                insert_candidate_into_bucket(slot.get_mut(), route);
+            }
+        }
     }
 
-    let mut winning = BTreeMap::new();
-    for (prefix, mut routes) in grouped {
-        let Some(best_ad) = routes.iter().map(|r| r.admin_distance).min() else {
-            continue;
-        };
-        routes.retain(|r| r.admin_distance == best_ad);
-        if let Some(best_ospf_rank) = routes
-            .iter()
-            .filter_map(|r| ospf_protocol_rank(r.protocol))
-            .min()
-        {
-            routes.retain(|r| ospf_protocol_rank(r.protocol).is_none_or(|rk| rk == best_ospf_rank));
-        }
-        if routes.iter().any(|r| r.protocol == RouteProtocol::IsisL1) {
-            routes.retain(|r| r.protocol != RouteProtocol::IsisL2);
-        }
-        let Some(best_metric) = routes.iter().map(|r| r.metric).min() else {
-            continue;
-        };
-        routes.retain(|r| r.metric == best_metric);
-        routes.sort();
-        routes.dedup();
-        winning.insert(prefix, routes);
+    for routes in winning.values_mut() {
+        finalize_prefix_bucket(routes);
     }
 
     VrfRib {
         vrf: vrf.to_string(),
         routes: winning,
+        v4_len_mask,
+        v6_len_mask,
     }
 }
 
