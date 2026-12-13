@@ -9,9 +9,10 @@
 //! - [`UndefinedReferencesQuestion`] & [`UnusedStructuresQuestion`]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
@@ -30,7 +31,7 @@ use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
 use crate::answer::{
-    AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue, RowSchema,
+    AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue, FlatRowBlock, RowSchema,
 };
 
 /// Error returned when executing a symbolic or parameterized question fails.
@@ -1334,6 +1335,10 @@ impl RoutesQuestion {
     }
 
     /// Queries the compiled [`Dataplane`] RIBs and returns a sorted [`AnswerTable`].
+    ///
+    /// # Panics
+    /// Panics if a parallel worker thread panics while building route chunks.
+    #[allow(clippy::too_many_lines)]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
         const ROUTES_SCHEMA_COLS: &[&str] = &[
             "admin_distance",
@@ -1348,8 +1353,6 @@ impl RoutesQuestion {
             "tag",
             "vrf",
         ];
-        // Declared column order after (node, vrf), which are already sorted by `dataplane.ribs()`.
-        const ROUTES_SORT_INDICES: [usize; 9] = [2, 8, 0, 1, 5, 4, 3, 6, 9];
 
         let columns = vec![
             AnswerColumn::new("node", AnswerColumnType::String),
@@ -1367,78 +1370,365 @@ impl RoutesQuestion {
 
         let schema = RowSchema::from_sorted_static(ROUTES_SCHEMA_COLS);
 
-        let mut total_routes = 0usize;
-        if self.prefix.is_none() && self.protocols.is_empty() {
-            for (node_name, vrf_ribs) in dataplane.ribs() {
-                if !matches_filter_list(&self.nodes, node_name) {
-                    continue;
-                }
-                for (vrf_name, rib) in vrf_ribs {
-                    if !matches_filter_list(&self.vrfs, vrf_name) {
-                        continue;
-                    }
-                    for routes in rib.routes().values() {
-                        total_routes += routes.len();
-                    }
-                }
-            }
-        }
-
-        let mut rows = Vec::with_capacity(total_routes);
+        let mut devices: Vec<DeviceRibEntry<'_>> = Vec::new();
+        let mut est_total_routes = 0usize;
         for (node_name, vrf_ribs) in dataplane.ribs() {
             if !matches_filter_list(&self.nodes, node_name) {
                 continue;
             }
+            let mut dev_routes = 0usize;
             for (vrf_name, rib) in vrf_ribs {
                 if !matches_filter_list(&self.vrfs, vrf_name) {
                     continue;
                 }
-                let batch_start = rows.len();
-                for route in rib.routes().values().flat_map(|v| v.iter()) {
-                    if let Some(target_prefix) = self.prefix
-                        && route.prefix != target_prefix
-                    {
-                        continue;
-                    }
-                    if !self.protocols.is_empty() && !self.protocols.contains(&route.protocol) {
-                        continue;
-                    }
-                    let (nh_type, nh_ip, nh_iface, next_vrf) = unpack_next_hop(&route.next_hop);
-                    rows.push(AnswerRow::from_schema_values(
-                        Arc::clone(&schema),
-                        Box::new([
-                            AnswerValue::from(route.admin_distance),
-                            AnswerValue::from(route.metric),
-                            AnswerValue::String(format_ip_prefix_fast(route.prefix)),
-                            AnswerValue::from(nh_iface),
-                            AnswerValue::from(nh_ip),
-                            AnswerValue::String(nh_type.to_owned()),
-                            AnswerValue::from(next_vrf),
-                            AnswerValue::String(node_name.clone()),
-                            AnswerValue::String(route_protocol_name(route.protocol).to_owned()),
-                            AnswerValue::from(route.tag),
-                            AnswerValue::String(vrf_name.clone()),
-                        ]),
-                    ));
+                for routes in rib.routes().values() {
+                    dev_routes += routes.len();
                 }
-                rows[batch_start..].sort_unstable_by(|a, b| {
-                    let (Some(va), Some(vb)) = (a.schema_values(&schema), b.schema_values(&schema))
-                    else {
-                        return a.cmp(b);
-                    };
-                    for idx in ROUTES_SORT_INDICES {
-                        let ord = va[idx].cmp(&vb[idx]);
-                        if ord != Ordering::Equal {
-                            return ord;
-                        }
-                    }
-                    Ordering::Equal
-                });
             }
+            if dev_routes > 0 {
+                devices.push((node_name.as_str(), vrf_ribs, dev_routes));
+                est_total_routes += dev_routes;
+            }
+        }
+
+        if devices.is_empty() {
+            return AnswerTable::from_sorted_rows("routes", columns, Vec::new());
+        }
+
+        let max_workers =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+
+        if max_workers <= 1 || devices.len() <= 1 || est_total_routes < 2_048 {
+            let rows = build_routes_chunk(
+                &devices,
+                &self.vrfs,
+                self.prefix,
+                &self.protocols,
+                Arc::clone(&schema),
+            );
+            return AnswerTable::from_sorted_rows("routes", columns, rows);
+        }
+
+        // Partition devices into contiguous chunks balanced by route count so exact
+        // deterministic `(node, vrf, ...)` order is preserved by concatenation.
+        let target_workers = max_workers.min(devices.len());
+        let target_per_chunk = est_total_routes.div_ceil(target_workers);
+        let mut chunks: Vec<&[DeviceRibEntry<'_>]> = Vec::with_capacity(target_workers);
+        let mut start = 0usize;
+        while start < devices.len() {
+            let remaining_chunks = target_workers.saturating_sub(chunks.len());
+            if remaining_chunks <= 1 {
+                chunks.push(&devices[start..]);
+                break;
+            }
+            let mut acc = 0usize;
+            let mut end = start;
+            while end < devices.len() {
+                acc += devices[end].2;
+                end += 1;
+                if acc >= target_per_chunk {
+                    break;
+                }
+            }
+            chunks.push(&devices[start..end]);
+            start = end;
+        }
+
+        let chunk_results: Vec<Vec<AnswerRow>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                let vrfs = &self.vrfs;
+                let prefix = self.prefix;
+                let protocols = &self.protocols;
+                let schema_clone = Arc::clone(&schema);
+                handles.push(s.spawn(move || {
+                    build_routes_chunk(chunk, vrfs, prefix, protocols, schema_clone)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("routes worker panicked"))
+                .collect()
+        });
+
+        let total_rows: usize = chunk_results.iter().map(Vec::len).sum();
+        let mut rows = Vec::with_capacity(total_rows);
+        for chunk_rows in chunk_results {
+            rows.extend(chunk_rows);
         }
 
         AnswerTable::from_sorted_rows("routes", columns, rows)
     }
+}
+
+#[derive(Default, Clone, Copy)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+const fn route_protocol_index(protocol: RouteProtocol) -> usize {
+    match protocol {
+        RouteProtocol::Connected => 0,
+        RouteProtocol::Static => 1,
+        RouteProtocol::Ospf => 2,
+        RouteProtocol::OspfInterArea => 3,
+        RouteProtocol::OspfE1 => 4,
+        RouteProtocol::OspfE2 => 5,
+        RouteProtocol::IsisL1 => 6,
+        RouteProtocol::IsisL2 => 7,
+        RouteProtocol::EigrpInternal => 8,
+        RouteProtocol::EigrpExternal => 9,
+        RouteProtocol::Rip => 10,
+        RouteProtocol::Ebgp => 11,
+        RouteProtocol::Ibgp => 12,
+        RouteProtocol::EvpnType5 => 13,
+    }
+}
+
+type DeviceRibEntry<'a> = (
+    &'a str,
+    &'a BTreeMap<String, hier_config_dataplane::VrfRib>,
+    usize,
+);
+
+#[allow(clippy::too_many_lines)]
+fn build_routes_chunk(
+    chunk: &[DeviceRibEntry<'_>],
+    vrfs: &[String],
+    prefix_filter: Option<IrIpPrefix>,
+    protocols: &[RouteProtocol],
+    schema: Arc<RowSchema>,
+) -> Vec<AnswerRow> {
+    // Declared column order after (node, vrf), which are already sorted by `dataplane.ribs()`.
+    const ROUTES_SORT_INDICES: [usize; 9] = [2, 8, 0, 1, 5, 4, 3, 6, 9];
+    const NULL_ID: u32 = 0;
+    const NH_CONNECTED_ID: u32 = 1;
+    const NH_IP_ID: u32 = 2;
+    const NH_INTERFACE_ID: u32 = 3;
+    const NH_INTERFACE_AND_IP_ID: u32 = 4;
+    const NH_DISCARD_ID: u32 = 5;
+    const NH_NEXT_VRF_ID: u32 = 6;
+
+    let est_rows: usize = chunk.iter().map(|&(_, _, c)| c).sum();
+    let mut pool: Vec<AnswerValue> = Vec::with_capacity(2_048);
+    pool.push(AnswerValue::Null);
+    pool.push(AnswerValue::String("connected".to_owned()));
+    pool.push(AnswerValue::String("ip".to_owned()));
+    pool.push(AnswerValue::String("interface".to_owned()));
+    pool.push(AnswerValue::String("interface_and_ip".to_owned()));
+    pool.push(AnswerValue::String("discard".to_owned()));
+    pool.push(AnswerValue::String("next_vrf".to_owned()));
+
+    let mut protocol_ids = [u32::MAX; 14];
+    let mut admin_dist_ids = [u32::MAX; 256];
+    let mut prefix_ids: HashMap<IrIpPrefix, u32, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(1_024, FastBuildHasher);
+    let mut ip_ids: HashMap<IpAddr, u32, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(256, FastBuildHasher);
+    let mut iface_ids: HashMap<&str, u32, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(64, FastBuildHasher);
+    let mut vrf_ids: HashMap<&str, u32, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(16, FastBuildHasher);
+    let mut metric_ids: HashMap<u32, u32, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(32, FastBuildHasher);
+    let mut tag_ids: HashMap<u32, u32, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(16, FastBuildHasher);
+
+    let mut cells: Vec<u32> = Vec::with_capacity(est_rows * 11);
+    let mut batch: Vec<[u32; 11]> = Vec::with_capacity(1_024);
+
+    for &(node_name, vrf_ribs, _) in chunk {
+        let node_id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+        pool.push(AnswerValue::String(node_name.to_owned()));
+
+        for (vrf_name, rib) in vrf_ribs {
+            if !matches_filter_list(vrfs, vrf_name) {
+                continue;
+            }
+            let vrf_id = *vrf_ids.entry(vrf_name.as_str()).or_insert_with(|| {
+                let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                pool.push(AnswerValue::String(vrf_name.clone()));
+                id
+            });
+
+            batch.clear();
+            for route in rib.routes().values().flat_map(|v| v.iter()) {
+                if let Some(target_prefix) = prefix_filter
+                    && route.prefix != target_prefix
+                {
+                    continue;
+                }
+                if !protocols.is_empty() && !protocols.contains(&route.protocol) {
+                    continue;
+                }
+
+                let ad_slot = &mut admin_dist_ids[usize::from(route.admin_distance)];
+                let ad_id = if *ad_slot == u32::MAX {
+                    let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                    pool.push(AnswerValue::from(route.admin_distance));
+                    *ad_slot = id;
+                    id
+                } else {
+                    *ad_slot
+                };
+
+                let metric_id = *metric_ids.entry(route.metric).or_insert_with(|| {
+                    let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                    pool.push(AnswerValue::from(route.metric));
+                    id
+                });
+
+                let net_id = *prefix_ids.entry(route.prefix).or_insert_with(|| {
+                    let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                    pool.push(AnswerValue::String(format_ip_prefix_fast(route.prefix)));
+                    id
+                });
+
+                let (nh_type_id, nh_ip_id, nh_iface_id, next_vrf_id) = match &route.next_hop {
+                    RibNextHop::Connected { interface } => {
+                        let iface_id = *iface_ids.entry(interface.as_str()).or_insert_with(|| {
+                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                            pool.push(AnswerValue::String(interface.clone()));
+                            id
+                        });
+                        (NH_CONNECTED_ID, NULL_ID, iface_id, NULL_ID)
+                    }
+                    RibNextHop::Ip { address } => {
+                        let ip_id = *ip_ids.entry(*address).or_insert_with(|| {
+                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                            pool.push(AnswerValue::String(format_ip_addr_fast(*address)));
+                            id
+                        });
+                        (NH_IP_ID, ip_id, NULL_ID, NULL_ID)
+                    }
+                    RibNextHop::Interface { interface } => {
+                        let iface_id = *iface_ids.entry(interface.as_str()).or_insert_with(|| {
+                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                            pool.push(AnswerValue::String(interface.clone()));
+                            id
+                        });
+                        (NH_INTERFACE_ID, NULL_ID, iface_id, NULL_ID)
+                    }
+                    RibNextHop::InterfaceAndIp { interface, address } => {
+                        let ip_id = *ip_ids.entry(*address).or_insert_with(|| {
+                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                            pool.push(AnswerValue::String(format_ip_addr_fast(*address)));
+                            id
+                        });
+                        let iface_id = *iface_ids.entry(interface.as_str()).or_insert_with(|| {
+                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                            pool.push(AnswerValue::String(interface.clone()));
+                            id
+                        });
+                        (NH_INTERFACE_AND_IP_ID, ip_id, iface_id, NULL_ID)
+                    }
+                    RibNextHop::Discard => (NH_DISCARD_ID, NULL_ID, NULL_ID, NULL_ID),
+                    RibNextHop::NextVrf { vrf } => {
+                        let nv_id = *vrf_ids.entry(vrf.as_str()).or_insert_with(|| {
+                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                            pool.push(AnswerValue::String(vrf.clone()));
+                            id
+                        });
+                        (NH_NEXT_VRF_ID, NULL_ID, NULL_ID, nv_id)
+                    }
+                };
+
+                let proto_slot = &mut protocol_ids[route_protocol_index(route.protocol)];
+                let proto_id = if *proto_slot == u32::MAX {
+                    let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                    pool.push(AnswerValue::String(
+                        route_protocol_name(route.protocol).to_owned(),
+                    ));
+                    *proto_slot = id;
+                    id
+                } else {
+                    *proto_slot
+                };
+
+                let tag_id = match route.tag {
+                    None => NULL_ID,
+                    Some(t) => *tag_ids.entry(t).or_insert_with(|| {
+                        let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+                        pool.push(AnswerValue::from(t));
+                        id
+                    }),
+                };
+
+                batch.push([
+                    ad_id,
+                    metric_id,
+                    net_id,
+                    nh_iface_id,
+                    nh_ip_id,
+                    nh_type_id,
+                    next_vrf_id,
+                    node_id,
+                    proto_id,
+                    tag_id,
+                    vrf_id,
+                ]);
+            }
+
+            batch.sort_unstable_by(|a, b| {
+                for idx in ROUTES_SORT_INDICES {
+                    let ia = a[idx];
+                    let ib = b[idx];
+                    if ia != ib {
+                        let ord = pool[ia as usize].cmp(&pool[ib as usize]);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                }
+                Ordering::Equal
+            });
+
+            for row in &batch {
+                cells.extend_from_slice(row);
+            }
+        }
+    }
+
+    let row_count = cells.len() / 11;
+    let block = FlatRowBlock::new(schema, pool, cells);
+    (0..row_count)
+        .map(|i| AnswerRow::from_flat(Arc::clone(&block), i * 11))
+        .collect()
 }
 
 #[inline]
@@ -1508,6 +1798,7 @@ fn format_ip_prefix_fast(prefix: IrIpPrefix) -> String {
     }
 }
 
+#[cfg(test)]
 fn unpack_next_hop(
     next_hop: &RibNextHop,
 ) -> (&'static str, Option<String>, Option<String>, Option<String>) {

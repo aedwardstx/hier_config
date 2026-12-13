@@ -451,96 +451,59 @@ impl SweepEvent {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FibInterval {
+    net: u32,
+    plen: u8,
+    vrf_idx: u32,
+    action_id: u32,
+}
+
+struct WorkerCollectResult {
+    entries: Vec<FibInterval>,
+    samples: Vec<u32>,
+    multi_targets: Vec<Vec<usize>>,
+    deliver_peers: Vec<(u32, usize, usize)>,
+    has_ipv6: bool,
+}
+
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Option<LoopPrunePlan> {
-    let snapshot = dataplane.snapshot();
-    let mut suspect_set: BTreeSet<HsIpv4Prefix> = BTreeSet::new();
-
-    for device in snapshot.devices().values() {
-        if !device.model.pbr_policies.is_empty() || !device.model.virtual_servers.is_empty() {
-            return None;
-        }
-        for rule in &device.model.nat_rules {
-            if rule.direction == NatDirection::Destination {
-                if rule.match_acl.is_some() {
-                    return None;
-                }
-                let prefix = rule.match_prefix?;
-                let hs_prefix = HsIpv4Prefix::new(prefix.addr(), prefix.prefix_len()).ok()?;
-                suspect_set.insert(hs_prefix);
-            }
-        }
-    }
-
-    let mut vrf_indices: HashMap<(&str, &str), usize> = HashMap::new();
-    let mut vrf_list: Vec<(&str, &str)> = Vec::new();
-    for (node, vrfs) in dataplane.fibs() {
-        for vrf in vrfs.keys() {
-            let idx = vrf_list.len();
-            vrf_indices.insert((node.as_str(), vrf.as_str()), idx);
-            vrf_list.push((node.as_str(), vrf.as_str()));
-        }
-    }
-    let num_vrfs = vrf_list.len();
-    if num_vrfs == 0 {
-        return Some(LoopPrunePlan {
-            suspect_v4_prefixes: Vec::new(),
-            has_ipv6: false,
-        });
-    }
-    if u32::try_from(num_vrfs).is_err()
-        || num_vrfs == usize::try_from(u32::MAX).unwrap_or(usize::MAX)
-    {
-        return None;
-    }
-
-    // Precompute IPv4 Layer 3 adjacency lookup `node1 -> Vec<(iface1, peer_v4_bits, dst_vrf_idx)>`
-    // once for the whole snapshot, avoiding per-FIB-entry String/NodeInterface allocations and lookups.
-    let mut l3_ipv4_by_node: HashMap<&str, Vec<(&str, u32, usize)>> = HashMap::new();
-    for edge in dataplane.topology().layer3.edges() {
-        let IpAddr::V4(peer_v4) = edge.ip2 else {
-            continue;
-        };
-        let dst_vrf = snapshot
-            .device(&edge.node2.node)
-            .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-            .and_then(|i| i.vrf.as_deref())
-            .unwrap_or(DEFAULT_VRF);
-        if let Some(&dst_idx) = vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf)) {
-            l3_ipv4_by_node
-                .entry(edge.node1.node.as_str())
-                .or_default()
-                .push((edge.node1.interface.as_str(), peer_v4.to_bits(), dst_idx));
-        }
-    }
-
-    // Action ID `0` is always the empty target set (no outgoing forwarding edges).
-    let mut target_sets: Vec<Vec<usize>> = vec![Vec::new()];
-    let mut single_target_action: Vec<u32> = vec![u32::MAX; num_vrfs];
-    let mut multi_target_intern: HashMap<Vec<usize>, u32> = HashMap::new();
-
-    // Estimate total FIB entries to preallocate `events` once.
-    let mut est_fib_entries = 0usize;
-    for &(node, vrf) in &vrf_list {
+fn collect_vrf_fib_chunk(
+    vrf_chunk: &[(&str, &str)],
+    vrf_base_idx: usize,
+    dataplane: &Dataplane,
+    vrf_indices: &HashMap<(&str, &str), usize>,
+    l3_ipv4_by_node: &HashMap<&str, Vec<(&str, u32, usize)>>,
+    num_vrfs_u32: u32,
+    sample_stride: usize,
+) -> WorkerCollectResult {
+    let mut est_entries = 0usize;
+    for &(node, vrf) in vrf_chunk {
         if let Some(fib) = dataplane.vrf_fib(node, vrf) {
-            est_fib_entries += fib.ipv4_entries_most_specific_first().len();
+            est_entries += fib.ipv4_entries_most_specific_first().len();
         }
     }
 
-    let mut deliver_peer_targets: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
-    let mut events: Vec<SweepEvent> = Vec::with_capacity(est_fib_entries.saturating_mul(2) + 64);
+    let mut entries = Vec::with_capacity(est_entries);
+    let mut samples = Vec::with_capacity(est_entries / sample_stride.max(1) + 1);
+    let mut multi_targets: Vec<Vec<usize>> = Vec::new();
+    let mut multi_target_intern: HashMap<Vec<usize>, u32> = HashMap::new();
+    let mut deliver_peers: Vec<(u32, usize, usize)> = Vec::new();
     let mut has_ipv6 = false;
     let mut targets: Vec<usize> = Vec::new();
+    let mut seen_count = 0usize;
 
-    for (vrf_idx, &(node, vrf)) in vrf_list.iter().enumerate() {
+    for (local_i, &(node, vrf)) in vrf_chunk.iter().enumerate() {
+        let vrf_idx = vrf_base_idx + local_i;
         let Some(fib) = dataplane.vrf_fib(node, vrf) else {
             continue;
         };
         if !fib.ipv6_entries_most_specific_first().is_empty() {
             has_ipv6 = true;
         }
-        let vrf_idx_u32 = u32::try_from(vrf_idx).ok()?;
+        let vrf_idx_u32 = u32::try_from(vrf_idx).unwrap_or(u32::MAX);
         let node_nbrs = l3_ipv4_by_node.get(node).map_or(&[][..], Vec::as_slice);
+
         for (prefix, actions) in fib.ipv4_entries_most_specific_first() {
             targets.clear();
             for action in actions {
@@ -555,10 +518,7 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
                         let iface_str = iface.as_str();
                         for &(nbr_iface, peer_bits, dst_idx) in node_nbrs {
                             if nbr_iface == iface_str {
-                                deliver_peer_targets
-                                    .entry(peer_bits)
-                                    .or_default()
-                                    .push((vrf_idx, dst_idx));
+                                deliver_peers.push((peer_bits, vrf_idx, dst_idx));
                             }
                         }
                     }
@@ -570,8 +530,12 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
                         match arp_ip {
                             Some(IpAddr::V4(want_v4)) => {
                                 let want_bits = want_v4.to_bits();
-                                for &(nbr_iface, peer_bits, dst_idx) in node_nbrs {
-                                    if peer_bits == want_bits && nbr_iface == iface_str {
+                                let start = node_nbrs.partition_point(|x| x.1 < want_bits);
+                                for &(nbr_iface, peer_bits, dst_idx) in &node_nbrs[start..] {
+                                    if peer_bits != want_bits {
+                                        break;
+                                    }
+                                    if nbr_iface == iface_str {
                                         targets.push(dst_idx);
                                     }
                                 }
@@ -592,59 +556,59 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
             let action_id = if targets.is_empty() {
                 0
             } else if targets.len() == 1 {
-                let dst = targets[0];
-                let cached = single_target_action[dst];
-                if cached == u32::MAX {
-                    let id = u32::try_from(target_sets.len()).unwrap_or(u32::MAX);
-                    target_sets.push(vec![dst]);
-                    single_target_action[dst] = id;
-                    id
-                } else {
-                    cached
-                }
+                u32::try_from(targets[0]).unwrap_or(u32::MAX - 1) + 1
             } else {
                 targets.sort_unstable();
                 targets.dedup();
                 if targets.len() == 1 {
-                    let dst = targets[0];
-                    let cached = single_target_action[dst];
-                    if cached == u32::MAX {
-                        let id = u32::try_from(target_sets.len()).unwrap_or(u32::MAX);
-                        target_sets.push(vec![dst]);
-                        single_target_action[dst] = id;
-                        id
-                    } else {
-                        cached
-                    }
-                } else if let Some(&id) = multi_target_intern.get(targets.as_slice()) {
-                    id
+                    u32::try_from(targets[0]).unwrap_or(u32::MAX - 1) + 1
+                } else if let Some(&local_id) = multi_target_intern.get(targets.as_slice()) {
+                    num_vrfs_u32 + 1 + local_id
                 } else {
-                    let id = u32::try_from(target_sets.len()).unwrap_or(u32::MAX);
+                    let local_id = u32::try_from(multi_targets.len()).unwrap_or(u32::MAX);
                     let owned = targets.clone();
-                    target_sets.push(owned.clone());
-                    multi_target_intern.insert(owned, id);
-                    id
+                    multi_targets.push(owned.clone());
+                    multi_target_intern.insert(owned, local_id);
+                    num_vrfs_u32 + 1 + local_id
                 }
             };
 
-            let plen = prefix.prefix_len();
-            let net = u64::from(prefix.network().to_bits());
-            let host_span = 1u64 << u32::from(32 - plen);
-            let end = net + host_span;
-            events.push(SweepEvent::new(net, true, plen, vrf_idx_u32, action_id));
-            events.push(SweepEvent::new(end, false, plen, vrf_idx_u32, action_id));
+            let net = prefix.network().to_bits();
+            if sample_stride > 0 && seen_count.is_multiple_of(sample_stride) {
+                samples.push(net);
+            }
+            seen_count += 1;
+            entries.push(FibInterval {
+                net,
+                plen: prefix.prefix_len(),
+                vrf_idx: vrf_idx_u32,
+                action_id,
+            });
         }
     }
 
-    // Add sentinel boundary events for peer host IPs so `DeliverToSubnet` peer hops
-    // are isolated to their exact `/32` intervals.
-    events.reserve(deliver_peer_targets.len().saturating_mul(2));
-    for &peer_bits in deliver_peer_targets.keys() {
-        let p = u64::from(peer_bits);
-        events.push(SweepEvent::new(p, false, 255, u32::MAX, u32::MAX));
-        events.push(SweepEvent::new(p + 1, false, 255, u32::MAX, u32::MAX));
+    WorkerCollectResult {
+        entries,
+        samples,
+        multi_targets,
+        deliver_peers,
+        has_ipv6,
     }
+}
 
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity
+)]
+fn sweep_bucket_events(
+    mut events: Vec<SweepEvent>,
+    bucket_end: u64,
+    num_vrfs: usize,
+    multi_targets: &[Vec<usize>],
+    deliver_peer_targets: &HashMap<u32, Vec<(usize, usize)>>,
+    max_hops: usize,
+) -> Vec<(u64, u64)> {
     events.sort_unstable_by_key(|e| e.key);
 
     let mut active_stacks: Vec<Vec<(u8, u32)>> = vec![Vec::new(); num_vrfs];
@@ -656,6 +620,7 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
     let mut non_empty_vrfs: usize = 0;
     let mut prev_has_loop = false;
     let mut prev_had_peer_extra = false;
+    let mut loop_intervals: Vec<(u64, u64)> = Vec::new();
 
     let mut idx = 0usize;
     while idx < events.len() {
@@ -698,10 +663,10 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
             idx += 1;
         }
 
-        if idx >= events.len() || pos >= (1u64 << 32) {
+        if idx >= events.len() || pos >= bucket_end {
             break;
         }
-        let next_pos = events[idx].pos().min(1u64 << 32);
+        let next_pos = events[idx].pos().min(bucket_end);
         if next_pos <= pos {
             continue;
         }
@@ -725,7 +690,7 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
             } else {
                 forwarding_graph_has_loop_or_exceeds_hops(
                     &cur_action,
-                    &target_sets,
+                    multi_targets,
                     None,
                     max_hops,
                     &mut dfs_state,
@@ -736,7 +701,7 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         } else {
             forwarding_graph_has_loop_or_exceeds_hops(
                 &cur_action,
-                &target_sets,
+                multi_targets,
                 peer_extra.map(Vec::as_slice),
                 max_hops,
                 &mut dfs_state,
@@ -749,8 +714,311 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         prev_had_peer_extra = peer_extra.is_some();
 
         if has_loop {
-            push_interval_as_cidrs(pos, next_pos, &mut suspect_set);
+            if let Some(last) = loop_intervals.last_mut()
+                && last.1 == pos
+            {
+                last.1 = next_pos;
+            } else {
+                loop_intervals.push((pos, next_pos));
+            }
         }
+    }
+
+    loop_intervals
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Option<LoopPrunePlan> {
+    let snapshot = dataplane.snapshot();
+    let mut suspect_set: BTreeSet<HsIpv4Prefix> = BTreeSet::new();
+
+    for device in snapshot.devices().values() {
+        if !device.model.pbr_policies.is_empty() || !device.model.virtual_servers.is_empty() {
+            return None;
+        }
+        for rule in &device.model.nat_rules {
+            if rule.direction == NatDirection::Destination {
+                if rule.match_acl.is_some() {
+                    return None;
+                }
+                let prefix = rule.match_prefix?;
+                let hs_prefix = HsIpv4Prefix::new(prefix.addr(), prefix.prefix_len()).ok()?;
+                suspect_set.insert(hs_prefix);
+            }
+        }
+    }
+
+    let mut vrf_indices: HashMap<(&str, &str), usize> =
+        HashMap::with_capacity(dataplane.fibs().len());
+    let mut vrf_list: Vec<(&str, &str)> = Vec::with_capacity(dataplane.fibs().len());
+    for (node, vrfs) in dataplane.fibs() {
+        for vrf in vrfs.keys() {
+            let idx = vrf_list.len();
+            vrf_indices.insert((node.as_str(), vrf.as_str()), idx);
+            vrf_list.push((node.as_str(), vrf.as_str()));
+        }
+    }
+    let num_vrfs = vrf_list.len();
+    if num_vrfs == 0 {
+        return Some(LoopPrunePlan {
+            suspect_v4_prefixes: Vec::new(),
+            has_ipv6: false,
+        });
+    }
+    let num_vrfs_u32 = u32::try_from(num_vrfs).ok()?;
+    if num_vrfs_u32 >= u32::MAX - 1 {
+        return None;
+    }
+
+    // Precompute IPv4 Layer 3 adjacency lookup `node1 -> Vec<(iface1, peer_v4_bits, dst_vrf_idx)>`
+    // sorted by `peer_v4_bits` for O(log deg) lookup without per-FIB allocations.
+    let mut l3_ipv4_by_node: HashMap<&str, Vec<(&str, u32, usize)>> =
+        HashMap::with_capacity(dataplane.fibs().len());
+    for edge in dataplane.topology().layer3.edges() {
+        let IpAddr::V4(peer_v4) = edge.ip2 else {
+            continue;
+        };
+        let dst_vrf = snapshot
+            .device(&edge.node2.node)
+            .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+            .and_then(|i| i.vrf.as_deref())
+            .unwrap_or(DEFAULT_VRF);
+        if let Some(&dst_idx) = vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf)) {
+            l3_ipv4_by_node
+                .entry(edge.node1.node.as_str())
+                .or_default()
+                .push((edge.node1.interface.as_str(), peer_v4.to_bits(), dst_idx));
+        }
+    }
+    for nbrs in l3_ipv4_by_node.values_mut() {
+        nbrs.sort_unstable_by_key(|x| x.1);
+    }
+
+    let mut est_fib_entries = 0usize;
+    for &(node, vrf) in &vrf_list {
+        if let Some(fib) = dataplane.vrf_fib(node, vrf) {
+            est_fib_entries += fib.ipv4_entries_most_specific_first().len();
+        }
+    }
+
+    let max_workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+
+    if max_workers <= 1 || est_fib_entries < 4_096 {
+        let collected = collect_vrf_fib_chunk(
+            &vrf_list,
+            0,
+            dataplane,
+            &vrf_indices,
+            &l3_ipv4_by_node,
+            num_vrfs_u32,
+            0,
+        );
+        let mut deliver_peer_targets: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+        for (peer_bits, src_vrf, dst_vrf) in collected.deliver_peers {
+            deliver_peer_targets
+                .entry(peer_bits)
+                .or_default()
+                .push((src_vrf, dst_vrf));
+        }
+        let mut events = Vec::with_capacity(
+            collected.entries.len().saturating_mul(2) + deliver_peer_targets.len() * 2,
+        );
+        for e in collected.entries {
+            let net = u64::from(e.net);
+            let end = net + (1u64 << u32::from(32 - e.plen));
+            events.push(SweepEvent::new(net, true, e.plen, e.vrf_idx, e.action_id));
+            events.push(SweepEvent::new(end, false, e.plen, e.vrf_idx, e.action_id));
+        }
+        for &peer_bits in deliver_peer_targets.keys() {
+            let p = u64::from(peer_bits);
+            events.push(SweepEvent::new(p, false, 255, u32::MAX, u32::MAX));
+            events.push(SweepEvent::new(p + 1, false, 255, u32::MAX, u32::MAX));
+        }
+        let intervals = sweep_bucket_events(
+            events,
+            1u64 << 32,
+            num_vrfs,
+            &collected.multi_targets,
+            &deliver_peer_targets,
+            max_hops,
+        );
+        for (start, end) in intervals {
+            push_interval_as_cidrs(start, end, &mut suspect_set);
+        }
+        return Some(LoopPrunePlan {
+            suspect_v4_prefixes: suspect_set.into_iter().collect(),
+            has_ipv6: collected.has_ipv6,
+        });
+    }
+
+    // Parallel Phase 1: Collect FIB intervals per VRF chunk.
+    let num_workers = max_workers.min(num_vrfs);
+    let vrfs_per_worker = num_vrfs.div_ceil(num_workers);
+    let worker_results: Vec<WorkerCollectResult> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(num_workers);
+        for (chunk_idx, vrf_chunk) in vrf_list.chunks(vrfs_per_worker).enumerate() {
+            let vrf_base_idx = chunk_idx * vrfs_per_worker;
+            let vrf_indices_ref = &vrf_indices;
+            let l3_ref = &l3_ipv4_by_node;
+            handles.push(s.spawn(move || {
+                collect_vrf_fib_chunk(
+                    vrf_chunk,
+                    vrf_base_idx,
+                    dataplane,
+                    vrf_indices_ref,
+                    l3_ref,
+                    num_vrfs_u32,
+                    64,
+                )
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("detect_loops collect worker panicked"))
+            .collect()
+    });
+
+    let has_ipv6 = worker_results.iter().any(|r| r.has_ipv6);
+    let mut deliver_peer_targets: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+    let mut multi_offsets: Vec<u32> = Vec::with_capacity(worker_results.len());
+    let mut multi_targets: Vec<Vec<usize>> = Vec::new();
+    let mut all_samples: Vec<u32> = Vec::new();
+
+    for res in &worker_results {
+        multi_offsets.push(u32::try_from(multi_targets.len()).unwrap_or(u32::MAX));
+        multi_targets.extend(res.multi_targets.iter().cloned());
+        all_samples.extend_from_slice(&res.samples);
+        for &(peer_bits, src_vrf, dst_vrf) in &res.deliver_peers {
+            deliver_peer_targets
+                .entry(peer_bits)
+                .or_default()
+                .push((src_vrf, dst_vrf));
+        }
+    }
+
+    // Build balanced disjoint IPv4 address-space partition bounds from sampled starts.
+    let num_buckets = max_workers.min(16);
+    all_samples.sort_unstable();
+    let mut bounds: Vec<u64> = Vec::with_capacity(num_buckets + 1);
+    bounds.push(0);
+    if !all_samples.is_empty() && num_buckets > 1 {
+        for i in 1..num_buckets {
+            let sample_idx = (all_samples.len() * i) / num_buckets;
+            let b = u64::from(all_samples[sample_idx]);
+            if b > *bounds.last().unwrap_or(&0) && b < (1u64 << 32) {
+                bounds.push(b);
+            }
+        }
+    }
+    bounds.push(1u64 << 32);
+    let actual_buckets = bounds.len() - 1;
+
+    // Parallel Phase 2: Scatter each worker's intervals into disjoint address-space buckets.
+    let scattered: Vec<Vec<Vec<SweepEvent>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(worker_results.len());
+        let bounds_ref = &bounds;
+        for (res, &multi_off) in worker_results.iter().zip(multi_offsets.iter()) {
+            let entries = &res.entries;
+            handles.push(s.spawn(move || {
+                let mut local_buckets: Vec<Vec<SweepEvent>> = (0..actual_buckets)
+                    .map(|_| Vec::with_capacity((entries.len() * 2) / actual_buckets + 16))
+                    .collect();
+                for &e in entries {
+                    let action_id = if e.action_id > num_vrfs_u32 {
+                        e.action_id + multi_off
+                    } else {
+                        e.action_id
+                    };
+                    let net = u64::from(e.net);
+                    let end = net + (1u64 << u32::from(32 - e.plen));
+                    let b_start = bounds_ref.partition_point(|&b| b <= net) - 1;
+                    let b_end = bounds_ref.partition_point(|&b| b < end) - 1;
+                    if b_start == b_end {
+                        local_buckets[b_start]
+                            .push(SweepEvent::new(net, true, e.plen, e.vrf_idx, action_id));
+                        local_buckets[b_start]
+                            .push(SweepEvent::new(end, false, e.plen, e.vrf_idx, action_id));
+                    } else {
+                        for (b, bucket) in local_buckets
+                            .iter_mut()
+                            .enumerate()
+                            .take(b_end + 1)
+                            .skip(b_start)
+                        {
+                            let lo = net.max(bounds_ref[b]);
+                            let hi = end.min(bounds_ref[b + 1]);
+                            bucket.push(SweepEvent::new(lo, true, e.plen, e.vrf_idx, action_id));
+                            bucket.push(SweepEvent::new(hi, false, e.plen, e.vrf_idx, action_id));
+                        }
+                    }
+                }
+                local_buckets
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("detect_loops scatter worker panicked"))
+            .collect()
+    });
+
+    // Assign peer sentinel events to their owning bucket.
+    let mut peer_sentinels_by_bucket: Vec<Vec<u64>> = vec![Vec::new(); actual_buckets];
+    for &peer_bits in deliver_peer_targets.keys() {
+        let p = u64::from(peer_bits);
+        let b = bounds.partition_point(|&bnd| bnd <= p) - 1;
+        peer_sentinels_by_bucket[b].push(p);
+    }
+
+    // Parallel Phase 3: Sort & sweep each disjoint address-space bucket independently.
+    let bucket_intervals: Vec<Vec<(u64, u64)>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(actual_buckets);
+        let scattered_ref = &scattered;
+        let multi_ref = &multi_targets;
+        let deliver_ref = &deliver_peer_targets;
+        let sentinels_ref = &peer_sentinels_by_bucket;
+        for b in 0..actual_buckets {
+            let bucket_end = bounds[b + 1];
+            handles.push(s.spawn(move || {
+                let total_len: usize = scattered_ref.iter().map(|w| w[b].len()).sum::<usize>()
+                    + sentinels_ref[b].len() * 2;
+                let mut events = Vec::with_capacity(total_len);
+                for w in scattered_ref {
+                    events.extend_from_slice(&w[b]);
+                }
+                for &p in &sentinels_ref[b] {
+                    events.push(SweepEvent::new(p, false, 255, u32::MAX, u32::MAX));
+                    events.push(SweepEvent::new(p + 1, false, 255, u32::MAX, u32::MAX));
+                }
+                sweep_bucket_events(
+                    events,
+                    bucket_end,
+                    num_vrfs,
+                    multi_ref,
+                    deliver_ref,
+                    max_hops,
+                )
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("detect_loops sweep worker panicked"))
+            .collect()
+    });
+
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for intervals in bucket_intervals {
+        for (start, end) in intervals {
+            if let Some(last) = merged.last_mut()
+                && last.1 == start
+            {
+                last.1 = end;
+            } else {
+                merged.push((start, end));
+            }
+        }
+    }
+    for (start, end) in merged {
+        push_interval_as_cidrs(start, end, &mut suspect_set);
     }
 
     Some(LoopPrunePlan {
@@ -761,7 +1029,7 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
 
 fn forwarding_graph_has_loop_or_exceeds_hops(
     cur_action: &[u32],
-    target_sets: &[Vec<usize>],
+    multi_targets: &[Vec<usize>],
     peer_extra: Option<&[(usize, usize)]>,
     max_hops: usize,
     state: &mut [u32],
@@ -786,7 +1054,7 @@ fn forwarding_graph_has_loop_or_exceeds_hops(
         if dfs_check_node(
             start,
             cur_action,
-            target_sets,
+            multi_targets,
             peer_extra,
             max_hops,
             state,
@@ -800,11 +1068,11 @@ fn forwarding_graph_has_loop_or_exceeds_hops(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn dfs_check_node(
     u: usize,
     cur_action: &[u32],
-    target_sets: &[Vec<usize>],
+    multi_targets: &[Vec<usize>],
     peer_extra: Option<&[(usize, usize)]>,
     max_hops: usize,
     state: &mut [u32],
@@ -814,39 +1082,72 @@ fn dfs_check_node(
 ) -> bool {
     state[u] = visiting;
     let mut max_child_depth = 0usize;
+    let num_vrfs = cur_action.len();
 
     let act_id = cur_action[u];
     if act_id != 0 {
-        for &v in &target_sets[act_id as usize] {
+        let act_usize = act_id as usize;
+        if act_usize <= num_vrfs {
+            let v = act_usize - 1;
             if cur_action[v] == 0 && peer_extra.is_none() {
                 max_child_depth = max_child_depth.max(1);
+            } else {
+                let st = state[v];
+                if st == visiting {
+                    return true;
+                }
+                if st != done
+                    && dfs_check_node(
+                        v,
+                        cur_action,
+                        multi_targets,
+                        peer_extra,
+                        max_hops,
+                        state,
+                        depth,
+                        visiting,
+                        done,
+                    )
+                {
+                    return true;
+                }
+                max_child_depth = max_child_depth.max(depth[v] + 1);
+            }
+            if max_child_depth >= max_hops {
+                return true;
+            }
+        } else {
+            for &v in &multi_targets[act_usize - 1 - num_vrfs] {
+                if cur_action[v] == 0 && peer_extra.is_none() {
+                    max_child_depth = max_child_depth.max(1);
+                    if max_child_depth >= max_hops {
+                        return true;
+                    }
+                    continue;
+                }
+                let st = state[v];
+                if st == visiting {
+                    return true;
+                }
+                if st != done
+                    && dfs_check_node(
+                        v,
+                        cur_action,
+                        multi_targets,
+                        peer_extra,
+                        max_hops,
+                        state,
+                        depth,
+                        visiting,
+                        done,
+                    )
+                {
+                    return true;
+                }
+                max_child_depth = max_child_depth.max(depth[v] + 1);
                 if max_child_depth >= max_hops {
                     return true;
                 }
-                continue;
-            }
-            let st = state[v];
-            if st == visiting {
-                return true;
-            }
-            if st != done
-                && dfs_check_node(
-                    v,
-                    cur_action,
-                    target_sets,
-                    peer_extra,
-                    max_hops,
-                    state,
-                    depth,
-                    visiting,
-                    done,
-                )
-            {
-                return true;
-            }
-            max_child_depth = max_child_depth.max(depth[v] + 1);
-            if max_child_depth >= max_hops {
-                return true;
             }
         }
     }
@@ -864,7 +1165,7 @@ fn dfs_check_node(
                 && dfs_check_node(
                     v,
                     cur_action,
-                    target_sets,
+                    multi_targets,
                     peer_extra,
                     max_hops,
                     state,

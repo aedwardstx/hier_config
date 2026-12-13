@@ -265,12 +265,54 @@ impl RowSchema {
     }
 }
 
+/// Compact, immutable row block sharing a single [`RowSchema`], interned
+/// [`AnswerValue`] pool, and flat `u32` cell-index buffer across many rows.
+#[derive(Debug)]
+pub(crate) struct FlatRowBlock {
+    schema: Arc<RowSchema>,
+    stride: usize,
+    pool: Vec<AnswerValue>,
+    cells: Vec<u32>,
+}
+
+impl FlatRowBlock {
+    /// Creates a new [`FlatRowBlock`] backed by `schema`, `pool`, and flat `cells`.
+    pub(crate) fn new(
+        schema: Arc<RowSchema>,
+        pool: Vec<AnswerValue>,
+        cells: Vec<u32>,
+    ) -> Arc<Self> {
+        let stride = schema.columns.len();
+        debug_assert!(stride > 0 && cells.len().is_multiple_of(stride));
+        Arc::new(Self {
+            schema,
+            stride,
+            pool,
+            cells,
+        })
+    }
+
+    #[inline]
+    fn row_cells(&self, offset: usize) -> &[u32] {
+        &self.cells[offset..offset + self.stride]
+    }
+
+    #[inline]
+    fn cell_value(&self, offset: usize, col_idx: usize) -> &AnswerValue {
+        &self.pool[self.cells[offset + col_idx] as usize]
+    }
+}
+
 #[derive(Debug, Clone)]
 enum RowStorage {
     Entries(Vec<(Cow<'static, str>, AnswerValue)>),
     Schema {
         schema: Arc<RowSchema>,
         values: Box<[AnswerValue]>,
+    },
+    Flat {
+        block: Arc<FlatRowBlock>,
+        offset: usize,
     },
 }
 
@@ -287,6 +329,11 @@ enum AnswerRowValuesInner<'a> {
     Schema(
         std::iter::Zip<std::slice::Iter<'a, Cow<'static, str>>, std::slice::Iter<'a, AnswerValue>>,
     ),
+    Flat {
+        columns: std::slice::Iter<'a, Cow<'static, str>>,
+        cells: std::slice::Iter<'a, u32>,
+        pool: &'a [AnswerValue],
+    },
 }
 
 impl<'a> Iterator for AnswerRowValues<'a> {
@@ -297,6 +344,15 @@ impl<'a> Iterator for AnswerRowValues<'a> {
         match &mut self.inner {
             AnswerRowValuesInner::Entries(it) => it.next().map(|(k, v)| (k.as_ref(), v)),
             AnswerRowValuesInner::Schema(it) => it.next().map(|(k, v)| (k.as_ref(), v)),
+            AnswerRowValuesInner::Flat {
+                columns,
+                cells,
+                pool,
+            } => {
+                let col = columns.next()?;
+                let &idx = cells.next()?;
+                Some((col.as_ref(), &pool[idx as usize]))
+            }
         }
     }
 
@@ -305,6 +361,7 @@ impl<'a> Iterator for AnswerRowValues<'a> {
         match &self.inner {
             AnswerRowValuesInner::Entries(it) => it.size_hint(),
             AnswerRowValuesInner::Schema(it) => it.size_hint(),
+            AnswerRowValuesInner::Flat { cells, .. } => cells.size_hint(),
         }
     }
 }
@@ -337,19 +394,38 @@ impl Default for AnswerRow {
 
 impl PartialEq for AnswerRow {
     fn eq(&self, other: &Self) -> bool {
-        if let (
-            RowStorage::Schema {
-                schema: sa,
-                values: va,
-            },
-            RowStorage::Schema {
-                schema: sb,
-                values: vb,
-            },
-        ) = (&self.storage, &other.storage)
-            && Arc::ptr_eq(sa, sb)
-        {
-            return va == vb;
+        match (&self.storage, &other.storage) {
+            (
+                RowStorage::Schema {
+                    schema: sa,
+                    values: va,
+                },
+                RowStorage::Schema {
+                    schema: sb,
+                    values: vb,
+                },
+            ) if Arc::ptr_eq(sa, sb) => return va == vb,
+            (
+                RowStorage::Flat {
+                    block: ba,
+                    offset: oa,
+                },
+                RowStorage::Flat {
+                    block: bb,
+                    offset: ob,
+                },
+            ) if Arc::ptr_eq(&ba.schema, &bb.schema) => {
+                let same_block = Arc::ptr_eq(ba, bb);
+                if same_block && oa == ob {
+                    return true;
+                }
+                let ca = ba.row_cells(*oa);
+                let cb = bb.row_cells(*ob);
+                return ca.iter().zip(cb.iter()).all(|(&ia, &ib)| {
+                    (same_block && ia == ib) || ba.pool[ia as usize] == bb.pool[ib as usize]
+                });
+            }
+            _ => {}
         }
         self.len() == other.len() && self.values().eq(other.values())
     }
@@ -365,19 +441,43 @@ impl PartialOrd for AnswerRow {
 
 impl Ord for AnswerRow {
     fn cmp(&self, other: &Self) -> Ordering {
-        if let (
-            RowStorage::Schema {
-                schema: sa,
-                values: va,
-            },
-            RowStorage::Schema {
-                schema: sb,
-                values: vb,
-            },
-        ) = (&self.storage, &other.storage)
-            && Arc::ptr_eq(sa, sb)
-        {
-            return va.cmp(vb);
+        match (&self.storage, &other.storage) {
+            (
+                RowStorage::Schema {
+                    schema: sa,
+                    values: va,
+                },
+                RowStorage::Schema {
+                    schema: sb,
+                    values: vb,
+                },
+            ) if Arc::ptr_eq(sa, sb) => return va.cmp(vb),
+            (
+                RowStorage::Flat {
+                    block: ba,
+                    offset: oa,
+                },
+                RowStorage::Flat {
+                    block: bb,
+                    offset: ob,
+                },
+            ) if Arc::ptr_eq(&ba.schema, &bb.schema) => {
+                let same_block = Arc::ptr_eq(ba, bb);
+                if same_block && oa == ob {
+                    return Ordering::Equal;
+                }
+                for (&ia, &ib) in ba.row_cells(*oa).iter().zip(bb.row_cells(*ob).iter()) {
+                    if same_block && ia == ib {
+                        continue;
+                    }
+                    let ord = ba.pool[ia as usize].cmp(&bb.pool[ib as usize]);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                return Ordering::Equal;
+            }
+            _ => {}
         }
         self.values().cmp(other.values())
     }
@@ -428,6 +528,7 @@ impl AnswerRow {
     }
 
     /// Creates a compact schema-backed [`AnswerRow`] whose values align 1-to-1 with `schema`.
+    #[cfg(test)]
     pub(crate) fn from_schema_values(schema: Arc<RowSchema>, values: Box<[AnswerValue]>) -> Self {
         debug_assert_eq!(schema.columns.len(), values.len());
         Self {
@@ -435,11 +536,34 @@ impl AnswerRow {
         }
     }
 
-    /// Returns the raw value slice if this row uses `schema`.
+    /// Creates a zero-allocation flat-block [`AnswerRow`] pointing to `offset` inside `block`.
     #[inline]
-    pub(crate) fn schema_values(&self, schema: &Arc<RowSchema>) -> Option<&[AnswerValue]> {
+    pub(crate) const fn from_flat(block: Arc<FlatRowBlock>, offset: usize) -> Self {
+        Self {
+            storage: RowStorage::Flat { block, offset },
+        }
+    }
+
+    /// Returns the schema reference if this row uses a shared [`RowSchema`].
+    #[inline]
+    fn shared_schema(&self) -> Option<&Arc<RowSchema>> {
         match &self.storage {
-            RowStorage::Schema { schema: s, values } if Arc::ptr_eq(s, schema) => Some(values),
+            RowStorage::Schema { schema, .. } => Some(schema),
+            RowStorage::Flat { block, .. } => Some(&block.schema),
+            RowStorage::Entries(_) => None,
+        }
+    }
+
+    /// Returns the value at `col_idx` if this row uses `schema`.
+    #[inline]
+    fn schema_col_value(&self, schema: &Arc<RowSchema>, col_idx: usize) -> Option<&AnswerValue> {
+        match &self.storage {
+            RowStorage::Schema { schema: s, values } if Arc::ptr_eq(s, schema) => {
+                values.get(col_idx)
+            }
+            RowStorage::Flat { block, offset } if Arc::ptr_eq(&block.schema, schema) => {
+                Some(block.cell_value(*offset, col_idx))
+            }
             _ => None,
         }
     }
@@ -464,7 +588,40 @@ impl AnswerRow {
                 self.storage = RowStorage::Entries(converted);
                 match &mut self.storage {
                     RowStorage::Entries(entries) => entries,
-                    RowStorage::Schema { .. } => unreachable!(),
+                    RowStorage::Schema { .. } | RowStorage::Flat { .. } => unreachable!(),
+                }
+            }
+            RowStorage::Flat { block, offset } => {
+                let off = *offset;
+                if let Some(idx) = block.schema.index_of(&key) {
+                    let mut vals: Vec<AnswerValue> = block
+                        .row_cells(off)
+                        .iter()
+                        .map(|&id| block.pool[id as usize].clone())
+                        .collect();
+                    vals[idx] = val;
+                    self.storage = RowStorage::Schema {
+                        schema: Arc::clone(&block.schema),
+                        values: vals.into_boxed_slice(),
+                    };
+                    return;
+                }
+                let converted: Vec<(Cow<'static, str>, AnswerValue)> = block
+                    .schema
+                    .columns
+                    .iter()
+                    .cloned()
+                    .zip(
+                        block
+                            .row_cells(off)
+                            .iter()
+                            .map(|&id| block.pool[id as usize].clone()),
+                    )
+                    .collect();
+                self.storage = RowStorage::Entries(converted);
+                match &mut self.storage {
+                    RowStorage::Entries(entries) => entries,
+                    RowStorage::Schema { .. } | RowStorage::Flat { .. } => unreachable!(),
                 }
             }
         };
@@ -491,6 +648,10 @@ impl AnswerRow {
             RowStorage::Schema { schema, values } => {
                 schema.index_of(column).map(|idx| &values[idx])
             }
+            RowStorage::Flat { block, offset } => block
+                .schema
+                .index_of(column)
+                .map(|idx| block.cell_value(*offset, idx)),
         }
     }
 
@@ -501,6 +662,11 @@ impl AnswerRow {
             RowStorage::Schema { schema, values } => {
                 AnswerRowValuesInner::Schema(schema.columns.iter().zip(values.iter()))
             }
+            RowStorage::Flat { block, offset } => AnswerRowValuesInner::Flat {
+                columns: block.schema.columns.iter(),
+                cells: block.row_cells(*offset).iter(),
+                pool: &block.pool,
+            },
         };
         AnswerRowValues { inner }
     }
@@ -510,6 +676,7 @@ impl AnswerRow {
         match &self.storage {
             RowStorage::Entries(entries) => entries.len(),
             RowStorage::Schema { values, .. } => values.len(),
+            RowStorage::Flat { block, .. } => block.stride,
         }
     }
 
@@ -570,8 +737,11 @@ impl AnswerTable {
         if self.rows.len() <= 1 {
             return;
         }
-        if let Some(RowStorage::Schema { schema, .. }) = self.rows.first().map(|r| &r.storage)
-            && self.rows.iter().all(|r| r.schema_values(schema).is_some())
+        if let Some(schema) = self.rows.first().and_then(AnswerRow::shared_schema)
+            && self
+                .rows
+                .iter()
+                .all(|r| r.shared_schema().is_some_and(|s| Arc::ptr_eq(s, schema)))
         {
             let schema = Arc::clone(schema);
             let col_indices: Vec<Option<usize>> = self
@@ -580,19 +750,17 @@ impl AnswerTable {
                 .map(|c| schema.index_of(&c.name))
                 .collect();
             self.rows.sort_by(|a, b| {
-                let (Some(va), Some(vb)) = (a.schema_values(&schema), b.schema_values(&schema))
-                else {
-                    return a.cmp(b);
-                };
                 for &idx in &col_indices {
                     if let Some(i) = idx {
-                        let ord = va[i].cmp(&vb[i]);
+                        let ord = a
+                            .schema_col_value(&schema, i)
+                            .cmp(&b.schema_col_value(&schema, i));
                         if ord != Ordering::Equal {
                             return ord;
                         }
                     }
                 }
-                va.cmp(vb)
+                a.cmp(b)
             });
             return;
         }
@@ -777,6 +945,69 @@ mod tests {
         assert_eq!(s_row.len(), 4);
         assert_eq!(
             s_row.get("extra").and_then(AnswerValue::as_str),
+            Some("val")
+        );
+    }
+
+    #[test]
+    fn flat_block_rows_match_entry_rows_across_eq_ord_serde_and_mutation() {
+        let schema = RowSchema::from_sorted_static(&["active", "metric", "node"]);
+        let pool = vec![
+            AnswerValue::from(true),
+            AnswerValue::from(5_u32),
+            AnswerValue::from("r1"),
+            AnswerValue::from(false),
+            AnswerValue::from(1_u32),
+            AnswerValue::from("r2"),
+        ];
+        let cells = vec![0, 1, 2, 3, 4, 5];
+        let block = FlatRowBlock::new(Arc::clone(&schema), pool, cells);
+
+        let mut f_row_a = AnswerRow::from_flat(Arc::clone(&block), 0);
+        let f_row_b = AnswerRow::from_flat(Arc::clone(&block), 3);
+        let e_row_a = AnswerRow::new()
+            .with_value("node", "r1")
+            .with_value("metric", 5_u32)
+            .with_value("active", true);
+
+        assert_eq!(f_row_a, e_row_a);
+        assert_eq!(f_row_a.cmp(&e_row_a), Ordering::Equal);
+        assert_eq!(f_row_a.cmp(&f_row_a), Ordering::Equal);
+        assert_ne!(f_row_a, f_row_b);
+        assert_eq!(f_row_a.len(), 3);
+        assert!(!f_row_a.is_empty());
+        assert_eq!(
+            f_row_a.get("node").and_then(AnswerValue::as_str),
+            Some("r1")
+        );
+        assert_eq!(f_row_a.get("missing"), None);
+
+        let cols = vec![
+            AnswerColumn::new("node", AnswerColumnType::String),
+            AnswerColumn::new("metric", AnswerColumnType::Integer),
+            AnswerColumn::new("active", AnswerColumnType::Boolean),
+        ];
+        let table = AnswerTable::new("test", cols).with_rows(vec![f_row_b, f_row_a.clone()]);
+        assert_eq!(
+            table.rows()[0].get("node").and_then(AnswerValue::as_str),
+            Some("r1")
+        );
+        assert_eq!(
+            table.rows()[1].get("node").and_then(AnswerValue::as_str),
+            Some("r2")
+        );
+        let json = table.to_json().expect("serialize flat rows");
+        let parsed: AnswerTable = serde_json::from_str(&json).expect("deserialize flat rows");
+        assert_eq!(parsed, table);
+
+        // Copy-on-write mutation on existing schema column and on new column.
+        f_row_a.insert("metric", 9_u32);
+        assert_eq!(f_row_a.get("metric").and_then(AnswerValue::as_u64), Some(9));
+        let mut f_row_extra = AnswerRow::from_flat(Arc::clone(&block), 0);
+        f_row_extra.insert("extra", "val");
+        assert_eq!(f_row_extra.len(), 4);
+        assert_eq!(
+            f_row_extra.get("extra").and_then(AnswerValue::as_str),
             Some("val")
         );
     }
