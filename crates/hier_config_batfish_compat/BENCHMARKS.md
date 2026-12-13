@@ -155,14 +155,14 @@ Measured head-to-head on identical Apple Silicon hardware under `/usr/bin/time -
 
 | Engine | Query Wall | OS Wall (`real`) | CPU (`user + sys`) | Instructions Retired | Cycles Elapsed | Max RSS | XNU Peak Footprint |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`hier_config` v4 (Rust `--release`)** | `4.038 s` | `4.70 s` | `4.02 s` (`3.76u + 0.26s`) | `54.09B` | `12.40B` | `1,396.7 MiB` | **`641.2 MiB`** |
-| **`hier_config` v4 (Python `PyO3`)** | **`3.592 s`** | **`4.04 s`** | **`3.76 s`** (`3.57u + 0.19s`) | **`46.07B`** | **`11.63B`** | **`976.9 MiB`** | `942.9 MiB` |
+| **`hier_config` v4 (Rust `--release`, `mimalloc`)** | **`3.562 s`** | `4.29 s` | **`3.59 s`** (`3.43u + 0.16s`) | **`44.23B`** | **`11.07B`** | **`953.4 MiB`** | **`929.2 MiB`** |
+| **`hier_config` v4 (Python `PyO3`, `mimalloc`)** | `3.592 s` | **`4.04 s`** | `3.76 s` (`3.57u + 0.19s`) | `46.07B` | `11.63B` | `976.9 MiB` | `942.9 MiB` |
 | **Batfish `v2026.08.27` JVM Only** | `33.624 s` | `36.22 s` | `91.10 s` (`71.40u + 19.70s`) | `582.82B` | `281.04B` | `10,188.2 MiB` | `16,421.3 MiB` |
 | **Batfish `pybatfish` Client** | — | `34.29 s` | `6.08 s` (`5.62u + 0.46s`) | `52.83B` | `19.59B` | `963.0 MiB` | `954.8 MiB` |
 | **Batfish Combined (JVM + Client)** | `33.624 s` | `36.22 s` | `97.18 s` | `635.64B` | `300.63B` | `11,151.2 MiB` | `17,376.2 MiB` |
 
-- **Speedup (`PyO3` vs. Batfish Combined):** **`9.36x` faster wall**, **`25.8x` less CPU**, **`13.8x` fewer retired instructions**, **`25.9x` fewer cycles**.
-- **Memory Reduction:** **`11.4x` lower Max RSS** (`PyO3`), **`18.4x`–`27.1x` smaller XNU peak memory footprint** (`PyO3` / Native Rust).
+- **Speedup (Native Rust vs. Batfish Combined):** **`9.44x` faster wall** (`9.36x` `PyO3`), **`27.1x` less CPU** (`25.8x` `PyO3`), **`14.4x` fewer retired instructions**, **`27.2x` fewer cycles**.
+- **Memory Reduction:** **`11.7x` lower Max RSS** (`953.4 MiB` vs. `11,151.2 MiB`), **`18.7x` smaller XNU peak memory footprint** (`929.2 MiB` vs. `17,376.2 MiB`).
 
 ---
 

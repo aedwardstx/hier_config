@@ -20,3 +20,6 @@ hier_config_dataplane.workspace = true
 hier_config_questions.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+mimalloc = "0.1.52"

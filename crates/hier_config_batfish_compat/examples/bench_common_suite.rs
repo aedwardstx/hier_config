@@ -32,6 +32,9 @@ use hier_config_questions::{
 };
 use serde::Serialize;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const BASIC_SNAPSHOT_DIRS: &[&str] = &[
     "networks/example/live",
     "networks/example/candidate",

@@ -32,6 +32,9 @@ use hier_config_questions::{
 };
 use serde::Serialize;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Debug, Serialize)]
 struct DiverseBenchReport {
     engine: &'static str,
