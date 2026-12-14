@@ -701,35 +701,81 @@ fn lower_vrf(tree: &Tree, vrf_id: NodeId, model: &mut NeutralConfig, consumed: &
             vrf.import_route_targets.insert(trimmed.clone());
             vrf.export_route_targets.insert(trimmed);
             consumed.mark(child_id);
-        } else if is_vrf_address_family_header(child) && !tree.arena[child_id].is_leaf() {
-            let mut any_consumed = false;
-            for gc_id in tree.arena[child_id].children.iter() {
-                let gc = tree.arena[gc_id].text.trim();
-                if let Some(rt) = gc.strip_prefix("route-target import ") {
-                    vrf.import_route_targets.insert(rt.trim().to_string());
-                    consumed.mark(gc_id);
-                    any_consumed = true;
-                } else if let Some(rt) = gc.strip_prefix("route-target export ") {
-                    vrf.export_route_targets.insert(rt.trim().to_string());
-                    consumed.mark(gc_id);
-                    any_consumed = true;
-                } else if let Some(rt) = gc.strip_prefix("route-target both ") {
-                    let trimmed = rt.trim().to_string();
-                    vrf.import_route_targets.insert(trimmed.clone());
-                    vrf.export_route_targets.insert(trimmed);
-                    consumed.mark(gc_id);
-                    any_consumed = true;
-                } else if gc == "exit-address-family" {
-                    consumed.mark(gc_id);
-                    any_consumed = true;
-                }
-            }
-            if any_consumed {
-                consumed.mark(child_id);
-            }
+        } else if child.trim() == "exit-address-family" && tree.arena[child_id].is_leaf() {
+            consumed.mark(child_id);
+        } else if is_vrf_address_family_header(child) {
+            lower_vrf_address_family(
+                tree,
+                child_id,
+                name,
+                vrf,
+                &mut model.structure_references,
+                consumed,
+            );
         }
     }
     crate::ospf_vrf_codecs::lower_ios_vrf_leak_children(tree, vrf_id, name, model, consumed);
+}
+
+fn lower_vrf_address_family(
+    tree: &Tree,
+    af_id: NodeId,
+    vrf_name: &str,
+    vrf: &mut NeutralVrf,
+    refs: &mut Vec<StructureRef>,
+    consumed: &mut ConsumedNodes,
+) {
+    let af_header = tree.arena[af_id].text.trim();
+    let canonical_af = if af_header.starts_with("address-family ipv6") {
+        "address-family ipv6"
+    } else {
+        "address-family ipv4"
+    };
+    if tree.arena[af_id].is_leaf() {
+        consumed.mark(af_id);
+        refs.push(StructureRef {
+            target: StructureId::new(StructureKind::Vrf, vrf_name),
+            context: format!("vrf {vrf_name} {canonical_af}"),
+            line_text: Some(canonical_af.to_string()),
+        });
+        return;
+    }
+    let mut any_consumed = false;
+    let mut had_route_target = false;
+    for gc_id in tree.arena[af_id].children.iter() {
+        let gc = tree.arena[gc_id].text.trim();
+        if let Some(rt) = gc.strip_prefix("route-target import ") {
+            vrf.import_route_targets.insert(rt.trim().to_string());
+            consumed.mark(gc_id);
+            any_consumed = true;
+            had_route_target = true;
+        } else if let Some(rt) = gc.strip_prefix("route-target export ") {
+            vrf.export_route_targets.insert(rt.trim().to_string());
+            consumed.mark(gc_id);
+            any_consumed = true;
+            had_route_target = true;
+        } else if let Some(rt) = gc.strip_prefix("route-target both ") {
+            let trimmed = rt.trim().to_string();
+            vrf.import_route_targets.insert(trimmed.clone());
+            vrf.export_route_targets.insert(trimmed);
+            consumed.mark(gc_id);
+            any_consumed = true;
+            had_route_target = true;
+        } else if gc == "exit-address-family" {
+            consumed.mark(gc_id);
+            any_consumed = true;
+        }
+    }
+    if any_consumed {
+        consumed.mark(af_id);
+        if !had_route_target {
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::Vrf, vrf_name),
+                context: format!("vrf {vrf_name} {canonical_af}"),
+                line_text: Some(canonical_af.to_string()),
+            });
+        }
+    }
 }
 
 fn lower_vlan(
@@ -2000,6 +2046,16 @@ fn emit_vrfs(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> 
         }
         for rt in &vrf.export_route_targets {
             tree.add_child(vrf_id, &format!("route-target export {rt}"), true, true)?;
+        }
+        for af in ["address-family ipv4", "address-family ipv6"] {
+            let ctx = format!("vrf {} {af}", vrf.name);
+            if model
+                .structure_references
+                .iter()
+                .any(|r| r.target.kind == StructureKind::Vrf && r.context == ctx)
+            {
+                tree.add_child(vrf_id, af, true, true)?;
+            }
         }
         crate::ospf_vrf_codecs::emit_ios_vrf_leak_children(tree, vrf_id, &vrf.name, model)?;
     }

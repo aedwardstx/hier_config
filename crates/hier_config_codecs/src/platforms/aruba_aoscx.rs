@@ -166,10 +166,15 @@ fn canonicalize_aoscx_interface(
     for &cid in &children {
         if let Some(node) = source.get(cid)
             && let Some(rest) = node.text.trim().strip_prefix("vlan trunk allowed ")
-            && let Some(vlans) = parse_vlan_list(rest.trim())
         {
-            allowed_vlans.extend(vlans);
-            allowed_nodes.push(cid);
+            let spec = rest.trim();
+            if spec.eq_ignore_ascii_case("all") {
+                allowed_vlans.extend(1..=4094);
+                allowed_nodes.push(cid);
+            } else if let Some(vlans) = parse_vlan_list(spec) {
+                allowed_vlans.extend(vlans);
+                allowed_nodes.push(cid);
+            }
         }
     }
     let first_allowed = allowed_nodes.first().copied();
@@ -184,7 +189,11 @@ fn canonicalize_aoscx_interface(
         }
         if !allowed_vlans.is_empty() && allowed_nodes.contains(&cid) {
             if first_allowed == Some(cid) {
-                let line = format!("vlan trunk allowed {}", format_vlan_ranges(&allowed_vlans));
+                let line = if allowed_vlans.len() == 4094 {
+                    "vlan trunk allowed all".to_string()
+                } else {
+                    format!("vlan trunk allowed {}", format_vlan_ranges(&allowed_vlans))
+                };
                 dest.add_child(dst_parent, &line, false, false)?;
             }
             continue;
@@ -314,6 +323,15 @@ fn lower_aoscx_vlan_stanza(
             consumed.mark(cid);
         } else if text == "no shutdown" {
             vlan.active = true;
+            consumed.mark(cid);
+        } else if text == "vsx-sync" {
+            let mlag = model.mlag.get_or_insert_with(|| MlagDomain {
+                domain_id: "vsx-sync".to_string(),
+                ..MlagDomain::default()
+            });
+            if mlag.domain_id.is_empty() || mlag.domain_id == "vsx" {
+                mlag.domain_id = "vsx-sync".to_string();
+            }
             consumed.mark(cid);
         } else {
             all_consumed = false;
@@ -455,6 +473,19 @@ fn lower_aoscx_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
     }
 }
 
+fn parse_aoscx_mc_lag(raw_name: &str) -> Option<(u32, String)> {
+    let tokens: Vec<&str> = raw_name.split_whitespace().collect();
+    if let [kw, num_s, mc] = tokens.as_slice()
+        && kw.eq_ignore_ascii_case("lag")
+        && mc.eq_ignore_ascii_case("multi-chassis")
+        && let Ok(lag_id) = num_s.parse::<u32>()
+    {
+        Some((lag_id, format!("lag {lag_id}")))
+    } else {
+        None
+    }
+}
+
 fn lower_aoscx_interface_stanza(
     tree: &Tree,
     node_id: NodeId,
@@ -462,10 +493,24 @@ fn lower_aoscx_interface_stanza(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let name = raw_name.trim().to_string();
-    if name.is_empty() {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
         return;
     }
+
+    let name = if let Some((lag_id, canonical_lag)) = parse_aoscx_mc_lag(trimmed) {
+        let mlag = model.mlag.get_or_insert_with(|| MlagDomain {
+            domain_id: "vsx".to_string(),
+            ..MlagDomain::default()
+        });
+        if mlag.domain_id.is_empty() {
+            mlag.domain_id = "vsx".to_string();
+        }
+        mlag.member_lags.insert(lag_id, canonical_lag.clone());
+        canonical_lag
+    } else {
+        trimmed.to_string()
+    };
 
     model
         .defined_structures
@@ -589,32 +634,44 @@ fn lower_aoscx_interface_l2_leaf(
         });
         return true;
     }
-    if let Some(rest) = text.strip_prefix("vlan trunk native ")
-        && let Ok(vid) = rest.trim().parse::<u16>()
-        && (1..=4094).contains(&vid)
-    {
-        iface.switchport_mode = Some(SwitchportMode::Trunk);
-        iface.native_vlan = Some(vid);
-        refs.push(StructureRef {
-            target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-            context: format!("interface {iface_name} native_vlan"),
-            line_text: Some(text.to_string()),
-        });
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("vlan trunk allowed ")
-        && let Some(vlans) = parse_vlan_list(rest.trim())
-    {
-        iface.switchport_mode = Some(SwitchportMode::Trunk);
-        for vid in vlans {
-            iface.allowed_vlans.insert(vid);
+    if let Some(rest) = text.strip_prefix("vlan trunk native ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let vid_opt = match tokens.as_slice() {
+            [vid_s] | [vid_s, "tag"] => vid_s.parse::<u16>().ok(),
+            _ => None,
+        };
+        if let Some(vid) = vid_opt
+            && (1..=4094).contains(&vid)
+        {
+            iface.switchport_mode = Some(SwitchportMode::Trunk);
+            iface.native_vlan = Some(vid);
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                context: format!("interface {iface_name} allowed_vlans"),
-                line_text: Some(text.to_string()),
+                context: format!("interface {iface_name} native_vlan"),
+                line_text: Some(format!("vlan trunk native {vid}")),
             });
+            return true;
         }
-        return true;
+    }
+    if let Some(rest) = text.strip_prefix("vlan trunk allowed ") {
+        let spec = rest.trim();
+        if spec.eq_ignore_ascii_case("all") {
+            iface.switchport_mode = Some(SwitchportMode::Trunk);
+            iface.allowed_vlans.extend(1..=4094);
+            return true;
+        }
+        if let Some(vlans) = parse_vlan_list(spec) {
+            iface.switchport_mode = Some(SwitchportMode::Trunk);
+            for vid in vlans {
+                iface.allowed_vlans.insert(vid);
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::Vlan, vid.to_string()),
+                    context: format!("interface {iface_name} allowed_vlans"),
+                    line_text: Some(text.to_string()),
+                });
+            }
+            return true;
+        }
     }
     if let Some(rest) = text.strip_prefix("lag ")
         && let Ok(lag_id) = rest.trim().parse::<u32>()
@@ -628,7 +685,10 @@ fn lower_aoscx_interface_l2_leaf(
         });
         return true;
     }
-    text == "lacp mode active" || text == "lacp mode passive"
+    matches!(
+        text,
+        "lacp mode active" | "lacp mode passive" | "lacp rate fast" | "lacp rate slow"
+    )
 }
 
 fn lower_aoscx_interface_stp_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
@@ -1233,6 +1293,15 @@ fn emit_aoscx_vsx(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
         return Ok(());
     }
 
+    let is_mc_lag_only = mlag.domain_id == "vsx"
+        && mlag.peer_link.is_none()
+        && mlag.peer_address.is_none()
+        && mlag.local_interface.is_none()
+        && !mlag.member_lags.is_empty();
+    if is_mc_lag_only {
+        return Ok(());
+    }
+
     let vsx_node = tree.add_child(tree.root, "vsx", false, false)?;
     if let Some(peer_link) = &mlag.peer_link {
         tree.add_child(
@@ -1253,12 +1322,17 @@ fn emit_aoscx_vsx(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
 
 fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for iface in model.interfaces.values() {
-        let node = tree.add_child(
-            tree.root,
-            &format!("interface {}", iface.name),
-            false,
-            false,
-        )?;
+        let is_mc_lag = iface.name.starts_with("lag ")
+            && model
+                .mlag
+                .as_ref()
+                .is_some_and(|m| m.member_lags.values().any(|v| v == &iface.name));
+        let header = if is_mc_lag {
+            format!("interface {} multi-chassis", iface.name)
+        } else {
+            format!("interface {}", iface.name)
+        };
+        let node = tree.add_child(tree.root, &header, false, false)?;
         if let Some(desc) = &iface.description {
             tree.add_child(node, &format!("description {desc}"), false, false)?;
         }
@@ -1268,41 +1342,7 @@ fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
         if let Some(mtu) = iface.mtu {
             tree.add_child(node, &format!("mtu {mtu}"), false, false)?;
         }
-        if iface.name.starts_with("lag ") {
-            tree.add_child(node, "lacp mode active", false, false)?;
-        }
-        if matches!(
-            iface.switchport_mode,
-            Some(SwitchportMode::Access | SwitchportMode::Trunk)
-        ) {
-            tree.add_child(node, "no routing", false, false)?;
-        }
-        if let Some(vid) = iface.access_vlan {
-            tree.add_child(node, &format!("vlan access {vid}"), false, false)?;
-        }
-        if let Some(vid) = iface.native_vlan {
-            tree.add_child(node, &format!("vlan trunk native {vid}"), false, false)?;
-        }
-        if !iface.allowed_vlans.is_empty() {
-            let ranges = format_vlan_ranges(&iface.allowed_vlans);
-            tree.add_child(node, &format!("vlan trunk allowed {ranges}"), false, false)?;
-        }
-        if let Some(bundle) = &iface.bundle_id
-            && let Some(lag_id) = bundle.strip_prefix("lag ").or_else(|| {
-                let digits: String = bundle
-                    .chars()
-                    .rev()
-                    .take_while(char::is_ascii_digit)
-                    .collect();
-                if digits.is_empty() {
-                    None
-                } else {
-                    Some(&bundle[bundle.len() - digits.len()..])
-                }
-            })
-        {
-            tree.add_child(node, &format!("lag {lag_id}"), false, false)?;
-        }
+        emit_aoscx_interface_l2(tree, node, iface)?;
         for addr in &iface.ipv4_addresses {
             tree.add_child(node, &format!("ip address {addr}"), false, false)?;
         }
@@ -1313,6 +1353,56 @@ fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
         if !iface.enabled {
             tree.add_child(node, "shutdown", false, false)?;
         }
+    }
+    Ok(())
+}
+
+fn emit_aoscx_interface_l2(
+    tree: &mut Tree,
+    node: NodeId,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    if iface.name.starts_with("lag ") {
+        tree.add_child(node, "lacp mode active", false, false)?;
+    }
+    if matches!(
+        iface.switchport_mode,
+        Some(SwitchportMode::Access | SwitchportMode::Trunk)
+    ) {
+        tree.add_child(node, "no routing", false, false)?;
+    }
+    if let Some(vid) = iface.access_vlan {
+        tree.add_child(node, &format!("vlan access {vid}"), false, false)?;
+    }
+    if let Some(vid) = iface.native_vlan {
+        tree.add_child(node, &format!("vlan trunk native {vid}"), false, false)?;
+    }
+    if !iface.allowed_vlans.is_empty() {
+        let line = if iface.allowed_vlans.len() == 4094 {
+            "vlan trunk allowed all".to_string()
+        } else {
+            format!(
+                "vlan trunk allowed {}",
+                format_vlan_ranges(&iface.allowed_vlans)
+            )
+        };
+        tree.add_child(node, &line, false, false)?;
+    }
+    if let Some(bundle) = &iface.bundle_id
+        && let Some(lag_id) = bundle.strip_prefix("lag ").or_else(|| {
+            let digits: String = bundle
+                .chars()
+                .rev()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if digits.is_empty() {
+                None
+            } else {
+                Some(&bundle[bundle.len() - digits.len()..])
+            }
+        })
+    {
+        tree.add_child(node, &format!("lag {lag_id}"), false, false)?;
     }
     Ok(())
 }
