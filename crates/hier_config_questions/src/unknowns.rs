@@ -167,13 +167,13 @@ impl UnknownsLedger {
     #[must_use]
     pub fn for_snapshot(snapshot: &NetworkSnapshot) -> Self {
         let devices: BTreeSet<String> = snapshot.devices().keys().cloned().collect();
-        Self::build(snapshot, &devices, None)
+        Self::build(snapshot, &devices, None, false)
     }
 
     /// Builds an [`UnknownsLedger`] scoped to a specific set of `devices` in `snapshot`.
     #[must_use]
     pub fn for_devices(snapshot: &NetworkSnapshot, devices: &BTreeSet<String>) -> Self {
-        Self::build(snapshot, devices, None)
+        Self::build(snapshot, devices, None, false)
     }
 
     /// Builds a path-scoped [`UnknownsLedger`] from the devices and interfaces
@@ -237,13 +237,14 @@ impl UnknownsLedger {
             }
         }
 
-        Self::build(snapshot, &devices, Some(&device_ifaces))
+        Self::build(snapshot, &devices, Some(&device_ifaces), false)
     }
 
     fn build(
         snapshot: &NetworkSnapshot,
         devices: &BTreeSet<String>,
         traversed_ifaces: Option<&BTreeMap<String, BTreeSet<String>>>,
+        include_dormant: bool,
     ) -> Self {
         let mut entries = Vec::new();
         let mut benign_count = 0usize;
@@ -259,7 +260,19 @@ impl UnknownsLedger {
                 .source_platform
                 .map_or_else(|| "GENERIC".to_string(), |p| p.as_str().to_string());
 
-            for raw_lineage in dev.residual.leaf_lineages() {
+            for node_id in dev.residual.tree.descendants(dev.residual.tree.root) {
+                if !dev
+                    .residual
+                    .tree
+                    .get(node_id)
+                    .is_some_and(hier_config_core::Node::is_leaf)
+                {
+                    continue;
+                }
+                if !include_dormant && dev.residual.is_dormant_lineage(node_id) {
+                    continue;
+                }
+                let raw_lineage = dev.residual.tree.path(node_id);
                 let redacted = redact_lineage(&raw_lineage);
                 let (category, impact, iface) = classify_residual_lineage(&redacted);
 
@@ -371,13 +384,17 @@ pub struct RankedUnknown {
 #[derive(Debug, Clone, Default)]
 pub struct UnknownsLedgerQuestion {
     nodes: Option<BTreeSet<String>>,
+    include_dormant: bool,
 }
 
 impl UnknownsLedgerQuestion {
     /// Creates a new [`UnknownsLedgerQuestion`] covering all snapshot devices.
     #[must_use]
     pub const fn new() -> Self {
-        Self { nodes: None }
+        Self {
+            nodes: None,
+            include_dormant: false,
+        }
     }
 
     /// Restricts the ledger to the specified device names.
@@ -387,12 +404,24 @@ impl UnknownsLedgerQuestion {
         self
     }
 
+    /// Controls whether dormant residual subtrees (intentionally unapplied or
+    /// disabled policy/object definitions recorded in
+    /// [`hier_config_ir::ResidualConfig::dormant_roots`]) are included in the
+    /// ledger. Defaults to `false`.
+    #[must_use]
+    pub const fn with_include_dormant(mut self, include: bool) -> Self {
+        self.include_dormant = include;
+        self
+    }
+
     /// Evaluates and returns the structured [`UnknownsLedger`].
     #[must_use]
     pub fn evaluate(&self, snapshot: &NetworkSnapshot) -> UnknownsLedger {
-        match &self.nodes {
-            Some(devices) => UnknownsLedger::for_devices(snapshot, devices),
-            None => UnknownsLedger::for_snapshot(snapshot),
+        if let Some(devices) = &self.nodes {
+            UnknownsLedger::build(snapshot, devices, None, self.include_dormant)
+        } else {
+            let devices: BTreeSet<String> = snapshot.devices().keys().cloned().collect();
+            UnknownsLedger::build(snapshot, &devices, None, self.include_dormant)
         }
     }
 

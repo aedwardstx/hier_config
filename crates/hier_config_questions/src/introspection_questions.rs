@@ -42,7 +42,8 @@ use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, healthy_pool_members, resolve_local_bgp_ip};
 use hier_config_ir::{
     BgpNeighbor, BgpProcess, DEFAULT_VRF, NeutralConfig, NeutralDeviceConfig, SnatMode,
-    StructureKind, SwitchportMode, TunnelConfig, format_ospf_area_dotted, redact_lineage,
+    StructureId, StructureKind, SwitchportMode, TunnelConfig, format_ospf_area_dotted,
+    redact_lineage,
 };
 use hier_config_topology::{NetworkSnapshot, resolve_vtep_ip};
 use serde::{Deserialize, Serialize};
@@ -78,7 +79,33 @@ const fn structure_kind_str(kind: StructureKind) -> &'static str {
         StructureKind::Vrf => "vrf",
         StructureKind::Vlan => "vlan",
         StructureKind::Interface => "interface",
+        StructureKind::NetworkObjectGroup => "network_object_group",
+        StructureKind::ServiceObjectGroup => "service_object_group",
+        StructureKind::CommunityList => "community_list",
+        StructureKind::AsPathAccessList => "as_path_access_list",
+        StructureKind::NatPool => "nat_pool",
+        StructureKind::PbrPolicy => "pbr_policy",
+        StructureKind::SecurityZone => "security_zone",
+        StructureKind::FirewallPolicy => "firewall_policy",
+        StructureKind::LbPool => "lb_pool",
+        StructureKind::VirtualServer => "virtual_server",
+        StructureKind::NacUserRole => "nac_user_role",
     }
+}
+
+fn active_residual_leaf_lineages(residual: &hier_config_ir::ResidualConfig) -> Vec<Vec<String>> {
+    residual
+        .tree
+        .descendants(residual.tree.root)
+        .filter(|&id| {
+            residual
+                .tree
+                .get(id)
+                .is_some_and(hier_config_core::Node::is_leaf)
+                && !residual.is_dormant_lineage(id)
+        })
+        .map(|id| residual.tree.path(id))
+        .collect()
 }
 
 fn format_snat_mode(snat: SnatMode) -> String {
@@ -91,7 +118,7 @@ fn format_snat_mode(snat: SnatMode) -> String {
 
 fn collect_device_warnings(device: &NeutralDeviceConfig) -> Vec<(String, String)> {
     let mut warnings = Vec::new();
-    for lineage in device.residual.leaf_lineages() {
+    for lineage in active_residual_leaf_lineages(&device.residual) {
         let redacted = redact_lineage(&lineage);
         warnings.push((
             "unmodeled_residual_line".to_string(),
@@ -133,11 +160,15 @@ fn collect_device_warnings(device: &NeutralDeviceConfig) -> Vec<(String, String)
     warnings
 }
 
+fn is_structure_defined(model: &NeutralConfig, target: &StructureId) -> bool {
+    model.defined_structures.contains(target) || model.dormant_structures.contains(target)
+}
+
 fn count_undefined_references(model: &NeutralConfig) -> usize {
     model
         .structure_references
         .iter()
-        .filter(|r| !model.defined_structures.contains(&r.target))
+        .filter(|r| !is_structure_defined(model, &r.target))
         .count()
 }
 
@@ -197,7 +228,7 @@ impl FileParseStatusQuestion {
                 .get(node)
                 .cloned()
                 .unwrap_or_else(|| format!("configs/{node}.cfg"));
-            let residual_lines = device.residual.leaf_lineages().len();
+            let residual_lines = active_residual_leaf_lineages(&device.residual).len();
             let status = if residual_lines == 0 {
                 "PASSED"
             } else {
@@ -260,7 +291,10 @@ impl InitIssuesQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for (idx, lineage) in device.residual.leaf_lineages().into_iter().enumerate() {
+            for (idx, lineage) in active_residual_leaf_lineages(&device.residual)
+                .into_iter()
+                .enumerate()
+            {
                 let redacted = redact_lineage(&lineage);
                 let line_text = redacted.last().cloned().unwrap_or_default();
                 let context = if redacted.len() > 1 {
@@ -285,7 +319,7 @@ impl InitIssuesQuestion {
                 );
             }
             for sref in &device.model.structure_references {
-                if !device.model.defined_structures.contains(&sref.target) {
+                if !is_structure_defined(&device.model, &sref.target) {
                     rows.push(
                         AnswerRow::new()
                             .with_value(
@@ -387,7 +421,10 @@ impl ParseWarningQuestion {
                 continue;
             }
             let filename = format!("configs/{node}.cfg");
-            for (idx, lineage) in device.residual.leaf_lineages().into_iter().enumerate() {
+            for (idx, lineage) in active_residual_leaf_lineages(&device.residual)
+                .into_iter()
+                .enumerate()
+            {
                 let redacted = redact_lineage(&lineage);
                 let text = redacted.last().cloned().unwrap_or_default();
                 let context = if redacted.len() > 1 {
@@ -447,7 +484,7 @@ impl ViConversionStatusQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            let residual_lines = device.residual.leaf_lineages().len();
+            let residual_lines = active_residual_leaf_lineages(&device.residual).len();
             let undefined_refs = count_undefined_references(&device.model);
             let warnings = collect_device_warnings(device);
             let status = if warnings.is_empty() && undefined_refs == 0 {
@@ -537,6 +574,9 @@ fn collect_all_defined_structures(model: &NeutralConfig) -> BTreeSet<(String, St
     for sid in &model.defined_structures {
         set.insert((structure_kind_str(sid.kind).to_string(), sid.name.clone()));
     }
+    for sid in &model.dormant_structures {
+        set.insert((structure_kind_str(sid.kind).to_string(), sid.name.clone()));
+    }
     for id in model.vlans.keys() {
         set.insert(("vlan".to_string(), id.to_string()));
     }
@@ -545,7 +585,7 @@ fn collect_all_defined_structures(model: &NeutralConfig) -> BTreeSet<(String, St
     insert_key_names(&mut set, "prefix_list", &model.prefix_lists);
     insert_key_names(&mut set, "route_policy", &model.route_policies);
     insert_key_names(&mut set, "community_list", &model.community_lists);
-    insert_key_names(&mut set, "as_path_list", &model.as_path_lists);
+    insert_key_names(&mut set, "as_path_access_list", &model.as_path_lists);
     insert_key_names(&mut set, "vrf", &model.vrfs);
     insert_key_names(&mut set, "interface", &model.interfaces);
     insert_key_names(
@@ -563,6 +603,10 @@ fn collect_all_defined_structures(model: &NeutralConfig) -> BTreeSet<(String, St
     insert_key_names(&mut set, "lb_pool", &model.lb_pools);
     insert_key_names(&mut set, "virtual_server", &model.virtual_servers);
     insert_key_names(&mut set, "security_zone", &model.security_zones);
+    insert_key_names(&mut set, "nac_user_role", &model.nac_user_roles);
+    for rule in &model.zone_policies {
+        set.insert(("firewall_policy".to_string(), rule.name.clone()));
+    }
     set
 }
 
@@ -703,7 +747,7 @@ impl ReferencedStructuresQuestion {
                 {
                     continue;
                 }
-                let is_defined = device.model.defined_structures.contains(&sref.target);
+                let is_defined = is_structure_defined(&device.model, &sref.target);
                 rows.push(
                     AnswerRow::new()
                         .with_value("node", node.as_str())

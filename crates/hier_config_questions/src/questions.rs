@@ -495,6 +495,17 @@ const fn structure_kind_name(kind: StructureKind) -> &'static str {
         StructureKind::Vrf => "vrf",
         StructureKind::Vlan => "vlan",
         StructureKind::Interface => "interface",
+        StructureKind::NetworkObjectGroup => "network_object_group",
+        StructureKind::ServiceObjectGroup => "service_object_group",
+        StructureKind::CommunityList => "community_list",
+        StructureKind::AsPathAccessList => "as_path_access_list",
+        StructureKind::NatPool => "nat_pool",
+        StructureKind::PbrPolicy => "pbr_policy",
+        StructureKind::SecurityZone => "security_zone",
+        StructureKind::FirewallPolicy => "firewall_policy",
+        StructureKind::LbPool => "lb_pool",
+        StructureKind::VirtualServer => "virtual_server",
+        StructureKind::NacUserRole => "nac_user_role",
     }
 }
 
@@ -2552,7 +2563,9 @@ impl UndefinedReferencesQuestion {
                 {
                     continue;
                 }
-                if !device.model.defined_structures.contains(&sref.target) {
+                if !device.model.defined_structures.contains(&sref.target)
+                    && !device.model.dormant_structures.contains(&sref.target)
+                {
                     rows.push(
                         AnswerRow::new()
                             .with_value("node", node_name.clone())
@@ -2619,19 +2632,28 @@ impl UnusedStructuresQuestion {
                 .map(|r| &r.target)
                 .collect();
 
+            let mut unused: BTreeSet<&StructureId> = BTreeSet::new();
             for defined in &device.model.defined_structures {
-                if !self.structure_kinds.is_empty() && !self.structure_kinds.contains(&defined.kind)
+                if !referenced.contains(defined) {
+                    unused.insert(defined);
+                }
+            }
+            for dormant in &device.model.dormant_structures {
+                unused.insert(dormant);
+            }
+
+            for structure in unused {
+                if !self.structure_kinds.is_empty()
+                    && !self.structure_kinds.contains(&structure.kind)
                 {
                     continue;
                 }
-                if !referenced.contains(defined) {
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("node", node_name.clone())
-                            .with_value("structure_kind", structure_kind_name(defined.kind))
-                            .with_value("structure_name", defined.name.clone()),
-                    );
-                }
+                rows.push(
+                    AnswerRow::new()
+                        .with_value("node", node_name.clone())
+                        .with_value("structure_kind", structure_kind_name(structure.kind))
+                        .with_value("structure_name", structure.name.clone()),
+                );
             }
         }
 
@@ -2726,6 +2748,41 @@ mod tests {
         assert_eq!(structure_kind_name(StructureKind::Vrf), "vrf");
         assert_eq!(structure_kind_name(StructureKind::Vlan), "vlan");
         assert_eq!(structure_kind_name(StructureKind::Interface), "interface");
+        assert_eq!(
+            structure_kind_name(StructureKind::NetworkObjectGroup),
+            "network_object_group"
+        );
+        assert_eq!(
+            structure_kind_name(StructureKind::ServiceObjectGroup),
+            "service_object_group"
+        );
+        assert_eq!(
+            structure_kind_name(StructureKind::CommunityList),
+            "community_list"
+        );
+        assert_eq!(
+            structure_kind_name(StructureKind::AsPathAccessList),
+            "as_path_access_list"
+        );
+        assert_eq!(structure_kind_name(StructureKind::NatPool), "nat_pool");
+        assert_eq!(structure_kind_name(StructureKind::PbrPolicy), "pbr_policy");
+        assert_eq!(
+            structure_kind_name(StructureKind::SecurityZone),
+            "security_zone"
+        );
+        assert_eq!(
+            structure_kind_name(StructureKind::FirewallPolicy),
+            "firewall_policy"
+        );
+        assert_eq!(structure_kind_name(StructureKind::LbPool), "lb_pool");
+        assert_eq!(
+            structure_kind_name(StructureKind::VirtualServer),
+            "virtual_server"
+        );
+        assert_eq!(
+            structure_kind_name(StructureKind::NacUserRole),
+            "nac_user_role"
+        );
     }
 
     #[test]

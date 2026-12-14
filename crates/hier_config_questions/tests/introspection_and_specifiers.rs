@@ -56,6 +56,7 @@ fn residual_from_lines(platform: Platform, lines: &[&str]) -> ResidualConfig {
     ResidualConfig {
         source_platform: Some(platform),
         tree,
+        dormant_roots: std::collections::BTreeSet::new(),
     }
 }
 
