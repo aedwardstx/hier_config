@@ -1,6 +1,9 @@
 # Priority 1 Implementation Roadmap (`hier_config.experimental`)
 
-This document is the canonical **Priority 1 (P1)** execution tracker for the initial `hier_config.experimental` v4 foundation. While the broader [Architecture Ideation](index.md) collection maps out multi-year enterprise capabilities (from million-device sharding to verified intent compilers), this roadmap scopes the **six highest-leverage capabilities** to build first—establishing a secure, operationally grounded, and change-gating digital twin directly on top of the immutable `hier_config_core` engine.
+This document is the canonical **Priority 1 (P1)** execution tracker for the initial `hier_config.experimental` v4 foundation. While the broader [Architecture Ideation](index.md) collection and [Master Prioritized Ideation Backlog](prioritized-master-backlog.md) map out all tiers from [Sub-2 GiB Fleet Memory](sub-2gb-fleet-memory.md) to million-device sharding and verified intent compilers, this roadmap scopes the **six highest-leverage operational capabilities**—noting which foundational pieces have already landed on the branch and what remains to complete P1.
+
+!!! note "Progress snapshot on current branch"
+    Foundational building blocks for several P1 items are already shipped—including `SecretValue` baseline redaction (`P1.1`), `OperationalFactBundle` (`LLDP`, `ARP`/`ND`, `MAC`, `oper_up`) + 14-platform `reversibility_invariants` (`P1.2`), cold SoA `BmpStore` ingestion (`P1.3`), L2 broadcast-domain boundary analysis (`BroadcastDomainBoundary`), and `LoweringMode::ActiveOnly` + `FleetPolicyStore` (`~3.0 GiB` post-ingest on ~5,000 devices; see [Sub-2 GiB Fleet Memory](sub-2gb-fleet-memory.md) for the Tier-0 push below `2.0 GiB`). The remaining work in P1.1–P1.6 completes keyed `$HC_HMAC$` tokenization, Git bundle CLI/SDK sync, BMP `Loc-RIB` oracle diffing, `find_resiliency_issues()` / timers / `min_bandwidth_bps`, control-plane security/route-leak fault injection, and `simulate_mop_sequence`.
 
 ---
 

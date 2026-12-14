@@ -20,10 +20,11 @@ This section documents next-generation enterprise architectural designs layered 
                                          v
 +-----------------------------------------------------------------------------------+
 |                     Semantic Verification & Modeling Workspace                    |
-|  hier_config_questions  | AnswerTable, Assertions, NetworkAuditSuite              |
-|  hier_config_dataplane  | RIB/FIB convergence, Traceroute, ROBDD symbolic engine  |
-|  hier_config_topology   | L1/L2/L3, VXLAN/EVPN, MLAG, FHRP, IPsec graph synthesis |
-|  hier_config_codecs     | Bidirectional lowering & strict/audit vendor rendering  |
+|  hier_config_questions  | AnswerTable, Assertions, NetworkAuditSuite, Unknowns    |
+|  hier_config_dataplane  | RouteArena, CompactEvpn, Dual-Stack ROBDD / DECxAP / FDD|
+|  hier_config_topology   | L1/L2/L3, VXLAN/EVPN, MLAG, FactBundle, FleetPolicyStore|
+|  hier_config_cloud      | AWS (VPC/SG/TGW) & Azure (VNet/NSG/UDR) lowering        |
+|  hier_config_codecs     | 14+ vendor codecs, ActiveOnly closure, strict rendering |
 |  hier_config_ir         | NeutralDeviceConfig = NeutralConfig + ResidualConfig    |
 +-----------------------------------------------------------------------------------+
                                          |
@@ -46,6 +47,8 @@ By preserving `hier_config_core` untouched:
 
 | Document | Focus Area | Key Architectural Primitives |
 |----------|------------|------------------------------|
+| [Master Prioritized Ideation Backlog](prioritized-master-backlog.md) | **Single prioritized view of all ideas** calibrated against what is already shipped today | Shipped v4 baseline summary + **Tier 0 → Tier 4** ranked execution matrix with confidence, effort, and impact |
+| [Sub-2 GiB Fleet Memory Architecture](sub-2gb-fleet-memory.md) | Driving single-process `~5,000`-device enterprise snapshots below `2.0 GiB` RSS without an external DB | Streaming bounded-channel ingest (**R1**), CSR `CompactEndpoint` `Layer2Topology` (**R2**), `CatalogMap` cohort sharing (**R3**), interned `ZonePolicyRule` slices (**R4**), slim `NeutralInterface` + lazy `ResidualConfig` (**R5–R6**) |
 | [Priority 1 Implementation Roadmap](priority-one-roadmap.md) | Canonical P1 execution tracker for the initial `hier_config.experimental` v4 foundation | **P1.1–P1.6** (`$HC_HMAC$` secret redaction, Git fact bundles & round-trip verifier, BMP oracle diff, resiliency scanner / timers / `min_bandwidth_bps`, control-plane security & route-leak injection, multi-step MOP / drain verifier) plus explicit Phase 2+ deferrals |
 | [Trust, Fidelity & Real-Device Oracles](fidelity-and-oracles.md) | Model truthfulness, real-NOS verification, explainability, and ingestion adapters | **Unknowns Ledger** (`Proven` / `Conditional` / `Unverifiable`), symbolic-vs.-concrete witness replay, BMP `Adj-RIB-In` / `Loc-RIB` oracle & Routing Time Machine, state-rich backups, incident replay bank, Containerlab automated vendor learning, human-verifiable explainability, metamorphic tests & fuzzing, Palo Alto SCM Terraform Plan JSON |
 | [Dev Loop, Secret Redaction, Facts, GitOps & Cloud](dev-loop-facts-secrets-and-gitops.md) | Engineering workflow loop, credential scrubbing, operational fact sync, and hybrid cloud IR | **Development-loop-as-product**, equality-preserving **`$HC_HMAC$` secret redaction**, pluggable inventory & backup-pipeline integration, `LLDP`/`ARP`/`MAC`/`BMP`/health fact bundles, **Git push/pull fact sync**, and **`CloudFabric`** hybrid cloud abstractions |
@@ -60,7 +63,7 @@ By preserving `hier_config_core` untouched:
 | [Safe Changes, Receipts & Agent Gating](safe-changes-and-agent-gating.md) | Cryptographic change gating, safe transition ordering, and bounded AI autonomy | Signed Verification Receipts, **Snowcap**-style multi-step ordering, MOP impact contracts, model-predicted post-checks with auto-rollback, MCP + hooks enforcement, counterexample-guided synthesis loop, earned autonomy, and **Network Bisect** |
 | [Network Compiler, Optimizer & Ecosystem](compiler-optimizer-and-ecosystem.md) | Active intent compilation, migrations, optimization, and developer ergonomics | Intent-to-config compiler with BDD translation validation, equivalence-proven vendor migration & firewall consolidation, failure-robust TE & generative site design, verifiable RL gym, full-stack business impact, WASM build, LSP & open IR |
 | [Phased Adoption Roadmap & Comparable Systems](roadmap-and-landscape.md) | Gated enterprise rollout, KPIs, risk register, and competitive landscape | 5-phase gated roadmap (*Trust → Gate → Resilience → Segmentation → Autonomy*), operational KPIs, risk mitigations, and comparison against commercial, open-source, and hyperscaler twins |
-| [Remaining Batfish Parity Backlog](batfish-remaining-parity-backlog.md) | Unreplicated upstream Batfish tests, cloud models, and long-tail adapters | AWS/Azure `hier_config_cloud` models, PAN-OS/ASA/Check Point/FRR/Cumulus/SONiC/SR OS grammars, BGPv6/OSPFv3/RFC 5549/TrackReachability corner cases, and follow-up testrig waves |
+| [Remaining Batfish Parity Backlog](batfish-remaining-parity-backlog.md) | Shipped parity status vs. deep long-tail grammar & cloud extensions | Status of shipped `hier_config_cloud` (AWS/Azure), PAN-OS/SCM/ASA/Check Point/FRR/SONiC/SR OS codecs, BGPv6/OSPFv3/RFC 5549, plus remaining deep edge-case stanzas |
 
 ---
 

@@ -1,6 +1,6 @@
 # Scaling to 1,000,000 Devices
 
-In-process verification in `hier_config` (`NetworkSnapshot` + `Dataplane`) comfortably analyzes hundreds to low thousands of routers, switches, and firewalls on a developer laptop. Scaling that exact same deterministic semantics to **1,000,000 network devices** (hyperscale cloud fabrics, global service-provider backbones, SD-WAN retail fleets, plus containerized Linux/CNI endpoints) requires rethinking data representation, memory residency, database hydration, and distributed fixed-point computation—without altering `hier_config_core`.
+In-process verification in `hier_config` (`NetworkSnapshot` + `Dataplane`) already scales comfortably to mid-sized enterprise fleets (`~5,000` devices in a single process via `RouteArena`, `AclStore`, `CompactEvpnTables`, `LoweringMode::ActiveOnly`, and `FleetPolicyStore`—see [Sub-2 GiB Enterprise Fleet Memory Architecture](sub-2gb-fleet-memory.md) for the single-node `< 2.0 GiB` architecture). Scaling that exact same deterministic semantics two more orders of magnitude to **1,000,000 network devices** (hyperscale cloud fabrics, global service-provider backbones, SD-WAN retail fleets, plus containerized Linux/CNI endpoints) requires out-of-core memory residency, summary-graph database hydration, and distributed fixed-point computation—without altering `hier_config_core`.
 
 ---
 

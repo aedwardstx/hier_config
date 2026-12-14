@@ -20,8 +20,8 @@ A standard bit-level Reduced Ordered Binary Decision Diagram (ROBDD) over a 321-
 ```mermaid
 flowchart TD
     Q["ReachabilityQuestion / FilterLineReachabilityQuestion"]
-    Q -->|"Unconstrained IPv4 (* -> *)"| P2["Layer 2: Factored DEC x Policy-AP Engine<br/>(atomic_predicates.rs)"]
-    Q -->|"General / IPv6 / Stateful / NAT"| P1["Layer 1: Packed Complement-Edge ROBDD<br/>(bdd.rs + header_space.rs)"]
+    Q -->|"Unconstrained IPv4/IPv6 (* -> *)"| P2["Layer 2: Dual-Stack Factored DEC x Policy-AP Engine<br/>(atomic_predicates.rs)"]
+    Q -->|"General / Stateful / NAT"| P1["Layer 1: Packed Complement-Edge ROBDD<br/>(bdd.rs + header_space.rs)"]
     P2 --> DEC["DecTable<br/>(Elementary IPv4 FIB intervals)"]
     P2 --> AP["PolicyApBasis + BranchPredicateOverlay<br/>(Disjoint policy atoms, O(delta) branch splits)"]
     AP --> P3["Layer 3: 7-Level Interval FDD<br/>(fdd.rs)"]
