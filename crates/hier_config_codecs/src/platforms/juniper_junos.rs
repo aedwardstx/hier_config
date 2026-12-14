@@ -100,7 +100,14 @@ impl PlatformCodec for JuniperJunosCodec {
                 if qrefs.first() != Some(&"set") {
                     continue;
                 }
-                if lower_set_tokens(&qrefs[1..], text, child_id, &mut model, &mut state) {
+                if lower_set_tokens(
+                    &qrefs[1..],
+                    text,
+                    child_id,
+                    &mut model,
+                    &mut state,
+                    consumed,
+                ) {
                     consumed.mark(child_id);
                 }
             } else {
@@ -109,7 +116,7 @@ impl PlatformCodec for JuniperJunosCodec {
                 if refs.first() != Some(&"set") {
                     continue;
                 }
-                if lower_set_tokens(&refs[1..], text, child_id, &mut model, &mut state) {
+                if lower_set_tokens(&refs[1..], text, child_id, &mut model, &mut state, consumed) {
                     consumed.mark(child_id);
                 }
             }
@@ -469,6 +476,7 @@ fn lower_set_tokens(
     node_id: NodeId,
     model: &mut NeutralConfig,
     state: &mut JunosLowerState,
+    consumed: &mut ConsumedNodes,
 ) -> bool {
     match tokens {
         ["system", "host-name", host] => {
@@ -487,7 +495,7 @@ fn lower_set_tokens(
             lower_routing_instance_tokens(vrf, rest, line_text, node_id, model, state)
         }
         ["policy-options", rest @ ..] => {
-            lower_policy_options_tokens(rest, line_text, node_id, model, state)
+            lower_policy_options_tokens(rest, line_text, node_id, model, state, consumed)
         }
         ["protocols", "ospf", rest @ ..] => lower_ospf_tokens(rest, model, state),
         ["protocols", "ospf3", rest @ ..] => {
@@ -1203,6 +1211,8 @@ fn finalize_v4_filters(
             };
             for &id in &term.node_ids {
                 consumed.mark(id);
+                consumed
+                    .record_definition(StructureId::new(StructureKind::Ipv4Acl, &filter_name), id);
             }
             lines.push(AclLine {
                 name: Some(term_name),
@@ -1253,6 +1263,8 @@ fn finalize_v6_filters(
             };
             for &id in &term.node_ids {
                 consumed.mark(id);
+                consumed
+                    .record_definition(StructureId::new(StructureKind::Ipv6Acl, &filter_name), id);
             }
             lines.push(Ipv6AclLine {
                 name: Some(term_name),
@@ -1896,6 +1908,7 @@ fn lower_policy_options_tokens(
     node_id: NodeId,
     model: &mut NeutralConfig,
     state: &mut JunosLowerState,
+    consumed: &mut ConsumedNodes,
 ) -> bool {
     match rest {
         ["prefix-list", name, cidr] => {
@@ -1905,6 +1918,7 @@ fn lower_policy_options_tokens(
             model
                 .defined_structures
                 .insert(StructureId::new(StructureKind::PrefixList, *name));
+            consumed.record_definition(StructureId::new(StructureKind::PrefixList, *name), node_id);
             model
                 .prefix_lists
                 .entry((*name).to_string())
@@ -1923,6 +1937,10 @@ fn lower_policy_options_tokens(
             true
         }
         ["community", name, "members", comm] => {
+            consumed.record_definition(
+                StructureId::new(StructureKind::CommunityList, *name),
+                node_id,
+            );
             model
                 .community_lists
                 .entry((*name).to_string())
@@ -1939,6 +1957,10 @@ fn lower_policy_options_tokens(
             true
         }
         ["as-path", name, regex] => {
+            consumed.record_definition(
+                StructureId::new(StructureKind::AsPathAccessList, *name),
+                node_id,
+            );
             model
                 .as_path_lists
                 .entry((*name).to_string())
@@ -2422,6 +2444,10 @@ fn finalize_policies(
             };
             for &nid in &term.node_ids {
                 consumed.mark(nid);
+                consumed.record_definition(
+                    StructureId::new(StructureKind::RoutePolicy, &pol_name),
+                    nid,
+                );
             }
             statements.push(RoutePolicyStatement {
                 name: Some(term_name),

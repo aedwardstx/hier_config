@@ -1096,6 +1096,7 @@ fn lower_ipv4_acl(
     }
 
     consumed.mark(acl_id);
+    consumed.record_definition(StructureId::new(StructureKind::Ipv4Acl, name), acl_id);
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::Ipv4Acl, name));
@@ -1133,6 +1134,7 @@ fn lower_ipv6_acl(
     }
 
     consumed.mark(acl_id);
+    consumed.record_definition(StructureId::new(StructureKind::Ipv6Acl, name), acl_id);
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::Ipv6Acl, name));
@@ -2623,6 +2625,7 @@ fn lower_route_map(
     };
 
     consumed.mark(rm_id);
+    consumed.record_definition(StructureId::new(StructureKind::RoutePolicy, name), rm_id);
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::RoutePolicy, name));
@@ -3815,18 +3818,35 @@ fn lower_top_routing_and_secrets(
     if text.starts_with("ip prefix-list ") {
         if lower_prefix_list_line(text, model) {
             consumed.mark(top_id);
+            if let Some(pl_name) = text
+                .strip_prefix("ip prefix-list ")
+                .and_then(|r| r.split_whitespace().next())
+            {
+                consumed.record_definition(
+                    StructureId::new(StructureKind::PrefixList, pl_name),
+                    top_id,
+                );
+            }
         } else if !tree.arena[top_id].children.is_empty() {
             let pl_name = text.trim_start_matches("ip prefix-list ").trim();
             if !pl_name.is_empty() && !pl_name.contains(char::is_whitespace) {
                 let mut all_ok = true;
+                let mut any_ok = false;
                 for cid in tree.arena[top_id].children.iter() {
                     let ctext = tree.arena[cid].text.trim();
                     let synthetic = format!("ip prefix-list {pl_name} {ctext}");
                     if lower_prefix_list_line(&synthetic, model) {
                         consumed.mark(cid);
+                        any_ok = true;
                     } else {
                         all_ok = false;
                     }
+                }
+                if any_ok {
+                    consumed.record_definition(
+                        StructureId::new(StructureKind::PrefixList, pl_name),
+                        top_id,
+                    );
                 }
                 if all_ok {
                     consumed.mark(top_id);
@@ -3836,10 +3856,33 @@ fn lower_top_routing_and_secrets(
     } else if text.starts_with("ip community-list ") {
         if lower_community_list_line(text, model) {
             consumed.mark(top_id);
+            let tokens: Vec<&str> = text
+                .trim_start_matches("ip community-list ")
+                .split_whitespace()
+                .collect();
+            let cl_name = match tokens.as_slice() {
+                ["standard" | "expanded", name, ..] | [name, ..] => Some(*name),
+                _ => None,
+            };
+            if let Some(name) = cl_name {
+                consumed.record_definition(
+                    StructureId::new(StructureKind::CommunityList, name),
+                    top_id,
+                );
+            }
         }
     } else if text.starts_with("ip as-path access-list ") {
         if lower_as_path_list_line(text, model) {
             consumed.mark(top_id);
+            if let Some(ap_name) = text
+                .strip_prefix("ip as-path access-list ")
+                .and_then(|r| r.split_whitespace().next())
+            {
+                consumed.record_definition(
+                    StructureId::new(StructureKind::AsPathAccessList, ap_name),
+                    top_id,
+                );
+            }
         }
     } else if text.starts_with("route-map ") {
         lower_route_map(tree, top_id, model, consumed);

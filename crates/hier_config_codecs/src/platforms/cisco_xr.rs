@@ -804,6 +804,7 @@ fn lower_ipv4_acl_stanza(
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::Ipv4Acl, name));
+    consumed.record_definition(StructureId::new(StructureKind::Ipv4Acl, name), node_id);
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
@@ -844,6 +845,7 @@ fn lower_ipv6_acl_stanza(
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::Ipv6Acl, name));
+    consumed.record_definition(StructureId::new(StructureKind::Ipv6Acl, name), node_id);
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
@@ -1607,6 +1609,7 @@ fn lower_xr_prefix_set(
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::PrefixList, name));
+    consumed.record_definition(StructureId::new(StructureKind::PrefixList, name), node_id);
     model.prefix_lists.insert(
         name.to_string(),
         PrefixList {
@@ -1678,6 +1681,10 @@ fn lower_xr_as_path_set(
     if all_ok {
         consumed.mark(node_id);
     }
+    consumed.record_definition(
+        StructureId::new(StructureKind::AsPathAccessList, name),
+        node_id,
+    );
     model.as_path_lists.insert(
         name.to_string(),
         AsPathAccessList {
@@ -1768,6 +1775,10 @@ fn lower_xr_community_set(
     if all_ok {
         consumed.mark(node_id);
     }
+    consumed.record_definition(
+        StructureId::new(StructureKind::CommunityList, name),
+        node_id,
+    );
     model.community_lists.insert(
         name.to_string(),
         CommunityList {
@@ -1833,6 +1844,7 @@ fn lower_xr_route_policy(
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::RoutePolicy, name));
+    consumed.record_definition(StructureId::new(StructureKind::RoutePolicy, name), node_id);
     model.route_policies.insert(
         name.to_string(),
         RoutePolicy {

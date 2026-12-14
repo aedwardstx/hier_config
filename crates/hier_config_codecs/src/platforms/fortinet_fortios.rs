@@ -1050,6 +1050,10 @@ fn lower_firewall_address(
         if name.is_empty() {
             continue;
         }
+        consumed.record_definition(
+            StructureId::new(StructureKind::NetworkObjectGroup, &name),
+            edit_id,
+        );
         let group = model
             .network_object_groups
             .entry(name.clone())
@@ -1121,6 +1125,10 @@ fn lower_firewall_addrgrp(
         if name.is_empty() {
             continue;
         }
+        consumed.record_definition(
+            StructureId::new(StructureKind::NetworkObjectGroup, &name),
+            edit_id,
+        );
         let group = model
             .network_object_groups
             .entry(name.clone())

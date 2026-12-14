@@ -965,6 +965,10 @@ fn lower_acl_section(
             StructureKind::Ipv4Acl,
             acl_name.to_string(),
         ));
+        consumed.record_definition(
+            StructureId::new(StructureKind::Ipv4Acl, acl_name),
+            section_id,
+        );
     }
     if all_consumed {
         consumed.mark(section_id);
@@ -1187,6 +1191,10 @@ fn lower_ipv6_acl_section(
             StructureKind::Ipv6Acl,
             acl_name.to_string(),
         ));
+        consumed.record_definition(
+            StructureId::new(StructureKind::Ipv6Acl, acl_name),
+            section_id,
+        );
     }
     if all_consumed {
         consumed.mark(section_id);
@@ -1313,6 +1321,10 @@ fn lower_policy_user_section(
         }
     }
 
+    consumed.record_definition(
+        StructureId::new(StructureKind::NacUserRole, policy_name),
+        section_id,
+    );
     let role = model
         .nac_user_roles
         .entry(policy_name.to_string())

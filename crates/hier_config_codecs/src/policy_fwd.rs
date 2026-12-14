@@ -178,6 +178,7 @@ pub fn synthesize_pbr_policies(
 
         if match_acl.is_some() || set_next_hop.is_some() || set_next_vrf.is_some() || drop {
             consumed.mark(top_id);
+            consumed.record_definition(StructureId::new(StructureKind::PbrPolicy, name), top_id);
             for cid in matched_children {
                 consumed.mark(cid);
             }
@@ -236,6 +237,10 @@ fn lower_network_object_group(
         .entry(name.to_string())
         .or_insert_with(|| NetworkObjectGroup::new(name));
     consumed.mark(node_id);
+    consumed.record_definition(
+        StructureId::new(StructureKind::NetworkObjectGroup, name),
+        node_id,
+    );
 
     let child_ids: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     for cid in child_ids {
@@ -287,6 +292,10 @@ fn lower_service_object_group(
         .entry(name.to_string())
         .or_insert_with(|| ServiceObjectGroup::new(name));
     consumed.mark(node_id);
+    consumed.record_definition(
+        StructureId::new(StructureKind::ServiceObjectGroup, name),
+        node_id,
+    );
 
     let child_ids: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     for cid in child_ids {
@@ -435,6 +444,7 @@ fn lower_nat_pool(
         },
     );
     consumed.mark(node_id);
+    consumed.record_definition(StructureId::new(StructureKind::NatPool, name), node_id);
     true
 }
 

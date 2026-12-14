@@ -731,10 +731,33 @@ fn lower_eos_routing_root(
     } else if text.starts_with("ip community-list ") {
         if is_leaf && lower_community_list_line(text, model) {
             consumed.mark(child_id);
+            let tokens: Vec<&str> = text
+                .trim_start_matches("ip community-list ")
+                .split_whitespace()
+                .collect();
+            let cl_name = match tokens.as_slice() {
+                ["standard" | "regexp" | "expanded", name, ..] | [name, ..] => Some(*name),
+                _ => None,
+            };
+            if let Some(name) = cl_name {
+                consumed.record_definition(
+                    StructureId::new(StructureKind::CommunityList, name),
+                    child_id,
+                );
+            }
         }
     } else if text.starts_with("ip as-path access-list ") {
         if is_leaf && lower_as_path_list_line(text, model) {
             consumed.mark(child_id);
+            if let Some(ap_name) = text
+                .strip_prefix("ip as-path access-list ")
+                .and_then(|r| r.split_whitespace().next())
+            {
+                consumed.record_definition(
+                    StructureId::new(StructureKind::AsPathAccessList, ap_name),
+                    child_id,
+                );
+            }
         }
     } else if text.starts_with("route-map ") {
         lower_route_map_stanza(tree, child_id, text, model, consumed);
@@ -1339,6 +1362,7 @@ fn lower_ipv4_acl_stanza(
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::Ipv4Acl, acl_name));
+    consumed.record_definition(StructureId::new(StructureKind::Ipv4Acl, acl_name), node_id);
     let acl = model
         .ipv4_acls
         .entry(acl_name.to_string())
@@ -1383,6 +1407,7 @@ fn lower_ipv6_acl_stanza(
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::Ipv6Acl, acl_name));
+    consumed.record_definition(StructureId::new(StructureKind::Ipv6Acl, acl_name), node_id);
     let acl = model
         .ipv6_acls
         .entry(acl_name.to_string())
@@ -2352,6 +2377,9 @@ fn lower_prefix_list_node(
                 all_consumed = false;
             }
         }
+        if any {
+            consumed.record_definition(StructureId::new(StructureKind::PrefixList, name), node_id);
+        }
         if any && all_consumed {
             consumed.mark(node_id);
         }
@@ -2362,6 +2390,7 @@ fn lower_prefix_list_node(
         && parse_eos_prefix_list_entry(name, tail.trim(), model)
     {
         consumed.mark(node_id);
+        consumed.record_definition(StructureId::new(StructureKind::PrefixList, name), node_id);
     }
 }
 
@@ -2553,6 +2582,7 @@ fn lower_route_map_stanza(
     };
 
     consumed.mark(node_id);
+    consumed.record_definition(StructureId::new(StructureKind::RoutePolicy, name), node_id);
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::RoutePolicy, name));

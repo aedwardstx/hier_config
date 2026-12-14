@@ -834,10 +834,29 @@ fn lower_nxos_routing_root(
     if text.starts_with("ip prefix-list ") {
         if is_leaf && lower_nxos_prefix_list_line(text, model) {
             consumed.mark(child_id);
+            if let Some(pl_name) = text
+                .strip_prefix("ip prefix-list ")
+                .and_then(|r| r.split_whitespace().next())
+            {
+                consumed.record_definition(
+                    StructureId::new(StructureKind::PrefixList, pl_name),
+                    child_id,
+                );
+            }
         }
     } else if text.starts_with("ip community-list ") {
         if is_leaf && lower_nxos_community_list_line(text, model) {
             consumed.mark(child_id);
+            let tokens: Vec<&str> = text
+                .trim_start_matches("ip community-list ")
+                .split_whitespace()
+                .collect();
+            if let ["standard" | "expanded", name, ..] = tokens.as_slice() {
+                consumed.record_definition(
+                    StructureId::new(StructureKind::CommunityList, *name),
+                    child_id,
+                );
+            }
         }
     } else if text.starts_with("route-map ") {
         lower_nxos_route_map(tree, child_id, text, model, consumed);
@@ -1726,6 +1745,7 @@ fn lower_ipv4_acl_stanza(
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::Ipv4Acl, name));
+    consumed.record_definition(StructureId::new(StructureKind::Ipv4Acl, name), node_id);
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
@@ -1766,6 +1786,7 @@ fn lower_ipv6_acl_stanza(
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::Ipv6Acl, name));
+    consumed.record_definition(StructureId::new(StructureKind::Ipv6Acl, name), node_id);
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
@@ -2560,6 +2581,7 @@ fn lower_nxos_route_map(
         _ => return,
     };
     consumed.mark(node_id);
+    consumed.record_definition(StructureId::new(StructureKind::RoutePolicy, name), node_id);
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::RoutePolicy, name));

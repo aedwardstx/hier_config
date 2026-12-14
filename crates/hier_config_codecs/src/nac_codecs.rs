@@ -6,7 +6,7 @@ use hier_config_core::{NodeId, Tree};
 use hier_config_ir::codec::RenderError;
 use hier_config_ir::nac::{NacPortControl, NacUserRole, SwitchportNacPolicy};
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::schema::{NeutralConfig, NeutralInterface};
+use hier_config_ir::schema::{NeutralConfig, NeutralInterface, StructureId, StructureKind};
 
 fn unquote(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -424,6 +424,10 @@ pub fn lower_procurve_nac_section(
         return false;
     }
 
+    consumed.record_definition(
+        StructureId::new(StructureKind::NacUserRole, &role_name),
+        section_id,
+    );
     let role = model
         .nac_user_roles
         .entry(role_name.clone())

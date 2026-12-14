@@ -643,6 +643,7 @@ fn finalize_vyos_state(
             if let Some(action) = rb.action {
                 for id in rb.node_ids {
                     consumed.mark(id);
+                    consumed.record_definition(StructureId::new(StructureKind::Ipv4Acl, &name), id);
                 }
                 lines.push(AclLine {
                     name: None,
@@ -679,6 +680,7 @@ fn finalize_vyos_state(
             if let Some(action) = rb.action {
                 for id in rb.node_ids {
                     consumed.mark(id);
+                    consumed.record_definition(StructureId::new(StructureKind::Ipv6Acl, &name), id);
                 }
                 lines.push(Ipv6AclLine {
                     name: None,

@@ -7,7 +7,7 @@ use hier_config_ir::codec::{LowerError, RenderError};
 use hier_config_ir::firewall::{SecurityZone, ZonePolicyRule};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::schema::{AclAction, NeutralConfig};
+use hier_config_ir::schema::{AclAction, NeutralConfig, StructureId, StructureKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -194,7 +194,11 @@ pub fn canonicalize_fortios_system_zone(
                     continue;
                 };
                 let sub_text = sub.text.trim();
-                if sub_text.is_empty() || sub_text == "next" || sub_text == "end" {
+                if sub_text.is_empty()
+                    || sub_text == "next"
+                    || sub_text == "end"
+                    || sub_text == "set status enable"
+                {
                     continue;
                 }
                 let canonical = if let Some(ifaces) = sub_text.strip_prefix("set interface ") {
@@ -241,7 +245,11 @@ pub fn canonicalize_fortios_firewall_policy(
                     continue;
                 };
                 let sub_text = sub.text.trim();
-                if sub_text.is_empty() || sub_text == "next" || sub_text == "end" {
+                if sub_text.is_empty()
+                    || sub_text == "next"
+                    || sub_text == "end"
+                    || sub_text == "set status enable"
+                {
                     continue;
                 }
                 let canonical = canonicalize_fortios_policy_leaf(sub_text);
@@ -422,6 +430,10 @@ fn lower_fortios_policies(
             for id in matched_ids {
                 consumed.mark(id);
             }
+            consumed.record_definition(
+                StructureId::new(StructureKind::FirewallPolicy, &rule.name),
+                edit_id,
+            );
             model.zone_policies.push(rule);
         }
     }
@@ -441,29 +453,29 @@ fn lower_fortios_policy_leaf(
         return true;
     }
     if let Some(rest) = text.strip_prefix("set srcintf ") {
-        for z in split_quoted_tokens(rest) {
-            if !z.eq_ignore_ascii_case("any") {
-                ensure_implicit_zone(model, &z);
-                rule.src_zones.insert(z);
-            }
-        }
+        collect_fortios_policy_zones(rest, model, &mut rule.src_zones);
         return true;
     }
     if let Some(rest) = text.strip_prefix("set dstintf ") {
-        for z in split_quoted_tokens(rest) {
-            if !z.eq_ignore_ascii_case("any") {
-                ensure_implicit_zone(model, &z);
-                rule.dst_zones.insert(z);
-            }
-        }
+        collect_fortios_policy_zones(rest, model, &mut rule.dst_zones);
         return true;
     }
     if let Some(rest) = text.strip_prefix("set srcaddr ") {
-        collect_fortios_policy_addrs(rest, address_book, &mut rule.src_prefixes);
+        collect_fortios_policy_addrs(
+            rest,
+            address_book,
+            &mut rule.src_prefixes,
+            &mut rule.src_object_groups,
+        );
         return true;
     }
     if let Some(rest) = text.strip_prefix("set dstaddr ") {
-        collect_fortios_policy_addrs(rest, address_book, &mut rule.dst_prefixes);
+        collect_fortios_policy_addrs(
+            rest,
+            address_book,
+            &mut rule.dst_prefixes,
+            &mut rule.dst_object_groups,
+        );
         return true;
     }
     if let Some(rest) = text.strip_prefix("set service ") {
@@ -473,6 +485,36 @@ fn lower_fortios_policy_leaf(
             }
         }
         return true;
+    }
+    lower_fortios_policy_flags(text, rule)
+}
+
+fn collect_fortios_policy_zones(
+    rest: &str,
+    model: &mut NeutralConfig,
+    target: &mut BTreeSet<String>,
+) {
+    for z in split_quoted_tokens(rest) {
+        if !z.eq_ignore_ascii_case("any") {
+            ensure_implicit_zone(model, &z);
+            target.insert(z);
+        }
+    }
+}
+
+fn lower_fortios_policy_flags(text: &str, rule: &mut ZonePolicyRule) -> bool {
+    if let Some(rest) = text.strip_prefix("set status ") {
+        return match rest.trim() {
+            "enable" => {
+                rule.enabled = true;
+                true
+            }
+            "disable" => {
+                rule.enabled = false;
+                true
+            }
+            _ => false,
+        };
     }
     if let Some(rest) = text.strip_prefix("set action ") {
         return match rest.trim() {
@@ -506,19 +548,34 @@ fn lower_fortios_policy_leaf(
 fn collect_fortios_policy_addrs(
     rest: &str,
     address_book: &BTreeMap<String, IpPrefix>,
-    target: &mut Vec<IpPrefix>,
+    target_prefixes: &mut Vec<IpPrefix>,
+    target_groups: &mut BTreeSet<String>,
 ) {
     for tok in split_quoted_tokens(rest) {
         if tok.eq_ignore_ascii_case("all") {
             continue;
         }
-        if let Some(pfx) = address_book
-            .get(&tok)
-            .copied()
-            .or_else(|| parse_ip_prefix_token(&tok))
-        {
-            target.push(pfx);
+        if let Some(pfx) = address_book.get(&tok).copied() {
+            target_prefixes.push(pfx);
+            target_groups.insert(tok);
+        } else if let Some(pfx) = parse_ip_prefix_token(&tok) {
+            target_prefixes.push(pfx);
+        } else {
+            target_groups.insert(tok);
         }
+    }
+}
+
+fn format_fortios_policy_addrs(groups: &BTreeSet<String>, prefixes: &[IpPrefix]) -> String {
+    if !groups.is_empty() {
+        let refs: Vec<&str> = groups.iter().map(String::as_str).collect();
+        format_quoted_list(refs)
+    } else if !prefixes.is_empty() {
+        let strings: Vec<String> = prefixes.iter().map(ToString::to_string).collect();
+        let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+        format_quoted_list(refs)
+    } else {
+        "\"all\"".to_string()
     }
 }
 
@@ -589,24 +646,16 @@ pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(
             };
             tree.add_child(edit, &dst_line, false, false)?;
 
-            let src_addr_line = if rule.src_prefixes.is_empty() {
-                "set srcaddr \"all\"".to_string()
-            } else {
-                let strings: Vec<String> =
-                    rule.src_prefixes.iter().map(ToString::to_string).collect();
-                let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
-                format!("set srcaddr {}", format_quoted_list(refs))
-            };
+            let src_addr_line = format!(
+                "set srcaddr {}",
+                format_fortios_policy_addrs(&rule.src_object_groups, &rule.src_prefixes)
+            );
             tree.add_child(edit, &src_addr_line, false, false)?;
 
-            let dst_addr_line = if rule.dst_prefixes.is_empty() {
-                "set dstaddr \"all\"".to_string()
-            } else {
-                let strings: Vec<String> =
-                    rule.dst_prefixes.iter().map(ToString::to_string).collect();
-                let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
-                format!("set dstaddr {}", format_quoted_list(refs))
-            };
+            let dst_addr_line = format!(
+                "set dstaddr {}",
+                format_fortios_policy_addrs(&rule.dst_object_groups, &rule.dst_prefixes)
+            );
             tree.add_child(edit, &dst_addr_line, false, false)?;
 
             let services = format_zone_policy_services(rule);
@@ -623,6 +672,10 @@ pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(
                 AclAction::Deny => "deny",
             };
             tree.add_child(edit, &format!("set action {action_str}"), false, false)?;
+
+            if !rule.enabled {
+                tree.add_child(edit, "set status disable", false, false)?;
+            }
 
             if rule.log {
                 tree.add_child(edit, "set logtraffic all", false, false)?;
