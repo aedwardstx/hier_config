@@ -361,6 +361,134 @@ struct OspfDeltaRoute {
 }
 
 #[derive(Debug, Clone)]
+enum DirtyPrefixStorage {
+    Dense { words: Vec<u64>, any_set: bool },
+    Sparse(FxHashSet<u32>),
+}
+
+/// Compact per-node dirty-`prefix_id` bitset used during OSPF frontier propagation.
+///
+/// Uses a dense `Vec<u64>` of length `num_prefixes.div_ceil(64)` when
+/// `num_prefixes <= DENSE_TABLE_MAX_PREFIXES` (`O(1)`, zero-allocation bit set
+/// with automatic per-prefix deduplication), and falls back to `FxHashSet<u32>`
+/// for sparse topologies with >65,536 unique prefixes.
+#[derive(Debug, Clone)]
+struct DirtyPrefixBitset {
+    storage: DirtyPrefixStorage,
+}
+
+impl DirtyPrefixBitset {
+    fn new(num_prefixes: usize) -> Self {
+        if num_prefixes <= DENSE_TABLE_MAX_PREFIXES {
+            Self {
+                storage: DirtyPrefixStorage::Dense {
+                    words: vec![0u64; num_prefixes.div_ceil(64)],
+                    any_set: false,
+                },
+            }
+        } else {
+            Self {
+                storage: DirtyPrefixStorage::Sparse(FxHashSet::default()),
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, prefix_id: u32) {
+        match &mut self.storage {
+            DirtyPrefixStorage::Dense { words, any_set } => {
+                let idx = (prefix_id as usize) >> 6;
+                let bit = 1u64 << ((prefix_id as usize) & 63);
+                if let Some(word) = words.get_mut(idx) {
+                    *word |= bit;
+                    *any_set = true;
+                }
+            }
+            DirtyPrefixStorage::Sparse(set) => {
+                set.insert(prefix_id);
+            }
+        }
+    }
+
+    fn drain_set_bits(&mut self, mut f: impl FnMut(u32)) {
+        match &mut self.storage {
+            DirtyPrefixStorage::Dense { words, any_set } => {
+                if !*any_set {
+                    return;
+                }
+                for (word_idx, word) in words.iter_mut().enumerate() {
+                    let mut w = *word;
+                    if w == 0 {
+                        continue;
+                    }
+                    *word = 0;
+                    let base = word_idx << 6;
+                    while w != 0 {
+                        let tz = w.trailing_zeros() as usize;
+                        f(u32::try_from(base + tz).unwrap_or(u32::MAX));
+                        w &= w - 1;
+                    }
+                }
+                *any_set = false;
+            }
+            DirtyPrefixStorage::Sparse(set) => {
+                for prefix_id in set.drain() {
+                    f(prefix_id);
+                }
+            }
+        }
+    }
+}
+
+/// Compact Compressed Sparse Row (CSR) frontier buffer for per-node OSPF deltas.
+///
+/// Stores all active nodes' deduplicated [`OspfDeltaRoute`]s in a single flat
+/// `Vec` indexed by `offsets[node_idx]..offsets[node_idx + 1]`, eliminating
+/// `num_nodes` separate `Vec` allocations and freeing all delta memory in one
+/// deallocation when propagation exits.
+#[derive(Debug)]
+struct OspfDeltaCsr {
+    offsets: Vec<usize>,
+    routes: Vec<OspfDeltaRoute>,
+}
+
+impl OspfDeltaCsr {
+    fn new(num_nodes: usize) -> Self {
+        Self {
+            offsets: vec![0; num_nodes + 1],
+            routes: Vec::new(),
+        }
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    #[inline]
+    fn node_slice(&self, node_idx: usize) -> &[OspfDeltaRoute] {
+        let start = self.offsets[node_idx];
+        let end = self.offsets[node_idx + 1];
+        &self.routes[start..end]
+    }
+
+    fn materialize_from_dirty(
+        &mut self,
+        tables: &[OspfTable],
+        dirty_bits: &mut [DirtyPrefixBitset],
+    ) {
+        self.routes.clear();
+        self.offsets[0] = 0;
+        for (node_idx, (table, dirty)) in tables.iter().zip(dirty_bits.iter_mut()).enumerate() {
+            dirty.drain_set_bits(|prefix_id| {
+                table.push_deduped_delta(&mut self.routes, prefix_id);
+            });
+            self.offsets[node_idx + 1] = self.routes.len();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 enum OspfTableStorage {
     Dense {
         entries: Vec<CompactOspfEntry>,
@@ -1544,12 +1672,13 @@ pub(crate) fn step_ospf_state_in_place(
     }
 
     let mut local_defaults: Vec<Vec<OspfRouteEntry>> = vec![Vec::new(); num_nodes];
-    let mut deltas: Vec<Vec<OspfDeltaRoute>> = vec![Vec::new(); num_nodes];
+    let mut deltas = OspfDeltaCsr::new(num_nodes);
 
     seed_ospf_frontier(
         ctx,
         dyn_orig,
         &state.prefix_to_id,
+        num_prefixes,
         default_prefix_id,
         &mut state.tables,
         &mut local_defaults,
@@ -1558,11 +1687,11 @@ pub(crate) fn step_ospf_state_in_place(
     run_ospf_frontier_propagation(
         ctx,
         max_steps,
+        num_prefixes,
         default_prefix_id,
         &mut state.tables,
-        &mut deltas,
+        deltas,
     );
-    drop(deltas);
     finalize_ospf_in_place(default_prefix_id, local_defaults, state);
     state.changed_devices(ctx)
 }
@@ -1638,26 +1767,29 @@ fn push_deduped_delta_entries(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seed_ospf_frontier(
     ctx: &OspfContext,
     mut dyn_orig: Option<FxHashMap<usize, Vec<PrefixedOspfRoute>>>,
     prefix_to_id: &FxHashMap<IpPrefix, u32>,
+    num_prefixes: usize,
     default_prefix_id: u32,
     tables: &mut [OspfTable],
     local_defaults: &mut [Vec<OspfRouteEntry>],
-    deltas: &mut [Vec<OspfDeltaRoute>],
+    deltas: &mut OspfDeltaCsr,
 ) {
-    let mut fset: FxHashSet<u32> = FxHashSet::default();
+    let mut dirty = DirtyPrefixBitset::new(num_prefixes);
+    deltas.routes.clear();
+    deltas.offsets[0] = 0;
     for (idx, node) in ctx.nodes.iter().enumerate() {
-        fset.clear();
         let table = &mut tables[idx];
         for (prefix, entry) in &node.static_routes {
             let prefix_id = prefix_to_id[prefix];
             if prefix_id == default_prefix_id && entry.locally_originated {
                 local_defaults[idx].push(entry.clone());
-                fset.insert(default_prefix_id);
+                dirty.insert(default_prefix_id);
             } else if table.insert_candidate(prefix_id, entry.clone()) {
-                fset.insert(prefix_id);
+                dirty.insert(prefix_id);
             }
         }
 
@@ -1666,20 +1798,24 @@ fn seed_ospf_frontier(
                 let prefix_id = prefix_to_id[&prefix];
                 if prefix_id == default_prefix_id && entry.locally_originated {
                     local_defaults[idx].push(entry);
-                    fset.insert(default_prefix_id);
+                    dirty.insert(default_prefix_id);
                 } else if table.insert_candidate(prefix_id, entry) {
-                    fset.insert(prefix_id);
+                    dirty.insert(prefix_id);
                 }
             }
         }
 
-        let delta = &mut deltas[idx];
-        for &prefix_id in &fset {
-            table.push_deduped_delta(delta, prefix_id);
+        dirty.drain_set_bits(|prefix_id| {
+            table.push_deduped_delta(&mut deltas.routes, prefix_id);
             if prefix_id == default_prefix_id && !local_defaults[idx].is_empty() {
-                push_deduped_delta_entries(delta, default_prefix_id, &local_defaults[idx]);
+                push_deduped_delta_entries(
+                    &mut deltas.routes,
+                    default_prefix_id,
+                    &local_defaults[idx],
+                );
             }
-        }
+        });
+        deltas.offsets[idx + 1] = deltas.routes.len();
     }
 }
 
@@ -1687,25 +1823,22 @@ fn relax_ospf_node_chunk(
     base_idx: usize,
     nodes: &[OspfNodeMeta],
     default_prefix_id: u32,
-    deltas: &[Vec<OspfDeltaRoute>],
+    deltas: &OspfDeltaCsr,
     table_chunk: &mut [OspfTable],
-    next_delta_chunk: &mut [Vec<OspfDeltaRoute>],
+    next_dirty_chunk: &mut [DirtyPrefixBitset],
 ) -> bool {
     let mut any_active = false;
-    let mut changed_prefixes: FxHashSet<u32> = FxHashSet::default();
-    for (offset, (dst_table, dst_next_delta)) in table_chunk
+    for (offset, (dst_table, dst_dirty)) in table_chunk
         .iter_mut()
-        .zip(next_delta_chunk.iter_mut())
+        .zip(next_dirty_chunk.iter_mut())
         .enumerate()
     {
-        dst_next_delta.clear();
         let in_edges = &nodes[base_idx + offset].incoming_edges;
         if in_edges.is_empty() {
             continue;
         }
-        changed_prefixes.clear();
         for (adj_idx, adj) in in_edges.iter().enumerate() {
-            let src_delta = &deltas[adj.src_idx];
+            let src_delta = deltas.node_slice(adj.src_idx);
             if src_delta.is_empty() {
                 continue;
             }
@@ -1738,14 +1871,9 @@ fn relax_ospf_node_chunk(
                     new_nssa_type7,
                     adj_idx_u32,
                 ) {
-                    changed_prefixes.insert(r.prefix_id);
+                    dst_dirty.insert(r.prefix_id);
+                    any_active = true;
                 }
-            }
-        }
-        if !changed_prefixes.is_empty() {
-            any_active = true;
-            for &prefix_id in &changed_prefixes {
-                dst_table.push_deduped_delta(dst_next_delta, prefix_id);
             }
         }
     }
@@ -1755,16 +1883,22 @@ fn relax_ospf_node_chunk(
 fn run_ospf_frontier_propagation(
     ctx: &OspfContext,
     max_steps: usize,
+    num_prefixes: usize,
     default_prefix_id: u32,
     tables: &mut [OspfTable],
-    deltas: &mut Vec<Vec<OspfDeltaRoute>>,
+    mut deltas: OspfDeltaCsr,
 ) {
+    if deltas.is_empty() || max_steps == 0 {
+        return;
+    }
     let num_nodes = ctx.nodes.len();
-    let mut next_deltas: Vec<Vec<OspfDeltaRoute>> = vec![Vec::new(); num_nodes];
+    let mut next_dirty: Vec<DirtyPrefixBitset> = (0..num_nodes)
+        .map(|_| DirtyPrefixBitset::new(num_prefixes))
+        .collect();
     let workers = crate::parallel_worker_count(num_nodes);
 
-    for _step in 0..max_steps {
-        if deltas.iter().all(Vec::is_empty) {
+    for step in 0..max_steps {
+        if deltas.is_empty() {
             break;
         }
         let any_active = if workers <= 1 {
@@ -1772,18 +1906,18 @@ fn run_ospf_frontier_propagation(
                 0,
                 &ctx.nodes,
                 default_prefix_id,
-                deltas,
+                &deltas,
                 tables,
-                &mut next_deltas,
+                &mut next_dirty,
             )
         } else {
             let chunk_size = num_nodes.div_ceil(workers);
-            let deltas_ref: &[Vec<OspfDeltaRoute>] = deltas;
+            let deltas_ref: &OspfDeltaCsr = &deltas;
             let nodes_ref: &[OspfNodeMeta] = &ctx.nodes;
             std::thread::scope(|s| {
                 let handles: Vec<_> = tables
                     .chunks_mut(chunk_size)
-                    .zip(next_deltas.chunks_mut(chunk_size))
+                    .zip(next_dirty.chunks_mut(chunk_size))
                     .enumerate()
                     .map(|(chunk_idx, (t_chunk, d_chunk))| {
                         let base_idx = chunk_idx * chunk_size;
@@ -1809,10 +1943,10 @@ fn run_ospf_frontier_propagation(
             })
         };
 
-        std::mem::swap(deltas, &mut next_deltas);
-        if !any_active {
+        if !any_active || step + 1 == max_steps {
             break;
         }
+        deltas.materialize_from_dirty(tables, &mut next_dirty);
     }
 }
 
@@ -2423,5 +2557,168 @@ mod tests {
             fingerprint_ospf_table(&t_dense_a, &prefixes),
             fingerprint_ospf_table(&t_dense_b, &prefixes)
         );
+    }
+
+    #[test]
+    fn dirty_prefix_bitset_dedups_and_drains_dense_and_sparse() {
+        for num_prefixes in [130usize, DENSE_TABLE_MAX_PREFIXES + 1] {
+            let mut bits = DirtyPrefixBitset::new(num_prefixes);
+            for id in [64u32, 0, 127, 63, 64, 0, 129] {
+                bits.insert(id);
+            }
+            let mut drained = Vec::new();
+            bits.drain_set_bits(|id| drained.push(id));
+            drained.sort_unstable();
+            assert_eq!(drained, vec![0, 63, 64, 127, 129]);
+
+            // Second drain after clearing must yield nothing.
+            drained.clear();
+            bits.drain_set_bits(|id| drained.push(id));
+            assert!(drained.is_empty());
+        }
+    }
+
+    #[test]
+    fn multi_neighbor_ecmp_ospf_propagation_deduplicates_deltas_and_converges() {
+        // Diamond topology:
+        //   node 0 (originator of 10.0.10.0/24, cost 1)
+        //     ├──(cost 10)──▶ node 1 ──(cost 10)──┐
+        //     ├──(cost 10)──▶ node 2 ──(cost 10)──┼──▶ node 4 ──(cost 5)──▶ node 5
+        //     └──(cost 10)──▶ node 3 ──(cost 10)──┘
+        let make_adj =
+            |src_idx: usize, dst_cost: u32, peer_octet: u8, iface: &str| OspfIncomingAdjacency {
+                src_idx,
+                dst_area: 0,
+                effective_link_area_type: OspfAreaType::Normal,
+                src_is_abr: false,
+                src_max_metric: false,
+                dst_cost,
+                egress_iface: Arc::from(iface),
+                peer_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, peer_octet)),
+            };
+        let make_node = |name: &str,
+                         static_routes: Vec<PrefixedOspfRoute>,
+                         incoming_edges: Vec<OspfIncomingAdjacency>| {
+            OspfNodeMeta {
+                device_name: name.to_string(),
+                vrf: DEFAULT_VRF.to_string(),
+                process_indices: Vec::new(),
+                active_areas_per_proc: Vec::new(),
+                has_dynamic_originations: false,
+                static_routes,
+                incoming_edges,
+            }
+        };
+
+        let target_prefix = sample_prefix(10);
+        let default_prefix = default_ipv4_prefix();
+        let origin_route = OspfRouteEntry {
+            area: 0,
+            cost: 1,
+            forwarder_cost: 0,
+            next_hop: OspfNextHop::Connected(0),
+            kind: OspfRouteKind::IntraArea,
+            nssa_type7: false,
+            locally_originated: true,
+        };
+
+        let ctx = OspfContext {
+            nodes: vec![
+                make_node("r0", vec![(target_prefix, origin_route)], vec![]),
+                make_node("r1", vec![], vec![make_adj(0, 10, 1, "eth0")]),
+                make_node("r2", vec![], vec![make_adj(0, 10, 2, "eth0")]),
+                make_node("r3", vec![], vec![make_adj(0, 10, 3, "eth0")]),
+                make_node(
+                    "r4",
+                    vec![],
+                    vec![
+                        make_adj(1, 10, 11, "eth1"),
+                        make_adj(2, 10, 12, "eth2"),
+                        make_adj(3, 10, 13, "eth3"),
+                    ],
+                ),
+                make_node("r5", vec![], vec![make_adj(4, 5, 14, "eth0")]),
+            ],
+            nodes_by_device: FxHashMap::default(),
+            any_dynamic_originations: false,
+        };
+
+        let mut prefix_to_id: FxHashMap<IpPrefix, u32> = FxHashMap::default();
+        prefix_to_id.insert(default_prefix, 0);
+        prefix_to_id.insert(target_prefix, 1);
+        let num_prefixes = 2usize;
+
+        // First verify step-by-step that node 4 receives 3 equal-cost paths in one step
+        // yet materializes only 1 deduplicated OspfDeltaRoute in the CSR buffer.
+        let mut tables: Vec<OspfTable> = (0..ctx.nodes.len())
+            .map(|_| {
+                let mut t = OspfTable::empty();
+                t.reset_for_prefix_count(num_prefixes);
+                t
+            })
+            .collect();
+        let mut local_defaults = vec![Vec::new(); ctx.nodes.len()];
+        let mut deltas = OspfDeltaCsr::new(ctx.nodes.len());
+        seed_ospf_frontier(
+            &ctx,
+            None,
+            &prefix_to_id,
+            num_prefixes,
+            0,
+            &mut tables,
+            &mut local_defaults,
+            &mut deltas,
+        );
+        let mut next_dirty: Vec<DirtyPrefixBitset> = (0..ctx.nodes.len())
+            .map(|_| DirtyPrefixBitset::new(num_prefixes))
+            .collect();
+
+        // Step 1: r0 -> {r1, r2, r3} (cost 11).
+        assert!(relax_ospf_node_chunk(
+            0,
+            &ctx.nodes,
+            0,
+            &deltas,
+            &mut tables,
+            &mut next_dirty
+        ));
+        deltas.materialize_from_dirty(&tables, &mut next_dirty);
+        for mid in 1..=3 {
+            assert_eq!(deltas.node_slice(mid).len(), 1);
+            assert_eq!(deltas.node_slice(mid)[0].cost, 11);
+        }
+
+        // Step 2: {r1, r2, r3} -> r4 simultaneously (3-way ECMP cost 21),
+        // materialized as a single deduplicated delta for r4.
+        assert!(relax_ospf_node_chunk(
+            0,
+            &ctx.nodes,
+            0,
+            &deltas,
+            &mut tables,
+            &mut next_dirty
+        ));
+        deltas.materialize_from_dirty(&tables, &mut next_dirty);
+        assert_eq!(deltas.node_slice(4).len(), 1);
+        assert_eq!(deltas.node_slice(4)[0].prefix_id, 1);
+        assert_eq!(deltas.node_slice(4)[0].cost, 21);
+
+        // Full convergence via run_ospf_frontier_propagation propagates r4 -> r5 (cost 26)
+        // and converges cleanly.
+        run_ospf_frontier_propagation(&ctx, 16, num_prefixes, 0, &mut tables, deltas);
+
+        let r4_slot = tables[4].get(1).expect("r4 has route to 10.0.10.0/24");
+        assert!(!r4_slot.is_overflow());
+        assert_eq!(r4_slot.cost, 21);
+        assert_eq!(r4_slot.inline_len(), 3);
+        let mut r4_nhs = r4_slot.inline_nhs[..3].to_vec();
+        r4_nhs.sort_unstable();
+        assert_eq!(r4_nhs, vec![0, 1, 2]);
+
+        let r5_slot = tables[5].get(1).expect("r5 has route to 10.0.10.0/24");
+        assert!(!r5_slot.is_overflow());
+        assert_eq!(r5_slot.cost, 26);
+        assert_eq!(r5_slot.inline_len(), 1);
+        assert_eq!(r5_slot.inline_nhs[0], 0);
     }
 }
