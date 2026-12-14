@@ -275,6 +275,7 @@ pub(crate) enum ColumnIndices {
 }
 
 impl ColumnIndices {
+    #[cfg(test)]
     pub(crate) fn with_capacity_for_pool(row_cap: usize, pool_len: usize) -> Self {
         if pool_len <= usize::from(u8::MAX) + 1 {
             Self::U8(Vec::with_capacity(row_cap))
@@ -313,12 +314,12 @@ impl ColumnIndices {
                 if let Ok(narrow) = u8::try_from(idx) {
                     v.push(narrow);
                 } else if let Ok(mid) = u16::try_from(idx) {
-                    let mut widened: Vec<u16> = Vec::with_capacity(v.len() + 1);
+                    let mut widened: Vec<u16> = Vec::with_capacity(v.capacity().max(v.len() + 1));
                     widened.extend(v.iter().map(|&x| u16::from(x)));
                     widened.push(mid);
                     *self = Self::U16(widened);
                 } else {
-                    let mut widened: Vec<u32> = Vec::with_capacity(v.len() + 1);
+                    let mut widened: Vec<u32> = Vec::with_capacity(v.capacity().max(v.len() + 1));
                     widened.extend(v.iter().map(|&x| u32::from(x)));
                     widened.push(idx);
                     *self = Self::U32(widened);
@@ -328,7 +329,7 @@ impl ColumnIndices {
                 if let Ok(mid) = u16::try_from(idx) {
                     v.push(mid);
                 } else {
-                    let mut widened: Vec<u32> = Vec::with_capacity(v.len() + 1);
+                    let mut widened: Vec<u32> = Vec::with_capacity(v.capacity().max(v.len() + 1));
                     widened.extend(v.iter().map(|&x| u32::from(x)));
                     widened.push(idx);
                     *self = Self::U32(widened);
@@ -365,44 +366,158 @@ impl ColumnIndices {
     }
 }
 
-/// Single dictionary-encoded column inside a [`ColumnarTable`].
+/// Encoding backing a single column inside a [`ColumnarTable`].
+#[derive(Debug, Clone)]
+enum ColumnData {
+    /// Dictionary-encoded column backed by a value pool and compact index vector.
+    Dictionary {
+        pool: Vec<AnswerValue>,
+        indices: ColumnIndices,
+    },
+    /// Constant column repeating a single [`AnswerValue`] `len` times.
+    Constant { value: AnswerValue, len: usize },
+    /// Run-length encoded column storing strictly increasing exclusive run end
+    /// offsets (`ends`) and per-run [`AnswerValue`]s (`values`) for `O(log R)`
+    /// random access via binary search.
+    Rle {
+        ends: Vec<usize>,
+        values: Vec<AnswerValue>,
+    },
+}
+
+/// Single encoded column inside a [`ColumnarTable`].
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnarColumn {
-    pool: Vec<AnswerValue>,
-    indices: ColumnIndices,
+    data: ColumnData,
+}
+
+#[inline]
+fn rle_run_index(ends: &[usize], row_idx: usize) -> usize {
+    ends.partition_point(|&end| end <= row_idx)
 }
 
 impl ColumnarColumn {
     pub(crate) const fn new(pool: Vec<AnswerValue>, indices: ColumnIndices) -> Self {
-        Self { pool, indices }
+        Self {
+            data: ColumnData::Dictionary { pool, indices },
+        }
+    }
+
+    /// Creates a constant column repeating `value` for `len` rows in `O(1)` memory.
+    pub(crate) const fn constant(value: AnswerValue, len: usize) -> Self {
+        Self {
+            data: ColumnData::Constant { value, len },
+        }
+    }
+
+    /// Creates a run-length encoded column from strictly increasing exclusive run
+    /// end offsets `ends` and corresponding run `values`.
+    pub(crate) fn rle(ends: Vec<usize>, values: Vec<AnswerValue>) -> Self {
+        debug_assert_eq!(ends.len(), values.len());
+        debug_assert!(ends.first().is_none_or(|&e| e > 0));
+        debug_assert!(ends.windows(2).all(|w| w[0] < w[1]));
+        Self {
+            data: ColumnData::Rle { ends, values },
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn from_u32(pool: Vec<AnswerValue>, indices: Vec<u32>) -> Self {
         let pool_len = pool.len();
         Self {
-            pool,
-            indices: ColumnIndices::from_u32_vec(indices, pool_len),
+            data: ColumnData::Dictionary {
+                pool,
+                indices: ColumnIndices::from_u32_vec(indices, pool_len),
+            },
         }
     }
 
     #[inline]
-    pub(crate) const fn len(&self) -> usize {
-        self.indices.len()
-    }
-
-    #[inline]
-    pub(crate) fn index_at(&self, row_idx: usize) -> usize {
-        self.indices.get(row_idx)
+    pub(crate) fn len(&self) -> usize {
+        match &self.data {
+            ColumnData::Dictionary { indices, .. } => indices.len(),
+            ColumnData::Constant { len, .. } => *len,
+            ColumnData::Rle { ends, .. } => ends.last().copied().unwrap_or(0),
+        }
     }
 
     #[inline]
     pub(crate) fn value_at(&self, row_idx: usize) -> &AnswerValue {
-        &self.pool[self.indices.get(row_idx)]
+        match &self.data {
+            ColumnData::Dictionary { pool, indices } => &pool[indices.get(row_idx)],
+            ColumnData::Constant { value, .. } => value,
+            ColumnData::Rle { ends, values } => &values[rle_run_index(ends, row_idx)],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn eq_values(&self, a: usize, b: usize) -> bool {
+        match &self.data {
+            ColumnData::Constant { .. } => true,
+            ColumnData::Dictionary { pool, indices } => {
+                let ia = indices.get(a);
+                let ib = indices.get(b);
+                ia == ib || pool[ia] == pool[ib]
+            }
+            ColumnData::Rle { ends, values } => {
+                let ra = rle_run_index(ends, a);
+                let rb = rle_run_index(ends, b);
+                ra == rb || values[ra] == values[rb]
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cmp_values(&self, a: usize, b: usize) -> Ordering {
+        match &self.data {
+            ColumnData::Constant { .. } => Ordering::Equal,
+            ColumnData::Dictionary { pool, indices } => {
+                let ia = indices.get(a);
+                let ib = indices.get(b);
+                if ia == ib {
+                    Ordering::Equal
+                } else {
+                    pool[ia].cmp(&pool[ib])
+                }
+            }
+            ColumnData::Rle { ends, values } => {
+                let ra = rle_run_index(ends, a);
+                let rb = rle_run_index(ends, b);
+                if ra == rb {
+                    Ordering::Equal
+                } else {
+                    values[ra].cmp(&values[rb])
+                }
+            }
+        }
     }
 
     pub(crate) fn permute_in_place(&mut self, order: &[usize]) {
-        self.indices = self.indices.permute(order);
+        match &mut self.data {
+            ColumnData::Dictionary { indices, .. } => {
+                *indices = indices.permute(order);
+            }
+            ColumnData::Constant { len, .. } => {
+                *len = order.len();
+            }
+            ColumnData::Rle { ends, values } => {
+                let mut new_ends: Vec<usize> = Vec::new();
+                let mut new_values: Vec<AnswerValue> = Vec::new();
+                for (pos, &src_row) in order.iter().enumerate() {
+                    let val = &values[rle_run_index(ends, src_row)];
+                    if new_values.last() == Some(val) {
+                        if let Some(last_end) = new_ends.last_mut() {
+                            *last_end = pos + 1;
+                        }
+                    } else {
+                        new_ends.push(pos + 1);
+                        new_values.push(val.clone());
+                    }
+                }
+                *ends = new_ends;
+                *values = new_values;
+            }
+        }
     }
 }
 
@@ -435,38 +550,80 @@ impl ColumnarTable {
         self.columns[col_idx].value_at(row_idx)
     }
 
-    #[inline]
-    pub(crate) fn cell_index(&self, row_idx: usize, col_idx: usize) -> usize {
-        self.columns[col_idx].index_at(row_idx)
-    }
-
     fn cmp_rows(&self, a: usize, b: usize, declared_indices: &[Option<usize>]) -> Ordering {
         if a == b {
             return Ordering::Equal;
         }
         for &opt_idx in declared_indices {
             if let Some(col_idx) = opt_idx {
-                let ia = self.cell_index(a, col_idx);
-                let ib = self.cell_index(b, col_idx);
-                if ia != ib {
-                    let ord = self.columns[col_idx].pool[ia].cmp(&self.columns[col_idx].pool[ib]);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-            }
-        }
-        for col in &self.columns {
-            let ia = col.index_at(a);
-            let ib = col.index_at(b);
-            if ia != ib {
-                let ord = col.pool[ia].cmp(&col.pool[ib]);
+                let ord = self.columns[col_idx].cmp_values(a, b);
                 if ord != Ordering::Equal {
                     return ord;
                 }
             }
         }
+        for col in &self.columns {
+            let ord = col.cmp_values(a, b);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
         Ordering::Equal
+    }
+
+    fn cmp_cross_table_rows(
+        &self,
+        row_a: usize,
+        other: &Self,
+        row_b: usize,
+        declared_indices: &[Option<usize>],
+    ) -> Ordering {
+        if Arc::ptr_eq(&self.schema, &other.schema) {
+            for &opt_idx in declared_indices {
+                if let Some(col_idx) = opt_idx {
+                    let ord = self
+                        .cell_value(row_a, col_idx)
+                        .cmp(other.cell_value(row_b, col_idx));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+            }
+            for (ca, cb) in self.columns.iter().zip(other.columns.iter()) {
+                let ord = ca.value_at(row_a).cmp(cb.value_at(row_b));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            return Ordering::Equal;
+        }
+        for &opt_idx in declared_indices {
+            if let Some(col_idx) = opt_idx {
+                let col_name = self.schema.columns[col_idx].as_ref();
+                let va = Some(self.cell_value(row_a, col_idx));
+                let vb = other
+                    .schema
+                    .index_of(col_name)
+                    .map(|idx| other.cell_value(row_b, idx));
+                let ord = va.cmp(&vb);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+        let it_a = self
+            .schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.as_ref(), self.cell_value(row_a, i)));
+        let it_b = other
+            .schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.as_ref(), other.cell_value(row_b, i)));
+        it_a.cmp(it_b)
     }
 }
 
@@ -673,15 +830,17 @@ impl PartialEq for AnswerRow {
                     row_idx: rb,
                 },
             ) if Arc::ptr_eq(&ta.schema, &tb.schema) => {
-                let same_table = Arc::ptr_eq(ta, tb);
-                if same_table && ra == rb {
-                    return true;
+                if Arc::ptr_eq(ta, tb) {
+                    if ra == rb {
+                        return true;
+                    }
+                    return ta.columns.iter().all(|c| c.eq_values(*ra, *rb));
                 }
-                return ta.columns.iter().zip(tb.columns.iter()).all(|(ca, cb)| {
-                    let ia = ca.index_at(*ra);
-                    let ib = cb.index_at(*rb);
-                    (same_table && ia == ib) || ca.pool[ia] == cb.pool[ib]
-                });
+                return ta
+                    .columns
+                    .iter()
+                    .zip(tb.columns.iter())
+                    .all(|(ca, cb)| ca.value_at(*ra) == cb.value_at(*rb));
             }
             _ => {}
         }
@@ -746,17 +905,20 @@ impl Ord for AnswerRow {
                     row_idx: rb,
                 },
             ) if Arc::ptr_eq(&ta.schema, &tb.schema) => {
-                let same_table = Arc::ptr_eq(ta, tb);
-                if same_table && ra == rb {
+                if Arc::ptr_eq(ta, tb) {
+                    if ra == rb {
+                        return Ordering::Equal;
+                    }
+                    for col in &ta.columns {
+                        let ord = col.cmp_values(*ra, *rb);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
                     return Ordering::Equal;
                 }
                 for (ca, cb) in ta.columns.iter().zip(tb.columns.iter()) {
-                    let ia = ca.index_at(*ra);
-                    let ib = cb.index_at(*rb);
-                    if same_table && ia == ib {
-                        continue;
-                    }
-                    let ord = ca.pool[ia].cmp(&cb.pool[ib]);
+                    let ord = ca.value_at(*ra).cmp(cb.value_at(*rb));
                     if ord != Ordering::Equal {
                         return ord;
                     }
@@ -1037,6 +1199,13 @@ enum TableStorage {
         row_count: usize,
         materialized: OnceLock<Vec<AnswerRow>>,
     },
+    SegmentedColumnar {
+        chunks: Vec<Arc<ColumnarTable>>,
+        /// Strictly increasing exclusive cumulative row end offsets per chunk.
+        chunk_ends: Vec<usize>,
+        row_count: usize,
+        materialized: OnceLock<Vec<AnswerRow>>,
+    },
 }
 
 impl Clone for TableStorage {
@@ -1047,6 +1216,17 @@ impl Clone for TableStorage {
                 table, row_count, ..
             } => Self::Columnar {
                 table: Arc::clone(table),
+                row_count: *row_count,
+                materialized: OnceLock::new(),
+            },
+            Self::SegmentedColumnar {
+                chunks,
+                chunk_ends,
+                row_count,
+                ..
+            } => Self::SegmentedColumnar {
+                chunks: chunks.clone(),
+                chunk_ends: chunk_ends.clone(),
                 row_count: *row_count,
                 materialized: OnceLock::new(),
             },
@@ -1109,6 +1289,85 @@ impl Serialize for ColumnarRowsSeqSerializer<'_> {
     }
 }
 
+struct SegmentedColumnarRowsSeqSerializer<'a> {
+    chunks: &'a [Arc<ColumnarTable>],
+    row_count: usize,
+}
+
+fn materialize_segmented_rows(
+    chunks: &[Arc<ColumnarTable>],
+    row_count: usize,
+    capacity: usize,
+) -> Vec<AnswerRow> {
+    let mut rows = Vec::with_capacity(capacity);
+    let mut emitted = 0usize;
+    for chunk in chunks {
+        let take = chunk.row_count.min(row_count.saturating_sub(emitted));
+        for i in 0..take {
+            rows.push(AnswerRow::from_columnar(Arc::clone(chunk), i));
+        }
+        emitted += take;
+        if emitted >= row_count {
+            break;
+        }
+    }
+    rows
+}
+
+fn is_segmented_sorted(
+    chunks: &[Arc<ColumnarTable>],
+    row_count: usize,
+    columns: &[AnswerColumn],
+) -> bool {
+    let mut emitted = 0usize;
+    let mut prev_tail: Option<(&ColumnarTable, usize, Vec<Option<usize>>)> = None;
+    for chunk in chunks {
+        let take = chunk.row_count.min(row_count.saturating_sub(emitted));
+        if take == 0 {
+            break;
+        }
+        let col_indices: Vec<Option<usize>> = columns
+            .iter()
+            .map(|c| chunk.schema.index_of(&c.name))
+            .collect();
+        if let Some((prev_chunk, prev_row, ref prev_cols)) = prev_tail
+            && prev_chunk.cmp_cross_table_rows(prev_row, chunk, 0, prev_cols) == Ordering::Greater
+        {
+            return false;
+        }
+        if !(0..take - 1).all(|i| chunk.cmp_rows(i, i + 1, &col_indices) != Ordering::Greater) {
+            return false;
+        }
+        prev_tail = Some((chunk, take - 1, col_indices));
+        emitted += take;
+        if emitted >= row_count {
+            break;
+        }
+    }
+    true
+}
+
+impl Serialize for SegmentedColumnarRowsSeqSerializer<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.row_count))?;
+        let mut emitted = 0usize;
+        for chunk in self.chunks {
+            let take = chunk.row_count.min(self.row_count.saturating_sub(emitted));
+            for row_idx in 0..take {
+                seq.serialize_element(&ColumnarRowSerializer {
+                    table: chunk,
+                    row_idx,
+                })?;
+            }
+            emitted += take;
+            if emitted >= self.row_count {
+                break;
+            }
+        }
+        seq.end()
+    }
+}
+
 /// Streaming iterator over rows of an [`AnswerTable`] without materializing a
 /// `Vec<AnswerRow>` for columnar tables.
 #[derive(Debug)]
@@ -1123,6 +1382,12 @@ enum AnswerTableIterInner<'a> {
         table: &'a Arc<ColumnarTable>,
         next_idx: usize,
         row_count: usize,
+    },
+    SegmentedColumnar {
+        chunks: &'a [Arc<ColumnarTable>],
+        chunk_idx: usize,
+        local_idx: usize,
+        remaining: usize,
     },
 }
 
@@ -1145,6 +1410,25 @@ impl<'a> Iterator for AnswerTableIter<'a> {
                 *next_idx += 1;
                 Some(Cow::Owned(AnswerRow::from_columnar(Arc::clone(table), idx)))
             }
+            AnswerTableIterInner::SegmentedColumnar {
+                chunks,
+                chunk_idx,
+                local_idx,
+                remaining,
+            } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                while *chunk_idx < chunks.len() && *local_idx >= chunks[*chunk_idx].row_count {
+                    *chunk_idx += 1;
+                    *local_idx = 0;
+                }
+                let table = chunks.get(*chunk_idx)?;
+                let idx = *local_idx;
+                *local_idx += 1;
+                *remaining -= 1;
+                Some(Cow::Owned(AnswerRow::from_columnar(Arc::clone(table), idx)))
+            }
         }
     }
 
@@ -1159,6 +1443,9 @@ impl<'a> Iterator for AnswerTableIter<'a> {
             } => {
                 let rem = row_count.saturating_sub(*next_idx);
                 (rem, Some(rem))
+            }
+            AnswerTableIterInner::SegmentedColumnar { remaining, .. } => {
+                (*remaining, Some(*remaining))
             }
         }
     }
@@ -1221,6 +1508,23 @@ impl PartialEq for AnswerTable {
                 }
                 self.iter().eq(other.iter())
             }
+            (
+                TableStorage::SegmentedColumnar {
+                    chunks: ca,
+                    row_count: na,
+                    ..
+                },
+                TableStorage::SegmentedColumnar {
+                    chunks: cb,
+                    row_count: nb,
+                    ..
+                },
+            ) if na == nb
+                && ca.len() == cb.len()
+                && ca.iter().zip(cb.iter()).all(|(a, b)| Arc::ptr_eq(a, b)) =>
+            {
+                true
+            }
             _ => self.iter().eq(other.iter()),
         }
     }
@@ -1241,6 +1545,15 @@ impl Serialize for AnswerTable {
                 "rows",
                 &ColumnarRowsSeqSerializer {
                     table,
+                    row_count: *row_count,
+                },
+            )?,
+            TableStorage::SegmentedColumnar {
+                chunks, row_count, ..
+            } => s.serialize_field(
+                "rows",
+                &SegmentedColumnarRowsSeqSerializer {
+                    chunks,
                     row_count: *row_count,
                 },
             )?,
@@ -1317,6 +1630,41 @@ impl AnswerTable {
         }
     }
 
+    /// Constructs a zero-copy segmented columnar [`AnswerTable`] from multiple
+    /// ordered [`ColumnarTable`] chunks without merging or copying their data.
+    #[must_use]
+    pub(crate) fn from_columnar_chunks(
+        question: impl Into<String>,
+        columns: Vec<AnswerColumn>,
+        chunks: Vec<Arc<ColumnarTable>>,
+    ) -> Self {
+        let mut non_empty: Vec<Arc<ColumnarTable>> =
+            chunks.into_iter().filter(|c| c.row_count > 0).collect();
+        if non_empty.is_empty() {
+            return Self::from_sorted_rows(question, columns, Vec::new());
+        }
+        if non_empty.len() == 1 {
+            let table = non_empty.swap_remove(0);
+            return Self::from_columnar(question, columns, table);
+        }
+        let mut chunk_ends = Vec::with_capacity(non_empty.len());
+        let mut total_rows = 0usize;
+        for chunk in &non_empty {
+            total_rows += chunk.row_count;
+            chunk_ends.push(total_rows);
+        }
+        Self {
+            question: question.into(),
+            columns,
+            storage: TableStorage::SegmentedColumnar {
+                chunks: non_empty,
+                chunk_ends,
+                row_count: total_rows,
+                materialized: OnceLock::new(),
+            },
+        }
+    }
+
     /// Appends a single row without re-sorting; call [`Self::sort_rows`] afterwards if needed.
     pub fn push_row(&mut self, row: AnswerRow) {
         match &mut self.storage {
@@ -1327,6 +1675,24 @@ impl AnswerTable {
                 let mut rows: Vec<AnswerRow> = Vec::with_capacity(*row_count + 1);
                 for i in 0..*row_count {
                     rows.push(AnswerRow::from_columnar(Arc::clone(table), i));
+                }
+                rows.push(row);
+                self.storage = TableStorage::Rows(rows);
+            }
+            TableStorage::SegmentedColumnar {
+                chunks, row_count, ..
+            } => {
+                let mut rows: Vec<AnswerRow> = Vec::with_capacity(*row_count + 1);
+                let mut emitted = 0usize;
+                for chunk in chunks.iter() {
+                    let take = chunk.row_count.min(row_count.saturating_sub(emitted));
+                    for i in 0..take {
+                        rows.push(AnswerRow::from_columnar(Arc::clone(chunk), i));
+                    }
+                    emitted += take;
+                    if emitted >= *row_count {
+                        break;
+                    }
                 }
                 rows.push(row);
                 self.storage = TableStorage::Rows(rows);
@@ -1345,6 +1711,29 @@ impl AnswerTable {
             } => {
                 if limit < *row_count {
                     *row_count = limit;
+                    let _ = materialized.take();
+                }
+            }
+            TableStorage::SegmentedColumnar {
+                chunks,
+                chunk_ends,
+                row_count,
+                materialized,
+            } => {
+                if limit < *row_count {
+                    *row_count = limit;
+                    if limit == 0 {
+                        chunks.clear();
+                        chunk_ends.clear();
+                    } else {
+                        let keep =
+                            (chunk_ends.partition_point(|&end| end < limit) + 1).min(chunks.len());
+                        chunks.truncate(keep);
+                        chunk_ends.truncate(keep);
+                        if let Some(last_end) = chunk_ends.last_mut() {
+                            *last_end = (*last_end).min(limit);
+                        }
+                    }
                     let _ = materialized.take();
                 }
             }
@@ -1420,6 +1809,17 @@ impl AnswerTable {
                 mutable.row_count = n;
                 let _ = materialized.take();
             }
+            TableStorage::SegmentedColumnar {
+                chunks, row_count, ..
+            } => {
+                let n = *row_count;
+                if n <= 1 || is_segmented_sorted(chunks, n, columns) {
+                    return;
+                }
+                let rows = materialize_segmented_rows(chunks, n, n);
+                self.storage = TableStorage::Rows(rows);
+                self.sort_rows();
+            }
         }
     }
 
@@ -1451,6 +1851,26 @@ impl AnswerTable {
                     .map(|i| AnswerRow::from_columnar(Arc::clone(table), i))
                     .collect()
             }),
+            TableStorage::SegmentedColumnar {
+                chunks,
+                row_count,
+                materialized,
+                ..
+            } => materialized.get_or_init(|| {
+                let mut rows = Vec::with_capacity(*row_count);
+                let mut emitted = 0usize;
+                for chunk in chunks {
+                    let take = chunk.row_count.min(row_count.saturating_sub(emitted));
+                    for i in 0..take {
+                        rows.push(AnswerRow::from_columnar(Arc::clone(chunk), i));
+                    }
+                    emitted += take;
+                    if emitted >= *row_count {
+                        break;
+                    }
+                }
+                rows
+            }),
         }
     }
 
@@ -1462,6 +1882,27 @@ impl AnswerTable {
             TableStorage::Columnar {
                 table, row_count, ..
             } => (index < *row_count).then(|| AnswerRow::from_columnar(Arc::clone(table), index)),
+            TableStorage::SegmentedColumnar {
+                chunks,
+                chunk_ends,
+                row_count,
+                ..
+            } => {
+                if index >= *row_count {
+                    return None;
+                }
+                let chunk_idx = chunk_ends.partition_point(|&end| end <= index);
+                let chunk_start = if chunk_idx == 0 {
+                    0
+                } else {
+                    chunk_ends[chunk_idx - 1]
+                };
+                let local_idx = index - chunk_start;
+                Some(AnswerRow::from_columnar(
+                    Arc::clone(&chunks[chunk_idx]),
+                    local_idx,
+                ))
+            }
         }
     }
 
@@ -1476,6 +1917,14 @@ impl AnswerTable {
                 next_idx: 0,
                 row_count: *row_count,
             },
+            TableStorage::SegmentedColumnar {
+                chunks, row_count, ..
+            } => AnswerTableIterInner::SegmentedColumnar {
+                chunks,
+                chunk_idx: 0,
+                local_idx: 0,
+                remaining: *row_count,
+            },
         };
         AnswerTableIter { inner }
     }
@@ -1485,7 +1934,8 @@ impl AnswerTable {
     pub(crate) fn is_materialized(&self) -> bool {
         match &self.storage {
             TableStorage::Rows(_) => true,
-            TableStorage::Columnar { materialized, .. } => materialized.get().is_some(),
+            TableStorage::Columnar { materialized, .. }
+            | TableStorage::SegmentedColumnar { materialized, .. } => materialized.get().is_some(),
         }
     }
 
@@ -1493,7 +1943,8 @@ impl AnswerTable {
     pub const fn len(&self) -> usize {
         match &self.storage {
             TableStorage::Rows(rows) => rows.len(),
-            TableStorage::Columnar { row_count, .. } => *row_count,
+            TableStorage::Columnar { row_count, .. }
+            | TableStorage::SegmentedColumnar { row_count, .. } => *row_count,
         }
     }
 
@@ -1806,5 +2257,292 @@ mod tests {
         assert_eq!(idx.get(1), 255);
         assert_eq!(idx.get(2), 256);
         assert_eq!(idx.get(3), 70_000);
+    }
+
+    #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+    fn constant_and_rle_columns_match_row_table_bit_for_bit() {
+        let schema = RowSchema::from_sorted_static(&["metric", "node", "tag", "vrf"]);
+        let cols = vec![
+            AnswerColumn::new("node", AnswerColumnType::String),
+            AnswerColumn::new("vrf", AnswerColumnType::String),
+            AnswerColumn::new("metric", AnswerColumnType::Integer),
+            AnswerColumn::new("tag", AnswerColumnType::Integer),
+        ];
+
+        // 6 rows: r1 (3 rows), r2 (1 row), r3 (2 rows); vrf="default", tag=Null.
+        let col_metric = ColumnarColumn::from_u32(
+            vec![
+                AnswerValue::from(10_u32),
+                AnswerValue::from(20_u32),
+                AnswerValue::from(30_u32),
+            ],
+            vec![0, 1, 2, 0, 1, 2],
+        );
+        let col_node = ColumnarColumn::rle(
+            vec![3, 4, 6],
+            vec![
+                AnswerValue::from("r1"),
+                AnswerValue::from("r2"),
+                AnswerValue::from("r3"),
+            ],
+        );
+        let col_tag = ColumnarColumn::constant(AnswerValue::Null, 6);
+        let col_vrf = ColumnarColumn::constant(AnswerValue::from("default"), 6);
+
+        let columnar = ColumnarTable::new(
+            Arc::clone(&schema),
+            6,
+            Box::new([col_metric, col_node, col_tag, col_vrf]),
+        );
+        let col_table = AnswerTable::from_columnar("routes", cols.clone(), columnar);
+
+        let expected_rows = vec![
+            AnswerRow::new()
+                .with_value("node", "r1")
+                .with_value("vrf", "default")
+                .with_value("metric", 10_u32)
+                .with_value("tag", AnswerValue::Null),
+            AnswerRow::new()
+                .with_value("node", "r1")
+                .with_value("vrf", "default")
+                .with_value("metric", 20_u32)
+                .with_value("tag", AnswerValue::Null),
+            AnswerRow::new()
+                .with_value("node", "r1")
+                .with_value("vrf", "default")
+                .with_value("metric", 30_u32)
+                .with_value("tag", AnswerValue::Null),
+            AnswerRow::new()
+                .with_value("node", "r2")
+                .with_value("vrf", "default")
+                .with_value("metric", 10_u32)
+                .with_value("tag", AnswerValue::Null),
+            AnswerRow::new()
+                .with_value("node", "r3")
+                .with_value("vrf", "default")
+                .with_value("metric", 20_u32)
+                .with_value("tag", AnswerValue::Null),
+            AnswerRow::new()
+                .with_value("node", "r3")
+                .with_value("vrf", "default")
+                .with_value("metric", 30_u32)
+                .with_value("tag", AnswerValue::Null),
+        ];
+        let row_table = AnswerTable::new("routes", cols.clone()).with_rows(expected_rows);
+
+        assert_eq!(col_table.len(), row_table.len());
+        assert_eq!(col_table, row_table);
+        assert_eq!(row_table, col_table);
+        for i in 0..row_table.len() {
+            assert_eq!(col_table.row_at(i), row_table.row_at(i));
+        }
+        assert!(col_table.row_at(row_table.len()).is_none());
+        assert_eq!(col_table.iter().len(), row_table.len());
+        assert!(col_table.iter().eq(row_table.iter()));
+        assert_eq!(
+            col_table.to_json_value().expect("col json"),
+            row_table.to_json_value().expect("row json")
+        );
+        assert!(!col_table.is_materialized());
+        assert_eq!(col_table.rows(), row_table.rows());
+        assert!(col_table.is_materialized());
+
+        // Sorting an unsorted RLE + Constant columnar table permutes RLE cleanly.
+        let unsorted = ColumnarTable::new(
+            Arc::clone(&schema),
+            4,
+            Box::new([
+                ColumnarColumn::from_u32(
+                    vec![AnswerValue::from(20_u32), AnswerValue::from(10_u32)],
+                    vec![0, 1, 0, 1],
+                ),
+                ColumnarColumn::rle(
+                    vec![2, 4],
+                    vec![AnswerValue::from("r2"), AnswerValue::from("r1")],
+                ),
+                ColumnarColumn::constant(AnswerValue::Null, 4),
+                ColumnarColumn::constant(AnswerValue::from("default"), 4),
+            ]),
+        );
+        let mut sorted_col = AnswerTable::from_columnar("routes", cols, unsorted);
+        sorted_col.sort_rows();
+        assert!(!sorted_col.is_materialized());
+        let nodes: Vec<Option<&str>> = sorted_col
+            .rows()
+            .iter()
+            .map(|r| r.get("node").and_then(AnswerValue::as_str))
+            .collect();
+        let metrics: Vec<Option<u64>> = sorted_col
+            .rows()
+            .iter()
+            .map(|r| r.get("metric").and_then(AnswerValue::as_u64))
+            .collect();
+        assert_eq!(nodes, vec![Some("r1"), Some("r1"), Some("r2"), Some("r2")]);
+        assert_eq!(metrics, vec![Some(10), Some(20), Some(10), Some(20)]);
+    }
+
+    #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+    fn segmented_columnar_table_matches_row_table_across_all_operations() {
+        let schema = RowSchema::from_sorted_static(&["metric", "node", "vrf"]);
+        let cols = vec![
+            AnswerColumn::new("node", AnswerColumnType::String),
+            AnswerColumn::new("vrf", AnswerColumnType::String),
+            AnswerColumn::new("metric", AnswerColumnType::Integer),
+        ];
+
+        let empty_chunk = ColumnarTable::new(
+            Arc::clone(&schema),
+            0,
+            Box::new([
+                ColumnarColumn::constant(AnswerValue::Null, 0),
+                ColumnarColumn::rle(Vec::new(), Vec::new()),
+                ColumnarColumn::constant(AnswerValue::Null, 0),
+            ]),
+        );
+        let chunk_a = ColumnarTable::new(
+            Arc::clone(&schema),
+            3,
+            Box::new([
+                ColumnarColumn::from_u32(
+                    vec![AnswerValue::from(5_u32), AnswerValue::from(10_u32)],
+                    vec![0, 1, 0],
+                ),
+                ColumnarColumn::rle(
+                    vec![2, 3],
+                    vec![AnswerValue::from("r1"), AnswerValue::from("r2")],
+                ),
+                ColumnarColumn::constant(AnswerValue::from("default"), 3),
+            ]),
+        );
+        let chunk_b = ColumnarTable::new(
+            Arc::clone(&schema),
+            2,
+            Box::new([
+                ColumnarColumn::from_u32(
+                    vec![AnswerValue::from(1_u32), AnswerValue::from(2_u32)],
+                    vec![0, 1],
+                ),
+                ColumnarColumn::constant(AnswerValue::from("r3"), 2),
+                ColumnarColumn::constant(AnswerValue::from("default"), 2),
+            ]),
+        );
+
+        // Empty chunks list -> empty table.
+        let empty_tbl = AnswerTable::from_columnar_chunks(
+            "routes",
+            cols.clone(),
+            vec![Arc::clone(&empty_chunk)],
+        );
+        assert!(empty_tbl.is_empty());
+        assert_eq!(empty_tbl.len(), 0);
+
+        // Single non-empty chunk -> collapses to single Columnar.
+        let single_tbl = AnswerTable::from_columnar_chunks(
+            "routes",
+            cols.clone(),
+            vec![Arc::clone(&empty_chunk), Arc::clone(&chunk_b)],
+        );
+        assert_eq!(single_tbl.len(), 2);
+        assert!(!single_tbl.is_materialized());
+
+        // Multi-chunk segmented table (with an empty chunk filtered out).
+        let mut seg_tbl = AnswerTable::from_columnar_chunks(
+            "routes",
+            cols.clone(),
+            vec![Arc::clone(&chunk_a), empty_chunk, Arc::clone(&chunk_b)],
+        );
+        let row_tbl = AnswerTable::new("routes", cols.clone()).with_rows(vec![
+            AnswerRow::new()
+                .with_value("node", "r1")
+                .with_value("vrf", "default")
+                .with_value("metric", 5_u32),
+            AnswerRow::new()
+                .with_value("node", "r1")
+                .with_value("vrf", "default")
+                .with_value("metric", 10_u32),
+            AnswerRow::new()
+                .with_value("node", "r2")
+                .with_value("vrf", "default")
+                .with_value("metric", 5_u32),
+            AnswerRow::new()
+                .with_value("node", "r3")
+                .with_value("vrf", "default")
+                .with_value("metric", 1_u32),
+            AnswerRow::new()
+                .with_value("node", "r3")
+                .with_value("vrf", "default")
+                .with_value("metric", 2_u32),
+        ]);
+
+        assert_eq!(seg_tbl.len(), 5);
+        assert!(!seg_tbl.is_empty());
+        assert!(!seg_tbl.is_materialized());
+        assert_eq!(seg_tbl, row_tbl);
+        assert_eq!(row_tbl, seg_tbl);
+        assert_eq!(seg_tbl, seg_tbl.clone());
+        for i in 0..5 {
+            assert_eq!(seg_tbl.row_at(i), row_tbl.row_at(i));
+        }
+        assert!(seg_tbl.row_at(5).is_none());
+        assert_eq!(seg_tbl.iter().len(), 5);
+        assert!(seg_tbl.iter().eq(row_tbl.iter()));
+        assert_eq!(
+            seg_tbl.to_json_value().expect("seg json"),
+            row_tbl.to_json_value().expect("row json")
+        );
+        let parsed: AnswerTable =
+            serde_json::from_str(&seg_tbl.to_json().expect("seg json str")).expect("deser");
+        assert_eq!(parsed, seg_tbl);
+
+        // Already-sorted `sort_rows` stays unmaterialized.
+        seg_tbl.sort_rows();
+        assert!(!seg_tbl.is_materialized());
+
+        // Truncating across chunk boundary stays unmaterialized and matches row table.
+        let mut trunc = seg_tbl.clone();
+        trunc.truncate_rows(4);
+        assert_eq!(trunc.len(), 4);
+        assert!(!trunc.is_materialized());
+        assert_eq!(trunc.iter().len(), 4);
+        let mut expected_trunc = row_tbl.clone();
+        expected_trunc.truncate_rows(4);
+        assert_eq!(trunc, expected_trunc);
+        assert_eq!(
+            trunc.to_json_value().expect("trunc json"),
+            expected_trunc.to_json_value().expect("exp trunc json")
+        );
+
+        trunc.truncate_rows(0);
+        assert!(trunc.is_empty());
+        assert!(trunc.row_at(0).is_none());
+
+        // Out-of-order segmented table sorts correctly when `sort_rows` is called.
+        let mut unsorted_seg = AnswerTable::from_columnar_chunks(
+            "routes",
+            cols,
+            vec![Arc::clone(&chunk_b), Arc::clone(&chunk_a)],
+        );
+        unsorted_seg.sort_rows();
+        assert_eq!(unsorted_seg, row_tbl);
+
+        // `push_row` appends without losing existing segmented rows.
+        let mut pushed = seg_tbl.clone();
+        pushed.push_row(
+            AnswerRow::new()
+                .with_value("node", "r4")
+                .with_value("vrf", "default")
+                .with_value("metric", 99_u32),
+        );
+        assert_eq!(pushed.len(), 6);
+        assert_eq!(
+            pushed.row_at(5).and_then(|r| r.get("node").cloned()),
+            Some(AnswerValue::from("r4"))
+        );
+
+        // Calling `.rows()` lazily materializes and matches bit-for-bit.
+        assert_eq!(seg_tbl.rows(), row_tbl.rows());
+        assert!(seg_tbl.is_materialized());
     }
 }

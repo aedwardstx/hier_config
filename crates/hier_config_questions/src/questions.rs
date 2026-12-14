@@ -1720,7 +1720,7 @@ impl RoutesQuestion {
             || est_total_routes < 2_048
             || self.limit.is_some()
         {
-            let chunk = build_routes_columnar_chunk(
+            let table = build_routes_columnar_chunk(
                 &devices,
                 arena,
                 &self.vrfs,
@@ -1728,8 +1728,8 @@ impl RoutesQuestion {
                 target_prefix_id,
                 &self.protocols,
                 self.limit,
+                schema,
             );
-            let table = chunk.into_columnar_table(schema);
             return AnswerTable::from_columnar("routes", columns, table);
         }
 
@@ -1758,13 +1758,14 @@ impl RoutesQuestion {
             start = end;
         }
 
-        let chunk_results: Vec<RouteColumnarChunk> = std::thread::scope(|s| {
+        let chunk_tables: Vec<Arc<ColumnarTable>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(chunks.len());
             for chunk in chunks {
                 let vrfs = &self.vrfs;
                 let prefix = self.prefix;
                 let protocols = &self.protocols;
                 let arena_ref: &RouteArena = arena;
+                let schema_ref = Arc::clone(&schema);
                 handles.push(s.spawn(move || {
                     build_routes_columnar_chunk(
                         chunk,
@@ -1774,6 +1775,7 @@ impl RoutesQuestion {
                         target_prefix_id,
                         protocols,
                         None,
+                        schema_ref,
                     )
                 }));
             }
@@ -1783,8 +1785,7 @@ impl RoutesQuestion {
                 .collect()
         });
 
-        let table = merge_route_columnar_chunks(schema, chunk_results);
-        AnswerTable::from_columnar("routes", columns, table)
+        AnswerTable::from_columnar_chunks("routes", columns, chunk_tables)
     }
 }
 
@@ -1849,70 +1850,87 @@ const fn route_protocol_index(protocol: RouteProtocol) -> usize {
 
 type PackedDeviceRibEntry<'a> = (&'a str, &'a BTreeMap<String, PackedVrfRib>, usize);
 
-const ROUTE_COL_COUNT: usize = 11;
+const ROUTE_ADAPTIVE_COL_COUNT: usize = 9;
 
-struct RouteColumnarChunk {
-    row_count: usize,
-    pools: [Vec<AnswerValue>; ROUTE_COL_COUNT],
-    indices: [ColumnIndices; ROUTE_COL_COUNT],
+/// Streaming column index builder that stays zero-allocation (`Constant`) as long
+/// as every pushed row shares the same pool index, and lazily materializes a
+/// dense [`ColumnIndices`] buffer only if a second distinct value appears.
+enum AdaptiveIndices {
+    Empty,
+    Constant { val_id: u32, len: usize },
+    Dense(ColumnIndices),
 }
 
-impl RouteColumnarChunk {
-    fn into_columnar_table(self, schema: Arc<RowSchema>) -> Arc<ColumnarTable> {
-        let cols: Vec<ColumnarColumn> = self
-            .pools
-            .into_iter()
-            .zip(self.indices)
-            .map(|(pool, indices)| ColumnarColumn::new(pool, indices))
-            .collect();
-        ColumnarTable::new(schema, self.row_count, cols.into_boxed_slice())
-    }
-}
-
-fn merge_route_columnar_chunks(
-    schema: Arc<RowSchema>,
-    mut chunks: Vec<RouteColumnarChunk>,
-) -> Arc<ColumnarTable> {
-    let total_rows: usize = chunks.iter().map(|c| c.row_count).sum();
-    let mut merged_cols: Vec<ColumnarColumn> = Vec::with_capacity(ROUTE_COL_COUNT);
-
-    for col_idx in 0..ROUTE_COL_COUNT {
-        let mut merged_pool: Vec<AnswerValue> = Vec::new();
-        let mut dedup: HashMap<AnswerValue, u32, FastBuildHasher> =
-            HashMap::with_hasher(FastBuildHasher);
-        let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(chunks.len());
-
-        for chunk in &mut chunks {
-            let local_pool = std::mem::take(&mut chunk.pools[col_idx]);
-            let mut remap = Vec::with_capacity(local_pool.len());
-            for val in local_pool {
-                let global_id = if let Some(&existing) = dedup.get(&val) {
-                    existing
+impl AdaptiveIndices {
+    #[inline]
+    fn push(&mut self, idx: u32, est_rows: usize) {
+        match self {
+            Self::Dense(indices) => indices.push(idx),
+            Self::Constant { val_id, len } => {
+                if *val_id == idx {
+                    *len += 1;
                 } else {
-                    let id = u32::try_from(merged_pool.len()).unwrap_or(u32::MAX);
-                    dedup.insert(val.clone(), id);
-                    merged_pool.push(val);
-                    id
+                    self.materialize_and_push(idx, est_rows);
+                }
+            }
+            Self::Empty => {
+                *self = Self::Constant {
+                    val_id: idx,
+                    len: 1,
                 };
-                remap.push(global_id);
-            }
-            remaps.push(remap);
-        }
-
-        let mut merged_indices =
-            ColumnIndices::with_capacity_for_pool(total_rows, merged_pool.len());
-        for (chunk, remap) in chunks.iter_mut().zip(&remaps) {
-            let local_indices =
-                std::mem::replace(&mut chunk.indices[col_idx], ColumnIndices::U8(Vec::new()));
-            for r in 0..local_indices.len() {
-                merged_indices.push(remap[local_indices.get(r)]);
             }
         }
-
-        merged_cols.push(ColumnarColumn::new(merged_pool, merged_indices));
     }
 
-    ColumnarTable::new(schema, total_rows, merged_cols.into_boxed_slice())
+    #[cold]
+    #[inline(never)]
+    fn materialize_and_push(&mut self, idx: u32, est_rows: usize) {
+        let Self::Constant { val_id, len } = *self else {
+            unreachable!();
+        };
+        let cap = est_rows.max(len + 1);
+        let indices = if let (Ok(old_v), Ok(new_v)) = (u8::try_from(val_id), u8::try_from(idx)) {
+            let mut vec = Vec::with_capacity(cap);
+            vec.resize(len, old_v);
+            vec.push(new_v);
+            ColumnIndices::U8(vec)
+        } else if let (Ok(old_v), Ok(new_v)) = (u16::try_from(val_id), u16::try_from(idx)) {
+            let mut vec = Vec::with_capacity(cap);
+            vec.resize(len, old_v);
+            vec.push(new_v);
+            ColumnIndices::U16(vec)
+        } else {
+            let mut vec = Vec::with_capacity(cap);
+            vec.resize(len, val_id);
+            vec.push(idx);
+            ColumnIndices::U32(vec)
+        };
+        *self = Self::Dense(indices);
+    }
+
+    fn into_column(self, mut pool: Vec<AnswerValue>) -> ColumnarColumn {
+        match self {
+            Self::Empty => ColumnarColumn::constant(AnswerValue::Null, 0),
+            Self::Constant { val_id, len } => {
+                ColumnarColumn::constant(pool.swap_remove(val_id as usize), len)
+            }
+            Self::Dense(indices) => ColumnarColumn::new(pool, indices),
+        }
+    }
+}
+
+fn rle_or_constant_column(
+    ends: Vec<usize>,
+    mut values: Vec<AnswerValue>,
+    row_count: usize,
+) -> ColumnarColumn {
+    if values.is_empty() {
+        ColumnarColumn::constant(AnswerValue::Null, 0)
+    } else if values.len() == 1 {
+        ColumnarColumn::constant(values.swap_remove(0), row_count)
+    } else {
+        ColumnarColumn::rle(ends, values)
+    }
 }
 
 #[inline]
@@ -1944,7 +1962,11 @@ fn intern_ip_col(
     })
 }
 
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
 fn build_routes_columnar_chunk(
     chunk: &[PackedDeviceRibEntry<'_>],
     arena: &RouteArena,
@@ -1953,13 +1975,14 @@ fn build_routes_columnar_chunk(
     target_prefix_id: Option<PrefixId>,
     protocols: &[RouteProtocol],
     limit: Option<usize>,
-) -> RouteColumnarChunk {
-    // Declared column order after (node, vrf), which are already sorted by `dataplane.packed_ribs()`.
-    // Schema column indices:
+    schema: Arc<RowSchema>,
+) -> Arc<ColumnarTable> {
+    // Declared column order after (node, vrf), which are already sorted by `dataplane.packed_ribs()`
+    // and encoded separately as RLE/Constant columns.
+    // Adaptive column slots:
     // 0: admin_distance, 1: metric, 2: network, 3: next_hop_interface,
-    // 4: next_hop_ip, 5: next_hop_type, 6: next_vrf, 7: node,
-    // 8: protocol, 9: tag, 10: vrf
-    const ROUTES_SORT_INDICES: [usize; 9] = [2, 8, 0, 1, 5, 4, 3, 6, 9];
+    // 4: next_hop_ip, 5: next_hop_type, 6: next_vrf, 7: protocol, 8: tag
+    const ROUTES_SORT_INDICES: [usize; 9] = [2, 7, 0, 1, 5, 4, 3, 6, 8];
     const NULL_ID: u32 = 0;
     const NH_CONNECTED_ID: u32 = 0;
     const NH_IP_ID: u32 = 1;
@@ -1973,7 +1996,7 @@ fn build_routes_columnar_chunk(
         None => chunk.iter().map(|&(_, _, c)| c).sum(),
     };
 
-    let mut pools: [Vec<AnswerValue>; ROUTE_COL_COUNT] = [
+    let mut pools: [Vec<AnswerValue>; ROUTE_ADAPTIVE_COL_COUNT] = [
         Vec::with_capacity(16),    // 0: admin_distance
         Vec::with_capacity(32),    // 1: metric
         Vec::with_capacity(1_024), // 2: network
@@ -1988,26 +2011,27 @@ fn build_routes_columnar_chunk(
             AnswerValue::String("discard".to_owned()),
             AnswerValue::String("next_vrf".to_owned()),
         ],
-        vec![AnswerValue::Null],         // 6: next_vrf
-        Vec::with_capacity(chunk.len()), // 7: node
-        Vec::with_capacity(14),          // 8: protocol
-        vec![AnswerValue::Null],         // 9: tag
-        Vec::with_capacity(16),          // 10: vrf
+        vec![AnswerValue::Null], // 6: next_vrf
+        Vec::with_capacity(14),  // 7: protocol
+        vec![AnswerValue::Null], // 8: tag
     ];
 
-    let mut indices: [ColumnIndices; ROUTE_COL_COUNT] = [
-        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 0: admin_distance
-        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 1: metric
-        ColumnIndices::U16(Vec::with_capacity(est_rows)), // 2: network
-        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 3: next_hop_interface
-        ColumnIndices::U16(Vec::with_capacity(est_rows)), // 4: next_hop_ip
-        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 5: next_hop_type
-        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 6: next_vrf
-        ColumnIndices::with_capacity_for_pool(est_rows, chunk.len().max(1)), // 7: node
-        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 8: protocol
-        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 9: tag
-        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 10: vrf
+    let mut adaptive: [AdaptiveIndices; ROUTE_ADAPTIVE_COL_COUNT] = [
+        AdaptiveIndices::Empty, // 0: admin_distance
+        AdaptiveIndices::Empty, // 1: metric
+        AdaptiveIndices::Empty, // 2: network
+        AdaptiveIndices::Empty, // 3: next_hop_interface
+        AdaptiveIndices::Empty, // 4: next_hop_ip
+        AdaptiveIndices::Empty, // 5: next_hop_type
+        AdaptiveIndices::Empty, // 6: next_vrf
+        AdaptiveIndices::Empty, // 7: protocol
+        AdaptiveIndices::Empty, // 8: tag
     ];
+
+    let mut node_rle_ends: Vec<usize> = Vec::with_capacity(chunk.len());
+    let mut node_rle_values: Vec<AnswerValue> = Vec::with_capacity(chunk.len());
+    let mut vrf_rle_ends: Vec<usize> = Vec::with_capacity(16);
+    let mut vrf_rle_values: Vec<AnswerValue> = Vec::with_capacity(16);
 
     let mut protocol_ids = [u32::MAX; 14];
     let mut admin_dist_ids = [u32::MAX; 256];
@@ -2019,19 +2043,17 @@ fn build_routes_columnar_chunk(
         HashMap::with_capacity_and_hasher(64, FastBuildHasher);
     let mut next_vrf_ids: HashMap<String, u32, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(16, FastBuildHasher);
-    let mut vrf_ids: HashMap<&str, u32, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(16, FastBuildHasher);
     let mut metric_ids: HashMap<u32, u32, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(32, FastBuildHasher);
     let mut tag_ids: HashMap<u32, u32, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(16, FastBuildHasher);
 
-    let mut batch: Vec<[u32; ROUTE_COL_COUNT]> = Vec::with_capacity(1_024);
+    let mut batch: Vec<[u32; ROUTE_ADAPTIVE_COL_COUNT]> = Vec::with_capacity(1_024);
     let mut row_count = 0usize;
 
     'devices: for &(node_name, vrf_ribs, _) in chunk {
-        let node_id = u32::try_from(pools[7].len()).unwrap_or(u32::MAX);
-        pools[7].push(AnswerValue::String(node_name.to_owned()));
+        let node_start_row = row_count;
+        let mut hit_limit = false;
 
         for (vrf_name, packed_rib) in vrf_ribs {
             if !matches_filter_list(vrfs, vrf_name) {
@@ -2042,11 +2064,6 @@ fn build_routes_columnar_chunk(
             {
                 continue;
             }
-            let vrf_id = *vrf_ids.entry(vrf_name.as_str()).or_insert_with(|| {
-                let id = u32::try_from(pools[10].len()).unwrap_or(u32::MAX);
-                pools[10].push(AnswerValue::String(vrf_name.clone()));
-                id
-            });
 
             // Stream one VRF at a time from packed storage and drop the temporary
             // `VrfRib` at the end of this iteration so `dp.has_unpacked_ribs()` stays `false`.
@@ -2112,8 +2129,8 @@ fn build_routes_columnar_chunk(
 
                 let proto_slot = &mut protocol_ids[route_protocol_index(route.protocol)];
                 let proto_id = if *proto_slot == u32::MAX {
-                    let id = u32::try_from(pools[8].len()).unwrap_or(u32::MAX);
-                    pools[8].push(AnswerValue::String(
+                    let id = u32::try_from(pools[7].len()).unwrap_or(u32::MAX);
+                    pools[7].push(AnswerValue::String(
                         route_protocol_name(route.protocol).to_owned(),
                     ));
                     *proto_slot = id;
@@ -2125,8 +2142,8 @@ fn build_routes_columnar_chunk(
                 let tag_id = match route.tag {
                     None => NULL_ID,
                     Some(t) => *tag_ids.entry(t).or_insert_with(|| {
-                        let id = u32::try_from(pools[9].len()).unwrap_or(u32::MAX);
-                        pools[9].push(AnswerValue::from(t));
+                        let id = u32::try_from(pools[8].len()).unwrap_or(u32::MAX);
+                        pools[8].push(AnswerValue::from(t));
                         id
                     }),
                 };
@@ -2139,10 +2156,8 @@ fn build_routes_columnar_chunk(
                     nh_ip_id,
                     nh_type_id,
                     next_vrf_id,
-                    node_id,
                     proto_id,
                     tag_id,
-                    vrf_id,
                 ]);
             }
 
@@ -2164,23 +2179,55 @@ fn build_routes_columnar_chunk(
                 Some(cap) => batch.len().min(cap.saturating_sub(row_count)),
                 None => batch.len(),
             };
-            for row in &batch[..take_count] {
-                for (col_idx, &val_id) in row.iter().enumerate() {
-                    indices[col_idx].push(val_id);
+            if take_count > 0 {
+                for row in &batch[..take_count] {
+                    for (col_idx, &val_id) in row.iter().enumerate() {
+                        adaptive[col_idx].push(val_id, est_rows);
+                    }
+                }
+                row_count += take_count;
+                if vrf_rle_values.last().and_then(AnswerValue::as_str) == Some(vrf_name.as_str()) {
+                    if let Some(last_end) = vrf_rle_ends.last_mut() {
+                        *last_end = row_count;
+                    }
+                } else {
+                    vrf_rle_ends.push(row_count);
+                    vrf_rle_values.push(AnswerValue::String(vrf_name.clone()));
                 }
             }
-            row_count += take_count;
             if limit.is_some_and(|cap| row_count >= cap) {
-                break 'devices;
+                hit_limit = true;
+                break;
             }
+        }
+
+        if row_count > node_start_row {
+            node_rle_ends.push(row_count);
+            node_rle_values.push(AnswerValue::String(node_name.to_owned()));
+        }
+        if hit_limit {
+            break 'devices;
         }
     }
 
-    RouteColumnarChunk {
-        row_count,
-        pools,
-        indices,
-    }
+    let [p0, p1, p2, p3, p4, p5, p6, p7, p8] = pools;
+    let [a0, a1, a2, a3, a4, a5, a6, a7, a8] = adaptive;
+
+    let cols: Box<[ColumnarColumn]> = Box::new([
+        a0.into_column(p0), // 0: admin_distance
+        a1.into_column(p1), // 1: metric
+        a2.into_column(p2), // 2: network
+        a3.into_column(p3), // 3: next_hop_interface
+        a4.into_column(p4), // 4: next_hop_ip
+        a5.into_column(p5), // 5: next_hop_type
+        a6.into_column(p6), // 6: next_vrf
+        rle_or_constant_column(node_rle_ends, node_rle_values, row_count), // 7: node
+        a7.into_column(p7), // 8: protocol
+        a8.into_column(p8), // 9: tag
+        rle_or_constant_column(vrf_rle_ends, vrf_rle_values, row_count), // 10: vrf
+    ]);
+
+    ColumnarTable::new(schema, row_count, cols)
 }
 
 #[inline]
@@ -2973,6 +3020,155 @@ mod tests {
         assert_eq!(
             format_start_location(&StartLocation::interface("r1", "Gi0/0")),
             "r1[Gi0/0]"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::cognitive_complexity)]
+    fn adaptive_indices_and_rle_helper_cover_constant_and_widening_transitions() {
+        // Constant path never allocates a dense vector.
+        let mut const_col = AdaptiveIndices::Empty;
+        for _ in 0..5 {
+            const_col.push(0, 5);
+        }
+        let col = const_col.into_column(vec![AnswerValue::from("default")]);
+        assert_eq!(col.len(), 5);
+        for i in 0..5 {
+            assert_eq!(col.value_at(i), &AnswerValue::from("default"));
+        }
+
+        // Empty path.
+        let empty = AdaptiveIndices::Empty.into_column(Vec::new());
+        assert_eq!(empty.len(), 0);
+
+        // Diverging path: U8, U16, and U32 materialization.
+        let mut u8_col = AdaptiveIndices::Empty;
+        u8_col.push(0, 4);
+        u8_col.push(0, 4);
+        u8_col.push(1, 4);
+        let col_u8 = u8_col.into_column(vec![AnswerValue::from(10_u32), AnswerValue::from(20_u32)]);
+        assert_eq!(col_u8.len(), 3);
+        assert_eq!(col_u8.value_at(0), &AnswerValue::from(10_u32));
+        assert_eq!(col_u8.value_at(1), &AnswerValue::from(10_u32));
+        assert_eq!(col_u8.value_at(2), &AnswerValue::from(20_u32));
+
+        let mut u16_col = AdaptiveIndices::Empty;
+        u16_col.push(0, 2);
+        u16_col.push(300, 2);
+        let pool_u16: Vec<AnswerValue> = (0..301_u32).map(AnswerValue::from).collect();
+        let col_u16 = u16_col.into_column(pool_u16);
+        assert_eq!(col_u16.value_at(0), &AnswerValue::from(0_u32));
+        assert_eq!(col_u16.value_at(1), &AnswerValue::from(300_u32));
+
+        // rle_or_constant_column helper.
+        assert_eq!(rle_or_constant_column(Vec::new(), Vec::new(), 0).len(), 0);
+        let single = rle_or_constant_column(vec![3], vec![AnswerValue::from("r1")], 3);
+        assert_eq!(single.value_at(2), &AnswerValue::from("r1"));
+        let multi = rle_or_constant_column(
+            vec![2, 5],
+            vec![AnswerValue::from("r1"), AnswerValue::from("r2")],
+            5,
+        );
+        assert_eq!(multi.value_at(1), &AnswerValue::from("r1"));
+        assert_eq!(multi.value_at(2), &AnswerValue::from("r2"));
+        assert_eq!(multi.value_at(4), &AnswerValue::from("r2"));
+    }
+
+    #[test]
+    #[allow(clippy::cognitive_complexity)]
+    fn routes_question_segmented_rle_matches_row_table_bit_for_bit() {
+        use hier_config_ir::{
+            Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, StaticRoute,
+            StaticRouteNextHop,
+        };
+
+        // 4 devices × 600 static routes = 2,400+ routes (> 2,048 parallel segmented threshold).
+        let mut snapshot = NetworkSnapshot::new();
+        for dev_idx in 0u8..4 {
+            let mut cfg = NeutralConfig::new();
+            let mut iface = NeutralInterface::new("Eth0");
+            iface.ipv4_addresses.push(
+                format!("10.0.{dev_idx}.1/24")
+                    .parse::<Ipv4Prefix>()
+                    .expect("iface prefix"),
+            );
+            cfg.interfaces.insert("Eth0".to_owned(), iface);
+            for r in 0u16..600 {
+                let b2 = u8::try_from(r / 256).expect("octet");
+                let b3 = u8::try_from(r % 256).expect("octet");
+                let pfx: IrIpPrefix = format!("192.168.{b2}.{b3}/32")
+                    .parse()
+                    .expect("static prefix");
+                cfg.static_routes.push(StaticRoute {
+                    vrf: DEFAULT_VRF.to_owned(),
+                    prefix: pfx,
+                    next_hop: StaticRouteNextHop::Ip {
+                        address: IpAddr::V4(Ipv4Addr::new(10, 0, dev_idx, 254)),
+                    },
+                    admin_distance: None,
+                    tag: None,
+                    track_id: None,
+                });
+            }
+            snapshot =
+                snapshot.with_device(format!("r{dev_idx}"), NeutralDeviceConfig::from_model(cfg));
+        }
+
+        let dp = Dataplane::from_snapshot(&snapshot);
+        let seg_table = RoutesQuestion::new().execute(&dp);
+        assert!(seg_table.len() >= 2_400);
+        assert!(!seg_table.is_materialized());
+
+        // Build reference row-based AnswerTable directly from packed_ribs.
+        let arena = dp.route_arena();
+        let mut expected_rows = Vec::with_capacity(seg_table.len());
+        for (node_name, vrf_ribs) in dp.packed_ribs() {
+            for (vrf_name, packed_rib) in vrf_ribs {
+                let rib = packed_rib.to_vrf_rib(arena);
+                for route in rib.routes().values().flat_map(|v| v.iter()) {
+                    let (nh_type, nh_ip, nh_iface, next_vrf) = unpack_next_hop(&route.next_hop);
+                    expected_rows.push(
+                        AnswerRow::new()
+                            .with_value("node", node_name.clone())
+                            .with_value("vrf", vrf_name.clone())
+                            .with_value("network", format_ip_prefix_fast(route.prefix))
+                            .with_value("protocol", route_protocol_name(route.protocol))
+                            .with_value("admin_distance", route.admin_distance)
+                            .with_value("metric", route.metric)
+                            .with_value("next_hop_type", nh_type)
+                            .with_value("next_hop_ip", nh_ip)
+                            .with_value("next_hop_interface", nh_iface)
+                            .with_value("next_vrf", next_vrf)
+                            .with_value("tag", route.tag),
+                    );
+                }
+            }
+        }
+        let row_table =
+            AnswerTable::new("routes", seg_table.columns().to_vec()).with_rows(expected_rows);
+
+        assert_eq!(seg_table.len(), row_table.len());
+        assert_eq!(seg_table, row_table);
+        assert_eq!(seg_table.row_at(0), row_table.row_at(0));
+        assert_eq!(
+            seg_table.row_at(seg_table.len() / 2),
+            row_table.row_at(row_table.len() / 2)
+        );
+        assert_eq!(
+            seg_table.row_at(seg_table.len() - 1),
+            row_table.row_at(row_table.len() - 1)
+        );
+        assert!(seg_table.iter().eq(row_table.iter()));
+        assert!(!seg_table.is_materialized());
+
+        // Also check `with_limit` across device boundary.
+        let limited = RoutesQuestion::new().with_limit(700).execute(&dp);
+        let mut expected_limited = row_table;
+        expected_limited.truncate_rows(700);
+        assert_eq!(limited, expected_limited);
+        assert_eq!(
+            limited.to_json_value().expect("limited json"),
+            expected_limited.to_json_value().expect("exp limited json")
         );
     }
 }
