@@ -1922,7 +1922,7 @@ fn emit_interfaces(
 
 fn emit_firewall_object_groups(
     tree: &mut Tree,
-    groups: &BTreeMap<String, std::sync::Arc<NetworkObjectGroup>>,
+    groups: &hier_config_ir::CatalogMap<NetworkObjectGroup>,
 ) -> Result<(), RenderError> {
     let addr_groups: Vec<&NetworkObjectGroup> = groups
         .values()

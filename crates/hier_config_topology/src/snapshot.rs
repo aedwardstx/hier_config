@@ -937,14 +937,25 @@ fn merge_map<V>(target: &mut BTreeMap<String, V>, source: BTreeMap<String, V>) {
     }
 }
 
+fn merge_catalog_map<V>(
+    target: &mut hier_config_ir::CatalogMap<V>,
+    source: hier_config_ir::CatalogMap<V>,
+) {
+    for (k, v) in source {
+        if !target.contains_key(k.as_ref()) {
+            target.insert(k, v);
+        }
+    }
+}
+
 fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
     merge_map(&mut target.ipv4_acls, promoted.ipv4_acls);
     merge_map(&mut target.ipv6_acls, promoted.ipv6_acls);
-    merge_map(
+    merge_catalog_map(
         &mut target.network_object_groups,
         promoted.network_object_groups,
     );
-    merge_map(
+    merge_catalog_map(
         &mut target.service_object_groups,
         promoted.service_object_groups,
     );

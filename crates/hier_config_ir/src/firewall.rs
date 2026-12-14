@@ -1,6 +1,7 @@
 //! Vendor-neutral Security Zone, Zone Policy Rule, and Stateful Firewall Session
 //! configuration primitives.
 
+use crate::catalog::SharedStrSet;
 use crate::primitives::{IpPrefix, IpProtocol, PortRange};
 use crate::schema::AclAction;
 use serde::{Deserialize, Serialize};
@@ -62,11 +63,11 @@ pub struct ZonePolicyRule {
     /// Policy rule identifier or name.
     pub name: String,
     /// Source security zones matched by this rule (empty or `"any"` matches any source zone).
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub src_zones: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
+    pub src_zones: SharedStrSet,
     /// Destination security zones matched by this rule (empty or `"any"` matches any destination zone).
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub dst_zones: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
+    pub dst_zones: SharedStrSet,
     /// Source IP prefixes matched by this rule (empty matches any source IP).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub src_prefixes: Vec<IpPrefix>,
@@ -80,14 +81,14 @@ pub struct ZonePolicyRule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dst_ports: Vec<PortRange>,
     /// Named vendor service/application selectors (e.g. `HTTPS`, `junos-ssh`, `ALL`).
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub applications: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
+    pub applications: SharedStrSet,
     /// Optional source network object-group names referenced by this rule.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub src_object_groups: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
+    pub src_object_groups: SharedStrSet,
     /// Optional destination network object-group names referenced by this rule.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub dst_object_groups: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
+    pub dst_object_groups: SharedStrSet,
     /// Permit or deny decision when this rule matches.
     pub action: AclAction,
     /// Administrative status (`true` = enabled, `false` = disabled e.g. `set status disable`).
@@ -106,15 +107,15 @@ impl ZonePolicyRule {
     pub fn new(name: impl Into<String>, action: AclAction) -> Self {
         Self {
             name: name.into(),
-            src_zones: BTreeSet::new(),
-            dst_zones: BTreeSet::new(),
+            src_zones: SharedStrSet::new(),
+            dst_zones: SharedStrSet::new(),
             src_prefixes: Vec::new(),
             dst_prefixes: Vec::new(),
             ip_protocols: Vec::new(),
             dst_ports: Vec::new(),
-            applications: BTreeSet::new(),
-            src_object_groups: BTreeSet::new(),
-            dst_object_groups: BTreeSet::new(),
+            applications: SharedStrSet::new(),
+            src_object_groups: SharedStrSet::new(),
+            dst_object_groups: SharedStrSet::new(),
             action,
             enabled: true,
             stateful: true,

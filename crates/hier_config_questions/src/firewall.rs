@@ -103,16 +103,10 @@ impl ZonePoliciesQuestion {
                     continue;
                 }
 
-                let src_zones: Vec<AnswerValue> = rule
-                    .src_zones
-                    .iter()
-                    .map(|z| AnswerValue::from(z.clone()))
-                    .collect();
-                let dst_zones: Vec<AnswerValue> = rule
-                    .dst_zones
-                    .iter()
-                    .map(|z| AnswerValue::from(z.clone()))
-                    .collect();
+                let src_zones: Vec<AnswerValue> =
+                    rule.src_zones.iter().map(AnswerValue::from).collect();
+                let dst_zones: Vec<AnswerValue> =
+                    rule.dst_zones.iter().map(AnswerValue::from).collect();
                 let src_prefixes: Vec<AnswerValue> = rule
                     .src_prefixes
                     .iter()
@@ -123,11 +117,8 @@ impl ZonePoliciesQuestion {
                     .iter()
                     .map(|p| AnswerValue::from(p.to_string()))
                     .collect();
-                let applications: Vec<AnswerValue> = rule
-                    .applications
-                    .iter()
-                    .map(|a| AnswerValue::from(a.clone()))
-                    .collect();
+                let applications: Vec<AnswerValue> =
+                    rule.applications.iter().map(AnswerValue::from).collect();
 
                 rows.push(
                     AnswerRow::new()
