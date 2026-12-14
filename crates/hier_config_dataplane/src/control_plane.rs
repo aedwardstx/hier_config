@@ -1812,9 +1812,15 @@ fn evaluate_default_originate(
             ctx.as_path.insert(0, peer_as_seen);
         }
         let max_allowed = usize::from(nbr.allowas_in.unwrap_or(0));
-        let count = ctx.as_path.iter().filter(|&&a| a == local_as_seen).count();
-        if count > max_allowed {
-            return None;
+        if max_allowed == 0 {
+            if hier_config_simd::contains_u32_simd(&ctx.as_path, local_as_seen) {
+                return None;
+            }
+        } else {
+            let count = ctx.as_path.iter().filter(|&&a| a == local_as_seen).count();
+            if count > max_allowed {
+                return None;
+            }
         }
         ctx.local_preference = DEFAULT_BGP_LOCAL_PREFERENCE;
     }
@@ -1888,13 +1894,22 @@ fn apply_as_path_and_loop_check(
                 ctx.as_path.insert(0, peer_as_seen);
             }
             let max_allowed = usize::from(nbr.allowas_in.unwrap_or(0));
-            let count = ctx
-                .as_path
-                .iter()
-                .filter(|&&a| a == local_as_seen || a == bgp.local_as)
-                .count();
-            if count > max_allowed {
-                return false;
+            if max_allowed == 0 {
+                if hier_config_simd::contains_u32_simd(&ctx.as_path, local_as_seen)
+                    || (bgp.local_as != local_as_seen
+                        && hier_config_simd::contains_u32_simd(&ctx.as_path, bgp.local_as))
+                {
+                    return false;
+                }
+            } else {
+                let count = ctx
+                    .as_path
+                    .iter()
+                    .filter(|&&a| a == local_as_seen || a == bgp.local_as)
+                    .count();
+                if count > max_allowed {
+                    return false;
+                }
             }
             ctx.local_preference = DEFAULT_BGP_LOCAL_PREFERENCE;
             true
@@ -1902,11 +1917,15 @@ fn apply_as_path_and_loop_check(
         BgpSessionKind::IntraConfedEbgp => {
             confed_as_path.insert(0, peer_bgp.local_as);
             let max_allowed = usize::from(nbr.allowas_in.unwrap_or(0));
-            confed_as_path
-                .iter()
-                .filter(|&&a| a == bgp.local_as)
-                .count()
-                <= max_allowed
+            if max_allowed == 0 {
+                !hier_config_simd::contains_u32_simd(confed_as_path, bgp.local_as)
+            } else {
+                confed_as_path
+                    .iter()
+                    .filter(|&&a| a == bgp.local_as)
+                    .count()
+                    <= max_allowed
+            }
         }
         BgpSessionKind::Ibgp => true,
     }

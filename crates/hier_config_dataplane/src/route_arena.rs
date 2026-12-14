@@ -320,6 +320,20 @@ impl BgpPathAttrs {
             + self.communities.len() * size_of::<u64>()
             + self.ext_communities.len() * size_of::<ExtCommunityId>()
     }
+
+    /// Returns `true` if `as_path` contains `asn` using SIMD `u32x8` / `u32x4`
+    /// comparisons.
+    #[must_use]
+    pub fn contains_asn(&self, asn: u32) -> bool {
+        hier_config_simd::contains_u32_simd(&self.as_path, asn)
+    }
+
+    /// Returns `true` if `communities` contains `packed_community` using SIMD
+    /// `u64x4` / `u64x2` comparisons.
+    #[must_use]
+    pub fn contains_community(&self, packed_community: u64) -> bool {
+        hier_config_simd::contains_u64_simd(&self.communities, packed_community)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,6 +1067,34 @@ impl PackedVrfRib {
         self.entries.is_empty()
     }
 
+    /// Looks up all [`PackedRibEntry`] records matching `prefix_id` using
+    /// branchless 8-ary `u32x8` SIMD search over the sorted entry table.
+    #[must_use]
+    pub fn lookup_prefix_id(&self, prefix_id: PrefixId) -> &[PackedRibEntry] {
+        let start =
+            hier_config_simd::partition_point_u32_key_simd(&self.entries, prefix_id.0, |entry| {
+                entry.prefix.0
+            });
+        if start >= self.entries.len() || self.entries[start].prefix != prefix_id {
+            return &[];
+        }
+        let mut end = start + 1;
+        while end < self.entries.len() && self.entries[end].prefix == prefix_id {
+            end += 1;
+        }
+        &self.entries[start..end]
+    }
+
+    /// Looks up all [`PackedRibEntry`] records matching `prefix` by resolving
+    /// its [`PrefixId`] in `arena` and running 8-ary SIMD search.
+    #[must_use]
+    pub fn lookup_prefix(&self, prefix: IpPrefix, arena: &RouteArena) -> &[PackedRibEntry] {
+        let Some(prefix_id) = arena.prefixes.lookup(prefix) else {
+            return &[];
+        };
+        self.lookup_prefix_id(prefix_id)
+    }
+
     /// Returns the byte size of the packed entry table and device-local binding tables.
     #[must_use]
     pub fn packed_bytes(&self) -> usize {
@@ -1171,6 +1213,34 @@ impl PackedBgpTable {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Looks up all [`PackedBgpEntry`] records matching `prefix_id` using
+    /// branchless 8-ary `u32x8` SIMD search over the sorted entry table.
+    #[must_use]
+    pub fn lookup_prefix_id(&self, prefix_id: PrefixId) -> &[PackedBgpEntry] {
+        let start =
+            hier_config_simd::partition_point_u32_key_simd(&self.entries, prefix_id.0, |entry| {
+                entry.prefix.0
+            });
+        if start >= self.entries.len() || self.entries[start].prefix != prefix_id {
+            return &[];
+        }
+        let mut end = start + 1;
+        while end < self.entries.len() && self.entries[end].prefix == prefix_id {
+            end += 1;
+        }
+        &self.entries[start..end]
+    }
+
+    /// Looks up all [`PackedBgpEntry`] records matching `prefix` by resolving
+    /// its [`PrefixId`] in `arena` and running 8-ary SIMD search.
+    #[must_use]
+    pub fn lookup_prefix(&self, prefix: IpPrefix, arena: &RouteArena) -> &[PackedBgpEntry] {
+        let Some(prefix_id) = arena.prefixes.lookup(prefix) else {
+            return &[];
+        };
+        self.lookup_prefix_id(prefix_id)
     }
 
     /// Returns the byte footprint of the packed BGP entries and local tables.

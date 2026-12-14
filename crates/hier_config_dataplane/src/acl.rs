@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_ir::{
     AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix as IrIpv4Prefix, Ipv6AccessList,
-    Ipv6AclLine, NeutralConfig, PortRange as IrPortRange, ServiceObjectEntry,
+    Ipv6AclLine, NeutralConfig, PortRange as IrPortRange, ServiceObjectEntry, SoaIpv4AclMatcher,
     TcpFlags as IrTcpFlags,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -69,11 +69,46 @@ pub struct ShadowedLine {
 /// Returns the first matching line's action and index, or an implicit [`AclAction::Deny`]
 /// with `matched_line: None` if no line matches (or if `flow` is not IPv4).
 pub fn test_filter(acl: &IpAccessList, flow: Flow) -> FilterResult {
-    for (idx, line) in acl.lines.iter().enumerate() {
+    let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
+        return FilterResult {
+            action: AclAction::Deny,
+            matched_line: None,
+            matched_line_name: None,
+        };
+    };
+
+    let (chunks, remainder) = acl.lines.as_chunks::<8>();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let base = chunk_idx * 8;
+        if chunk.iter().all(is_pure_five_tuple_line) {
+            if let Some(hit) = match_ipv4_chunk_simd(chunk, src_ip, dst_ip, flow) {
+                let idx = base + hit;
+                let line = &acl.lines[idx];
+                return FilterResult {
+                    action: line.action,
+                    matched_line: Some(idx),
+                    matched_line_name: line.name.clone(),
+                };
+            }
+            continue;
+        }
+        for (offset, line) in chunk.iter().enumerate() {
+            if ipv4_line_matches(line, flow) {
+                return FilterResult {
+                    action: line.action,
+                    matched_line: Some(base + offset),
+                    matched_line_name: line.name.clone(),
+                };
+            }
+        }
+    }
+
+    let rem_base = chunks.len() * 8;
+    for (offset, line) in remainder.iter().enumerate() {
         if ipv4_line_matches(line, flow) {
             return FilterResult {
                 action: line.action,
-                matched_line: Some(idx),
+                matched_line: Some(rem_base + offset),
                 matched_line_name: line.name.clone(),
             };
         }
@@ -83,6 +118,102 @@ pub fn test_filter(acl: &IpAccessList, flow: Flow) -> FilterResult {
         matched_line: None,
         matched_line_name: None,
     }
+}
+
+/// Evaluates a concrete IPv4 [`Flow`] against a precompiled [`SoaIpv4AclMatcher`]
+/// using 8-wide SIMD batch matching.
+///
+/// Returns an implicit [`AclAction::Deny`] with `matched_line: None` if no line
+/// matches or if `flow` is not IPv4.
+pub fn test_soa_filter(matcher: &SoaIpv4AclMatcher, flow: Flow) -> FilterResult {
+    let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
+        return FilterResult {
+            action: AclAction::Deny,
+            matched_line: None,
+            matched_line_name: None,
+        };
+    };
+    if let Some((idx, action)) = matcher.first_match(
+        src_ip.to_bits(),
+        dst_ip.to_bits(),
+        flow.ip_protocol,
+        flow.src_port,
+        flow.dst_port,
+    ) {
+        return FilterResult {
+            action,
+            matched_line: Some(idx),
+            matched_line_name: matcher.line_name(idx).map(ToOwned::to_owned),
+        };
+    }
+    FilterResult {
+        action: AclAction::Deny,
+        matched_line: None,
+        matched_line_name: None,
+    }
+}
+
+fn is_pure_five_tuple_line(line: &AclLine) -> bool {
+    line.tcp_flags.is_none()
+        && line.icmp_type.is_none()
+        && line.icmp_code.is_none()
+        && line.src_ports.len() <= 1
+        && line.dst_ports.len() <= 1
+        && line.protocol.to_number() != Some(0)
+}
+
+fn match_ipv4_chunk_simd(
+    chunk: &[AclLine; 8],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    flow: Flow,
+) -> Option<usize> {
+    let mut src_nets = [0u32; 8];
+    let mut src_masks = [0u32; 8];
+    let mut dst_nets = [0u32; 8];
+    let mut dst_masks = [0u32; 8];
+    let mut protos = [0u8; 8];
+    let mut src_port_lo = [0u16; 8];
+    let mut src_port_hi = [u16::MAX; 8];
+    let mut dst_port_lo = [0u16; 8];
+    let mut dst_port_hi = [u16::MAX; 8];
+
+    for (i, line) in chunk.iter().enumerate() {
+        if let Some(p) = line.src_prefix {
+            src_nets[i] = p.network().to_bits();
+            src_masks[i] = p.mask_bits();
+        }
+        if let Some(p) = line.dst_prefix {
+            dst_nets[i] = p.network().to_bits();
+            dst_masks[i] = p.mask_bits();
+        }
+        protos[i] = line.protocol.to_number().unwrap_or(0);
+        if let Some(r) = line.src_ports.first() {
+            src_port_lo[i] = r.start();
+            src_port_hi[i] = r.end();
+        }
+        if let Some(r) = line.dst_ports.first() {
+            dst_port_lo[i] = r.start();
+            dst_port_hi[i] = r.end();
+        }
+    }
+
+    hier_config_simd::first_matching_ipv4_rule_simd(
+        &src_nets,
+        &src_masks,
+        &dst_nets,
+        &dst_masks,
+        &protos,
+        &src_port_lo,
+        &src_port_hi,
+        &dst_port_lo,
+        &dst_port_hi,
+        src_ip.to_bits(),
+        dst_ip.to_bits(),
+        flow.ip_protocol,
+        flow.src_port,
+        flow.dst_port,
+    )
 }
 
 /// Evaluates a concrete IPv4 [`Flow`] against an [`IpAccessList`], resolving any
@@ -360,12 +491,20 @@ fn ipv6_line_matches(line: &Ipv6AclLine, flow: Flow) -> bool {
         return false;
     };
     if let Some(src_prefix) = line.src_prefix
-        && !src_prefix.contains(src_ip)
+        && !hier_config_simd::ipv6_prefix_matches_simd(
+            src_ip.to_bits(),
+            src_prefix.addr().to_bits(),
+            src_prefix.prefix_len(),
+        )
     {
         return false;
     }
     if let Some(dst_prefix) = line.dst_prefix
-        && !dst_prefix.contains(dst_ip)
+        && !hier_config_simd::ipv6_prefix_matches_simd(
+            dst_ip.to_bits(),
+            dst_prefix.addr().to_bits(),
+            dst_prefix.prefix_len(),
+        )
     {
         return false;
     }

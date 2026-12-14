@@ -30,7 +30,8 @@ pub mod stp;
 pub mod vrf_leak;
 
 pub use canonical_acl::{
-    AclLineMeta, AclStore, CanonicalIpv4Acl, CanonicalIpv6Acl, PackedIpv4AclLine, PackedIpv6AclLine,
+    AclLineMeta, AclStore, CanonicalIpv4Acl, CanonicalIpv6Acl, PackedIpv4AclLine,
+    PackedIpv6AclLine, SoaIpv4AclMatcher,
 };
 pub use codec::{
     LowerError, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec, RenderError, RenderMode, RenderOutput,

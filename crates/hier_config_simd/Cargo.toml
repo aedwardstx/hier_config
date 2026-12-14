@@ -10,5 +10,8 @@ description = "Safe portable runtime-dispatched SIMD kernels for hier_config pow
 [dependencies]
 fearless_simd.workspace = true
 
+[dev-dependencies]
+fearless_simd = { workspace = true, features = ["force_support_fallback"] }
+
 [lints]
 workspace = true

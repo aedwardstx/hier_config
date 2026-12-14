@@ -8,7 +8,21 @@
 
 use std::sync::OnceLock;
 
+pub mod acl_match;
+pub mod search;
+
+pub use acl_match::{
+    first_matching_ipv4_rule_simd, first_matching_ipv4_rule_simd_at, ipv6_prefix_matches_simd,
+    ipv6_prefix_matches_simd_at,
+};
 pub use fearless_simd::Level;
+pub use search::{
+    binary_search_u32_simd, binary_search_u32_simd_at, contains_u32_simd, contains_u32_simd_at,
+    contains_u64_simd, contains_u64_simd_at, find_interval_u128_key_simd,
+    find_interval_u128_key_simd_at, find_interval_u128_simd, find_interval_u128_simd_at,
+    partition_point_u32_key_simd, partition_point_u32_key_simd_at, partition_point_u32_simd,
+    partition_point_u32_simd_at,
+};
 
 static SIMD_LEVEL: OnceLock<Level> = OnceLock::new();
 

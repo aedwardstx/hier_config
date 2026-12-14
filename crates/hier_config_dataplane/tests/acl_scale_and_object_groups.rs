@@ -603,3 +603,51 @@ fn cyclic_object_group_guard_fdd_bdd_and_concrete_agree() {
         );
     }
 }
+
+#[test]
+fn soa_ipv4_acl_matcher_agrees_with_test_filter_across_chunks() {
+    let mut lines = Vec::new();
+    for i in 0u8..19 {
+        lines.push(AclLine {
+            name: Some(format!("term-{i}")),
+            sequence: Some(u32::from(i) * 10 + 10),
+            action: if i % 2 == 0 {
+                AclAction::Permit
+            } else {
+                AclAction::Deny
+            },
+            protocol: IpProtocol::Tcp,
+            src_prefix: Some(Ipv4Prefix::new(Ipv4Addr::new(10, 1, i, 0), 24).expect("v4")),
+            dst_prefix: Some(Ipv4Prefix::new(Ipv4Addr::new(10, 2, i, 0), 24).expect("v4")),
+            src_ports: vec![PortRange::new(1024, 65535).expect("range")],
+            dst_ports: vec![PortRange::single(8000 + u16::from(i))],
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            log: false,
+            src_object_group: None,
+            dst_object_group: None,
+            service_object_group: None,
+        });
+    }
+    let acl = IpAccessList {
+        name: "SOA_TEST".to_string(),
+        lines,
+    };
+    let canonical = CanonicalIpv4Acl::from_ip_access_list(&acl);
+    let matcher = canonical.to_soa_matcher();
+    assert!(matcher.is_pure_five_tuple());
+    assert_eq!(matcher.len(), 19);
+
+    for i in 0u8..21 {
+        let flow = tcp_flow(
+            Ipv4Addr::new(10, 1, i, 42),
+            Ipv4Addr::new(10, 2, i, 99),
+            50000,
+            8000 + u16::from(i),
+        );
+        let direct = hier_config_dataplane::test_filter(&acl, flow);
+        let soa = hier_config_dataplane::test_soa_filter(&matcher, flow);
+        assert_eq!(soa, direct, "mismatch for probe {i}");
+    }
+}
