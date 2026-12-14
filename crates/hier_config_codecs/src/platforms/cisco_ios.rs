@@ -40,6 +40,7 @@ use hier_config_ir::schema::{
     StructureKind, StructureRef, SwitchportMode,
 };
 use hier_config_ir::secret::SecretValue;
+use hier_config_ir::stp::{StpConfig, StpMode};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -260,6 +261,7 @@ impl PlatformCodec for CiscoIosCodec {
             consumed,
             canonicalize_interface_name,
         );
+        lower_ios_eigrp_extras(canonical_tree, &mut model, consumed);
         crate::ipv6_routing_codecs::lower_ospfv3_processes_and_interfaces(
             canonical_tree,
             &mut model,
@@ -291,6 +293,13 @@ impl PlatformCodec for CiscoIosCodec {
         emit_vrfs(&mut tree, model)?;
         emit_vlans(&mut tree, model)?;
         emit_stp_global(&mut tree, model, false)?;
+        if model
+            .stp
+            .as_ref()
+            .is_some_and(|s| s.mode != StpMode::Disabled)
+        {
+            tree.add_child(tree.root, "spanning-tree extend system-id", true, true)?;
+        }
         emit_ios_nac_global(&mut tree, model)?;
         emit_ipv4_acls(&mut tree, model)?;
         emit_ipv6_acls(&mut tree, model)?;
@@ -440,6 +449,16 @@ fn parse_channel_group(text: &str) -> Option<u32> {
 // Canonicalization helpers
 // ---------------------------------------------------------------------------
 
+fn is_vrf_address_family_header(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "address-family ipv4"
+            | "address-family ipv4 unicast"
+            | "address-family ipv6"
+            | "address-family ipv6 unicast"
+    )
+}
+
 fn canonicalize_vrf_stanza(tree: &mut Tree, vrf_id: NodeId) -> Result<(), LowerError> {
     let child_ids: Vec<NodeId> = tree.arena[vrf_id].children.iter().collect();
     for child_id in child_ids {
@@ -450,6 +469,19 @@ fn canonicalize_vrf_stanza(tree: &mut Tree, vrf_id: NodeId) -> Result<(), LowerE
                 tree.add_child(vrf_id, &format!("route-target import {rt}"), true, true)?;
                 tree.add_child(vrf_id, &format!("route-target export {rt}"), true, true)?;
                 tree.delete_child(child_id);
+            }
+        } else if is_vrf_address_family_header(&text) {
+            let gc_ids: Vec<NodeId> = tree.arena[child_id].children.iter().collect();
+            for gc_id in gc_ids {
+                let gc_text = tree.arena[gc_id].text.to_string();
+                if let Some(rt) = gc_text.strip_prefix("route-target both ") {
+                    let rt = rt.trim();
+                    if !rt.is_empty() {
+                        tree.add_child(child_id, &format!("route-target import {rt}"), true, true)?;
+                        tree.add_child(child_id, &format!("route-target export {rt}"), true, true)?;
+                        tree.delete_child(gc_id);
+                    }
+                }
             }
         }
     }
@@ -669,6 +701,32 @@ fn lower_vrf(tree: &Tree, vrf_id: NodeId, model: &mut NeutralConfig, consumed: &
             vrf.import_route_targets.insert(trimmed.clone());
             vrf.export_route_targets.insert(trimmed);
             consumed.mark(child_id);
+        } else if is_vrf_address_family_header(child) && !tree.arena[child_id].is_leaf() {
+            let mut any_consumed = false;
+            for gc_id in tree.arena[child_id].children.iter() {
+                let gc = tree.arena[gc_id].text.trim();
+                if let Some(rt) = gc.strip_prefix("route-target import ") {
+                    vrf.import_route_targets.insert(rt.trim().to_string());
+                    consumed.mark(gc_id);
+                    any_consumed = true;
+                } else if let Some(rt) = gc.strip_prefix("route-target export ") {
+                    vrf.export_route_targets.insert(rt.trim().to_string());
+                    consumed.mark(gc_id);
+                    any_consumed = true;
+                } else if let Some(rt) = gc.strip_prefix("route-target both ") {
+                    let trimmed = rt.trim().to_string();
+                    vrf.import_route_targets.insert(trimmed.clone());
+                    vrf.export_route_targets.insert(trimmed);
+                    consumed.mark(gc_id);
+                    any_consumed = true;
+                } else if gc == "exit-address-family" {
+                    consumed.mark(gc_id);
+                    any_consumed = true;
+                }
+            }
+            if any_consumed {
+                consumed.mark(child_id);
+            }
         }
     }
     crate::ospf_vrf_codecs::lower_ios_vrf_leak_children(tree, vrf_id, name, model, consumed);
@@ -1382,6 +1440,16 @@ fn parse_ipv4_acl_prefix(
         *idx += 2;
         return Some(ParsedPrefix::Prefix(Ipv4Prefix::new(ip, 32).ok()?));
     }
+    if tok.contains('/')
+        && let Ok(prefix) = tok.parse::<Ipv4Prefix>()
+    {
+        *idx += 1;
+        return if prefix.prefix_len() == 0 {
+            Some(ParsedPrefix::Any)
+        } else {
+            Some(ParsedPrefix::Prefix(prefix.canonical()))
+        };
+    }
     let ip = tok.parse::<Ipv4Addr>().ok()?;
     if let Some(next_tok) = tokens.get(*idx + 1)
         && let Ok(wildcard) = next_tok.parse::<Ipv4Addr>()
@@ -1430,14 +1498,25 @@ fn format_ipv6_acl_prefix(prefix: Option<Ipv6Prefix>) -> String {
     }
 }
 
+fn parse_eq_ports(tokens: &[&str], idx: &mut usize) -> Option<Vec<PortRange>> {
+    let first = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
+    *idx += 2;
+    let mut ranges = vec![PortRange::single(first)];
+    while let Some(next_tok) = tokens.get(*idx) {
+        if let Some(port) = canonicalize_l4_port(next_tok) {
+            ranges.push(PortRange::single(port));
+            *idx += 1;
+        } else {
+            break;
+        }
+    }
+    Some(ranges)
+}
+
 fn parse_port_clause(tokens: &[&str], idx: &mut usize) -> Option<Vec<PortRange>> {
     let op = *tokens.get(*idx)?;
     match op {
-        "eq" => {
-            let port = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
-            *idx += 2;
-            Some(vec![PortRange::single(port)])
-        }
+        "eq" => parse_eq_ports(tokens, idx),
         "gt" => {
             let port = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
             if port == u16::MAX {
@@ -1492,6 +1571,13 @@ fn format_port_clause(ports: &[PortRange]) -> Option<String> {
         {
             Some(format!("neq {}", lo.end() + 1))
         }
+        many if many.len() > 1 && many.iter().all(|r| r.start() == r.end()) => {
+            let mut out = String::from("eq");
+            for r in many {
+                let _ = write!(out, " {}", r.start());
+            }
+            Some(out)
+        }
         _ => None,
     }
 }
@@ -1504,8 +1590,11 @@ fn parse_acl_tail(tokens: &[&str], idx: &mut usize, protocol: IpProtocol) -> Opt
 
     while *idx < tokens.len() {
         let tok = tokens[*idx];
-        if tok == "log" && !log {
+        if matches!(tok, "log" | "log-input") && !log {
             log = true;
+            *idx += 1;
+        } else if protocol == IpProtocol::Tcp && tok == "established" {
+            tcp_bits |= TcpFlags::ACK;
             *idx += 1;
         } else if protocol == IpProtocol::Tcp
             && let Some(bit) = tcp_flag_bit(tok)
@@ -1514,14 +1603,16 @@ fn parse_acl_tail(tokens: &[&str], idx: &mut usize, protocol: IpProtocol) -> Opt
             *idx += 1;
         } else if matches!(protocol, IpProtocol::Icmp | IpProtocol::Icmpv6)
             && icmp_type.is_none()
-            && let Ok(t) = tok.parse::<u8>()
+            && let Some((t, c)) = parse_icmp_type_token(tok)
         {
             icmp_type = Some(t);
+            icmp_code = c;
             *idx += 1;
-            if let Some(code_tok) = tokens.get(*idx)
-                && let Ok(c) = code_tok.parse::<u8>()
+            if icmp_code.is_none()
+                && let Some(code_tok) = tokens.get(*idx)
+                && let Ok(code) = code_tok.parse::<u8>()
             {
-                icmp_code = Some(c);
+                icmp_code = Some(code);
                 *idx += 1;
             }
         } else {
@@ -1536,6 +1627,23 @@ fn parse_acl_tail(tokens: &[&str], idx: &mut usize, protocol: IpProtocol) -> Opt
         icmp_code,
         log,
     })
+}
+
+fn parse_icmp_type_token(token: &str) -> Option<(u8, Option<u8>)> {
+    if let Ok(t) = token.parse::<u8>() {
+        return Some((t, None));
+    }
+    match token.to_ascii_lowercase().as_str() {
+        "echo-reply" => Some((0, None)),
+        "unreachable" => Some((3, None)),
+        "net-unreachable" => Some((3, Some(0))),
+        "host-unreachable" => Some((3, Some(1))),
+        "port-unreachable" => Some((3, Some(3))),
+        "echo" => Some((8, None)),
+        "time-exceeded" => Some((11, None)),
+        "ttl-exceeded" => Some((11, Some(0))),
+        _ => None,
+    }
 }
 
 fn tcp_flag_bit(token: &str) -> Option<u8> {
@@ -1613,7 +1721,7 @@ fn parse_ipv4_acl_line_with_buf<'a>(
         let src_prefix = parse_ipv4_acl_prefix(tokens, &mut idx, true)?.into_option();
         let log = match tokens.get(idx..) {
             Some([]) => false,
-            Some(["log"]) => true,
+            Some(["log" | "log-input"]) => true,
             _ => return None,
         };
         return Some(AclLine {
@@ -2997,59 +3105,159 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
         }
     }
     if let Some(rest) = child.strip_prefix("redistribute ") {
-        return lower_bgp_redistribute(rest, child, proc, refs);
+        return lower_bgp_redistribute(rest, proc, refs);
     }
     false
 }
 
-fn lower_bgp_redistribute(
-    rest: &str,
-    child: &str,
-    proc: &mut BgpProcess,
-    refs: &mut Vec<StructureRef>,
-) -> bool {
+fn extract_route_map_from_tail<'a>(tail: &[&'a str]) -> Result<Option<&'a str>, ()> {
+    let mut idx = 0;
+    let mut route_map = None;
+    while idx < tail.len() {
+        match tail[idx] {
+            "route-map" => {
+                let rm = *tail.get(idx + 1).ok_or(())?;
+                route_map = Some(rm);
+                idx += 2;
+            }
+            "metric" => {
+                let _ = tail
+                    .get(idx + 1)
+                    .ok_or(())?
+                    .parse::<u32>()
+                    .map_err(|_| ())?;
+                idx += 2;
+            }
+            "match" => {
+                idx += 1;
+                let mut matched = false;
+                while let Some(&tok) = tail.get(idx) {
+                    if matches!(tok, "internal" | "external" | "nssa-external" | "1" | "2") {
+                        matched = true;
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !matched {
+                    return Err(());
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(route_map)
+}
+
+fn lower_bgp_redistribute(rest: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureRef>) -> bool {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     match tokens.as_slice() {
-        ["connected"] => {
+        ["connected", tail @ ..] => {
+            let Ok(rm) = extract_route_map_from_tail(tail) else {
+                return false;
+            };
+            proc.redistribute_connected = true;
+            if let Some(rm) = rm {
+                proc.redistribute_connected_policy = Some(rm.to_string());
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, rm),
+                    context: format!("router bgp {} redistribute connected", proc.local_as),
+                    line_text: Some(format!("redistribute connected route-map {rm}")),
+                });
+            }
+            true
+        }
+        ["static", tail @ ..] => {
+            let Ok(rm) = extract_route_map_from_tail(tail) else {
+                return false;
+            };
+            proc.redistribute_static = true;
+            if let Some(rm) = rm {
+                proc.redistribute_static_policy = Some(rm.to_string());
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, rm),
+                    context: format!("router bgp {} redistribute static", proc.local_as),
+                    line_text: Some(format!("redistribute static route-map {rm}")),
+                });
+            }
+            true
+        }
+        ["ospf", id, tail @ ..] => {
+            let Ok(rm) = extract_route_map_from_tail(tail) else {
+                return false;
+            };
+            proc.redistribute_ospf = true;
+            if let Some(rm) = rm {
+                proc.redistribute_ospf_policy = Some(rm.to_string());
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, rm),
+                    context: format!("router bgp {} redistribute ospf", proc.local_as),
+                    line_text: Some(format!("redistribute ospf {id} route-map {rm}")),
+                });
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn lower_ios_eigrp_extras(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
+    for top_id in tree.arena[tree.root].children.iter() {
+        let text = tree.arena[top_id].text.trim();
+        let Some(rest) = text.strip_prefix("router eigrp ") else {
+            continue;
+        };
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let Ok(asn) = tokens.first().copied().unwrap_or_default().parse::<u32>() else {
+            continue;
+        };
+        let base_vrf = match tokens.as_slice() {
+            [_] => DEFAULT_VRF,
+            [_, "vrf", vrf] => *vrf,
+            _ => continue,
+        };
+        for child_id in tree.arena[top_id].children.iter() {
+            let child_text = tree.arena[child_id].text.trim();
+            let sub_tokens: Vec<&str> = child_text.split_whitespace().collect();
+            let vrf_override = match sub_tokens.as_slice() {
+                ["address-family", "ipv4", "vrf", vrf]
+                | ["address-family", "ipv4", "unicast", "vrf", vrf]
+                | ["vrf", vrf] => Some(*vrf),
+                _ => None,
+            };
+            if let Some(vrf_name) = vrf_override {
+                if let Some(proc) = model
+                    .eigrp_processes
+                    .iter_mut()
+                    .find(|p| p.asn == asn && p.vrf == vrf_name)
+                {
+                    for gc_id in tree.arena[child_id].children.iter() {
+                        if lower_ios_eigrp_extra_line(tree.arena[gc_id].text.trim(), proc) {
+                            consumed.mark(gc_id);
+                        }
+                    }
+                }
+            } else if let Some(proc) = model
+                .eigrp_processes
+                .iter_mut()
+                .find(|p| p.asn == asn && p.vrf == base_vrf)
+                && lower_ios_eigrp_extra_line(child_text, proc)
+            {
+                consumed.mark(child_id);
+            }
+        }
+    }
+}
+
+fn lower_ios_eigrp_extra_line(line: &str, proc: &mut hier_config_ir::EigrpProcess) -> bool {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    match tokens.as_slice() {
+        ["redistribute", "connected", ..] => {
             proc.redistribute_connected = true;
             true
         }
-        ["connected", "route-map", rm] => {
-            proc.redistribute_connected = true;
-            proc.redistribute_connected_policy = Some((*rm).to_string());
-            refs.push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, *rm),
-                context: format!("router bgp {} redistribute connected", proc.local_as),
-                line_text: Some(child.to_string()),
-            });
-            true
-        }
-        ["static"] => {
+        ["redistribute", "static", ..] => {
             proc.redistribute_static = true;
-            true
-        }
-        ["static", "route-map", rm] => {
-            proc.redistribute_static = true;
-            proc.redistribute_static_policy = Some((*rm).to_string());
-            refs.push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, *rm),
-                context: format!("router bgp {} redistribute static", proc.local_as),
-                line_text: Some(child.to_string()),
-            });
-            true
-        }
-        ["ospf", _id] => {
-            proc.redistribute_ospf = true;
-            true
-        }
-        ["ospf", _id, "route-map", rm] => {
-            proc.redistribute_ospf = true;
-            proc.redistribute_ospf_policy = Some((*rm).to_string());
-            refs.push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, *rm),
-                context: format!("router bgp {} redistribute ospf", proc.local_as),
-                line_text: Some(child.to_string()),
-            });
             true
         }
         _ => false,
@@ -3514,6 +3722,9 @@ fn lower_top_node(
         lower_vrf(tree, top_id, model, consumed);
     } else if text.starts_with("vlan ") {
         lower_vlan(tree, top_id, model, consumed);
+    } else if tree.arena[top_id].is_leaf() && text.trim() == "spanning-tree extend system-id" {
+        model.stp.get_or_insert_with(StpConfig::default);
+        consumed.mark(top_id);
     } else if tree.arena[top_id].is_leaf()
         && (lower_stp_global_line(text, model) || lower_ios_nac_global_line(text, model))
     {

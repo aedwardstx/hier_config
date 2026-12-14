@@ -38,6 +38,7 @@ use hier_config_ir::schema::{
     RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId,
     StructureKind, StructureRef, SwitchportMode,
 };
+use hier_config_ir::stp::{StpConfig, StpInterfaceConfig};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -735,6 +736,7 @@ fn lower_nxos_root_node(
         }
     } else if let Some(rest) = text.strip_prefix("vpc domain ") {
         lower_nxos_vpc_domain(tree, child_id, rest.trim(), model, consumed);
+        lower_nxos_vpc_domain_extras(tree, child_id, consumed);
     } else if let Some(rest) = text.strip_prefix("ip route ") {
         if node.is_leaf() && lower_ipv4_static_route(DEFAULT_VRF, rest.trim(), text, model) {
             consumed.mark(child_id);
@@ -758,6 +760,65 @@ fn lower_nxos_root_node(
     }
 }
 
+fn lower_nxos_vpc_domain_extras(tree: &Tree, node_id: NodeId, consumed: &mut ConsumedNodes) {
+    for child_id in tree.arena[node_id].children.iter() {
+        let Some(child) = tree.get(child_id) else {
+            continue;
+        };
+        if !child.is_leaf() {
+            continue;
+        }
+        let tokens: Vec<&str> = child.text.split_whitespace().collect();
+        let recognized = match tokens.as_slice() {
+            ["role", "priority", prio] | ["system-priority", prio] => prio.parse::<u16>().is_ok(),
+            ["peer-gateway" | "auto-recovery" | "peer-switch" | "peer-config-check-bypass"]
+            | ["ip", "arp", "synchronize"]
+            | ["ipv6", "nd", "synchronize"] => true,
+            ["auto-recovery", "reload-delay", secs] | ["delay", "restore", secs] => {
+                secs.parse::<u32>().is_ok()
+            }
+            _ => false,
+        };
+        if recognized {
+            consumed.mark(child_id);
+        }
+    }
+}
+
+fn lower_nxos_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let recognized = matches!(
+        tokens.as_slice(),
+        ["spanning-tree", "port", "type", "edge" | "network"]
+            | [
+                "spanning-tree",
+                "port",
+                "type",
+                "edge" | "network",
+                "default"
+            ]
+            | [
+                "spanning-tree",
+                "port",
+                "type",
+                "edge",
+                "bpduguard" | "bpdufilter"
+            ]
+            | [
+                "spanning-tree",
+                "port",
+                "type",
+                "edge",
+                "bpduguard" | "bpdufilter",
+                "default"
+            ]
+    );
+    if recognized {
+        model.stp.get_or_insert_with(StpConfig::default);
+    }
+    recognized
+}
+
 fn lower_nxos_routing_root(
     tree: &Tree,
     child_id: NodeId,
@@ -766,7 +827,7 @@ fn lower_nxos_routing_root(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    if is_leaf && lower_stp_global_line(text, model) {
+    if is_leaf && (lower_stp_global_line(text, model) || lower_nxos_stp_global_line(text, model)) {
         consumed.mark(child_id);
         return;
     }
@@ -1043,6 +1104,7 @@ fn lower_vlan_stanza(
     }
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn lower_interface_stanza(
     tree: &Tree,
     node_id: NodeId,
@@ -1072,6 +1134,7 @@ fn lower_interface_stanza(
     let mut refs = Vec::new();
     let mut vpc_peer_link = false;
     let mut vpc_id: Option<u32> = None;
+    let mut has_stp_network = false;
     let mut ospf_area_binding: Option<(String, u32)> = None;
     let mut ospf_cost: Option<u32> = None;
     let mut ospf_passive: Option<bool> = None;
@@ -1105,6 +1168,9 @@ fn lower_interface_stanza(
         } else if text == "no ip ospf passive-interface" {
             ospf_passive = Some(false);
             consumed.mark(child_id);
+        } else if text == "spanning-tree port type network" {
+            has_stp_network = true;
+            consumed.mark(child_id);
         } else if text == "vpc peer-link" {
             vpc_peer_link = true;
             consumed.mark(child_id);
@@ -1124,6 +1190,9 @@ fn lower_interface_stanza(
         ospf_cost,
         ospf_passive,
     );
+    if has_stp_network {
+        model.stp.get_or_insert_with(StpConfig::default);
+    }
     if vpc_peer_link {
         model
             .mlag
@@ -1285,11 +1354,39 @@ fn lower_interface_leaf(
         || lower_tunnel_line(text, iface)
         || lower_vlan_rewrite_line(text, iface)
         || lower_stp_interface_line(text, iface)
+        || lower_nxos_stp_interface_line(text, iface)
         || lower_interface_pbr_leaf(text, iface, refs)
     {
         return true;
     }
     lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs)
+}
+
+fn lower_nxos_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> bool {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    match tokens.as_slice() {
+        [
+            "spanning-tree",
+            "port",
+            "type",
+            "edge",
+            "trunk" | "bpdufilter",
+        ] => {
+            iface
+                .stp
+                .get_or_insert_with(StpInterfaceConfig::default)
+                .portfast = true;
+            true
+        }
+        ["spanning-tree", "port", "type", "edge", "bpduguard"] => {
+            let stp = iface.stp.get_or_insert_with(StpInterfaceConfig::default);
+            stp.portfast = true;
+            stp.bpdu_guard = true;
+            true
+        }
+        ["spanning-tree", "port", "type", "normal"] => true,
+        _ => false,
+    }
 }
 
 fn lower_interface_l3_leaf(
