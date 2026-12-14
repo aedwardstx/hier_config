@@ -1,5 +1,6 @@
 use crate::parser::splitlines;
 use crate::platforms::PlatformOps;
+use hier_config_simd::text::{quote_parity_is_odd_simd, toggle_double_quote_state_simd};
 use std::borrow::Cow;
 
 pub const RULES_JSON: &str = include_str!("rules.json");
@@ -32,24 +33,6 @@ impl PlatformOps for FortinetFortios {
 
 pub static OPS: FortinetFortios = FortinetFortios;
 
-/// Updates double-quote nesting state across `line`, honoring `\"` and `\\` escapes
-/// inside double-quoted strings.
-fn toggle_double_quote_state(line: &str, mut in_quote: bool) -> bool {
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_quote && ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            in_quote = !in_quote;
-        }
-    }
-    in_quote
-}
-
 /// Returns `true` if `text` contains at least one double-quoted value spanning multiple lines.
 fn has_multiline_quoted_value(text: &str) -> bool {
     if !text.contains('"') {
@@ -59,7 +42,7 @@ fn has_multiline_quoted_value(text: &str) -> bool {
         if line.trim_start().starts_with('#') {
             continue;
         }
-        if toggle_double_quote_state(line, false) {
+        if quote_parity_is_odd_simd(line.as_bytes()) {
             return true;
         }
     }
@@ -87,7 +70,7 @@ pub fn fold_multiline_quoted_values(text: &str) -> Cow<'_, str> {
         if in_quote {
             out.push_str("\\n");
             out.push_str(line);
-            in_quote = toggle_double_quote_state(line, true);
+            in_quote = toggle_double_quote_state_simd(line.as_bytes(), true);
             continue;
         }
 
@@ -98,7 +81,7 @@ pub fn fold_multiline_quoted_values(text: &str) -> Cow<'_, str> {
         out.push_str(line);
 
         if !line.trim_start().starts_with('#') {
-            in_quote = toggle_double_quote_state(line, false);
+            in_quote = quote_parity_is_odd_simd(line.as_bytes());
         }
     }
 

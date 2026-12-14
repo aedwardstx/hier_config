@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hier_config_ir::{BgpOrigin, IpPrefix};
+use hier_config_simd::soa::{filter_eq_u32_indices_simd, hash_u32_slice_simd};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -217,21 +218,16 @@ struct SegmentMeta {
     peer_ranges: FxHashMap<u32, (usize, usize)>,
 }
 
-fn fnv1a_u32_slice(mut hash: u64, slice: &[u32]) -> u64 {
-    for &val in slice {
-        for byte in val.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    hash
-}
-
 fn compute_page_checksum(page: &SoaPage) -> u64 {
-    let h = 0xcbf2_9ce4_8422_2325u64;
-    let h = fnv1a_u32_slice(h, &page.prefixes);
-    let h = fnv1a_u32_slice(h, &page.attrs);
-    fnv1a_u32_slice(h, &page.peers)
+    let h_prefixes = hash_u32_slice_simd(&page.prefixes);
+    let h_attrs = hash_u32_slice_simd(&page.attrs);
+    let h_peers = hash_u32_slice_simd(&page.peers);
+    let mut h = h_prefixes ^ h_attrs.rotate_left(21) ^ h_peers.rotate_left(42);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }
 
 fn write_soa_segment(path: &Path, page: &SoaPage) -> Result<u64, BmpStoreError> {
@@ -594,9 +590,12 @@ impl BmpFeedIngestor {
             return Ok(None);
         };
 
-        // Check unflushed buffer first (reverse scan so latest update wins).
-        for i in (0..self.buffer.len()).rev() {
-            if self.buffer.peers[i] == peer_idx && self.buffer.prefixes[i] == prefix_id.0 {
+        // Check unflushed buffer first (reverse scan over SIMD-matched prefix indices
+        // so the latest update wins).
+        let mut matched_indices = Vec::new();
+        filter_eq_u32_indices_simd(&self.buffer.prefixes, prefix_id.0, &mut matched_indices);
+        for i in matched_indices.into_iter().rev() {
+            if self.buffer.peers[i] == peer_idx {
                 return Ok(Some(PathAttrId(self.buffer.attrs[i])));
             }
         }
@@ -645,10 +644,10 @@ impl BmpFeedIngestor {
                 }
             }
         }
-        for i in 0..self.buffer.len() {
-            if self.buffer.peers[i] == peer_idx
-                && let Some(prefix) = self.arena.prefixes.get(PrefixId(self.buffer.prefixes[i]))
-            {
+        let mut matched_indices = Vec::new();
+        filter_eq_u32_indices_simd(&self.buffer.peers, peer_idx, &mut matched_indices);
+        for i in matched_indices {
+            if let Some(prefix) = self.arena.prefixes.get(PrefixId(self.buffer.prefixes[i])) {
                 out.insert(prefix, PathAttrId(self.buffer.attrs[i]));
             }
         }
