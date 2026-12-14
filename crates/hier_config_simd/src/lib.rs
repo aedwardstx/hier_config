@@ -6,9 +6,17 @@
 //! can invoke runtime-multiversioned AVX2 / SSE4.2 / NEON / WASM SIMD128 kernels
 //! while keeping `#![forbid(unsafe_code)]` intact across every semantic crate.
 
+pub mod soa;
+pub mod text;
+
 use std::sync::OnceLock;
 
 pub use fearless_simd::Level;
+pub use soa::{count_eq_u32_simd, filter_eq_u32_indices_simd, hash_u32_slice_simd};
+pub use text::{
+    count_unescaped_quotes_simd, is_already_normalized_simd, quote_parity_is_odd_simd,
+    toggle_double_quote_state_simd,
+};
 
 static SIMD_LEVEL: OnceLock<Level> = OnceLock::new();
 

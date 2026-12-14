@@ -261,28 +261,11 @@ pub fn load_from_str(tree: &mut Tree, config_raw: &str) -> Result<(), TreeError>
 /// would otherwise produce.
 ///
 /// The overwhelming majority of real configuration lines are already normalized, so a
-/// single non-allocating scan lets the parser borrow the input line instead of
-/// rebuilding it word by word. Any non-ASCII byte takes the slow path, because
-/// `split_whitespace` is Unicode-aware and this scan is not.
-fn is_already_normalized(rest: &[u8]) -> bool {
-    let mut prev_space = false;
-    for &b in rest {
-        if !b.is_ascii() {
-            return false;
-        }
-        if b == b' ' {
-            if prev_space {
-                return false;
-            }
-            prev_space = true;
-        } else {
-            if b.is_ascii_whitespace() {
-                return false;
-            }
-            prev_space = false;
-        }
-    }
-    !prev_space
+/// single non-allocating SIMD scan lets the parser borrow the input line instead of
+/// rebuilding it word by word. Any non-ASCII or control byte takes the slow path,
+/// because `split_whitespace` is Unicode-aware and this scan is not.
+fn is_already_normalized(rest: &str) -> bool {
+    hier_config_simd::text::is_already_normalized_simd(rest)
 }
 
 /// Byte length of the leading whitespace run in `line`.
@@ -350,7 +333,7 @@ pub const fn splitlines(text: &str) -> SplitLines<'_> {
 
 fn normalize_whitespace<'a>(raw_line: &'a str, buffer: &'a mut String) -> &'a str {
     let leading_spaces = leading_whitespace_len(raw_line);
-    if is_already_normalized(&raw_line.as_bytes()[leading_spaces..]) {
+    if is_already_normalized(&raw_line[leading_spaces..]) {
         raw_line
     } else {
         buffer.clear();
@@ -628,7 +611,7 @@ pub fn load_fast(tree: &mut Tree, lines: &[&str], run_post_load: bool) -> Result
         // Mirrors the full parser: lines that already have single-space separators and
         // no trailing whitespace — nearly all of them — are borrowed as-is instead of
         // being rebuilt word by word.
-        let normalized_line: &str = if is_already_normalized(processed_trimmed.as_bytes()) {
+        let normalized_line: &str = if is_already_normalized(processed_trimmed) {
             processed_trimmed
         } else {
             normalized.clear();
