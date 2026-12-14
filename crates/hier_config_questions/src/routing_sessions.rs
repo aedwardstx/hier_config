@@ -7,10 +7,15 @@
 //!   OSPF area agreement, and passive-interface status across adjacent peers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use hier_config_dataplane::{Dataplane, RibNextHop, VrfRib, resolve_local_bgp_ip};
-use hier_config_ir::{BgpNeighbor, BgpProcess, DEFAULT_VRF, NeutralConfig, SwitchportMode};
+use hier_config_dataplane::{
+    CompactNextHop, Dataplane, MAX_RECURSION_DEPTH, PackedRibEntry, PackedVrfRib, RouteArena,
+};
+use hier_config_ir::{
+    BgpNeighbor, BgpProcess, DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig,
+    SwitchportMode,
+};
 use hier_config_topology::NodeInterface;
 use serde::{Deserialize, Serialize};
 
@@ -110,6 +115,7 @@ impl BgpSessionCompatibilityQuestion {
         ];
 
         let snapshot = dataplane.snapshot();
+        let route_arena = dataplane.route_arena();
         let ip_owners = build_ip_owner_map(dataplane);
         let direct_l3 = build_direct_l3_set(dataplane);
         let mut rows = Vec::new();
@@ -119,7 +125,7 @@ impl BgpSessionCompatibilityQuestion {
                 continue;
             }
             for bgp in &device.model.bgp_processes {
-                let local_rib = dataplane.vrf_rib(device_name, &bgp.vrf);
+                let local_rib = dataplane.packed_vrf_rib(device_name, &bgp.vrf);
                 for nbr in bgp.neighbors.values() {
                     let row = evaluate_bgp_neighbor(
                         device_name,
@@ -127,6 +133,7 @@ impl BgpSessionCompatibilityQuestion {
                         bgp,
                         nbr,
                         local_rib,
+                        route_arena,
                         dataplane,
                         &ip_owners,
                         &direct_l3,
@@ -146,12 +153,13 @@ fn evaluate_bgp_neighbor(
     device_model: &NeutralConfig,
     bgp: &BgpProcess,
     nbr: &BgpNeighbor,
-    local_rib: Option<&VrfRib>,
+    local_rib: Option<&PackedVrfRib>,
+    route_arena: &RouteArena,
     dataplane: &Dataplane,
     ip_owners: &BTreeMap<(String, IpAddr), String>,
     direct_l3: &BTreeSet<(String, IpAddr, IpAddr)>,
 ) -> AnswerRow {
-    let local_ip = resolve_local_bgp_ip(device_model, &bgp.vrf, nbr, local_rib);
+    let local_ip = resolve_local_bgp_ip_packed(device_model, &bgp.vrf, nbr, local_rib, route_arena);
     let remote_node = ip_owners.get(&(bgp.vrf.clone(), nbr.peer_ip)).cloned();
 
     let Some(remote_as) = nbr.remote_as else {
@@ -296,7 +304,8 @@ fn evaluate_bgp_neighbor(
         peer_nbr,
         is_ebgp,
         local_rib,
-        dataplane.vrf_rib(&peer_node_name, &bgp.vrf),
+        dataplane.packed_vrf_rib(&peer_node_name, &bgp.vrf),
+        route_arena,
         direct_l3,
     );
 
@@ -322,8 +331,9 @@ fn check_reciprocal_bgp_compatibility(
     nbr: &BgpNeighbor,
     peer_nbr: &BgpNeighbor,
     is_ebgp: bool,
-    local_rib: Option<&VrfRib>,
-    peer_rib: Option<&VrfRib>,
+    local_rib: Option<&PackedVrfRib>,
+    peer_rib: Option<&PackedVrfRib>,
+    route_arena: &RouteArena,
     direct_l3: &BTreeSet<(String, IpAddr, IpAddr)>,
 ) -> (BgpSessionStatus, &'static str) {
     if !peer_nbr.enabled {
@@ -367,7 +377,9 @@ fn check_reciprocal_bgp_compatibility(
                 "eBGP peer not directly connected without multihop on both peers",
             );
         }
-        if !rib_reaches_ip(local_rib, nbr.peer_ip) || !rib_reaches_ip(peer_rib, local_ip) {
+        if !rib_reaches_ip(local_rib, route_arena, nbr.peer_ip)
+            || !rib_reaches_ip(peer_rib, route_arena, local_ip)
+        {
             return (
                 BgpSessionStatus::Incompatible,
                 "peer IP is not reachable in RIB",
@@ -618,14 +630,172 @@ fn build_direct_l3_set(dataplane: &Dataplane) -> BTreeSet<(String, IpAddr, IpAdd
         .collect()
 }
 
-fn rib_reaches_ip(rib: Option<&VrfRib>, ip: IpAddr) -> bool {
-    let Some(vrf_rib) = rib else {
+fn longest_prefix_match_packed<'a>(
+    packed: &'a PackedVrfRib,
+    route_arena: &RouteArena,
+    ip: IpAddr,
+) -> Option<(IpPrefix, &'a [PackedRibEntry])> {
+    if packed.is_empty() {
+        return None;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let ip_bits = v4.to_bits();
+            for len in (0..=32u8).rev() {
+                let net_bits = if len == 0 {
+                    0
+                } else {
+                    ip_bits & (!0u32 << (32 - len))
+                };
+                let prefix = IpPrefix::V4(
+                    Ipv4Prefix::new(Ipv4Addr::from_bits(net_bits), len)
+                        .unwrap_or_else(|_| unreachable!()),
+                );
+                let hits = packed.lookup_prefix(prefix, route_arena);
+                if !hits.is_empty() {
+                    return Some((prefix, hits));
+                }
+            }
+        }
+        IpAddr::V6(v6) => {
+            let ip_bits = v6.to_bits();
+            for len in (0..=128u8).rev() {
+                let net_bits = if len == 0 {
+                    0
+                } else {
+                    ip_bits & (!0u128 << (128 - len))
+                };
+                let prefix = IpPrefix::V6(
+                    Ipv6Prefix::new(Ipv6Addr::from_bits(net_bits), len)
+                        .unwrap_or_else(|_| unreachable!()),
+                );
+                let hits = packed.lookup_prefix(prefix, route_arena);
+                if !hits.is_empty() {
+                    return Some((prefix, hits));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_egress_iface_packed<'a>(
+    packed: &'a PackedVrfRib,
+    route_arena: &RouteArena,
+    ip: IpAddr,
+    depth: usize,
+    visited: &mut [IpPrefix; MAX_RECURSION_DEPTH + 2],
+    visited_len: usize,
+) -> Option<&'a str> {
+    if depth > MAX_RECURSION_DEPTH {
+        return None;
+    }
+    let (matched_prefix, entries) = longest_prefix_match_packed(packed, route_arena, ip)?;
+    if visited[..visited_len].contains(&matched_prefix) {
+        return None;
+    }
+    visited[visited_len] = matched_prefix;
+    let first_entry = entries.first()?;
+    let nhs = route_arena.next_hop_groups.get(first_entry.nh_group)?;
+    for &nh in nhs {
+        match nh {
+            CompactNextHop::Connected { iface } | CompactNextHop::Forward { iface, .. } => {
+                if let Some(name) = packed.ifaces().get(usize::from(iface.0)) {
+                    return Some(name.as_str());
+                }
+            }
+            CompactNextHop::Ip { neighbor } => {
+                if let Some(&addr) = packed.neighbors().get(usize::from(neighbor.0))
+                    && let Some(name) = resolve_egress_iface_packed(
+                        packed,
+                        route_arena,
+                        addr,
+                        depth + 1,
+                        visited,
+                        visited_len + 1,
+                    )
+                {
+                    return Some(name);
+                }
+            }
+            CompactNextHop::Discard | CompactNextHop::NextVrf { .. } => {}
+        }
+    }
+    None
+}
+
+fn resolve_local_bgp_ip_packed(
+    config: &NeutralConfig,
+    vrf: &str,
+    nbr: &BgpNeighbor,
+    local_rib: Option<&PackedVrfRib>,
+    route_arena: &RouteArena,
+) -> Option<IpAddr> {
+    if let Some(ip) = nbr.local_address {
+        return Some(ip);
+    }
+    if let Some(src_iface) = &nbr.update_source
+        && let Some(iface) = config.interfaces.get(src_iface)
+        && iface.enabled
+    {
+        return match nbr.peer_ip {
+            IpAddr::V4(_) => iface.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr())),
+            IpAddr::V6(_) => iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr())),
+        };
+    }
+
+    for iface in config.interfaces.values() {
+        if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+            continue;
+        }
+        match nbr.peer_ip {
+            IpAddr::V4(peer_v4) => {
+                for p in &iface.ipv4_addresses {
+                    if p.canonical().contains(peer_v4) {
+                        return Some(IpAddr::V4(p.addr()));
+                    }
+                }
+            }
+            IpAddr::V6(peer_v6) => {
+                for p in &iface.ipv6_addresses {
+                    if p.canonical().contains(peer_v6) {
+                        return Some(IpAddr::V6(p.addr()));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(packed) = local_rib {
+        let dummy = IpPrefix::V4(
+            Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0).unwrap_or_else(|_| unreachable!()),
+        );
+        let mut visited = [dummy; MAX_RECURSION_DEPTH + 2];
+        if let Some(name) =
+            resolve_egress_iface_packed(packed, route_arena, nbr.peer_ip, 0, &mut visited, 0)
+            && let Some(iface) = config.interfaces.get(name)
+        {
+            return match nbr.peer_ip {
+                IpAddr::V4(_) => iface.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr())),
+                IpAddr::V6(_) => iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr())),
+            };
+        }
+    }
+
+    None
+}
+
+fn rib_reaches_ip(rib: Option<&PackedVrfRib>, route_arena: &RouteArena, ip: IpAddr) -> bool {
+    let Some(packed) = rib else {
         return false;
     };
-    let Some((_prefix, routes)) = vrf_rib.longest_prefix_match(ip) else {
+    let Some((_prefix, entries)) = longest_prefix_match_packed(packed, route_arena, ip) else {
         return false;
     };
-    routes
-        .iter()
-        .any(|r| !matches!(r.next_hop, RibNextHop::Discard))
+    entries.iter().any(|entry| {
+        route_arena
+            .next_hop_groups
+            .get(entry.nh_group)
+            .is_some_and(|nhs| nhs.iter().any(|nh| !matches!(nh, CompactNextHop::Discard)))
+    })
 }

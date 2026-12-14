@@ -23,8 +23,9 @@ use hier_config_ir::{
     RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
 };
 use hier_config_questions::{
-    AnswerTable, AnswerValue, BgpRibQuestion, HeaderConstraint, LpmRoutesQuestion,
-    MultipathConsistencyQuestion, PrefixTracerQuestion, RoutesQuestion,
+    AnswerTable, AnswerValue, BgpRibQuestion, BgpSessionCompatibilityQuestion, BgpSessionStatus,
+    HeaderConstraint, LpmRoutesQuestion, MultipathConsistencyQuestion, PrefixTracerQuestion,
+    RoutesQuestion,
 };
 use hier_config_topology::NetworkSnapshot;
 
@@ -778,4 +779,165 @@ fn lpm_bgp_rib_multipath_consistency_and_prefix_tracer_questions() {
         assert_eq!(parsed.len(), table.len());
         assert_eq!(parsed.to_json().expect("re-serialize"), serialized);
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
+    // r1 (AS 65001) --[direct eBGP]-- r2 (AS 65002) --[OSPF + multihop iBGP]-- r3 (AS 65002)
+    // Plus r1 <-> r3 multihop eBGP where r1 has only a Discard route to r3's Loopback0 (INCOMPATIBLE).
+    let mut r1 = NeutralConfig::new();
+    r1.hostname = Some("r1".to_string());
+    r1.interfaces.insert(
+        "Loopback0".to_string(),
+        make_iface("Loopback0", "192.0.2.1/32"),
+    );
+    r1.interfaces.insert(
+        "Ethernet1".to_string(),
+        make_iface("Ethernet1", "10.10.12.1/30"),
+    );
+    r1.static_routes.push(make_static(
+        DEFAULT_VRF,
+        "192.0.2.3/32",
+        StaticRouteNextHop::Discard,
+        None,
+    ));
+    let mut bgp1 = BgpProcess::new(65_001);
+    bgp1.router_id = Some(Ipv4Addr::new(192, 0, 2, 1));
+    let mut n12 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 10, 12, 2)));
+    n12.remote_as = Some(65_002);
+    bgp1.neighbors.insert(n12.peer_ip, n12);
+    let mut n13 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)));
+    n13.remote_as = Some(65_002);
+    n13.update_source = Some("Loopback0".to_string());
+    n13.ebgp_multihop = Some(2);
+    bgp1.neighbors.insert(n13.peer_ip, n13);
+    r1.bgp_processes.push(bgp1);
+
+    let mut r2 = NeutralConfig::new();
+    r2.hostname = Some("r2".to_string());
+    r2.interfaces.insert(
+        "Loopback0".to_string(),
+        make_iface("Loopback0", "192.0.2.2/32"),
+    );
+    r2.interfaces.insert(
+        "Ethernet1".to_string(),
+        make_iface("Ethernet1", "10.10.12.2/30"),
+    );
+    r2.interfaces.insert(
+        "Ethernet2".to_string(),
+        make_iface("Ethernet2", "10.10.23.1/30"),
+    );
+    let mut ospf2 = OspfProcess::new("1");
+    ospf2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
+    ospf2.networks.push(OspfNetwork {
+        prefix: v4("192.0.2.2/32"),
+        area: 0,
+    });
+    ospf2.networks.push(OspfNetwork {
+        prefix: v4("10.10.23.0/30"),
+        area: 0,
+    });
+    r2.ospf_processes.push(ospf2);
+    let mut bgp2 = BgpProcess::new(65_002);
+    bgp2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
+    let mut n21 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 10, 12, 1)));
+    n21.remote_as = Some(65_001);
+    bgp2.neighbors.insert(n21.peer_ip, n21);
+    let mut n23 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)));
+    n23.remote_as = Some(65_002);
+    n23.update_source = Some("Loopback0".to_string());
+    bgp2.neighbors.insert(n23.peer_ip, n23);
+    r2.bgp_processes.push(bgp2);
+
+    let mut r3 = NeutralConfig::new();
+    r3.hostname = Some("r3".to_string());
+    r3.interfaces.insert(
+        "Loopback0".to_string(),
+        make_iface("Loopback0", "192.0.2.3/32"),
+    );
+    r3.interfaces.insert(
+        "Ethernet1".to_string(),
+        make_iface("Ethernet1", "10.10.23.2/30"),
+    );
+    let mut ospf3 = OspfProcess::new("1");
+    ospf3.router_id = Some(Ipv4Addr::new(192, 0, 2, 3));
+    ospf3.networks.push(OspfNetwork {
+        prefix: v4("192.0.2.3/32"),
+        area: 0,
+    });
+    ospf3.networks.push(OspfNetwork {
+        prefix: v4("10.10.23.0/30"),
+        area: 0,
+    });
+    r3.ospf_processes.push(ospf3);
+    let mut bgp3 = BgpProcess::new(65_002);
+    bgp3.router_id = Some(Ipv4Addr::new(192, 0, 2, 3));
+    let mut n32 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
+    n32.remote_as = Some(65_002);
+    n32.update_source = Some("Loopback0".to_string());
+    bgp3.neighbors.insert(n32.peer_ip, n32);
+    let mut n31 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+    n31.remote_as = Some(65_001);
+    n31.update_source = Some("Loopback0".to_string());
+    n31.ebgp_multihop = Some(2);
+    bgp3.neighbors.insert(n31.peer_ip, n31);
+    r3.bgp_processes.push(bgp3);
+
+    let snap = NetworkSnapshot::new()
+        .with_device("r1", NeutralDeviceConfig::from_model(r1))
+        .with_device("r2", NeutralDeviceConfig::from_model(r2))
+        .with_device("r3", NeutralDeviceConfig::from_model(r3));
+    let dp = Dataplane::from_snapshot(&snap);
+    assert!(dp.report().converged);
+    assert!(!dp.has_unpacked_ribs());
+
+    let table = BgpSessionCompatibilityQuestion::new().execute(&dp);
+    assert!(
+        !dp.has_unpacked_ribs(),
+        "BgpSessionCompatibilityQuestion must not unpack full VrfRib cache"
+    );
+    assert_eq!(table.len(), 6);
+
+    let status_of = |node: &str, remote_ip: &str| -> Option<&str> {
+        table
+            .rows()
+            .iter()
+            .find(|r| {
+                r.get("node").and_then(AnswerValue::as_str) == Some(node)
+                    && r.get("remote_ip").and_then(AnswerValue::as_str) == Some(remote_ip)
+            })
+            .and_then(|r| r.get("status"))
+            .and_then(AnswerValue::as_str)
+    };
+
+    // Direct eBGP: r1 <-> r2
+    assert_eq!(
+        status_of("r1", "10.10.12.2"),
+        Some(BgpSessionStatus::UniqueMatch.as_str())
+    );
+    assert_eq!(
+        status_of("r2", "10.10.12.1"),
+        Some(BgpSessionStatus::UniqueMatch.as_str())
+    );
+
+    // Multihop iBGP over OSPF: r2 <-> r3
+    assert_eq!(
+        status_of("r2", "192.0.2.3"),
+        Some(BgpSessionStatus::UniqueMatch.as_str())
+    );
+    assert_eq!(
+        status_of("r3", "192.0.2.2"),
+        Some(BgpSessionStatus::UniqueMatch.as_str())
+    );
+
+    // Multihop eBGP with Discard route: r1 <-> r3
+    assert_eq!(
+        status_of("r1", "192.0.2.3"),
+        Some(BgpSessionStatus::Incompatible.as_str())
+    );
+    assert_eq!(
+        status_of("r3", "192.0.2.1"),
+        Some(BgpSessionStatus::Incompatible.as_str())
+    );
 }
