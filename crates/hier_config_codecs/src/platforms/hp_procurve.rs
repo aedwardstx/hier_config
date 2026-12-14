@@ -10,7 +10,7 @@
 //! [`hier_config_ir::ResidualConfig`].
 
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::nac_codecs::{
     emit_procurve_nac, lower_procurve_nac_global_leaf, lower_procurve_nac_section,
@@ -18,12 +18,14 @@ use crate::nac_codecs::{
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::eigrp_rip::RipProcess;
-use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
+use hier_config_ir::nac::{NacUserRole, SwitchportNacPolicy};
+use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange};
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{OspfArea, OspfNetwork, OspfProcess, parse_ospf_area};
 use hier_config_ir::schema::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralInterface, NeutralVlan,
-    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, SwitchportMode,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
+    NeutralInterface, NeutralVlan, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
+    SwitchportMode,
 };
 use hier_config_ir::stp::{StpConfig, StpInterfaceConfig, StpMode};
 
@@ -274,7 +276,80 @@ fn lower_global_leaf(text: &str, model: &mut NeutralConfig) -> bool {
             return true;
         }
     }
-    lower_procurve_nac_global_leaf(text, model)
+    lower_procurve_nac_global_leaf(text, model) || lower_procurve_nac_extra_leaf(text, model)
+}
+
+fn lower_procurve_nac_extra_leaf(text: &str, model: &mut NeutralConfig) -> bool {
+    let Some(rest) = text.trim().strip_prefix("aaa port-access ") else {
+        return false;
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    match tokens.as_slice() {
+        [kind, port_spec, subcmd, val]
+            if kind.eq_ignore_ascii_case("authenticator")
+                && subcmd.eq_ignore_ascii_case("client-limit")
+                && val.parse::<u16>().is_ok()
+                && looks_like_port_spec(port_spec) =>
+        {
+            let ports = expand_procurve_port_list(port_spec);
+            if ports.is_empty() {
+                return false;
+            }
+            for port in ports {
+                model
+                    .defined_structures
+                    .insert(StructureId::new(StructureKind::Interface, port.clone()));
+                let iface = model
+                    .interfaces
+                    .entry(port.clone())
+                    .or_insert_with(|| NeutralInterface::new(port));
+                iface
+                    .nac_policy
+                    .get_or_insert_with(SwitchportNacPolicy::default)
+                    .dot1x_enabled = true;
+            }
+            true
+        }
+        [kind, port_spec, subcmd, val]
+            if kind.eq_ignore_ascii_case("mac-based")
+                && subcmd.eq_ignore_ascii_case("addr-limit")
+                && val.parse::<u16>().is_ok()
+                && looks_like_port_spec(port_spec) =>
+        {
+            let ports = expand_procurve_port_list(port_spec);
+            if ports.is_empty() {
+                return false;
+            }
+            for port in ports {
+                model
+                    .defined_structures
+                    .insert(StructureId::new(StructureKind::Interface, port.clone()));
+                let iface = model
+                    .interfaces
+                    .entry(port.clone())
+                    .or_insert_with(|| NeutralInterface::new(port));
+                iface
+                    .nac_policy
+                    .get_or_insert_with(SwitchportNacPolicy::default)
+                    .mab_enabled = true;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn looks_like_port_spec(spec: &str) -> bool {
+    if spec.is_empty() {
+        return false;
+    }
+    if spec.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    spec.split(',').all(|part| {
+        let tok = part.trim();
+        !tok.is_empty() && tok.chars().any(|c| c.is_ascii_digit())
+    })
 }
 
 fn lower_section(
@@ -304,6 +379,23 @@ fn lower_section(
         let acl_name = unquote(rest);
         if !acl_name.is_empty() {
             lower_acl_section(tree, section_id, &acl_name, model, consumed);
+            return;
+        }
+    }
+    if let Some(rest) = header
+        .strip_prefix("ipv6 access-list extended ")
+        .or_else(|| header.strip_prefix("ipv6 access-list "))
+    {
+        let acl_name = unquote(rest);
+        if !acl_name.is_empty() {
+            lower_ipv6_acl_section(tree, section_id, &acl_name, model, consumed);
+            return;
+        }
+    }
+    if let Some(rest) = header.strip_prefix("policy user ") {
+        let policy_name = unquote(rest);
+        if !policy_name.is_empty() {
+            lower_policy_user_section(tree, section_id, &policy_name, model, consumed);
             return;
         }
     }
@@ -339,45 +431,7 @@ fn lower_vlan_section(
         let Some(child) = tree.get(child_id) else {
             continue;
         };
-        let line = child.text.trim();
-        let handled = if let Some(rest) = line.strip_prefix("name ") {
-            if let Some(v) = model.vlans.get_mut(&vlan_id) {
-                v.name = Some(unquote(rest));
-            }
-            true
-        } else if let Some(rest) = line.strip_prefix("ip address ") {
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if let Some((pfx, _)) = parse_ipv4_prefix_tokens(&tokens) {
-                let svi = model
-                    .interfaces
-                    .entry(svi_name.clone())
-                    .or_insert_with(|| NeutralInterface::new(svi_name.clone()));
-                if !svi.ipv4_addresses.contains(&pfx) {
-                    svi.ipv4_addresses.push(pfx);
-                }
-                true
-            } else {
-                false
-            }
-        } else if let Some(rest) = line.strip_prefix("untagged ") {
-            for port in expand_procurve_port_list(rest) {
-                assign_untagged_vlan(model, &port, vlan_id);
-            }
-            true
-        } else if let Some(rest) = line.strip_prefix("tagged ") {
-            for port in expand_procurve_port_list(rest) {
-                assign_tagged_vlan(model, &port, vlan_id);
-            }
-            true
-        } else if let Some(rest) = line.strip_prefix("ip access-group ") {
-            apply_acl_attachment(model, &svi_name, rest)
-        } else if let Some(rest) = line.strip_prefix("ip ospf ") {
-            lower_vlan_ospf(model, rest)
-        } else {
-            false
-        };
-
-        if handled {
+        if lower_vlan_section_line(child.text.trim(), vlan_id, &svi_name, model) {
             consumed.mark(child_id);
         } else {
             all_consumed = false;
@@ -386,6 +440,54 @@ fn lower_vlan_section(
 
     if all_consumed {
         consumed.mark(section_id);
+    }
+}
+
+fn lower_vlan_section_line(
+    line: &str,
+    vlan_id: u16,
+    svi_name: &str,
+    model: &mut NeutralConfig,
+) -> bool {
+    if let Some(rest) = line.strip_prefix("name ") {
+        if let Some(v) = model.vlans.get_mut(&vlan_id) {
+            v.name = Some(unquote(rest));
+        }
+        true
+    } else if let Some(rest) = line.strip_prefix("ip address ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let Some((pfx, _)) = parse_ipv4_prefix_tokens(&tokens) {
+            let svi = model
+                .interfaces
+                .entry(svi_name.to_string())
+                .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
+            if !svi.ipv4_addresses.contains(&pfx) {
+                svi.ipv4_addresses.push(pfx);
+            }
+            true
+        } else {
+            false
+        }
+    } else if line.eq_ignore_ascii_case("no ip address") {
+        true
+    } else if let Some(rest) = line.strip_prefix("untagged ") {
+        for port in expand_procurve_port_list(rest) {
+            assign_untagged_vlan(model, &port, vlan_id);
+        }
+        true
+    } else if let Some(rest) = line.strip_prefix("tagged ") {
+        for port in expand_procurve_port_list(rest) {
+            assign_tagged_vlan(model, &port, vlan_id);
+        }
+        true
+    } else if let Some(rest) = line.strip_prefix("ip access-group ") {
+        apply_acl_attachment(model, svi_name, rest)
+    } else if let Some(rest) = line.strip_prefix("ipv6 access-group ") {
+        apply_ipv6_acl_attachment(model, svi_name, rest)
+    } else if let Some(rest) = line.strip_prefix("ip ospf ") {
+        lower_vlan_ospf(model, rest)
+    } else {
+        false
     }
 }
 
@@ -473,6 +575,10 @@ fn lower_interface_section(
             ports
                 .iter()
                 .all(|port| apply_acl_attachment(model, port, rest))
+        } else if let Some(rest) = line.strip_prefix("ipv6 access-group ") {
+            ports
+                .iter()
+                .all(|port| apply_ipv6_acl_attachment(model, port, rest))
         } else {
             false
         };
@@ -553,6 +659,33 @@ fn apply_acl_attachment(model: &mut NeutralConfig, iface_name: &str, rest: &str)
     }
 }
 
+fn apply_ipv6_acl_attachment(model: &mut NeutralConfig, iface_name: &str, rest: &str) -> bool {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return false;
+    }
+    let dir = tokens.last().copied().unwrap_or_default();
+    let acl_name = unquote(&tokens[..tokens.len() - 1].join(" "));
+    if acl_name.is_empty() {
+        return false;
+    }
+    let iface = model
+        .interfaces
+        .entry(iface_name.to_string())
+        .or_insert_with(|| NeutralInterface::new(iface_name.to_string()));
+    match dir.to_ascii_lowercase().as_str() {
+        "in" | "vlan-in" | "vlan" => {
+            iface.ingress_ipv6_acl = Some(acl_name);
+            true
+        }
+        "out" => {
+            iface.egress_ipv6_acl = Some(acl_name);
+            true
+        }
+        _ => false,
+    }
+}
+
 fn lower_static_route(text: &str, model: &mut NeutralConfig) -> bool {
     let tokens: Vec<&str> = text
         .strip_prefix("ip route ")
@@ -625,6 +758,17 @@ fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
         return true;
     }
     match tokens[1].to_ascii_lowercase().as_str() {
+        "mode" if tokens.len() >= 3 => {
+            let mode = match tokens[2].to_ascii_lowercase().as_str() {
+                "rapid-pvst" | "rapid-pvst+" | "rstp" => StpMode::RapidPvst,
+                "mstp" | "mst" => StpMode::Mstp,
+                "pvst" | "stp" => StpMode::Pvst,
+                _ => return false,
+            };
+            let stp = model.stp.get_or_insert_with(|| StpConfig::new(mode));
+            stp.mode = mode;
+            true
+        }
         "force-version" if tokens.len() >= 3 => {
             let stp = model
                 .stp
@@ -650,63 +794,81 @@ fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
             }
         }
         port_tok => {
-            let ports = expand_procurve_port_list(port_tok);
-            if ports.is_empty() || tokens.len() < 3 {
+            if !looks_like_port_spec(port_tok) || tokens.len() < 3 {
                 return false;
             }
+            let ports = expand_procurve_port_list(port_tok);
+            if ports.is_empty() {
+                return false;
+            }
+            let Some(parsed) = parse_procurve_stp_port_attrs(&tokens[2..]) else {
+                return false;
+            };
             model
                 .stp
                 .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
-            match tokens[2].to_ascii_lowercase().as_str() {
-                "path-cost" if tokens.len() >= 4 => {
-                    if let Ok(cost) = tokens[3].parse::<u32>() {
-                        for port in ports {
-                            let iface = model
-                                .interfaces
-                                .entry(port.clone())
-                                .or_insert_with(|| NeutralInterface::new(port));
-                            iface
-                                .stp
-                                .get_or_insert_with(StpInterfaceConfig::default)
-                                .cost = Some(cost);
-                        }
-                        return true;
-                    }
-                    false
+            for port in ports {
+                model
+                    .defined_structures
+                    .insert(StructureId::new(StructureKind::Interface, port.clone()));
+                let iface = model
+                    .interfaces
+                    .entry(port.clone())
+                    .or_insert_with(|| NeutralInterface::new(port));
+                let cfg = iface.stp.get_or_insert_with(StpInterfaceConfig::default);
+                if let Some(cost) = parsed.cost {
+                    cfg.cost = Some(cost);
                 }
-                "priority" if tokens.len() >= 4 => {
-                    if let Ok(p) = tokens[3].parse::<u8>() {
-                        for port in ports {
-                            let iface = model
-                                .interfaces
-                                .entry(port.clone())
-                                .or_insert_with(|| NeutralInterface::new(port));
-                            iface
-                                .stp
-                                .get_or_insert_with(StpInterfaceConfig::default)
-                                .port_priority = Some(p);
-                        }
-                        return true;
-                    }
-                    false
+                if let Some(prio) = parsed.port_priority {
+                    cfg.port_priority = Some(prio);
                 }
-                "admin-edge-port" => {
-                    for port in ports {
-                        let iface = model
-                            .interfaces
-                            .entry(port.clone())
-                            .or_insert_with(|| NeutralInterface::new(port));
-                        iface
-                            .stp
-                            .get_or_insert_with(StpInterfaceConfig::default)
-                            .portfast = true;
-                    }
-                    true
+                if parsed.portfast {
+                    cfg.portfast = true;
                 }
-                _ => false,
+                if parsed.bpdu_guard {
+                    cfg.bpdu_guard = true;
+                }
+                if parsed.root_guard {
+                    cfg.root_guard = true;
+                }
             }
+            true
         }
     }
+}
+
+fn parse_procurve_stp_port_attrs(tokens: &[&str]) -> Option<StpInterfaceConfig> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut cfg = StpInterfaceConfig::default();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        match tokens[idx].to_ascii_lowercase().as_str() {
+            "path-cost" if idx + 1 < tokens.len() => {
+                cfg.cost = Some(tokens[idx + 1].parse::<u32>().ok()?);
+                idx += 2;
+            }
+            "priority" if idx + 1 < tokens.len() => {
+                cfg.port_priority = Some(tokens[idx + 1].parse::<u8>().ok()?);
+                idx += 2;
+            }
+            "admin-edge-port" => {
+                cfg.portfast = true;
+                idx += 1;
+            }
+            "bpdu-protection" => {
+                cfg.bpdu_guard = true;
+                idx += 1;
+            }
+            "root-guard" => {
+                cfg.root_guard = true;
+                idx += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(cfg)
 }
 
 fn lower_trunk(text: &str, model: &mut NeutralConfig) -> bool {
@@ -772,6 +934,81 @@ fn lower_acl_section(
     }
 }
 
+fn parse_procurve_port(tok: &str) -> Option<u16> {
+    if let Ok(p) = tok.parse::<u16>() {
+        return Some(p);
+    }
+    match tok.to_ascii_lowercase().as_str() {
+        "ftp-data" => Some(20),
+        "ftp" => Some(21),
+        "ssh" => Some(22),
+        "telnet" => Some(23),
+        "smtp" => Some(25),
+        "domain" | "dns" => Some(53),
+        "bootps" => Some(67),
+        "bootpc" => Some(68),
+        "tftp" => Some(69),
+        "www" | "http" => Some(80),
+        "pop3" => Some(110),
+        "ntp" => Some(123),
+        "snmp" => Some(161),
+        "snmptrap" => Some(162),
+        "bgp" => Some(179),
+        "ldap" => Some(389),
+        "https" => Some(443),
+        "syslog" => Some(514),
+        "ldaps" => Some(636),
+        _ => None,
+    }
+}
+
+fn parse_procurve_port_clause(tokens: &[&str]) -> Option<(PortRange, usize)> {
+    let op = tokens.first()?.to_ascii_lowercase();
+    match op.as_str() {
+        "eq" if tokens.len() >= 2 => {
+            let port = parse_procurve_port(tokens[1])?;
+            Some((PortRange::new(port, port).ok()?, 2))
+        }
+        "range" if tokens.len() >= 3 => {
+            let start = parse_procurve_port(tokens[1])?;
+            let end = parse_procurve_port(tokens[2])?;
+            Some((PortRange::new(start, end).ok()?, 3))
+        }
+        "lt" if tokens.len() >= 2 => {
+            let port = parse_procurve_port(tokens[1])?;
+            if port == 0 {
+                return None;
+            }
+            Some((PortRange::new(0, port - 1).ok()?, 2))
+        }
+        "gt" if tokens.len() >= 2 => {
+            let port = parse_procurve_port(tokens[1])?;
+            if port == u16::MAX {
+                return None;
+            }
+            Some((PortRange::new(port + 1, u16::MAX).ok()?, 2))
+        }
+        _ => None,
+    }
+}
+
+fn parse_procurve_protocol(tok: &str, is_v6: bool) -> Option<IpProtocol> {
+    match tok.to_ascii_lowercase().as_str() {
+        "ip" if !is_v6 => Some(IpProtocol::Any),
+        "ipv6" if is_v6 => Some(IpProtocol::Any),
+        "tcp" => Some(IpProtocol::Tcp),
+        "udp" => Some(IpProtocol::Udp),
+        "icmp" if !is_v6 => Some(IpProtocol::Icmp),
+        "icmp" | "icmpv6" if is_v6 => Some(IpProtocol::Icmpv6),
+        "igmp" => Some(IpProtocol::Igmp),
+        "gre" => Some(IpProtocol::Gre),
+        "esp" => Some(IpProtocol::Esp),
+        "ah" => Some(IpProtocol::Ah),
+        "ospf" => Some(IpProtocol::Ospf),
+        other => other.parse::<u8>().ok().map(IpProtocol::Number),
+    }
+}
+
 fn parse_procurve_acl_line(line: &str, default_seq: u32) -> Option<AclLine> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() < 2 {
@@ -787,17 +1024,23 @@ fn parse_procurve_acl_line(line: &str, default_seq: u32) -> Option<AclLine> {
         "deny" => AclAction::Deny,
         _ => return None,
     };
-    let proto_tok = tokens.get(idx + 1)?.to_ascii_lowercase();
-    let (protocol, mut cursor) = match proto_tok.as_str() {
-        "ip" | "any" => (IpProtocol::Any, idx + 2),
-        "tcp" => (IpProtocol::Tcp, idx + 2),
-        "udp" => (IpProtocol::Udp, idx + 2),
-        "icmp" => (IpProtocol::Icmp, idx + 2),
-        _ => (IpProtocol::Any, idx + 1),
+    let proto_tok = tokens.get(idx + 1)?;
+    let (protocol, mut cursor) = match parse_procurve_protocol(proto_tok, false) {
+        Some(proto) => (proto, idx + 2),
+        None => (IpProtocol::Any, idx + 1),
     };
 
     let (src_prefix, src_used) = parse_acl_addr(&tokens[cursor..])?;
     cursor += src_used;
+
+    let mut src_ports = Vec::new();
+    if cursor < tokens.len()
+        && let Some((range, used)) = parse_procurve_port_clause(&tokens[cursor..])
+    {
+        src_ports.push(range);
+        cursor += used;
+    }
+
     let (dst_prefix, dst_used) = if cursor < tokens.len() {
         parse_acl_addr(&tokens[cursor..]).unwrap_or((None, 0))
     } else {
@@ -806,12 +1049,21 @@ fn parse_procurve_acl_line(line: &str, default_seq: u32) -> Option<AclLine> {
     cursor += dst_used;
 
     let mut dst_ports = Vec::new();
-    if cursor + 1 < tokens.len()
-        && tokens[cursor].eq_ignore_ascii_case("eq")
-        && let Ok(port) = tokens[cursor + 1].parse::<u16>()
-        && let Ok(range) = PortRange::new(port, port)
+    if cursor < tokens.len()
+        && let Some((range, used)) = parse_procurve_port_clause(&tokens[cursor..])
     {
         dst_ports.push(range);
+        cursor += used;
+    }
+
+    let mut log = false;
+    while cursor < tokens.len() {
+        if tokens[cursor].eq_ignore_ascii_case("log") {
+            log = true;
+            cursor += 1;
+        } else {
+            return None;
+        }
     }
 
     Some(AclLine {
@@ -821,12 +1073,12 @@ fn parse_procurve_acl_line(line: &str, default_seq: u32) -> Option<AclLine> {
         protocol,
         src_prefix,
         dst_prefix,
-        src_ports: Vec::new(),
+        src_ports,
         dst_ports,
         tcp_flags: None,
         icmp_type: None,
         icmp_code: None,
-        log: false,
+        log,
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
@@ -847,14 +1099,231 @@ fn parse_acl_addr(tokens: &[&str]) -> Option<(Option<Ipv4Prefix>, usize)> {
         let pfx = first.parse::<Ipv4Prefix>().ok()?;
         return Some((Some(pfx), 1));
     }
-    if tokens.len() >= 2
-        && let (Ok(ip), Ok(mask_or_wc)) = (first.parse::<Ipv4Addr>(), tokens[1].parse::<Ipv4Addr>())
-    {
-        let plen = mask_to_prefix_len(mask_or_wc).or_else(|| wildcard_to_prefix_len(mask_or_wc))?;
-        let pfx = Ipv4Prefix::new(ip, plen).ok()?;
-        return Some((Some(pfx), 2));
+    if let Ok(ip) = first.parse::<Ipv4Addr>() {
+        if tokens.len() >= 2
+            && let Ok(mask_or_wc) = tokens[1].parse::<Ipv4Addr>()
+            && let Some(plen) =
+                mask_to_prefix_len(mask_or_wc).or_else(|| wildcard_to_prefix_len(mask_or_wc))
+        {
+            let pfx = Ipv4Prefix::new(ip, plen).ok()?;
+            return Some((Some(pfx), 2));
+        }
+        let pfx = Ipv4Prefix::new(ip, 32).ok()?;
+        return Some((Some(pfx), 1));
     }
     None
+}
+
+fn lower_ipv6_acl_section(
+    tree: &Tree,
+    section_id: NodeId,
+    acl_name: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let mut lines = Vec::new();
+    let mut all_consumed = true;
+    let mut auto_seq = 10_u32;
+
+    for child_id in tree.arena[section_id].children.iter() {
+        let Some(child) = tree.get(child_id) else {
+            continue;
+        };
+        if let Some(acl_line) = parse_procurve_ipv6_acl_line(child.text.trim(), auto_seq) {
+            auto_seq = acl_line.sequence.unwrap_or(auto_seq).saturating_add(10);
+            lines.push(acl_line);
+            consumed.mark(child_id);
+        } else {
+            all_consumed = false;
+        }
+    }
+
+    if !lines.is_empty() {
+        model.ipv6_acls.insert(
+            acl_name.to_string(),
+            Ipv6AccessList {
+                name: acl_name.to_string(),
+                lines,
+            },
+        );
+        model.defined_structures.insert(StructureId::new(
+            StructureKind::Ipv6Acl,
+            acl_name.to_string(),
+        ));
+    }
+    if all_consumed {
+        consumed.mark(section_id);
+    }
+}
+
+fn parse_procurve_ipv6_acl_line(line: &str, default_seq: u32) -> Option<Ipv6AclLine> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let (seq, idx) = if let Ok(s) = tokens[0].parse::<u32>() {
+        (s, 1)
+    } else {
+        (default_seq, 0)
+    };
+    let action = match tokens.get(idx)?.to_ascii_lowercase().as_str() {
+        "permit" => AclAction::Permit,
+        "deny" => AclAction::Deny,
+        _ => return None,
+    };
+    let proto_tok = tokens.get(idx + 1)?;
+    let (protocol, mut cursor) = match parse_procurve_protocol(proto_tok, true) {
+        Some(proto) => (proto, idx + 2),
+        None => (IpProtocol::Any, idx + 1),
+    };
+
+    let (src_prefix, src_used) = parse_ipv6_acl_addr(&tokens[cursor..])?;
+    cursor += src_used;
+
+    let mut src_ports = Vec::new();
+    if cursor < tokens.len()
+        && let Some((range, used)) = parse_procurve_port_clause(&tokens[cursor..])
+    {
+        src_ports.push(range);
+        cursor += used;
+    }
+
+    let (dst_prefix, dst_used) = if cursor < tokens.len() {
+        parse_ipv6_acl_addr(&tokens[cursor..]).unwrap_or((None, 0))
+    } else {
+        (None, 0)
+    };
+    cursor += dst_used;
+
+    let mut dst_ports = Vec::new();
+    if cursor < tokens.len()
+        && let Some((range, used)) = parse_procurve_port_clause(&tokens[cursor..])
+    {
+        dst_ports.push(range);
+        cursor += used;
+    }
+
+    let mut log = false;
+    while cursor < tokens.len() {
+        if tokens[cursor].eq_ignore_ascii_case("log") {
+            log = true;
+            cursor += 1;
+        } else {
+            return None;
+        }
+    }
+
+    Some(Ipv6AclLine {
+        name: None,
+        sequence: Some(seq),
+        action,
+        protocol,
+        src_prefix,
+        dst_prefix,
+        src_ports,
+        dst_ports,
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        log,
+    })
+}
+
+fn parse_ipv6_acl_addr(tokens: &[&str]) -> Option<(Option<Ipv6Prefix>, usize)> {
+    let first = *tokens.first()?;
+    if first.eq_ignore_ascii_case("any") {
+        return Some((None, 1));
+    }
+    if first.eq_ignore_ascii_case("host") && tokens.len() >= 2 {
+        let ip = tokens[1].parse::<Ipv6Addr>().ok()?;
+        let pfx = Ipv6Prefix::new(ip, 128).ok()?;
+        return Some((Some(pfx), 2));
+    }
+    if first.contains('/') {
+        let pfx = first.parse::<Ipv6Prefix>().ok()?;
+        return Some((Some(pfx), 1));
+    }
+    if let Ok(ip) = first.parse::<Ipv6Addr>() {
+        let pfx = Ipv6Prefix::new(ip, 128).ok()?;
+        return Some((Some(pfx), 1));
+    }
+    None
+}
+
+fn lower_policy_user_section(
+    tree: &Tree,
+    section_id: NodeId,
+    policy_name: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let mut rules = Vec::new();
+    let mut all_consumed = true;
+    let mut auto_seq = 10_u32;
+
+    for child_id in tree.arena[section_id].children.iter() {
+        let Some(child) = tree.get(child_id) else {
+            continue;
+        };
+        if let Some((seq, canonical_rule)) =
+            parse_procurve_policy_user_line(child.text.trim(), auto_seq)
+        {
+            auto_seq = seq.saturating_add(10);
+            rules.push(canonical_rule);
+            consumed.mark(child_id);
+        } else {
+            all_consumed = false;
+        }
+    }
+
+    let role = model
+        .nac_user_roles
+        .entry(policy_name.to_string())
+        .or_insert_with(|| NacUserRole::new(policy_name));
+    if !rules.is_empty() {
+        role.policy = Some(rules.join("; "));
+    }
+    if all_consumed {
+        consumed.mark(section_id);
+    }
+}
+
+fn parse_procurve_policy_user_line(line: &str, default_seq: u32) -> Option<(u32, String)> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 5 {
+        return None;
+    }
+    let (seq, idx) = if let Ok(s) = tokens[0].parse::<u32>() {
+        (s, 1)
+    } else {
+        (default_seq, 0)
+    };
+    if !tokens.get(idx)?.eq_ignore_ascii_case("class") {
+        return None;
+    }
+    let family = tokens.get(idx + 1)?.to_ascii_lowercase();
+    if family != "ipv4" && family != "ipv6" {
+        return None;
+    }
+    let action_pos = tokens
+        .iter()
+        .enumerate()
+        .skip(idx + 3)
+        .find(|(_, tok)| tok.eq_ignore_ascii_case("action"))
+        .map(|(pos, _)| pos)?;
+    if action_pos + 1 >= tokens.len() || action_pos + 2 != tokens.len() {
+        return None;
+    }
+    let cls_raw = tokens[idx + 2..action_pos].join(" ");
+    let cls = unquote(&cls_raw);
+    if cls.is_empty() {
+        return None;
+    }
+    let action = tokens[action_pos + 1].to_ascii_lowercase();
+    if action != "permit" && action != "deny" {
+        return None;
+    }
+    Some((seq, format!("{seq} class {family} {cls} action {action}")))
 }
 
 fn ensure_default_ospf(model: &mut NeutralConfig) -> &mut OspfProcess {
@@ -1037,8 +1506,51 @@ fn emit_stp(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(), 
                 false,
             )?;
         }
+        if cfg.bpdu_guard {
+            tree.add_child(
+                root,
+                &format!("spanning-tree {port} bpdu-protection"),
+                false,
+                false,
+            )?;
+        }
+        if cfg.root_guard {
+            tree.add_child(
+                root,
+                &format!("spanning-tree {port} root-guard"),
+                false,
+                false,
+            )?;
+        }
     }
     Ok(())
+}
+
+fn format_procurve_port_clause(ports: &[PortRange]) -> String {
+    ports.first().map_or_else(String::new, |r| {
+        if r.start() == r.end() {
+            format!(" eq {}", r.start())
+        } else {
+            format!(" range {} {}", r.start(), r.end())
+        }
+    })
+}
+
+fn format_procurve_protocol(protocol: IpProtocol, is_v6: bool) -> String {
+    match protocol {
+        IpProtocol::Any if is_v6 => "ipv6".to_string(),
+        IpProtocol::Any => "ip".to_string(),
+        IpProtocol::Tcp => "tcp".to_string(),
+        IpProtocol::Udp => "udp".to_string(),
+        IpProtocol::Icmp => "icmp".to_string(),
+        IpProtocol::Icmpv6 => "icmpv6".to_string(),
+        IpProtocol::Igmp => "igmp".to_string(),
+        IpProtocol::Gre => "gre".to_string(),
+        IpProtocol::Esp => "esp".to_string(),
+        IpProtocol::Ah => "ah".to_string(),
+        IpProtocol::Ospf => "ospf".to_string(),
+        IpProtocol::Number(n) => n.to_string(),
+    }
 }
 
 fn emit_acls(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(), RenderError> {
@@ -1057,13 +1569,7 @@ fn emit_acls(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(),
                 AclAction::Permit => "permit",
                 AclAction::Deny => "deny",
             };
-            let proto = match line.protocol {
-                IpProtocol::Tcp => "tcp",
-                IpProtocol::Udp => "udp",
-                IpProtocol::Icmp => "icmp",
-                IpProtocol::Icmpv6 => "icmpv6",
-                _ => "ip",
-            };
+            let proto = format_procurve_protocol(line.protocol, false);
             let src = line.src_prefix.map_or_else(
                 || "any".to_string(),
                 |p| {
@@ -1071,6 +1577,7 @@ fn emit_acls(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(),
                     format!("{ip} {mask}")
                 },
             );
+            let src_port_suffix = format_procurve_port_clause(&line.src_ports);
             let dst = line.dst_prefix.map_or_else(
                 || "any".to_string(),
                 |p| {
@@ -1078,13 +1585,48 @@ fn emit_acls(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(),
                     format!("{ip} {mask}")
                 },
             );
-            let port_suffix = line
-                .dst_ports
-                .first()
-                .map_or_else(String::new, |r| format!(" eq {}", r.start()));
+            let dst_port_suffix = format_procurve_port_clause(&line.dst_ports);
+            let log_suffix = if line.log { " log" } else { "" };
             tree.add_child(
                 hdr,
-                &format!("{seq} {act} {proto} {src} {dst}{port_suffix}"),
+                &format!(
+                    "{seq} {act} {proto} {src}{src_port_suffix} {dst}{dst_port_suffix}{log_suffix}"
+                ),
+                false,
+                false,
+            )?;
+        }
+    }
+    for acl in model.ipv6_acls.values() {
+        let hdr = tree.add_child(
+            root,
+            &format!("ipv6 access-list \"{}\"", acl.name),
+            false,
+            false,
+        )?;
+        for (idx, line) in acl.lines.iter().enumerate() {
+            let seq = line
+                .sequence
+                .unwrap_or_else(|| u32::try_from((idx + 1) * 10).unwrap_or(u32::MAX));
+            let act = match line.action {
+                AclAction::Permit => "permit",
+                AclAction::Deny => "deny",
+            };
+            let proto = format_procurve_protocol(line.protocol, true);
+            let src = line
+                .src_prefix
+                .map_or_else(|| "any".to_string(), |p| p.to_string());
+            let src_port_suffix = format_procurve_port_clause(&line.src_ports);
+            let dst = line
+                .dst_prefix
+                .map_or_else(|| "any".to_string(), |p| p.to_string());
+            let dst_port_suffix = format_procurve_port_clause(&line.dst_ports);
+            let log_suffix = if line.log { " log" } else { "" };
+            tree.add_child(
+                hdr,
+                &format!(
+                    "{seq} {act} {proto} {src}{src_port_suffix} {dst}{dst_port_suffix}{log_suffix}"
+                ),
                 false,
                 false,
             )?;
@@ -1110,6 +1652,17 @@ fn emit_vlans(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<()
             }
             if let Some(acl) = &svi.egress_ipv4_acl {
                 tree.add_child(vh, &format!("ip access-group \"{acl}\" out"), false, false)?;
+            }
+            if let Some(acl) = &svi.ingress_ipv6_acl {
+                tree.add_child(vh, &format!("ipv6 access-group \"{acl}\" in"), false, false)?;
+            }
+            if let Some(acl) = &svi.egress_ipv6_acl {
+                tree.add_child(
+                    vh,
+                    &format!("ipv6 access-group \"{acl}\" out"),
+                    false,
+                    false,
+                )?;
             }
         }
     }
@@ -1149,6 +1702,17 @@ fn emit_interfaces(
         }
         if let Some(acl) = &iface.egress_ipv4_acl {
             tree.add_child(ih, &format!("ip access-group \"{acl}\" out"), false, false)?;
+        }
+        if let Some(acl) = &iface.ingress_ipv6_acl {
+            tree.add_child(ih, &format!("ipv6 access-group \"{acl}\" in"), false, false)?;
+        }
+        if let Some(acl) = &iface.egress_ipv6_acl {
+            tree.add_child(
+                ih,
+                &format!("ipv6 access-group \"{acl}\" out"),
+                false,
+                false,
+            )?;
         }
         if !iface.enabled {
             tree.add_child(ih, "disable", false, false)?;
