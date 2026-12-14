@@ -18,6 +18,7 @@ pub mod ipv6_routing;
 pub mod isis;
 pub mod linux_tc;
 pub mod load_balancer;
+pub mod nac;
 pub mod nfv_sdwan;
 pub mod policy_fwd;
 pub mod primitives;
@@ -60,6 +61,7 @@ pub use linux_tc::{
     TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
 };
 pub use load_balancer::{LbAlgorithm, LoadBalancerPool, PoolMember, SnatMode, VirtualServer};
+pub use nac::{NacPortControl, NacUserRole, SwitchportNacPolicy};
 pub use nfv_sdwan::{
     LinkSlaMetrics, SdWanOverlayConfig, SdWanPathPolicy, SdWanSlaClass, SdWanTopologyMode,
     TransparentBridgeChain,

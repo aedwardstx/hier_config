@@ -12,6 +12,9 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
+use crate::nac_codecs::{
+    emit_procurve_nac, lower_procurve_nac_global_leaf, lower_procurve_nac_section,
+};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::eigrp_rip::RipProcess;
@@ -31,7 +34,7 @@ pub struct HpProcurveCodec;
 /// Shared static [`HpProcurveCodec`] instance.
 pub static HP_PROCURVE_CODEC: HpProcurveCodec = HpProcurveCodec;
 
-/// Expands HP `ProCurve` port-range lists such as `"1-4,6,A1-A3,Trk1"` into
+/// Expands HP `ProCurve` port-range lists such as `"1-4,6,A1-A3,1/1-1/4,Trk1"` into
 /// individual canonical port names.
 #[must_use]
 pub fn expand_procurve_port_list(raw: &str) -> Vec<String> {
@@ -41,41 +44,49 @@ pub fn expand_procurve_port_list(raw: &str) -> Vec<String> {
         if token.is_empty() {
             continue;
         }
-        if let Some((start_s, end_s)) = token.split_once('-') {
-            if let (Ok(start_n), Ok(end_n)) = (start_s.parse::<u32>(), end_s.parse::<u32>())
-                && start_n <= end_n
-                && end_n - start_n <= 512
-            {
-                for n in start_n..=end_n {
-                    out.push(n.to_string());
-                }
-                continue;
+        if let Some((start_s, end_s)) = token.split_once('-')
+            && let (Some((p1, n1)), Some((p2, n2))) =
+                (split_port_prefix_num(start_s), split_port_prefix_num(end_s))
+            && port_range_prefixes_match(p1, p2)
+            && n1 <= n2
+            && n2 - n1 <= 512
+        {
+            for n in n1..=n2 {
+                out.push(format!("{p1}{n}"));
             }
-            if let (Some((p1, n1)), Some((p2, n2))) =
-                (split_alpha_num(start_s), split_alpha_num(end_s))
-                && p1.eq_ignore_ascii_case(p2)
-                && n1 <= n2
-                && n2 - n1 <= 512
-            {
-                for n in n1..=n2 {
-                    out.push(format!("{p1}{n}"));
-                }
-                continue;
-            }
+            continue;
         }
         out.push(token.to_string());
     }
     out
 }
 
-fn split_alpha_num(s: &str) -> Option<(&str, u32)> {
-    let idx = s.find(|c: char| c.is_ascii_digit())?;
-    if idx == 0 {
+fn split_port_prefix_num(s: &str) -> Option<(&str, u32)> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let prefix = &s[..idx];
-    let num = s[idx..].parse::<u32>().ok()?;
+    let last_non_digit = trimmed.rfind(|c: char| !c.is_ascii_digit());
+    let (prefix, num_s) = match last_non_digit {
+        None => ("", trimmed),
+        Some(idx) => (&trimmed[..=idx], &trimmed[idx + 1..]),
+    };
+    if num_s.is_empty() {
+        return None;
+    }
+    let num = num_s.parse::<u32>().ok()?;
     Some((prefix, num))
+}
+
+fn port_range_prefixes_match(p1: &str, p2: &str) -> bool {
+    if p1.eq_ignore_ascii_case(p2) || p2.is_empty() {
+        return true;
+    }
+    // Support stacked shorthand like `1/A1-A4` where `p1 == "1/A"` and `p2 == "A"`.
+    if let Some((_, suffix)) = p1.rsplit_once('/') {
+        return !suffix.is_empty() && suffix.eq_ignore_ascii_case(p2);
+    }
+    false
 }
 
 fn unquote(raw: &str) -> String {
@@ -212,6 +223,7 @@ impl PlatformCodec for HpProcurveCodec {
         }
 
         emit_stp(&mut tree, root, model)?;
+        emit_procurve_nac(&mut tree, root, model)?;
         emit_acls(&mut tree, root, model)?;
         emit_vlans(&mut tree, root, model)?;
         emit_interfaces(&mut tree, root, model)?;
@@ -247,7 +259,22 @@ fn lower_global_leaf(text: &str, model: &mut NeutralConfig) -> bool {
     if text.starts_with("trunk ") {
         return lower_trunk(text, model);
     }
-    false
+    if let Some(port_spec) = text.strip_prefix("interface ") {
+        let ports = expand_procurve_port_list(port_spec.trim());
+        if !ports.is_empty() {
+            for port in ports {
+                model
+                    .interfaces
+                    .entry(port.clone())
+                    .or_insert_with(|| NeutralInterface::new(port.clone()));
+                model
+                    .defined_structures
+                    .insert(StructureId::new(StructureKind::Interface, port));
+            }
+            return true;
+        }
+    }
+    lower_procurve_nac_global_leaf(text, model)
 }
 
 fn lower_section(
@@ -286,7 +313,9 @@ fn lower_section(
     }
     if header.eq_ignore_ascii_case("router rip") {
         lower_rip_section(tree, section_id, model, consumed);
+        return;
     }
+    let _ = lower_procurve_nac_section(tree, section_id, header, model, consumed);
 }
 
 fn lower_vlan_section(
