@@ -5,9 +5,9 @@
 //! IPv4/IPv6 ACLs, and global/VRF static routes.
 
 use crate::evpn_topo_codecs::{
-    emit_fhrp_lines, emit_nxos_nve, emit_nxos_vpc_domain, emit_tunnel_lines,
-    emit_vlan_rewrite_line, lower_fhrp_line, lower_nxos_nve_stanza, lower_nxos_vpc_domain,
-    lower_tunnel_line, lower_vlan_rewrite_line,
+    emit_nxos_nve, emit_nxos_vpc_domain, emit_tunnel_lines, emit_vlan_rewrite_line,
+    lower_fhrp_line, lower_nxos_nve_stanza, lower_nxos_vpc_domain, lower_tunnel_line,
+    lower_vlan_rewrite_line,
 };
 use crate::ospf_vrf_codecs::{
     emit_ios_eos_interface_ospf_network_type, emit_ios_eos_ospf_advanced_children,
@@ -23,19 +23,20 @@ use crate::stp_codecs::{
 };
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
+use hier_config_ir::evpn::{DEFAULT_FHRP_PRIORITY, FhrpProtocol, FirstHopRedundancyGroup};
 use hier_config_ir::primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
 };
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
-    BgpNeighbor, BgpOrigin, BgpProcess, OspfArea, OspfProcess, TrackKind, TrackObject,
-    parse_ospf_area,
+    BgpNeighbor, BgpOrigin, BgpProcess, CommunityList, CommunityListEntry, OspfArea, OspfProcess,
+    TrackKind, TrackObject, parse_ospf_area,
 };
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
-    NeutralInterface, NeutralVlan, NeutralVrf, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    StructureRef, SwitchportMode,
+    NeutralInterface, NeutralVlan, NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy,
+    RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId,
+    StructureKind, StructureRef, SwitchportMode,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,9 +63,10 @@ impl PlatformCodec for CiscoNxosCodec {
 
     fn canonicalize_owned_tree(&self, mut tree: Tree) -> Result<Tree, LowerError> {
         let root_children: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
+        let mut community_seq_counts: BTreeMap<String, u32> = BTreeMap::new();
 
         for child_id in root_children {
-            canonicalize_nxos_root_node_in_place(&mut tree, child_id);
+            canonicalize_nxos_root_node_in_place(&mut tree, child_id, &mut community_seq_counts);
         }
 
         Ok(tree)
@@ -119,6 +121,8 @@ impl PlatformCodec for CiscoNxosCodec {
         emit_vrfs_and_vrf_routes(&mut tree, model)?;
         emit_ipv4_acls(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_acls(&mut tree, &model.ipv6_acls)?;
+        emit_nxos_prefix_lists(&mut tree, &model.prefix_lists)?;
+        emit_nxos_community_lists(&mut tree, &model.community_lists)?;
         emit_nxos_route_policies(&mut tree, &model.route_policies)?;
         emit_interfaces(&mut tree, model)?;
         emit_nxos_nve(&mut tree, model)?;
@@ -135,7 +139,11 @@ impl PlatformCodec for CiscoNxosCodec {
     }
 }
 
-fn canonicalize_nxos_root_node_in_place(tree: &mut Tree, child_id: NodeId) {
+fn canonicalize_nxos_root_node_in_place(
+    tree: &mut Tree,
+    child_id: NodeId,
+    community_seq_counts: &mut BTreeMap<String, u32>,
+) {
     let trimmed = tree.arena[child_id].text.trim();
     if trimmed.is_empty() {
         tree.delete_child(child_id);
@@ -163,6 +171,16 @@ fn canonicalize_nxos_root_node_in_place(tree: &mut Tree, child_id: NodeId) {
         if tree.arena[child_id].text.as_ref() != canonical.as_ref() {
             let owned = canonical.into_owned();
             tree.set_text(child_id, &owned);
+        }
+        return;
+    }
+
+    if trimmed.starts_with("ip community-list ") {
+        if let Some(canonical) =
+            canonicalize_nxos_community_list_line(trimmed, community_seq_counts)
+            && tree.arena[child_id].text.as_ref() != canonical
+        {
+            tree.set_text(child_id, &canonical);
         }
         return;
     }
@@ -316,21 +334,102 @@ fn canonicalize_interface_children_in_place(tree: &mut Tree, parent_id: NodeId) 
             continue;
         }
 
-        let canonical_line: Cow<'_, str> = if let Some(rest) = text.strip_prefix("ip address ") {
-            canonicalize_ip_address_line_cow(text, rest.trim())
-        } else if let Some(group_id) = parse_channel_group(text) {
-            Cow::Owned(format!("channel-group {group_id} mode active"))
-        } else if let Some(rest) = text.strip_prefix("ipv6 access-group ") {
-            Cow::Owned(format!("ipv6 traffic-filter {}", rest.trim()))
-        } else {
-            Cow::Borrowed(text)
-        };
+        let canonical_line = canonicalize_nxos_interface_leaf_line_cow(text);
 
         if tree.arena[child_id].text.as_ref() != canonical_line.as_ref() {
             let owned = canonical_line.into_owned();
             tree.set_text(child_id, &owned);
         }
+
+        if tree.arena[child_id].text.trim().starts_with("hsrp ")
+            && !tree.arena[child_id].children.is_empty()
+        {
+            canonicalize_nxos_hsrp_children_in_place(tree, child_id);
+        }
     }
+
+    ensure_nxos_hsrp_version_line(tree, parent_id);
+}
+
+fn canonicalize_nxos_interface_leaf_line_cow(text: &str) -> Cow<'_, str> {
+    if let Some(rest) = text.strip_prefix("ip address ") {
+        canonicalize_ip_address_line_cow(text, rest.trim())
+    } else if let Some(group_id) = parse_channel_group(text) {
+        Cow::Owned(format!("channel-group {group_id} mode active"))
+    } else if let Some(rest) = text.strip_prefix("ipv6 access-group ") {
+        Cow::Owned(format!("ipv6 traffic-filter {}", rest.trim()))
+    } else if text.starts_with("hsrp version ") {
+        Cow::Borrowed("hsrp version 2")
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn ensure_nxos_hsrp_version_line(tree: &mut Tree, parent_id: NodeId) {
+    let has_hsrp_group = tree.arena[parent_id].children.iter().any(|cid| {
+        let t = tree.arena[cid].text.trim();
+        t.strip_prefix("hsrp ")
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .is_some()
+    });
+    let has_hsrp_version = tree.arena[parent_id]
+        .children
+        .iter()
+        .any(|cid| tree.arena[cid].text.trim().starts_with("hsrp version "));
+    if has_hsrp_group && !has_hsrp_version {
+        let _ = tree.add_child(parent_id, "hsrp version 2", false, false);
+    }
+}
+
+fn canonicalize_nxos_hsrp_children_in_place(tree: &mut Tree, hsrp_id: NodeId) {
+    let children: Vec<NodeId> = tree.arena[hsrp_id].children.iter().collect();
+    for cid in children {
+        let trimmed = tree.arena[cid].text.trim();
+        let canonical: Cow<'_, str> = if trimmed == "preempt" || trimmed.starts_with("preempt ") {
+            Cow::Borrowed("preempt")
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        if tree.arena[cid].text.as_ref() != canonical.as_ref() {
+            let owned = canonical.into_owned();
+            tree.set_text(cid, &owned);
+        }
+    }
+}
+
+fn canonicalize_nxos_community_list_line(
+    text: &str,
+    seq_counts: &mut BTreeMap<String, u32>,
+) -> Option<String> {
+    let rest = text.strip_prefix("ip community-list ")?;
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (kind, name, mut idx) = match tokens.as_slice() {
+        ["standard", name, ..] => ("standard", *name, 2),
+        ["expanded", name, ..] => ("expanded", *name, 2),
+        _ => return None,
+    };
+    if tokens.get(idx) == Some(&"seq")
+        && idx + 1 < tokens.len()
+        && tokens[idx + 1].parse::<u32>().is_ok()
+    {
+        idx += 2;
+    }
+    let action = match tokens.get(idx).copied() {
+        Some("permit") => "permit",
+        Some("deny") => "deny",
+        _ => return None,
+    };
+    let vals = tokens.get(idx + 1..)?;
+    if vals.is_empty() {
+        return None;
+    }
+    let count = seq_counts.entry(name.to_string()).or_insert(0);
+    *count += 1;
+    let seq = count.saturating_mul(10);
+    Some(format!(
+        "ip community-list {kind} {name} seq {seq} {action} {}",
+        vals.join(" ")
+    ))
 }
 
 fn canonicalize_ip_address_line_cow<'a>(full_line: &'a str, rest: &str) -> Cow<'a, str> {
@@ -352,6 +451,54 @@ fn canonicalize_ip_address_line_cow<'a>(full_line: &'a str, rest: &str) -> Cow<'
         return Cow::Owned(line);
     }
     Cow::Borrowed(full_line)
+}
+
+fn route_tail_needs_reorder(tail: &[&str]) -> bool {
+    let mut saw_tag_or_track = false;
+    let mut idx = 0;
+    while idx < tail.len() {
+        let tok = tail[idx];
+        if (tok == "tag" || tok == "track") && idx + 1 < tail.len() {
+            saw_tag_or_track = true;
+            idx += 2;
+            continue;
+        }
+        if saw_tag_or_track && tok.parse::<u8>().is_ok() {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn append_parsed_route_tail(out: &mut String, parsed: &ParsedRouteTail) {
+    let (next_hop, ad, tag, track) = parsed;
+    match next_hop {
+        StaticRouteNextHop::Ip { address } => {
+            let _ = write!(out, " {address}");
+        }
+        StaticRouteNextHop::Interface { interface } => {
+            let _ = write!(out, " {interface}");
+        }
+        StaticRouteNextHop::InterfaceAndIp { interface, address } => {
+            let _ = write!(out, " {interface} {address}");
+        }
+        StaticRouteNextHop::Discard => {
+            out.push_str(" Null0");
+        }
+        StaticRouteNextHop::NextVrf { vrf } => {
+            let _ = write!(out, " vrf {vrf}");
+        }
+    }
+    if let Some(ad_val) = ad {
+        let _ = write!(out, " {ad_val}");
+    }
+    if let Some(tag_val) = tag {
+        let _ = write!(out, " tag {tag_val}");
+    }
+    if let Some(track_val) = track {
+        let _ = write!(out, " track {track_val}");
+    }
 }
 
 fn canonicalize_static_route_line_cow(text: &str) -> Cow<'_, str> {
@@ -376,8 +523,14 @@ fn canonicalize_static_route_line_cow(text: &str) -> Cow<'_, str> {
             canonicalize_nxos_interface_name_cow(tokens[nh_idx]),
             Cow::Owned(_)
         );
+    let needs_tail_reorder = route_tail_needs_reorder(tokens.get(nh_idx + 1..).unwrap_or(&[]));
 
-    if !needs_mask_conv && !needs_nh_conv && !text.contains("  ") && !text.contains('\t') {
+    if !needs_mask_conv
+        && !needs_nh_conv
+        && !needs_tail_reorder
+        && !text.contains("  ")
+        && !text.contains('\t')
+    {
         return Cow::Borrowed(text);
     }
 
@@ -401,6 +554,11 @@ fn canonicalize_static_route_line_cow(text: &str) -> Cow<'_, str> {
         out.push(' ');
         out.push_str(tokens[cur]);
         cur += 1;
+    }
+
+    if let Some(parsed) = parse_route_tail(&tokens[nh_idx..]) {
+        append_parsed_route_tail(&mut out, &parsed);
+        return Cow::Owned(out);
     }
 
     if cur < tokens.len() {
@@ -612,7 +770,15 @@ fn lower_nxos_routing_root(
         consumed.mark(child_id);
         return;
     }
-    if text.starts_with("route-map ") {
+    if text.starts_with("ip prefix-list ") {
+        if is_leaf && lower_nxos_prefix_list_line(text, model) {
+            consumed.mark(child_id);
+        }
+    } else if text.starts_with("ip community-list ") {
+        if is_leaf && lower_nxos_community_list_line(text, model) {
+            consumed.mark(child_id);
+        }
+    } else if text.starts_with("route-map ") {
         lower_nxos_route_map(tree, child_id, text, model, consumed);
     } else if let Some(rest) = text.strip_prefix("router ospf ") {
         lower_nxos_ospf(tree, child_id, rest.trim(), model, consumed);
@@ -621,6 +787,134 @@ fn lower_nxos_routing_root(
     } else if text.starts_with("track ") && is_leaf && lower_nxos_track(text, model) {
         consumed.mark(child_id);
     }
+}
+
+fn lower_nxos_prefix_list_line(text: &str, model: &mut NeutralConfig) -> bool {
+    let Some(rest) = text.strip_prefix("ip prefix-list ") else {
+        return false;
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() < 3 {
+        return false;
+    }
+    let name = tokens[0];
+    let mut idx = 1;
+    let sequence = if tokens.get(idx) == Some(&"seq") {
+        let Some(seq_s) = tokens.get(idx + 1) else {
+            return false;
+        };
+        let Ok(seq) = seq_s.parse::<u32>() else {
+            return false;
+        };
+        idx += 2;
+        Some(seq)
+    } else {
+        None
+    };
+
+    let action = match tokens.get(idx).copied() {
+        Some("permit") => AclAction::Permit,
+        Some("deny") => AclAction::Deny,
+        _ => return false,
+    };
+    idx += 1;
+
+    let Some(prefix_s) = tokens.get(idx) else {
+        return false;
+    };
+    let Ok(prefix) = prefix_s.parse::<IpPrefix>() else {
+        return false;
+    };
+    idx += 1;
+
+    let mut min_prefix_len = None;
+    let mut max_prefix_len = None;
+    while idx < tokens.len() {
+        match tokens.get(idx).copied() {
+            Some("ge") => {
+                let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok()) else {
+                    return false;
+                };
+                min_prefix_len = Some(val);
+                idx += 2;
+            }
+            Some("le") => {
+                let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok()) else {
+                    return false;
+                };
+                max_prefix_len = Some(val);
+                idx += 2;
+            }
+            _ => return false,
+        }
+    }
+
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::PrefixList, name));
+    model
+        .prefix_lists
+        .entry(name.to_string())
+        .or_insert_with(|| PrefixList {
+            name: name.to_string(),
+            entries: Vec::new(),
+        })
+        .entries
+        .push(PrefixListEntry {
+            sequence,
+            action,
+            prefix,
+            min_prefix_len,
+            max_prefix_len,
+        });
+    true
+}
+
+fn lower_nxos_community_list_line(text: &str, model: &mut NeutralConfig) -> bool {
+    let Some(rest) = text.strip_prefix("ip community-list ") else {
+        return false;
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (expanded, name, mut idx) = match tokens.as_slice() {
+        ["standard", name, ..] => (false, *name, 2),
+        ["expanded", name, ..] => (true, *name, 2),
+        _ => return false,
+    };
+    if tokens.get(idx) == Some(&"seq")
+        && idx + 1 < tokens.len()
+        && tokens[idx + 1].parse::<u32>().is_ok()
+    {
+        idx += 2;
+    }
+    let action = match tokens.get(idx).copied() {
+        Some("permit") => AclAction::Permit,
+        Some("deny") => AclAction::Deny,
+        _ => return false,
+    };
+    let communities: Vec<String> = tokens
+        .get(idx + 1..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if communities.is_empty() {
+        return false;
+    }
+
+    let entry = model
+        .community_lists
+        .entry(name.to_string())
+        .or_insert_with(|| CommunityList {
+            name: name.to_string(),
+            expanded,
+            entries: Vec::new(),
+        });
+    entry.expanded = expanded;
+    entry.entries.push(CommunityListEntry {
+        action,
+        communities,
+    });
+    true
 }
 
 fn lower_vrf_stanza(
@@ -785,11 +1079,17 @@ fn lower_interface_stanza(
         let Some(child) = tree.get(child_id) else {
             continue;
         };
+        let text = child.text.trim();
         if !child.is_leaf() {
+            if let Some(group_s) = text.strip_prefix("hsrp ")
+                && let Ok(group_id) = group_s.trim().parse::<u16>()
+            {
+                lower_nxos_hsrp_stanza(tree, child_id, group_id, iface, consumed);
+            }
             continue;
         }
-        let text = child.text.trim();
-        if lower_interface_leaf(text, &name, iface, &mut refs) {
+        if text.starts_with("hsrp version ") || lower_interface_leaf(text, &name, iface, &mut refs)
+        {
             consumed.mark(child_id);
         } else if let Some(binding) = parse_nxos_interface_ospf_area(text) {
             ospf_area_binding = Some(binding);
@@ -838,6 +1138,138 @@ fn lower_interface_stanza(
             .insert(id, name);
     }
     model.structure_references.extend(refs);
+}
+
+fn lower_nxos_hsrp_stanza(
+    tree: &Tree,
+    hsrp_id: NodeId,
+    group_id: u16,
+    iface: &mut NeutralInterface,
+    consumed: &mut ConsumedNodes,
+) {
+    let mut virtual_ip: Option<IpAddr> = None;
+    let mut priority = DEFAULT_FHRP_PRIORITY;
+    let mut preempt = false;
+    let mut any_modeled = false;
+
+    for cid in tree.arena[hsrp_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        if !child.is_leaf() {
+            continue;
+        }
+        let text = child.text.trim();
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        match tokens.as_slice() {
+            ["ip", ip_s] => {
+                if let Ok(ip) = ip_s.parse::<IpAddr>() {
+                    virtual_ip = Some(ip);
+                    any_modeled = true;
+                    consumed.mark(cid);
+                }
+            }
+            ["priority", prio_s, ..] => {
+                if let Ok(p) = prio_s.parse::<u16>() {
+                    priority = p;
+                    any_modeled = true;
+                    if tokens.len() == 2 {
+                        consumed.mark(cid);
+                    }
+                }
+            }
+            ["preempt", ..] => {
+                preempt = true;
+                any_modeled = true;
+                consumed.mark(cid);
+            }
+            // Leave `authentication ...` and any other unmodeled HSRP sub-commands
+            // unconsumed so `ResidualConfig` preserves them losslessly under `hsrp <group>`.
+            _ => {}
+        }
+    }
+
+    if any_modeled {
+        let vip = virtual_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        if let Some(existing) = iface
+            .fhrp_groups
+            .iter_mut()
+            .find(|g| g.protocol == FhrpProtocol::Hsrp && g.group_id == group_id)
+        {
+            if virtual_ip.is_some() {
+                existing.virtual_ip = vip;
+            }
+            if priority != DEFAULT_FHRP_PRIORITY {
+                existing.priority = priority;
+            }
+            if preempt {
+                existing.preempt = true;
+            }
+        } else {
+            iface.fhrp_groups.push(FirstHopRedundancyGroup {
+                protocol: FhrpProtocol::Hsrp,
+                group_id,
+                virtual_ip: vip,
+                priority,
+                preempt,
+            });
+        }
+    }
+}
+
+fn emit_nxos_fhrp_lines(
+    tree: &mut Tree,
+    parent: NodeId,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    let mut groups = iface.fhrp_groups.clone();
+    groups.sort();
+    let has_hsrp = groups.iter().any(|g| g.protocol == FhrpProtocol::Hsrp);
+    if has_hsrp {
+        tree.add_child(parent, "hsrp version 2", false, false)?;
+    }
+    for g in groups {
+        match g.protocol {
+            FhrpProtocol::Hsrp => {
+                let hsrp_node =
+                    tree.add_child(parent, &format!("hsrp {}", g.group_id), false, false)?;
+                if g.preempt {
+                    tree.add_child(hsrp_node, "preempt", false, false)?;
+                }
+                if g.priority != DEFAULT_FHRP_PRIORITY {
+                    tree.add_child(hsrp_node, &format!("priority {}", g.priority), false, false)?;
+                }
+                if g.virtual_ip != IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+                    tree.add_child(hsrp_node, &format!("ip {}", g.virtual_ip), false, false)?;
+                }
+            }
+            FhrpProtocol::Vrrp => {
+                tree.add_child(
+                    parent,
+                    &format!("vrrp {} ip {}", g.group_id, g.virtual_ip),
+                    false,
+                    false,
+                )?;
+                if g.priority != DEFAULT_FHRP_PRIORITY {
+                    tree.add_child(
+                        parent,
+                        &format!("vrrp {} priority {}", g.group_id, g.priority),
+                        false,
+                        false,
+                    )?;
+                }
+                if g.preempt {
+                    tree.add_child(
+                        parent,
+                        &format!("vrrp {} preempt", g.group_id),
+                        false,
+                        false,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn lower_interface_leaf(
@@ -1658,7 +2090,7 @@ fn emit_interface_l2_and_meta(
         )?;
     }
     emit_vlan_rewrite_line(tree, node, iface, false)?;
-    emit_fhrp_lines(tree, node, iface, false)?;
+    emit_nxos_fhrp_lines(tree, node, iface)?;
     emit_tunnel_lines(tree, node, iface)?;
     emit_stp_interface_lines(tree, node, iface)?;
     crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, node, iface, false)?;
@@ -2109,6 +2541,56 @@ fn lower_nxos_route_map(
         })
         .statements
         .push(stmt);
+}
+
+fn emit_nxos_prefix_lists(
+    tree: &mut Tree,
+    prefix_lists: &BTreeMap<String, PrefixList>,
+) -> Result<(), RenderError> {
+    for pl in prefix_lists.values() {
+        for entry in &pl.entries {
+            let mut line = format!("ip prefix-list {}", pl.name);
+            if let Some(seq) = entry.sequence {
+                let _ = write!(line, " seq {seq}");
+            }
+            let act = match entry.action {
+                AclAction::Permit => "permit",
+                AclAction::Deny => "deny",
+            };
+            let _ = write!(line, " {act} {}", entry.prefix);
+            if let Some(ge) = entry.min_prefix_len {
+                let _ = write!(line, " ge {ge}");
+            }
+            if let Some(le) = entry.max_prefix_len {
+                let _ = write!(line, " le {le}");
+            }
+            tree.add_child(tree.root, &line, false, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_nxos_community_lists(
+    tree: &mut Tree,
+    community_lists: &BTreeMap<String, CommunityList>,
+) -> Result<(), RenderError> {
+    for cl in community_lists.values() {
+        let kind = if cl.expanded { "expanded" } else { "standard" };
+        for (idx, entry) in cl.entries.iter().enumerate() {
+            let seq = u32::try_from(idx + 1).unwrap_or(1).saturating_mul(10);
+            let act = match entry.action {
+                AclAction::Permit => "permit",
+                AclAction::Deny => "deny",
+            };
+            let line = format!(
+                "ip community-list {kind} {} seq {seq} {act} {}",
+                cl.name,
+                entry.communities.join(" ")
+            );
+            tree.add_child(tree.root, &line, false, false)?;
+        }
+    }
+    Ok(())
 }
 
 fn emit_nxos_route_policies(
