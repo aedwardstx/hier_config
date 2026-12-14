@@ -6,29 +6,40 @@
 //! can invoke runtime-multiversioned AVX2 / SSE4.2 / NEON / WASM SIMD128 kernels
 //! while keeping `#![forbid(unsafe_code)]` intact across every semantic crate.
 
-pub mod soa;
-pub mod text;
-
 use std::sync::OnceLock;
 
-pub use fearless_simd::Level;
-pub use soa::{count_eq_u32_simd, filter_eq_u32_indices_simd, hash_u32_slice_simd};
-pub use text::{
-    count_unescaped_quotes_simd, is_already_normalized_simd, quote_parity_is_odd_simd,
-    toggle_double_quote_state_simd,
-};
-
+pub mod acl_match;
 pub mod bitset_ops;
+pub mod search;
+pub mod soa;
 pub mod swisstable;
+pub mod text;
 
+pub use acl_match::{
+    first_matching_ipv4_rule_simd, first_matching_ipv4_rule_simd_at, ipv6_prefix_matches_simd,
+    ipv6_prefix_matches_simd_at,
+};
 pub use bitset_ops::{
     BITMAP_WORDS, array_intersect_u16_simd, array_intersect_u16_simd_with_level, bitmap_and_simd,
     bitmap_and_simd_with_level, bitmap_diff_simd, bitmap_diff_simd_with_level, bitmap_or_simd,
     bitmap_or_simd_with_level, bitmap_union_with_simd, bitmap_union_with_simd_with_level,
 };
+pub use fearless_simd::Level;
+pub use search::{
+    binary_search_u32_simd, binary_search_u32_simd_at, contains_u32_simd, contains_u32_simd_at,
+    contains_u64_simd, contains_u64_simd_at, find_interval_u128_key_simd,
+    find_interval_u128_key_simd_at, find_interval_u128_simd, find_interval_u128_simd_at,
+    partition_point_u32_key_simd, partition_point_u32_key_simd_at, partition_point_u32_simd,
+    partition_point_u32_simd_at,
+};
+pub use soa::{count_eq_u32_simd, filter_eq_u32_indices_simd, hash_u32_slice_simd};
 pub use swisstable::{
     CTRL_EMPTY, SWISSTABLE_GROUP_WIDTH, probe_empty_group16_simd,
     probe_empty_group16_simd_with_level, probe_h2_group16_simd, probe_h2_group16_simd_with_level,
+};
+pub use text::{
+    count_unescaped_quotes_simd, is_already_normalized_simd, quote_parity_is_odd_simd,
+    toggle_double_quote_state_simd,
 };
 
 static SIMD_LEVEL: OnceLock<Level> = OnceLock::new();

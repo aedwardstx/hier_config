@@ -517,3 +517,60 @@ fn bmp_oracle_diff_classifies_three_discrepancy_buckets() {
     );
     assert_eq!(diff.total_discrepancies(), 5);
 }
+
+#[test]
+fn simd_packed_rib_lookup_and_bgp_attr_membership() {
+    let mut cfg = NeutralConfig::new();
+    cfg.hostname = Some("r-simd".to_string());
+    let mut eth0 = NeutralInterface::new("Ethernet0");
+    eth0.ipv4_addresses
+        .push(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 24).expect("v4"));
+    cfg.interfaces.insert(eth0.name.clone(), eth0);
+
+    for i in 0u8..32 {
+        cfg.static_routes.push(StaticRoute {
+            prefix: v4_prefix(198, 51, i, 0, 24),
+            next_hop: StaticRouteNextHop::Discard,
+            vrf: DEFAULT_VRF.to_string(),
+            admin_distance: None,
+            tag: None,
+            track_id: None,
+        });
+    }
+
+    let ribs = compute_device_ribs(&cfg);
+    let rib = ribs.get(DEFAULT_VRF).expect("default vrf");
+    let mut arena = RouteArena::new();
+    let packed = rib.to_packed(&mut arena);
+
+    for i in 0u8..32 {
+        let p = v4_prefix(198, 51, i, 0, 24);
+        let hits = packed.lookup_prefix(p, &arena);
+        assert_eq!(hits.len(), 1, "expected 1 entry for {p:?}");
+    }
+    assert_eq!(
+        packed.lookup_prefix(v4_prefix(203, 0, 113, 0, 24), &arena),
+        []
+    );
+
+    let mut attrs = sample_attrs(
+        100,
+        0,
+        &[
+            65001, 65002, 65003, 65004, 65005, 65006, 65007, 65008, 65009,
+        ],
+    );
+    let c1 = pack_community("65000:100").expect("c1");
+    let c2 = pack_community("65000:200").expect("c2");
+    let c3 = pack_community("no-export").expect("c3");
+    let c4 = pack_community("blackhole").expect("c4");
+    let c5 = pack_community("4200000001:500").expect("c5");
+    attrs.communities = vec![c1, c2, c3, c4, c5].into_boxed_slice();
+
+    assert!(attrs.contains_asn(65001));
+    assert!(attrs.contains_asn(65009));
+    assert!(!attrs.contains_asn(65999));
+    assert!(attrs.contains_community(c1));
+    assert!(attrs.contains_community(c5));
+    assert!(!attrs.contains_community(pack_community("65000:999").expect("absent")));
+}

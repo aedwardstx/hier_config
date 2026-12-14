@@ -716,6 +716,184 @@ impl CanonicalIpv4Acl {
                 .map(AclLineMeta::total_bytes)
                 .sum::<usize>()
     }
+
+    /// Builds an 8-wide Structure-of-Arrays (`SoA`) SIMD batch matcher over this
+    /// canonical IPv4 ACL's 5-tuple fields.
+    pub fn to_soa_matcher(&self) -> SoaIpv4AclMatcher {
+        SoaIpv4AclMatcher::from_canonical(self)
+    }
+}
+
+/// 8-wide Structure-of-Arrays (`SoA`) SIMD batch evaluator for an IPv4 ACL.
+///
+/// Packs source/destination IPv4 networks & masks, protocol bytes, and inline
+/// L4 port ranges into contiguous parallel arrays so
+/// [`hier_config_simd::first_matching_ipv4_rule_simd`] evaluates 8 rules per
+/// SIMD iteration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoaIpv4AclMatcher {
+    src_nets: Box<[u32]>,
+    src_masks: Box<[u32]>,
+    dst_nets: Box<[u32]>,
+    dst_masks: Box<[u32]>,
+    protos: Box<[u8]>,
+    src_port_lo: Box<[u16]>,
+    src_port_hi: Box<[u16]>,
+    dst_port_lo: Box<[u16]>,
+    dst_port_hi: Box<[u16]>,
+    actions: Box<[AclAction]>,
+    line_names: Box<[Option<Box<str>>]>,
+    pure_five_tuple: bool,
+}
+
+impl SoaIpv4AclMatcher {
+    /// Compiles a [`CanonicalIpv4Acl`] into a [`SoaIpv4AclMatcher`].
+    pub fn from_canonical(acl: &CanonicalIpv4Acl) -> Self {
+        let n = acl.hot_lines.len();
+        let mut src_nets = Vec::with_capacity(n);
+        let mut src_masks = Vec::with_capacity(n);
+        let mut dst_nets = Vec::with_capacity(n);
+        let mut dst_masks = Vec::with_capacity(n);
+        let mut protos = Vec::with_capacity(n);
+        let mut src_port_lo = Vec::with_capacity(n);
+        let mut src_port_hi = Vec::with_capacity(n);
+        let mut dst_port_lo = Vec::with_capacity(n);
+        let mut dst_port_hi = Vec::with_capacity(n);
+        let mut actions = Vec::with_capacity(n);
+        let mut pure_five_tuple = true;
+
+        for (idx, &hot) in acl.hot_lines.iter().enumerate() {
+            let (sn, sm) = match hot.src_prefix() {
+                Some(p) => (p.network().to_bits(), p.mask_bits()),
+                None => (0, 0),
+            };
+            let (dn, dm) = match hot.dst_prefix() {
+                Some(p) => (p.network().to_bits(), p.mask_bits()),
+                None => (0, 0),
+            };
+            let proto = match hot.protocol().to_number() {
+                Some(0) => {
+                    pure_five_tuple = false;
+                    0
+                }
+                Some(num) => num,
+                None => 0,
+            };
+            let (sp_lo, sp_hi) = match hot.first_src_port() {
+                Some(r) => (r.start(), r.end()),
+                None => (0, u16::MAX),
+            };
+            let (dp_lo, dp_hi) = match hot.first_dst_port() {
+                Some(r) => (r.start(), r.end()),
+                None => (0, u16::MAX),
+            };
+            if hot.tcp_flags().is_some() || hot.icmp_type().is_some() || hot.icmp_code().is_some() {
+                pure_five_tuple = false;
+            }
+            if let Some(meta) = acl.cold_meta.get(idx)
+                && (meta.src_object_group.is_some()
+                    || meta.dst_object_group.is_some()
+                    || meta.service_object_group.is_some()
+                    || !meta.extra_src_ports.is_empty()
+                    || !meta.extra_dst_ports.is_empty())
+            {
+                pure_five_tuple = false;
+            }
+
+            src_nets.push(sn);
+            src_masks.push(sm);
+            dst_nets.push(dn);
+            dst_masks.push(dm);
+            protos.push(proto);
+            src_port_lo.push(sp_lo);
+            src_port_hi.push(sp_hi);
+            dst_port_lo.push(dp_lo);
+            dst_port_hi.push(dp_hi);
+            actions.push(hot.action());
+        }
+
+        let has_names = acl.cold_meta.iter().any(|m| m.name.is_some());
+        let line_names = if has_names {
+            acl.cold_meta
+                .iter()
+                .map(|m| m.name.clone())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        } else {
+            Box::default()
+        };
+
+        Self {
+            src_nets: src_nets.into_boxed_slice(),
+            src_masks: src_masks.into_boxed_slice(),
+            dst_nets: dst_nets.into_boxed_slice(),
+            dst_masks: dst_masks.into_boxed_slice(),
+            protos: protos.into_boxed_slice(),
+            src_port_lo: src_port_lo.into_boxed_slice(),
+            src_port_hi: src_port_hi.into_boxed_slice(),
+            dst_port_lo: dst_port_lo.into_boxed_slice(),
+            dst_port_hi: dst_port_hi.into_boxed_slice(),
+            actions: actions.into_boxed_slice(),
+            line_names,
+            pure_five_tuple,
+        }
+    }
+
+    /// Compiles an [`IpAccessList`] directly into a [`SoaIpv4AclMatcher`].
+    pub fn from_ip_access_list(acl: &IpAccessList) -> Self {
+        Self::from_canonical(&CanonicalIpv4Acl::from_ip_access_list(acl))
+    }
+
+    /// Returns the number of compiled ACL rules.
+    pub const fn len(&self) -> usize {
+        self.actions.len()
+    }
+
+    /// Returns `true` if this matcher contains zero rules.
+    pub const fn is_empty(&self) -> bool {
+        self.actions.is_empty()
+    }
+
+    /// Returns `true` if every rule in this ACL is completely captured by the
+    /// 5-tuple `SoA` arrays (no TCP flags, ICMP type/code, extra port ranges,
+    /// object-group references, or exact IP protocol `0`).
+    pub const fn is_pure_five_tuple(&self) -> bool {
+        self.pure_five_tuple
+    }
+
+    /// Evaluates a concrete IPv4 5-tuple against all rules using 8-wide SIMD
+    /// and returns `(line_index, action)` for the first matching rule.
+    pub fn first_match(
+        &self,
+        src_ip: u32,
+        dst_ip: u32,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> Option<(usize, AclAction)> {
+        let idx = hier_config_simd::first_matching_ipv4_rule_simd(
+            &self.src_nets,
+            &self.src_masks,
+            &self.dst_nets,
+            &self.dst_masks,
+            &self.protos,
+            &self.src_port_lo,
+            &self.src_port_hi,
+            &self.dst_port_lo,
+            &self.dst_port_hi,
+            src_ip,
+            dst_ip,
+            proto,
+            src_port,
+            dst_port,
+        )?;
+        Some((idx, self.actions[idx]))
+    }
+
+    /// Returns the optional term/line name at `index`.
+    pub fn line_name(&self, index: usize) -> Option<&str> {
+        self.line_names.get(index).and_then(|n| n.as_deref())
+    }
 }
 
 /// Self-contained, content-addressed canonical IPv6 access control list.

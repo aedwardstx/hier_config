@@ -829,13 +829,20 @@ impl FddArena {
         self.and(projected, target)
     }
 
-    /// Evaluates whether `flow` belongs to the packet set `id` in at most 8 binary searches.
+    /// Evaluates whether `flow` belongs to the packet set `id` in at most 8 SIMD-ary
+    /// interval searches.
     pub fn eval(&self, id: FddId, flow: Flow) -> bool {
         let mut cur = id;
         while !cur.is_terminal() {
             let node = &self.nodes[cur.index()];
             let val = node.field.extract(flow);
-            let idx = node.edges.partition_point(|e| e.hi < val);
+            let idx = if let Ok(val32) = u32::try_from(val) {
+                hier_config_simd::partition_point_u32_key_simd(&node.edges, val32, |e| {
+                    u32::try_from(e.hi).unwrap_or(u32::MAX)
+                })
+            } else {
+                hier_config_simd::find_interval_u128_key_simd(&node.edges, val, |e| e.hi)
+            };
             if idx >= node.edges.len() {
                 return false;
             }
