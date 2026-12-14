@@ -2,7 +2,7 @@
 //! SVI attachment, and broadcast-domain synthesis.
 
 use crate::advanced::{match_vlan_rewrite_pairs, mlag_member_l2_edges, synthesize_mlag_pairs};
-use crate::layer1::Layer1Topology;
+use crate::layer1::{Layer1Topology, canonical_interfaces_match, canonicalize_interface_name};
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use crate::stp::StpTopology;
 use hier_config_ir::{NeutralInterface, SwitchportMode};
@@ -61,6 +61,51 @@ impl Layer2Edge {
     pub const fn new(node1: Layer2Node, node2: Layer2Node) -> Self {
         Self { node1, node2 }
     }
+}
+
+/// Summary of a synthesized Layer 2 broadcast domain and its Layer 3 boundaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastDomainBoundary {
+    /// Zero-based broadcast-domain index matching [`Layer2Topology::broadcast_domains`].
+    pub domain_id: usize,
+    /// Primary 802.1Q VLAN ID associated with this broadcast domain, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan: Option<u16>,
+    /// All Layer 2 endpoints participating in this broadcast domain.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub endpoints: BTreeSet<NodeInterface>,
+    /// SVIs and routed interfaces directly terminating this broadcast domain at Layer 3.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub l3_gateways: BTreeSet<NodeInterface>,
+    /// Active routed Layer 3 interfaces on devices in this domain that do not
+    /// participate in Layer 2 switching (for example, routed WAN uplinks isolating
+    /// a site's Layer 2 domains).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub routed_perimeter_interfaces: BTreeSet<NodeInterface>,
+}
+
+/// Returns `true` if `iface` is an active Layer 3 boundary interface rather than
+/// a Layer 2 switchport or LAG member.
+///
+/// An interface qualifies when it is administratively enabled, not a member of a
+/// LAG bundle, not configured in `Access` or `Trunk` switchport mode, and is
+/// explicitly `Routed`, carries at least one IPv4/IPv6 address, or terminates a
+/// tunnel.
+#[must_use]
+pub const fn is_l3_boundary_interface(iface: &NeutralInterface) -> bool {
+    if !iface.enabled || iface.bundle_id.is_some() {
+        return false;
+    }
+    if matches!(
+        iface.switchport_mode,
+        Some(SwitchportMode::Access | SwitchportMode::Trunk)
+    ) {
+        return false;
+    }
+    matches!(iface.switchport_mode, Some(SwitchportMode::Routed))
+        || !iface.ipv4_addresses.is_empty()
+        || !iface.ipv6_addresses.is_empty()
+        || iface.tunnel.is_some()
 }
 
 /// Synthesized Layer 2 topology containing inter-device L2 edges, LAG member
@@ -308,6 +353,85 @@ impl Layer2Topology {
     pub const fn stp(&self) -> &StpTopology {
         &self.stp
     }
+
+    /// Computes explicit Layer 3 boundary metadata for every synthesized Layer 2
+    /// broadcast domain in `snapshot`.
+    #[must_use]
+    pub fn broadcast_domain_boundaries(
+        &self,
+        snapshot: &NetworkSnapshot,
+    ) -> Vec<BroadcastDomainBoundary> {
+        self.broadcast_domains
+            .iter()
+            .enumerate()
+            .map(|(domain_id, endpoints)| {
+                let vlan = self.broadcast_domain_vlan(domain_id);
+                let l3_gateways = collect_domain_l3_gateways(snapshot, endpoints);
+                let routed_perimeter_interfaces =
+                    collect_domain_routed_perimeter(snapshot, endpoints);
+                BroadcastDomainBoundary {
+                    domain_id,
+                    vlan,
+                    endpoints: endpoints.clone(),
+                    l3_gateways,
+                    routed_perimeter_interfaces,
+                }
+            })
+            .collect()
+    }
+}
+
+fn is_effective_l3_interface(
+    snapshot: &NetworkSnapshot,
+    device_name: &str,
+    iface: &NeutralInterface,
+) -> bool {
+    if !is_l3_boundary_interface(iface) {
+        return false;
+    }
+    let has_ip = !iface.ipv4_addresses.is_empty() || !iface.ipv6_addresses.is_empty();
+    has_ip || dot1q_subinterface_vlans(snapshot, device_name, &iface.name).is_empty()
+}
+
+fn collect_domain_l3_gateways(
+    snapshot: &NetworkSnapshot,
+    endpoints: &BTreeSet<NodeInterface>,
+) -> BTreeSet<NodeInterface> {
+    let mut gateways = BTreeSet::new();
+    for ep in endpoints {
+        if let Some(iface) = snapshot.interface(ep)
+            && is_effective_l3_interface(snapshot, &ep.node, iface)
+        {
+            gateways.insert(ep.clone());
+        }
+    }
+    gateways
+}
+
+fn collect_domain_routed_perimeter(
+    snapshot: &NetworkSnapshot,
+    endpoints: &BTreeSet<NodeInterface>,
+) -> BTreeSet<NodeInterface> {
+    let domain_devices: BTreeSet<&str> = endpoints.iter().map(|ep| ep.node.as_str()).collect();
+    let mut perimeter = BTreeSet::new();
+    for device_name in domain_devices {
+        let Some(device) = snapshot.device(device_name) else {
+            continue;
+        };
+        for iface in device.model.interfaces.values() {
+            if parse_svi_vlan(&iface.name).is_some() {
+                continue;
+            }
+            if !is_effective_l3_interface(snapshot, device_name, iface) {
+                continue;
+            }
+            let ep = NodeInterface::new(device_name, iface.name.as_str());
+            if !endpoints.contains(&ep) {
+                perimeter.insert(ep);
+            }
+        }
+    }
+    perimeter
 }
 
 fn build_endpoint_to_domains(
@@ -422,6 +546,7 @@ fn dot1q_subinterface_vlans(
     let Some(device) = snapshot.device(device_name) else {
         return BTreeSet::new();
     };
+    let parent_canon = canonicalize_interface_name(parent_name);
     device
         .model
         .interfaces
@@ -429,8 +554,9 @@ fn dot1q_subinterface_vlans(
         .filter(|child| child.enabled && child.bundle_id.is_none())
         .filter_map(|child| {
             let (parent, vlan) = parse_dot1q_subinterface(child)?;
-            (parent.eq_ignore_ascii_case(parent_name) && snapshot.is_vlan_active(device_name, vlan))
-                .then_some(vlan)
+            let matches_parent = parent.eq_ignore_ascii_case(parent_name)
+                || canonical_interfaces_match(&canonicalize_interface_name(parent), &parent_canon);
+            (matches_parent && snapshot.is_vlan_active(device_name, vlan)).then_some(vlan)
         })
         .collect()
 }
@@ -494,6 +620,36 @@ fn interface_framing(
     }
 }
 
+fn register_dot1q_subinterface(
+    snapshot: &NetworkSnapshot,
+    device_name: &str,
+    iface: &NeutralInterface,
+    parent: &str,
+    sub_vlan: u16,
+    uf: &mut UnionFind,
+) {
+    if !snapshot.is_vlan_active(device_name, sub_vlan) {
+        return;
+    }
+    // Routed dot1q subinterfaces terminate a single parent trunk's VLAN
+    // at Layer 3 and must never bridge into the device's L2 switchport
+    // VLAN table or into other routed parents carrying the same VLAN ID.
+    let sub_node = Layer2Node::new(device_name.to_string(), iface.name.clone(), Some(sub_vlan));
+    uf.ensure(sub_node.clone());
+    if let Some((parent_name, parent_iface)) =
+        snapshot.resolve_interface(&NodeInterface::new(device_name, parent))
+        && parent_iface.enabled
+        && parent_iface.bundle_id.is_none()
+    {
+        let parent_node = Layer2Node::new(
+            device_name.to_string(),
+            parent_name.to_string(),
+            Some(sub_vlan),
+        );
+        uf.union(&sub_node, &parent_node);
+    }
+}
+
 fn register_intra_device_vlans(snapshot: &NetworkSnapshot, uf: &mut UnionFind) {
     for (device_name, device) in snapshot.devices() {
         let mut vlan_members: BTreeMap<u16, Vec<Layer2Node>> = BTreeMap::new();
@@ -513,13 +669,15 @@ fn register_intra_device_vlans(snapshot: &NetworkSnapshot, uf: &mut UnionFind) {
                 continue;
             }
 
-            if let Some((_parent, sub_vlan)) = parse_dot1q_subinterface(iface) {
-                if snapshot.is_vlan_active(device_name, sub_vlan) {
-                    let node =
-                        Layer2Node::new(device_name.clone(), iface.name.clone(), Some(sub_vlan));
-                    uf.ensure(node.clone());
-                    vlan_members.entry(sub_vlan).or_default().push(node);
-                }
+            if let Some((parent, sub_vlan)) = parse_dot1q_subinterface(iface) {
+                register_dot1q_subinterface(snapshot, device_name, iface, parent, sub_vlan, uf);
+                continue;
+            }
+
+            if !matches!(
+                iface.switchport_mode,
+                Some(SwitchportMode::Access | SwitchportMode::Trunk)
+            ) {
                 continue;
             }
 

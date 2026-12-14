@@ -335,8 +335,12 @@ fn synthesize_scoped_bucket_edges(
                 group.push(idx);
             }
         };
-        layer2.for_each_broadcast_domain_id(&ep.endpoint, &mut add_to_domain);
-        if let Some(parent) = parent_physical_endpoint(&ep.endpoint) {
+        let mut found_direct = false;
+        layer2.for_each_broadcast_domain_id(&ep.endpoint, |dom_id| {
+            found_direct = true;
+            add_to_domain(dom_id);
+        });
+        if !found_direct && let Some(parent) = parent_physical_endpoint(&ep.endpoint) {
             layer2.for_each_broadcast_domain_id(&parent, &mut add_to_domain);
         }
     }
@@ -406,8 +410,16 @@ fn endpoints_can_peer(
         if layer2.in_same_broadcast_domain(&a.endpoint, &b.endpoint) {
             return true;
         }
-        let pa = parent_physical_endpoint(&a.endpoint).unwrap_or_else(|| a.endpoint.clone());
-        let pb = parent_physical_endpoint(&b.endpoint).unwrap_or_else(|| b.endpoint.clone());
+        let pa = if layer2.broadcast_domain_id(&a.endpoint).is_some() {
+            a.endpoint.clone()
+        } else {
+            parent_physical_endpoint(&a.endpoint).unwrap_or_else(|| a.endpoint.clone())
+        };
+        let pb = if layer2.broadcast_domain_id(&b.endpoint).is_some() {
+            b.endpoint.clone()
+        } else {
+            parent_physical_endpoint(&b.endpoint).unwrap_or_else(|| b.endpoint.clone())
+        };
         (pa != a.endpoint || pb != b.endpoint) && layer2.in_same_broadcast_domain(&pa, &pb)
     } else {
         a.endpoint.node != b.endpoint.node
