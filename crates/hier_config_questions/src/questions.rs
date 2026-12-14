@@ -20,9 +20,9 @@ use hier_config_dataplane::{
     BddArena, BddId, BddLimitError, DEFAULT_MAX_BDD_NODES, Dataplane, FactoredReachabilityEngine,
     FddArena, FddField, FddId, Flow, FlowDisposition, HeaderError, HeaderSpace,
     IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
-    MAX_TRACEROUTE_HOPS, PortRange as HsPortRange, RibNextHop, RouteProtocol, StartLocation,
-    SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch, Trace, TracerouteEngine,
-    compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups_cow,
+    MAX_TRACEROUTE_HOPS, PackedVrfRib, PortRange as HsPortRange, PrefixId, RibNextHop, RouteArena,
+    RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch, Trace,
+    TracerouteEngine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups_cow,
     filter_line_reachability, ipv6_filter_line_reachability, test_filter, test_ipv6_filter,
 };
 use hier_config_ir::{
@@ -32,7 +32,8 @@ use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
 use crate::answer::{
-    AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue, FlatRowBlock, RowSchema,
+    AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue, ColumnIndices,
+    ColumnarColumn, ColumnarTable, RowSchema,
 };
 
 /// Error returned when executing a symbolic or parameterized question fails.
@@ -1587,6 +1588,8 @@ pub struct RoutesQuestion {
     pub prefix: Option<IrIpPrefix>,
     /// Optional protocol filter (empty matches all protocols).
     pub protocols: Vec<RouteProtocol>,
+    /// Optional maximum number of returned rows in canonical sorted order.
+    pub limit: Option<usize>,
 }
 
 impl RoutesQuestion {
@@ -1623,7 +1626,16 @@ impl RoutesQuestion {
         self
     }
 
-    /// Queries the compiled [`Dataplane`] RIBs and returns a sorted [`AnswerTable`].
+    /// Caps the maximum number of returned rows in canonical sorted order.
+    #[must_use]
+    pub const fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Queries the compiled [`Dataplane`] packed RIBs without materializing full
+    /// unpacked [`VrfRib`](hier_config_dataplane::VrfRib) caches and returns a
+    /// canonically sorted columnar [`AnswerTable`].
     ///
     /// # Panics
     /// Panics if a parallel worker thread panics while building route chunks.
@@ -1657,26 +1669,42 @@ impl RoutesQuestion {
             AnswerColumn::new("tag", AnswerColumnType::Integer),
         ];
 
+        if self.limit == Some(0) {
+            return AnswerTable::from_sorted_rows("routes", columns, Vec::new());
+        }
+
+        let arena = dataplane.route_arena();
+        let target_prefix_id: Option<PrefixId> = if let Some(prefix) = self.prefix {
+            let Some(id) = arena.prefixes.lookup(prefix) else {
+                return AnswerTable::from_sorted_rows("routes", columns, Vec::new());
+            };
+            Some(id)
+        } else {
+            None
+        };
+
         let schema = RowSchema::from_sorted_static(ROUTES_SCHEMA_COLS);
 
-        let mut devices: Vec<DeviceRibEntry<'_>> = Vec::new();
+        let mut devices: Vec<PackedDeviceRibEntry<'_>> = Vec::new();
         let mut est_total_routes = 0usize;
-        for (node_name, vrf_ribs) in dataplane.ribs() {
+        for (node_name, vrf_ribs) in dataplane.packed_ribs() {
             if !matches_filter_list(&self.nodes, node_name) {
                 continue;
             }
-            let mut dev_routes = 0usize;
-            for (vrf_name, rib) in vrf_ribs {
+            let mut dev_entries = 0usize;
+            for (vrf_name, packed_rib) in vrf_ribs {
                 if !matches_filter_list(&self.vrfs, vrf_name) {
                     continue;
                 }
-                for routes in rib.routes().values() {
-                    dev_routes += routes.len();
-                }
+                let count = match target_prefix_id {
+                    Some(pid) => packed_rib.lookup_prefix_id(pid).len(),
+                    None => packed_rib.len(),
+                };
+                dev_entries += count;
             }
-            if dev_routes > 0 {
-                devices.push((node_name.as_str(), vrf_ribs, dev_routes));
-                est_total_routes += dev_routes;
+            if dev_entries > 0 {
+                devices.push((node_name.as_str(), vrf_ribs, dev_entries));
+                est_total_routes += dev_entries;
             }
         }
 
@@ -1687,22 +1715,29 @@ impl RoutesQuestion {
         let max_workers =
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
 
-        if max_workers <= 1 || devices.len() <= 1 || est_total_routes < 2_048 {
-            let rows = build_routes_chunk(
+        if max_workers <= 1
+            || devices.len() <= 1
+            || est_total_routes < 2_048
+            || self.limit.is_some()
+        {
+            let chunk = build_routes_columnar_chunk(
                 &devices,
+                arena,
                 &self.vrfs,
                 self.prefix,
+                target_prefix_id,
                 &self.protocols,
-                Arc::clone(&schema),
+                self.limit,
             );
-            return AnswerTable::from_sorted_rows("routes", columns, rows);
+            let table = chunk.into_columnar_table(schema);
+            return AnswerTable::from_columnar("routes", columns, table);
         }
 
-        // Partition devices into contiguous chunks balanced by route count so exact
+        // Partition devices into contiguous chunks balanced by entry count so exact
         // deterministic `(node, vrf, ...)` order is preserved by concatenation.
         let target_workers = max_workers.min(devices.len());
         let target_per_chunk = est_total_routes.div_ceil(target_workers);
-        let mut chunks: Vec<&[DeviceRibEntry<'_>]> = Vec::with_capacity(target_workers);
+        let mut chunks: Vec<&[PackedDeviceRibEntry<'_>]> = Vec::with_capacity(target_workers);
         let mut start = 0usize;
         while start < devices.len() {
             let remaining_chunks = target_workers.saturating_sub(chunks.len());
@@ -1723,15 +1758,23 @@ impl RoutesQuestion {
             start = end;
         }
 
-        let chunk_results: Vec<Vec<AnswerRow>> = std::thread::scope(|s| {
+        let chunk_results: Vec<RouteColumnarChunk> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(chunks.len());
             for chunk in chunks {
                 let vrfs = &self.vrfs;
                 let prefix = self.prefix;
                 let protocols = &self.protocols;
-                let schema_clone = Arc::clone(&schema);
+                let arena_ref: &RouteArena = arena;
                 handles.push(s.spawn(move || {
-                    build_routes_chunk(chunk, vrfs, prefix, protocols, schema_clone)
+                    build_routes_columnar_chunk(
+                        chunk,
+                        arena_ref,
+                        vrfs,
+                        prefix,
+                        target_prefix_id,
+                        protocols,
+                        None,
+                    )
                 }));
             }
             handles
@@ -1740,13 +1783,8 @@ impl RoutesQuestion {
                 .collect()
         });
 
-        let total_rows: usize = chunk_results.iter().map(Vec::len).sum();
-        let mut rows = Vec::with_capacity(total_rows);
-        for chunk_rows in chunk_results {
-            rows.extend(chunk_rows);
-        }
-
-        AnswerTable::from_sorted_rows("routes", columns, rows)
+        let table = merge_route_columnar_chunks(schema, chunk_results);
+        AnswerTable::from_columnar("routes", columns, table)
     }
 }
 
@@ -1809,39 +1847,167 @@ const fn route_protocol_index(protocol: RouteProtocol) -> usize {
     }
 }
 
-type DeviceRibEntry<'a> = (
-    &'a str,
-    &'a BTreeMap<String, hier_config_dataplane::VrfRib>,
-    usize,
-);
+type PackedDeviceRibEntry<'a> = (&'a str, &'a BTreeMap<String, PackedVrfRib>, usize);
 
-#[allow(clippy::too_many_lines)]
-fn build_routes_chunk(
-    chunk: &[DeviceRibEntry<'_>],
+const ROUTE_COL_COUNT: usize = 11;
+
+struct RouteColumnarChunk {
+    row_count: usize,
+    pools: [Vec<AnswerValue>; ROUTE_COL_COUNT],
+    indices: [ColumnIndices; ROUTE_COL_COUNT],
+}
+
+impl RouteColumnarChunk {
+    fn into_columnar_table(self, schema: Arc<RowSchema>) -> Arc<ColumnarTable> {
+        let cols: Vec<ColumnarColumn> = self
+            .pools
+            .into_iter()
+            .zip(self.indices)
+            .map(|(pool, indices)| ColumnarColumn::new(pool, indices))
+            .collect();
+        ColumnarTable::new(schema, self.row_count, cols.into_boxed_slice())
+    }
+}
+
+fn merge_route_columnar_chunks(
+    schema: Arc<RowSchema>,
+    mut chunks: Vec<RouteColumnarChunk>,
+) -> Arc<ColumnarTable> {
+    let total_rows: usize = chunks.iter().map(|c| c.row_count).sum();
+    let mut merged_cols: Vec<ColumnarColumn> = Vec::with_capacity(ROUTE_COL_COUNT);
+
+    for col_idx in 0..ROUTE_COL_COUNT {
+        let mut merged_pool: Vec<AnswerValue> = Vec::new();
+        let mut dedup: HashMap<AnswerValue, u32, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+        let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(chunks.len());
+
+        for chunk in &mut chunks {
+            let local_pool = std::mem::take(&mut chunk.pools[col_idx]);
+            let mut remap = Vec::with_capacity(local_pool.len());
+            for val in local_pool {
+                let global_id = if let Some(&existing) = dedup.get(&val) {
+                    existing
+                } else {
+                    let id = u32::try_from(merged_pool.len()).unwrap_or(u32::MAX);
+                    dedup.insert(val.clone(), id);
+                    merged_pool.push(val);
+                    id
+                };
+                remap.push(global_id);
+            }
+            remaps.push(remap);
+        }
+
+        let mut merged_indices =
+            ColumnIndices::with_capacity_for_pool(total_rows, merged_pool.len());
+        for (chunk, remap) in chunks.iter_mut().zip(&remaps) {
+            let local_indices =
+                std::mem::replace(&mut chunk.indices[col_idx], ColumnIndices::U8(Vec::new()));
+            for r in 0..local_indices.len() {
+                merged_indices.push(remap[local_indices.get(r)]);
+            }
+        }
+
+        merged_cols.push(ColumnarColumn::new(merged_pool, merged_indices));
+    }
+
+    ColumnarTable::new(schema, total_rows, merged_cols.into_boxed_slice())
+}
+
+#[inline]
+fn intern_str_col(
+    s: &str,
+    pool: &mut Vec<AnswerValue>,
+    map: &mut HashMap<String, u32, FastBuildHasher>,
+) -> u32 {
+    if let Some(&id) = map.get(s) {
+        return id;
+    }
+    let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+    let owned = s.to_owned();
+    pool.push(AnswerValue::String(owned.clone()));
+    map.insert(owned, id);
+    id
+}
+
+#[inline]
+fn intern_ip_col(
+    addr: IpAddr,
+    pool: &mut Vec<AnswerValue>,
+    map: &mut HashMap<IpAddr, u32, FastBuildHasher>,
+) -> u32 {
+    *map.entry(addr).or_insert_with(|| {
+        let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+        pool.push(AnswerValue::String(format_ip_addr_fast(addr)));
+        id
+    })
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn build_routes_columnar_chunk(
+    chunk: &[PackedDeviceRibEntry<'_>],
+    arena: &RouteArena,
     vrfs: &[String],
     prefix_filter: Option<IrIpPrefix>,
+    target_prefix_id: Option<PrefixId>,
     protocols: &[RouteProtocol],
-    schema: Arc<RowSchema>,
-) -> Vec<AnswerRow> {
-    // Declared column order after (node, vrf), which are already sorted by `dataplane.ribs()`.
+    limit: Option<usize>,
+) -> RouteColumnarChunk {
+    // Declared column order after (node, vrf), which are already sorted by `dataplane.packed_ribs()`.
+    // Schema column indices:
+    // 0: admin_distance, 1: metric, 2: network, 3: next_hop_interface,
+    // 4: next_hop_ip, 5: next_hop_type, 6: next_vrf, 7: node,
+    // 8: protocol, 9: tag, 10: vrf
     const ROUTES_SORT_INDICES: [usize; 9] = [2, 8, 0, 1, 5, 4, 3, 6, 9];
     const NULL_ID: u32 = 0;
-    const NH_CONNECTED_ID: u32 = 1;
-    const NH_IP_ID: u32 = 2;
-    const NH_INTERFACE_ID: u32 = 3;
-    const NH_INTERFACE_AND_IP_ID: u32 = 4;
-    const NH_DISCARD_ID: u32 = 5;
-    const NH_NEXT_VRF_ID: u32 = 6;
+    const NH_CONNECTED_ID: u32 = 0;
+    const NH_IP_ID: u32 = 1;
+    const NH_INTERFACE_ID: u32 = 2;
+    const NH_INTERFACE_AND_IP_ID: u32 = 3;
+    const NH_DISCARD_ID: u32 = 4;
+    const NH_NEXT_VRF_ID: u32 = 5;
 
-    let est_rows: usize = chunk.iter().map(|&(_, _, c)| c).sum();
-    let mut pool: Vec<AnswerValue> = Vec::with_capacity(2_048);
-    pool.push(AnswerValue::Null);
-    pool.push(AnswerValue::String("connected".to_owned()));
-    pool.push(AnswerValue::String("ip".to_owned()));
-    pool.push(AnswerValue::String("interface".to_owned()));
-    pool.push(AnswerValue::String("interface_and_ip".to_owned()));
-    pool.push(AnswerValue::String("discard".to_owned()));
-    pool.push(AnswerValue::String("next_vrf".to_owned()));
+    let est_rows: usize = match limit {
+        Some(cap) => cap.min(chunk.iter().map(|&(_, _, c)| c).sum()),
+        None => chunk.iter().map(|&(_, _, c)| c).sum(),
+    };
+
+    let mut pools: [Vec<AnswerValue>; ROUTE_COL_COUNT] = [
+        Vec::with_capacity(16),    // 0: admin_distance
+        Vec::with_capacity(32),    // 1: metric
+        Vec::with_capacity(1_024), // 2: network
+        vec![AnswerValue::Null],   // 3: next_hop_interface
+        vec![AnswerValue::Null],   // 4: next_hop_ip
+        vec![
+            // 5: next_hop_type
+            AnswerValue::String("connected".to_owned()),
+            AnswerValue::String("ip".to_owned()),
+            AnswerValue::String("interface".to_owned()),
+            AnswerValue::String("interface_and_ip".to_owned()),
+            AnswerValue::String("discard".to_owned()),
+            AnswerValue::String("next_vrf".to_owned()),
+        ],
+        vec![AnswerValue::Null],         // 6: next_vrf
+        Vec::with_capacity(chunk.len()), // 7: node
+        Vec::with_capacity(14),          // 8: protocol
+        vec![AnswerValue::Null],         // 9: tag
+        Vec::with_capacity(16),          // 10: vrf
+    ];
+
+    let mut indices: [ColumnIndices; ROUTE_COL_COUNT] = [
+        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 0: admin_distance
+        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 1: metric
+        ColumnIndices::U16(Vec::with_capacity(est_rows)), // 2: network
+        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 3: next_hop_interface
+        ColumnIndices::U16(Vec::with_capacity(est_rows)), // 4: next_hop_ip
+        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 5: next_hop_type
+        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 6: next_vrf
+        ColumnIndices::with_capacity_for_pool(est_rows, chunk.len().max(1)), // 7: node
+        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 8: protocol
+        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 9: tag
+        ColumnIndices::U8(Vec::with_capacity(est_rows)), // 10: vrf
+    ];
 
     let mut protocol_ids = [u32::MAX; 14];
     let mut admin_dist_ids = [u32::MAX; 256];
@@ -1849,8 +2015,10 @@ fn build_routes_chunk(
         HashMap::with_capacity_and_hasher(1_024, FastBuildHasher);
     let mut ip_ids: HashMap<IpAddr, u32, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(256, FastBuildHasher);
-    let mut iface_ids: HashMap<&str, u32, FastBuildHasher> =
+    let mut iface_ids: HashMap<String, u32, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(64, FastBuildHasher);
+    let mut next_vrf_ids: HashMap<String, u32, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(16, FastBuildHasher);
     let mut vrf_ids: HashMap<&str, u32, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(16, FastBuildHasher);
     let mut metric_ids: HashMap<u32, u32, FastBuildHasher> =
@@ -1858,24 +2026,33 @@ fn build_routes_chunk(
     let mut tag_ids: HashMap<u32, u32, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(16, FastBuildHasher);
 
-    let mut cells: Vec<u32> = Vec::with_capacity(est_rows * 11);
-    let mut batch: Vec<[u32; 11]> = Vec::with_capacity(1_024);
+    let mut batch: Vec<[u32; ROUTE_COL_COUNT]> = Vec::with_capacity(1_024);
+    let mut row_count = 0usize;
 
-    for &(node_name, vrf_ribs, _) in chunk {
-        let node_id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-        pool.push(AnswerValue::String(node_name.to_owned()));
+    'devices: for &(node_name, vrf_ribs, _) in chunk {
+        let node_id = u32::try_from(pools[7].len()).unwrap_or(u32::MAX);
+        pools[7].push(AnswerValue::String(node_name.to_owned()));
 
-        for (vrf_name, rib) in vrf_ribs {
+        for (vrf_name, packed_rib) in vrf_ribs {
             if !matches_filter_list(vrfs, vrf_name) {
                 continue;
             }
+            if let Some(pid) = target_prefix_id
+                && packed_rib.lookup_prefix_id(pid).is_empty()
+            {
+                continue;
+            }
             let vrf_id = *vrf_ids.entry(vrf_name.as_str()).or_insert_with(|| {
-                let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                pool.push(AnswerValue::String(vrf_name.clone()));
+                let id = u32::try_from(pools[10].len()).unwrap_or(u32::MAX);
+                pools[10].push(AnswerValue::String(vrf_name.clone()));
                 id
             });
 
+            // Stream one VRF at a time from packed storage and drop the temporary
+            // `VrfRib` at the end of this iteration so `dp.has_unpacked_ribs()` stays `false`.
+            let rib = packed_rib.to_vrf_rib(arena);
             batch.clear();
+
             for route in rib.routes().values().flat_map(|v| v.iter()) {
                 if let Some(target_prefix) = prefix_filter
                     && route.prefix != target_prefix
@@ -1888,8 +2065,8 @@ fn build_routes_chunk(
 
                 let ad_slot = &mut admin_dist_ids[usize::from(route.admin_distance)];
                 let ad_id = if *ad_slot == u32::MAX {
-                    let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                    pool.push(AnswerValue::from(route.admin_distance));
+                    let id = u32::try_from(pools[0].len()).unwrap_or(u32::MAX);
+                    pools[0].push(AnswerValue::from(route.admin_distance));
                     *ad_slot = id;
                     id
                 } else {
@@ -1897,70 +2074,46 @@ fn build_routes_chunk(
                 };
 
                 let metric_id = *metric_ids.entry(route.metric).or_insert_with(|| {
-                    let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                    pool.push(AnswerValue::from(route.metric));
+                    let id = u32::try_from(pools[1].len()).unwrap_or(u32::MAX);
+                    pools[1].push(AnswerValue::from(route.metric));
                     id
                 });
 
                 let net_id = *prefix_ids.entry(route.prefix).or_insert_with(|| {
-                    let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                    pool.push(AnswerValue::String(format_ip_prefix_fast(route.prefix)));
+                    let id = u32::try_from(pools[2].len()).unwrap_or(u32::MAX);
+                    pools[2].push(AnswerValue::String(format_ip_prefix_fast(route.prefix)));
                     id
                 });
 
                 let (nh_type_id, nh_ip_id, nh_iface_id, next_vrf_id) = match &route.next_hop {
                     RibNextHop::Connected { interface } => {
-                        let iface_id = *iface_ids.entry(interface.as_str()).or_insert_with(|| {
-                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                            pool.push(AnswerValue::String(interface.clone()));
-                            id
-                        });
+                        let iface_id = intern_str_col(interface, &mut pools[3], &mut iface_ids);
                         (NH_CONNECTED_ID, NULL_ID, iface_id, NULL_ID)
                     }
                     RibNextHop::Ip { address } => {
-                        let ip_id = *ip_ids.entry(*address).or_insert_with(|| {
-                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                            pool.push(AnswerValue::String(format_ip_addr_fast(*address)));
-                            id
-                        });
+                        let ip_id = intern_ip_col(*address, &mut pools[4], &mut ip_ids);
                         (NH_IP_ID, ip_id, NULL_ID, NULL_ID)
                     }
                     RibNextHop::Interface { interface } => {
-                        let iface_id = *iface_ids.entry(interface.as_str()).or_insert_with(|| {
-                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                            pool.push(AnswerValue::String(interface.clone()));
-                            id
-                        });
+                        let iface_id = intern_str_col(interface, &mut pools[3], &mut iface_ids);
                         (NH_INTERFACE_ID, NULL_ID, iface_id, NULL_ID)
                     }
                     RibNextHop::InterfaceAndIp { interface, address } => {
-                        let ip_id = *ip_ids.entry(*address).or_insert_with(|| {
-                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                            pool.push(AnswerValue::String(format_ip_addr_fast(*address)));
-                            id
-                        });
-                        let iface_id = *iface_ids.entry(interface.as_str()).or_insert_with(|| {
-                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                            pool.push(AnswerValue::String(interface.clone()));
-                            id
-                        });
+                        let ip_id = intern_ip_col(*address, &mut pools[4], &mut ip_ids);
+                        let iface_id = intern_str_col(interface, &mut pools[3], &mut iface_ids);
                         (NH_INTERFACE_AND_IP_ID, ip_id, iface_id, NULL_ID)
                     }
                     RibNextHop::Discard => (NH_DISCARD_ID, NULL_ID, NULL_ID, NULL_ID),
                     RibNextHop::NextVrf { vrf } => {
-                        let nv_id = *vrf_ids.entry(vrf.as_str()).or_insert_with(|| {
-                            let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                            pool.push(AnswerValue::String(vrf.clone()));
-                            id
-                        });
+                        let nv_id = intern_str_col(vrf, &mut pools[6], &mut next_vrf_ids);
                         (NH_NEXT_VRF_ID, NULL_ID, NULL_ID, nv_id)
                     }
                 };
 
                 let proto_slot = &mut protocol_ids[route_protocol_index(route.protocol)];
                 let proto_id = if *proto_slot == u32::MAX {
-                    let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                    pool.push(AnswerValue::String(
+                    let id = u32::try_from(pools[8].len()).unwrap_or(u32::MAX);
+                    pools[8].push(AnswerValue::String(
                         route_protocol_name(route.protocol).to_owned(),
                     ));
                     *proto_slot = id;
@@ -1972,8 +2125,8 @@ fn build_routes_chunk(
                 let tag_id = match route.tag {
                     None => NULL_ID,
                     Some(t) => *tag_ids.entry(t).or_insert_with(|| {
-                        let id = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-                        pool.push(AnswerValue::from(t));
+                        let id = u32::try_from(pools[9].len()).unwrap_or(u32::MAX);
+                        pools[9].push(AnswerValue::from(t));
                         id
                     }),
                 };
@@ -1998,7 +2151,7 @@ fn build_routes_chunk(
                     let ia = a[idx];
                     let ib = b[idx];
                     if ia != ib {
-                        let ord = pool[ia as usize].cmp(&pool[ib as usize]);
+                        let ord = pools[idx][ia as usize].cmp(&pools[idx][ib as usize]);
                         if ord != Ordering::Equal {
                             return ord;
                         }
@@ -2007,17 +2160,27 @@ fn build_routes_chunk(
                 Ordering::Equal
             });
 
-            for row in &batch {
-                cells.extend_from_slice(row);
+            let take_count = match limit {
+                Some(cap) => batch.len().min(cap.saturating_sub(row_count)),
+                None => batch.len(),
+            };
+            for row in &batch[..take_count] {
+                for (col_idx, &val_id) in row.iter().enumerate() {
+                    indices[col_idx].push(val_id);
+                }
+            }
+            row_count += take_count;
+            if limit.is_some_and(|cap| row_count >= cap) {
+                break 'devices;
             }
         }
     }
 
-    let row_count = cells.len() / 11;
-    let block = FlatRowBlock::new(schema, pool, cells);
-    (0..row_count)
-        .map(|i| AnswerRow::from_flat(Arc::clone(&block), i * 11))
-        .collect()
+    RouteColumnarChunk {
+        row_count,
+        pools,
+        indices,
+    }
 }
 
 #[inline]

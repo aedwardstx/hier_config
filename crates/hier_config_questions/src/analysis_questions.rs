@@ -2510,26 +2510,34 @@ fn trace_rib_routes_for_node(
 ) {
     let mut installed_static_vrfs = BTreeSet::new();
 
-    if let Some(device_ribs) = dataplane.device_ribs(node_name) {
-        for (vrf, vrf_rib) in device_ribs {
+    let arena = dataplane.route_arena();
+    let target_prefix_id = arena.prefixes.lookup(target);
+
+    if let Some(device_ribs) = dataplane.packed_ribs().get(node_name) {
+        for (vrf, packed_rib) in device_ribs {
             if !matches_filter_list(vrf_filter, vrf) {
                 continue;
             }
-            if let Some(rib_routes) = vrf_rib.routes().get(&target) {
-                for route in rib_routes {
-                    if route.protocol == RouteProtocol::Static {
-                        installed_static_vrfs.insert(vrf.clone());
+            if let Some(pid) = target_prefix_id
+                && !packed_rib.lookup_prefix_id(pid).is_empty()
+            {
+                let vrf_rib = packed_rib.to_vrf_rib(arena);
+                if let Some(rib_routes) = vrf_rib.routes().get(&target) {
+                    for route in rib_routes {
+                        if route.protocol == RouteProtocol::Static {
+                            installed_static_vrfs.insert(vrf.clone());
+                        }
+                        rows.push(
+                            AnswerRow::new()
+                                .with_value("Node", node_name)
+                                .with_value("VRF", vrf.as_str())
+                                .with_value("Prefix", target_str)
+                                .with_value("Protocol", route_protocol_name(route.protocol))
+                                .with_value("Next_Hop", format_rib_next_hop(&route.next_hop))
+                                .with_value("Decision", "installed")
+                                .with_value("Reason", rib_install_reason(route.protocol)),
+                        );
                     }
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("Node", node_name)
-                            .with_value("VRF", vrf.as_str())
-                            .with_value("Prefix", target_str)
-                            .with_value("Protocol", route_protocol_name(route.protocol))
-                            .with_value("Next_Hop", format_rib_next_hop(&route.next_hop))
-                            .with_value("Decision", "installed")
-                            .with_value("Reason", rib_install_reason(route.protocol)),
-                    );
                 }
             }
             trace_backup_bgp_for_vrf(dataplane, node_name, vrf, target, target_str, rows);
