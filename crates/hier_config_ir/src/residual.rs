@@ -7,21 +7,33 @@
 //! [`hier_config_core::Tree`], pruning any container whose descendants were all
 //! consumed.
 
+use crate::schema::StructureId;
 use crate::secret::redact_lineage;
 use hier_config_core::{Driver, DriverRules, NodeId, Platform, Tree, TreeError};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Maps each lowered [`StructureId`] to the source [`NodeId`] root(s) in the
+/// canonicalized [`Tree`] that defined it.
+pub type DefinitionProvenance = BTreeMap<StructureId, Vec<NodeId>>;
 
 /// Compact bitset tracking which [`NodeId`]s in a canonicalized [`Tree`] were
-/// consumed during lowering.
+/// consumed during lowering, alongside [`DefinitionProvenance`] spans for
+/// demand-driven pruning under [`crate::LoweringMode::ActiveOnly`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConsumedNodes {
     words: Vec<u64>,
+    /// Source tree root [`NodeId`]s defining each lowered [`StructureId`].
+    pub definition_spans: DefinitionProvenance,
 }
 
 impl ConsumedNodes {
     /// Creates an empty [`ConsumedNodes`] bitset.
     pub const fn new() -> Self {
-        Self { words: Vec::new() }
+        Self {
+            words: Vec::new(),
+            definition_spans: BTreeMap::new(),
+        }
     }
 
     /// Creates a [`ConsumedNodes`] bitset pre-sized for `capacity` node indices.
@@ -29,6 +41,7 @@ impl ConsumedNodes {
         let word_count = capacity.div_ceil(64);
         Self {
             words: vec![0; word_count],
+            definition_spans: BTreeMap::new(),
         }
     }
 
@@ -62,6 +75,38 @@ impl ConsumedNodes {
         }
     }
 
+    /// Clears the consumed mark for `id`.
+    pub fn unmark(&mut self, id: NodeId) {
+        let idx = id.index as usize;
+        let word_idx = idx / 64;
+        let bit_idx = idx % 64;
+        if let Some(word) = self.words.get_mut(word_idx) {
+            *word &= !(1_u64 << bit_idx);
+        }
+    }
+
+    /// Clears the consumed mark for `root` and every descendant beneath it in `tree`.
+    pub fn unmark_subtree(&mut self, tree: &Tree, root: NodeId) {
+        self.unmark(root);
+        for descendant in tree.descendants(root) {
+            self.unmark(descendant);
+        }
+    }
+
+    /// Records `node_id` as a source definition root for `id`.
+    pub fn record_definition(&mut self, id: StructureId, node_id: NodeId) {
+        let spans = self.definition_spans.entry(id).or_default();
+        if !spans.contains(&node_id) {
+            spans.push(node_id);
+        }
+    }
+
+    /// Returns the recorded source definition root [`NodeId`]s for `id`, if any.
+    #[must_use]
+    pub fn definition_nodes(&self, id: &StructureId) -> &[NodeId] {
+        self.definition_spans.get(id).map_or(&[], Vec::as_slice)
+    }
+
     /// Returns `true` if `id` has been marked as consumed.
     pub fn is_consumed(&self, id: NodeId) -> bool {
         let idx = id.index as usize;
@@ -90,6 +135,11 @@ pub struct ResidualConfig {
     /// Arena-backed `hier_config_core::Tree` holding unmodeled commands under
     /// their canonical ancestor section headers.
     pub tree: Tree,
+    /// Root node indices (`NodeId::index`) in [`Self::tree`] that represent
+    /// intentionally dormant (unapplied or disabled) policy/object definitions
+    /// rather than genuinely unmodeled vendor syntax.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dormant_roots: BTreeSet<u32>,
 }
 
 impl Default for ResidualConfig {
@@ -110,6 +160,7 @@ impl ResidualConfig {
         Self {
             source_platform: None,
             tree: Tree::new(driver),
+            dormant_roots: BTreeSet::new(),
         }
     }
 
@@ -119,6 +170,7 @@ impl ResidualConfig {
         Self {
             source_platform: Some(platform),
             tree: Tree::new(driver),
+            dormant_roots: BTreeSet::new(),
         }
     }
 
@@ -132,6 +184,26 @@ impl ResidualConfig {
         self.tree.len()
     }
 
+    /// Returns `true` if `node_id` or any of its ancestors in [`Self::tree`]
+    /// is recorded in [`Self::dormant_roots`].
+    #[must_use]
+    pub fn is_dormant_lineage(&self, node_id: NodeId) -> bool {
+        if self.dormant_roots.is_empty() {
+            return false;
+        }
+        let mut current = Some(node_id);
+        while let Some(id) = current {
+            if id == self.tree.root {
+                break;
+            }
+            if self.dormant_roots.contains(&id.index) {
+                return true;
+            }
+            current = self.tree.get(id).and_then(|node| node.parent);
+        }
+        false
+    }
+
     /// Projects all unconsumed nodes from `tree` into a [`ResidualConfig`].
     ///
     /// - Every leaf node not marked in `consumed` is retained together with its
@@ -143,6 +215,22 @@ impl ResidualConfig {
     ///
     /// Returns [`TreeError`] if copying a node into the residual tree fails.
     pub fn from_unconsumed(tree: &Tree, consumed: &ConsumedNodes) -> Result<Self, TreeError> {
+        Self::from_unconsumed_with_dormant(tree, consumed, &BTreeSet::new())
+    }
+
+    /// Projects all unconsumed nodes from `tree` into a [`ResidualConfig`],
+    /// recording the destination [`NodeId::index`] of every copied node whose
+    /// source [`NodeId`] appears in `dormant_source_roots` inside
+    /// [`Self::dormant_roots`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeError`] if copying a node into the residual tree fails.
+    pub fn from_unconsumed_with_dormant(
+        tree: &Tree,
+        consumed: &ConsumedNodes,
+        dormant_source_roots: &BTreeSet<NodeId>,
+    ) -> Result<Self, TreeError> {
         let slot_bound = tree
             .arena
             .iter()
@@ -181,11 +269,21 @@ impl ResidualConfig {
 
         let mut residual_tree = Tree::new(tree.driver.clone());
         let residual_root = residual_tree.root;
-        copy_included_children(tree, tree.root, &mut residual_tree, residual_root, &include)?;
+        let mut dormant_roots = BTreeSet::new();
+        copy_included_children(
+            tree,
+            tree.root,
+            &mut residual_tree,
+            residual_root,
+            &include,
+            dormant_source_roots,
+            &mut dormant_roots,
+        )?;
 
         Ok(Self {
             source_platform: Some(tree.driver.platform),
             tree: residual_tree,
+            dormant_roots,
         })
     }
 
@@ -219,6 +317,8 @@ fn copy_included_children(
     dest: &mut Tree,
     dest_parent: NodeId,
     include: &[bool],
+    dormant_source_roots: &BTreeSet<NodeId>,
+    dormant_roots: &mut BTreeSet<u32>,
 ) -> Result<(), TreeError> {
     let mut stack: Vec<(NodeId, NodeId)> = vec![(source_parent, dest_parent)];
     while let Some((src_parent, dst_parent)) = stack.pop() {
@@ -238,6 +338,9 @@ fn copy_included_children(
         let mut next_pairs = Vec::with_capacity(children.len());
         for child_id in children {
             let new_dest = dest.add_shallow_copy_of(dst_parent, source, child_id, false)?;
+            if dormant_source_roots.contains(&child_id) {
+                dormant_roots.insert(new_dest.index);
+            }
             if source
                 .get(child_id)
                 .is_some_and(hier_config_core::Node::is_branch)

@@ -34,8 +34,10 @@ pub use canonical_acl::{
     PackedIpv6AclLine, SoaIpv4AclMatcher,
 };
 pub use codec::{
-    LowerError, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec, RenderError, RenderMode, RenderOutput,
-    lower_tree_model_only_ref_with_codec, lower_tree_model_only_with_codec, lower_tree_with_codec,
+    LowerError, LoweringMode, LoweringOptions, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec,
+    RenderError, RenderMode, RenderOutput, lower_tree_model_only_ref_with_codec,
+    lower_tree_model_only_ref_with_codec_opts, lower_tree_model_only_with_codec,
+    lower_tree_model_only_with_codec_opts, lower_tree_with_codec, lower_tree_with_codec_opts,
     render_tree_with_codec,
 };
 pub use eigrp_rip::{
@@ -75,7 +77,7 @@ pub use policy_fwd::{
 pub use primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, PortRangeError, PrefixError, TcpFlags,
 };
-pub use residual::{ConsumedNodes, ResidualConfig};
+pub use residual::{ConsumedNodes, DefinitionProvenance, ResidualConfig};
 pub use routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpDynamicPeerRange, BgpNeighbor,
     BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, OspfArea, OspfNetwork,

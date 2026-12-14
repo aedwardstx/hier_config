@@ -82,8 +82,17 @@ pub struct ZonePolicyRule {
     /// Named vendor service/application selectors (e.g. `HTTPS`, `junos-ssh`, `ALL`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub applications: BTreeSet<String>,
+    /// Optional source network object-group names referenced by this rule.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub src_object_groups: BTreeSet<String>,
+    /// Optional destination network object-group names referenced by this rule.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dst_object_groups: BTreeSet<String>,
     /// Permit or deny decision when this rule matches.
     pub action: AclAction,
+    /// Administrative status (`true` = enabled, `false` = disabled e.g. `set status disable`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// Whether a forward permit creates a stateful firewall session entry.
     #[serde(default = "default_true")]
     pub stateful: bool,
@@ -104,7 +113,10 @@ impl ZonePolicyRule {
             ip_protocols: Vec::new(),
             dst_ports: Vec::new(),
             applications: BTreeSet::new(),
+            src_object_groups: BTreeSet::new(),
+            dst_object_groups: BTreeSet::new(),
             action,
+            enabled: true,
             stateful: true,
             log: false,
         }
@@ -156,6 +168,27 @@ impl ZonePolicyRule {
     #[must_use]
     pub fn with_application(mut self, app: impl Into<String>) -> Self {
         self.applications.insert(app.into());
+        self
+    }
+
+    /// Adds a source network object-group reference.
+    #[must_use]
+    pub fn with_src_object_group(mut self, group: impl Into<String>) -> Self {
+        self.src_object_groups.insert(group.into());
+        self
+    }
+
+    /// Adds a destination network object-group reference.
+    #[must_use]
+    pub fn with_dst_object_group(mut self, group: impl Into<String>) -> Self {
+        self.dst_object_groups.insert(group.into());
+        self
+    }
+
+    /// Sets the administrative enabled status of this rule.
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
         self
     }
 

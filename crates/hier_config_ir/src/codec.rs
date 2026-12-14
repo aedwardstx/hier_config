@@ -2,13 +2,55 @@
 
 use crate::residual::{ConsumedNodes, ResidualConfig};
 use crate::schema::{NeutralConfig, NeutralDeviceConfig};
-use hier_config_core::{DriverRules, Platform, Tree, TreeError};
+use hier_config_core::{DriverRules, NodeId, Platform, Tree, TreeError};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// Maximum number of residual command lineages included in [`RenderError::UnmodeledVendorResiduals`].
 pub const MAX_ERROR_SAMPLE_LINEAGES: usize = 20;
+
+/// Controls whether unreferenced or disabled policy/object definitions are
+/// eagerly retained in [`NeutralConfig`] or left dormant in [`ResidualConfig`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoweringMode {
+    /// Lower and retain all defined structures in [`NeutralConfig`] (default).
+    #[default]
+    Full,
+    /// Retain only structures reachable from active configuration roots in
+    /// [`NeutralConfig`]; unreachable and disabled definitions are recorded in
+    /// [`NeutralConfig::dormant_structures`], unmarked in [`ConsumedNodes`],
+    /// and tagged in [`ResidualConfig::dormant_roots`].
+    ActiveOnly,
+}
+
+/// Options controlling vendor tree lowering behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LoweringOptions {
+    /// Policy/object lowering mode (defaults to [`LoweringMode::Full`]).
+    #[serde(default)]
+    pub mode: LoweringMode,
+}
+
+impl LoweringOptions {
+    /// Creates [`LoweringOptions`] with [`LoweringMode::Full`].
+    #[must_use]
+    pub const fn full() -> Self {
+        Self {
+            mode: LoweringMode::Full,
+        }
+    }
+
+    /// Creates [`LoweringOptions`] with [`LoweringMode::ActiveOnly`].
+    #[must_use]
+    pub const fn active_only() -> Self {
+        Self {
+            mode: LoweringMode::ActiveOnly,
+        }
+    }
+}
 
 /// Controls how [`render_tree_with_codec`] handles non-empty residuals during cross-vendor rendering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -246,6 +288,8 @@ pub trait PlatformCodec: Send + Sync {
 /// Lowers `tree` using an explicit [`PlatformCodec`], returning a
 /// [`NeutralDeviceConfig`] pairing the typed model with all unconsumed residuals.
 ///
+/// Defaults to [`LoweringMode::Full`].
+///
 /// # Errors
 ///
 /// Returns [`LowerError`] if canonicalization, lowering, or residual projection fails.
@@ -253,11 +297,47 @@ pub fn lower_tree_with_codec(
     tree: &Tree,
     codec: &dyn PlatformCodec,
 ) -> Result<NeutralDeviceConfig, LowerError> {
+    lower_tree_with_codec_opts(tree, codec, LoweringOptions::full())
+}
+
+/// Lowers `tree` using an explicit [`PlatformCodec`] and [`LoweringOptions`],
+/// returning a [`NeutralDeviceConfig`] pairing the typed model with all
+/// unconsumed residuals.
+///
+/// When [`LoweringOptions::mode`] is [`LoweringMode::ActiveOnly`], structures
+/// unreachable from active roots are pruned from `model` into
+/// [`NeutralConfig::dormant_structures`], their source definition subtrees are
+/// unmarked in [`ConsumedNodes`], and those roots are tagged in
+/// [`ResidualConfig::dormant_roots`].
+///
+/// # Errors
+///
+/// Returns [`LowerError`] if canonicalization, lowering, or residual projection fails.
+pub fn lower_tree_with_codec_opts(
+    tree: &Tree,
+    codec: &dyn PlatformCodec,
+    opts: LoweringOptions,
+) -> Result<NeutralDeviceConfig, LowerError> {
     let canonical = codec.canonicalize_tree_cow(tree)?;
     let mut consumed = ConsumedNodes::for_tree(&canonical);
     let mut model = codec.lower(&canonical, &mut consumed)?;
+    let mut dormant_source_roots: BTreeSet<NodeId> = BTreeSet::new();
+
+    if opts.mode == LoweringMode::ActiveOnly {
+        let active = model.compute_active_structure_closure();
+        let pruned = model.prune_unreachable_structures(&active);
+        for id in &pruned {
+            let roots: Vec<NodeId> = consumed.definition_nodes(id).to_vec();
+            for root_id in roots {
+                consumed.unmark_subtree(&canonical, root_id);
+                dormant_source_roots.insert(root_id);
+            }
+        }
+    }
+
     model.shrink_to_fit();
-    let residual = ResidualConfig::from_unconsumed(&canonical, &consumed)?;
+    let residual =
+        ResidualConfig::from_unconsumed_with_dormant(&canonical, &consumed, &dormant_source_roots)?;
     Ok(NeutralDeviceConfig { model, residual })
 }
 
@@ -266,7 +346,7 @@ pub fn lower_tree_with_codec(
 ///
 /// Uses [`PlatformCodec::canonicalize_tree_cow`] so codecs that do not require
 /// canonicalization perform zero [`Tree`] clones and codecs that do perform at
-/// most one clone.
+/// most one clone. Defaults to [`LoweringMode::Full`].
 ///
 /// # Errors
 ///
@@ -275,9 +355,27 @@ pub fn lower_tree_model_only_ref_with_codec(
     tree: &Tree,
     codec: &dyn PlatformCodec,
 ) -> Result<NeutralConfig, LowerError> {
+    lower_tree_model_only_ref_with_codec_opts(tree, codec, LoweringOptions::full())
+}
+
+/// Lowers a borrowed `tree` into a [`NeutralConfig`] model using explicit
+/// [`LoweringOptions`] without projecting an unmodeled [`ResidualConfig`] tree.
+///
+/// # Errors
+///
+/// Returns [`LowerError`] if canonicalization or lowering fails.
+pub fn lower_tree_model_only_ref_with_codec_opts(
+    tree: &Tree,
+    codec: &dyn PlatformCodec,
+    opts: LoweringOptions,
+) -> Result<NeutralConfig, LowerError> {
     let canonical = codec.canonicalize_tree_cow(tree)?;
     let mut consumed = ConsumedNodes::for_tree(&canonical);
     let mut model = codec.lower(&canonical, &mut consumed)?;
+    if opts.mode == LoweringMode::ActiveOnly {
+        let active = model.compute_active_structure_closure();
+        let _pruned = model.prune_unreachable_structures(&active);
+    }
     model.shrink_to_fit();
     Ok(model)
 }
@@ -288,13 +386,28 @@ pub fn lower_tree_model_only_ref_with_codec(
 /// Used by analysis-only consumers (such as multi-device topology and Batfish
 /// snapshot loaders) that never re-emit vendor CLI text, avoiding residual tree
 /// construction and retaining zero per-device [`DriverRules`] copies in memory.
+/// Defaults to [`LoweringMode::Full`].
 ///
 /// # Errors
 ///
 /// Returns [`LowerError`] if canonicalization or lowering fails.
 pub fn lower_tree_model_only_with_codec(
+    tree: Tree,
+    codec: &dyn PlatformCodec,
+) -> Result<NeutralConfig, LowerError> {
+    lower_tree_model_only_with_codec_opts(tree, codec, LoweringOptions::full())
+}
+
+/// Lowers an owned `tree` into a [`NeutralConfig`] model using explicit
+/// [`LoweringOptions`] without projecting an unmodeled [`ResidualConfig`] tree.
+///
+/// # Errors
+///
+/// Returns [`LowerError`] if canonicalization or lowering fails.
+pub fn lower_tree_model_only_with_codec_opts(
     mut tree: Tree,
     codec: &dyn PlatformCodec,
+    opts: LoweringOptions,
 ) -> Result<NeutralConfig, LowerError> {
     let parent_dup = std::mem::take(&mut tree.driver.rules.parent_allows_duplicate_child);
     let indentation = tree.driver.rules.indentation;
@@ -306,6 +419,10 @@ pub fn lower_tree_model_only_with_codec(
     let canonical = codec.canonicalize_owned_tree(tree)?;
     let mut consumed = ConsumedNodes::for_tree(&canonical);
     let mut model = codec.lower(&canonical, &mut consumed)?;
+    if opts.mode == LoweringMode::ActiveOnly {
+        let active = model.compute_active_structure_closure();
+        let _pruned = model.prune_unreachable_structures(&active);
+    }
     model.shrink_to_fit();
     Ok(model)
 }
@@ -382,9 +499,9 @@ fn merge_residual_tree(dest: &mut Tree, residual: &Tree) -> Result<(), TreeError
 
 fn merge_residual_children(
     dest: &mut Tree,
-    dst_parent: hier_config_core::NodeId,
+    dst_parent: NodeId,
     residual: &Tree,
-    src_parent: hier_config_core::NodeId,
+    src_parent: NodeId,
 ) -> Result<(), TreeError> {
     let src_children: Vec<_> = residual.arena[src_parent].children.iter().collect();
     for src_id in src_children {
