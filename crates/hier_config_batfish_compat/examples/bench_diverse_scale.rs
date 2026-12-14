@@ -282,6 +282,16 @@ fn run_scale_once(dir: &Path) -> Result<RunOutcome, String> {
         "dataplane_converge".to_owned(),
         round4(dp_start.elapsed().as_secs_f64()),
     );
+    let mem = dp.memory_stats();
+    counts.insert(
+        "steady_route_bytes".to_owned(),
+        (mem.packed_route_bytes + mem.arena_bytes).into(),
+    );
+    counts.insert(
+        "packed_route_bytes".to_owned(),
+        mem.packed_route_bytes.into(),
+    );
+    counts.insert("route_arena_bytes".to_owned(), mem.arena_bytes.into());
 
     let spine_routes_start = Instant::now();
     let routes_spine01 = RoutesQuestion::new()

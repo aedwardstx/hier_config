@@ -247,6 +247,15 @@ def _fmt_ms(seconds: float) -> str:
     return f"{seconds * 1000.0:.1f} ms"
 
 
+def _fmt_steady_route_ram(counts: dict[str, int], routes: int) -> str:
+    steady_bytes = counts.get("steady_route_bytes", 0)
+    if steady_bytes <= 0 or routes <= 0:
+        return "-"
+    mem_str = _fmt_mem(steady_bytes / MIB)
+    bpr = steady_bytes / routes
+    return f"`{mem_str}` (`{bpr:.1f} B`)"
+
+
 def _render_scale_row(
     devices: int,
     route_label: str,
@@ -479,18 +488,19 @@ def _render_memory_section(suite: BenchmarkSuite) -> str:
         r_cnt = res.counts.get("routes", 0)
         c_s = res.cold_stages_s.get("dataplane_converge", 0.0)
         bpr = round(res.resources.max_rss_bytes / max(1, r_cnt))
+        steady_str = _fmt_steady_route_ram(res.counts, r_cnt)
         tps = (r_cnt / c_s / 1e6) if c_s > 0 else 0.0
         conv_str = f"{c_s:.3f} s" if c_s >= 1.0 else _fmt_ms(c_s)
         return (
             f"| **{label}** | `{r_cnt:,d}` | `{res.resources.max_rss_mib:,.2f} MiB` | "
-            f"**`{bpr:,d} B`**{suffix} | {bf_tail} | "
+            f"**`{bpr:,d} B`**{suffix} | {steady_str} | {bf_tail} | "
             f"**`{tps:.2f}M routes/s`** (`{conv_str}`) |"
         )
 
     row_50 = _scale_row(
         "50 devices",
         suite.extra_scales.get(50),
-        "| **50 devices** | `6,250` | `31.84 MiB` | `5,342 B` *(base-dominated)* | `5,263 MiB` | `883,053 B` | `1.49M routes/s` (`4.2 ms`) | `23.8k routes/s` (`268.9 ms`) |",
+        "| **50 devices** | `6,250` | `31.84 MiB` | `5,342 B` *(base-dominated)* | - | `5,263 MiB` | `883,053 B` | `1.49M routes/s` (`4.2 ms`) | `23.8k routes/s` (`268.9 ms`) |",
         "`5,263 MiB` | `883,053 B`",
         " *(base-dominated)*",
     )
@@ -499,7 +509,7 @@ def _render_memory_section(suite: BenchmarkSuite) -> str:
     row_200 = _scale_row(
         "200 devices",
         suite.extra_scales.get(200),
-        "| **200 devices** | `92,224` | `151.95 MiB` | `1,728 B` | `10,291 MiB` | `116,445 B` | `4.35M routes/s` (`21.2 ms`) | `110.4k routes/s` (`839.7 ms`) |",
+        "| **200 devices** | `92,224` | `151.95 MiB` | `1,728 B` | - | `10,291 MiB` | `116,445 B` | `4.35M routes/s` (`21.2 ms`) | `110.4k routes/s` (`839.7 ms`) |",
         "`10,291 MiB` | `116,445 B`",
     )
     if suite.extra_scales.get(200) is not None:
@@ -507,7 +517,7 @@ def _render_memory_section(suite: BenchmarkSuite) -> str:
     row_1000 = _scale_row(
         "1,000 devices",
         suite.extra_scales.get(1000),
-        "| **1,000 devices** | `2,253,096` | `2,029.78 MiB` | **`945 B`** | OOM (`>16 GiB`) | - | **`6.21M routes/s`** (`362.9 ms`) | - |",
+        "| **1,000 devices** | `2,253,096` | `2,029.78 MiB` | **`945 B`** | - | OOM (`>16 GiB`) | - | **`6.21M routes/s`** (`362.9 ms`) | - |",
         "OOM (`>16 GiB`) | -",
     )
     if suite.extra_scales.get(1000) is not None:
@@ -515,7 +525,7 @@ def _render_memory_section(suite: BenchmarkSuite) -> str:
     row_2500 = _scale_row(
         "2,500 devices",
         suite.extra_scales.get(2500),
-        "| **2,500 devices** | `14,063,340` | `9,682.81 MiB` | **`722 B`** | OOM (`>16 GiB`) | - | **`3.73M routes/s`** (`3.775 s`) | - |",
+        "| **2,500 devices** | `14,063,340` | `9,682.81 MiB` | **`722 B`** | - | OOM (`>16 GiB`) | - | **`3.73M routes/s`** (`3.775 s`) | - |",
         "OOM (`>16 GiB`) | -",
     )
     if suite.extra_scales.get(2500) is not None:
@@ -527,11 +537,11 @@ def _render_memory_section(suite: BenchmarkSuite) -> str:
 
 ### 5.1 Per-Route Memory & Convergence Scaling (RIB + BGP Loc-RIB/Multipath + LPM FIB + Snapshot)
 
-| Scale Point | Installed RIB Routes | `hier_config` Max RSS | `hier_config` Bytes / Route (All-In RSS) | Batfish JVM Max RSS | Batfish Bytes / Route (All-In RSS) | `hier_config` Convergence Throughput | Batfish Convergence Throughput |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Scale Point | Installed RIB Routes | `hier_config` Max RSS | `hier_config` Bytes / Route (All-In RSS) | `hier_config` Steady-State Route RAM (`B/route`) | Batfish JVM Max RSS | Batfish Bytes / Route (All-In RSS) | `hier_config` Convergence Throughput | Batfish Convergence Throughput |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 {row_50}
 {row_200}
-| **500 devices** | `{routes:,d}` | `{s500_r.resources.max_rss_mib:.2f} MiB` *(6 iters)* | `{bpr_500:,d} B` | `11,653 MiB` | `21,532 B` | **`{tps_500:.2f}M routes/s`** (`{_fmt_ms(conv_r)}`) | `137.1k routes/s` (`4.14 s`) |
+| **500 devices** | `{routes:,d}` | `{s500_r.resources.max_rss_mib:.2f} MiB` *(6 iters)* | `{bpr_500:,d} B` | {_fmt_steady_route_ram(s500_r.counts, routes)} | `11,653 MiB` | `21,532 B` | **`{tps_500:.2f}M routes/s`** (`{_fmt_ms(conv_r)}`) | `137.1k routes/s` (`4.14 s`) |
 {row_1000}
 {row_2500}
 
