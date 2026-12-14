@@ -390,15 +390,17 @@ impl LpmRoutesQuestion {
             AnswerColumn::new("metric", AnswerColumnType::Integer),
         ];
 
+        let arena = dataplane.route_arena();
         let mut rows = Vec::new();
-        for (node, vrf_map) in dataplane.ribs() {
+        for (node, vrf_map) in dataplane.packed_ribs() {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            for (vrf, rib) in vrf_map {
+            for (vrf, packed_rib) in vrf_map {
                 if !self.vrfs.is_empty() && !self.vrfs.iter().any(|v| v == vrf) {
                     continue;
                 }
+                let rib = packed_rib.to_vrf_rib(arena);
                 let Some((prefix, matched_routes)) = rib.longest_prefix_match(self.ip) else {
                     continue;
                 };
@@ -521,7 +523,7 @@ impl BgpRibQuestion {
                 .iter()
                 .map(|p| p.vrf.clone())
                 .collect();
-            if let Some(node_ribs) = dataplane.device_ribs(node) {
+            if let Some(node_ribs) = dataplane.packed_ribs().get(node) {
                 vrfs.extend(node_ribs.keys().cloned());
             }
 
@@ -958,15 +960,31 @@ impl DifferentialRoutesQuestion {
         &self,
         dataplane: &Dataplane,
     ) -> BTreeMap<(String, String, IpPrefix), Vec<RibRoute>> {
+        let arena = dataplane.route_arena();
+        let target_prefix_id = if let Some(filter_prefix) = self.prefix {
+            let Some(pid) = arena.prefixes.lookup(filter_prefix) else {
+                return BTreeMap::new();
+            };
+            Some(pid)
+        } else {
+            None
+        };
+
         let mut map: BTreeMap<(String, String, IpPrefix), Vec<RibRoute>> = BTreeMap::new();
-        for (node, vrf_map) in dataplane.ribs() {
+        for (node, vrf_map) in dataplane.packed_ribs() {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            for (vrf, rib) in vrf_map {
+            for (vrf, packed_rib) in vrf_map {
                 if !self.vrfs.is_empty() && !self.vrfs.iter().any(|v| v == vrf) {
                     continue;
                 }
+                if let Some(pid) = target_prefix_id
+                    && packed_rib.lookup_prefix_id(pid).is_empty()
+                {
+                    continue;
+                }
+                let rib = packed_rib.to_vrf_rib(arena);
                 for (&prefix, routes) in rib.routes() {
                     if let Some(filter_prefix) = self.prefix
                         && prefix != filter_prefix

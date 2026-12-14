@@ -435,11 +435,33 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
 
     // 1a. Unfiltered RoutesQuestion across all nodes and VRFs.
     let all = RoutesQuestion::new().execute(&dp);
+    assert!(
+        !dp.has_unpacked_ribs(),
+        "RoutesQuestion must not unpack full VrfRib cache"
+    );
     assert_eq!(all.question(), "routes");
     assert!(!all.is_empty());
     let col_names: Vec<&str> = all.columns().iter().map(|c| c.name.as_str()).collect();
     assert_eq!(col_names, EXPECTED_ROUTE_COLUMNS);
     assert_canonically_sorted(&all);
+
+    // Verify streaming `.iter()` and `.row_at(i)` match `.rows()` before `.with_limit()`.
+    let top5 = RoutesQuestion::new().with_limit(5).execute(&dp);
+    assert!(
+        !dp.has_unpacked_ribs(),
+        "RoutesQuestion::with_limit must not unpack full VrfRib cache"
+    );
+    assert_eq!(top5.len(), 5);
+    assert_canonically_sorted(&top5);
+    assert_eq!(top5.rows(), &all.rows()[..5]);
+    for (idx, row) in top5.iter().enumerate() {
+        assert_eq!(Some(row.into_owned()), all.row_at(idx));
+    }
+
+    let zero_limit = RoutesQuestion::new().with_limit(0).execute(&dp);
+    assert!(zero_limit.is_empty());
+    assert_eq!(zero_limit.len(), 0);
+    assert!(!dp.has_unpacked_ribs());
 
     // Exact total row count matches sum of all installed RIB routes across all (node, vrf).
     let expected_total: usize = dp
@@ -740,6 +762,12 @@ fn lpm_bgp_rib_multipath_consistency_and_prefix_tracer_questions() {
             && r.get("Next_Hop").and_then(AnswerValue::as_str) == Some("10.0.13.2")
             && r.get("Decision").and_then(AnswerValue::as_str) == Some("denied")
     }));
+
+    // Verify zero-unpack across all secondary route questions as well.
+    assert!(
+        !dp.has_unpacked_ribs(),
+        "LpmRoutesQuestion, BgpRibQuestion, MultipathConsistencyQuestion, and PrefixTracerQuestion must not unpack full VrfRib cache"
+    );
 
     // Verify JSON serialization on all secondary question tables as well.
     for table in [&lpm, &bgp_with_backup, &mp_broken, &pt] {
