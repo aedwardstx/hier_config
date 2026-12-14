@@ -8,28 +8,61 @@
 use hier_config_core::Platform;
 use std::collections::{HashMap, HashSet};
 
-/// Upgrades [`Platform::CiscoIos`] to [`Platform::CiscoXr`] when Cisco IOS-XR
-/// RPL or header markers (`end-set`, `end-policy`, `!! IOS XR Configuration`)
-/// are present in `text`.
+/// Upgrades misclassified platform inputs based on unambiguous syntax markers:
+/// - [`Platform::CiscoIos`] -> [`Platform::CiscoXr`] when Cisco IOS-XR RPL or
+///   header markers (`end-set`, `end-policy`, `!! IOS XR Configuration`) are
+///   present in `text`.
+/// - [`Platform::ArubaAoscx`] -> [`Platform::HpProcurve`] when `ProCurve` /
+///   ArubaOS-Switch markers (`configuration editor; created on release` or a
+///   top-level `vlan <id>` block followed by indented `untagged ` /
+///   `no untagged `) are present in `text`.
 ///
 /// All other [`Platform`] values are returned unchanged.
 #[must_use]
 pub fn detect_platform_override(platform: Platform, text: &str) -> Platform {
-    if platform != Platform::CiscoIos {
-        return platform;
-    }
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed == "end-set"
-            || trimmed == "end-policy"
-            || trimmed.starts_with("!! IOS XR Configuration")
-        {
-            return Platform::CiscoXr;
+    match platform {
+        Platform::CiscoIos => {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed == "end-set"
+                    || trimmed == "end-policy"
+                    || trimmed.starts_with("!! IOS XR Configuration")
+                {
+                    return Platform::CiscoXr;
+                }
+            }
+            platform
         }
+        Platform::ArubaAoscx => {
+            let mut in_vlan_block = false;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed
+                    .to_ascii_lowercase()
+                    .contains("configuration editor; created on release")
+                {
+                    return Platform::HpProcurve;
+                }
+                let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
+                if is_top_level {
+                    if let Some(rest) = trimmed.strip_prefix("vlan ")
+                        && let Ok(vid) = rest.trim().parse::<u16>()
+                        && (1..=4094).contains(&vid)
+                    {
+                        in_vlan_block = true;
+                    } else if !trimmed.is_empty() {
+                        in_vlan_block = false;
+                    }
+                } else if in_vlan_block
+                    && (trimmed.starts_with("untagged ") || trimmed.starts_with("no untagged "))
+                {
+                    return Platform::HpProcurve;
+                }
+            }
+            platform
+        }
+        _ => platform,
     }
-
-    platform
 }
 
 /// Preprocesses raw configuration text so real-world quirks parse cleanly with

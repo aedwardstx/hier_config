@@ -11,14 +11,15 @@ use crate::stp_codecs::{emit_stp_interface_lines, lower_stp_interface_line};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::evpn::MlagDomain;
-use hier_config_ir::primitives::{Ipv4Prefix, Ipv6Prefix};
+use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::residual::ConsumedNodes;
+use hier_config_ir::routing::{BgpAggregate, BgpNeighbor, BgpProcess};
 use hier_config_ir::schema::{
-    NeutralConfig, NeutralInterface, NeutralVlan, StructureId, StructureKind, StructureRef,
-    SwitchportMode,
+    DEFAULT_VRF, NeutralConfig, NeutralInterface, NeutralVlan, NeutralVrf, StaticRoute,
+    StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode,
 };
 use hier_config_ir::stp::{DEFAULT_STP_BRIDGE_PRIORITY, StpConfig, StpInterfaceConfig, StpMode};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -63,10 +64,13 @@ impl PlatformCodec for ArubaAoscxCodec {
             tree.add_child(tree.root, &format!("hostname {hostname}"), false, false)?;
         }
 
+        emit_aoscx_vrfs(&mut tree, model)?;
         emit_aoscx_vlans(&mut tree, model)?;
         emit_aoscx_stp_global(&mut tree, model)?;
         emit_aoscx_vsx(&mut tree, model)?;
         emit_aoscx_interfaces(&mut tree, model)?;
+        emit_aoscx_static_routes(&mut tree, model)?;
+        emit_aoscx_bgp(&mut tree, model)?;
 
         Ok(tree)
     }
@@ -111,6 +115,12 @@ fn canonicalize_aoscx(tree: &Tree) -> Result<Tree, LowerError> {
         }
         if text == "spanning-tree mode rpvst" || text == "spanning-tree mode rapid-pvst" {
             out.add_child(out.root, "spanning-tree", false, false)?;
+            continue;
+        }
+        if let Some(route) = parse_aoscx_static_route(text)
+            && let Ok(canonical_line) = format_aoscx_static_route(&route)
+        {
+            out.add_child(out.root, &canonical_line, false, false)?;
             continue;
         }
         let new_parent = out.add_child(out.root, text, false, false)?;
@@ -238,10 +248,16 @@ fn lower_aoscx_root_node(
     {
         model.hostname = Some(host.to_string());
         consumed.mark(child_id);
+    } else if let Some(rest) = text.strip_prefix("vrf ") {
+        lower_aoscx_vrf_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("vlan ") {
         lower_aoscx_vlan_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("interface ") {
         lower_aoscx_interface_stanza(tree, child_id, rest.trim(), model, consumed);
+    } else if let Some(rest) = text.strip_prefix("router bgp ") {
+        lower_aoscx_bgp_stanza(tree, child_id, rest.trim(), model, consumed);
+    } else if node.is_leaf() && lower_aoscx_static_route(text, model) {
+        consumed.mark(child_id);
     } else if text == "vsx" {
         lower_aoscx_vsx_stanza(tree, child_id, model, consumed);
     } else if (text == "vsx-sync" || text.starts_with("vsx-sync ")) && node.is_leaf() {
@@ -494,12 +510,17 @@ fn lower_aoscx_interface_leaf(
     iface: &mut NeutralInterface,
     refs: &mut Vec<StructureRef>,
 ) -> bool {
-    lower_aoscx_interface_l3_leaf(text, iface)
+    lower_aoscx_interface_l3_leaf(text, iface_name, iface, refs)
         || lower_aoscx_interface_l2_leaf(text, iface_name, iface, refs)
         || lower_aoscx_interface_stp_leaf(text, iface)
 }
 
-fn lower_aoscx_interface_l3_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
+fn lower_aoscx_interface_l3_leaf(
+    text: &str,
+    iface_name: &str,
+    iface: &mut NeutralInterface,
+    refs: &mut Vec<StructureRef>,
+) -> bool {
     if let Some(desc) = text.strip_prefix("description ") {
         iface.description = Some(desc.trim().to_string());
         return true;
@@ -511,6 +532,18 @@ fn lower_aoscx_interface_l3_leaf(text: &str, iface: &mut NeutralInterface) -> bo
     if text == "no shutdown" {
         iface.enabled = true;
         return true;
+    }
+    if let Some(vrf_s) = text.strip_prefix("vrf attach ") {
+        let vrf = vrf_s.trim();
+        if !vrf.is_empty() {
+            iface.vrf = Some(vrf.to_string());
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::Vrf, vrf),
+                context: format!("interface {iface_name} vrf"),
+                line_text: Some(format!("vrf attach {vrf}")),
+            });
+            return true;
+        }
     }
     if let Some(mtu_s) = text.strip_prefix("mtu ")
         && let Ok(mtu) = mtu_s.trim().parse::<u32>()
@@ -595,7 +628,7 @@ fn lower_aoscx_interface_l2_leaf(
         });
         return true;
     }
-    false
+    text == "lacp mode active" || text == "lacp mode passive"
 }
 
 fn lower_aoscx_interface_stp_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
@@ -623,9 +656,506 @@ fn lower_aoscx_interface_stp_leaf(text: &str, iface: &mut NeutralInterface) -> b
     lower_stp_interface_line(text, iface)
 }
 
+fn lower_aoscx_vrf_stanza(
+    tree: &Tree,
+    node_id: NodeId,
+    raw_name: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let name = raw_name.trim().to_string();
+    if name.is_empty() {
+        return;
+    }
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::Vrf, &name));
+    let vrf = model
+        .vrfs
+        .entry(name.clone())
+        .or_insert_with(|| NeutralVrf {
+            name,
+            ..NeutralVrf::default()
+        });
+
+    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
+    if children.is_empty() {
+        consumed.mark(node_id);
+        return;
+    }
+    let mut all_consumed = true;
+    for cid in children {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        if !child.is_leaf() {
+            all_consumed = false;
+            continue;
+        }
+        let text = child.text.trim();
+        if let Some(desc) = text.strip_prefix("description ").map(str::trim)
+            && !desc.is_empty()
+        {
+            vrf.description = Some(desc.to_string());
+            consumed.mark(cid);
+        } else if let Some(rd) = text.strip_prefix("rd ").map(str::trim)
+            && !rd.is_empty()
+        {
+            vrf.route_distinguisher = Some(rd.to_string());
+            consumed.mark(cid);
+        } else {
+            all_consumed = false;
+        }
+    }
+    if all_consumed {
+        consumed.mark(node_id);
+    }
+}
+
+fn lower_aoscx_static_route(text: &str, model: &mut NeutralConfig) -> bool {
+    let Some(route) = parse_aoscx_static_route(text) else {
+        return false;
+    };
+    let canonical = format_aoscx_static_route(&route).ok();
+    if route.vrf != DEFAULT_VRF {
+        model.structure_references.push(StructureRef {
+            target: StructureId::new(StructureKind::Vrf, &route.vrf),
+            context: "static_route vrf".to_string(),
+            line_text: canonical.clone(),
+        });
+    }
+    match &route.next_hop {
+        StaticRouteNextHop::Interface { interface }
+        | StaticRouteNextHop::InterfaceAndIp { interface, .. } => {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Interface, interface),
+                context: "static_route next_hop".to_string(),
+                line_text: canonical,
+            });
+        }
+        _ => {}
+    }
+    model.static_routes.push(route);
+    true
+}
+
+fn lower_aoscx_bgp_stanza(
+    tree: &Tree,
+    node_id: NodeId,
+    raw_as: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let Ok(local_as) = raw_as.trim().parse::<u32>() else {
+        return;
+    };
+    let mut default_bgp = BgpProcess::new(local_as);
+    let mut vrf_processes: Vec<BgpProcess> = Vec::new();
+    let mut refs: Vec<StructureRef> = Vec::new();
+
+    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
+    if children.is_empty() {
+        model.bgp_processes.push(default_bgp);
+        consumed.mark(node_id);
+        return;
+    }
+
+    let mut all_consumed = true;
+    for cid in children {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let text = child.text.trim();
+        if let Some(vrf_name) = text.strip_prefix("vrf ").map(str::trim)
+            && !vrf_name.is_empty()
+            && !child.is_leaf()
+        {
+            let mut vrf_bgp = BgpProcess::new(local_as);
+            vrf_bgp.vrf = vrf_name.to_string();
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::Vrf, vrf_name),
+                context: format!("router bgp {local_as} vrf"),
+                line_text: Some(format!("vrf {vrf_name}")),
+            });
+            if !lower_aoscx_bgp_scope(tree, cid, &mut vrf_bgp, &mut refs, consumed) {
+                all_consumed = false;
+            }
+            vrf_processes.push(vrf_bgp);
+        } else if text == "address-family ipv4 unicast" && !child.is_leaf() {
+            if !lower_aoscx_bgp_af_ipv4(tree, cid, &mut default_bgp, &mut refs, consumed) {
+                all_consumed = false;
+            }
+        } else if child.is_leaf() && lower_aoscx_bgp_leaf(text, &mut default_bgp, &mut refs) {
+            consumed.mark(cid);
+        } else {
+            all_consumed = false;
+        }
+    }
+
+    if all_consumed {
+        consumed.mark(node_id);
+    }
+    model.structure_references.extend(refs);
+    let has_default_content = default_bgp.router_id.is_some()
+        || !default_bgp.neighbors.is_empty()
+        || !default_bgp.networks.is_empty()
+        || !default_bgp.aggregates.is_empty()
+        || default_bgp.redistribute_connected
+        || default_bgp.redistribute_static
+        || default_bgp.redistribute_ospf
+        || default_bgp.maximum_paths.is_some()
+        || vrf_processes.is_empty();
+    if has_default_content {
+        model.bgp_processes.push(default_bgp);
+    }
+    model.bgp_processes.extend(vrf_processes);
+}
+
+fn lower_aoscx_bgp_scope(
+    tree: &Tree,
+    scope_id: NodeId,
+    bgp: &mut BgpProcess,
+    refs: &mut Vec<StructureRef>,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let children: Vec<NodeId> = tree.arena[scope_id].children.iter().collect();
+    if children.is_empty() {
+        consumed.mark(scope_id);
+        return true;
+    }
+    let mut all_consumed = true;
+    for cid in children {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let text = child.text.trim();
+        if text == "address-family ipv4 unicast" && !child.is_leaf() {
+            if !lower_aoscx_bgp_af_ipv4(tree, cid, bgp, refs, consumed) {
+                all_consumed = false;
+            }
+        } else if child.is_leaf() && lower_aoscx_bgp_leaf(text, bgp, refs) {
+            consumed.mark(cid);
+        } else {
+            all_consumed = false;
+        }
+    }
+    if all_consumed {
+        consumed.mark(scope_id);
+    }
+    all_consumed
+}
+
+fn lower_aoscx_bgp_af_ipv4(
+    tree: &Tree,
+    af_id: NodeId,
+    bgp: &mut BgpProcess,
+    refs: &mut Vec<StructureRef>,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let children: Vec<NodeId> = tree.arena[af_id].children.iter().collect();
+    if children.is_empty() {
+        consumed.mark(af_id);
+        return true;
+    }
+    let mut all_consumed = true;
+    for cid in children {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        if !child.is_leaf() {
+            all_consumed = false;
+            continue;
+        }
+        if lower_aoscx_bgp_leaf(child.text.trim(), bgp, refs) {
+            consumed.mark(cid);
+        } else {
+            all_consumed = false;
+        }
+    }
+    if all_consumed {
+        consumed.mark(af_id);
+    }
+    all_consumed
+}
+
+fn lower_aoscx_bgp_leaf(text: &str, bgp: &mut BgpProcess, refs: &mut Vec<StructureRef>) -> bool {
+    if let Some(rid_s) = text
+        .strip_prefix("bgp router-id ")
+        .or_else(|| text.strip_prefix("router-id "))
+        && let Ok(rid) = rid_s.trim().parse::<Ipv4Addr>()
+    {
+        bgp.router_id = Some(rid);
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("network ") {
+        if let Ok(v4) = rest.trim().parse::<Ipv4Prefix>() {
+            bgp.networks.push(IpPrefix::V4(v4));
+            return true;
+        }
+        if let Ok(v6) = rest.trim().parse::<Ipv6Prefix>() {
+            bgp.networks.push(IpPrefix::V6(v6));
+            return true;
+        }
+    }
+    if let Some(rest) = text.strip_prefix("aggregate-address ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let Some(first) = tokens.first()
+            && let Ok(v4) = first.parse::<Ipv4Prefix>()
+        {
+            let summary_only = tokens.contains(&"summary-only");
+            bgp.aggregates.push(BgpAggregate {
+                prefix: IpPrefix::V4(v4),
+                summary_only,
+            });
+            return true;
+        }
+    }
+    if let Some(mp_s) = text.strip_prefix("maximum-paths ")
+        && let Ok(mp) = mp_s.trim().parse::<u32>()
+    {
+        bgp.maximum_paths = Some(mp);
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("redistribute ") {
+        return lower_aoscx_bgp_redistribute(rest, bgp, refs);
+    }
+    if let Some(rest) = text.strip_prefix("no neighbor ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let [ip_s, kw] = tokens.as_slice()
+            && let Ok(peer_ip) = ip_s.parse::<IpAddr>()
+        {
+            let nbr = bgp
+                .neighbors
+                .entry(peer_ip)
+                .or_insert_with(|| BgpNeighbor::new(peer_ip));
+            match *kw {
+                "activate" => {
+                    nbr.activated = Some(false);
+                    return true;
+                }
+                "shutdown" => {
+                    nbr.enabled = true;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = text.strip_prefix("neighbor ") {
+        return lower_aoscx_bgp_neighbor_leaf(rest, bgp, refs);
+    }
+    false
+}
+
+fn lower_aoscx_bgp_redistribute(
+    rest: &str,
+    bgp: &mut BgpProcess,
+    refs: &mut Vec<StructureRef>,
+) -> bool {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (proto, policy) = match tokens.as_slice() {
+        [p] => (*p, None),
+        [p, "route-map", rm] => (*p, Some((*rm).to_string())),
+        _ => return false,
+    };
+    if !matches!(proto, "connected" | "static" | "ospf") {
+        return false;
+    }
+    if let Some(rm) = &policy {
+        refs.push(StructureRef {
+            target: StructureId::new(StructureKind::RoutePolicy, rm),
+            context: format!("bgp redistribute {proto}"),
+            line_text: Some(format!("redistribute {proto} route-map {rm}")),
+        });
+    }
+    match proto {
+        "connected" => {
+            bgp.redistribute_connected = true;
+            bgp.redistribute_connected_policy = policy;
+        }
+        "static" => {
+            bgp.redistribute_static = true;
+            bgp.redistribute_static_policy = policy;
+        }
+        "ospf" => {
+            bgp.redistribute_ospf = true;
+            bgp.redistribute_ospf_policy = policy;
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn lower_aoscx_bgp_neighbor_leaf(
+    rest: &str,
+    bgp: &mut BgpProcess,
+    refs: &mut Vec<StructureRef>,
+) -> bool {
+    let mut split = rest.splitn(2, char::is_whitespace);
+    let Some(ip_s) = split.next() else {
+        return false;
+    };
+    let Ok(peer_ip) = ip_s.parse::<IpAddr>() else {
+        return false;
+    };
+    let Some(tail) = split.next().map(str::trim) else {
+        return false;
+    };
+    let nbr = bgp
+        .neighbors
+        .entry(peer_ip)
+        .or_insert_with(|| BgpNeighbor::new(peer_ip));
+
+    if let Some(as_s) = tail.strip_prefix("remote-as ")
+        && let Ok(asn) = as_s.trim().parse::<u32>()
+    {
+        nbr.remote_as = Some(asn);
+        return true;
+    }
+    if let Some(desc) = tail.strip_prefix("description ") {
+        nbr.description = Some(desc.trim().to_string());
+        return true;
+    }
+    if let Some(src) = tail.strip_prefix("update-source ").map(str::trim)
+        && !src.is_empty()
+    {
+        nbr.update_source = Some(src.to_string());
+        refs.push(StructureRef {
+            target: StructureId::new(StructureKind::Interface, src),
+            context: format!("bgp neighbor {peer_ip} update_source"),
+            line_text: Some(format!("neighbor {peer_ip} update-source {src}")),
+        });
+        return true;
+    }
+    if tail == "ebgp-multihop" {
+        nbr.ebgp_multihop = Some(255);
+        return true;
+    }
+    if let Some(ttl_s) = tail.strip_prefix("ebgp-multihop ")
+        && let Ok(ttl) = ttl_s.trim().parse::<u8>()
+    {
+        nbr.ebgp_multihop = Some(ttl);
+        return true;
+    }
+    if tail == "activate" {
+        nbr.activated = Some(true);
+        return true;
+    }
+    if tail == "next-hop-self" {
+        nbr.next_hop_self = true;
+        return true;
+    }
+    if tail == "route-reflector-client" {
+        nbr.route_reflector_client = true;
+        return true;
+    }
+    if tail == "send-community" || tail.starts_with("send-community ") {
+        nbr.send_community = true;
+        return true;
+    }
+    if tail == "shutdown" {
+        nbr.enabled = false;
+        return true;
+    }
+    if tail == "remove-private-as" {
+        nbr.remove_private_as = true;
+        return true;
+    }
+    lower_aoscx_bgp_neighbor_policy_leaf(tail, peer_ip, nbr, refs)
+}
+
+fn lower_aoscx_bgp_neighbor_policy_leaf(
+    tail: &str,
+    peer_ip: IpAddr,
+    nbr: &mut BgpNeighbor,
+    refs: &mut Vec<StructureRef>,
+) -> bool {
+    if let Some(w_s) = tail.strip_prefix("weight ")
+        && let Ok(w) = w_s.trim().parse::<u32>()
+    {
+        nbr.weight = Some(w);
+        return true;
+    }
+    if let Some(rm_rest) = tail.strip_prefix("route-map ") {
+        let tokens: Vec<&str> = rm_rest.split_whitespace().collect();
+        if let [rm, dir] = tokens.as_slice() {
+            match *dir {
+                "in" => {
+                    nbr.import_policy = Some((*rm).to_string());
+                    refs.push(StructureRef {
+                        target: StructureId::new(StructureKind::RoutePolicy, *rm),
+                        context: format!("bgp neighbor {peer_ip} import_policy"),
+                        line_text: Some(format!("neighbor {peer_ip} route-map {rm} in")),
+                    });
+                    return true;
+                }
+                "out" => {
+                    nbr.export_policy = Some((*rm).to_string());
+                    refs.push(StructureRef {
+                        target: StructureId::new(StructureKind::RoutePolicy, *rm),
+                        context: format!("bgp neighbor {peer_ip} export_policy"),
+                        line_text: Some(format!("neighbor {peer_ip} route-map {rm} out")),
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if tail == "default-originate" {
+        nbr.default_originate = true;
+        return true;
+    }
+    if let Some(rm) = tail
+        .strip_prefix("default-originate route-map ")
+        .map(str::trim)
+        && !rm.is_empty()
+    {
+        nbr.default_originate = true;
+        nbr.default_originate_route_map = Some(rm.to_string());
+        return true;
+    }
+    if let Some(las_rest) = tail.strip_prefix("local-as ") {
+        let tokens: Vec<&str> = las_rest.split_whitespace().collect();
+        if let Some(first) = tokens.first()
+            && let Ok(asn) = first.parse::<u32>()
+        {
+            nbr.local_as = Some(asn);
+            nbr.local_as_no_prepend = tokens.contains(&"no-prepend");
+            nbr.local_as_replace_as = tokens.contains(&"replace-as");
+            return true;
+        }
+    }
+    if tail == "allowas-in" {
+        nbr.allowas_in = Some(3);
+        return true;
+    }
+    if let Some(n_s) = tail.strip_prefix("allowas-in ")
+        && let Ok(n) = n_s.trim().parse::<u8>()
+    {
+        nbr.allowas_in = Some(n);
+        return true;
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Emission
 // ---------------------------------------------------------------------------
+
+fn emit_aoscx_vrfs(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for vrf in model.vrfs.values() {
+        let node = tree.add_child(tree.root, &format!("vrf {}", vrf.name), false, false)?;
+        if let Some(desc) = &vrf.description {
+            tree.add_child(node, &format!("description {desc}"), false, false)?;
+        }
+        if let Some(rd) = &vrf.route_distinguisher {
+            tree.add_child(node, &format!("rd {rd}"), false, false)?;
+        }
+    }
+    Ok(())
+}
 
 fn emit_aoscx_vlans(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for vlan in model.vlans.values() {
@@ -732,8 +1262,14 @@ fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
         if let Some(desc) = &iface.description {
             tree.add_child(node, &format!("description {desc}"), false, false)?;
         }
+        if let Some(vrf) = &iface.vrf {
+            tree.add_child(node, &format!("vrf attach {vrf}"), false, false)?;
+        }
         if let Some(mtu) = iface.mtu {
             tree.add_child(node, &format!("mtu {mtu}"), false, false)?;
+        }
+        if iface.name.starts_with("lag ") {
+            tree.add_child(node, "lacp mode active", false, false)?;
         }
         if matches!(
             iface.switchport_mode,
@@ -781,9 +1317,377 @@ fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
     Ok(())
 }
 
+fn emit_aoscx_static_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for route in &model.static_routes {
+        let line = format_aoscx_static_route(route)?;
+        tree.add_child(tree.root, &line, false, false)?;
+    }
+    Ok(())
+}
+
+fn emit_aoscx_bgp(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    if model.bgp_processes.is_empty() {
+        return Ok(());
+    }
+    let mut by_as: BTreeMap<u32, Vec<&BgpProcess>> = BTreeMap::new();
+    for bgp in &model.bgp_processes {
+        by_as.entry(bgp.local_as).or_default().push(bgp);
+    }
+
+    for (local_as, procs) in by_as {
+        let root_bgp =
+            tree.add_child(tree.root, &format!("router bgp {local_as}"), false, false)?;
+        for bgp in procs.iter().filter(|p| p.vrf == DEFAULT_VRF) {
+            emit_aoscx_bgp_scope(tree, root_bgp, bgp)?;
+        }
+        for bgp in procs.iter().filter(|p| p.vrf != DEFAULT_VRF) {
+            let vrf_node = tree.add_child(root_bgp, &format!("vrf {}", bgp.vrf), false, false)?;
+            emit_aoscx_bgp_scope(tree, vrf_node, bgp)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_aoscx_bgp_scope(
+    tree: &mut Tree,
+    parent: NodeId,
+    bgp: &BgpProcess,
+) -> Result<(), RenderError> {
+    if let Some(rid) = bgp.router_id {
+        tree.add_child(parent, &format!("bgp router-id {rid}"), false, false)?;
+    }
+    for nbr in bgp.neighbors.values() {
+        let ip = nbr.peer_ip;
+        if let Some(ras) = nbr.remote_as {
+            tree.add_child(
+                parent,
+                &format!("neighbor {ip} remote-as {ras}"),
+                false,
+                false,
+            )?;
+        }
+        if let Some(desc) = &nbr.description {
+            tree.add_child(
+                parent,
+                &format!("neighbor {ip} description {desc}"),
+                false,
+                false,
+            )?;
+        }
+        if let Some(src) = &nbr.update_source {
+            tree.add_child(
+                parent,
+                &format!("neighbor {ip} update-source {src}"),
+                false,
+                false,
+            )?;
+        }
+        if let Some(ttl) = nbr.ebgp_multihop {
+            tree.add_child(
+                parent,
+                &format!("neighbor {ip} ebgp-multihop {ttl}"),
+                false,
+                false,
+            )?;
+        }
+        if let Some(las) = nbr.local_as {
+            let mut line = format!("neighbor {ip} local-as {las}");
+            if nbr.local_as_no_prepend {
+                line.push_str(" no-prepend");
+            }
+            if nbr.local_as_replace_as {
+                line.push_str(" replace-as");
+            }
+            tree.add_child(parent, &line, false, false)?;
+        }
+        if !nbr.enabled {
+            tree.add_child(parent, &format!("neighbor {ip} shutdown"), false, false)?;
+        }
+    }
+
+    let needs_af = bgp.neighbors.values().any(|n| {
+        n.activated.is_some()
+            || n.next_hop_self
+            || n.route_reflector_client
+            || n.send_community
+            || n.import_policy.is_some()
+            || n.export_policy.is_some()
+            || n.default_originate
+            || n.allowas_in.is_some()
+            || n.remove_private_as
+            || n.weight.is_some()
+    }) || !bgp.networks.is_empty()
+        || !bgp.aggregates.is_empty()
+        || bgp.maximum_paths.is_some()
+        || bgp.redistribute_connected
+        || bgp.redistribute_static
+        || bgp.redistribute_ospf;
+
+    if needs_af {
+        let af = tree.add_child(parent, "address-family ipv4 unicast", false, false)?;
+        emit_aoscx_bgp_af_ipv4(tree, af, bgp)?;
+    }
+    Ok(())
+}
+
+fn emit_aoscx_bgp_af_ipv4(
+    tree: &mut Tree,
+    af: NodeId,
+    bgp: &BgpProcess,
+) -> Result<(), RenderError> {
+    for nbr in bgp.neighbors.values() {
+        emit_aoscx_bgp_af_neighbor(tree, af, nbr)?;
+    }
+    for net in &bgp.networks {
+        tree.add_child(af, &format!("network {net}"), false, false)?;
+    }
+    for agg in &bgp.aggregates {
+        let suffix = if agg.summary_only {
+            " summary-only"
+        } else {
+            ""
+        };
+        tree.add_child(
+            af,
+            &format!("aggregate-address {}{suffix}", agg.prefix),
+            false,
+            false,
+        )?;
+    }
+    if let Some(mp) = bgp.maximum_paths {
+        tree.add_child(af, &format!("maximum-paths {mp}"), false, false)?;
+    }
+    for (enabled, proto, policy) in [
+        (
+            bgp.redistribute_connected,
+            "connected",
+            &bgp.redistribute_connected_policy,
+        ),
+        (
+            bgp.redistribute_static,
+            "static",
+            &bgp.redistribute_static_policy,
+        ),
+        (bgp.redistribute_ospf, "ospf", &bgp.redistribute_ospf_policy),
+    ] {
+        if enabled {
+            let line = match policy {
+                Some(rm) => format!("redistribute {proto} route-map {rm}"),
+                None => format!("redistribute {proto}"),
+            };
+            tree.add_child(af, &line, false, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_aoscx_bgp_af_neighbor(
+    tree: &mut Tree,
+    af: NodeId,
+    nbr: &BgpNeighbor,
+) -> Result<(), RenderError> {
+    let ip = nbr.peer_ip;
+    match nbr.activated {
+        Some(true) => {
+            tree.add_child(af, &format!("neighbor {ip} activate"), false, false)?;
+        }
+        Some(false) => {
+            tree.add_child(af, &format!("no neighbor {ip} activate"), false, false)?;
+        }
+        None => {}
+    }
+    if nbr.next_hop_self {
+        tree.add_child(af, &format!("neighbor {ip} next-hop-self"), false, false)?;
+    }
+    if nbr.route_reflector_client {
+        tree.add_child(
+            af,
+            &format!("neighbor {ip} route-reflector-client"),
+            false,
+            false,
+        )?;
+    }
+    if nbr.send_community {
+        tree.add_child(af, &format!("neighbor {ip} send-community"), false, false)?;
+    }
+    if let Some(rm) = &nbr.import_policy {
+        tree.add_child(
+            af,
+            &format!("neighbor {ip} route-map {rm} in"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(rm) = &nbr.export_policy {
+        tree.add_child(
+            af,
+            &format!("neighbor {ip} route-map {rm} out"),
+            false,
+            false,
+        )?;
+    }
+    if nbr.default_originate {
+        let line = match &nbr.default_originate_route_map {
+            Some(rm) => format!("neighbor {ip} default-originate route-map {rm}"),
+            None => format!("neighbor {ip} default-originate"),
+        };
+        tree.add_child(af, &line, false, false)?;
+    }
+    if let Some(n) = nbr.allowas_in {
+        tree.add_child(af, &format!("neighbor {ip} allowas-in {n}"), false, false)?;
+    }
+    if nbr.remove_private_as {
+        tree.add_child(
+            af,
+            &format!("neighbor {ip} remove-private-as"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(w) = nbr.weight {
+        tree.add_child(af, &format!("neighbor {ip} weight {w}"), false, false)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Parsing / formatting helpers
 // ---------------------------------------------------------------------------
+
+fn parse_aoscx_static_route(text: &str) -> Option<StaticRoute> {
+    let (is_v6, rest) = if let Some(r) = text.strip_prefix("ip route ") {
+        (false, r)
+    } else {
+        let r = text.strip_prefix("ipv6 route ")?;
+        (true, r)
+    };
+
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let mut idx = 0usize;
+    let mut vrf = DEFAULT_VRF.to_string();
+    if tokens.get(idx) == Some(&"vrf")
+        && let Some(&vrf_name) = tokens.get(idx + 1)
+    {
+        vrf = vrf_name.to_string();
+        idx += 2;
+    }
+
+    let prefix = parse_aoscx_route_prefix(&tokens, &mut idx, is_v6)?;
+    let next_hop = parse_aoscx_route_next_hop(&tokens, &mut idx)?;
+
+    let mut admin_distance: Option<u8> = None;
+    let mut tag: Option<u32> = None;
+    while idx < tokens.len() {
+        match tokens[idx] {
+            "vrf" if idx + 1 < tokens.len() => {
+                vrf = tokens[idx + 1].to_string();
+                idx += 2;
+            }
+            "distance" if idx + 1 < tokens.len() => {
+                admin_distance = tokens[idx + 1].parse::<u8>().ok();
+                idx += 2;
+            }
+            "tag" if idx + 1 < tokens.len() => {
+                tag = tokens[idx + 1].parse::<u32>().ok();
+                idx += 2;
+            }
+            _ => return None,
+        }
+    }
+
+    Some(StaticRoute {
+        vrf,
+        prefix,
+        next_hop,
+        admin_distance,
+        tag,
+        track_id: None,
+    })
+}
+
+fn parse_aoscx_route_prefix(tokens: &[&str], idx: &mut usize, is_v6: bool) -> Option<IpPrefix> {
+    if is_v6 {
+        let pfx = tokens.get(*idx)?.parse::<Ipv6Prefix>().ok()?;
+        *idx += 1;
+        return Some(IpPrefix::V6(pfx));
+    }
+    if let Ok(v4) = tokens.get(*idx)?.parse::<Ipv4Prefix>() {
+        *idx += 1;
+        return Some(IpPrefix::V4(v4));
+    }
+    let ip = tokens.get(*idx)?.parse::<Ipv4Addr>().ok()?;
+    let mask = tokens.get(*idx + 1)?.parse::<Ipv4Addr>().ok()?;
+    let len = mask_to_prefix_len(mask)?;
+    *idx += 2;
+    Some(IpPrefix::V4(Ipv4Prefix::new(ip, len).ok()?))
+}
+
+fn parse_aoscx_route_next_hop(tokens: &[&str], idx: &mut usize) -> Option<StaticRouteNextHop> {
+    let nh_tok = *tokens.get(*idx)?;
+    *idx += 1;
+    if matches!(nh_tok, "blackhole" | "nullroute" | "reject" | "Null0") {
+        return Some(StaticRouteNextHop::Discard);
+    }
+    if let Ok(address) = nh_tok.parse::<IpAddr>() {
+        return Some(StaticRouteNextHop::Ip { address });
+    }
+    let mut iface = nh_tok.to_string();
+    if matches!(nh_tok, "vlan" | "lag" | "loopback")
+        && let Some(&num) = tokens.get(*idx)
+        && num.chars().all(|c| c.is_ascii_digit())
+    {
+        iface.push(' ');
+        iface.push_str(num);
+        *idx += 1;
+    }
+    if let Some(&maybe_ip) = tokens.get(*idx)
+        && let Ok(address) = maybe_ip.parse::<IpAddr>()
+    {
+        *idx += 1;
+        Some(StaticRouteNextHop::InterfaceAndIp {
+            interface: iface,
+            address,
+        })
+    } else {
+        Some(StaticRouteNextHop::Interface { interface: iface })
+    }
+}
+
+fn format_aoscx_static_route(route: &StaticRoute) -> Result<String, RenderError> {
+    let kw = if route.prefix.is_ipv6() {
+        "ipv6 route"
+    } else {
+        "ip route"
+    };
+    let nh = match &route.next_hop {
+        StaticRouteNextHop::Ip { address } => address.to_string(),
+        StaticRouteNextHop::Interface { interface } => interface.clone(),
+        StaticRouteNextHop::InterfaceAndIp { interface, address } => {
+            format!("{interface} {address}")
+        }
+        StaticRouteNextHop::Discard => "blackhole".to_string(),
+        StaticRouteNextHop::NextVrf { .. } => {
+            return Err(RenderError::UnsupportedFeature {
+                platform: Platform::ArubaAoscx,
+                feature: "static_route.next_vrf".to_string(),
+            });
+        }
+    };
+    let mut line = format!("{kw} {} {nh}", route.prefix);
+    if route.vrf != DEFAULT_VRF {
+        let _ = write!(line, " vrf {}", route.vrf);
+    }
+    if let Some(ad) = route.admin_distance {
+        let _ = write!(line, " distance {ad}");
+    }
+    if let Some(tag) = route.tag {
+        let _ = write!(line, " tag {tag}");
+    }
+    Ok(line)
+}
 
 fn parse_ipv4_cmd(text: &str) -> Option<Ipv4Prefix> {
     let rest = text.strip_prefix("ip address ")?;
