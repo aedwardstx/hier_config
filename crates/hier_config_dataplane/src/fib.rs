@@ -889,30 +889,341 @@ struct BuiltRelativeFib {
     local_connected_v6: Vec<(Ipv6Prefix, u32)>,
 }
 
-fn build_relative_fib_components(rib: &VrfRib, local_ips: &BTreeSet<IpAddr>) -> BuiltRelativeFib {
-    let route_count = rib.len();
-    let mut binding_builder = BindingBuilder::new(local_ips);
+/// Maximum number of device-specific non-dominant static routes offloaded into the
+/// per-device local overlay so symmetric stub/leaf routers with local static routes
+/// (e.g. LAN `/28`s or `Null0` blackholes) can share a single [`RelativeVrfFib`].
+const MAX_LOCAL_STATIC_OVERLAY: usize = 64;
 
+/// If all dynamic (non-Static) entries share a single unique action-set ID and at most
+/// [`MAX_LOCAL_STATIC_OVERLAY`] Static entries have a different action-set ID, returns
+/// that dominant dynamic action-set ID.
+fn find_dominant_dynamic_action_id<P>(entries: &[(P, u32, bool)]) -> Option<u32> {
+    let mut dom: Option<u32> = None;
+    for &(_, act_id, is_static) in entries {
+        if !is_static {
+            match dom {
+                None => dom = Some(act_id),
+                Some(prev) if prev == act_id => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    let dom_id = dom?;
+    let mut non_dom_static_count = 0usize;
+    for &(_, act_id, is_static) in entries {
+        if is_static && act_id != dom_id {
+            non_dom_static_count += 1;
+            if non_dom_static_count > MAX_LOCAL_STATIC_OVERLAY {
+                return None;
+            }
+        }
+    }
+    Some(dom_id)
+}
+
+/// Returns `true` if `non_local` (sorted ascending by [`Ipv4Prefix`]) contains at least one
+/// peer `/32` prefix in the same `/16` block as `host`, indicating `/32` loopbacks from this
+/// pool are advertised into dynamic routing across sibling routers.
+fn has_peer_host_route_v4(host: Ipv4Prefix, non_local: &[(Ipv4Prefix, u32, bool)]) -> bool {
+    let block_hi = host.network().to_bits() & 0xFFFF_0000;
+    let start_pfx =
+        Ipv4Prefix::new(Ipv4Addr::from_bits(block_hi), 0).unwrap_or_else(|_| unreachable!());
+    let start = non_local.partition_point(|&(p, _, _)| p < start_pfx);
+    for &(p, _, _) in &non_local[start..] {
+        if (p.network().to_bits() & 0xFFFF_0000) != block_hi {
+            break;
+        }
+        if p.prefix_len() == 32 && p != host {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `non_local` (sorted ascending by [`Ipv6Prefix`]) contains at least one
+/// peer `/128` prefix in the same `/64` block as `host`.
+fn has_peer_host_route_v6(host: Ipv6Prefix, non_local: &[(Ipv6Prefix, u32, bool)]) -> bool {
+    let block_hi = host.network().to_bits() & (!0u128 << 64);
+    let start_pfx =
+        Ipv6Prefix::new(Ipv6Addr::from_bits(block_hi), 0).unwrap_or_else(|_| unreachable!());
+    let start = non_local.partition_point(|&(p, _, _)| p < start_pfx);
+    for &(p, _, _) in &non_local[start..] {
+        if (p.network().to_bits() & (!0u128 << 64)) != block_hi {
+            break;
+        }
+        if p.prefix_len() == 128 && p != host {
+            return true;
+        }
+    }
+    false
+}
+
+struct RelativeTrieAccumulator<'a> {
+    rel_action_sets: &'a mut Vec<Vec<RelativeFibAction>>,
+    rel_action_intern: &'a mut FxHashMap<Vec<RelativeFibAction>, u32>,
+    action_to_rel: &'a mut FxHashMap<u32, u32>,
+    local_action_sets: &'a mut Vec<Vec<FibAction>>,
+    local_action_intern: &'a mut FxHashMap<Vec<FibAction>, u32>,
+}
+
+impl RelativeTrieAccumulator<'_> {
+    fn intern_rel(
+        &mut self,
+        act_id: u32,
+        relativize: &mut impl FnMut(u32) -> Vec<RelativeFibAction>,
+    ) -> u32 {
+        if let Some(&rel_id) = self.action_to_rel.get(&act_id) {
+            return rel_id;
+        }
+        let rel_acts = relativize(act_id);
+        let rel_id = intern_action_set(self.rel_action_sets, self.rel_action_intern, rel_acts);
+        self.action_to_rel.insert(act_id, rel_id);
+        rel_id
+    }
+
+    fn intern_local(
+        &mut self,
+        act_id: u32,
+        to_concrete: &mut impl FnMut(u32) -> Vec<FibAction>,
+    ) -> u32 {
+        let concrete = to_concrete(act_id);
+        intern_action_set(self.local_action_sets, self.local_action_intern, concrete)
+    }
+}
+
+fn populate_v4_trie(
+    non_local: &[(Ipv4Prefix, u32, bool)],
+    mut shadow: Vec<Ipv4Prefix>,
+    connected_hosts: Vec<Ipv4Prefix>,
+    local_overlay: &mut Vec<(Ipv4Prefix, u32)>,
+    acc: &mut RelativeTrieAccumulator<'_>,
+    mut relativize: impl FnMut(u32) -> Vec<RelativeFibAction>,
+    mut to_concrete: impl FnMut(u32) -> Vec<FibAction>,
+) -> PrefixTrie {
+    let cap = (non_local.len() + shadow.len() + connected_hosts.len()).saturating_mul(2);
+    let mut trie = PrefixTrie::with_capacity(cap);
+    let Some(dom_act_id) = find_dominant_dynamic_action_id(non_local) else {
+        for &(canon, act_id, _) in non_local {
+            let rel_id = acc.intern_rel(act_id, &mut relativize);
+            trie.insert_v4(canon.network().to_bits(), canon.prefix_len(), rel_id);
+        }
+        return trie;
+    };
+    let dom_rel_id = acc.intern_rel(dom_act_id, &mut relativize);
+    shadow.extend(
+        connected_hosts
+            .into_iter()
+            .filter(|&h| has_peer_host_route_v4(h, non_local)),
+    );
+    shadow.sort_unstable();
+    shadow.dedup();
+    let mut s_idx = 0usize;
+    for &(canon, act_id, is_static) in non_local {
+        while s_idx < shadow.len() && shadow[s_idx] < canon {
+            let s = shadow[s_idx];
+            trie.insert_v4(s.network().to_bits(), s.prefix_len(), dom_rel_id);
+            s_idx += 1;
+        }
+        if s_idx < shadow.len() && shadow[s_idx] == canon {
+            s_idx += 1;
+        }
+        if is_static && act_id != dom_act_id {
+            let local_id = acc.intern_local(act_id, &mut to_concrete);
+            local_overlay.push((canon, local_id));
+        } else {
+            trie.insert_v4(canon.network().to_bits(), canon.prefix_len(), dom_rel_id);
+        }
+    }
+    for &s in &shadow[s_idx..] {
+        trie.insert_v4(s.network().to_bits(), s.prefix_len(), dom_rel_id);
+    }
+    trie
+}
+
+fn populate_v6_trie(
+    non_local: &[(Ipv6Prefix, u32, bool)],
+    mut shadow: Vec<Ipv6Prefix>,
+    connected_hosts: Vec<Ipv6Prefix>,
+    local_overlay: &mut Vec<(Ipv6Prefix, u32)>,
+    acc: &mut RelativeTrieAccumulator<'_>,
+    mut relativize: impl FnMut(u32) -> Vec<RelativeFibAction>,
+    mut to_concrete: impl FnMut(u32) -> Vec<FibAction>,
+) -> PrefixTrie {
+    let mut trie = PrefixTrie::new();
+    let Some(dom_act_id) = find_dominant_dynamic_action_id(non_local) else {
+        for &(canon, act_id, _) in non_local {
+            let rel_id = acc.intern_rel(act_id, &mut relativize);
+            trie.insert_v6(canon.network().to_bits(), canon.prefix_len(), rel_id);
+        }
+        return trie;
+    };
+    let dom_rel_id = acc.intern_rel(dom_act_id, &mut relativize);
+    shadow.extend(
+        connected_hosts
+            .into_iter()
+            .filter(|&h| has_peer_host_route_v6(h, non_local)),
+    );
+    shadow.sort_unstable();
+    shadow.dedup();
+    let mut s_idx = 0usize;
+    for &(canon, act_id, is_static) in non_local {
+        while s_idx < shadow.len() && shadow[s_idx] < canon {
+            let s = shadow[s_idx];
+            trie.insert_v6(s.network().to_bits(), s.prefix_len(), dom_rel_id);
+            s_idx += 1;
+        }
+        if s_idx < shadow.len() && shadow[s_idx] == canon {
+            s_idx += 1;
+        }
+        if is_static && act_id != dom_act_id {
+            let local_id = acc.intern_local(act_id, &mut to_concrete);
+            local_overlay.push((canon, local_id));
+        } else {
+            trie.insert_v6(canon.network().to_bits(), canon.prefix_len(), dom_rel_id);
+        }
+    }
+    for &s in &shadow[s_idx..] {
+        trie.insert_v6(s.network().to_bits(), s.prefix_len(), dom_rel_id);
+    }
+    trie
+}
+
+struct ClassifiedPrefixes {
+    local_action_sets: Vec<Vec<FibAction>>,
+    local_action_intern: FxHashMap<Vec<FibAction>, u32>,
+    local_connected_v4: Vec<(Ipv4Prefix, u32)>,
+    local_connected_v6: Vec<(Ipv6Prefix, u32)>,
+    connected_v4_prefixes: Vec<Ipv4Prefix>,
+    connected_v6_prefixes: Vec<Ipv6Prefix>,
+    connected_host_v4: Vec<Ipv4Prefix>,
+    connected_host_v6: Vec<Ipv6Prefix>,
+    non_local_v4: Vec<(Ipv4Prefix, u32, bool)>,
+    non_local_v6: Vec<(Ipv6Prefix, u32, bool)>,
+}
+
+impl ClassifiedPrefixes {
+    fn with_v4_capacity(cap: usize) -> Self {
+        Self {
+            local_action_sets: Vec::new(),
+            local_action_intern: FxHashMap::default(),
+            local_connected_v4: Vec::new(),
+            local_connected_v6: Vec::new(),
+            connected_v4_prefixes: Vec::new(),
+            connected_v6_prefixes: Vec::new(),
+            connected_host_v4: Vec::new(),
+            connected_host_v6: Vec::new(),
+            non_local_v4: Vec::with_capacity(cap),
+            non_local_v6: Vec::new(),
+        }
+    }
+
+    fn push_connected_host(&mut self, prefix: IpPrefix) {
+        match prefix {
+            IpPrefix::V4(v4) => self.connected_host_v4.push(v4.canonical()),
+            IpPrefix::V6(v6) => self.connected_host_v6.push(v6.canonical()),
+        }
+    }
+
+    fn push_connected_subnet(&mut self, prefix: IpPrefix, actions: Vec<FibAction>) {
+        let local_id = intern_action_set(
+            &mut self.local_action_sets,
+            &mut self.local_action_intern,
+            actions,
+        );
+        match prefix {
+            IpPrefix::V4(v4) => {
+                let canon = v4.canonical();
+                self.local_connected_v4.push((canon, local_id));
+                self.connected_v4_prefixes.push(canon);
+            }
+            IpPrefix::V6(v6) => {
+                let canon = v6.canonical();
+                self.local_connected_v6.push((canon, local_id));
+                self.connected_v6_prefixes.push(canon);
+            }
+        }
+    }
+
+    fn push_non_local(&mut self, prefix: IpPrefix, act_id: u32, is_static: bool) {
+        match prefix {
+            IpPrefix::V4(v4) => self.non_local_v4.push((v4.canonical(), act_id, is_static)),
+            IpPrefix::V6(v6) => self.non_local_v6.push((v6.canonical(), act_id, is_static)),
+        }
+    }
+
+    fn finalize(
+        mut self,
+        mut binding_builder: BindingBuilder,
+        mut relativize: impl FnMut(&mut BindingBuilder, u32) -> Vec<RelativeFibAction>,
+        mut to_concrete: impl FnMut(u32) -> Vec<FibAction>,
+    ) -> BuiltRelativeFib {
+        let mut rel_action_sets: Vec<Vec<RelativeFibAction>> = Vec::new();
+        let mut rel_action_intern: FxHashMap<Vec<RelativeFibAction>, u32> = FxHashMap::default();
+        let mut action_to_rel: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut acc = RelativeTrieAccumulator {
+            rel_action_sets: &mut rel_action_sets,
+            rel_action_intern: &mut rel_action_intern,
+            action_to_rel: &mut action_to_rel,
+            local_action_sets: &mut self.local_action_sets,
+            local_action_intern: &mut self.local_action_intern,
+        };
+        let v4_trie = populate_v4_trie(
+            &self.non_local_v4,
+            self.connected_v4_prefixes,
+            self.connected_host_v4,
+            &mut self.local_connected_v4,
+            &mut acc,
+            |id| relativize(&mut binding_builder, id),
+            &mut to_concrete,
+        );
+        let v6_trie = populate_v6_trie(
+            &self.non_local_v6,
+            self.connected_v6_prefixes,
+            self.connected_host_v6,
+            &mut self.local_connected_v6,
+            &mut acc,
+            |id| relativize(&mut binding_builder, id),
+            &mut to_concrete,
+        );
+        self.local_connected_v4
+            .sort_unstable_by_key(|&(pfx, _)| pfx);
+        self.local_connected_v6
+            .sort_unstable_by_key(|&(pfx, _)| pfx);
+        let structure_hash = compute_relative_fib_hash(&rel_action_sets, &v4_trie, &v6_trie);
+        BuiltRelativeFib {
+            relative: RelativeVrfFib {
+                action_sets: rel_action_sets,
+                v4: v4_trie,
+                v6: v6_trie,
+                structure_hash,
+            },
+            binding: binding_builder.binding,
+            local_action_sets: self.local_action_sets,
+            local_connected_v4: self.local_connected_v4,
+            local_connected_v6: self.local_connected_v6,
+        }
+    }
+}
+
+fn build_relative_fib_components(rib: &VrfRib, local_ips: &BTreeSet<IpAddr>) -> BuiltRelativeFib {
+    let binding_builder = BindingBuilder::new(local_ips);
     let mut concrete_sets: Vec<Vec<FibAction>> = Vec::new();
     let mut concrete_intern: FxHashMap<Vec<FibAction>, u32> = FxHashMap::default();
     let mut direct_fwd_cache: FxHashMap<(&str, Option<IpAddr>), u32> = FxHashMap::default();
     let mut ip_cache: FxHashMap<IpAddr, Option<(IpPrefix, u32)>> = FxHashMap::default();
     let mut resolved_buf: Vec<ResolvedNextHop> = Vec::new();
-
-    let mut rel_action_sets: Vec<Vec<RelativeFibAction>> = Vec::new();
-    let mut rel_action_intern: FxHashMap<Vec<RelativeFibAction>, u32> = FxHashMap::default();
-    let mut concrete_to_rel: FxHashMap<u32, u32> = FxHashMap::default();
-
-    let mut v4_trie = PrefixTrie::with_capacity(route_count.saturating_mul(2));
-    let mut v6_trie = PrefixTrie::new();
-
-    let mut local_action_sets: Vec<Vec<FibAction>> = Vec::new();
-    let mut local_action_intern: FxHashMap<Vec<FibAction>, u32> = FxHashMap::default();
-    let mut local_connected_v4: Vec<(Ipv4Prefix, u32)> = Vec::new();
-    let mut local_connected_v6: Vec<(Ipv6Prefix, u32)> = Vec::new();
+    let mut classified = ClassifiedPrefixes::with_v4_capacity(rib.len());
 
     for (&prefix, routes) in rib.routes() {
         if is_overridden_by_local(prefix, local_ips) {
+            let is_connected_host = !routes.is_empty()
+                && routes.iter().all(|r| {
+                    r.protocol == crate::rib::RouteProtocol::Connected
+                        || matches!(r.next_hop, RibNextHop::Connected { .. })
+                });
+            if is_connected_host {
+                classified.push_connected_host(prefix);
+            }
             continue;
         }
         let concrete_id = resolve_or_intern_prefix_actions(
@@ -933,46 +1244,21 @@ fn build_relative_fib_components(rib: &VrfRib, local_ips: &BTreeSet<IpAddr>) -> 
             .iter()
             .all(|a| matches!(a, FibAction::DeliverToSubnet { .. }))
         {
-            let local_id = intern_action_set(
-                &mut local_action_sets,
-                &mut local_action_intern,
-                actions.clone(),
-            );
-            match prefix {
-                IpPrefix::V4(v4) => local_connected_v4.push((v4.canonical(), local_id)),
-                IpPrefix::V6(v6) => local_connected_v6.push((v6.canonical(), local_id)),
-            }
+            classified.push_connected_subnet(prefix, actions.clone());
         } else {
-            let rel_id = *concrete_to_rel.entry(concrete_id).or_insert_with(|| {
-                let rel_acts = binding_builder.relativize(actions);
-                intern_action_set(&mut rel_action_sets, &mut rel_action_intern, rel_acts)
-            });
-            match prefix {
-                IpPrefix::V4(v4) => {
-                    let canon = v4.canonical();
-                    v4_trie.insert_v4(canon.network().to_bits(), canon.prefix_len(), rel_id);
-                }
-                IpPrefix::V6(v6) => {
-                    let canon = v6.canonical();
-                    v6_trie.insert_v6(canon.network().to_bits(), canon.prefix_len(), rel_id);
-                }
-            }
+            let is_static = !routes.is_empty()
+                && routes
+                    .iter()
+                    .all(|r| r.protocol == crate::rib::RouteProtocol::Static);
+            classified.push_non_local(prefix, concrete_id, is_static);
         }
     }
 
-    let structure_hash = compute_relative_fib_hash(&rel_action_sets, &v4_trie, &v6_trie);
-    BuiltRelativeFib {
-        relative: RelativeVrfFib {
-            action_sets: rel_action_sets,
-            v4: v4_trie,
-            v6: v6_trie,
-            structure_hash,
-        },
-        binding: binding_builder.binding,
-        local_action_sets,
-        local_connected_v4,
-        local_connected_v6,
-    }
+    classified.finalize(
+        binding_builder,
+        |bb, id| bb.relativize(&concrete_sets[id as usize]),
+        |id| concrete_sets[id as usize].clone(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1356,7 +1642,20 @@ impl VrfFib {
                 + self.binding.local_v4.len(),
         );
         self.relative.v4.for_each_v4(|prefix, id| {
-            out.push((prefix, self.resolved_action_sets[id as usize].as_slice()));
+            let shadowed_by_accept = prefix.prefix_len() == 32
+                && self
+                    .binding
+                    .local_v4
+                    .binary_search(&prefix.network())
+                    .is_ok();
+            let shadowed_by_local = !shadowed_by_accept
+                && self
+                    .local_connected_v4
+                    .binary_search_by_key(&prefix, |&(p, _)| p)
+                    .is_ok();
+            if !shadowed_by_accept && !shadowed_by_local {
+                out.push((prefix, self.resolved_action_sets[id as usize].as_slice()));
+            }
         });
         for &(prefix, id) in &self.local_connected_v4 {
             out.push((prefix, self.local_action_sets[id as usize].as_slice()));
@@ -1381,7 +1680,20 @@ impl VrfFib {
                 + self.binding.local_v6.len(),
         );
         self.relative.v6.for_each_v6(|prefix, id| {
-            out.push((prefix, self.resolved_action_sets[id as usize].as_slice()));
+            let shadowed_by_accept = prefix.prefix_len() == 128
+                && self
+                    .binding
+                    .local_v6
+                    .binary_search(&prefix.network())
+                    .is_ok();
+            let shadowed_by_local = !shadowed_by_accept
+                && self
+                    .local_connected_v6
+                    .binary_search_by_key(&prefix, |&(p, _)| p)
+                    .is_ok();
+            if !shadowed_by_accept && !shadowed_by_local {
+                out.push((prefix, self.resolved_action_sets[id as usize].as_slice()));
+            }
         });
         for &(prefix, id) in &self.local_connected_v6 {
             out.push((prefix, self.local_action_sets[id as usize].as_slice()));
@@ -1544,28 +1856,30 @@ fn build_relative_fib_components_from_packed(
     local_ips: &BTreeSet<IpAddr>,
 ) -> BuiltRelativeFib {
     let index = PackedRibIndex::new(packed, arena);
-    let mut binding_builder = BindingBuilder::new(local_ips);
+    let binding_builder = BindingBuilder::new(local_ips);
 
     let mut packed_sets: Vec<Vec<PackedFibAction>> = Vec::new();
     let mut packed_intern: FxHashMap<Vec<PackedFibAction>, u32> = FxHashMap::default();
     let mut nh_group_cache: FxHashMap<NextHopGroupId, Option<u32>> = FxHashMap::default();
     let mut ip_cache: FxHashMap<IpAddr, Option<(IpPrefix, u32)>> = FxHashMap::default();
     let mut action_buf: Vec<PackedFibAction> = Vec::new();
-
-    let mut rel_action_sets: Vec<Vec<RelativeFibAction>> = Vec::new();
-    let mut rel_action_intern: FxHashMap<Vec<RelativeFibAction>, u32> = FxHashMap::default();
-    let mut packed_to_rel: FxHashMap<u32, u32> = FxHashMap::default();
-
-    let mut v4_trie = PrefixTrie::with_capacity(index.grouped.len().saturating_mul(2));
-    let mut v6_trie = PrefixTrie::new();
-
-    let mut local_action_sets: Vec<Vec<FibAction>> = Vec::new();
-    let mut local_action_intern: FxHashMap<Vec<FibAction>, u32> = FxHashMap::default();
-    let mut local_connected_v4: Vec<(Ipv4Prefix, u32)> = Vec::new();
-    let mut local_connected_v6: Vec<(Ipv6Prefix, u32)> = Vec::new();
+    let mut classified = ClassifiedPrefixes::with_v4_capacity(index.grouped.len());
 
     for &(prefix, entries) in &index.grouped {
         if is_overridden_by_local(prefix, local_ips) {
+            let is_connected_host = !entries.is_empty()
+                && entries.iter().all(|e| {
+                    e.protocol() == crate::rib::RouteProtocol::Connected
+                        || arena.next_hop_groups.get(e.nh_group).is_some_and(|nhs| {
+                            !nhs.is_empty()
+                                && nhs
+                                    .iter()
+                                    .all(|nh| matches!(nh, CompactNextHop::Connected { .. }))
+                        })
+                });
+            if is_connected_host {
+                classified.push_connected_host(prefix);
+            }
             continue;
         }
         let packed_id = resolve_or_intern_packed_prefix_actions(
@@ -1590,46 +1904,26 @@ fn build_relative_fib_components_from_packed(
         {
             let concrete_local: Vec<FibAction> =
                 actions.iter().map(|&a| a.to_concrete(packed)).collect();
-            let local_id = intern_action_set(
-                &mut local_action_sets,
-                &mut local_action_intern,
-                concrete_local,
-            );
-            match prefix {
-                IpPrefix::V4(v4) => local_connected_v4.push((v4.canonical(), local_id)),
-                IpPrefix::V6(v6) => local_connected_v6.push((v6.canonical(), local_id)),
-            }
+            classified.push_connected_subnet(prefix, concrete_local);
         } else {
-            let rel_id = *packed_to_rel.entry(packed_id).or_insert_with(|| {
-                let rel_acts = binding_builder.relativize_packed(actions, packed);
-                intern_action_set(&mut rel_action_sets, &mut rel_action_intern, rel_acts)
-            });
-            match prefix {
-                IpPrefix::V4(v4) => {
-                    let canon = v4.canonical();
-                    v4_trie.insert_v4(canon.network().to_bits(), canon.prefix_len(), rel_id);
-                }
-                IpPrefix::V6(v6) => {
-                    let canon = v6.canonical();
-                    v6_trie.insert_v6(canon.network().to_bits(), canon.prefix_len(), rel_id);
-                }
-            }
+            let is_static = !entries.is_empty()
+                && entries
+                    .iter()
+                    .all(|e| e.protocol() == crate::rib::RouteProtocol::Static);
+            classified.push_non_local(prefix, packed_id, is_static);
         }
     }
 
-    let structure_hash = compute_relative_fib_hash(&rel_action_sets, &v4_trie, &v6_trie);
-    BuiltRelativeFib {
-        relative: RelativeVrfFib {
-            action_sets: rel_action_sets,
-            v4: v4_trie,
-            v6: v6_trie,
-            structure_hash,
+    classified.finalize(
+        binding_builder,
+        |bb, id| bb.relativize_packed(&packed_sets[id as usize], packed),
+        |id| {
+            packed_sets[id as usize]
+                .iter()
+                .map(|&a| a.to_concrete(packed))
+                .collect()
         },
-        binding: binding_builder.binding,
-        local_action_sets,
-        local_connected_v4,
-        local_connected_v6,
-    }
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2245,9 +2539,11 @@ mod tests {
         ]);
         let fib = VrfFib::from_rib(&rib, &local_ips);
 
-        assert_eq!(fib.relative_fib().v4_entry_count(), 2);
+        // Dominant-remote shadowing inserts Connected 198.51.100.0/30 into the shared v4 trie
+        // (alongside 0.0.0.0/0 and 10.0.0.0/16) while local_connected_v4 overrides it losslessly.
+        assert_eq!(fib.relative_fib().v4_entry_count(), 3);
         assert_eq!(fib.relative_fib().v6_entry_count(), 1);
-        assert_eq!(fib.relative_fib().collect_v4_entries().len(), 2);
+        assert_eq!(fib.relative_fib().collect_v4_entries().len(), 3);
         assert_eq!(fib.relative_fib().collect_v6_entries().len(), 1);
 
         let v4_entries = fib.ipv4_entries_most_specific_first();
@@ -2830,5 +3126,316 @@ mod tests {
         let host_actual =
             compile_host_fibs_from_packed_shared(&host, &packed_ribs, &arena, &mut cache_b);
         assert_eq!(host_actual, host_expected);
+    }
+
+    #[test]
+    fn symmetric_leaves_share_single_relative_fib_with_local_shadowing() {
+        const LEAF_COUNT: u8 = 10;
+        let mut arena = RouteArena::new();
+        let mut cache = SharedFibCache::new();
+        let mut fibs_from_rib: Vec<VrfFib> = Vec::with_capacity(usize::from(LEAF_COUNT));
+        let mut fibs_from_packed: Vec<VrfFib> = Vec::with_capacity(usize::from(LEAF_COUNT));
+
+        for i in 1..=LEAF_COUNT {
+            let mut routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
+            let my_lan = v4_pfx(172, 16, i, 0, 24);
+            let my_p2p = v4_pfx(10, 100, i, 0, 30);
+            let my_lo = v4_pfx(10, 254, 0, i, 32);
+            let spine_ip = IpAddr::V4(Ipv4Addr::new(10, 100, i, 1));
+            let lan_gw = IpAddr::V4(Ipv4Addr::new(172, 16, i, 254));
+
+            for (pfx, iface) in [(my_lan, "eth1"), (my_p2p, "eth0"), (my_lo, "lo0")] {
+                routes.insert(
+                    pfx,
+                    vec![make_route(
+                        pfx,
+                        RouteProtocol::Connected,
+                        0,
+                        0,
+                        RibNextHop::Connected {
+                            interface: iface.to_string(),
+                        },
+                        None,
+                    )],
+                );
+            }
+
+            // 10 device-specific local static /28 routes via LAN next-hop + 1 Null0 /24
+            for r in 1u8..=10 {
+                let p_static = v4_pfx(192, 168, i, r * 16, 28);
+                routes.insert(
+                    p_static,
+                    vec![make_route(
+                        p_static,
+                        RouteProtocol::Static,
+                        1,
+                        0,
+                        RibNextHop::Ip { address: lan_gw },
+                        None,
+                    )],
+                );
+            }
+            let p_null = v4_pfx(100, 64, i, 0, 24);
+            routes.insert(
+                p_null,
+                vec![make_route(
+                    p_null,
+                    RouteProtocol::Static,
+                    1,
+                    0,
+                    RibNextHop::Discard,
+                    None,
+                )],
+            );
+
+            // Remote OSPF/BGP routes for all other leaves' /24, /30, /32
+            for j in 1..=LEAF_COUNT {
+                if j == i {
+                    continue;
+                }
+                for (pfx, proto, ad) in [
+                    (v4_pfx(172, 16, j, 0, 24), RouteProtocol::Ebgp, 20),
+                    (v4_pfx(10, 100, j, 0, 30), RouteProtocol::Ospf, 110),
+                    (v4_pfx(10, 254, 0, j, 32), RouteProtocol::Ospf, 110),
+                ] {
+                    routes.insert(
+                        pfx,
+                        vec![make_route(
+                            pfx,
+                            proto,
+                            ad,
+                            20,
+                            RibNextHop::InterfaceAndIp {
+                                interface: "eth0".to_string(),
+                                address: spine_ip,
+                            },
+                            None,
+                        )],
+                    );
+                }
+            }
+
+            let local_ips = BTreeSet::from([
+                IpAddr::V4(Ipv4Addr::new(172, 16, i, 1)),
+                IpAddr::V4(Ipv4Addr::new(10, 100, i, 2)),
+                IpAddr::V4(Ipv4Addr::new(10, 254, 0, i)),
+            ]);
+            let rib = VrfRib::from_routes_map(DEFAULT_VRF, routes);
+            let packed = rib.to_packed(&mut arena);
+
+            let fib_rib = VrfFib::from_rib_shared(&rib, &local_ips, &mut cache);
+            let fib_packed =
+                VrfFib::from_packed_rib_shared(&packed, &arena, &local_ips, &mut cache);
+            assert_eq!(fib_packed, fib_rib);
+            fibs_from_rib.push(fib_rib);
+            fibs_from_packed.push(fib_packed);
+        }
+
+        // A branch/edge router with an UNADVERTISED /32 loopback (no peer /32s in 10.253.0.0/16)
+        // must also share the EXACT SAME Arc<RelativeVrfFib> as the 10 leaves!
+        {
+            let mut branch_routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
+            let branch_spine = IpAddr::V4(Ipv4Addr::new(10, 100, 1, 1));
+            let branch_lo = v4_pfx(10, 253, 0, 1, 32);
+            branch_routes.insert(
+                branch_lo,
+                vec![make_route(
+                    branch_lo,
+                    RouteProtocol::Connected,
+                    0,
+                    0,
+                    RibNextHop::Connected {
+                        interface: "Loopback0".to_string(),
+                    },
+                    None,
+                )],
+            );
+            for j in 1..=LEAF_COUNT {
+                for (pfx, proto, ad) in [
+                    (v4_pfx(172, 16, j, 0, 24), RouteProtocol::Ebgp, 20),
+                    (v4_pfx(10, 100, j, 0, 30), RouteProtocol::Ospf, 110),
+                    (v4_pfx(10, 254, 0, j, 32), RouteProtocol::Ospf, 110),
+                ] {
+                    branch_routes.insert(
+                        pfx,
+                        vec![make_route(
+                            pfx,
+                            proto,
+                            ad,
+                            20,
+                            RibNextHop::InterfaceAndIp {
+                                interface: "GigabitEthernet0/0".to_string(),
+                                address: branch_spine,
+                            },
+                            None,
+                        )],
+                    );
+                }
+            }
+            let branch_local_ips = BTreeSet::from([IpAddr::V4(Ipv4Addr::new(10, 253, 0, 1))]);
+            let branch_rib = VrfRib::from_routes_map(DEFAULT_VRF, branch_routes);
+            let branch_packed = branch_rib.to_packed(&mut arena);
+            let branch_fib = VrfFib::from_packed_rib_shared(
+                &branch_packed,
+                &arena,
+                &branch_local_ips,
+                &mut cache,
+            );
+            assert!(Arc::ptr_eq(
+                fibs_from_rib[0].relative_fib(),
+                branch_fib.relative_fib()
+            ));
+            assert_eq!(
+                branch_fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 253, 0, 1))),
+                Some(&[FibAction::Accept][..])
+            );
+        }
+
+        // All 10 leaves + branch (from both from_rib_shared and from_packed_rib_shared) share ONE trie!
+        assert_eq!(cache.unique_count(), 1);
+        for fib in fibs_from_rib.iter().chain(fibs_from_packed.iter()) {
+            assert!(Arc::ptr_eq(
+                fibs_from_rib[0].relative_fib(),
+                fib.relative_fib()
+            ));
+        }
+
+        // Verify exact lookups, deduplicated entry listing, and BDD partition for every leaf.
+        for (idx, fib) in fibs_from_packed.iter().enumerate() {
+            let i = u8::try_from(idx + 1).expect("fits u8");
+            let spine_ip = IpAddr::V4(Ipv4Addr::new(10, 100, i, 1));
+            let lan_gw = IpAddr::V4(Ipv4Addr::new(172, 16, i, 254));
+            let fwd_uplink = FibAction::Forward {
+                egress_iface: "eth0".to_string(),
+                arp_ip: Some(spine_ip),
+            };
+            let fwd_lan = FibAction::Forward {
+                egress_iface: "eth1".to_string(),
+                arp_ip: Some(lan_gw),
+            };
+
+            // Own local Accept IPs
+            assert_eq!(
+                fib.lookup(IpAddr::V4(Ipv4Addr::new(172, 16, i, 1))),
+                Some(&[FibAction::Accept][..])
+            );
+            assert_eq!(
+                fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 100, i, 2))),
+                Some(&[FibAction::Accept][..])
+            );
+            assert_eq!(
+                fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 254, 0, i))),
+                Some(&[FibAction::Accept][..])
+            );
+            // Own Connected subnets
+            assert_eq!(
+                fib.lookup(IpAddr::V4(Ipv4Addr::new(172, 16, i, 50))),
+                Some(
+                    &[FibAction::DeliverToSubnet {
+                        iface: "eth1".to_string()
+                    }][..]
+                )
+            );
+            assert_eq!(
+                fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 100, i, 1))),
+                Some(
+                    &[FibAction::DeliverToSubnet {
+                        iface: "eth0".to_string()
+                    }][..]
+                )
+            );
+            // Own 10 local static /28s + Null0 /24
+            for r in 1u8..=10 {
+                assert_eq!(
+                    fib.lookup(IpAddr::V4(Ipv4Addr::new(192, 168, i, r * 16 + 5))),
+                    Some(std::slice::from_ref(&fwd_lan))
+                );
+            }
+            assert_eq!(
+                fib.lookup(IpAddr::V4(Ipv4Addr::new(100, 64, i, 42))),
+                Some(&[FibAction::DropNullRoute][..])
+            );
+            // Other leaves' /24, /30, /32 -> Forward(eth0, spine_ip); their local statics -> None
+            for j in 1..=LEAF_COUNT {
+                if j == i {
+                    continue;
+                }
+                assert_eq!(
+                    fib.lookup(IpAddr::V4(Ipv4Addr::new(172, 16, j, 50))),
+                    Some(std::slice::from_ref(&fwd_uplink))
+                );
+                assert_eq!(
+                    fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 100, j, 2))),
+                    Some(std::slice::from_ref(&fwd_uplink))
+                );
+                assert_eq!(
+                    fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 254, 0, j))),
+                    Some(std::slice::from_ref(&fwd_uplink))
+                );
+                assert_eq!(fib.lookup(IpAddr::V4(Ipv4Addr::new(192, 168, j, 21))), None);
+            }
+            // Unrouted IP -> None
+            assert_eq!(fib.lookup(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))), None);
+
+            // ipv4_entries_most_specific_first must have zero shadowed duplicates:
+            // 9*3 remote + 2 connected (/24, /30) + 10 static /28 + 1 Null0 /24 + 3 local /32 = 43
+            let entries = fib.ipv4_entries_most_specific_first();
+            assert_eq!(entries.len(), 43);
+            let unique_pfxs: BTreeSet<Ipv4Prefix> = entries.iter().map(|&(p, _)| p).collect();
+            assert_eq!(unique_pfxs.len(), entries.len());
+
+            // BDD partition must be pairwise disjoint and match lookup() for every sample IP.
+            let mut bdd_arena = BddArena::new();
+            let (partition, no_route) = fib
+                .compile_ipv4_bdd_partition(&mut bdd_arena)
+                .expect("BDD partition");
+            for a_idx in 0..partition.len() {
+                let overlap_no_route = bdd_arena
+                    .and(partition[a_idx].1, no_route)
+                    .expect("bdd and");
+                assert!(overlap_no_route.is_false());
+                for b_idx in (a_idx + 1)..partition.len() {
+                    let overlap = bdd_arena
+                        .and(partition[a_idx].1, partition[b_idx].1)
+                        .expect("bdd and");
+                    assert!(overlap.is_false());
+                }
+            }
+            let sample_ips = [
+                Ipv4Addr::new(172, 16, i, 1),
+                Ipv4Addr::new(172, 16, i, 50),
+                Ipv4Addr::new(10, 100, i, 1),
+                Ipv4Addr::new(10, 100, i, 2),
+                Ipv4Addr::new(10, 254, 0, i),
+                Ipv4Addr::new(192, 168, i, 21),
+                Ipv4Addr::new(100, 64, i, 42),
+                Ipv4Addr::new(172, 16, (i % LEAF_COUNT) + 1, 50),
+                Ipv4Addr::new(10, 254, 0, (i % LEAF_COUNT) + 1),
+                Ipv4Addr::new(203, 0, 113, 5),
+            ];
+            for ip in sample_ips {
+                let dst_bdd = HeaderSpace::encode_dst_ipv4_prefix(
+                    &mut bdd_arena,
+                    crate::header_space::Ipv4Prefix::new(ip, 32).expect("valid v4 /32"),
+                )
+                .expect("ip bdd");
+                let matched_actions: Vec<FibAction> = partition
+                    .iter()
+                    .filter(|&&(_, bdd)| !bdd_arena.and(bdd, dst_bdd).expect("and").is_false())
+                    .map(|(act, _)| act.clone())
+                    .collect();
+                let is_no_route = !bdd_arena.and(no_route, dst_bdd).expect("and").is_false();
+                match fib.lookup(IpAddr::V4(ip)) {
+                    Some(expected) => {
+                        assert!(!is_no_route, "unexpected no_route for {ip}");
+                        assert_eq!(matched_actions.as_slice(), expected);
+                    }
+                    None => {
+                        assert!(is_no_route, "expected no_route for {ip}");
+                        assert!(matched_actions.is_empty());
+                    }
+                }
+            }
+        }
     }
 }
