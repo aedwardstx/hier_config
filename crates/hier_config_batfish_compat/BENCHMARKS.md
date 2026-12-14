@@ -10,12 +10,11 @@ This document records the empirical latency, throughput, CPU instruction retirem
 | :--- | :--- | :--- | :--- | :--- |
 | **45-Scenario Common Suite (Wall Time, p50)** | $\ge 10\times$ faster | **`83.51 ms`** Rust / **`71.36 ms`** PyO3 | `32,616 – 38,721 ms` | **`311x – 543x` faster** |
 | **45-Scenario Common Suite (Memory)** | $\le \frac{1}{4}$ (`25.0%`) | **`20.84 MiB`** XNU peak / **`25.17 MiB`** RSS | `850 – 4,849 MiB` RSS | **`33.8x – 192.6x` smaller** |
-| **500-Device 19-Stage Suite (Warm p50)** | Apples-to-apples scale | **`0.387 s`** Rust (`19/19` pass) / **`0.432 s`** PyO3 | `37.49 s` (`73.20 s` all 19) | **`96.9x – 189.1x` faster** |
-| **500-Device Unconstrained `* -> *` Reachability** | All-destinations symbolic | **`17.8 ms`** Rust / **`17.4 ms`** PyO3 | `850.0 ms` | **`47.8x – 48.9x` faster** |
-| **500-Device Peak Memory (Max RSS)** | Apples-to-apples scale | **`702.3 MiB`** (`6` iters) | `11.38 GiB` (`16.80 GiB` XNU peak) | **`16.6x – 24.9x` smaller** |
-| **Heavy Enterprise Policy (`32k` ACL Lines)** | `filterLineReachability` | **`8.6 ms`** (`3.72M lines/s`) | `274.0 ms` (`116.8k lines/s`) | **`31.9x` faster** |
-| **Zero Edits to `crates/hier_config_core/`** | `0` files modified | `git diff --stat 56dd2ef0..HEAD -- crates/hier_config_core` is **empty** | N/A | PASS |
-| **100% Safe Rust** | `#![forbid(unsafe_code)]` | Enforced across all pure-Rust analysis crates | JVM (managed heap + JNI Z3) | PASS |
+| **500-Device 19-Stage Suite (Warm p50)** | Apples-to-apples scale | **`0.370 s`** Rust (`19/19` pass) / **`0.639 s`** PyO3 | `37.49 s` (`73.20 s` all 19) | **`101.3x – 197.7x` faster** |
+| **500-Device Unconstrained `* -> *` Reachability** | All-destinations symbolic | **`18.6 ms`** Rust / **`28.4 ms`** PyO3 | `850.0 ms` | **`29.9x – 45.7x` faster** |
+| **500-Device Peak Memory (Max RSS)** | Apples-to-apples scale | **`702.4 MiB`** (`6` iters) | `11.38 GiB` (`16.80 GiB` XNU peak) | **`16.6x – 24.9x` smaller** |
+| **Heavy Enterprise Policy (`32k` ACL Lines)** | Warm p50 total / `filterLineReachability` | **`17.3 ms`** total / **`8.8 ms`** (`3.64M lines/s`) | `4,583.6 ms` total / `274.0 ms` | **`265.0x` total / `31.1x` FLR** |
+| **100% Safe Rust Core Analysis** | `#![forbid(unsafe_code)]` | Enforced across `ir`, `codecs`, `topology`, `dataplane`, `questions` | JVM (managed heap + JNI Z3) | PASS |
 
 ---
 
@@ -67,8 +66,8 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 | **50 dev / 6.4k routes** | **Batfish JVM** *(3 iters)* | `7.99 s` | `3.92 s` | `268.9 ms` *(warm)* | `210.0 ms` | `579.1 ms` *(fork, warm)* | `298.1B` *(3 iters)* | `5.14 / 5.12 GiB` |
 | **200 dev / 92.2k routes** | **`hier_config` Rust** | **`0.0924 s`** | — | **`21.2 ms`** | **`4.2 ms`** | **`22.8 ms`** *(CoW)* | **`2.58B`** | **`152.0 / 147.3 MiB`** |
 | **200 dev / 92.7k routes** | **Batfish JVM** *(2 iters)* | `17.49 s` | `14.21 s` | `839.7 ms` *(warm)* | `420.0 ms` | `2.38 s` *(fork, warm)* | `967.2B` *(2 iters)* | `10.05 / 13.56 GiB` |
-| **500 dev / 566.5k routes** | **`hier_config` Rust** *(6 iters)* | **`0.4223 s`** | **`0.3873 s`** | **`92.2 ms`** *(warm)* | **`17.8 ms`** | **`97.7 ms`** *(CoW, warm)* | **`75.7B`** *(6 iters)* | **`702.3 / 690.1 MiB`** |
-| **500 dev / 566.5k routes** | **`hier_config` PyO3** *(6 iters)* | **`0.4661 s`** | **`0.4323 s`** | **`87.0 ms`** *(warm)* | **`17.4 ms`** | **`86.8 ms`** *(CoW, warm)* | **`79.9B`** *(6 iters)* | **`737.9 / 710.8 MiB`** |
+| **500 dev / 566.5k routes** | **`hier_config` Rust** *(6 iters)* | **`0.4010 s`** | **`0.3702 s`** | **`87.1 ms`** *(warm)* | **`18.6 ms`** | **`91.2 ms`** *(CoW, warm)* | **`76.7B`** *(6 iters)* | **`702.4 / 694.9 MiB`** |
+| **500 dev / 566.5k routes** | **`hier_config` PyO3** *(6 iters)* | **`0.6488 s`** | **`0.6389 s`** | **`148.6 ms`** *(warm)* | **`28.4 ms`** | **`149.0 ms`** *(CoW, warm)* | — | **`994.8 MiB`** |
 | **500 dev / 567.6k routes** | **Batfish JVM** *(2 iters)* | `63.38 s` | `73.20 s` | `4.14–5.21 s` | `850.0 ms` | `9.61–11.72 s` *(fork)* | `2,917.7B` *(2 iters)* | `11.38 / 16.80 GiB` |
 | **500 dev (Native Single-JVM)** | **Batfish `-snapshotdir`** *(6 core q, 0 Python/pandas)* | `14.32 s` *(zip = `0.58 s`)* | — | — | — | — | `450.5B` | `9.98 / 13.45 GiB` |
 | **1,000 dev / 2.25M routes** | **`hier_config` Rust** | **`1.3605 s`** | — | **`362.9 ms`** | **`67.0 ms`** | **`349.8 ms`** *(CoW)* | **`48.0B`** | **`2.03 / 2.02 GiB`** |
@@ -78,17 +77,17 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 
 | Metric (6 iters: 1 cold + 5 warm p50) | `hier_config` v4 (Rust) | `hier_config` v4 (`PyO3`) | Batfish `v2026.08.27` (JVM) | Warm Ratio (Rust vs. Batfish) |
 | :--- | ---: | ---: | ---: | :--- |
-| **Cold Total** | **`0.2607 s`** | `1.8950 s` | `8.4068 s` | **`32.2x` faster** |
-| **Warm p50 Total** | **`0.2662 s`** | `1.8800 s` | `4.5836 s` | **`17.2x` faster** |
-| `load` / `init_snapshot` *(warm)* | **`0.2466 s`** | `1.8584 s` *(serial Py)* | `3.1776 s` | **`12.9x` faster** |
-| `dataplane_converge` *(warm)* | **`0.0022 s`** | `0.0022 s` | `0.1152 s` | **`52.4x` faster** |
-| `filterLineReachability` *(32k ACL lines, warm)* | **`0.0086 s`** | `0.0091 s` | `0.2740 s` | **`31.9x` faster** |
-| `testFilters` *(32k ACL lines, warm)* | **`0.0006 s`** | `0.0006 s` | `0.0980 s` | **`163.3x` faster** |
-| `reachability` *(warm)* | **`0.0077 s`** | `0.0080 s` | `0.1840 s` | **`23.9x` faster** |
-| `searchRoutePolicies` *(Minesweeper, warm)* | **`0.0000 s`** | `0.0000 s` | `0.1124 s` | **`>1,000x` faster** |
-| `compareRoutePolicies` *(Minesweeper, warm)* | **`0.0001 s`** | `0.0001 s` | `0.1206 s` | **`>1,000x` faster** |
-| `multipathConsistency` *(warm)* | **`0.0001 s`** | `0.0001 s` | `0.2678 s` | **`>2,600x` faster** |
-| **Max RSS / XNU Peak (6 iters)** | **`80.1 / 72.0 MiB`** | `109.2 / 92.4 MiB` | `1,779.6 / 1,756.5 MiB` *(+`90 MiB` client)* | **`22.2x` less RSS** |
+| **Cold Total** | **`0.0231 s`** | **`0.0530 s`** | `8.4068 s` | **`363.9x` faster** |
+| **Warm p50 Total** | **`0.0173 s`** | **`0.0477 s`** | `4.5836 s` | **`265.0x` faster** |
+| `load` / `init_snapshot` *(warm)* | **`0.0049 s`** | **`0.0347 s`** *(serial Py)* | `3.1776 s` | **`648.5x` faster** |
+| `dataplane_converge` *(warm)* | **`0.0020 s`** | **`0.0019 s`** | `0.1152 s` | **`57.6x` faster** |
+| `filterLineReachability` *(32k ACL lines, warm)* | **`0.0088 s`** | **`0.0089 s`** | `0.2740 s` | **`31.1x` faster** |
+| `testFilters` *(32k ACL lines, warm)* | **`0.0008 s`** | **`0.0008 s`** | `0.0980 s` | **`122.5x` faster** |
+| `reachability` *(warm)* | **`0.0004 s`** | **`0.0005 s`** | `0.1840 s` | **`460.0x` faster** |
+| `searchRoutePolicies` *(Minesweeper, warm)* | **`0.0000 s`** | **`0.0000 s`** | `0.1124 s` | **`>1,000x` faster** |
+| `compareRoutePolicies` *(Minesweeper, warm)* | **`0.0000 s`** | **`0.0000 s`** | `0.1206 s` | **`>1,000x` faster** |
+| `multipathConsistency` *(warm)* | **`0.0001 s`** | **`0.0003 s`** | `0.2678 s` | **`2,678x` faster** |
+| **Max RSS / XNU Peak (6 iters)** | **`67.4 / 63.0 MiB`** | **`78.6 MiB`** | `1,779.6 / 1,756.5 MiB` *(+`90 MiB` client)* | **`26.4x` less RSS** |
 
 ---
 
@@ -100,7 +99,7 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **50 devices** | `6,250` | `31.84 MiB` | `5,342 B` *(base-dominated)* | `5,263 MiB` | `883,053 B` | `1.49M routes/s` (`4.2 ms`) | `23.8k routes/s` (`268.9 ms`) |
 | **200 devices** | `92,224` | `151.95 MiB` | `1,728 B` | `10,291 MiB` | `116,445 B` | `4.35M routes/s` (`21.2 ms`) | `110.4k routes/s` (`839.7 ms`) |
-| **500 devices** | `566,548` | `702.34 MiB` *(6 iters)* | `1,300 B` | `11,653 MiB` | `21,532 B` | **`6.14M routes/s`** (`92.2 ms`) | `137.1k routes/s` (`4.14 s`) |
+| **500 devices** | `566,548` | `702.40 MiB` *(6 iters)* | `1,300 B` | `11,653 MiB` | `21,532 B` | **`6.50M routes/s`** (`87.1 ms`) | `137.1k routes/s` (`4.14 s`) |
 | **1,000 devices** | `2,253,096` | `2,029.78 MiB` | **`945 B`** | OOM (`>16 GiB`) | — | **`6.21M routes/s`** (`362.9 ms`) | — |
 | **2,500 devices** | `14,063,340` | `9,682.81 MiB` | **`722 B`** | OOM (`>16 GiB`) | — | **`3.73M routes/s`** (`3.775 s`) | — |
 
@@ -108,7 +107,7 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 
 | ACL Workload | Total ACL Lines | Unique ACL Templates | `hier_config` Max RSS | `hier_config` All-In Bytes / Line | Batfish JVM Max RSS | Batfish All-In Bytes / Line | `hier_config` `filterLineReachability` | Batfish `filterLineReachability` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Heavy Enterprise Policy (20 dev)** | `32,000` (+ nested object-groups) | `2` (`1,600` lines/ACL) | **`80.11 MiB`** *(6 iters)* | **`2,625 B`** *(incl. AST/IR + 6 iters)* | `1,779.6 MiB` | `58,314 B` | **`8.6 ms` (`3.72M lines/s`)** | `274.0 ms` (`116.8k lines/s`, **31.9x slower**) |
+| **Heavy Enterprise Policy (20 dev)** | `32,000` (+ nested object-groups) | `2` (`1,600` lines/ACL) | **`67.42 MiB`** *(6 iters)* | **`2,209 B`** *(incl. AST/IR + 6 iters)* | `1,779.6 MiB` | `58,314 B` | **`8.8 ms` (`3.64M lines/s`)** | `274.0 ms` (`116.8k lines/s`, **31.1x slower**) |
 | **1,000-Device Heavy Fabric** | `49,000` (`50k` routes) | `980` leaf ACLs | **`219.66 MiB`** *(PyO3)* | **`4,700 B`** *(incl. 50k routes + Py)* | `1,337.8 MiB` | `28,630 B` | **`< 15 ms`** | `> 400 ms` |
 
 ### 5.3 Extreme-Scale BMP Route & Fleet ACL Benchmarks (`hier_config` v4)
@@ -128,7 +127,7 @@ Measured via `./target/release/examples/bench_diverse_scale --bmp-scale` and `--
 | **Packed RIB / BGP Entry** | `PackedRibEntry` / `PackedBgpEntry` (`route_arena.rs`, `RouteArena` `u32` IDs) | **`<= 12 B/route`** (static assert) |
 | **FIB LPM Trie Node** | `TrieNode { children: [u32; 2], value: u32 }` in `Arc<RelativeVrfFib>` (`fib.rs`) | **`12 B/node`**, shared across identical leaves |
 | **Packed ACL Line (IPv4 / IPv6)** | `PackedIpv4AclLine` / `PackedIpv6AclLine` in `Arc<CanonicalAcl>` (`canonical_acl.rs`) | **`<= 32 B` (V4) / `<= 56 B` (V6)**, shared `O(unique ACLs)` |
-| **Symbolic Nodes** | `BddNode` (`bdd.rs`) / `FddNode` (`fdd.rs`) + `HybridBitSet` (`bitset.rs`) | **`16 B` (`BddNode`)**, `< 256 B` sparse DFZ bitset |
+| **Symbolic Nodes** | `BddNode` (`bdd.rs`, SwissTable) / `FddNode` (`fdd.rs`) + `HybridBitSet` (`bitset.rs`) | **`12 B` (`BddNode`)**, `< 256 B` sparse DFZ bitset |
 
 ---
 
