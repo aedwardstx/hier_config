@@ -27,7 +27,7 @@ use crate::eigrp_rip::{
     compute_eigrp_adjacencies, compute_rip_peerings, step_eigrp_tables_dirty,
     step_rip_tables_dirty,
 };
-use crate::evpn::{EvpnTables, append_evpn_type5_rib_routes, step_evpn_tables_dirty};
+use crate::evpn::{CompactEvpnTables, append_evpn_type5_rib_routes, step_evpn_tables_dirty};
 use crate::ipv6_routing::{
     BgpV6Tables, Ospfv3Tables, append_bgp_v6_rib_routes, append_ospfv3_rib_routes,
     compute_ospfv3_adjacencies, has_bgp_v6, has_ospfv3, step_bgp_v6_tables_dirty,
@@ -115,7 +115,7 @@ pub(crate) struct ControlPlaneOutput {
     pub backup_bgp_routes: BTreeMap<String, BTreeMap<String, BTreeMap<IpPrefix, Vec<BgpRoute>>>>,
     pub isis_adjacencies: Vec<IsisAdjacency>,
     pub eigrp_adjacencies: Vec<EigrpAdjacency>,
-    pub evpn_ribs: EvpnTables,
+    pub evpn_ribs: CompactEvpnTables,
     pub vrf_leaks: BTreeMap<String, Vec<CrossVrfRouteProvenance>>,
     pub report: DataplaneReport,
 }
@@ -327,7 +327,7 @@ struct IterationTables<'a> {
     ospf_state: Option<&'a OspfState>,
     isis_tables: &'a IsisTables,
     bgp_mp_tables: &'a BgpMultiTable,
-    evpn_tables: &'a EvpnTables,
+    evpn_tables: &'a CompactEvpnTables,
     eigrp_tables: &'a EigrpTables,
     rip_tables: &'a RipTables,
     ospfv3_tables: &'a Ospfv3Tables,
@@ -360,7 +360,7 @@ fn collect_candidate_devices<'a>(
         let s = name.as_str();
         if flags.leaking_devices.contains(s)
             || flags.tracked_route_devices.contains(s)
-            || (flags.has_evpn() && tables.evpn_tables.contains_key(s))
+            || (flags.has_evpn() && tables.evpn_tables.contains_device(s))
         {
             candidate_names.insert(s);
         }
@@ -592,7 +592,7 @@ struct MutableProtocolTables {
     ospfv3_tables: Ospfv3Tables,
     bgp_v6_tables: BgpV6Tables,
     bgp_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>>,
-    evpn_tables: EvpnTables,
+    evpn_tables: CompactEvpnTables,
     bgp_multipath_tables: BgpMultiTable,
     bgp_all_tables: BgpMultiTable,
 }
@@ -730,7 +730,7 @@ pub(crate) fn converge_control_plane_with_tracks(
             backup_bgp_routes: BTreeMap::new(),
             isis_adjacencies: Vec::new(),
             eigrp_adjacencies: Vec::new(),
-            evpn_ribs: BTreeMap::new(),
+            evpn_ribs: CompactEvpnTables::default(),
             vrf_leaks: BTreeMap::new(),
             report: DataplaneReport {
                 converged: true,
@@ -775,7 +775,7 @@ pub(crate) fn converge_control_plane_with_tracks(
         ospfv3_tables: BTreeMap::new(),
         bgp_v6_tables: BTreeMap::new(),
         bgp_tables: BTreeMap::new(),
-        evpn_tables: BTreeMap::new(),
+        evpn_tables: CompactEvpnTables::default(),
         bgp_multipath_tables: BTreeMap::new(),
         bgp_all_tables: BTreeMap::new(),
     };

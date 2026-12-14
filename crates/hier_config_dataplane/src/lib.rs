@@ -73,7 +73,7 @@ pub use eigrp_rip::{
     EigrpAdjacency, EigrpRouteEntry, EigrpTables, RIP_INFINITY, RIP_MAX_HOPS, RipRouteEntry,
     RipTables, compute_eigrp_adjacencies, eigrp_composite_metric,
 };
-pub use evpn::{EvpnRib, EvpnTables};
+pub use evpn::{CompactEvpnRib, CompactEvpnTables, EvpnRib, EvpnTables};
 pub use fdd::{CompiledFddAcl, FddArena, FddField, FddId, IntervalEdge};
 pub use fib::{
     FibAction, FibDeviceBinding, RelativeFibAction, RelativeVrfFib, SharedFibCache, SharedFibTrie,
@@ -185,7 +185,9 @@ struct DataplaneInner {
     unpacked_backup_bgp: LazyBgpMultiMap,
     isis_adjacencies: Vec<IsisAdjacency>,
     eigrp_adjacencies: Vec<EigrpAdjacency>,
-    evpn_ribs: EvpnTables,
+    compact_evpn: CompactEvpnTables,
+    unpacked_evpn: OnceLock<EvpnTables>,
+    unpacked_evpn_devices: BTreeMap<String, OnceLock<EvpnRib>>,
     vrf_leaks: BTreeMap<String, Vec<hier_config_ir::CrossVrfRouteProvenance>>,
     fibs: OnceLock<BTreeMap<String, BTreeMap<String, VrfFib>>>,
     lazy_fib_slots: BTreeMap<String, BTreeMap<String, OnceLock<VrfFib>>>,
@@ -333,6 +335,13 @@ impl Dataplane {
             cp.backup_bgp_routes,
         );
 
+        let unpacked_evpn_devices: BTreeMap<String, OnceLock<EvpnRib>> = cp
+            .evpn_ribs
+            .devices
+            .keys()
+            .map(|dev| (dev.clone(), OnceLock::new()))
+            .collect();
+
         Self {
             inner: Arc::new(DataplaneInner {
                 snapshot,
@@ -350,7 +359,9 @@ impl Dataplane {
                 unpacked_backup_bgp: packed.unpacked_backup_bgp,
                 isis_adjacencies: cp.isis_adjacencies,
                 eigrp_adjacencies: cp.eigrp_adjacencies,
-                evpn_ribs: cp.evpn_ribs,
+                compact_evpn: cp.evpn_ribs,
+                unpacked_evpn: OnceLock::new(),
+                unpacked_evpn_devices,
                 vrf_leaks: cp.vrf_leaks,
                 fibs,
                 lazy_fib_slots,
@@ -489,14 +500,31 @@ impl Dataplane {
         &self.inner.eigrp_adjacencies
     }
 
-    /// Returns all per-device converged EVPN RIBs.
-    pub fn evpn_ribs(&self) -> &EvpnTables {
-        &self.inner.evpn_ribs
+    /// Returns the compact deduplicated [`CompactEvpnTables`] backing EVPN RIB queries.
+    #[must_use]
+    pub fn compact_evpn_tables(&self) -> &CompactEvpnTables {
+        &self.inner.compact_evpn
     }
 
-    /// Returns the converged [`EvpnRib`] for `node`, if present.
+    /// Returns all per-device converged EVPN RIBs (materializing from compact tables on demand).
+    pub fn evpn_ribs(&self) -> &EvpnTables {
+        self.inner
+            .unpacked_evpn
+            .get_or_init(|| self.inner.compact_evpn.unpack_all())
+    }
+
+    /// Returns the converged [`EvpnRib`] for `node`, if present (materializing on demand).
     pub fn evpn_rib(&self, node: &str) -> Option<&EvpnRib> {
-        self.inner.evpn_ribs.get(node)
+        if let Some(all) = self.inner.unpacked_evpn.get() {
+            return all.get(node);
+        }
+        let slot = self.inner.unpacked_evpn_devices.get(node)?;
+        Some(slot.get_or_init(|| {
+            self.inner
+                .compact_evpn
+                .unpack_device(node)
+                .unwrap_or_default()
+        }))
     }
 
     /// Returns all cross-VRF leaked route provenance records per device.

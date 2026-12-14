@@ -2,13 +2,15 @@
 //! convergence and symmetric IRB L3 VNI route installation into tenant VRF RIBs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::Hash;
 use std::net::IpAddr;
 
 use hier_config_ir::{
-    DEFAULT_VRF, EvpnType2Route, EvpnType3Route, EvpnType5Route, NeutralConfig, VxlanVniConfig,
+    DEFAULT_VRF, EvpnType2Route, EvpnType3Route, EvpnType5Route, IpPrefix, NeutralConfig,
+    VxlanVniConfig,
 };
 use hier_config_topology::{NetworkSnapshot, resolve_vtep_ip};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::rib::{
@@ -51,22 +53,134 @@ impl EvpnRib {
 /// Converged EVPN RIBs keyed by device name.
 pub type EvpnTables = BTreeMap<String, EvpnRib>;
 
-#[derive(Default)]
-struct OriginatedEvpnRoutes {
-    type2: Vec<EvpnType2Route>,
-    type3: Vec<EvpnType3Route>,
-    type5: Vec<EvpnType5Route>,
+/// Compact per-device EVPN RIB referencing deduplicated route pools by `u32` index.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactEvpnRib {
+    /// Sorted, deduplicated indices into [`CompactEvpnTables::pool_type2`].
+    pub type2_ids: Vec<u32>,
+    /// Sorted, deduplicated indices into [`CompactEvpnTables::pool_type3`].
+    pub type3_ids: Vec<u32>,
+    /// Sorted, deduplicated `(pool_type5_index, dst_vrf)` entries.
+    pub type5_entries: Vec<(u32, String)>,
 }
 
-/// Computes the next-iteration EVPN Type-2, Type-3, and Type-5 RIBs across all
+impl CompactEvpnRib {
+    /// Returns `true` if this compact EVPN RIB contains no Type-2, Type-3, or Type-5 entries.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.type2_ids.is_empty() && self.type3_ids.is_empty() && self.type5_entries.is_empty()
+    }
+}
+
+/// Deduplicated pool-backed EVPN tables storing each unique originated EVPN route once
+/// and referencing it by `u32` index from each importing device's [`CompactEvpnRib`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactEvpnTables {
+    /// Deduplicated pool of originated EVPN Type-2 routes.
+    pub pool_type2: Vec<EvpnType2Route>,
+    /// Deduplicated pool of originated EVPN Type-3 routes.
+    pub pool_type3: Vec<EvpnType3Route>,
+    /// Deduplicated pool of originated EVPN Type-5 routes.
+    pub pool_type5: Vec<EvpnType5Route>,
+    /// Per-device compact EVPN RIBs keyed by device name.
+    pub devices: BTreeMap<String, CompactEvpnRib>,
+}
+
+impl CompactEvpnTables {
+    /// Returns `true` if no device has any converged EVPN routes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.devices.is_empty()
+    }
+
+    /// Returns `true` if `node` has a non-empty EVPN RIB in these tables.
+    #[must_use]
+    pub fn contains_device(&self, node: &str) -> bool {
+        self.devices.contains_key(node)
+    }
+
+    /// Materializes the full [`EvpnRib`] for `node`, if present.
+    #[must_use]
+    pub fn unpack_device(&self, node: &str) -> Option<EvpnRib> {
+        let compact = self.devices.get(node)?;
+        Some(self.unpack_compact_rib(compact))
+    }
+
+    /// Materializes all per-device [`EvpnRib`]s into an [`EvpnTables`] map.
+    #[must_use]
+    pub fn unpack_all(&self) -> EvpnTables {
+        self.devices
+            .iter()
+            .map(|(node, compact)| (node.clone(), self.unpack_compact_rib(compact)))
+            .collect()
+    }
+
+    fn unpack_compact_rib(&self, compact: &CompactEvpnRib) -> EvpnRib {
+        let type2_routes = compact
+            .type2_ids
+            .iter()
+            .filter_map(|&id| self.pool_type2.get(id as usize).cloned())
+            .collect();
+        let type3_routes = compact
+            .type3_ids
+            .iter()
+            .filter_map(|&id| self.pool_type3.get(id as usize).cloned())
+            .collect();
+        let type5_routes = compact
+            .type5_entries
+            .iter()
+            .filter_map(|(id, dst_vrf)| {
+                let mut route = self.pool_type5.get(*id as usize)?.clone();
+                route.vrf.clone_from(dst_vrf);
+                Some(route)
+            })
+            .collect();
+        EvpnRib {
+            type2_routes,
+            type3_routes,
+            type5_routes,
+        }
+    }
+}
+
+#[derive(Default)]
+struct OriginatedEvpnPools {
+    pool_type2: Vec<EvpnType2Route>,
+    seen_type2: FxHashMap<EvpnType2Route, u32>,
+    by_vni_type2: FxHashMap<u32, Vec<u32>>,
+    pool_type3: Vec<EvpnType3Route>,
+    seen_type3: FxHashMap<EvpnType3Route, u32>,
+    by_vni_type3: FxHashMap<u32, Vec<u32>>,
+    pool_type5: Vec<EvpnType5Route>,
+    seen_type5: FxHashMap<EvpnType5Route, u32>,
+    by_vni_type5: FxHashMap<u32, Vec<u32>>,
+}
+
+fn intern_route<T: Eq + Hash + Clone>(
+    route: T,
+    vni: u32,
+    pool: &mut Vec<T>,
+    seen: &mut FxHashMap<T, u32>,
+    by_vni: &mut FxHashMap<u32, Vec<u32>>,
+) {
+    if seen.contains_key(&route) {
+        return;
+    }
+    let id = u32::try_from(pool.len()).expect("EVPN route pool exceeds u32::MAX");
+    seen.insert(route.clone(), id);
+    pool.push(route);
+    by_vni.entry(vni).or_default().push(id);
+}
+
+/// Computes the next-iteration compact EVPN Type-2, Type-3, and Type-5 RIBs across all
 /// VXLAN-enabled devices in `snapshot`.
 #[must_use]
 pub(crate) fn compute_next_evpn_tables(
     snapshot: &NetworkSnapshot,
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
-) -> EvpnTables {
+) -> CompactEvpnTables {
     let originated = originate_evpn_routes(snapshot, ribs);
-    import_evpn_routes(snapshot, &originated)
+    import_evpn_routes(snapshot, originated)
 }
 
 /// Incrementally advances `evpn_tables` in place, skipping full recomputation on
@@ -77,7 +191,7 @@ pub(crate) fn step_evpn_tables_dirty(
     snapshot: &NetworkSnapshot,
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
     prev_dirty_rib_vrfs: &FxHashSet<(String, String)>,
-    evpn_tables: &mut EvpnTables,
+    evpn_tables: &mut CompactEvpnTables,
 ) -> FxHashSet<String> {
     if iter > 1 {
         let any_l3_vni_dirty = prev_dirty_rib_vrfs.iter().any(|(dev_name, vrf)| {
@@ -94,14 +208,29 @@ pub(crate) fn step_evpn_tables_dirty(
     }
 
     let next = compute_next_evpn_tables(snapshot, ribs);
+    let same_t2_pool = evpn_tables.pool_type2 == next.pool_type2;
+    let same_t3_pool = evpn_tables.pool_type3 == next.pool_type3;
+    let same_t5_pool = evpn_tables.pool_type5 == next.pool_type5;
+
     let mut changed = FxHashSet::default();
-    for (dev, rib) in &next {
-        if evpn_tables.get(dev) != Some(rib) {
+    for (dev, next_rib) in &next.devices {
+        let unchanged = evpn_tables.devices.get(dev).is_some_and(|old_rib| {
+            compact_ribs_semantically_equal(
+                evpn_tables,
+                old_rib,
+                &next,
+                next_rib,
+                same_t2_pool,
+                same_t3_pool,
+                same_t5_pool,
+            )
+        });
+        if !unchanged {
             changed.insert(dev.clone());
         }
     }
-    for dev in evpn_tables.keys() {
-        if !next.contains_key(dev) {
+    for dev in evpn_tables.devices.keys() {
+        if !next.devices.contains_key(dev) {
             changed.insert(dev.clone());
         }
     }
@@ -109,11 +238,124 @@ pub(crate) fn step_evpn_tables_dirty(
     changed
 }
 
+fn compact_ribs_semantically_equal(
+    old_tables: &CompactEvpnTables,
+    old_rib: &CompactEvpnRib,
+    new_tables: &CompactEvpnTables,
+    new_rib: &CompactEvpnRib,
+    same_t2_pool: bool,
+    same_t3_pool: bool,
+    same_t5_pool: bool,
+) -> bool {
+    if !pool_id_sets_equal(
+        &old_tables.pool_type2,
+        &old_rib.type2_ids,
+        &new_tables.pool_type2,
+        &new_rib.type2_ids,
+        same_t2_pool,
+    ) {
+        return false;
+    }
+    if !pool_id_sets_equal(
+        &old_tables.pool_type3,
+        &old_rib.type3_ids,
+        &new_tables.pool_type3,
+        &new_rib.type3_ids,
+        same_t3_pool,
+    ) {
+        return false;
+    }
+    type5_entry_sets_equal(
+        &old_tables.pool_type5,
+        &old_rib.type5_entries,
+        &new_tables.pool_type5,
+        &new_rib.type5_entries,
+        same_t5_pool,
+    )
+}
+
+fn pool_id_sets_equal<T: Eq + Hash>(
+    old_pool: &[T],
+    old_ids: &[u32],
+    new_pool: &[T],
+    new_ids: &[u32],
+    same_pool: bool,
+) -> bool {
+    if old_ids.len() != new_ids.len() {
+        return false;
+    }
+    if same_pool {
+        return old_ids == new_ids;
+    }
+    let old_set: FxHashSet<&T> = old_ids
+        .iter()
+        .filter_map(|&id| old_pool.get(id as usize))
+        .collect();
+    let new_set: FxHashSet<&T> = new_ids
+        .iter()
+        .filter_map(|&id| new_pool.get(id as usize))
+        .collect();
+    old_set == new_set
+}
+
+type Type5RouteKey<'a> = (
+    u32,
+    &'a str,
+    IpPrefix,
+    IpAddr,
+    &'a str,
+    &'a BTreeSet<String>,
+    &'a str,
+    u32,
+);
+
+const fn type5_route_key<'a>(r5: &'a EvpnType5Route, dst_vrf: &'a str) -> Type5RouteKey<'a> {
+    (
+        r5.vni,
+        dst_vrf,
+        r5.prefix,
+        r5.vtep_ip,
+        r5.route_distinguisher.as_str(),
+        &r5.route_targets,
+        r5.origin_node.as_str(),
+        r5.metric,
+    )
+}
+
+fn type5_entry_sets_equal(
+    old_pool: &[EvpnType5Route],
+    old_entries: &[(u32, String)],
+    new_pool: &[EvpnType5Route],
+    new_entries: &[(u32, String)],
+    same_pool: bool,
+) -> bool {
+    if same_pool {
+        return old_entries == new_entries;
+    }
+    let old_set: FxHashSet<Type5RouteKey<'_>> = old_entries
+        .iter()
+        .filter_map(|(id, dst_vrf)| {
+            old_pool
+                .get(*id as usize)
+                .map(|r5| type5_route_key(r5, dst_vrf.as_str()))
+        })
+        .collect();
+    let new_set: FxHashSet<Type5RouteKey<'_>> = new_entries
+        .iter()
+        .filter_map(|(id, dst_vrf)| {
+            new_pool
+                .get(*id as usize)
+                .map(|r5| type5_route_key(r5, dst_vrf.as_str()))
+        })
+        .collect();
+    old_set == new_set
+}
+
 fn originate_evpn_routes(
     snapshot: &NetworkSnapshot,
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
-) -> OriginatedEvpnRoutes {
-    let mut out = OriginatedEvpnRoutes::default();
+) -> OriginatedEvpnPools {
+    let mut out = OriginatedEvpnPools::default();
     for (device_name, device) in snapshot.devices() {
         let model = &device.model;
         for (&vni, cfg) in &model.vxlan_vnis {
@@ -144,7 +386,7 @@ fn originate_evpn_routes(
                     &rd,
                     &export_rts,
                     vrf_rib,
-                    &mut out.type5,
+                    &mut out,
                 );
             }
         }
@@ -159,15 +401,21 @@ fn originate_l2_vni_routes(
     vtep_ip: IpAddr,
     rd: &str,
     export_rts: &BTreeSet<String>,
-    out: &mut OriginatedEvpnRoutes,
+    out: &mut OriginatedEvpnPools,
 ) {
-    out.type3.push(EvpnType3Route {
+    intern_route(
+        EvpnType3Route {
+            vni,
+            vtep_ip,
+            route_distinguisher: rd.to_string(),
+            route_targets: export_rts.clone(),
+            origin_node: device_name.to_string(),
+        },
         vni,
-        vtep_ip,
-        route_distinguisher: rd.to_string(),
-        route_targets: export_rts.clone(),
-        origin_node: device_name.to_string(),
-    });
+        &mut out.pool_type3,
+        &mut out.seen_type3,
+        &mut out.by_vni_type3,
+    );
 
     for local_t2 in &model.local_evpn_type2_routes {
         if local_t2.vni != vni {
@@ -183,7 +431,13 @@ fn originate_l2_vni_routes(
         if route.origin_node.is_empty() {
             route.origin_node = device_name.to_string();
         }
-        out.type2.push(route);
+        intern_route(
+            route,
+            vni,
+            &mut out.pool_type2,
+            &mut out.seen_type2,
+            &mut out.by_vni_type2,
+        );
     }
 }
 
@@ -196,7 +450,7 @@ fn originate_l3_vni_routes(
     rd: &str,
     export_rts: &BTreeSet<String>,
     vrf_rib: &VrfRib,
-    out_type5: &mut Vec<EvpnType5Route>,
+    out: &mut OriginatedEvpnPools,
 ) {
     for rib_route in vrf_rib.all_routes() {
         if rib_route.protocol == RouteProtocol::EvpnType5
@@ -204,65 +458,98 @@ fn originate_l3_vni_routes(
         {
             continue;
         }
-        out_type5.push(EvpnType5Route {
+        intern_route(
+            EvpnType5Route {
+                vni,
+                vrf: vrf_name.to_string(),
+                prefix: rib_route.prefix,
+                vtep_ip,
+                route_distinguisher: rd.to_string(),
+                route_targets: export_rts.clone(),
+                origin_node: device_name.to_string(),
+                metric: rib_route.metric,
+            },
             vni,
-            vrf: vrf_name.to_string(),
-            prefix: rib_route.prefix,
-            vtep_ip,
-            route_distinguisher: rd.to_string(),
-            route_targets: export_rts.clone(),
-            origin_node: device_name.to_string(),
-            metric: rib_route.metric,
-        });
+            &mut out.pool_type5,
+            &mut out.seen_type5,
+            &mut out.by_vni_type5,
+        );
     }
 }
 
-fn import_evpn_routes(snapshot: &NetworkSnapshot, originated: &OriginatedEvpnRoutes) -> EvpnTables {
-    let mut tables: EvpnTables = BTreeMap::new();
+fn import_evpn_routes(
+    snapshot: &NetworkSnapshot,
+    originated: OriginatedEvpnPools,
+) -> CompactEvpnTables {
+    let mut devices: BTreeMap<String, CompactEvpnRib> = BTreeMap::new();
     for (device_name, device) in snapshot.devices() {
         let model = &device.model;
         if model.vxlan_vnis.is_empty() {
             continue;
         }
-        let mut evpn_rib = EvpnRib::default();
+        let mut evpn_rib = CompactEvpnRib::default();
         for (&vni, cfg) in &model.vxlan_vnis {
             if resolve_vtep_ip(model, cfg).is_none() {
                 continue;
             }
             let import_rts = effective_import_rts(model, cfg);
-            import_vni_routes(vni, cfg, &import_rts, originated, &mut evpn_rib);
+            import_vni_routes(vni, cfg, &import_rts, &originated, &mut evpn_rib);
         }
         if !evpn_rib.is_empty() {
-            tables.insert(device_name.clone(), evpn_rib);
+            evpn_rib.type2_ids.sort_unstable();
+            evpn_rib.type2_ids.dedup();
+            evpn_rib.type3_ids.sort_unstable();
+            evpn_rib.type3_ids.dedup();
+            evpn_rib.type5_entries.sort_unstable();
+            evpn_rib.type5_entries.dedup();
+            devices.insert(device_name.clone(), evpn_rib);
         }
     }
-    tables
+    CompactEvpnTables {
+        pool_type2: originated.pool_type2,
+        pool_type3: originated.pool_type3,
+        pool_type5: originated.pool_type5,
+        devices,
+    }
 }
 
 fn import_vni_routes(
     vni: u32,
     cfg: &VxlanVniConfig,
     import_rts: &BTreeSet<String>,
-    originated: &OriginatedEvpnRoutes,
-    evpn_rib: &mut EvpnRib,
+    originated: &OriginatedEvpnPools,
+    evpn_rib: &mut CompactEvpnRib,
 ) {
     if !cfg.is_l3 {
-        for r2 in &originated.type2 {
-            if r2.vni == vni && !r2.route_targets.is_disjoint(import_rts) {
-                evpn_rib.type2_routes.insert(r2.clone());
+        if let Some(ids) = originated.by_vni_type2.get(&vni) {
+            for &id in ids {
+                if !originated.pool_type2[id as usize]
+                    .route_targets
+                    .is_disjoint(import_rts)
+                {
+                    evpn_rib.type2_ids.push(id);
+                }
             }
         }
-        for r3 in &originated.type3 {
-            if r3.vni == vni && !r3.route_targets.is_disjoint(import_rts) {
-                evpn_rib.type3_routes.insert(r3.clone());
+        if let Some(ids) = originated.by_vni_type3.get(&vni) {
+            for &id in ids {
+                if !originated.pool_type3[id as usize]
+                    .route_targets
+                    .is_disjoint(import_rts)
+                {
+                    evpn_rib.type3_ids.push(id);
+                }
             }
         }
-    } else if let Some(dst_vrf) = &cfg.vrf {
-        for r5 in &originated.type5 {
-            if r5.vni == vni && !r5.route_targets.is_disjoint(import_rts) {
-                let mut imported = r5.clone();
-                imported.vrf.clone_from(dst_vrf);
-                evpn_rib.type5_routes.insert(imported);
+    } else if let Some(dst_vrf) = &cfg.vrf
+        && let Some(ids) = originated.by_vni_type5.get(&vni)
+    {
+        for &id in ids {
+            if !originated.pool_type5[id as usize]
+                .route_targets
+                .is_disjoint(import_rts)
+            {
+                evpn_rib.type5_entries.push((id, dst_vrf.clone()));
             }
         }
     }
@@ -273,16 +560,19 @@ fn import_vni_routes(
 /// in the device's `DEFAULT_VRF` RIB.
 pub(crate) fn append_evpn_type5_rib_routes(
     device_name: &str,
-    evpn_tables: &EvpnTables,
+    evpn_tables: &CompactEvpnTables,
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
 ) {
-    let Some(evpn_rib) = evpn_tables.get(device_name) else {
+    let Some(evpn_rib) = evpn_tables.devices.get(device_name) else {
         return;
     };
     let underlay_rib = ribs.get(device_name).and_then(|m| m.get(DEFAULT_VRF));
 
-    for r5 in &evpn_rib.type5_routes {
+    for (id, dst_vrf) in &evpn_rib.type5_entries {
+        let Some(r5) = evpn_tables.pool_type5.get(*id as usize) else {
+            continue;
+        };
         if r5.origin_node == device_name {
             continue;
         }
@@ -290,7 +580,7 @@ pub(crate) fn append_evpn_type5_rib_routes(
             continue;
         };
         dynamic_by_vrf
-            .entry(r5.vrf.clone())
+            .entry(dst_vrf.clone())
             .or_default()
             .push(RibRoute {
                 prefix: r5.prefix,

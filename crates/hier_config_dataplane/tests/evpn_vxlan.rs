@@ -203,3 +203,97 @@ fn evpn_rt_mismatch_blocks_route_import() {
     let remote_prefix: IpPrefix = "203.0.113.128/25".parse().expect("valid prefix");
     assert!(leaf1_vrf.routes_for_prefix(remote_prefix).is_none());
 }
+
+fn build_l2_vtep_snapshot(
+    vtep_count: usize,
+    vni_count: u32,
+    base_vni: u32,
+    base_vlan: u16,
+) -> (NetworkSnapshot, BTreeSet<IpAddr>) {
+    let mut snapshot = NetworkSnapshot::new();
+    let mut expected_vtep_ips: BTreeSet<IpAddr> = BTreeSet::new();
+
+    for idx in 1..=vtep_count {
+        let oct3 = u8::try_from(idx / 256).expect("oct3");
+        let oct4 = u8::try_from(idx % 256).expect("oct4");
+        let vtep_ip = Ipv4Addr::new(10, 255, oct3, oct4);
+        expected_vtep_ips.insert(IpAddr::V4(vtep_ip));
+
+        let mut cfg = NeutralConfig::new();
+        cfg.interfaces.insert(
+            "Loopback0".to_string(),
+            routed_iface("Loopback0", &format!("{vtep_ip}/32"), None),
+        );
+
+        for v in 0..vni_count {
+            let vni = base_vni + v;
+            let vlan = base_vlan + u16::try_from(v).expect("vlan");
+            let rt = format!("65001:{vni}");
+            let mut l2_vni = VxlanVniConfig::l2(vni, vlan);
+            l2_vni.source_interface = Some("Loopback0".to_string());
+            l2_vni.import_rts.insert(rt.clone());
+            l2_vni.export_rts.insert(rt);
+            cfg.vxlan_vnis.insert(vni, l2_vni);
+        }
+
+        snapshot = snapshot.with_device(
+            format!("vtep-{idx:03}"),
+            NeutralDeviceConfig::from_model(cfg),
+        );
+    }
+
+    (snapshot, expected_vtep_ips)
+}
+
+#[test]
+fn compact_evpn_tables_deduplicate_100_vteps_by_10_vnis_and_unpack_exact_ribs() {
+    const VTEP_COUNT: usize = 100;
+    const VNI_COUNT: u32 = 10;
+    const BASE_VNI: u32 = 10_000;
+    const BASE_VLAN: u16 = 100;
+    const EXPECTED_POOL_SIZE: usize = VTEP_COUNT * (VNI_COUNT as usize);
+
+    let (snapshot, expected_vtep_ips) =
+        build_l2_vtep_snapshot(VTEP_COUNT, VNI_COUNT, BASE_VNI, BASE_VLAN);
+
+    let dp = Dataplane::from_snapshot(&snapshot);
+    assert!(dp.report().converged);
+
+    let compact = dp.compact_evpn_tables();
+    assert_eq!(compact.devices.len(), VTEP_COUNT);
+    assert_eq!(
+        compact.pool_type3.len(),
+        EXPECTED_POOL_SIZE,
+        "expected 1,000 deduplicated pool Type-3 entries, not 100,000 cloned structs"
+    );
+    assert_eq!(compact.pool_type2.len(), 0);
+    assert_eq!(compact.pool_type5.len(), 0);
+
+    let compact_vtep1 = compact
+        .devices
+        .get("vtep-001")
+        .expect("vtep-001 compact EVPN RIB");
+    assert_eq!(compact_vtep1.type3_ids.len(), EXPECTED_POOL_SIZE);
+
+    // Lazy per-device unpacking returns the exact expected EvpnRib.
+    let vtep1_rib = dp.evpn_rib("vtep-001").expect("vtep-001 unpacked EVPN RIB");
+    assert_eq!(vtep1_rib.type3_routes.len(), EXPECTED_POOL_SIZE);
+    assert_eq!(vtep1_rib.type2_routes.len(), 0);
+    assert_eq!(vtep1_rib.type5_routes.len(), 0);
+    for v in 0..VNI_COUNT {
+        assert_eq!(
+            vtep1_rib.flood_list_for_vni(BASE_VNI + v),
+            expected_vtep_ips
+        );
+    }
+
+    // Full table unpacking matches per-device unpacking and covers all VTEPs.
+    let all_ribs = dp.evpn_ribs();
+    assert_eq!(all_ribs.len(), VTEP_COUNT);
+    assert_eq!(all_ribs.get("vtep-001"), Some(vtep1_rib));
+    assert_eq!(
+        dp.evpn_rib("vtep-100"),
+        all_ribs.get("vtep-100"),
+        "evpn_rib should return exact same rib after evpn_ribs() materialization"
+    );
+}
