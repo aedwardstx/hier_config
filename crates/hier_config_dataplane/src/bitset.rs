@@ -438,7 +438,40 @@ impl HybridBitSet {
             self.chunks.clone_from(&other.chunks);
             return;
         }
-        *self = self.or(other);
+        let lhs = std::mem::take(&mut self.chunks);
+        let mut out = Vec::with_capacity(lhs.len().max(other.chunks.len()));
+        let mut lhs_iter = lhs.into_iter().peekable();
+        let mut j = 0usize;
+        while let Some(&(ka, _)) = lhs_iter.peek() {
+            if j >= other.chunks.len() {
+                out.extend(lhs_iter);
+                break;
+            }
+            let (kb, cb) = &other.chunks[j];
+            match ka.cmp(kb) {
+                Ordering::Less => {
+                    if let Some(entry) = lhs_iter.next() {
+                        out.push(entry);
+                    }
+                }
+                Ordering::Greater => {
+                    out.push((*kb, cb.clone()));
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    if let Some((key, mut ca)) = lhs_iter.next() {
+                        chunk_union_with(&mut ca, cb);
+                        out.push((key, ca));
+                    }
+                    j += 1;
+                }
+            }
+        }
+        while j < other.chunks.len() {
+            out.push(other.chunks[j].clone());
+            j += 1;
+        }
+        self.chunks = out;
     }
 
     /// Returns total heap bytes owned by this bitset (chunk directory plus all container payloads).
@@ -627,19 +660,7 @@ fn chunk_and(lhs: &Chunk, rhs: &Chunk) -> Option<Chunk> {
     match (lhs, rhs) {
         (Chunk::Array(arr_a), Chunk::Array(arr_b)) => {
             let mut out = Vec::new();
-            let mut idx_a = 0usize;
-            let mut idx_b = 0usize;
-            while idx_a < arr_a.len() && idx_b < arr_b.len() {
-                match arr_a[idx_a].cmp(&arr_b[idx_b]) {
-                    Ordering::Less => idx_a += 1,
-                    Ordering::Greater => idx_b += 1,
-                    Ordering::Equal => {
-                        out.push(arr_a[idx_a]);
-                        idx_a += 1;
-                        idx_b += 1;
-                    }
-                }
-            }
+            hier_config_simd::array_intersect_u16_simd(arr_a, arr_b, &mut out);
             (!out.is_empty()).then_some(Chunk::Array(out))
         }
         (Chunk::Array(arr), other) | (other, Chunk::Array(arr)) => {
@@ -673,8 +694,8 @@ fn chunk_and(lhs: &Chunk, rhs: &Chunk) -> Option<Chunk> {
         }
         (Chunk::Bitmap(bits_a), Chunk::Bitmap(bits_b)) => {
             let mut bits = zero_bitmap();
-            for wi in 0..BITMAP_WORDS {
-                bits[wi] = bits_a[wi] & bits_b[wi];
+            if !hier_config_simd::bitmap_and_simd(bits_a, bits_b, &mut bits) {
+                return None;
             }
             finalize_bitmap(bits)
         }
@@ -746,9 +767,7 @@ fn chunk_or(lhs: &Chunk, rhs: &Chunk) -> Chunk {
         }
         (Chunk::Bitmap(bits_a), Chunk::Bitmap(bits_b)) => {
             let mut bits = zero_bitmap();
-            for wi in 0..BITMAP_WORDS {
-                bits[wi] = bits_a[wi] | bits_b[wi];
-            }
+            hier_config_simd::bitmap_or_simd(bits_a, bits_b, &mut bits);
             Chunk::Bitmap(bits)
         }
         (Chunk::Bitmap(bitmap), Chunk::Array(arr)) | (Chunk::Array(arr), Chunk::Bitmap(bitmap)) => {
@@ -771,6 +790,27 @@ fn chunk_or(lhs: &Chunk, rhs: &Chunk) -> Chunk {
                 out.set(lo);
             }
             out
+        }
+    }
+}
+
+fn chunk_union_with(dst: &mut Chunk, src: &Chunk) {
+    match (dst, src) {
+        (Chunk::Bitmap(dst_bits), Chunk::Bitmap(src_bits)) => {
+            hier_config_simd::bitmap_union_with_simd(dst_bits, src_bits);
+        }
+        (Chunk::Bitmap(dst_bits), Chunk::Array(arr)) => {
+            for &lo in arr {
+                dst_bits[usize::from(lo >> 6)] |= 1u64 << (lo & 63);
+            }
+        }
+        (Chunk::Bitmap(dst_bits), Chunk::Runs(runs)) => {
+            for &(lo, hi) in runs {
+                set_run_in_bitmap(dst_bits, lo, hi);
+            }
+        }
+        (dst_chunk, src_chunk) => {
+            *dst_chunk = chunk_or(dst_chunk, src_chunk);
         }
     }
 }
@@ -856,8 +896,8 @@ fn chunk_diff(lhs: &Chunk, rhs: &Chunk) -> Option<Chunk> {
         (Chunk::Runs(runs), Chunk::Array(arr)) => diff_runs_by_array(runs, arr),
         (Chunk::Bitmap(bits_a), Chunk::Bitmap(bits_b)) => {
             let mut bits = zero_bitmap();
-            for wi in 0..BITMAP_WORDS {
-                bits[wi] = bits_a[wi] & !bits_b[wi];
+            if !hier_config_simd::bitmap_diff_simd(bits_a, bits_b, &mut bits) {
+                return None;
             }
             finalize_bitmap(bits)
         }
