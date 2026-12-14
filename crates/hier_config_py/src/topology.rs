@@ -12,8 +12,8 @@ use hier_config_dataplane::{
     TcpFlags,
 };
 use hier_config_ir::{
-    AclAction, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralDeviceConfig, ResidualConfig,
-    RoutePolicyAction,
+    AclAction, IpPrefix, Ipv4Prefix, Ipv6Prefix, LowerError, LoweringMode, LoweringOptions,
+    NeutralDeviceConfig, ResidualConfig, RoutePolicyAction,
 };
 use hier_config_questions::{
     BgpRibQuestion, BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion,
@@ -32,7 +32,8 @@ use hier_config_questions::{
     VxlanEdgesQuestion, VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
 };
 use hier_config_topology::{
-    HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, SynthesizedTopology,
+    DeviceSource, HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
+    SynthesizedTopology,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -105,6 +106,7 @@ fn parse_route_policy_action(raw: &str) -> PyResult<RoutePolicyAction> {
 #[derive(Debug, Clone, Copy)]
 struct BatchLoadOptions {
     retain_residual: bool,
+    active_only: bool,
     preprocess: bool,
     detect_platform: bool,
 }
@@ -126,12 +128,22 @@ fn parse_and_lower_single(
     } else {
         raw_text
     };
+    let codec = hier_config_codecs::codec_for_platform(effective_platform)
+        .ok_or_else(|| LowerError::UnsupportedPlatform(effective_platform).to_string())?;
+    let lower_opts = LoweringOptions {
+        mode: if opts.active_only {
+            LoweringMode::ActiveOnly
+        } else {
+            LoweringMode::Full
+        },
+    };
     let tree = Tree::from_str(effective_platform, text_to_parse).map_err(|err| err.to_string())?;
     if opts.retain_residual {
-        hier_config_codecs::lower_tree(&tree).map_err(|err| err.to_string())
+        hier_config_ir::lower_tree_with_codec_opts(&tree, codec, lower_opts)
+            .map_err(|err| err.to_string())
     } else {
-        let model =
-            hier_config_codecs::lower_tree_model_only(tree).map_err(|err| err.to_string())?;
+        let model = hier_config_ir::lower_tree_model_only_with_codec_opts(tree, codec, lower_opts)
+            .map_err(|err| err.to_string())?;
         Ok(NeutralDeviceConfig::new(
             model,
             ResidualConfig::empty_for_platform(effective_platform),
@@ -271,8 +283,12 @@ impl PyNetworkSnapshot {
         strict: bool,
     ) -> PyResult<BTreeMap<String, String>> {
         let mut work = Vec::with_capacity(items.len());
+        let mut file_paths = BTreeMap::new();
         for (name, platform_obj, payload) in items {
             let platform = parse_platform_arg(platform_obj.bind(py))?;
+            if from_files {
+                file_paths.insert(name.clone(), payload.clone());
+            }
             work.push((name, platform, payload));
         }
         let (succeeded, failed) =
@@ -282,7 +298,18 @@ impl PyNetworkSnapshot {
         }
         if !succeeded.is_empty() {
             let mut guard = self.inner.write_py()?;
-            Arc::make_mut(&mut *guard).insert_devices(succeeded);
+            let snap = Arc::make_mut(&mut *guard);
+            if from_files {
+                for (name, cfg) in &succeeded {
+                    if let Some(path) = file_paths.get(name) {
+                        snap.set_device_source(
+                            name.clone(),
+                            DeviceSource::new(cfg.residual.tree.driver.platform, path.clone()),
+                        );
+                    }
+                }
+            }
+            snap.insert_devices(succeeded);
             drop(guard);
             self.invalidate_cache()?;
         }
@@ -365,6 +392,7 @@ impl PyNetworkSnapshot {
         items,
         *,
         retain_residual = false,
+        active_only = true,
         preprocess = true,
         detect_platform = true,
         strict = true,
@@ -377,6 +405,7 @@ impl PyNetworkSnapshot {
         #[gen_stub(override_type(type_repr="list[tuple[str, hier_config.models.Platform | str, str]]", imports=("hier_config.models")))]
         items: Vec<(String, Py<PyAny>, String)>,
         #[gen_stub(override_type(type_repr="bool", imports=()))] retain_residual: bool,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] active_only: bool,
         #[gen_stub(override_type(type_repr="bool", imports=()))] preprocess: bool,
         #[gen_stub(override_type(type_repr="bool", imports=()))] detect_platform: bool,
         #[gen_stub(override_type(type_repr="bool", imports=()))] strict: bool,
@@ -387,6 +416,7 @@ impl PyNetworkSnapshot {
             false,
             BatchLoadOptions {
                 retain_residual,
+                active_only,
                 preprocess,
                 detect_platform,
             },
@@ -405,6 +435,7 @@ impl PyNetworkSnapshot {
         items,
         *,
         retain_residual = false,
+        active_only = true,
         preprocess = true,
         detect_platform = true,
         strict = true,
@@ -417,6 +448,7 @@ impl PyNetworkSnapshot {
         #[gen_stub(override_type(type_repr="list[tuple[str, hier_config.models.Platform | str, str]]", imports=("hier_config.models")))]
         items: Vec<(String, Py<PyAny>, String)>,
         #[gen_stub(override_type(type_repr="bool", imports=()))] retain_residual: bool,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] active_only: bool,
         #[gen_stub(override_type(type_repr="bool", imports=()))] preprocess: bool,
         #[gen_stub(override_type(type_repr="bool", imports=()))] detect_platform: bool,
         #[gen_stub(override_type(type_repr="bool", imports=()))] strict: bool,
@@ -427,11 +459,66 @@ impl PyNetworkSnapshot {
             true,
             BatchLoadOptions {
                 retain_residual,
+                active_only,
                 preprocess,
                 detect_platform,
             },
             strict,
         )
+    }
+
+    /// Promotes dormant structures for `device_name` into its active `NeutralConfig`
+    /// model (from `residual.tree` when retained, or by re-reading its registered
+    /// `DeviceSource` file in full lowering mode), invalidates cached topology and
+    /// dataplane state, and returns the number of dormant structures promoted.
+    #[pyo3(signature = (device_name))]
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn hydrate_device(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_name: &str,
+    ) -> PyResult<usize> {
+        let mut snap = NetworkSnapshot::clone(&self.snapshot_clone()?);
+        let name = device_name.to_owned();
+        let (updated_snap, count) = py
+            .detach(move || {
+                let promoted = snap.hydrate_device_from_residual_or_source::<_, _, String>(
+                    &name,
+                    |device| {
+                        let platform = device.residual.tree.driver.platform;
+                        let codec = hier_config_codecs::codec_for_platform(platform)
+                            .ok_or_else(|| LowerError::UnsupportedPlatform(platform).to_string())?;
+                        hier_config_ir::lower_tree_with_codec_opts(
+                            &device.residual.tree,
+                            codec,
+                            LoweringOptions::full(),
+                        )
+                        .map_err(|err| err.to_string())
+                    },
+                    |source| {
+                        let text = std::fs::read_to_string(&source.file_path).map_err(|err| {
+                            format!("failed to read '{}': {err}", source.file_path)
+                        })?;
+                        parse_and_lower_single(
+                            source.platform,
+                            &text,
+                            BatchLoadOptions {
+                                retain_residual: false,
+                                active_only: false,
+                                preprocess: true,
+                                detect_platform: true,
+                            },
+                        )
+                    },
+                )?;
+                Ok::<(NetworkSnapshot, usize), String>((snap, promoted))
+            })
+            .map_err(PyValueError::new_err)?;
+        if count > 0 {
+            *self.inner.write_py()? = Arc::new(updated_snap);
+            self.invalidate_cache()?;
+        }
+        Ok(count)
     }
 
     /// Adds an explicit Layer 1 physical link between `(node1, interface1)` and
@@ -1925,6 +2012,35 @@ impl PyNetworkSnapshot {
                 "interned_acl_bytes".to_owned(),
                 acl_stats.interned_bytes as u64,
             );
+            let policy_stats = snap.policy_memory_stats();
+            map.insert(
+                "dormant_structures_count".to_owned(),
+                policy_stats.dormant_structures_count as u64,
+            );
+            map.insert(
+                "unique_object_groups".to_owned(),
+                policy_stats.unique_object_groups as u64,
+            );
+            map.insert(
+                "total_object_group_bindings".to_owned(),
+                policy_stats.total_object_group_bindings as u64,
+            );
+            map.insert(
+                "unique_service_groups".to_owned(),
+                policy_stats.unique_service_groups as u64,
+            );
+            map.insert(
+                "total_service_group_bindings".to_owned(),
+                policy_stats.total_service_group_bindings as u64,
+            );
+            map.insert(
+                "unique_zone_policy_sets".to_owned(),
+                policy_stats.unique_zone_policy_sets as u64,
+            );
+            map.insert(
+                "interned_policy_bytes".to_owned(),
+                policy_stats.interned_policy_bytes as u64,
+            );
             map
         });
         Ok(stats)
@@ -1953,6 +2069,7 @@ mod tests {
 
         let opts = BatchLoadOptions {
             retain_residual: false,
+            active_only: true,
             preprocess: true,
             detect_platform: true,
         };
@@ -2004,6 +2121,7 @@ mod tests {
             true,
             BatchLoadOptions {
                 retain_residual: true,
+                active_only: true,
                 preprocess: true,
                 detect_platform: true,
             },

@@ -1,6 +1,6 @@
 //! Immutable multi-device network snapshot and host endpoint definitions.
 
-use crate::acl_intern::{AclMemoryStats, SnapshotAclCache};
+use crate::acl_intern::{AclMemoryStats, FleetPolicyStats, FleetPolicyStore, SnapshotAclCache};
 use crate::advanced::{
     IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, synthesize_mlag_pairs, synthesize_tunnel_edges,
     synthesize_vxlan_edges,
@@ -13,9 +13,10 @@ use crate::layer2::Layer2Topology;
 use crate::layer3::Layer3Topology;
 use crate::nfv_sdwan::{SdWanOverlayEdge, synthesize_sdwan_overlay_edges};
 use crate::stp::StpTopology;
+use hier_config_core::Platform;
 use hier_config_ir::{
     AclStore, BgpOrigin, CanonicalIpv4Acl, CanonicalIpv6Acl, DEFAULT_VRF, IpAccessList, IpPrefix,
-    Ipv4Prefix, Ipv6AccessList, Ipv6Prefix, NeutralDeviceConfig, NeutralInterface,
+    Ipv4Prefix, Ipv6AccessList, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -254,7 +255,27 @@ const fn default_originator_ip() -> Ipv4Addr {
     Ipv4Addr::UNSPECIFIED
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// File-system origin metadata for a device loaded via `load_files_parallel`,
+/// enabling cold hydration of dormant structures when `retain_residual=false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSource {
+    /// Platform used to parse and lower the backing configuration file.
+    pub platform: Platform,
+    /// Backing configuration file path registered by the caller.
+    pub file_path: String,
+}
+
+impl DeviceSource {
+    /// Creates a new [`DeviceSource`] record.
+    pub fn new(platform: Platform, file_path: impl Into<String>) -> Self {
+        Self {
+            platform,
+            file_path: file_path.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct NetworkSnapshotData {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     devices: BTreeMap<String, NeutralDeviceConfig>,
@@ -268,7 +289,23 @@ struct NetworkSnapshotData {
     endpoint_locations: Vec<EndpointLocation>,
     #[serde(skip)]
     acl_cache: SnapshotAclCache,
+    #[serde(skip)]
+    policy_cache: FleetPolicyStore,
+    #[serde(skip)]
+    device_sources: BTreeMap<String, DeviceSource>,
 }
+
+impl PartialEq for NetworkSnapshotData {
+    fn eq(&self, other: &Self) -> bool {
+        self.devices == other.devices
+            && self.hosts == other.hosts
+            && self.layer1 == other.layer1
+            && self.external_bgp_announcements == other.external_bgp_announcements
+            && self.endpoint_locations == other.endpoint_locations
+    }
+}
+
+impl Eq for NetworkSnapshotData {}
 
 impl NetworkSnapshotData {
     fn is_empty(&self) -> bool {
@@ -283,6 +320,7 @@ impl NetworkSnapshotData {
 static EMPTY_DEVICES: BTreeMap<String, NeutralDeviceConfig> = BTreeMap::new();
 static EMPTY_HOSTS: BTreeMap<String, HostEndpoint> = BTreeMap::new();
 static EMPTY_ACL_STORE: AclStore = AclStore::new();
+static EMPTY_DEVICE_SOURCES: BTreeMap<String, DeviceSource> = BTreeMap::new();
 
 /// Immutable collection of named device configurations, end-hosts, and
 /// optional explicit Layer 1 physical wiring.
@@ -353,7 +391,10 @@ impl NetworkSnapshot {
     /// Inserts a named [`NeutralDeviceConfig`] into this snapshot.
     #[must_use]
     pub fn with_device(mut self, name: impl Into<String>, config: NeutralDeviceConfig) -> Self {
-        self.data_mut().devices.insert(name.into(), config);
+        let name = name.into();
+        let data = self.data_mut();
+        data.policy_cache.intern_device(&name, &config);
+        data.devices.insert(name, config);
         self
     }
 
@@ -367,10 +408,33 @@ impl NetworkSnapshot {
         if iter.peek().is_none() {
             return;
         }
-        let map = &mut self.data_mut().devices;
+        let data = self.data_mut();
         for (name, config) in iter {
-            map.insert(name, config);
+            data.policy_cache.intern_device(&name, &config);
+            data.devices.insert(name, config);
         }
+    }
+
+    /// Registers a backing [`DeviceSource`] file path for `device_name` so dormant
+    /// structures can be cold-hydrated when `retain_residual = false`.
+    pub fn set_device_source(&mut self, device_name: impl Into<String>, source: DeviceSource) {
+        self.data_mut()
+            .device_sources
+            .insert(device_name.into(), source);
+    }
+
+    /// Looks up the registered [`DeviceSource`] for `device_name`, if any.
+    pub fn device_source(&self, device_name: &str) -> Option<&DeviceSource> {
+        self.inner
+            .as_deref()
+            .and_then(|d| d.device_sources.get(device_name))
+    }
+
+    /// Returns all registered [`DeviceSource`] entries keyed by device name.
+    pub fn device_sources(&self) -> &BTreeMap<String, DeviceSource> {
+        self.inner
+            .as_deref()
+            .map_or(&EMPTY_DEVICE_SOURCES, |d| &d.device_sources)
     }
 
     /// Inserts a [`HostEndpoint`] keyed by its [`HostEndpoint::name`].
@@ -487,9 +551,118 @@ impl NetworkSnapshot {
             .map_or_else(AclMemoryStats::default, |d| d.acl_cache.memory_stats())
     }
 
+    /// Interns all network object groups, service object groups, and zone policies
+    /// across every device currently in this snapshot into the snapshot-level
+    /// [`FleetPolicyStore`] and returns the resulting [`FleetPolicyStats`].
+    pub fn intern_device_policies(&mut self) -> FleetPolicyStats {
+        let data = self.data_mut();
+        data.policy_cache.clear();
+        data.policy_cache.intern_devices(&data.devices);
+        data.policy_cache.memory_stats()
+    }
+
+    /// Returns memory and deduplication statistics for interned firewall/policy
+    /// objects and dormant structures across this snapshot.
+    pub fn policy_memory_stats(&self) -> FleetPolicyStats {
+        let Some(data) = self.inner.as_deref() else {
+            return FleetPolicyStats::default();
+        };
+        if data.devices.is_empty() {
+            return FleetPolicyStats::default();
+        }
+        if !data.policy_cache.is_empty() {
+            let mut stats = data.policy_cache.memory_stats();
+            stats.dormant_structures_count = data
+                .devices
+                .values()
+                .map(|d| d.model.dormant_structures.len())
+                .sum();
+            return stats;
+        }
+        let mut store = FleetPolicyStore::new();
+        store.intern_devices(&data.devices);
+        store.memory_stats()
+    }
+
+    /// Hydrates dormant structures for `device_name` by promoting them into the
+    /// device's [`NeutralConfig`] model.
+    ///
+    /// When `device_name` has no dormant structures, returns `Ok(0)` without
+    /// invoking either callback. Otherwise:
+    /// - If the device carries a non-empty `residual.tree`, invokes
+    ///   `hydrate_from_residual(device)` to lower the residual tree in full mode
+    ///   and merges the promoted structures into `device.model`.
+    /// - Otherwise, looks up the device's registered [`DeviceSource`] and invokes
+    ///   `hydrate_from_source(source)` to reload the full device configuration.
+    ///
+    /// Returns the number of dormant structures promoted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `device_name` is not found in the snapshot, if no
+    /// residual tree or [`DeviceSource`] is available to hydrate dormant
+    /// structures, or if the supplied lowering callback fails.
+    pub fn hydrate_device_from_residual_or_source<FR, FS, E>(
+        &mut self,
+        device_name: &str,
+        hydrate_from_residual: FR,
+        hydrate_from_source: FS,
+    ) -> Result<usize, E>
+    where
+        FR: FnOnce(&NeutralDeviceConfig) -> Result<NeutralDeviceConfig, E>,
+        FS: FnOnce(&DeviceSource) -> Result<NeutralDeviceConfig, E>,
+        E: From<String>,
+    {
+        let (dormant_count, has_residual) = {
+            let Some(device) = self.device(device_name) else {
+                return Err(E::from(format!(
+                    "device '{device_name}' not found in snapshot"
+                )));
+            };
+            (
+                device.model.dormant_structures.len(),
+                !device.residual.is_empty(),
+            )
+        };
+        if dormant_count == 0 {
+            return Ok(0);
+        }
+
+        if has_residual {
+            let promoted = {
+                let device = self.device(device_name).ok_or_else(|| {
+                    E::from(format!("device '{device_name}' not found in snapshot"))
+                })?;
+                hydrate_from_residual(device)?
+            };
+            let data = self.data_mut();
+            if let Some(device) = data.devices.get_mut(device_name) {
+                merge_hydrated_model(&mut device.model, promoted.model);
+                device.model.dormant_structures.clear();
+                device.residual = promoted.residual;
+            }
+            data.policy_cache.clear();
+            return Ok(dormant_count);
+        }
+
+        let source = self.device_source(device_name).cloned().ok_or_else(|| {
+            E::from(format!(
+                "device '{device_name}' has {dormant_count} dormant structure(s) but no residual tree or registered DeviceSource"
+            ))
+        })?;
+        let mut hydrated = hydrate_from_source(&source)?;
+        hydrated.model.dormant_structures.clear();
+        let data = self.data_mut();
+        data.devices.insert(device_name.to_owned(), hydrated);
+        data.policy_cache.clear();
+        Ok(dormant_count)
+    }
+
     /// Returns mutable access to all device configurations keyed by canonical device name.
     pub fn devices_mut(&mut self) -> &mut BTreeMap<String, NeutralDeviceConfig> {
-        &mut self.data_mut().devices
+        let data = self.data_mut();
+        data.policy_cache.clear();
+        &mut data.devices
     }
 
     /// Returns all device configurations keyed by canonical device name.
@@ -750,4 +923,129 @@ impl NetworkSnapshot {
 
 fn short_hostname(name: &str) -> &str {
     name.split('.').next().unwrap_or(name)
+}
+
+fn merge_map<V>(target: &mut BTreeMap<String, V>, source: BTreeMap<String, V>) {
+    for (k, v) in source {
+        target.entry(k).or_insert(v);
+    }
+}
+
+fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
+    merge_map(&mut target.ipv4_acls, promoted.ipv4_acls);
+    merge_map(&mut target.ipv6_acls, promoted.ipv6_acls);
+    merge_map(
+        &mut target.network_object_groups,
+        promoted.network_object_groups,
+    );
+    merge_map(
+        &mut target.service_object_groups,
+        promoted.service_object_groups,
+    );
+    merge_map(&mut target.prefix_lists, promoted.prefix_lists);
+    merge_map(&mut target.community_lists, promoted.community_lists);
+    merge_map(&mut target.as_path_lists, promoted.as_path_lists);
+    merge_map(&mut target.route_policies, promoted.route_policies);
+    merge_map(&mut target.nat_pools, promoted.nat_pools);
+    merge_map(&mut target.pbr_policies, promoted.pbr_policies);
+    merge_map(&mut target.security_zones, promoted.security_zones);
+    merge_map(&mut target.lb_pools, promoted.lb_pools);
+    merge_map(&mut target.virtual_servers, promoted.virtual_servers);
+    merge_map(&mut target.nac_user_roles, promoted.nac_user_roles);
+    if !promoted.zone_policies.is_empty() {
+        let existing: BTreeSet<String> = target
+            .zone_policies
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        for rule in promoted.zone_policies {
+            if !existing.contains(&rule.name) {
+                target.zone_policies.push(rule);
+            }
+        }
+    }
+    target
+        .defined_structures
+        .extend(promoted.defined_structures);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hier_config_ir::{NetworkObjectGroup, StructureId, StructureKind};
+
+    #[test]
+    fn device_source_and_cold_hydration_promote_dormant_structures() {
+        let mut model = NeutralConfig::default();
+        model.dormant_structures.insert(StructureId::new(
+            StructureKind::NetworkObjectGroup,
+            "ORPHAN_NET",
+        ));
+        let mut snap =
+            NetworkSnapshot::new().with_device("fw-1", NeutralDeviceConfig::from_model(model));
+        snap.set_device_source(
+            "fw-1",
+            DeviceSource::new(Platform::FortinetFortios, "/tmp/fw-1.cfg"),
+        );
+
+        assert_eq!(
+            snap.device_source("fw-1"),
+            Some(&DeviceSource::new(
+                Platform::FortinetFortios,
+                "/tmp/fw-1.cfg"
+            ))
+        );
+        assert_eq!(snap.policy_memory_stats().dormant_structures_count, 1);
+
+        let promoted = snap
+            .hydrate_device_from_residual_or_source::<_, _, String>(
+                "fw-1",
+                |_dev| panic!("residual is empty; should hydrate from DeviceSource"),
+                |src| {
+                    assert_eq!(src.platform, Platform::FortinetFortios);
+                    assert_eq!(src.file_path, "/tmp/fw-1.cfg");
+                    let mut full = NeutralConfig::default();
+                    let mut grp = NetworkObjectGroup::new("ORPHAN_NET");
+                    grp.prefixes.push(
+                        Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24).expect("valid prefix"),
+                    );
+                    full.network_object_groups
+                        .insert("ORPHAN_NET".to_owned(), grp);
+                    Ok(NeutralDeviceConfig::from_model(full))
+                },
+            )
+            .expect("hydration succeeds");
+
+        assert_eq!(promoted, 1);
+        let fw = snap.device("fw-1").expect("fw-1 present");
+        assert!(fw.model.dormant_structures.is_empty());
+        assert!(fw.model.network_object_groups.contains_key("ORPHAN_NET"));
+        assert_eq!(snap.policy_memory_stats().dormant_structures_count, 0);
+        assert_eq!(snap.policy_memory_stats().unique_object_groups, 1);
+    }
+
+    #[test]
+    fn snapshot_policy_memory_stats_deduplicates_across_inserted_devices() {
+        let mut grp = NetworkObjectGroup::new("SHARED");
+        grp.prefixes
+            .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24).expect("valid prefix"));
+
+        let mut batch = Vec::new();
+        for idx in 0..5 {
+            let mut model = NeutralConfig::default();
+            model
+                .network_object_groups
+                .insert("SHARED".to_owned(), grp.clone());
+            batch.push((format!("fw-{idx}"), NeutralDeviceConfig::from_model(model)));
+        }
+
+        let mut snap = NetworkSnapshot::new();
+        snap.insert_devices(batch);
+
+        let stats = snap.policy_memory_stats();
+        assert_eq!(stats.unique_object_groups, 1);
+        assert_eq!(stats.total_object_group_bindings, 5);
+        assert_eq!(stats.dormant_structures_count, 0);
+        assert!(stats.interned_policy_bytes > 0);
+    }
 }

@@ -29,7 +29,7 @@ pub mod nfv_sdwan;
 pub mod snapshot;
 pub mod stp;
 
-pub use acl_intern::{AclMemoryStats, SnapshotAclCache};
+pub use acl_intern::{AclMemoryStats, FleetPolicyStats, FleetPolicyStore, SnapshotAclCache};
 pub use advanced::{
     FhrpActiveOwner, IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, match_vlan_rewrite_pairs,
     resolve_fhrp_active_owners, resolve_vtep_ip, synthesize_mlag_pairs, synthesize_tunnel_edges,
@@ -54,6 +54,7 @@ pub use nfv_sdwan::{
     synthesize_transparent_nfv_l3_edges,
 };
 pub use snapshot::{
-    ExternalBgpAnnouncement, HostEndpoint, NetworkSnapshot, NodeInterface, SynthesizedTopology,
+    DeviceSource, ExternalBgpAnnouncement, HostEndpoint, NetworkSnapshot, NodeInterface,
+    SynthesizedTopology,
 };
 pub use stp::{StpPortRole, StpPortState, StpTopology, StpVlanTopology};

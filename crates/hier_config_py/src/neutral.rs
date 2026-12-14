@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use hier_config_core::Platform;
-use hier_config_ir::{NeutralConfig, NeutralDeviceConfig, RenderMode};
+use hier_config_ir::{
+    LowerError, LoweringMode, LoweringOptions, NeutralConfig, NeutralDeviceConfig, RenderMode,
+};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyType;
@@ -71,13 +73,17 @@ impl PyNeutralConfig {
     /// preserved in `residual_config` for lossless same-vendor round-tripping.
     /// Set `retain_residual=False` for read-only fleet analysis to omit the
     /// residual `Tree` arena and cut memory consumption dramatically.
+    /// Set `active_only=True` to prune unreferenced or disabled policy/object
+    /// definitions into `dormant_structures` (leaving their source subtrees in
+    /// `residual_config` when `retain_residual=True`).
     #[classmethod]
-    #[pyo3(signature = (hconfig, *, retain_residual = true))]
+    #[pyo3(signature = (hconfig, *, retain_residual = true, active_only = false))]
     #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
     fn from_hconfig(
         cls: &Bound<'_, PyType>,
         #[gen_stub(override_type(type_repr="HConfig", imports=()))] hconfig: &Bound<'_, PyAny>,
         #[gen_stub(override_type(type_repr="bool", imports=()))] retain_residual: bool,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] active_only: bool,
     ) -> PyResult<Self> {
         let py = cls.py();
         let hconfig_ref = hconfig.extract::<PyRef<'_, PyHConfig>>()?;
@@ -86,12 +92,23 @@ impl PyNeutralConfig {
         let shared = Arc::clone(&base.tree);
         let device = py.detach(move || {
             let tree = shared.tree.read_py()?;
+            let platform = tree.driver.platform;
+            let codec = hier_config_codecs::codec_for_platform(platform)
+                .ok_or_else(|| lower_err_to_py(LowerError::UnsupportedPlatform(platform)))?;
+            let opts = LoweringOptions {
+                mode: if active_only {
+                    LoweringMode::ActiveOnly
+                } else {
+                    LoweringMode::Full
+                },
+            };
             if retain_residual {
-                hier_config_codecs::lower_tree(&tree).map_err(lower_err_to_py)
+                hier_config_ir::lower_tree_with_codec_opts(&tree, codec, opts)
+                    .map_err(lower_err_to_py)
             } else {
-                let platform = tree.driver.platform;
-                let model = hier_config_codecs::lower_tree_model_only_ref(&tree)
-                    .map_err(lower_err_to_py)?;
+                let model =
+                    hier_config_ir::lower_tree_model_only_ref_with_codec_opts(&tree, codec, opts)
+                        .map_err(lower_err_to_py)?;
                 Ok(NeutralDeviceConfig::new(
                     model,
                     hier_config_ir::ResidualConfig::empty_for_platform(platform),
