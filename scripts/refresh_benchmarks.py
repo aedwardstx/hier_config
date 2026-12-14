@@ -11,7 +11,7 @@ Usage::
     # Standard refresh (500-dev Rust + PyO3, heavy_policy Rust + PyO3, BMP & ACL scale)
     uv run --no-sync python scripts/refresh_benchmarks.py
 
-    # Full scaling-curve refresh (adds 50, 200, 1,000, and 2,500 device points)
+    # Full scaling-curve refresh (adds 50, 200, 1,000, 2,500, and 5,000 device points)
     uv run --no-sync python scripts/refresh_benchmarks.py --full
 """
 
@@ -256,6 +256,14 @@ def _fmt_steady_route_ram(counts: dict[str, int], routes: int) -> str:
     return f"`{mem_str}` (`{bpr:.1f} B`)"
 
 
+def _fmt_route_short(routes: int, fallback: str) -> str:
+    if routes <= 0:
+        return fallback
+    if routes >= 1_000_000:
+        return f"{routes / 1_000_000:.2f}M"
+    return f"{routes / 1_000:.1f}k"
+
+
 def _render_scale_row(
     devices: int,
     route_label: str,
@@ -265,16 +273,18 @@ def _render_scale_row(
 ) -> str:
     if run is None:
         return default_line
+    actual_label = _fmt_route_short(run.counts.get("routes", 0), route_label)
     conv = run.cold_stages_s.get("dataplane_converge", 0.0)
     any_dst = run.cold_stages_s.get("reachability_any_dst", 0.0) * 1000.0
     diff = run.cold_stages_s.get("differentialReachability_fork", 0.0)
     conv_s = f"{conv:.3f} s" if conv >= 1.0 else f"{conv * 1000.0:.1f} ms"
+    any_s = f"{any_dst / 1000.0:.2f} s" if any_dst >= 1000.0 else f"{any_dst:.1f} ms"
     diff_s = f"{diff:.3f} s" if diff >= 1.0 else f"{diff * 1000.0:.1f} ms"
     rss = _fmt_mem(run.resources.max_rss_mib)
     xnu = _fmt_mem(run.resources.peak_footprint_mib)
     return (
-        f"| **{devices:,d} dev / {route_label} routes** | **`hier_config` Rust** "
-        f"| **`{run.cold_total_s:.4f} s`** | - | **`{conv_s}`** | **`{any_dst:.1f} ms`** "
+        f"| **{devices:,d} dev / {actual_label} routes** | **`hier_config` Rust** "
+        f"| **`{run.cold_total_s:.4f} s`** | - | **`{conv_s}`** | **`{any_s}`** "
         f"| **`{diff_s}`** *(CoW)* | **`{run.resources.instructions_billions:.2f}B`** "
         f"| **`{rss} / {xnu}`** |"
     )
@@ -402,19 +412,28 @@ def _render_scale_section(suite: BenchmarkSuite) -> str:
         "14.06M",
         suite.extra_scales.get(2500),
         default_line=(
-            "| **2,500 dev / 14.06M routes** | **`hier_config` Rust** | **`11.9449 s`** "
-            "| - | **`3.775 s`** | **`371.3 ms`** | **`4.353 s`** *(CoW)* "
-            "| **`318.4B`** | **`9.46 / 11.37 GiB`** |"
+            "| **2,500 dev / 14.06M routes** | **`hier_config` Rust** | **`8.7168 s`** "
+            "| - | **`4.485 s`** | **`520.0 ms`** | **`28.5 ms`** *(CoW)* "
+            "| **`232.15B`** | **`2.78 GiB / 2.76 GiB`** |"
+        ),
+    )
+    s5000 = _render_scale_row(
+        5000,
+        "56.25M",
+        suite.extra_scales.get(5000),
+        default_line=(
+            "| **5,000 dev / 56.25M routes** | **`hier_config` Rust** | **`-`** "
+            "| - | **`-`** | **`-`** | **`-`** *(CoW)* | **`-`** | **`-`** |"
         ),
     )
 
     return f"""---
 
-## 4. Multi-Scale Apples-to-Apples Benchmarks (`50 -> 2,500` Devices & Heavy Policy)
+## 4. Multi-Scale Apples-to-Apples Benchmarks (`50 -> 5,000` Devices & Heavy Policy)
 
 All multi-scale benchmarks were executed on identical Apple Silicon hardware (32 GiB RAM) under `/usr/bin/time -l` with full route parity (`{routes:,d}` vs. `567,636` routes at 500 devices = **99.81% match**; `1,188` vs. `1,188` on `spine-01` = **100% exact**). Batfish runs were capped at `-Xmx16g` and `500` devices to protect the 32 GiB host (at 500 devices, Batfish's XNU peak footprint reached `16.80 GiB`).
 
-### 4.1 Multi-Scale Curve (`50 -> 200 -> 500 -> 1,000 -> 2,500` Devices, 19 Stages)
+### 4.1 Multi-Scale Curve (`50 -> 200 -> 500 -> 1,000 -> 2,500 -> 5,000` Devices, 19 Stages)
 
 | Scale (Devices / Routes) | Engine | Cold Wall (all 19 stages) | Warm p50 Wall | Pure Convergence (`dataplane`) | `* -> *` (`reachability_any_dst`) | `differentialReachability` (Fork) | Instructions Retired | Max RSS / XNU Peak |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -428,6 +447,7 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 | **500 dev (Native Single-JVM)** | **Batfish `-snapshotdir`** *(6 core q, 0 Python/pandas)* | `14.32 s` *(zip = `0.58 s`)* | - | - | - | - | `450.5B` | `9.98 / 13.45 GiB` |
 {s1000}
 {s2500}
+{s5000}
 """
 
 
@@ -525,11 +545,19 @@ def _render_memory_section(suite: BenchmarkSuite) -> str:
     row_2500 = _scale_row(
         "2,500 devices",
         suite.extra_scales.get(2500),
-        "| **2,500 devices** | `14,063,340` | `9,682.81 MiB` | **`722 B`** | - | OOM (`>16 GiB`) | - | **`3.73M routes/s`** (`3.775 s`) | - |",
+        "| **2,500 devices** | `14,063,340` | `2,851.64 MiB` | **`213 B`** | `166.0 MiB` (`12.4 B`) | OOM (`>16 GiB`) | - | **`3.14M routes/s`** (`4.485 s`) | - |",
         "OOM (`>16 GiB`) | -",
     )
     if suite.extra_scales.get(2500) is not None:
         row_2500 += " - |"
+    row_5000 = _scale_row(
+        "5,000 devices",
+        suite.extra_scales.get(5000),
+        "| **5,000 devices** | `-` | `-` | **`-`** | - | OOM (`>16 GiB`) | - | **`-`** | - |",
+        "OOM (`>16 GiB`) | -",
+    )
+    if suite.extra_scales.get(5000) is not None:
+        row_5000 += " - |"
 
     return f"""---
 
@@ -544,6 +572,7 @@ def _render_memory_section(suite: BenchmarkSuite) -> str:
 | **500 devices** | `{routes:,d}` | `{s500_r.resources.max_rss_mib:.2f} MiB` *(6 iters)* | `{bpr_500:,d} B` | {_fmt_steady_route_ram(s500_r.counts, routes)} | `11,653 MiB` | `21,532 B` | **`{tps_500:.2f}M routes/s`** (`{_fmt_ms(conv_r)}`) | `137.1k routes/s` (`4.14 s`) |
 {row_1000}
 {row_2500}
+{row_5000}
 
 ### 5.2 Per-ACL-Line Memory & Verification Throughput
 
@@ -592,7 +621,7 @@ Measured via `./target/release/examples/bench_diverse_scale --bmp-scale` and `--
 # Procedural one-command refresh of this file (standard core suite):
 uv run --no-sync python scripts/refresh_benchmarks.py
 
-# Full scaling-curve refresh (adds 50, 200, 1,000, and 2,500 device runs):
+# Full scaling-curve refresh (adds 50, 200, 1,000, 2,500, and 5,000 device runs):
 uv run --no-sync python scripts/refresh_benchmarks.py --full
 
 # Compare against a live Batfish JVM (pybatfish):
@@ -620,7 +649,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--full",
         action="store_true",
-        help="Also refresh 50, 200, 1,000, and 2,500 device curve points.",
+        help="Also refresh 50, 200, 1,000, 2,500, and 5,000 device curve points.",
     )
     parser.add_argument(
         "--skip-build",
@@ -657,7 +686,7 @@ def main() -> int:
     iters = str(args.iterations)
     extra_scales: dict[int, BenchRun] = {}
     if args.full:
-        for count in (50, 200, 1000, 2500):
+        for count in (50, 200, 1000, 2500, 5000):
             scale_dir = tmp_root / f"scale_{count}"
             _ensure_fixture(scale_dir, "generate", devices=count)
             extra_scales[count] = _run_timed_bench(

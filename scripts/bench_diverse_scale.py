@@ -4,7 +4,7 @@ Implements Tier 1 & Tier 2 apples-to-apples benchmarks between ``hier_config`` v
 (``hier_config.experimental``) and a live Batfish JVM (``pybatfish`` or single-JVM
 native ``-cmdfile``):
 
-- Parameterized scaling curve: ``--devices 50|200|500|1000|2500``
+- Parameterized scaling curve: ``--devices 50|200|500|1000|2500|5000``
 - Heavy Enterprise Policy workload: 2,000-line ACLs with nested object-groups,
   stateful security zones, and deep multi-clause BGP route-maps (``generate-heavy``)
 - Cold Pass 1 + Warm C2-JIT p50 iterations (``--iterations N``)
@@ -66,7 +66,12 @@ def _edge_p2p(edge_idx: int) -> tuple[int, int]:
 
 
 def _branch_lan_prefix(branch_idx: int) -> str:
-    return f"172.{24 + (branch_idx // 250)}.{branch_idx % 250 + 1}"
+    octet_b = (
+        24 + (branch_idx // 250)
+        if branch_idx < 1500
+        else 40 + ((branch_idx - 1500) // 250)
+    )
+    return f"172.{octet_b}.{branch_idx % 250 + 1}"
 
 
 def _generate_spines(

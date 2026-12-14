@@ -168,8 +168,18 @@ def _edge_p2p(edge_idx: int) -> tuple[int, int]:
 
 
 def branch_lan_prefix(branch_idx: int) -> str:
-    """Return the LAN /24 prefix base for branch ``branch_idx``."""
-    return f"172.{24 + (branch_idx // 250)}.{branch_idx % 250 + 1}"
+    """Return the LAN /24 prefix base for branch ``branch_idx``.
+
+    Indices ``< 1500`` use ``172.24..172.29``; indices ``>= 1500`` skip over
+    ``172.30..172.39`` (reserved for WAN edge LANs) to ``172.40+`` so large
+    topologies (e.g. 5,000 devices) never collide on LAN subnets.
+    """
+    octet_b = (
+        24 + (branch_idx // 250)
+        if branch_idx < 1500
+        else 40 + ((branch_idx - 1500) // 250)
+    )
+    return f"172.{octet_b}.{branch_idx % 250 + 1}"
 
 
 def generate_branches(
