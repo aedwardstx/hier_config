@@ -731,6 +731,11 @@ impl AnswerTable {
         self.rows.push(row);
     }
 
+    /// Truncates this table to at most `limit` rows.
+    pub fn truncate_rows(&mut self, limit: usize) {
+        self.rows.truncate(limit);
+    }
+
     /// Canonically sorts all rows by declared column order, breaking ties via
     /// full [`AnswerRow`] lexicographical ordering.
     pub fn sort_rows(&mut self) {

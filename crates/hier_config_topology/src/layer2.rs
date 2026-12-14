@@ -73,6 +73,8 @@ pub struct Layer2Topology {
     logical_interfaces: BTreeMap<String, BTreeMap<String, NodeInterface>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     broadcast_domains: Vec<BTreeSet<NodeInterface>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    broadcast_domain_vlans: Vec<Option<u16>>,
     #[serde(default, skip_serializing_if = "StpTopology::is_empty")]
     stp: StpTopology,
     #[serde(skip)]
@@ -98,6 +100,7 @@ impl Layer2Topology {
             edges: BTreeSet::new(),
             logical_interfaces: BTreeMap::new(),
             broadcast_domains: Vec::new(),
+            broadcast_domain_vlans: Vec::new(),
             stp: StpTopology::new(),
             endpoint_to_domains: HashMap::new(),
         }
@@ -182,13 +185,14 @@ impl Layer2Topology {
             }
         }
 
-        let broadcast_domains = uf.into_broadcast_domains();
+        let (broadcast_domains, broadcast_domain_vlans) = uf.into_broadcast_domains_with_vlans();
         let endpoint_to_domains = build_endpoint_to_domains(&broadcast_domains);
 
         Self {
             edges,
             logical_interfaces,
             broadcast_domains,
+            broadcast_domain_vlans,
             stp,
             endpoint_to_domains,
         }
@@ -221,6 +225,20 @@ impl Layer2Topology {
     /// [`NodeInterface`] endpoints.
     pub fn broadcast_domains(&self) -> &[BTreeSet<NodeInterface>] {
         &self.broadcast_domains
+    }
+
+    /// Returns the primary 802.1Q VLAN ID associated with broadcast domain `domain_id`, if any.
+    #[must_use]
+    pub fn broadcast_domain_vlan(&self, domain_id: usize) -> Option<u16> {
+        if let Some(&vlan) = self.broadcast_domain_vlans.get(domain_id) {
+            return vlan;
+        }
+        self.broadcast_domains.get(domain_id).and_then(|domain| {
+            domain
+                .iter()
+                .filter_map(|ep| parse_svi_vlan(&ep.interface))
+                .min()
+        })
     }
 
     /// Returns the primary Layer 2 broadcast-domain ID for `ep`, if any.
@@ -685,15 +703,23 @@ impl UnionFind {
         }
     }
 
-    fn into_broadcast_domains(mut self) -> Vec<BTreeSet<NodeInterface>> {
-        let mut grouped: BTreeMap<usize, BTreeSet<NodeInterface>> = BTreeMap::new();
+    fn into_broadcast_domains_with_vlans(
+        mut self,
+    ) -> (Vec<BTreeSet<NodeInterface>>, Vec<Option<u16>>) {
+        let mut grouped: BTreeMap<usize, (BTreeSet<NodeInterface>, Option<u16>)> = BTreeMap::new();
         for id in 0..self.nodes.len() {
             let root = self.find(id);
-            let iface = self.nodes[id].node_interface();
-            grouped.entry(root).or_default().insert(iface);
+            let node = &self.nodes[id];
+            let iface = node.node_interface();
+            let entry = grouped.entry(root).or_default();
+            entry.0.insert(iface);
+            if let Some(vlan) = node.vlan {
+                entry.1 = Some(entry.1.map_or(vlan, |existing| existing.min(vlan)));
+            }
         }
-        let mut domains: Vec<BTreeSet<NodeInterface>> = grouped.into_values().collect();
-        domains.sort();
-        domains
+        let mut domains: Vec<(BTreeSet<NodeInterface>, Option<u16>)> =
+            grouped.into_values().collect();
+        domains.sort_by(|a, b| a.0.cmp(&b.0));
+        domains.into_iter().unzip()
     }
 }

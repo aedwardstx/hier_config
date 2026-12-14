@@ -13,7 +13,7 @@ use crate::errors::{lower_err_to_py, render_err_to_py};
 use crate::root::{PyHConfig, create_py_hconfig};
 use crate::tree::PyRwLockExt;
 
-fn parse_platform_arg(platform_val: &Bound<'_, PyAny>) -> PyResult<Platform> {
+pub(crate) fn parse_platform_arg(platform_val: &Bound<'_, PyAny>) -> PyResult<Platform> {
     if let Ok(val) = platform_val.getattr("value")
         && let Ok(s) = val.extract::<String>()
     {
