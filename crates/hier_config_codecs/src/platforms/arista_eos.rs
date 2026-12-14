@@ -71,6 +71,7 @@ impl PlatformCodec for AristaEosCodec {
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
         let mut ip_routing_vrf_nodes: Vec<(NodeId, String)> = Vec::new();
+        let mut no_ip_routing_vrf_nodes: Vec<(NodeId, String)> = Vec::new();
         let mut pending_ospf_costs: Vec<(String, u32, NodeId)> = Vec::new();
         let mut pending_ospf_areas: Vec<(String, u32, NodeId)> = Vec::new();
 
@@ -81,6 +82,7 @@ impl PlatformCodec for AristaEosCodec {
                 &mut model,
                 consumed,
                 &mut ip_routing_vrf_nodes,
+                &mut no_ip_routing_vrf_nodes,
                 &mut pending_ospf_costs,
                 &mut pending_ospf_areas,
             );
@@ -109,12 +111,37 @@ impl PlatformCodec for AristaEosCodec {
 
         let routed_vrfs = ipv4_routed_vrfs(&model);
         for (node_id, vrf_name) in ip_routing_vrf_nodes {
-            if model.vrfs.contains_key(&vrf_name) && routed_vrfs.contains(&vrf_name) {
+            if routed_vrfs.contains(&vrf_name) {
+                model
+                    .vrfs
+                    .entry(vrf_name.clone())
+                    .or_insert_with(|| NeutralVrf {
+                        name: vrf_name.clone(),
+                        ..NeutralVrf::default()
+                    });
+                model
+                    .defined_structures
+                    .insert(StructureId::new(StructureKind::Vrf, vrf_name.clone()));
                 model.structure_references.push(StructureRef {
                     target: StructureId::new(StructureKind::Vrf, vrf_name.clone()),
                     context: format!("ip routing vrf {vrf_name}"),
                     line_text: Some(format!("ip routing vrf {vrf_name}")),
                 });
+                consumed.mark(node_id);
+            }
+        }
+        for (node_id, vrf_name) in no_ip_routing_vrf_nodes {
+            if !routed_vrfs.contains(&vrf_name) {
+                model
+                    .vrfs
+                    .entry(vrf_name.clone())
+                    .or_insert_with(|| NeutralVrf {
+                        name: vrf_name.clone(),
+                        ..NeutralVrf::default()
+                    });
+                model
+                    .defined_structures
+                    .insert(StructureId::new(StructureKind::Vrf, vrf_name));
                 consumed.mark(node_id);
             }
         }
@@ -221,6 +248,13 @@ fn canonicalize_eos_root_node_in_place(tree: &mut Tree, child_id: NodeId) {
 
     if let Some(rest) = trimmed.strip_prefix("interface ") {
         let raw_name = rest.trim();
+        if raw_name.eq_ignore_ascii_case("defaults") {
+            if tree.arena[child_id].text.as_ref() != trimmed {
+                let owned = trimmed.to_string();
+                tree.set_text(child_id, &owned);
+            }
+            return;
+        }
         let canonical_name = canonicalize_eos_interface_name_cow(raw_name);
         if matches!(canonical_name, Cow::Owned(_))
             || tree.arena[child_id].text.as_ref() != trimmed
@@ -569,13 +603,14 @@ fn canonicalize_acl_line_cow(line: &str, is_v6: bool) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
 fn lower_eos_root_node(
     tree: &Tree,
     child_id: NodeId,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
     ip_routing_vrf_nodes: &mut Vec<(NodeId, String)>,
+    no_ip_routing_vrf_nodes: &mut Vec<(NodeId, String)>,
     pending_ospf_costs: &mut Vec<(String, u32, NodeId)>,
     pending_ospf_areas: &mut Vec<(String, u32, NodeId)>,
 ) {
@@ -599,6 +634,11 @@ fn lower_eos_root_node(
         let vrf_name = rest.trim();
         if !vrf_name.is_empty() && node.is_leaf() {
             ip_routing_vrf_nodes.push((child_id, vrf_name.to_string()));
+        }
+    } else if let Some(rest) = text.strip_prefix("no ip routing vrf ") {
+        let vrf_name = rest.trim();
+        if !vrf_name.is_empty() && node.is_leaf() {
+            no_ip_routing_vrf_nodes.push((child_id, vrf_name.to_string()));
         }
     } else if let Some(rest) = text.strip_prefix("vlan ") {
         lower_vlan_stanza(tree, child_id, rest.trim(), model, consumed);
@@ -651,7 +691,7 @@ fn lower_eos_routing_root(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    if text.starts_with("ip prefix-list ") {
+    if text.starts_with("ip prefix-list ") || text.starts_with("ipv6 prefix-list ") {
         lower_prefix_list_node(tree, child_id, text, model, consumed);
     } else if text.starts_with("ip community-list ") {
         if is_leaf && lower_community_list_line(text, model) {
@@ -781,6 +821,9 @@ fn lower_eos_interface_or_vxlan(
     pending_ospf_costs: &mut Vec<(String, u32, NodeId)>,
     pending_ospf_areas: &mut Vec<(String, u32, NodeId)>,
 ) {
+    if raw_name.eq_ignore_ascii_case("defaults") {
+        return;
+    }
     if raw_name.to_ascii_lowercase().starts_with("vxlan") {
         lower_eos_vxlan_stanza(tree, node_id, model, consumed);
     } else {
@@ -1609,6 +1652,16 @@ fn ipv4_routed_vrfs(model: &NeutralConfig) -> BTreeSet<String> {
             vrfs.insert(route.vrf.clone());
         }
     }
+    for proc in &model.ospf_processes {
+        if proc.vrf != DEFAULT_VRF {
+            vrfs.insert(proc.vrf.clone());
+        }
+    }
+    for proc in &model.bgp_processes {
+        if proc.vrf != DEFAULT_VRF {
+            vrfs.insert(proc.vrf.clone());
+        }
+    }
     vrfs
 }
 
@@ -2174,12 +2227,14 @@ fn canonicalize_bgp_children_in_place(tree: &mut Tree, parent_id: NodeId) {
 fn canonicalize_eos_bgp_line(text: &str) -> Option<String> {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     match tokens.as_slice() {
-        ["neighbor", peer_s, "update-source", iface] if peer_s.parse::<IpAddr>().is_ok() => {
-            Some(format!(
-                "neighbor {peer_s} update-source {}",
-                canonicalize_eos_interface_name(iface)
-            ))
-        }
+        ["neighbor", peer_s, "update-source", iface] => Some(format!(
+            "neighbor {peer_s} update-source {}",
+            canonicalize_eos_interface_name(iface)
+        )),
+        ["neighbor", peer_s, "update-source", kind, num] => Some(format!(
+            "neighbor {peer_s} update-source {}",
+            canonicalize_eos_interface_name(&format!("{kind}{num}"))
+        )),
         ["neighbor", peer_s, "ebgp-multihop"] if peer_s.parse::<IpAddr>().is_ok() => {
             Some(format!("neighbor {peer_s} ebgp-multihop 255"))
         }
@@ -2239,7 +2294,10 @@ fn lower_prefix_list_node(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let Some(rest) = text.strip_prefix("ip prefix-list ") else {
+    let Some(rest) = text
+        .strip_prefix("ip prefix-list ")
+        .or_else(|| text.strip_prefix("ipv6 prefix-list "))
+    else {
         return;
     };
     let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -2247,6 +2305,7 @@ fn lower_prefix_list_node(
         let name = tokens[0];
         let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
         let mut any = false;
+        let mut all_consumed = true;
         for cid in children {
             if let Some(child) = tree.get(cid)
                 && child.is_leaf()
@@ -2254,9 +2313,11 @@ fn lower_prefix_list_node(
             {
                 consumed.mark(cid);
                 any = true;
+            } else {
+                all_consumed = false;
             }
         }
-        if any {
+        if any && all_consumed {
             consumed.mark(node_id);
         }
         return;
@@ -2283,6 +2344,9 @@ fn parse_eos_prefix_list_entry(name: &str, entry_text: &str, model: &mut Neutral
             return false;
         };
         idx += 2;
+        Some(seq)
+    } else if let Some(Ok(seq)) = tokens.get(idx).map(|s| s.parse::<u32>()) {
+        idx += 1;
         Some(seq)
     } else {
         None
@@ -2318,6 +2382,14 @@ fn parse_eos_prefix_list_entry(name: &str, entry_text: &str, model: &mut Neutral
                 let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok()) else {
                     return false;
                 };
+                max_prefix_len = Some(val);
+                idx += 2;
+            }
+            Some("eq") => {
+                let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok()) else {
+                    return false;
+                };
+                min_prefix_len = Some(val);
                 max_prefix_len = Some(val);
                 idx += 2;
             }
@@ -3160,6 +3232,10 @@ fn apply_eos_bgp_peer_group_tokens(
             pg.update_source = Some(canonicalize_eos_interface_name(iface));
             true
         }
+        ["update-source", kind, num] => {
+            pg.update_source = Some(canonicalize_eos_interface_name(&format!("{kind}{num}")));
+            true
+        }
         ["ebgp-multihop"] => {
             pg.ebgp_multihop = Some(255);
             true
@@ -3198,7 +3274,7 @@ fn apply_eos_bgp_peer_group_tokens(
             });
             true
         }
-        ["next-hop-self"] => {
+        ["next-hop-self"] | ["next-hop-self", "all"] => {
             pg.next_hop_self = true;
             true
         }
@@ -3206,7 +3282,11 @@ fn apply_eos_bgp_peer_group_tokens(
             pg.route_reflector_client = true;
             true
         }
-        ["send-community"] | ["send-community", "standard" | "both" | "extended"] => {
+        ["send-community", rest @ ..]
+            if rest
+                .iter()
+                .all(|t| matches!(*t, "standard" | "extended" | "large" | "both")) =>
+        {
             pg.send_community = true;
             true
         }
@@ -3324,6 +3404,10 @@ fn apply_eos_bgp_neighbor_tokens(
             nbr.update_source = Some(canonicalize_eos_interface_name(iface));
             true
         }
+        ["update-source", kind, num] => {
+            nbr.update_source = Some(canonicalize_eos_interface_name(&format!("{kind}{num}")));
+            true
+        }
         ["ebgp-multihop"] => {
             nbr.ebgp_multihop = Some(255);
             true
@@ -3362,7 +3446,7 @@ fn apply_eos_bgp_neighbor_tokens(
             });
             true
         }
-        ["next-hop-self"] => {
+        ["next-hop-self"] | ["next-hop-self", "all"] => {
             nbr.next_hop_self = true;
             true
         }
@@ -3370,7 +3454,11 @@ fn apply_eos_bgp_neighbor_tokens(
             nbr.route_reflector_client = true;
             true
         }
-        ["send-community"] | ["send-community", "standard" | "both" | "extended"] => {
+        ["send-community", rest @ ..]
+            if rest
+                .iter()
+                .all(|t| matches!(*t, "standard" | "extended" | "large" | "both")) =>
+        {
             nbr.send_community = true;
             true
         }
@@ -3467,7 +3555,11 @@ fn emit_prefix_lists(
 ) -> Result<(), RenderError> {
     for pl in prefix_lists.values() {
         for entry in &pl.entries {
-            let mut line = format!("ip prefix-list {}", pl.name);
+            let family = match entry.prefix {
+                IpPrefix::V4(_) => "ip",
+                IpPrefix::V6(_) => "ipv6",
+            };
+            let mut line = format!("{family} prefix-list {}", pl.name);
             if let Some(seq) = entry.sequence {
                 let _ = write!(line, " seq {seq}");
             }
