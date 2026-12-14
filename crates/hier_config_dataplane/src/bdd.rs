@@ -1,6 +1,7 @@
 //! Arena-backed Reduced Ordered Binary Decision Diagram (ROBDD) engine with
-//! complement edges, packed 16-byte intrusive nodes, bounded direct-mapped
-//! apply caches, and mark-and-sweep garbage collection.
+//! complement edges, packed 12-byte nodes, flat SIMD-probed `SwissTable` unique
+//! table, bounded direct-mapped apply caches, and mark-and-sweep garbage
+//! collection.
 //!
 //! Every boolean operation maintains the canonical Brace–Rudell–Bryant (1990)
 //! complement-edge ROBDD invariants:
@@ -18,6 +19,9 @@
 use std::error::Error;
 use std::fmt;
 
+use hier_config_simd::{
+    CTRL_EMPTY, SWISSTABLE_GROUP_WIDTH, probe_empty_group16_simd, probe_h2_group16_simd,
+};
 use rustc_hash::FxHashMap;
 
 const INITIAL_BUCKET_CAP: usize = 1024;
@@ -104,15 +108,16 @@ impl fmt::Display for BddLimitError {
 
 impl Error for BddLimitError {}
 
-/// Packed 16-byte ROBDD decision node with intrusive hash-chain / free-list link.
+/// Packed 12-byte ROBDD decision node.
 #[derive(Debug, Clone, Copy)]
 struct BddNode {
     var: BddVar,
     mark_gen: u16,
     low: BddId,
     high: BddId,
-    next_hash: u32,
 }
+
+const _: () = assert!(size_of::<BddNode>() == 12);
 
 #[derive(Debug, Clone, Copy)]
 struct BinaryCacheEntry {
@@ -147,12 +152,13 @@ impl IteCacheEntry {
 }
 
 /// Arena-allocated Complement-Edge Reduced Ordered Binary Decision Diagram manager
-/// with intrusive hash-consing, bounded lossy apply caches, and mark-and-sweep GC.
+/// with SIMD-probed `SwissTable` hash-consing, bounded lossy apply caches, and mark-and-sweep GC.
 #[derive(Debug, Clone)]
 pub struct BddArena {
     nodes: Vec<BddNode>,
-    buckets: Vec<u32>,
-    free_head: u32,
+    ctrl: Vec<u8>,
+    slots: Vec<u32>,
+    free_slots: Vec<u32>,
     live_nodes: usize,
     gc_gen: u16,
     and_cache: Vec<BinaryCacheEntry>,
@@ -185,17 +191,17 @@ impl BddArena {
             mark_gen: 0,
             low: BddId::FALSE,
             high: BddId::FALSE,
-            next_hash: EMPTY_SLOT,
         };
         let node_cap = max_nodes.min(INITIAL_BUCKET_CAP);
         let mut nodes = Vec::with_capacity(node_cap.saturating_add(1));
         nodes.push(sentinel);
-        let bucket_cap = (node_cap.next_power_of_two()).max(64);
+        let table_cap = (node_cap.next_power_of_two()).max(64);
         let apply_cap = INITIAL_APPLY_CAP.min(max_nodes.next_power_of_two().max(64));
         Self {
             nodes,
-            buckets: vec![EMPTY_SLOT; bucket_cap],
-            free_head: EMPTY_SLOT,
+            ctrl: vec![CTRL_EMPTY; table_cap],
+            slots: vec![EMPTY_SLOT; table_cap],
+            free_slots: Vec::new(),
             live_nodes: 0,
             gc_gen: 1,
             and_cache: vec![BinaryCacheEntry::EMPTY; apply_cap],
@@ -263,7 +269,8 @@ impl BddArena {
             }
         }
 
-        self.buckets.fill(EMPTY_SLOT);
+        self.ctrl.fill(CTRL_EMPTY);
+        self.slots.fill(EMPTY_SLOT);
         self.and_cache.fill(BinaryCacheEntry::EMPTY);
         if !self.xor_cache.is_empty() {
             self.xor_cache.fill(BinaryCacheEntry::EMPTY);
@@ -274,27 +281,23 @@ impl BddArena {
 
         let prev_live = self.live_nodes;
         let mut new_live = 0usize;
-        let mut free_head = EMPTY_SLOT;
-        let mask = self.buckets.len() - 1;
+        self.free_slots.clear();
 
         for idx in 1..self.nodes.len() {
             #[allow(clippy::cast_possible_truncation)]
             let slot = idx as u32;
             let node = self.nodes[idx];
             if node.mark_gen == epoch {
-                let bucket = hash_node(node.var, node.low, node.high) & mask;
-                self.nodes[idx].next_hash = self.buckets[bucket];
-                self.buckets[bucket] = slot;
+                let hash = hash_node(node.var, node.low, node.high);
+                Self::insert_unique_slot(&mut self.ctrl, &mut self.slots, hash, slot);
                 new_live += 1;
             } else {
                 self.nodes[idx].mark_gen = 0;
-                self.nodes[idx].next_hash = free_head;
-                free_head = slot;
+                self.free_slots.push(slot);
             }
         }
 
         self.live_nodes = new_live;
-        self.free_head = free_head;
         prev_live.saturating_sub(new_live)
     }
 
@@ -717,15 +720,9 @@ impl BddArena {
         };
 
         let hash = hash_node(var, c_low, c_high);
-        let bucket = hash & (self.buckets.len() - 1);
-        let mut cur = self.buckets[bucket];
-        while cur != EMPTY_SLOT {
-            let n = self.nodes[cur as usize];
-            if n.var == var && n.low == c_low && n.high == c_high {
-                let id = BddId::from_slot(cur);
-                return Ok(if complement { id.negate() } else { id });
-            }
-            cur = n.next_hash;
+        if let Some(existing_slot) = self.find_unique_slot(hash, var, c_low, c_high) {
+            let id = BddId::from_slot(existing_slot);
+            return Ok(if complement { id.negate() } else { id });
         }
 
         if self.live_nodes >= self.max_nodes {
@@ -735,12 +732,14 @@ impl BddArena {
             });
         }
 
-        if self.live_nodes.saturating_mul(4) >= self.buckets.len().saturating_mul(3) {
-            self.rehash_buckets();
+        if self.live_nodes.saturating_mul(4) >= self.ctrl.len().saturating_mul(3) {
+            self.rehash_unique_table();
             self.maybe_grow_apply_caches();
         }
 
-        let slot = if self.free_head == EMPTY_SLOT {
+        let slot = if let Some(recycled) = self.free_slots.pop() {
+            recycled
+        } else {
             let next_idx = self.nodes.len();
             // Reserve bit 0 for the complement flag (slot must fit in 31 bits).
             let Ok(raw_slot) = u32::try_from(next_idx) else {
@@ -760,46 +759,89 @@ impl BddArena {
                 mark_gen: 0,
                 low: BddId::FALSE,
                 high: BddId::FALSE,
-                next_hash: EMPTY_SLOT,
             });
             raw_slot
-        } else {
-            let recycled = self.free_head;
-            self.free_head = self.nodes[recycled as usize].next_hash;
-            recycled
         };
 
-        let write_bucket = hash & (self.buckets.len() - 1);
         self.nodes[slot as usize] = BddNode {
             var,
             mark_gen: self.gc_gen,
             low: c_low,
             high: c_high,
-            next_hash: self.buckets[write_bucket],
         };
-        self.buckets[write_bucket] = slot;
+        Self::insert_unique_slot(&mut self.ctrl, &mut self.slots, hash, slot);
         self.live_nodes += 1;
 
         let id = BddId::from_slot(slot);
         Ok(if complement { id.negate() } else { id })
     }
 
-    fn rehash_buckets(&mut self) {
-        let new_len = self.buckets.len().saturating_mul(2);
-        let mut new_buckets = vec![EMPTY_SLOT; new_len];
-        let mask = new_len - 1;
-        for &head in &self.buckets {
-            let mut cur = head;
-            while cur != EMPTY_SLOT {
-                let node = self.nodes[cur as usize];
-                let next = node.next_hash;
-                let b = hash_node(node.var, node.low, node.high) & mask;
-                self.nodes[cur as usize].next_hash = new_buckets[b];
-                new_buckets[b] = cur;
-                cur = next;
+    fn find_unique_slot(&self, hash: u64, var: BddVar, low: BddId, high: BddId) -> Option<u32> {
+        let tag = h2_tag(hash);
+        let group_mask = (self.ctrl.len() / SWISSTABLE_GROUP_WIDTH) - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut group = ((hash as usize) >> 4) & group_mask;
+        let mut step = 0usize;
+        loop {
+            let base = group * SWISSTABLE_GROUP_WIDTH;
+            let ctrl_group: &[u8; 16] = self.ctrl[base..base + SWISSTABLE_GROUP_WIDTH]
+                .try_into()
+                .unwrap_or_else(|_| unreachable!());
+            let mut matches = probe_h2_group16_simd(ctrl_group, tag);
+            while matches != 0 {
+                let offset = matches.trailing_zeros() as usize;
+                matches &= matches - 1;
+                let slot = self.slots[base + offset];
+                let n = self.nodes[slot as usize];
+                if n.var == var && n.low == low && n.high == high {
+                    return Some(slot);
+                }
+            }
+            if probe_empty_group16_simd(ctrl_group) != 0 {
+                return None;
+            }
+            step += 1;
+            group = (group + step) & group_mask;
+        }
+    }
+
+    fn insert_unique_slot(ctrl: &mut [u8], slots: &mut [u32], hash: u64, slot: u32) {
+        let tag = h2_tag(hash);
+        let group_mask = (ctrl.len() / SWISSTABLE_GROUP_WIDTH) - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut group = ((hash as usize) >> 4) & group_mask;
+        let mut step = 0usize;
+        loop {
+            let base = group * SWISSTABLE_GROUP_WIDTH;
+            let ctrl_group: &[u8; 16] = ctrl[base..base + SWISSTABLE_GROUP_WIDTH]
+                .try_into()
+                .unwrap_or_else(|_| unreachable!());
+            let empty_mask = probe_empty_group16_simd(ctrl_group);
+            if empty_mask != 0 {
+                let offset = empty_mask.trailing_zeros() as usize;
+                ctrl[base + offset] = tag;
+                slots[base + offset] = slot;
+                return;
+            }
+            step += 1;
+            group = (group + step) & group_mask;
+        }
+    }
+
+    fn rehash_unique_table(&mut self) {
+        let new_len = self.ctrl.len().saturating_mul(2);
+        let mut new_ctrl = vec![CTRL_EMPTY; new_len];
+        let mut new_slots = vec![EMPTY_SLOT; new_len];
+        for (i, &c) in self.ctrl.iter().enumerate() {
+            if c != CTRL_EMPTY {
+                let slot = self.slots[i];
+                let node = self.nodes[slot as usize];
+                let hash = hash_node(node.var, node.low, node.high);
+                Self::insert_unique_slot(&mut new_ctrl, &mut new_slots, hash, slot);
             }
         }
-        self.buckets = new_buckets;
+        self.ctrl = new_ctrl;
+        self.slots = new_slots;
     }
 
     fn maybe_grow_apply_caches(&mut self) {
@@ -867,14 +909,18 @@ const fn ordered_pair(a: BddId, b: BddId) -> (BddId, BddId) {
     if a.0 <= b.0 { (a, b) } else { (b, a) }
 }
 
-#[allow(clippy::cast_possible_truncation)]
-const fn hash_node(var: BddVar, low: BddId, high: BddId) -> usize {
+const fn hash_node(var: BddVar, low: BddId, high: BddId) -> u64 {
     let mut h = (var as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^= (low.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h = h.rotate_left(27);
     h ^= (high.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^= h >> 31;
-    h as usize
+    h
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn h2_tag(hash: u64) -> u8 {
+    ((hash >> 57) as u8) & 0x7F
 }
 
 #[allow(clippy::cast_possible_truncation)]

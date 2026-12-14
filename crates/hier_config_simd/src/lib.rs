@@ -18,6 +18,19 @@ pub use text::{
     toggle_double_quote_state_simd,
 };
 
+pub mod bitset_ops;
+pub mod swisstable;
+
+pub use bitset_ops::{
+    BITMAP_WORDS, array_intersect_u16_simd, array_intersect_u16_simd_with_level, bitmap_and_simd,
+    bitmap_and_simd_with_level, bitmap_diff_simd, bitmap_diff_simd_with_level, bitmap_or_simd,
+    bitmap_or_simd_with_level, bitmap_union_with_simd, bitmap_union_with_simd_with_level,
+};
+pub use swisstable::{
+    CTRL_EMPTY, SWISSTABLE_GROUP_WIDTH, probe_empty_group16_simd,
+    probe_empty_group16_simd_with_level, probe_h2_group16_simd, probe_h2_group16_simd_with_level,
+};
+
 static SIMD_LEVEL: OnceLock<Level> = OnceLock::new();
 
 /// Returns the cached runtime-detected SIMD [`Level`] for the current CPU.
