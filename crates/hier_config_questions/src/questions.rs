@@ -2274,8 +2274,8 @@ impl EdgesQuestion {
             AnswerColumn::new("interface2", AnswerColumnType::String),
             AnswerColumn::new("vlan2", AnswerColumnType::Integer),
         ];
-        let mut rows = Vec::with_capacity(self.effective_capacity(topology.layer2.edges().len()));
-        for edge in topology.layer2.edges() {
+        let mut rows = Vec::with_capacity(self.effective_capacity(topology.layer2.len()));
+        for edge in topology.layer2.edges_iter() {
             if self.limit.is_some_and(|limit| rows.len() >= limit) {
                 break;
             }
@@ -2284,11 +2284,11 @@ impl EdgesQuestion {
             }
             rows.push(
                 AnswerRow::new()
-                    .with_value("node1", edge.node1.node.clone())
-                    .with_value("interface1", edge.node1.interface.clone())
+                    .with_value("node1", edge.node1.node)
+                    .with_value("interface1", edge.node1.interface)
                     .with_value("vlan1", edge.node1.vlan)
-                    .with_value("node2", edge.node2.node.clone())
-                    .with_value("interface2", edge.node2.interface.clone())
+                    .with_value("node2", edge.node2.node)
+                    .with_value("interface2", edge.node2.interface)
                     .with_value("vlan2", edge.node2.vlan),
             );
         }
@@ -2303,22 +2303,25 @@ impl EdgesQuestion {
             AnswerColumn::new("Endpoint_Count", AnswerColumnType::Integer),
             AnswerColumn::new("Sample_Endpoints", AnswerColumnType::String),
         ];
-        let domains = topology.layer2.broadcast_domains();
-        let mut rows = Vec::with_capacity(self.effective_capacity(domains.len()));
-        for (domain_id, domain) in domains.iter().enumerate() {
+        let domain_count = topology.layer2.broadcast_domain_count();
+        let mut rows = Vec::with_capacity(self.effective_capacity(domain_count));
+        for domain_id in 0..domain_count {
             if self.limit.is_some_and(|limit| rows.len() >= limit) {
                 break;
             }
             if !self.nodes.is_empty()
-                && !domain
-                    .iter()
+                && !topology
+                    .layer2
+                    .broadcast_domain_endpoints(domain_id)
                     .any(|ep| self.nodes.iter().any(|n| n == &ep.node))
             {
                 continue;
             }
             let vlan = topology.layer2.broadcast_domain_vlan(domain_id);
+            let endpoints = topology.layer2.broadcast_domain_endpoints(domain_id);
+            let endpoint_count = endpoints.len();
             let mut sample = String::new();
-            for (idx, ep) in domain.iter().take(MAX_SAMPLE_ENDPOINTS).enumerate() {
+            for (idx, ep) in endpoints.take(MAX_SAMPLE_ENDPOINTS).enumerate() {
                 if idx > 0 {
                     sample.push_str(", ");
                 }
@@ -2326,16 +2329,16 @@ impl EdgesQuestion {
                 sample.push(':');
                 sample.push_str(&ep.interface);
             }
-            if domain.len() > MAX_SAMPLE_ENDPOINTS {
+            if endpoint_count > MAX_SAMPLE_ENDPOINTS {
                 use std::fmt::Write as _;
-                let remaining = domain.len() - MAX_SAMPLE_ENDPOINTS;
+                let remaining = endpoint_count - MAX_SAMPLE_ENDPOINTS;
                 let _ = write!(sample, ", ... (+{remaining} more)");
             }
             rows.push(
                 AnswerRow::new()
                     .with_value("Domain_Id", domain_id as u64)
                     .with_value("Vlan", vlan)
-                    .with_value("Endpoint_Count", domain.len() as u64)
+                    .with_value("Endpoint_Count", endpoint_count as u64)
                     .with_value("Sample_Endpoints", sample),
             );
         }
