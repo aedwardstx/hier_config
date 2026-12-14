@@ -39,7 +39,7 @@ print("\n".join(nc.residual_config.to_lines()))
 snap = NetworkSnapshot()
 snap.add_device("sample-1", nc)
 ledger = snap.unknowns_ledger()
-for row in ledger.rows:
+for row in ledger.rows():
     print(row)
 ```
 
