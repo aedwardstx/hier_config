@@ -664,6 +664,41 @@ impl BgpPathAttrArena {
         self.intern(attrs)
     }
 
+    /// Builds a [`BgpPathAttrs`] directly from a convergence-internal
+    /// [`crate::control_plane::ConvBgpRoute`] without cloning into a temporary [`BgpRoute`].
+    pub(crate) fn intern_from_conv_bgp_route(
+        &mut self,
+        route: &crate::control_plane::ConvBgpRoute,
+    ) -> PathAttrId {
+        let mut packed = Vec::new();
+        let mut ext = Vec::new();
+        for comm in route.communities() {
+            if let Some(p) = pack_community(comm) {
+                packed.push(p);
+            } else {
+                ext.push(self.ext_communities.intern(comm));
+            }
+        }
+        packed.sort_unstable();
+        packed.dedup();
+        ext.sort_unstable();
+        ext.dedup();
+        let attrs = BgpPathAttrs {
+            weight: route.weight,
+            local_pref: route.local_preference,
+            med: route.med,
+            origin: route.origin,
+            is_ebgp: route.is_ebgp,
+            locally_originated: route.locally_originated,
+            tag: route.tag,
+            as_path: route.as_path().into(),
+            confed_as_path: route.confed_as_path().into(),
+            communities: packed.into_boxed_slice(),
+            ext_communities: ext.into_boxed_slice(),
+        };
+        self.intern(attrs)
+    }
+
     /// Resolves `id` back to its [`BgpPathAttrs`].
     #[must_use]
     pub fn get(&self, id: PathAttrId) -> Option<&BgpPathAttrs> {
@@ -1446,6 +1481,94 @@ impl PackedBgpTable {
         }
     }
 
+    /// Packs a convergence-internal `BTreeMap<IpPrefix, ConvBgpRoute>` Loc-RIB directly into a
+    /// [`PackedBgpTable`] without intermediate [`BgpRoute`] allocations.
+    pub(crate) fn from_conv_bgp_loc_rib(
+        routes: &BTreeMap<IpPrefix, crate::control_plane::ConvBgpRoute>,
+        arena: &mut RouteArena,
+    ) -> Self {
+        let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
+        let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
+        let mut next_hops: Vec<IpAddr> = Vec::new();
+        let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
+        let mut attr_memo: FxHashMap<ConvAttrCacheKey, PathAttrId> = FxHashMap::default();
+        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(routes.len());
+
+        for (&prefix, route) in routes {
+            let prefix_id = arena.prefixes.intern(prefix);
+            let attr_id = intern_conv_route_attr(route, arena, &mut attr_memo);
+            let peer_slot = *peer_map
+                .entry((route.peer_ip, route.origin_router_id))
+                .or_insert_with(|| {
+                    let idx = u16::try_from(peers.len()).unwrap_or_else(|_| unreachable!());
+                    peers.push((route.peer_ip, route.origin_router_id));
+                    idx
+                });
+            let nh_slot = *nh_map.entry(route.next_hop).or_insert_with(|| {
+                let idx = u16::try_from(next_hops.len()).unwrap_or_else(|_| unreachable!());
+                next_hops.push(route.next_hop);
+                idx
+            });
+            entries.push(PackedBgpEntry {
+                prefix: prefix_id,
+                attr: attr_id,
+                peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
+            });
+        }
+        entries.sort_unstable();
+        Self {
+            entries: Arc::from(entries),
+            peers: peers.into_boxed_slice(),
+            next_hops: next_hops.into_boxed_slice(),
+        }
+    }
+
+    /// Packs a convergence-internal multi-route `BTreeMap<IpPrefix, Vec<ConvBgpRoute>>` directly
+    /// into a [`PackedBgpTable`], preserving exact per-prefix route rank order via a stable sort
+    /// on [`PrefixId`].
+    pub(crate) fn from_conv_bgp_multi_rib(
+        routes: &BTreeMap<IpPrefix, Vec<crate::control_plane::ConvBgpRoute>>,
+        arena: &mut RouteArena,
+    ) -> Self {
+        let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
+        let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
+        let mut next_hops: Vec<IpAddr> = Vec::new();
+        let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
+        let mut attr_memo: FxHashMap<ConvAttrCacheKey, PathAttrId> = FxHashMap::default();
+        let total_routes: usize = routes.values().map(Vec::len).sum();
+        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(total_routes);
+
+        for (&prefix, route_list) in routes {
+            let prefix_id = arena.prefixes.intern(prefix);
+            for route in route_list {
+                let attr_id = intern_conv_route_attr(route, arena, &mut attr_memo);
+                let peer_slot = *peer_map
+                    .entry((route.peer_ip, route.origin_router_id))
+                    .or_insert_with(|| {
+                        let idx = u16::try_from(peers.len()).unwrap_or_else(|_| unreachable!());
+                        peers.push((route.peer_ip, route.origin_router_id));
+                        idx
+                    });
+                let nh_slot = *nh_map.entry(route.next_hop).or_insert_with(|| {
+                    let idx = u16::try_from(next_hops.len()).unwrap_or_else(|_| unreachable!());
+                    next_hops.push(route.next_hop);
+                    idx
+                });
+                entries.push(PackedBgpEntry {
+                    prefix: prefix_id,
+                    attr: attr_id,
+                    peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
+                });
+            }
+        }
+        entries.sort_by_key(|e| e.prefix);
+        Self {
+            entries: Arc::from(entries),
+            peers: peers.into_boxed_slice(),
+            next_hops: next_hops.into_boxed_slice(),
+        }
+    }
+
     /// Reconstructs a `BTreeMap<IpPrefix, Vec<BgpRoute>>` using `arena`, preserving the
     /// exact per-prefix route order stored in this table.
     #[must_use]
@@ -1459,7 +1582,52 @@ impl PackedBgpTable {
         out
     }
 
-    fn unpack_entry(
+    /// Reconstructs a `BTreeMap<IpPrefix, Vec<BgpRoute>>` by combining `self` (the best-path
+    /// Loc-RIB) with a sparse `overrides` [`PackedBgpTable`] containing only prefixes with
+    /// multiple ranked routes.
+    #[must_use]
+    pub fn to_bgp_multi_rib_with_overrides(
+        &self,
+        overrides: &Self,
+        arena: &RouteArena,
+    ) -> BTreeMap<IpPrefix, Vec<BgpRoute>> {
+        let mut out: BTreeMap<IpPrefix, Vec<BgpRoute>> = BTreeMap::new();
+        for &entry in self.entries.iter() {
+            let ov_slice = overrides.lookup_prefix_id(entry.prefix);
+            if ov_slice.is_empty() {
+                if let Some((prefix, route)) = self.unpack_entry(entry, arena) {
+                    out.insert(prefix, vec![route]);
+                }
+            } else if let Some(prefix) = arena.prefixes.get(entry.prefix) {
+                let mut routes = Vec::with_capacity(ov_slice.len());
+                for &ov_entry in ov_slice {
+                    if let Some((_, route)) = overrides.unpack_entry(ov_entry, arena) {
+                        routes.push(route);
+                    }
+                }
+                if !routes.is_empty() {
+                    out.insert(prefix, routes);
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolves the `(peer_ip, origin_router_id)` pair for `entry`.
+    #[must_use]
+    pub fn peer_for(&self, entry: PackedBgpEntry) -> Option<(IpAddr, Ipv4Addr)> {
+        self.peers.get(usize::from(entry.peer_slot())).copied()
+    }
+
+    /// Resolves the BGP next-hop IP for `entry`.
+    #[must_use]
+    pub fn next_hop_for(&self, entry: PackedBgpEntry) -> Option<IpAddr> {
+        self.next_hops.get(usize::from(entry.nh_slot())).copied()
+    }
+
+    /// Unpacks a single [`PackedBgpEntry`] into `(IpPrefix, BgpRoute)`.
+    #[must_use]
+    pub fn unpack_entry(
         &self,
         entry: PackedBgpEntry,
         arena: &RouteArena,
@@ -1542,6 +1710,28 @@ impl PackedBgpTable {
             + self.peers.len() * size_of::<(IpAddr, Ipv4Addr)>()
             + self.next_hops.len() * size_of::<IpAddr>()
     }
+}
+
+type ConvAttrCacheKey = (u32, u32, u32, BgpOrigin, bool, bool, Option<u32>, usize);
+
+fn intern_conv_route_attr(
+    route: &crate::control_plane::ConvBgpRoute,
+    arena: &mut RouteArena,
+    attr_memo: &mut FxHashMap<ConvAttrCacheKey, PathAttrId>,
+) -> PathAttrId {
+    let key = (
+        route.weight,
+        route.local_preference,
+        route.med,
+        route.origin,
+        route.is_ebgp,
+        route.locally_originated,
+        route.tag,
+        route.attrs.ptr_addr(),
+    );
+    *attr_memo
+        .entry(key)
+        .or_insert_with(|| arena.path_attrs.intern_from_conv_bgp_route(route))
 }
 
 fn intern_iface<'a>(

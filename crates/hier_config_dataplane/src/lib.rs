@@ -156,13 +156,9 @@ pub(crate) fn parallel_worker_count(item_count: usize) -> usize {
     cpus.min(item_count / 4).max(1)
 }
 
-#[derive(Debug)]
-enum CompactBgpMultiTable {
-    /// Exact 1-to-1 match with `packed_bgp_loc[node][vrf]` (each prefix wrapped in a 1-element `Vec`).
-    SameAsLoc,
-    /// Distinct multipath or backup candidate list packed into `route_arena`.
-    Packed(PackedBgpTable),
-}
+/// Bounded device batch size for parallel FIB compilation so transient per-thread
+/// `SharedFibCache`s and un-deduplicated tries stay `O(FIB_CHUNK_SIZE)`.
+const FIB_CHUNK_SIZE: usize = 64;
 
 type LazyBgpLocMap =
     BTreeMap<String, BTreeMap<String, OnceLock<BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>>;
@@ -176,8 +172,10 @@ struct ConvergedState {
     packed_ribs: BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
     total_rib_routes: usize,
     packed_bgp_loc: BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
-    packed_bgp_multipath: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
-    packed_backup_bgp: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
+    /// Sparse per-`(node, vrf)` packed overrides for prefixes with `> 1` ECMP winner.
+    packed_bgp_multipath: BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
+    /// Sparse per-`(node, vrf)` packed overrides for prefixes with `> 1` ranked candidate.
+    packed_backup_bgp: BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
     unpacked_ribs: OnceLock<BTreeMap<String, BTreeMap<String, VrfRib>>>,
     unpacked_vrf_ribs: BTreeMap<String, BTreeMap<String, OnceLock<VrfRib>>>,
     unpacked_bgp_loc: LazyBgpLocMap,
@@ -319,8 +317,7 @@ impl Dataplane {
             tracks,
         );
 
-        let mut arena = cp.route_arena;
-        let mut rib_cache = cp.rib_cache;
+        let route_arena = Arc::new(cp.route_arena);
         let packed_ribs = cp.packed_ribs;
         let total_rib_routes = cp.total_rib_routes;
 
@@ -335,16 +332,8 @@ impl Dataplane {
             })
             .collect();
 
-        // Pack and drop BGP tables immediately before FIB compilation to minimize peak RSS.
-        let packed_bgp = pack_bgp_tables(
-            cp.bgp_loc_ribs,
-            cp.bgp_multipath_overrides,
-            cp.backup_bgp_overrides,
-            &mut arena,
-            &mut rib_cache,
-        );
-        drop(rib_cache);
-        let route_arena = Arc::new(arena);
+        let (unpacked_bgp_loc, unpacked_bgp_multipath, unpacked_backup_bgp) =
+            build_lazy_bgp_slots(&cp.packed_bgp_loc);
 
         let (fibs, lazy_fib_slots) = if lazy_fibs {
             let mut slots: BTreeMap<String, BTreeMap<String, OnceLock<VrfFib>>> = BTreeMap::new();
@@ -376,14 +365,14 @@ impl Dataplane {
                     route_arena,
                     packed_ribs,
                     total_rib_routes,
-                    packed_bgp_loc: packed_bgp.packed_bgp_loc,
-                    packed_bgp_multipath: packed_bgp.packed_bgp_multipath,
-                    packed_backup_bgp: packed_bgp.packed_backup_bgp,
+                    packed_bgp_loc: cp.packed_bgp_loc,
+                    packed_bgp_multipath: cp.packed_bgp_multipath_overrides,
+                    packed_backup_bgp: cp.packed_backup_bgp_overrides,
                     unpacked_ribs: OnceLock::new(),
                     unpacked_vrf_ribs,
-                    unpacked_bgp_loc: packed_bgp.unpacked_bgp_loc,
-                    unpacked_bgp_multipath: packed_bgp.unpacked_bgp_multipath,
-                    unpacked_backup_bgp: packed_bgp.unpacked_backup_bgp,
+                    unpacked_bgp_loc,
+                    unpacked_bgp_multipath,
+                    unpacked_backup_bgp,
                     isis_adjacencies: cp.isis_adjacencies,
                     eigrp_adjacencies: cp.eigrp_adjacencies,
                     compact_evpn: cp.evpn_ribs,
@@ -782,17 +771,13 @@ impl Dataplane {
             }
         }
         for vrfs in conv.packed_bgp_multipath.values() {
-            for entry in vrfs.values() {
-                if let CompactBgpMultiTable::Packed(packed) = entry {
-                    packed_route_bytes += packed.packed_bytes();
-                }
+            for packed in vrfs.values() {
+                packed_route_bytes += packed.packed_bytes();
             }
         }
         for vrfs in conv.packed_backup_bgp.values() {
-            for entry in vrfs.values() {
-                if let CompactBgpMultiTable::Packed(packed) = entry {
-                    packed_route_bytes += packed.packed_bytes();
-                }
+            for packed in vrfs.values() {
+                packed_route_bytes += packed.packed_bytes();
             }
         }
 
@@ -816,136 +801,43 @@ impl Dataplane {
     }
 }
 
-struct PackedBgpTables {
-    packed_bgp_loc: BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
-    packed_bgp_multipath: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
-    packed_backup_bgp: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
-    unpacked_bgp_loc: LazyBgpLocMap,
-    unpacked_bgp_multipath: LazyBgpMultiMap,
-    unpacked_backup_bgp: LazyBgpMultiMap,
-}
-
-fn pack_bgp_multi_from_overrides(
-    temp_loc: &BTreeMap<hier_config_ir::IpPrefix, BgpRoute>,
-    mut overrides: BTreeMap<hier_config_ir::IpPrefix, Vec<control_plane::ConvBgpRoute>>,
-    arena: &mut RouteArena,
-) -> CompactBgpMultiTable {
-    if overrides.is_empty() {
-        return CompactBgpMultiTable::SameAsLoc;
-    }
-    let mut temp_multi: BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>> = BTreeMap::new();
-    for (&prefix, best) in temp_loc {
-        let group = if let Some(conv_routes) = overrides.remove(&prefix) {
-            conv_routes
-                .iter()
-                .map(control_plane::ConvBgpRoute::to_bgp_route)
-                .collect()
-        } else {
-            vec![best.clone()]
-        };
-        temp_multi.insert(prefix, group);
-    }
-    CompactBgpMultiTable::Packed(PackedBgpTable::from_bgp_multi_rib(&temp_multi, arena))
-}
-
-fn pack_bgp_tables(
-    bgp_loc_ribs: BTreeMap<
-        String,
-        BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, control_plane::ConvBgpRoute>>,
-    >,
-    mut bgp_multipath_overrides: BTreeMap<
-        String,
-        BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<control_plane::ConvBgpRoute>>>,
-    >,
-    mut backup_bgp_overrides: BTreeMap<
-        String,
-        BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<control_plane::ConvBgpRoute>>>,
-    >,
-    arena: &mut RouteArena,
-    rib_cache: &mut SharedRibCache,
-) -> PackedBgpTables {
-    let mut packed_bgp_loc: BTreeMap<String, BTreeMap<String, PackedBgpTable>> = BTreeMap::new();
+fn build_lazy_bgp_slots(
+    packed_bgp_loc: &BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
+) -> (LazyBgpLocMap, LazyBgpMultiMap, LazyBgpMultiMap) {
     let mut unpacked_bgp_loc: LazyBgpLocMap = BTreeMap::new();
-    let mut packed_bgp_multipath: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>> =
-        BTreeMap::new();
     let mut unpacked_bgp_multipath: LazyBgpMultiMap = BTreeMap::new();
-    let mut packed_backup_bgp: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>> =
-        BTreeMap::new();
     let mut unpacked_backup_bgp: LazyBgpMultiMap = BTreeMap::new();
-
-    for (node, vrfs) in bgp_loc_ribs {
-        let mut node_mp_overrides = bgp_multipath_overrides.remove(&node);
-        let mut node_backup_overrides = backup_bgp_overrides.remove(&node);
-        let mut node_loc_packed = BTreeMap::new();
-        let mut node_loc_slots = BTreeMap::new();
-        let mut node_mp_packed = BTreeMap::new();
-        let mut node_mp_slots = BTreeMap::new();
-        let mut node_backup_packed = BTreeMap::new();
-        let mut node_backup_slots = BTreeMap::new();
-
-        for (vrf, loc_rib) in vrfs {
-            if loc_rib.is_empty() {
-                continue;
-            }
-            let temp_loc: BTreeMap<hier_config_ir::IpPrefix, BgpRoute> = loc_rib
-                .into_iter()
-                .map(|(prefix, route)| (prefix, route.to_bgp_route()))
-                .collect();
-            let mut packed_loc = PackedBgpTable::from_bgp_loc_rib(&temp_loc, arena);
-            rib_cache.intern_bgp(&mut packed_loc);
-            node_loc_packed.insert(vrf.clone(), packed_loc);
-            node_loc_slots.insert(vrf.clone(), OnceLock::new());
-
-            let compact_mp = node_mp_overrides
-                .as_mut()
-                .and_then(|m| m.remove(&vrf))
-                .map_or(CompactBgpMultiTable::SameAsLoc, |ov| {
-                    pack_bgp_multi_from_overrides(&temp_loc, ov, arena)
-                });
-            node_mp_packed.insert(vrf.clone(), compact_mp);
-            node_mp_slots.insert(vrf.clone(), OnceLock::new());
-
-            let compact_backup = node_backup_overrides
-                .as_mut()
-                .and_then(|m| m.remove(&vrf))
-                .map_or(CompactBgpMultiTable::SameAsLoc, |ov| {
-                    pack_bgp_multi_from_overrides(&temp_loc, ov, arena)
-                });
-            node_backup_packed.insert(vrf.clone(), compact_backup);
-            node_backup_slots.insert(vrf, OnceLock::new());
+    for (node, vrfs) in packed_bgp_loc {
+        let mut loc_slots = BTreeMap::new();
+        let mut mp_slots = BTreeMap::new();
+        let mut backup_slots = BTreeMap::new();
+        for vrf in vrfs.keys() {
+            loc_slots.insert(vrf.clone(), OnceLock::new());
+            mp_slots.insert(vrf.clone(), OnceLock::new());
+            backup_slots.insert(vrf.clone(), OnceLock::new());
         }
-
-        if !node_loc_packed.is_empty() {
-            packed_bgp_loc.insert(node.clone(), node_loc_packed);
-            unpacked_bgp_loc.insert(node.clone(), node_loc_slots);
-            packed_bgp_multipath.insert(node.clone(), node_mp_packed);
-            unpacked_bgp_multipath.insert(node.clone(), node_mp_slots);
-            packed_backup_bgp.insert(node.clone(), node_backup_packed);
-            unpacked_backup_bgp.insert(node, node_backup_slots);
-        }
+        unpacked_bgp_loc.insert(node.clone(), loc_slots);
+        unpacked_bgp_multipath.insert(node.clone(), mp_slots);
+        unpacked_backup_bgp.insert(node.clone(), backup_slots);
     }
-
-    PackedBgpTables {
-        packed_bgp_loc,
-        packed_bgp_multipath,
-        packed_backup_bgp,
+    (
         unpacked_bgp_loc,
         unpacked_bgp_multipath,
         unpacked_backup_bgp,
-    }
+    )
 }
 
 fn unpack_compact_bgp_multi(
-    entry: Option<&CompactBgpMultiTable>,
+    overrides: Option<&PackedBgpTable>,
     loc_packed: Option<&PackedBgpTable>,
     arena: &RouteArena,
 ) -> BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>> {
-    match entry {
-        Some(CompactBgpMultiTable::SameAsLoc) => {
-            loc_packed.map_or_else(BTreeMap::new, |p| p.to_bgp_multi_rib(arena))
-        }
-        Some(CompactBgpMultiTable::Packed(packed)) => packed.to_bgp_multi_rib(arena),
-        None => BTreeMap::new(),
+    let Some(loc) = loc_packed else {
+        return BTreeMap::new();
+    };
+    match overrides {
+        Some(ov) => loc.to_bgp_multi_rib_with_overrides(ov, arena),
+        None => loc.to_bgp_multi_rib(arena),
     }
 }
 
@@ -1020,50 +912,53 @@ fn compile_all_fibs_from_packed(
                 .map(|routing_tables| (device_name, &device.model, routing_tables))
         })
         .collect();
-    let workers = parallel_worker_count(dev_items.len());
-    if workers <= 1 {
-        for (device_name, model, packed_vrfs) in dev_items {
-            let forwarding_tables =
-                compile_device_fibs_from_packed_shared(model, packed_vrfs, arena, &mut cache);
-            fibs.insert(device_name.clone(), forwarding_tables);
-        }
-    } else {
-        let chunk_size = dev_items.len().div_ceil(workers);
-        let chunk_results: Vec<Vec<(String, BTreeMap<String, VrfFib>)>> = std::thread::scope(|s| {
-            let handles: Vec<_> = dev_items
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    s.spawn(move || {
-                        let mut local_cache = SharedFibCache::new();
-                        chunk
-                            .iter()
-                            .map(|&(device_name, model, packed_vrfs)| {
-                                (
-                                    device_name.clone(),
-                                    compile_device_fibs_from_packed_shared(
-                                        model,
-                                        packed_vrfs,
-                                        arena,
-                                        &mut local_cache,
-                                    ),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            let mut results = Vec::with_capacity(handles.len());
-            for h in handles {
-                results.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+    for batch in dev_items.chunks(FIB_CHUNK_SIZE) {
+        let workers = parallel_worker_count(batch.len());
+        if workers <= 1 {
+            for &(device_name, model, packed_vrfs) in batch {
+                let forwarding_tables =
+                    compile_device_fibs_from_packed_shared(model, packed_vrfs, arena, &mut cache);
+                fibs.insert(device_name.clone(), forwarding_tables);
             }
-            results
-        });
-        for chunk in chunk_results {
-            for (device_name, mut forwarding_tables) in chunk {
-                for fib in forwarding_tables.values_mut() {
-                    fib.dedup_relative_with(&mut cache);
+        } else {
+            let sub_chunk = batch.len().div_ceil(workers);
+            let batch_results: Vec<Vec<(String, BTreeMap<String, VrfFib>)>> =
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = batch
+                        .chunks(sub_chunk)
+                        .map(|chunk| {
+                            s.spawn(move || {
+                                let mut local_cache = SharedFibCache::new();
+                                chunk
+                                    .iter()
+                                    .map(|&(device_name, model, packed_vrfs)| {
+                                        (
+                                            device_name.clone(),
+                                            compile_device_fibs_from_packed_shared(
+                                                model,
+                                                packed_vrfs,
+                                                arena,
+                                                &mut local_cache,
+                                            ),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    let mut results = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        results.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                    }
+                    results
+                });
+            for chunk in batch_results {
+                for (device_name, mut forwarding_tables) in chunk {
+                    for fib in forwarding_tables.values_mut() {
+                        fib.dedup_relative_with(&mut cache);
+                    }
+                    fibs.insert(device_name, forwarding_tables);
                 }
-                fibs.insert(device_name, forwarding_tables);
             }
         }
     }
