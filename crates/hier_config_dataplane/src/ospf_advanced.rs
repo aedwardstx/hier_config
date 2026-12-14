@@ -143,14 +143,35 @@ impl OspfState {
         }
     }
 
-    pub(crate) fn device_changed(&self, ctx: &OspfContext, device_name: &str) -> bool {
-        ctx.nodes_by_device
-            .get(device_name)
-            .is_some_and(|indices| indices.iter().any(|&idx| self.changed[idx]))
+    pub(crate) fn clear_changed(&mut self) {
+        self.changed.fill(false);
+    }
+
+    pub(crate) fn changed_devices(&self, ctx: &OspfContext) -> FxHashSet<String> {
+        let mut out = FxHashSet::default();
+        for (idx, &is_changed) in self.changed.iter().enumerate() {
+            if is_changed {
+                out.insert(ctx.nodes[idx].device_name.clone());
+            }
+        }
+        out
     }
 }
 
 impl OspfContext {
+    pub(crate) fn any_dynamic_origination_dirty(
+        &self,
+        dirty_rib_vrfs: &FxHashSet<(String, String)>,
+    ) -> bool {
+        if !self.any_dynamic_originations || dirty_rib_vrfs.is_empty() {
+            return false;
+        }
+        self.nodes.iter().any(|n| {
+            n.has_dynamic_originations
+                && dirty_rib_vrfs.contains(&(n.device_name.clone(), n.vrf.clone()))
+        })
+    }
+
     pub(crate) fn build(snapshot: &NetworkSnapshot, topology: &SynthesizedTopology) -> Self {
         let mut nodes: Vec<OspfNodeMeta> = Vec::new();
         let mut node_index: FxHashMap<(String, String), usize> = FxHashMap::default();

@@ -19,22 +19,23 @@ use hier_config_ir::{
     prefix_list_matches,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::eigrp_rip::{
     EigrpAdjacency, EigrpTables, RipTables, append_eigrp_rib_routes, append_rip_rib_routes,
-    compute_eigrp_adjacencies, compute_next_eigrp_tables, compute_next_rip_tables,
+    compute_eigrp_adjacencies, compute_rip_peerings, step_eigrp_tables_dirty,
+    step_rip_tables_dirty,
 };
-use crate::evpn::{EvpnTables, append_evpn_type5_rib_routes, compute_next_evpn_tables};
+use crate::evpn::{EvpnTables, append_evpn_type5_rib_routes, step_evpn_tables_dirty};
 use crate::ipv6_routing::{
     BgpV6Tables, Ospfv3Tables, append_bgp_v6_rib_routes, append_ospfv3_rib_routes,
-    compute_next_bgp_v6_tables, compute_next_ospfv3_tables, compute_ospfv3_adjacencies, has_bgp_v6,
-    has_ospfv3,
+    compute_ospfv3_adjacencies, has_bgp_v6, has_ospfv3, step_bgp_v6_tables_dirty,
+    step_ospfv3_tables_dirty,
 };
 use crate::isis::{
     IsisAdjacency, IsisTables, append_isis_rib_routes, compute_isis_adjacencies,
-    compute_next_isis_tables,
+    step_isis_tables_dirty,
 };
 use crate::ospf_advanced::{
     OspfContext, OspfState, append_ospf_rib_routes, compute_next_ospf_state,
@@ -265,63 +266,31 @@ fn evaluate_device_iteration(
     tables: &IterationTables<'_>,
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
 ) -> Option<DeviceApplyOutcome> {
-    let ospf_changed = tables
-        .ospf_ctx
-        .zip(tables.next_ospf)
-        .is_some_and(|(ctx, state)| state.device_changed(ctx, device_name));
-    let isis_changed =
-        flags.has_isis() && device_state_changed(device_name, tables.prev_isis, tables.next_isis);
-    let bgp_changed = flags.has_bgp()
-        && (device_state_changed(device_name, tables.prev_bgp, tables.next_bgp)
-            || device_state_changed(device_name, tables.prev_bgp_all, tables.next_bgp_all));
-    let evpn_changed =
-        flags.has_evpn() && tables.prev_evpn.get(device_name) != tables.next_evpn.get(device_name);
-    let eigrp_changed = flags.has_eigrp()
-        && device_state_changed(device_name, tables.prev_eigrp, tables.next_eigrp);
-    let rip_table_changed =
-        flags.has_rip() && device_state_changed(device_name, tables.prev_rip, tables.next_rip);
-    let ospfv3_changed = flags.has_ospfv3()
-        && device_state_changed(device_name, tables.prev_ospfv3, tables.next_ospfv3);
-    let bgp_v6_changed = flags.has_bgp_v6()
-        && device_state_changed(device_name, tables.prev_bgp_v6, tables.next_bgp_v6);
-
-    let any_protocol_changed = ospf_changed
-        || isis_changed
-        || bgp_changed
-        || evpn_changed
-        || eigrp_changed
-        || rip_table_changed
-        || ospfv3_changed
-        || bgp_v6_changed;
+    let any_protocol_changed = tables.protocol_changed_devices.contains(device_name);
     let has_leak = flags.leaking_devices.contains(device_name);
-    let has_tracked = flags.tracked_route_devices.contains(device_name);
-
-    if tables.iter > 1 && !any_protocol_changed && !has_leak && !has_tracked {
-        return None;
-    }
 
     let mut dynamic_by_vrf = collect_dynamic_rib_routes(
         device_name,
         model,
         tables.ospf_ctx,
-        tables.next_ospf,
-        tables.next_isis,
-        tables.next_bgp_mp,
+        tables.ospf_state,
+        tables.isis_tables,
+        tables.bgp_mp_tables,
     );
     if flags.has_eigrp() {
-        append_eigrp_rib_routes(device_name, tables.next_eigrp, &mut dynamic_by_vrf);
+        append_eigrp_rib_routes(device_name, tables.eigrp_tables, &mut dynamic_by_vrf);
     }
     if flags.has_rip() {
-        append_rip_rib_routes(device_name, tables.next_rip, &mut dynamic_by_vrf);
+        append_rip_rib_routes(device_name, tables.rip_tables, &mut dynamic_by_vrf);
     }
     if flags.has_evpn() {
-        append_evpn_type5_rib_routes(device_name, tables.next_evpn, ribs, &mut dynamic_by_vrf);
+        append_evpn_type5_rib_routes(device_name, tables.evpn_tables, ribs, &mut dynamic_by_vrf);
     }
     if flags.has_ospfv3() {
-        append_ospfv3_rib_routes(device_name, tables.next_ospfv3, &mut dynamic_by_vrf);
+        append_ospfv3_rib_routes(device_name, tables.ospfv3_tables, &mut dynamic_by_vrf);
     }
     if flags.has_bgp_v6() {
-        append_bgp_v6_rib_routes(device_name, tables.next_bgp_v6, &mut dynamic_by_vrf);
+        append_bgp_v6_rib_routes(device_name, tables.bgp_v6_tables, &mut dynamic_by_vrf);
     }
     let leak_update = if has_leak && let Some(current_dev_ribs) = ribs.get(device_name) {
         Some(compute_device_vrf_leaks(
@@ -352,25 +321,79 @@ fn evaluate_device_iteration(
 
 struct IterationTables<'a> {
     iter: usize,
+    protocol_changed_devices: &'a FxHashSet<String>,
+    prev_dirty_rib_devices: &'a FxHashSet<String>,
     ospf_ctx: Option<&'a OspfContext>,
-    next_ospf: Option<&'a OspfState>,
-    prev_isis: &'a IsisTables,
-    next_isis: &'a IsisTables,
-    prev_bgp: &'a BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>>,
-    next_bgp: &'a BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>>,
-    prev_bgp_all: &'a BgpMultiTable,
-    next_bgp_all: &'a BgpMultiTable,
-    next_bgp_mp: &'a BgpMultiTable,
-    prev_evpn: &'a EvpnTables,
-    next_evpn: &'a EvpnTables,
-    prev_eigrp: &'a EigrpTables,
-    next_eigrp: &'a EigrpTables,
-    prev_rip: &'a RipTables,
-    next_rip: &'a RipTables,
-    prev_ospfv3: &'a Ospfv3Tables,
-    next_ospfv3: &'a Ospfv3Tables,
-    prev_bgp_v6: &'a BgpV6Tables,
-    next_bgp_v6: &'a BgpV6Tables,
+    ospf_state: Option<&'a OspfState>,
+    isis_tables: &'a IsisTables,
+    bgp_mp_tables: &'a BgpMultiTable,
+    evpn_tables: &'a EvpnTables,
+    eigrp_tables: &'a EigrpTables,
+    rip_tables: &'a RipTables,
+    ospfv3_tables: &'a Ospfv3Tables,
+    bgp_v6_tables: &'a BgpV6Tables,
+}
+
+struct DeviceIterationResult {
+    nodes: BTreeSet<String>,
+    rib_devices: FxHashSet<String>,
+    rib_vrfs: FxHashSet<NodeVrfKey>,
+}
+
+fn collect_candidate_devices<'a>(
+    snapshot: &'a NetworkSnapshot,
+    flags: &ActiveProtocolFlags<'_>,
+    tables: &IterationTables<'_>,
+) -> Vec<(&'a str, &'a NeutralConfig)> {
+    if tables.iter == 1 {
+        return snapshot
+            .devices()
+            .iter()
+            .map(|(name, dev)| (name.as_str(), &dev.model))
+            .collect();
+    }
+    let mut candidate_names: FxHashSet<&str> = FxHashSet::default();
+    for name in tables.protocol_changed_devices {
+        candidate_names.insert(name.as_str());
+    }
+    for name in tables.prev_dirty_rib_devices {
+        let s = name.as_str();
+        if flags.leaking_devices.contains(s)
+            || flags.tracked_route_devices.contains(s)
+            || (flags.has_evpn() && tables.evpn_tables.contains_key(s))
+        {
+            candidate_names.insert(s);
+        }
+    }
+    let mut devices: Vec<(&'a str, &'a NeutralConfig)> = candidate_names
+        .into_iter()
+        .filter_map(|name| {
+            snapshot
+                .devices()
+                .get_key_value(name)
+                .map(|(k, dev)| (k.as_str(), &dev.model))
+        })
+        .collect();
+    devices.sort_unstable_by_key(|(name, _)| *name);
+    devices
+}
+
+fn record_changed_vrfs(
+    device_name: &str,
+    old_vrfs: &BTreeMap<String, VrfRib>,
+    new_vrfs: &BTreeMap<String, VrfRib>,
+    changed_rib_vrfs: &mut FxHashSet<NodeVrfKey>,
+) {
+    for (vrf, new_rib) in new_vrfs {
+        if old_vrfs.get(vrf) != Some(new_rib) {
+            changed_rib_vrfs.insert((device_name.to_string(), vrf.clone()));
+        }
+    }
+    for vrf in old_vrfs.keys() {
+        if !new_vrfs.contains_key(vrf) {
+            changed_rib_vrfs.insert((device_name.to_string(), vrf.clone()));
+        }
+    }
 }
 
 fn apply_device_iteration(
@@ -380,12 +403,15 @@ fn apply_device_iteration(
     tables: &IterationTables<'_>,
     ribs: &mut BTreeMap<String, BTreeMap<String, VrfRib>>,
     vrf_leaks: &mut BTreeMap<String, Vec<CrossVrfRouteProvenance>>,
-) -> BTreeSet<String> {
-    let devices: Vec<(&str, &NeutralConfig)> = snapshot
-        .devices()
-        .iter()
-        .map(|(name, dev)| (name.as_str(), &dev.model))
-        .collect();
+) -> DeviceIterationResult {
+    let devices = collect_candidate_devices(snapshot, flags, tables);
+    if devices.is_empty() {
+        return DeviceIterationResult {
+            nodes: BTreeSet::new(),
+            rib_devices: FxHashSet::default(),
+            rib_vrfs: FxHashSet::default(),
+        };
+    }
     let workers = crate::parallel_worker_count(devices.len());
     let outcomes: Vec<DeviceApplyOutcome> = if workers <= 1 {
         devices
@@ -427,6 +453,8 @@ fn apply_device_iteration(
     };
 
     let mut changed_nodes = BTreeSet::new();
+    let mut changed_rib_devices = FxHashSet::default();
+    let mut changed_rib_vrfs = FxHashSet::default();
     let mut old_ribs: Vec<BTreeMap<String, VrfRib>> = Vec::with_capacity(outcomes.len());
     for outcome in outcomes {
         if let Some(device_leaks) = outcome.leak_update {
@@ -436,10 +464,23 @@ fn apply_device_iteration(
                 vrf_leaks.insert(outcome.device_name.clone(), device_leaks);
             }
         }
-        if let Some(updated_ribs) = outcome.updated_ribs
-            && let Some(old) = ribs.insert(outcome.device_name.clone(), updated_ribs)
-        {
-            old_ribs.push(old);
+        if let Some(updated_ribs) = outcome.updated_ribs {
+            changed_rib_devices.insert(outcome.device_name.clone());
+            if let Some(old) = ribs.insert(outcome.device_name.clone(), updated_ribs) {
+                if let Some(inserted) = ribs.get(&outcome.device_name) {
+                    record_changed_vrfs(
+                        &outcome.device_name,
+                        &old,
+                        inserted,
+                        &mut changed_rib_vrfs,
+                    );
+                }
+                old_ribs.push(old);
+            } else if let Some(inserted) = ribs.get(&outcome.device_name) {
+                for vrf in inserted.keys() {
+                    changed_rib_vrfs.insert((outcome.device_name.clone(), vrf.clone()));
+                }
+            }
         }
         if outcome.changed {
             changed_nodes.insert(outcome.device_name);
@@ -457,7 +498,216 @@ fn apply_device_iteration(
             }
         });
     }
-    changed_nodes
+    DeviceIterationResult {
+        nodes: changed_nodes,
+        rib_devices: changed_rib_devices,
+        rib_vrfs: changed_rib_vrfs,
+    }
+}
+
+fn compute_initial_ribs(
+    snapshot: &NetworkSnapshot,
+    tracks: &TrackEvaluator,
+) -> BTreeMap<String, BTreeMap<String, VrfRib>> {
+    let mut ribs: BTreeMap<String, BTreeMap<String, VrfRib>> = BTreeMap::new();
+    let devices: Vec<(&String, &NeutralConfig)> = snapshot
+        .devices()
+        .iter()
+        .map(|(name, dev)| (name, &dev.model))
+        .collect();
+    let workers = crate::parallel_worker_count(devices.len());
+    if workers <= 1 {
+        for (device_name, model) in devices {
+            ribs.insert(
+                device_name.clone(),
+                compute_device_ribs_with_tracks(model, tracks),
+            );
+        }
+    } else {
+        let chunk_size = devices.len().div_ceil(workers);
+        let chunk_results: Vec<Vec<(String, BTreeMap<String, VrfRib>)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = devices
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&(device_name, model)| {
+                                (
+                                    device_name.clone(),
+                                    compute_device_ribs_with_tracks(model, tracks),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut results = Vec::with_capacity(handles.len());
+            for h in handles {
+                results.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            }
+            results
+        });
+        for chunk in chunk_results {
+            for (device_name, device_ribs) in chunk {
+                ribs.insert(device_name, device_ribs);
+            }
+        }
+    }
+    for (host_name, host) in snapshot.hosts() {
+        ribs.insert(host_name.clone(), compute_host_ribs(host));
+    }
+    ribs
+}
+
+struct DirtyProtocolTracker {
+    rib_vrfs: FxHashSet<NodeVrfKey>,
+    rib_devices: FxHashSet<String>,
+    isis_vrfs: FxHashSet<NodeVrfKey>,
+    bgp_vrfs: FxHashSet<NodeVrfKey>,
+    eigrp_vrfs: FxHashSet<NodeVrfKey>,
+    rip_keys: FxHashSet<NodeVrfKey>,
+    bgp_v6_vrfs: FxHashSet<NodeVrfKey>,
+}
+
+impl DirtyProtocolTracker {
+    fn new() -> Self {
+        Self {
+            rib_vrfs: FxHashSet::default(),
+            rib_devices: FxHashSet::default(),
+            isis_vrfs: FxHashSet::default(),
+            bgp_vrfs: FxHashSet::default(),
+            eigrp_vrfs: FxHashSet::default(),
+            rip_keys: FxHashSet::default(),
+            bgp_v6_vrfs: FxHashSet::default(),
+        }
+    }
+}
+
+struct MutableProtocolTables {
+    ospf_state: Option<OspfState>,
+    isis_tables: IsisTables,
+    eigrp_tables: EigrpTables,
+    rip_tables: RipTables,
+    ospfv3_tables: Ospfv3Tables,
+    bgp_v6_tables: BgpV6Tables,
+    bgp_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>>,
+    evpn_tables: EvpnTables,
+    bgp_multipath_tables: BgpMultiTable,
+    bgp_all_tables: BgpMultiTable,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_all_protocols_dirty(
+    iter: usize,
+    cap: usize,
+    flags: &ActiveProtocolFlags<'_>,
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    ospf_ctx: Option<&OspfContext>,
+    bgp_ctx: Option<&BgpPrecomputedContext>,
+    isis_adjacencies: &[IsisAdjacency],
+    eigrp_adjacencies: &[EigrpAdjacency],
+    rip_peerings: &[crate::eigrp_rip::RipPeering],
+    ospfv3_adjacencies: &[crate::ipv6_routing::Ospfv3Adjacency],
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    dirty: &mut DirtyProtocolTracker,
+    tables: &mut MutableProtocolTables,
+) -> FxHashSet<String> {
+    let mut protocol_changed_devices: FxHashSet<String> = FxHashSet::default();
+
+    if let (Some(ctx), Some(state)) = (ospf_ctx, tables.ospf_state.as_mut()) {
+        if iter == 1 || ctx.any_dynamic_origination_dirty(&dirty.rib_vrfs) {
+            *state = compute_next_ospf_state(iter, cap, ctx, snapshot, ribs, state);
+            protocol_changed_devices.extend(state.changed_devices(ctx));
+        } else {
+            state.clear_changed();
+        }
+    }
+    if flags.has_isis() {
+        dirty.isis_vrfs = step_isis_tables_dirty(
+            iter,
+            snapshot,
+            isis_adjacencies,
+            ribs,
+            &dirty.rib_vrfs,
+            &dirty.isis_vrfs,
+            &mut tables.isis_tables,
+        );
+        protocol_changed_devices.extend(dirty.isis_vrfs.iter().map(|(dev, _)| dev.clone()));
+    }
+    if let Some(bctx) = bgp_ctx {
+        dirty.bgp_vrfs = step_bgp_tables_dirty(
+            iter,
+            bctx,
+            snapshot,
+            ribs,
+            &dirty.rib_vrfs,
+            &dirty.bgp_vrfs,
+            &mut tables.bgp_tables,
+            &mut tables.bgp_multipath_tables,
+            &mut tables.bgp_all_tables,
+        );
+        protocol_changed_devices.extend(dirty.bgp_vrfs.iter().map(|(dev, _)| dev.clone()));
+    }
+    if flags.has_evpn() {
+        let evpn_changed = step_evpn_tables_dirty(
+            iter,
+            snapshot,
+            ribs,
+            &dirty.rib_vrfs,
+            &mut tables.evpn_tables,
+        );
+        protocol_changed_devices.extend(evpn_changed);
+    }
+    if flags.has_eigrp() {
+        dirty.eigrp_vrfs = step_eigrp_tables_dirty(
+            iter,
+            snapshot,
+            eigrp_adjacencies,
+            ribs,
+            &dirty.rib_vrfs,
+            &dirty.eigrp_vrfs,
+            &mut tables.eigrp_tables,
+        );
+        protocol_changed_devices.extend(dirty.eigrp_vrfs.iter().map(|(dev, _)| dev.clone()));
+    }
+    if flags.has_rip() {
+        dirty.rip_keys = step_rip_tables_dirty(
+            iter,
+            snapshot,
+            rip_peerings,
+            ribs,
+            &dirty.rib_vrfs,
+            &dirty.rip_keys,
+            &mut tables.rip_tables,
+        );
+        protocol_changed_devices.extend(dirty.rip_keys.iter().map(|(dev, _)| dev.clone()));
+    }
+    if flags.has_ospfv3() {
+        let ospfv3_changed = step_ospfv3_tables_dirty(
+            iter,
+            snapshot,
+            ospfv3_adjacencies,
+            ribs,
+            &dirty.rib_vrfs,
+            &mut tables.ospfv3_tables,
+        );
+        protocol_changed_devices.extend(ospfv3_changed.into_iter().map(|(dev, _)| dev));
+    }
+    if flags.has_bgp_v6() {
+        dirty.bgp_v6_vrfs = step_bgp_v6_tables_dirty(
+            iter,
+            snapshot,
+            topology,
+            ribs,
+            &dirty.rib_vrfs,
+            &dirty.bgp_v6_vrfs,
+            &mut tables.bgp_v6_tables,
+        );
+        protocol_changed_devices.extend(dirty.bgp_v6_vrfs.iter().map(|(dev, _)| dev.clone()));
+    }
+    protocol_changed_devices
 }
 
 /// Runs bounded iterative OSPF + BGP + IS-IS + EVPN + VRF-leak convergence with an explicit [`TrackEvaluator`].
@@ -469,17 +719,7 @@ pub(crate) fn converge_control_plane_with_tracks(
     tracks: &TrackEvaluator,
 ) -> ControlPlaneOutput {
     let cap = max_iterations.max(1);
-    let mut ribs: BTreeMap<String, BTreeMap<String, VrfRib>> = BTreeMap::new();
-
-    for (device_name, device) in snapshot.devices() {
-        ribs.insert(
-            device_name.clone(),
-            compute_device_ribs_with_tracks(&device.model, tracks),
-        );
-    }
-    for (host_name, host) in snapshot.hosts() {
-        ribs.insert(host_name.clone(), compute_host_ribs(host));
-    }
+    let mut ribs = compute_initial_ribs(snapshot, tracks);
 
     let flags = ActiveProtocolFlags::detect(snapshot);
     if !flags.has_any_dynamic() {
@@ -516,23 +756,31 @@ pub(crate) fn converge_control_plane_with_tracks(
     } else {
         Vec::new()
     };
+    let rip_peerings = if flags.has_rip() {
+        compute_rip_peerings(snapshot, topology)
+    } else {
+        Vec::new()
+    };
     let ospfv3_adjacencies = if flags.has_ospfv3() {
         compute_ospfv3_adjacencies(snapshot, topology)
     } else {
         Vec::new()
     };
 
-    let mut ospf_state = ospf_ctx.as_ref().map(OspfState::empty);
-    let mut isis_tables: IsisTables = BTreeMap::new();
-    let mut eigrp_tables: EigrpTables = BTreeMap::new();
-    let mut rip_tables: RipTables = BTreeMap::new();
-    let mut ospfv3_tables: Ospfv3Tables = BTreeMap::new();
-    let mut bgp_v6_tables: BgpV6Tables = BTreeMap::new();
-    let mut bgp_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>> = BTreeMap::new();
-    let mut evpn_tables: EvpnTables = BTreeMap::new();
+    let mut tables = MutableProtocolTables {
+        ospf_state: ospf_ctx.as_ref().map(OspfState::empty),
+        isis_tables: BTreeMap::new(),
+        eigrp_tables: BTreeMap::new(),
+        rip_tables: BTreeMap::new(),
+        ospfv3_tables: BTreeMap::new(),
+        bgp_v6_tables: BTreeMap::new(),
+        bgp_tables: BTreeMap::new(),
+        evpn_tables: BTreeMap::new(),
+        bgp_multipath_tables: BTreeMap::new(),
+        bgp_all_tables: BTreeMap::new(),
+    };
     let mut vrf_leaks: BTreeMap<String, Vec<CrossVrfRouteProvenance>> = BTreeMap::new();
-    let mut bgp_multipath_tables: BgpMultiTable = BTreeMap::new();
-    let mut bgp_all_tables: BgpMultiTable = BTreeMap::new();
+    let mut dirty = DirtyProtocolTracker::new();
 
     let mut last_changed_nodes: BTreeSet<String> = BTreeSet::new();
     let mut converged = false;
@@ -540,67 +788,38 @@ pub(crate) fn converge_control_plane_with_tracks(
 
     for iter in 1..=cap {
         iterations_run = iter;
-        let next_ospf = ospf_ctx
-            .as_ref()
-            .zip(ospf_state.as_ref())
-            .map(|(ctx, prev)| compute_next_ospf_state(iter, cap, ctx, snapshot, &ribs, prev));
-        let next_isis = if flags.has_isis() {
-            compute_next_isis_tables(snapshot, &isis_adjacencies, &ribs, &isis_tables)
-        } else {
-            BTreeMap::new()
-        };
-        let (next_bgp, next_bgp_mp, next_bgp_all) = if let Some(bctx) = bgp_ctx.as_ref() {
-            compute_next_bgp_tables(bctx, snapshot, &ribs, &bgp_tables, &bgp_all_tables)
-        } else {
-            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
-        };
-        let next_evpn = if flags.has_evpn() {
-            compute_next_evpn_tables(snapshot, &ribs)
-        } else {
-            BTreeMap::new()
-        };
-        let (next_eigrp, next_rip) = compute_eigrp_and_rip_step(
+        let protocol_changed_devices = step_all_protocols_dirty(
+            iter,
+            cap,
             &flags,
             snapshot,
             topology,
+            ospf_ctx.as_ref(),
+            bgp_ctx.as_ref(),
+            &isis_adjacencies,
             &eigrp_adjacencies,
-            &ribs,
-            &eigrp_tables,
-            &rip_tables,
-        );
-
-        let (next_ospfv3, next_bgp_v6) = compute_ipv6_routing_step(
-            &flags,
-            snapshot,
-            topology,
+            &rip_peerings,
             &ospfv3_adjacencies,
             &ribs,
-            &bgp_v6_tables,
+            &mut dirty,
+            &mut tables,
         );
 
         let iter_tables = IterationTables {
             iter,
+            protocol_changed_devices: &protocol_changed_devices,
+            prev_dirty_rib_devices: &dirty.rib_devices,
             ospf_ctx: ospf_ctx.as_ref(),
-            next_ospf: next_ospf.as_ref(),
-            prev_isis: &isis_tables,
-            next_isis: &next_isis,
-            prev_bgp: &bgp_tables,
-            next_bgp: &next_bgp,
-            prev_bgp_all: &bgp_all_tables,
-            next_bgp_all: &next_bgp_all,
-            next_bgp_mp: &next_bgp_mp,
-            prev_evpn: &evpn_tables,
-            next_evpn: &next_evpn,
-            prev_eigrp: &eigrp_tables,
-            next_eigrp: &next_eigrp,
-            prev_rip: &rip_tables,
-            next_rip: &next_rip,
-            prev_ospfv3: &ospfv3_tables,
-            next_ospfv3: &next_ospfv3,
-            prev_bgp_v6: &bgp_v6_tables,
-            next_bgp_v6: &next_bgp_v6,
+            ospf_state: tables.ospf_state.as_ref(),
+            isis_tables: &tables.isis_tables,
+            bgp_mp_tables: &tables.bgp_multipath_tables,
+            evpn_tables: &tables.evpn_tables,
+            eigrp_tables: &tables.eigrp_tables,
+            rip_tables: &tables.rip_tables,
+            ospfv3_tables: &tables.ospfv3_tables,
+            bgp_v6_tables: &tables.bgp_v6_tables,
         };
-        let changed_nodes = apply_device_iteration(
+        let step_result = apply_device_iteration(
             snapshot,
             &flags,
             tracks,
@@ -609,37 +828,29 @@ pub(crate) fn converge_control_plane_with_tracks(
             &mut vrf_leaks,
         );
 
-        ospf_state = next_ospf;
-        isis_tables = next_isis;
-        bgp_tables = next_bgp;
-        evpn_tables = next_evpn;
-        eigrp_tables = next_eigrp;
-        rip_tables = next_rip;
-        ospfv3_tables = next_ospfv3;
-        bgp_v6_tables = next_bgp_v6;
-        bgp_multipath_tables = next_bgp_mp;
-        bgp_all_tables = next_bgp_all;
+        dirty.rib_devices = step_result.rib_devices;
+        dirty.rib_vrfs = step_result.rib_vrfs;
 
-        if changed_nodes.is_empty() {
+        if step_result.nodes.is_empty() {
             converged = true;
             last_changed_nodes.clear();
             break;
         }
-        last_changed_nodes = changed_nodes;
+        last_changed_nodes = step_result.nodes;
     }
 
     if flags.has_bgp_v6() {
         merge_bgp_v6_into_loc_ribs(
-            bgp_v6_tables,
-            &mut bgp_tables,
-            &mut bgp_multipath_tables,
-            &mut bgp_all_tables,
+            tables.bgp_v6_tables,
+            &mut tables.bgp_tables,
+            &mut tables.bgp_multipath_tables,
+            &mut tables.bgp_all_tables,
         );
     }
 
-    let bgp_loc_ribs = group_by_node_vrf(bgp_tables);
-    let bgp_multipath_ribs = group_by_node_vrf(bgp_multipath_tables);
-    let backup_bgp_routes = group_by_node_vrf(bgp_all_tables);
+    let bgp_loc_ribs = group_by_node_vrf(tables.bgp_tables);
+    let bgp_multipath_ribs = group_by_node_vrf(tables.bgp_multipath_tables);
+    let backup_bgp_routes = group_by_node_vrf(tables.bgp_all_tables);
 
     ControlPlaneOutput {
         ribs,
@@ -648,7 +859,7 @@ pub(crate) fn converge_control_plane_with_tracks(
         backup_bgp_routes,
         isis_adjacencies,
         eigrp_adjacencies,
-        evpn_ribs: evpn_tables,
+        evpn_ribs: tables.evpn_tables,
         vrf_leaks,
         report: DataplaneReport {
             converged,
@@ -656,49 +867,6 @@ pub(crate) fn converge_control_plane_with_tracks(
             non_convergent_nodes: last_changed_nodes.into_iter().collect(),
         },
     }
-}
-
-fn compute_eigrp_and_rip_step(
-    flags: &ActiveProtocolFlags<'_>,
-    snapshot: &NetworkSnapshot,
-    topology: &SynthesizedTopology,
-    eigrp_adjacencies: &[EigrpAdjacency],
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
-    eigrp_tables: &EigrpTables,
-    rip_tables: &RipTables,
-) -> (EigrpTables, RipTables) {
-    let next_eigrp = if flags.has_eigrp() {
-        compute_next_eigrp_tables(snapshot, eigrp_adjacencies, ribs, eigrp_tables)
-    } else {
-        BTreeMap::new()
-    };
-    let next_rip = if flags.has_rip() {
-        compute_next_rip_tables(snapshot, topology, ribs, rip_tables)
-    } else {
-        BTreeMap::new()
-    };
-    (next_eigrp, next_rip)
-}
-
-fn compute_ipv6_routing_step(
-    flags: &ActiveProtocolFlags<'_>,
-    snapshot: &NetworkSnapshot,
-    topology: &SynthesizedTopology,
-    ospfv3_adjacencies: &[crate::ipv6_routing::Ospfv3Adjacency],
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
-    bgp_v6_tables: &BgpV6Tables,
-) -> (Ospfv3Tables, BgpV6Tables) {
-    let next_ospfv3 = if flags.has_ospfv3() {
-        compute_next_ospfv3_tables(snapshot, ospfv3_adjacencies, ribs)
-    } else {
-        BTreeMap::new()
-    };
-    let next_bgp_v6 = if flags.has_bgp_v6() {
-        compute_next_bgp_v6_tables(snapshot, topology, ribs, bgp_v6_tables)
-    } else {
-        BTreeMap::new()
-    };
-    (next_ospfv3, next_bgp_v6)
 }
 
 fn merge_bgp_v6_into_loc_ribs(
@@ -730,31 +898,6 @@ fn group_by_node_vrf<T>(
         }
     }
     out
-}
-
-fn device_state_changed<T: PartialEq>(
-    device_name: &str,
-    prev: &BTreeMap<NodeVrfKey, T>,
-    next: &BTreeMap<NodeVrfKey, T>,
-) -> bool {
-    let lower = (device_name.to_string(), String::new());
-    let mut prev_it = prev
-        .range(lower.clone()..)
-        .take_while(|((n, _), _)| n == device_name);
-    let mut next_it = next
-        .range(lower..)
-        .take_while(|((n, _), _)| n == device_name);
-    loop {
-        match (prev_it.next(), next_it.next()) {
-            (None, None) => return false,
-            (Some(((_, v1), val1)), Some(((_, v2), val2))) => {
-                if v1 != v2 || val1 != val2 {
-                    return true;
-                }
-            }
-            _ => return true,
-        }
-    }
 }
 
 /// Maps `ip` -> list of `(vrf, device_name)` owners for O(1) same-VRF and cross-VRF lookup.
@@ -816,6 +959,7 @@ struct BgpPrecomputedContext {
     ip_owner_index: IpOwnerIndex,
     direct_l3_pairs: DirectL3Pairs,
     processes: Vec<PrecomputedBgpProcess>,
+    dependents_by_key: FxHashMap<NodeVrfKey, Vec<usize>>,
     has_external_announcements: bool,
 }
 
@@ -824,6 +968,7 @@ impl BgpPrecomputedContext {
         let ip_owner_index = build_ip_owner_index(snapshot);
         let direct_l3_pairs = build_direct_l3_pairs(topology);
         let mut processes = Vec::new();
+        let mut dependents_by_key: FxHashMap<NodeVrfKey, Vec<usize>> = FxHashMap::default();
         for (device_name, device) in snapshot.devices() {
             for (proc_idx, bgp) in device.model.bgp_processes.iter().enumerate() {
                 let router_id = effective_bgp_router_id(&device.model, bgp);
@@ -833,6 +978,24 @@ impl BgpPrecomputedContext {
                     bgp,
                     snapshot,
                 );
+                let idx = processes.len();
+                let self_key = (device_name.clone(), bgp.vrf.clone());
+                dependents_by_key.entry(self_key).or_default().push(idx);
+                for nbr in &effective_neighbors {
+                    if !nbr.enabled || nbr.remote_as.is_none() {
+                        continue;
+                    }
+                    if let Some(owners) = ip_owner_index.get(&nbr.peer_ip) {
+                        for (cand_vrf, cand_node) in owners {
+                            if cand_node != device_name {
+                                dependents_by_key
+                                    .entry((cand_node.clone(), cand_vrf.clone()))
+                                    .or_default()
+                                    .push(idx);
+                            }
+                        }
+                    }
+                }
                 processes.push(PrecomputedBgpProcess {
                     device_name: device_name.clone(),
                     proc_idx,
@@ -841,10 +1004,15 @@ impl BgpPrecomputedContext {
                 });
             }
         }
+        for deps in dependents_by_key.values_mut() {
+            deps.sort_unstable();
+            deps.dedup();
+        }
         Self {
             ip_owner_index,
             direct_l3_pairs,
             processes,
+            dependents_by_key,
             has_external_announcements: !snapshot.external_bgp_announcements().is_empty(),
         }
     }
@@ -853,12 +1021,6 @@ impl BgpPrecomputedContext {
 // ---------------------------------------------------------------------------
 // BGP propagation & deterministic best-path selection
 // ---------------------------------------------------------------------------
-
-type BgpTablesTuple = (
-    BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>>,
-    BgpMultiTable,
-    BgpMultiTable,
-);
 
 struct BgpProcessOutcome {
     key: NodeVrfKey,
@@ -948,40 +1110,60 @@ fn evaluate_bgp_process(
     })
 }
 
-fn compute_next_bgp_tables(
+#[allow(clippy::too_many_arguments)]
+fn step_bgp_tables_dirty(
+    iter: usize,
     bctx: &BgpPrecomputedContext,
     snapshot: &NetworkSnapshot,
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
-    prev_bgp: &BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>>,
-    prev_bgp_all: &BgpMultiTable,
-) -> BgpTablesTuple {
-    let mut best_tables: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>> = BTreeMap::new();
-    let mut multipath_tables: BgpMultiTable = BTreeMap::new();
-    let mut all_tables: BgpMultiTable = BTreeMap::new();
-
-    let workers = crate::parallel_worker_count(bctx.processes.len());
-    if workers <= 1 {
-        let mut igp_cost_cache: FxHashMap<IpAddr, Option<u32>> = FxHashMap::default();
-        for p in &bctx.processes {
-            if let Some(outcome) = evaluate_bgp_process(
-                p,
-                bctx,
-                snapshot,
-                ribs,
-                prev_bgp,
-                prev_bgp_all,
-                &mut igp_cost_cache,
-            ) {
-                best_tables.insert(outcome.key.clone(), outcome.best_table);
-                multipath_tables.insert(outcome.key.clone(), outcome.mp_table);
-                all_tables.insert(outcome.key, outcome.all_table);
+    prev_dirty_rib_vrfs: &FxHashSet<NodeVrfKey>,
+    prev_dirty_bgp_vrfs: &FxHashSet<NodeVrfKey>,
+    bgp_tables: &mut BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>>,
+    bgp_multipath_tables: &mut BgpMultiTable,
+    bgp_all_tables: &mut BgpMultiTable,
+) -> FxHashSet<NodeVrfKey> {
+    let dirty_indices: Vec<usize> = if iter == 1 {
+        (0..bctx.processes.len()).collect()
+    } else {
+        let mut set: Vec<usize> = Vec::new();
+        for key in prev_dirty_rib_vrfs.iter().chain(prev_dirty_bgp_vrfs.iter()) {
+            if let Some(deps) = bctx.dependents_by_key.get(key) {
+                set.extend_from_slice(deps);
             }
         }
+        set.sort_unstable();
+        set.dedup();
+        set
+    };
+
+    if dirty_indices.is_empty() {
+        return FxHashSet::default();
+    }
+
+    let prev_bgp_ref: &BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, BgpRoute>> = bgp_tables;
+    let prev_bgp_all_ref: &BgpMultiTable = bgp_all_tables;
+
+    let workers = crate::parallel_worker_count(dirty_indices.len());
+    let outcomes: Vec<BgpProcessOutcome> = if workers <= 1 {
+        let mut igp_cost_cache: FxHashMap<IpAddr, Option<u32>> = FxHashMap::default();
+        dirty_indices
+            .iter()
+            .filter_map(|&idx| {
+                evaluate_bgp_process(
+                    &bctx.processes[idx],
+                    bctx,
+                    snapshot,
+                    ribs,
+                    prev_bgp_ref,
+                    prev_bgp_all_ref,
+                    &mut igp_cost_cache,
+                )
+            })
+            .collect()
     } else {
-        let chunk_size = bctx.processes.len().div_ceil(workers);
-        let chunk_results: Vec<Vec<BgpProcessOutcome>> = std::thread::scope(|s| {
-            let handles: Vec<_> = bctx
-                .processes
+        let chunk_size = dirty_indices.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = dirty_indices
                 .chunks(chunk_size)
                 .map(|chunk| {
                     s.spawn(move || {
@@ -989,14 +1171,14 @@ fn compute_next_bgp_tables(
                             FxHashMap::default();
                         chunk
                             .iter()
-                            .filter_map(|p| {
+                            .filter_map(|&idx| {
                                 evaluate_bgp_process(
-                                    p,
+                                    &bctx.processes[idx],
                                     bctx,
                                     snapshot,
                                     ribs,
-                                    prev_bgp,
-                                    prev_bgp_all,
+                                    prev_bgp_ref,
+                                    prev_bgp_all_ref,
                                     &mut igp_cost_cache,
                                 )
                             })
@@ -1004,22 +1186,26 @@ fn compute_next_bgp_tables(
                     })
                 })
                 .collect();
-            let mut results = Vec::with_capacity(handles.len());
+            let mut all = Vec::with_capacity(dirty_indices.len());
             for h in handles {
-                results.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                all.extend(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
             }
-            results
-        });
-        for chunk in chunk_results {
-            for outcome in chunk {
-                best_tables.insert(outcome.key.clone(), outcome.best_table);
-                multipath_tables.insert(outcome.key.clone(), outcome.mp_table);
-                all_tables.insert(outcome.key, outcome.all_table);
-            }
-        }
-    }
+            all
+        })
+    };
 
-    (best_tables, multipath_tables, all_tables)
+    let mut changed_vrfs = FxHashSet::default();
+    for outcome in outcomes {
+        let changed = bgp_tables.get(&outcome.key) != Some(&outcome.best_table)
+            || bgp_all_tables.get(&outcome.key) != Some(&outcome.all_table);
+        if changed {
+            changed_vrfs.insert(outcome.key.clone());
+        }
+        bgp_tables.insert(outcome.key.clone(), outcome.best_table);
+        bgp_multipath_tables.insert(outcome.key.clone(), outcome.mp_table);
+        bgp_all_tables.insert(outcome.key, outcome.all_table);
+    }
+    changed_vrfs
 }
 
 fn rank_bgp_candidates(

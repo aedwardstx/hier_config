@@ -639,7 +639,7 @@ impl PyWorkflowRemediation {
         let running_tree = Arc::clone(&running_base.tree);
         let rem_tree = Arc::clone(&rem_base.tree);
         let base_snapshot = match context_snapshot {
-            Some(ctx) => ctx.snapshot_clone()?,
+            Some(ctx) => (*ctx.snapshot_clone()?).clone(),
             None => NetworkSnapshot::new(),
         };
         let device_key = device_name.to_owned();

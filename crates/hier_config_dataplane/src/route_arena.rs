@@ -1161,40 +1161,101 @@ impl PackedBgpTable {
     pub fn to_bgp_loc_rib(&self, arena: &RouteArena) -> BTreeMap<IpPrefix, BgpRoute> {
         let mut out = BTreeMap::new();
         for entry in self.entries.iter() {
-            let Some(prefix) = arena.prefixes.get(entry.prefix) else {
-                continue;
-            };
-            let Some(attrs) = arena.path_attrs.get(entry.attr) else {
-                continue;
-            };
-            let Some(&(peer_ip, origin_router_id)) = self.peers.get(usize::from(entry.peer_slot()))
-            else {
-                continue;
-            };
-            let Some(&next_hop) = self.next_hops.get(usize::from(entry.nh_slot())) else {
-                continue;
-            };
-            out.insert(
-                prefix,
-                BgpRoute {
-                    prefix,
-                    next_hop,
-                    is_ebgp: attrs.is_ebgp,
-                    weight: attrs.weight,
-                    local_preference: attrs.local_pref,
-                    as_path: attrs.as_path.to_vec(),
-                    confed_as_path: attrs.confed_as_path.to_vec(),
-                    origin: attrs.origin,
-                    med: attrs.med,
-                    communities: arena.path_attrs.reconstruct_communities(attrs),
-                    tag: attrs.tag,
-                    origin_router_id,
-                    peer_ip,
-                    locally_originated: attrs.locally_originated,
-                },
-            );
+            if let Some((prefix, route)) = self.unpack_entry(*entry, arena) {
+                out.insert(prefix, route);
+            }
         }
         out
+    }
+
+    /// Packs a multi-route `BTreeMap<IpPrefix, Vec<BgpRoute>>` (e.g. multipath or ranked
+    /// backup BGP candidates) into a [`PackedBgpTable`], preserving exact per-prefix
+    /// route rank order via a stable sort on [`PrefixId`].
+    pub fn from_bgp_multi_rib(
+        routes: &BTreeMap<IpPrefix, Vec<BgpRoute>>,
+        arena: &mut RouteArena,
+    ) -> Self {
+        let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
+        let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
+        let mut next_hops: Vec<IpAddr> = Vec::new();
+        let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
+        let total_routes: usize = routes.values().map(Vec::len).sum();
+        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(total_routes);
+
+        for (&prefix, route_list) in routes {
+            let prefix_id = arena.prefixes.intern(prefix);
+            for route in route_list {
+                let attr_id = arena.path_attrs.intern_from_bgp_route(route);
+                let peer_slot = *peer_map
+                    .entry((route.peer_ip, route.origin_router_id))
+                    .or_insert_with(|| {
+                        let idx = u16::try_from(peers.len()).unwrap_or_else(|_| unreachable!());
+                        peers.push((route.peer_ip, route.origin_router_id));
+                        idx
+                    });
+                let nh_slot = *nh_map.entry(route.next_hop).or_insert_with(|| {
+                    let idx = u16::try_from(next_hops.len()).unwrap_or_else(|_| unreachable!());
+                    next_hops.push(route.next_hop);
+                    idx
+                });
+                entries.push(PackedBgpEntry {
+                    prefix: prefix_id,
+                    attr: attr_id,
+                    peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
+                });
+            }
+        }
+        // Stable sort by PrefixId keeps SIMD prefix lookup intact while preserving
+        // exact per-prefix candidate ranking order.
+        entries.sort_by_key(|e| e.prefix);
+        Self {
+            entries: Arc::from(entries),
+            peers: peers.into_boxed_slice(),
+            next_hops: next_hops.into_boxed_slice(),
+        }
+    }
+
+    /// Reconstructs a `BTreeMap<IpPrefix, Vec<BgpRoute>>` using `arena`, preserving the
+    /// exact per-prefix route order stored in this table.
+    #[must_use]
+    pub fn to_bgp_multi_rib(&self, arena: &RouteArena) -> BTreeMap<IpPrefix, Vec<BgpRoute>> {
+        let mut out: BTreeMap<IpPrefix, Vec<BgpRoute>> = BTreeMap::new();
+        for entry in self.entries.iter() {
+            if let Some((prefix, route)) = self.unpack_entry(*entry, arena) {
+                out.entry(prefix).or_default().push(route);
+            }
+        }
+        out
+    }
+
+    fn unpack_entry(
+        &self,
+        entry: PackedBgpEntry,
+        arena: &RouteArena,
+    ) -> Option<(IpPrefix, BgpRoute)> {
+        let prefix = arena.prefixes.get(entry.prefix)?;
+        let attrs = arena.path_attrs.get(entry.attr)?;
+        let &(peer_ip, origin_router_id) = self.peers.get(usize::from(entry.peer_slot()))?;
+        let &next_hop = self.next_hops.get(usize::from(entry.nh_slot()))?;
+        Some((
+            prefix,
+            BgpRoute {
+                prefix,
+                next_hop,
+                is_ebgp: attrs.is_ebgp,
+                weight: attrs.weight,
+                local_preference: attrs.local_pref,
+                as_path: attrs.as_path.to_vec(),
+                confed_as_path: attrs.confed_as_path.to_vec(),
+                origin: attrs.origin,
+                med: attrs.med,
+                communities: arena.path_attrs.reconstruct_communities(attrs),
+                tag: attrs.tag,
+                origin_router_id,
+                peer_ip,
+                locally_originated: attrs.locally_originated,
+            },
+        ))
     }
 
     /// Returns the sorted `12 B` [`PackedBgpEntry`] slice.

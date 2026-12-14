@@ -876,3 +876,110 @@ fn dual_stack_reachability_question_dispatches_ipv6_and_merges_v4_v6_witnesses()
         assert!(ip.is_ipv4(), "expected IPv4 witness for {shared}, got {ip}");
     }
 }
+
+#[test]
+fn edges_execute_with_topology_matches_execute_and_respects_limit() {
+    let snapshot = load_batfish_testrig("static_l3_ios_eos_junos");
+    let topology = snapshot.synthesize();
+
+    for edge_type in [EdgeType::Layer1, EdgeType::Layer2, EdgeType::Layer3] {
+        let q = EdgesQuestion::new(edge_type);
+        let direct = q.execute(&snapshot);
+        let cached = q.execute_with_topology(&snapshot, &topology);
+        assert_eq!(direct, cached, "mismatch for {edge_type:?}");
+
+        let limited = EdgesQuestion::new(edge_type)
+            .with_limit(2)
+            .execute_with_topology(&snapshot, &topology);
+        assert!(
+            limited.len() <= 2,
+            "limit=2 should cap {edge_type:?} rows, got {}",
+            limited.len()
+        );
+        if direct.len() >= 2 {
+            assert_eq!(limited.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn edges_layer2_summary_mode_returns_compact_broadcast_domains() {
+    use std::collections::BTreeSet;
+
+    use hier_config_ir::{NeutralConfig, NeutralDeviceConfig, NeutralInterface, SwitchportMode};
+    use hier_config_topology::{Layer1Topology, NodeInterface};
+
+    let mut sw1 = NeutralConfig::new();
+    let mut sw1_g1 = NeutralInterface::new("GigabitEthernet0/1");
+    sw1_g1.switchport_mode = Some(SwitchportMode::Trunk);
+    sw1_g1.allowed_vlans = BTreeSet::from([10, 20]);
+    sw1.interfaces.insert(sw1_g1.name.clone(), sw1_g1);
+
+    let mut sw1_g2 = NeutralInterface::new("GigabitEthernet0/2");
+    sw1_g2.switchport_mode = Some(SwitchportMode::Access);
+    sw1_g2.access_vlan = Some(10);
+    sw1.interfaces.insert(sw1_g2.name.clone(), sw1_g2);
+
+    let mut sw2 = NeutralConfig::new();
+    let mut sw2_g1 = NeutralInterface::new("GigabitEthernet0/1");
+    sw2_g1.switchport_mode = Some(SwitchportMode::Trunk);
+    sw2_g1.allowed_vlans = BTreeSet::from([10, 20]);
+    sw2.interfaces.insert(sw2_g1.name.clone(), sw2_g1);
+
+    let mut sw2_g2 = NeutralInterface::new("GigabitEthernet0/2");
+    sw2_g2.switchport_mode = Some(SwitchportMode::Access);
+    sw2_g2.access_vlan = Some(20);
+    sw2.interfaces.insert(sw2_g2.name.clone(), sw2_g2);
+
+    let mut l1 = Layer1Topology::new();
+    l1.add_bidirectional_edge(
+        NodeInterface::new("sw1", "GigabitEthernet0/1"),
+        NodeInterface::new("sw2", "GigabitEthernet0/1"),
+    );
+
+    let snapshot = NetworkSnapshot::new()
+        .with_device("sw1", NeutralDeviceConfig::from_model(sw1))
+        .with_device("sw2", NeutralDeviceConfig::from_model(sw2))
+        .with_layer1(l1);
+    let topology = snapshot.synthesize();
+
+    let summary = EdgesQuestion::new(EdgeType::Layer2)
+        .with_summary(true)
+        .execute_with_topology(&snapshot, &topology);
+    assert_eq!(
+        summary.len(),
+        2,
+        "expected 2 broadcast domains (VLAN 10 and VLAN 20)"
+    );
+    let col_names: Vec<&str> = summary.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        col_names,
+        vec!["Domain_Id", "Vlan", "Endpoint_Count", "Sample_Endpoints"]
+    );
+    let mut vlans: Vec<Option<u64>> = summary
+        .rows()
+        .iter()
+        .map(|row| row.get("Vlan").and_then(AnswerValue::as_u64))
+        .collect();
+    vlans.sort_unstable();
+    assert_eq!(vlans, vec![Some(10), Some(20)]);
+    for row in summary.rows() {
+        assert_eq!(
+            row.get("Endpoint_Count").and_then(AnswerValue::as_u64),
+            Some(3)
+        );
+        let sample = row
+            .get("Sample_Endpoints")
+            .and_then(AnswerValue::as_str)
+            .expect("sample endpoints");
+        assert!(sample.contains("sw1:GigabitEthernet0/1"));
+        assert!(sample.contains("sw2:GigabitEthernet0/1"));
+    }
+
+    // Limit works on summary mode too.
+    let limited_summary = EdgesQuestion::new(EdgeType::Layer2)
+        .with_summary(true)
+        .with_limit(1)
+        .execute_with_topology(&snapshot, &topology);
+    assert_eq!(limited_summary.len(), 1);
+}

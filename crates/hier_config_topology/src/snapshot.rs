@@ -357,6 +357,22 @@ impl NetworkSnapshot {
         self
     }
 
+    /// Inserts a batch of named [`NeutralDeviceConfig`] devices into this snapshot
+    /// in a single copy-on-write mutation.
+    pub fn insert_devices(
+        &mut self,
+        devices: impl IntoIterator<Item = (String, NeutralDeviceConfig)>,
+    ) {
+        let mut iter = devices.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let map = &mut self.data_mut().devices;
+        for (name, config) in iter {
+            map.insert(name, config);
+        }
+    }
+
     /// Inserts a [`HostEndpoint`] keyed by its [`HostEndpoint::name`].
     #[must_use]
     pub fn with_host(mut self, host: HostEndpoint) -> Self {

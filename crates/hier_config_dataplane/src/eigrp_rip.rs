@@ -19,6 +19,7 @@ use hier_config_ir::{
     EigrpProcess, IpPrefix, NeutralConfig, NeutralInterface, RipProcess, SwitchportMode,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::rib::{RibNextHop, RibRoute, RouteProtocol, VrfRib, canonical_prefix};
@@ -272,24 +273,106 @@ pub fn compute_next_eigrp_tables(
     prev: &EigrpTables,
 ) -> EigrpTables {
     let mut candidates: EigrpTables = BTreeMap::new();
-    let proc_index = originate_eigrp_routes(snapshot, ribs, &mut candidates);
-    propagate_eigrp_routes(adjacencies, &proc_index, prev, &mut candidates);
+    let proc_index = originate_eigrp_routes(snapshot, ribs, None, &mut candidates);
+    propagate_eigrp_routes(adjacencies, &proc_index, prev, None, &mut candidates);
     select_best_eigrp_routes(candidates)
+}
+
+/// Incrementally advances `eigrp_tables` in place for dirty `(node, vrf)` pairs only,
+/// returning the set of `(node, vrf)` keys whose EIGRP table changed on this iteration.
+pub(crate) fn step_eigrp_tables_dirty(
+    iter: usize,
+    snapshot: &NetworkSnapshot,
+    adjacencies: &[EigrpAdjacency],
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    prev_dirty_rib_vrfs: &FxHashSet<(String, String)>,
+    prev_dirty_eigrp_vrfs: &FxHashSet<(String, String)>,
+    eigrp_tables: &mut EigrpTables,
+) -> FxHashSet<(String, String)> {
+    if iter == 1 {
+        let next = compute_next_eigrp_tables(snapshot, adjacencies, ribs, eigrp_tables);
+        let mut changed = FxHashSet::default();
+        for (key, val) in &next {
+            if eigrp_tables.get(key) != Some(val) {
+                changed.insert(key.clone());
+            }
+        }
+        for key in eigrp_tables.keys() {
+            if !next.contains_key(key) {
+                changed.insert(key.clone());
+            }
+        }
+        *eigrp_tables = next;
+        return changed;
+    }
+
+    let mut dirty_keys: FxHashSet<(String, String)> = FxHashSet::default();
+    for key in prev_dirty_rib_vrfs {
+        if let Some(dev) = snapshot.devices().get(&key.0)
+            && dev
+                .model
+                .eigrp_processes
+                .iter()
+                .any(|p| p.vrf == key.1 && (p.redistribute_connected || p.redistribute_static))
+        {
+            dirty_keys.insert(key.clone());
+        }
+    }
+    if !prev_dirty_eigrp_vrfs.is_empty() {
+        for adj in adjacencies {
+            if prev_dirty_eigrp_vrfs.contains(&(adj.remote_node.clone(), adj.vrf.clone())) {
+                dirty_keys.insert((adj.node.clone(), adj.vrf.clone()));
+            }
+        }
+    }
+    if dirty_keys.is_empty() {
+        return FxHashSet::default();
+    }
+
+    let mut candidates: EigrpTables = BTreeMap::new();
+    let proc_index = originate_eigrp_routes(snapshot, ribs, Some(&dirty_keys), &mut candidates);
+    propagate_eigrp_routes(
+        adjacencies,
+        &proc_index,
+        eigrp_tables,
+        Some(&dirty_keys),
+        &mut candidates,
+    );
+    let mut ranked = select_best_eigrp_routes(candidates);
+
+    let mut changed = FxHashSet::default();
+    for key in dirty_keys {
+        let next_entry = ranked.remove(&key);
+        if eigrp_tables.get(&key) != next_entry.as_ref() {
+            changed.insert(key.clone());
+            if let Some(val) = next_entry {
+                eigrp_tables.insert(key, val);
+            } else {
+                eigrp_tables.remove(&key);
+            }
+        }
+    }
+    changed
 }
 
 fn originate_eigrp_routes<'a>(
     snapshot: &'a NetworkSnapshot,
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    dirty_filter: Option<&FxHashSet<(String, String)>>,
     candidates: &mut EigrpTables,
 ) -> BTreeMap<(&'a str, &'a str, u32), &'a EigrpProcess> {
     let mut proc_index: BTreeMap<(&'a str, &'a str, u32), &'a EigrpProcess> = BTreeMap::new();
 
     for (device_name, device) in snapshot.devices() {
         for proc in &device.model.eigrp_processes {
+            let key = (device_name.clone(), proc.vrf.clone());
+            if let Some(filter) = dirty_filter
+                && !filter.contains(&key)
+            {
+                continue;
+            }
             proc_index.insert((device_name.as_str(), proc.vrf.as_str(), proc.asn), proc);
-            let table = candidates
-                .entry((device_name.clone(), proc.vrf.clone()))
-                .or_default();
+            let table = candidates.entry(key).or_default();
             let internal_prefixes = originate_eigrp_internal(&device.model, proc, table);
             originate_eigrp_external(device_name, proc, ribs, &internal_prefixes, table);
         }
@@ -380,9 +463,16 @@ fn propagate_eigrp_routes(
     adjacencies: &[EigrpAdjacency],
     proc_index: &BTreeMap<(&str, &str, u32), &EigrpProcess>,
     prev: &EigrpTables,
+    dirty_filter: Option<&FxHashSet<(String, String)>>,
     candidates: &mut EigrpTables,
 ) {
     for adj in adjacencies {
+        let local_key = (adj.node.clone(), adj.vrf.clone());
+        if let Some(filter) = dirty_filter
+            && !filter.contains(&local_key)
+        {
+            continue;
+        }
         let Some(local_proc) = proc_index.get(&(adj.node.as_str(), adj.vrf.as_str(), adj.asn))
         else {
             continue;
@@ -390,9 +480,7 @@ fn propagate_eigrp_routes(
         let Some(remote_table) = prev.get(&(adj.remote_node.clone(), adj.vrf.clone())) else {
             continue;
         };
-        let local_table = candidates
-            .entry((adj.node.clone(), adj.vrf.clone()))
-            .or_default();
+        let local_table = candidates.entry(local_key).or_default();
 
         for ((asn, prefix), remote_routes) in remote_table {
             if *asn != adj.asn {
@@ -498,7 +586,7 @@ pub fn append_eigrp_rib_routes(
 
 /// Directed RIP neighbor link between two non-passive RIP interfaces in the same VRF.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct RipPeering {
+pub(crate) struct RipPeering {
     node: String,
     vrf: String,
     interface: String,
@@ -506,7 +594,7 @@ struct RipPeering {
     remote_ip: IpAddr,
 }
 
-fn compute_rip_peerings(
+pub(crate) fn compute_rip_peerings(
     snapshot: &NetworkSnapshot,
     topology: &SynthesizedTopology,
 ) -> Vec<RipPeering> {
@@ -565,28 +653,113 @@ pub fn compute_next_rip_tables(
     prev: &RipTables,
 ) -> RipTables {
     let mut candidates: RipTables = BTreeMap::new();
-    let ad_by_node_vrf = originate_rip_routes(snapshot, ribs, &mut candidates);
+    let ad_by_node_vrf = originate_rip_routes(snapshot, ribs, None, &mut candidates);
     let peerings = compute_rip_peerings(snapshot, topology);
-    propagate_rip_routes(&peerings, &ad_by_node_vrf, prev, &mut candidates);
+    propagate_rip_routes(&peerings, &ad_by_node_vrf, prev, None, &mut candidates);
     select_best_rip_routes(candidates)
+}
+
+/// Incrementally advances `rip_tables` in place for dirty `(node, vrf)` pairs only,
+/// returning the set of `(node, vrf)` keys whose RIP table changed on this iteration.
+pub(crate) fn step_rip_tables_dirty(
+    iter: usize,
+    snapshot: &NetworkSnapshot,
+    peerings: &[RipPeering],
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    prev_dirty_rib_vrfs: &FxHashSet<(String, String)>,
+    prev_rip_changed_keys: &FxHashSet<(String, String)>,
+    rip_tables: &mut RipTables,
+) -> FxHashSet<(String, String)> {
+    if iter == 1 {
+        let mut candidates: RipTables = BTreeMap::new();
+        let ad_by_node_vrf = originate_rip_routes(snapshot, ribs, None, &mut candidates);
+        propagate_rip_routes(peerings, &ad_by_node_vrf, rip_tables, None, &mut candidates);
+        let next = select_best_rip_routes(candidates);
+        let mut changed = FxHashSet::default();
+        for (key, val) in &next {
+            if rip_tables.get(key) != Some(val) {
+                changed.insert(key.clone());
+            }
+        }
+        for key in rip_tables.keys() {
+            if !next.contains_key(key) {
+                changed.insert(key.clone());
+            }
+        }
+        *rip_tables = next;
+        return changed;
+    }
+
+    let mut dirty_keys: FxHashSet<(String, String)> = FxHashSet::default();
+    for key in prev_dirty_rib_vrfs {
+        if let Some(dev) = snapshot.devices().get(&key.0)
+            && dev
+                .model
+                .rip_processes
+                .iter()
+                .any(|p| p.vrf == key.1 && (p.redistribute_connected || p.redistribute_static))
+        {
+            dirty_keys.insert(key.clone());
+        }
+    }
+    if !prev_rip_changed_keys.is_empty() {
+        for peer in peerings {
+            if prev_rip_changed_keys.contains(&(peer.remote_node.clone(), peer.vrf.clone())) {
+                dirty_keys.insert((peer.node.clone(), peer.vrf.clone()));
+            }
+        }
+    }
+    if dirty_keys.is_empty() {
+        return FxHashSet::default();
+    }
+
+    let mut candidates: RipTables = BTreeMap::new();
+    let ad_by_node_vrf = originate_rip_routes(snapshot, ribs, Some(&dirty_keys), &mut candidates);
+    propagate_rip_routes(
+        peerings,
+        &ad_by_node_vrf,
+        rip_tables,
+        Some(&dirty_keys),
+        &mut candidates,
+    );
+    let mut ranked = select_best_rip_routes(candidates);
+
+    let mut changed = FxHashSet::default();
+    for key in dirty_keys {
+        let next_entry = ranked.remove(&key);
+        if rip_tables.get(&key) != next_entry.as_ref() {
+            changed.insert(key.clone());
+            if let Some(val) = next_entry {
+                rip_tables.insert(key, val);
+            } else {
+                rip_tables.remove(&key);
+            }
+        }
+    }
+    changed
 }
 
 fn originate_rip_routes<'a>(
     snapshot: &'a NetworkSnapshot,
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    dirty_filter: Option<&FxHashSet<(String, String)>>,
     candidates: &mut RipTables,
 ) -> BTreeMap<(&'a str, &'a str), u8> {
     let mut ad_by_node_vrf: BTreeMap<(&'a str, &'a str), u8> = BTreeMap::new();
 
     for (device_name, device) in snapshot.devices() {
         for proc in &device.model.rip_processes {
+            let key = (device_name.clone(), proc.vrf.clone());
+            if let Some(filter) = dirty_filter
+                && !filter.contains(&key)
+            {
+                continue;
+            }
             ad_by_node_vrf.insert(
                 (device_name.as_str(), proc.vrf.as_str()),
                 proc.admin_distance,
             );
-            let table = candidates
-                .entry((device_name.clone(), proc.vrf.clone()))
-                .or_default();
+            let table = candidates.entry(key).or_default();
 
             for iface in device.model.interfaces.values() {
                 if !interface_matches_rip_process(iface, proc) {
@@ -638,18 +811,23 @@ fn propagate_rip_routes(
     peerings: &[RipPeering],
     ad_by_node_vrf: &BTreeMap<(&str, &str), u8>,
     prev: &RipTables,
+    dirty_filter: Option<&FxHashSet<(String, String)>>,
     candidates: &mut RipTables,
 ) {
     for peer in peerings {
+        let local_key = (peer.node.clone(), peer.vrf.clone());
+        if let Some(filter) = dirty_filter
+            && !filter.contains(&local_key)
+        {
+            continue;
+        }
         let Some(&local_ad) = ad_by_node_vrf.get(&(peer.node.as_str(), peer.vrf.as_str())) else {
             continue;
         };
         let Some(remote_table) = prev.get(&(peer.remote_node.clone(), peer.vrf.clone())) else {
             continue;
         };
-        let local_table = candidates
-            .entry((peer.node.clone(), peer.vrf.clone()))
-            .or_default();
+        let local_table = candidates.entry(local_key).or_default();
 
         for (prefix, remote_routes) in remote_table {
             for remote_route in remote_routes {

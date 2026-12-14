@@ -8,6 +8,7 @@ use hier_config_ir::{
     DEFAULT_VRF, EvpnType2Route, EvpnType3Route, EvpnType5Route, NeutralConfig, VxlanVniConfig,
 };
 use hier_config_topology::{NetworkSnapshot, resolve_vtep_ip};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::rib::{
@@ -66,6 +67,46 @@ pub(crate) fn compute_next_evpn_tables(
 ) -> EvpnTables {
     let originated = originate_evpn_routes(snapshot, ribs);
     import_evpn_routes(snapshot, &originated)
+}
+
+/// Incrementally advances `evpn_tables` in place, skipping full recomputation on
+/// iterations `> 1` when no L3 VNI tenant VRF RIB changed, and returning the set of
+/// devices whose EVPN RIB changed on this iteration.
+pub(crate) fn step_evpn_tables_dirty(
+    iter: usize,
+    snapshot: &NetworkSnapshot,
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    prev_dirty_rib_vrfs: &FxHashSet<(String, String)>,
+    evpn_tables: &mut EvpnTables,
+) -> FxHashSet<String> {
+    if iter > 1 {
+        let any_l3_vni_dirty = prev_dirty_rib_vrfs.iter().any(|(dev_name, vrf)| {
+            snapshot.devices().get(dev_name).is_some_and(|d| {
+                d.model
+                    .vxlan_vnis
+                    .values()
+                    .any(|cfg| cfg.is_l3 && cfg.vrf.as_deref() == Some(vrf.as_str()))
+            })
+        });
+        if !any_l3_vni_dirty {
+            return FxHashSet::default();
+        }
+    }
+
+    let next = compute_next_evpn_tables(snapshot, ribs);
+    let mut changed = FxHashSet::default();
+    for (dev, rib) in &next {
+        if evpn_tables.get(dev) != Some(rib) {
+            changed.insert(dev.clone());
+        }
+    }
+    for dev in evpn_tables.keys() {
+        if !next.contains_key(dev) {
+            changed.insert(dev.clone());
+        }
+    }
+    *evpn_tables = next;
+    changed
 }
 
 fn originate_evpn_routes(

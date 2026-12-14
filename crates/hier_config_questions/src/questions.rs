@@ -2116,6 +2116,11 @@ pub struct EdgesQuestion {
     pub edge_type: EdgeType,
     /// Optional node filter (matches if either endpoint belongs to `nodes`).
     pub nodes: Vec<String>,
+    /// Optional maximum number of rows to include in the returned [`AnswerTable`].
+    pub limit: Option<usize>,
+    /// When `true` on [`EdgeType::Layer2`], returns one summary row per broadcast domain
+    /// instead of expanding pairwise L2 edges.
+    pub summary: bool,
 }
 
 impl EdgesQuestion {
@@ -2124,6 +2129,8 @@ impl EdgesQuestion {
         Self {
             edge_type,
             nodes: Vec::new(),
+            limit: None,
+            summary: false,
         }
     }
 
@@ -2134,24 +2141,57 @@ impl EdgesQuestion {
         self
     }
 
+    /// Limits the returned [`AnswerTable`] to at most `limit` rows.
+    #[must_use]
+    pub const fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// When `true` on [`EdgeType::Layer2`], returns one compact row per broadcast domain
+    /// (`Domain_Id`, `Vlan`, `Endpoint_Count`, `Sample_Endpoints`) instead of pairwise rows.
+    #[must_use]
+    pub const fn with_summary(mut self, summary: bool) -> Self {
+        self.summary = summary;
+        self
+    }
+
     /// Synthesizes topology from `snapshot` and returns matching edges in a sorted [`AnswerTable`].
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let topology = snapshot.synthesize();
+        self.execute_with_topology(snapshot, &topology)
+    }
+
+    /// Executes this question using a pre-synthesized [`SynthesizedTopology`] to avoid
+    /// redundant topology synthesis.
+    pub fn execute_with_topology(
+        &self,
+        snapshot: &NetworkSnapshot,
+        topology: &SynthesizedTopology,
+    ) -> AnswerTable {
         if self.edge_type == EdgeType::Eigrp {
-            let adjacencies = hier_config_dataplane::compute_eigrp_adjacencies(snapshot, &topology);
-            return crate::eigrp_rip::EigrpEdgesQuestion::new()
+            let adjacencies = hier_config_dataplane::compute_eigrp_adjacencies(snapshot, topology);
+            let mut table = crate::eigrp_rip::EigrpEdgesQuestion::new()
                 .with_nodes(self.nodes.clone())
                 .execute_adjacencies(&adjacencies);
+            if let Some(limit) = self.limit {
+                table.truncate_rows(limit);
+            }
+            return table;
         }
-        self.execute_topology(&topology)
+        self.execute_topology(topology)
     }
 
     /// Extracts matching edges from an already-compiled [`Dataplane`].
     pub fn execute_dataplane(&self, dataplane: &Dataplane) -> AnswerTable {
         if self.edge_type == EdgeType::Eigrp {
-            return crate::eigrp_rip::EigrpEdgesQuestion::new()
+            let mut table = crate::eigrp_rip::EigrpEdgesQuestion::new()
                 .with_nodes(self.nodes.clone())
                 .execute(dataplane);
+            if let Some(limit) = self.limit {
+                table.truncate_rows(limit);
+            }
+            return table;
         }
         self.execute_topology(dataplane.topology())
     }
@@ -2159,7 +2199,13 @@ impl EdgesQuestion {
     fn execute_topology(&self, topology: &SynthesizedTopology) -> AnswerTable {
         match self.edge_type {
             EdgeType::Layer1 => self.build_layer1_table(topology),
-            EdgeType::Layer2 => self.build_layer2_table(topology),
+            EdgeType::Layer2 => {
+                if self.summary {
+                    self.build_layer2_summary_table(topology)
+                } else {
+                    self.build_layer2_table(topology)
+                }
+            }
             EdgeType::Layer3 => self.build_layer3_table(topology),
             EdgeType::Eigrp => crate::eigrp_rip::EigrpEdgesQuestion::new()
                 .with_nodes(self.nodes.clone())
@@ -2171,6 +2217,10 @@ impl EdgesQuestion {
         self.nodes.is_empty() || self.nodes.iter().any(|n| n == n1 || n == n2)
     }
 
+    fn effective_capacity(&self, total: usize) -> usize {
+        self.limit.map_or(total, |limit| total.min(limit))
+    }
+
     fn build_layer1_table(&self, topology: &SynthesizedTopology) -> AnswerTable {
         let columns = vec![
             AnswerColumn::new("node1", AnswerColumnType::String),
@@ -2178,9 +2228,17 @@ impl EdgesQuestion {
             AnswerColumn::new("node2", AnswerColumnType::String),
             AnswerColumn::new("interface2", AnswerColumnType::String),
         ];
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(
+            topology
+                .layer1
+                .as_ref()
+                .map_or(0, |l1| self.effective_capacity(l1.edges().len())),
+        );
         if let Some(l1) = &topology.layer1 {
             for edge in l1.edges() {
+                if self.limit.is_some_and(|limit| rows.len() >= limit) {
+                    break;
+                }
                 if !self.matches_edge_nodes(&edge.node1.node, &edge.node2.node) {
                     continue;
                 }
@@ -2205,8 +2263,11 @@ impl EdgesQuestion {
             AnswerColumn::new("interface2", AnswerColumnType::String),
             AnswerColumn::new("vlan2", AnswerColumnType::Integer),
         ];
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(self.effective_capacity(topology.layer2.edges().len()));
         for edge in topology.layer2.edges() {
+            if self.limit.is_some_and(|limit| rows.len() >= limit) {
+                break;
+            }
             if !self.matches_edge_nodes(&edge.node1.node, &edge.node2.node) {
                 continue;
             }
@@ -2223,6 +2284,53 @@ impl EdgesQuestion {
         AnswerTable::new("edges_layer2", columns).with_rows(rows)
     }
 
+    fn build_layer2_summary_table(&self, topology: &SynthesizedTopology) -> AnswerTable {
+        const MAX_SAMPLE_ENDPOINTS: usize = 5;
+        let columns = vec![
+            AnswerColumn::new("Domain_Id", AnswerColumnType::Integer),
+            AnswerColumn::new("Vlan", AnswerColumnType::Integer),
+            AnswerColumn::new("Endpoint_Count", AnswerColumnType::Integer),
+            AnswerColumn::new("Sample_Endpoints", AnswerColumnType::String),
+        ];
+        let domains = topology.layer2.broadcast_domains();
+        let mut rows = Vec::with_capacity(self.effective_capacity(domains.len()));
+        for (domain_id, domain) in domains.iter().enumerate() {
+            if self.limit.is_some_and(|limit| rows.len() >= limit) {
+                break;
+            }
+            if !self.nodes.is_empty()
+                && !domain
+                    .iter()
+                    .any(|ep| self.nodes.iter().any(|n| n == &ep.node))
+            {
+                continue;
+            }
+            let vlan = topology.layer2.broadcast_domain_vlan(domain_id);
+            let mut sample = String::new();
+            for (idx, ep) in domain.iter().take(MAX_SAMPLE_ENDPOINTS).enumerate() {
+                if idx > 0 {
+                    sample.push_str(", ");
+                }
+                sample.push_str(&ep.node);
+                sample.push(':');
+                sample.push_str(&ep.interface);
+            }
+            if domain.len() > MAX_SAMPLE_ENDPOINTS {
+                use std::fmt::Write as _;
+                let remaining = domain.len() - MAX_SAMPLE_ENDPOINTS;
+                let _ = write!(sample, ", ... (+{remaining} more)");
+            }
+            rows.push(
+                AnswerRow::new()
+                    .with_value("Domain_Id", domain_id as u64)
+                    .with_value("Vlan", vlan)
+                    .with_value("Endpoint_Count", domain.len() as u64)
+                    .with_value("Sample_Endpoints", sample),
+            );
+        }
+        AnswerTable::new("edges_layer2_summary", columns).with_rows(rows)
+    }
+
     fn build_layer3_table(&self, topology: &SynthesizedTopology) -> AnswerTable {
         let columns = vec![
             AnswerColumn::new("node1", AnswerColumnType::String),
@@ -2234,8 +2342,11 @@ impl EdgesQuestion {
             AnswerColumn::new("prefix", AnswerColumnType::String),
             AnswerColumn::new("vrf", AnswerColumnType::String),
         ];
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(self.effective_capacity(topology.layer3.edges().len()));
         for edge in topology.layer3.edges() {
+            if self.limit.is_some_and(|limit| rows.len() >= limit) {
+                break;
+            }
             if !self.matches_edge_nodes(&edge.node1.node, &edge.node2.node) {
                 continue;
             }

@@ -1,14 +1,20 @@
 //! `PyO3` bindings for multi-device network topology snapshots (`hier_config_topology`)
 //! and snapshot-scoped verification questions (`hier_config_questions`).
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
+use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
     BgpRouteConstraints, Dataplane, Flow, PrefixSpaceConstraint, SlaEvaluator, StartLocation,
     TcpFlags,
 };
-use hier_config_ir::{AclAction, IpPrefix, Ipv4Prefix, Ipv6Prefix, RoutePolicyAction};
+use hier_config_ir::{
+    AclAction, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralDeviceConfig, ResidualConfig,
+    RoutePolicyAction,
+};
 use hier_config_questions::{
     BgpRibQuestion, BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion,
     CompareFiltersQuestion, CompareRoutePoliciesQuestion, CompareSameNameQuestion,
@@ -26,14 +32,14 @@ use hier_config_questions::{
     VxlanEdgesQuestion, VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
 };
 use hier_config_topology::{
-    HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
+    HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, SynthesizedTopology,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::base::PyHConfigBase;
 use crate::errors::lower_err_to_py;
-use crate::neutral::PyNeutralConfig;
+use crate::neutral::{PyNeutralConfig, parse_platform_arg};
 use crate::questions::{
     PyAnswerTable, PyFlow, PyTrace, build_header_constraint, parse_disposition, parse_edge_type,
     parse_ir_prefix, parse_route_protocol, question_err_to_py,
@@ -96,19 +102,146 @@ fn parse_route_policy_action(raw: &str) -> PyResult<RoutePolicyAction> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BatchLoadOptions {
+    retain_residual: bool,
+    preprocess: bool,
+    detect_platform: bool,
+}
+
+fn parse_and_lower_single(
+    platform: Platform,
+    raw_text: &str,
+    opts: BatchLoadOptions,
+) -> Result<NeutralDeviceConfig, String> {
+    let effective_platform = if opts.detect_platform {
+        hier_config_codecs::detect_platform_override(platform, raw_text)
+    } else {
+        platform
+    };
+    let preprocessed;
+    let text_to_parse = if opts.preprocess {
+        preprocessed = hier_config_codecs::preprocess_config_text(effective_platform, raw_text);
+        preprocessed.as_str()
+    } else {
+        raw_text
+    };
+    let tree = Tree::from_str(effective_platform, text_to_parse).map_err(|err| err.to_string())?;
+    if opts.retain_residual {
+        hier_config_codecs::lower_tree(&tree).map_err(|err| err.to_string())
+    } else {
+        let model =
+            hier_config_codecs::lower_tree_model_only(tree).map_err(|err| err.to_string())?;
+        Ok(NeutralDeviceConfig::new(
+            model,
+            ResidualConfig::empty_for_platform(effective_platform),
+        ))
+    }
+}
+
+fn load_batch_parallel_inner(
+    work: &[(String, Platform, String)],
+    from_files: bool,
+    opts: BatchLoadOptions,
+) -> (Vec<(String, NeutralDeviceConfig)>, BTreeMap<String, String>) {
+    if work.is_empty() {
+        return (Vec::new(), BTreeMap::new());
+    }
+    let num_workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(work.len());
+    let next_idx = AtomicUsize::new(0);
+    let mut indexed_results: Vec<(usize, String, Result<NeutralDeviceConfig, String>)> =
+        Vec::with_capacity(work.len());
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(num_workers);
+        for _ in 0..num_workers {
+            let next_ref = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= work.len() {
+                        break;
+                    }
+                    let (name, platform, payload) = &work[idx];
+                    let res = if from_files {
+                        std::fs::read_to_string(payload)
+                            .map_err(|err| format!("failed to read '{payload}': {err}"))
+                            .and_then(|text| parse_and_lower_single(*platform, &text, opts))
+                    } else {
+                        parse_and_lower_single(*platform, payload, opts)
+                    };
+                    local.push((idx, name.clone(), res));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                indexed_results.extend(local);
+            }
+        }
+    });
+
+    indexed_results.sort_by_key(|(idx, _, _)| *idx);
+    let mut succeeded = Vec::with_capacity(indexed_results.len());
+    let mut failed = BTreeMap::new();
+    for (_, name, res) in indexed_results {
+        match res {
+            Ok(cfg) => succeeded.push((name, cfg)),
+            Err(msg) => {
+                failed.insert(name, msg);
+            }
+        }
+    }
+    (succeeded, failed)
+}
+
+fn format_batch_load_errors(failed: &BTreeMap<String, String>) -> String {
+    use std::fmt::Write as _;
+    let mut msg = format!("failed to load {} device(s):", failed.len());
+    for (idx, (name, err)) in failed.iter().take(5).enumerate() {
+        if idx > 0 {
+            msg.push(';');
+        }
+        let _ = write!(msg, " {name}: {err}");
+    }
+    if failed.len() > 5 {
+        let remaining = failed.len() - 5;
+        let _ = write!(msg, "; ... (+{remaining} more)");
+    }
+    msg
+}
+
 /// Multi-device network snapshot holding vendor-neutral device configurations,
 /// end-host definitions, and optional explicit Layer 1 physical wiring.
 #[pyo3_stub_gen::derive::gen_stub_pyclass]
 #[pyclass(module = "hier_config._hier_config_rust", name = "NetworkSnapshot")]
 #[derive(Debug)]
 pub struct PyNetworkSnapshot {
-    inner: RwLock<NetworkSnapshot>,
+    inner: RwLock<Arc<NetworkSnapshot>>,
+    cached_topology: RwLock<Option<Arc<SynthesizedTopology>>>,
     cached_dataplane: RwLock<Option<Dataplane>>,
 }
 
 impl PyNetworkSnapshot {
-    pub(crate) fn snapshot_clone(&self) -> PyResult<NetworkSnapshot> {
-        self.inner.read_py().map(|guard| guard.clone())
+    pub(crate) fn snapshot_clone(&self) -> PyResult<Arc<NetworkSnapshot>> {
+        self.inner.read_py().map(|guard| Arc::clone(&*guard))
+    }
+
+    pub(crate) fn synthesized_topology(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Arc<SynthesizedTopology>> {
+        if let Some(topo) = self.cached_topology.read_py()?.as_ref() {
+            return Ok(Arc::clone(topo));
+        }
+        let snapshot = self.snapshot_clone()?;
+        let topo = Arc::new(py.detach(move || snapshot.synthesize()));
+        *self.cached_topology.write_py()? = Some(Arc::clone(&topo));
+        Ok(topo)
     }
 
     pub(crate) fn dataplane(&self, py: Python<'_>) -> PyResult<Dataplane> {
@@ -116,14 +249,42 @@ impl PyNetworkSnapshot {
             return Ok(dp.clone());
         }
         let snapshot = self.snapshot_clone()?;
-        let dp = py.detach(move || Dataplane::from_snapshot(&snapshot));
+        let dp = py.detach(move || Dataplane::from_snapshot_lazy(&snapshot));
         *self.cached_dataplane.write_py()? = Some(dp.clone());
         Ok(dp)
     }
 
     fn invalidate_cache(&self) -> PyResult<()> {
+        *self.cached_topology.write_py()? = None;
         *self.cached_dataplane.write_py()? = None;
         Ok(())
+    }
+
+    fn run_batch_load(
+        &self,
+        py: Python<'_>,
+        items: Vec<(String, Py<PyAny>, String)>,
+        from_files: bool,
+        opts: BatchLoadOptions,
+        strict: bool,
+    ) -> PyResult<BTreeMap<String, String>> {
+        let mut work = Vec::with_capacity(items.len());
+        for (name, platform_obj, payload) in items {
+            let platform = parse_platform_arg(platform_obj.bind(py))?;
+            work.push((name, platform, payload));
+        }
+        let (succeeded, failed) =
+            py.detach(move || load_batch_parallel_inner(&work, from_files, opts));
+        if strict && !failed.is_empty() {
+            return Err(PyValueError::new_err(format_batch_load_errors(&failed)));
+        }
+        if !succeeded.is_empty() {
+            let mut guard = self.inner.write_py()?;
+            Arc::make_mut(&mut *guard).insert_devices(succeeded);
+            drop(guard);
+            self.invalidate_cache()?;
+        }
+        Ok(failed)
     }
 }
 
@@ -132,9 +293,10 @@ impl PyNetworkSnapshot {
 impl PyNetworkSnapshot {
     /// Creates an empty `NetworkSnapshot`.
     #[new]
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            inner: RwLock::new(NetworkSnapshot::new()),
+            inner: RwLock::new(Arc::new(NetworkSnapshot::new())),
+            cached_topology: RwLock::new(None),
             cached_dataplane: RwLock::new(None),
         }
     }
@@ -144,6 +306,7 @@ impl PyNetworkSnapshot {
     fn fork(&self) -> PyResult<Self> {
         Ok(Self {
             inner: RwLock::new(self.snapshot_clone()?),
+            cached_topology: RwLock::new(None),
             cached_dataplane: RwLock::new(None),
         })
     }
@@ -158,9 +321,9 @@ impl PyNetworkSnapshot {
         neutral_config: &PyNeutralConfig,
     ) -> PyResult<()> {
         let mut guard = self.inner.write_py()?;
-        let updated =
-            std::mem::take(&mut *guard).with_device(name, (*neutral_config.inner).clone());
-        *guard = updated;
+        let snap = Arc::make_mut(&mut *guard);
+        let updated = std::mem::take(snap).with_device(name, (*neutral_config.inner).clone());
+        *snap = updated;
         drop(guard);
         self.invalidate_cache()
     }
@@ -183,10 +346,90 @@ impl PyNetworkSnapshot {
             hier_config_codecs::lower_tree(&tree).map_err(lower_err_to_py)
         })?;
         let mut guard = self.inner.write_py()?;
-        let updated = std::mem::take(&mut *guard).with_device(name, device);
-        *guard = updated;
+        let snap = Arc::make_mut(&mut *guard);
+        let updated = std::mem::take(snap).with_device(name, device);
+        *snap = updated;
         drop(guard);
         self.invalidate_cache()
+    }
+
+    /// Parses and lowers a batch of `(device_name, platform, config_text)` tuples in
+    /// parallel across native Rust worker threads (releasing the GIL) and inserts all
+    /// succeeded devices into this snapshot in a single batch mutation.
+    ///
+    /// Returns a dict mapping failed `device_name -> error_message`, or raises
+    /// `ValueError` if `strict=True` and any device failed.
+    #[pyo3(signature = (
+        items,
+        *,
+        retain_residual = false,
+        preprocess = true,
+        detect_platform = true,
+        strict = true,
+    ))]
+    #[allow(clippy::fn_params_excessive_bools)]
+    #[gen_stub(override_return_type(type_repr="dict[str, str]", imports=()))]
+    fn load_devices_parallel(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[tuple[str, hier_config.models.Platform | str, str]]", imports=("hier_config.models")))]
+        items: Vec<(String, Py<PyAny>, String)>,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] retain_residual: bool,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] preprocess: bool,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] detect_platform: bool,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] strict: bool,
+    ) -> PyResult<BTreeMap<String, String>> {
+        self.run_batch_load(
+            py,
+            items,
+            false,
+            BatchLoadOptions {
+                retain_residual,
+                preprocess,
+                detect_platform,
+            },
+            strict,
+        )
+    }
+
+    /// Reads, parses, and lowers a batch of `(device_name, platform, file_path)` tuples
+    /// directly in native Rust worker threads (releasing the GIL and avoiding Python
+    /// string allocations for raw config files), then inserts all succeeded devices in a
+    /// single batch mutation.
+    ///
+    /// Returns a dict mapping failed `device_name -> error_message`, or raises
+    /// `ValueError` if `strict=True` and any device failed.
+    #[pyo3(signature = (
+        items,
+        *,
+        retain_residual = false,
+        preprocess = true,
+        detect_platform = true,
+        strict = true,
+    ))]
+    #[allow(clippy::fn_params_excessive_bools)]
+    #[gen_stub(override_return_type(type_repr="dict[str, str]", imports=()))]
+    fn load_files_parallel(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[tuple[str, hier_config.models.Platform | str, str]]", imports=("hier_config.models")))]
+        items: Vec<(String, Py<PyAny>, String)>,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] retain_residual: bool,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] preprocess: bool,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] detect_platform: bool,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] strict: bool,
+    ) -> PyResult<BTreeMap<String, String>> {
+        self.run_batch_load(
+            py,
+            items,
+            true,
+            BatchLoadOptions {
+                retain_residual,
+                preprocess,
+                detect_platform,
+            },
+            strict,
+        )
     }
 
     /// Adds an explicit Layer 1 physical link between `(node1, interface1)` and
@@ -204,7 +447,8 @@ impl PyNetworkSnapshot {
         let ep1 = NodeInterface::new(node1, interface1);
         let ep2 = NodeInterface::new(node2, interface2);
         let mut guard = self.inner.write_py()?;
-        let mut l1 = guard
+        let snap = Arc::make_mut(&mut *guard);
+        let mut l1 = snap
             .raw_layer1()
             .cloned()
             .unwrap_or_else(Layer1Topology::new);
@@ -213,8 +457,8 @@ impl PyNetworkSnapshot {
         } else {
             l1.add_edge(Layer1Edge::new(ep1, ep2));
         }
-        let updated = std::mem::take(&mut *guard).with_layer1(l1);
-        *guard = updated;
+        let updated = std::mem::take(snap).with_layer1(l1);
+        *snap = updated;
         drop(guard);
         self.invalidate_cache()
     }
@@ -283,8 +527,9 @@ impl PyNetworkSnapshot {
             host = host.with_vrf(vrf_name);
         }
         let mut guard = self.inner.write_py()?;
-        let updated = std::mem::take(&mut *guard).with_host(host);
-        *guard = updated;
+        let snap = Arc::make_mut(&mut *guard);
+        let updated = std::mem::take(snap).with_host(host);
+        *snap = updated;
         drop(guard);
         self.invalidate_cache()
     }
@@ -705,7 +950,7 @@ impl PyNetworkSnapshot {
     }
 
     /// Returns Layer 1, Layer 2, or Layer 3 topology edges as a sorted `AnswerTable`.
-    #[pyo3(signature = (edge_type = "layer3", *, nodes = None))]
+    #[pyo3(signature = (edge_type = "layer3", *, nodes = None, limit = None, summary = false))]
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn edges(
         &self,
@@ -714,14 +959,20 @@ impl PyNetworkSnapshot {
         #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
             Vec<String>,
         >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] limit: Option<usize>,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] summary: bool,
     ) -> PyResult<PyAnswerTable> {
         let parsed = parse_edge_type(edge_type)?;
-        let mut question = EdgesQuestion::new(parsed);
+        let mut question = EdgesQuestion::new(parsed).with_summary(summary);
         if let Some(n) = nodes {
             question = question.with_nodes(n);
         }
+        if let Some(lim) = limit {
+            question = question.with_limit(lim);
+        }
         let snapshot = self.snapshot_clone()?;
-        let table = py.detach(move || question.execute(&snapshot));
+        let topology = self.synthesized_topology(py)?;
+        let table = py.detach(move || question.execute_with_topology(&snapshot, &topology));
         Ok(PyAnswerTable::from_table(table))
     }
 
@@ -1533,8 +1784,11 @@ impl PyNetworkSnapshot {
         #[gen_stub(override_type(type_repr="str", imports=()))] json_str: &str,
     ) -> PyResult<Vec<String>> {
         let mut guard = self.inner.write_py()?;
-        let summary = hier_config_topology::apply_isp_configuration_json(&mut guard, json_str)
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let summary = hier_config_topology::apply_isp_configuration_json(
+            Arc::make_mut(&mut *guard),
+            json_str,
+        )
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
         drop(guard);
         self.invalidate_cache()?;
         Ok(summary.isp_nodes)
@@ -1548,7 +1802,7 @@ impl PyNetworkSnapshot {
         #[gen_stub(override_type(type_repr="str", imports=()))] json_str: &str,
     ) -> PyResult<()> {
         let mut guard = self.inner.write_py()?;
-        hier_config_cloud::load_aws_json_into_snapshot(&mut guard, json_str)
+        hier_config_cloud::load_aws_json_into_snapshot(Arc::make_mut(&mut *guard), json_str)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         drop(guard);
         self.invalidate_cache()
@@ -1561,7 +1815,7 @@ impl PyNetworkSnapshot {
         #[gen_stub(override_type(type_repr="str", imports=()))] json_str: &str,
     ) -> PyResult<()> {
         let mut guard = self.inner.write_py()?;
-        hier_config_cloud::load_azure_json_into_snapshot(&mut guard, json_str)
+        hier_config_cloud::load_azure_json_into_snapshot(Arc::make_mut(&mut *guard), json_str)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         drop(guard);
         self.invalidate_cache()
@@ -1576,15 +1830,15 @@ impl PyNetworkSnapshot {
         &self,
         #[gen_stub(override_type(type_repr="str", imports=()))] json_str: &str,
         #[gen_stub(override_type(type_repr="bool", imports=()))] apply_oper_status: bool,
-    ) -> PyResult<std::collections::BTreeMap<String, usize>> {
+    ) -> PyResult<BTreeMap<String, usize>> {
         let mut bundle = hier_config_topology::OperationalFactBundle::from_json(json_str)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         bundle.apply_oper_status = apply_oper_status;
         let mut guard = self.inner.write_py()?;
-        let report = guard.apply_fact_bundle(&bundle);
+        let report = Arc::make_mut(&mut *guard).apply_fact_bundle(&bundle);
         drop(guard);
         self.invalidate_cache()?;
-        let mut map = std::collections::BTreeMap::new();
+        let mut map = BTreeMap::new();
         map.insert("lldp_links_added".to_owned(), report.lldp_links_added);
         map.insert(
             "lldp_entries_unresolved".to_owned(),
@@ -1608,14 +1862,14 @@ impl PyNetworkSnapshot {
     /// Returns deterministic memory and deduplication statistics covering
     /// interned routes, shared relative FIBs, cold BMP segments, and canonical ACLs.
     #[gen_stub(override_return_type(type_repr="dict[str, int]", imports=()))]
-    fn memory_stats(&self, py: Python<'_>) -> PyResult<std::collections::BTreeMap<String, u64>> {
-        let mut snap = self.snapshot_clone()?;
+    fn memory_stats(&self, py: Python<'_>) -> PyResult<BTreeMap<String, u64>> {
+        let mut snap = (*self.snapshot_clone()?).clone();
         let dp = self.dataplane(py)?;
         let stats = py.detach(move || {
             snap.intern_device_acls();
             let dp_stats = dp.memory_stats();
             let acl_stats = snap.acl_memory_stats();
-            let mut map = std::collections::BTreeMap::new();
+            let mut map = BTreeMap::new();
             map.insert(
                 "unique_prefixes".to_owned(),
                 dp_stats.unique_prefixes as u64,
@@ -1677,5 +1931,83 @@ impl PyNetworkSnapshot {
             guard.devices().len(),
             guard.hosts().len(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_batch_load_from_strings_and_files() {
+        let r1_cfg = "hostname r1\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.252\n no shutdown\n";
+        let r2_cfg = "hostname r2\ninterface GigabitEthernet0/0\n ip address 10.0.0.2 255.255.255.252\n no shutdown\n";
+        let xr_cfg = "hostname xr1\nroute-policy PASS\n pass\nend-set\n";
+
+        let opts = BatchLoadOptions {
+            retain_residual: false,
+            preprocess: true,
+            detect_platform: true,
+        };
+        let work = vec![
+            ("r1".to_owned(), Platform::CiscoIos, r1_cfg.to_owned()),
+            ("r2".to_owned(), Platform::CiscoIos, r2_cfg.to_owned()),
+            ("xr1".to_owned(), Platform::CiscoIos, xr_cfg.to_owned()),
+        ];
+
+        let (succeeded, failed) = load_batch_parallel_inner(&work, false, opts);
+        assert!(failed.is_empty(), "unexpected failures: {failed:?}");
+        assert_eq!(succeeded.len(), 3);
+        assert_eq!(succeeded[0].0, "r1");
+        assert_eq!(succeeded[1].0, "r2");
+        assert_eq!(succeeded[2].0, "xr1");
+        assert_eq!(
+            succeeded[2].1.residual.tree.driver.platform,
+            Platform::CiscoXr
+        );
+
+        let mut snap = NetworkSnapshot::new();
+        snap.insert_devices(succeeded);
+        assert_eq!(snap.devices().len(), 3);
+
+        // File-based parallel loading + error reporting for missing file.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hier_config_parallel_load_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let r1_path = tmp_dir.join("r1.cfg");
+        let missing_path = tmp_dir.join("missing.cfg");
+        std::fs::write(&r1_path, r1_cfg).expect("write r1.cfg");
+
+        let file_work = vec![
+            (
+                "r1".to_owned(),
+                Platform::CiscoIos,
+                r1_path.to_string_lossy().into_owned(),
+            ),
+            (
+                "missing".to_owned(),
+                Platform::CiscoIos,
+                missing_path.to_string_lossy().into_owned(),
+            ),
+        ];
+        let (file_ok, file_err) = load_batch_parallel_inner(
+            &file_work,
+            true,
+            BatchLoadOptions {
+                retain_residual: true,
+                preprocess: true,
+                detect_platform: true,
+            },
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(file_ok.len(), 1);
+        assert_eq!(file_ok[0].0, "r1");
+        assert_eq!(file_err.len(), 1);
+        assert!(file_err.contains_key("missing"));
+        let summary = format_batch_load_errors(&file_err);
+        assert!(summary.contains("failed to load 1 device(s): missing:"));
     }
 }
