@@ -734,6 +734,156 @@ impl NeutralConfig {
         Self::default()
     }
 
+    /// Recursively shrinks heap-allocated `Vec` capacities across the entire
+    /// configuration model to fit their current lengths.
+    ///
+    /// Reduces steady-state memory footprint for large multi-device snapshots
+    /// after lowering completes.
+    pub fn shrink_to_fit(&mut self) {
+        self.shrink_interfaces_and_acls();
+        self.shrink_routing_and_policies();
+        self.shrink_firewall_and_services();
+    }
+
+    fn shrink_interfaces_and_acls(&mut self) {
+        for iface in self.interfaces.values_mut() {
+            iface.ipv4_addresses.shrink_to_fit();
+            iface.ipv6_addresses.shrink_to_fit();
+            iface.fhrp_groups.shrink_to_fit();
+            if let Some(nac) = &mut iface.nac_policy {
+                nac.auth_priority.shrink_to_fit();
+            }
+        }
+        for acl in self.ipv4_acls.values_mut() {
+            acl.lines.shrink_to_fit();
+            for line in &mut acl.lines {
+                line.src_ports.shrink_to_fit();
+                line.dst_ports.shrink_to_fit();
+            }
+        }
+        for acl in self.ipv6_acls.values_mut() {
+            acl.lines.shrink_to_fit();
+            for line in &mut acl.lines {
+                line.src_ports.shrink_to_fit();
+                line.dst_ports.shrink_to_fit();
+            }
+        }
+        for group in self.network_object_groups.values_mut() {
+            group.prefixes.shrink_to_fit();
+            group.nested_groups.shrink_to_fit();
+        }
+        for group in self.service_object_groups.values_mut() {
+            group.entries.shrink_to_fit();
+            for entry in &mut group.entries {
+                entry.src_ports.shrink_to_fit();
+                entry.dst_ports.shrink_to_fit();
+            }
+            group.nested_groups.shrink_to_fit();
+        }
+        self.nat_rules.shrink_to_fit();
+        for policy in self.pbr_policies.values_mut() {
+            policy.entries.shrink_to_fit();
+        }
+    }
+
+    fn shrink_routing_and_policies(&mut self) {
+        for pl in self.prefix_lists.values_mut() {
+            pl.entries.shrink_to_fit();
+        }
+        for cl in self.community_lists.values_mut() {
+            cl.entries.shrink_to_fit();
+            for entry in &mut cl.entries {
+                entry.communities.shrink_to_fit();
+            }
+        }
+        for apl in self.as_path_lists.values_mut() {
+            apl.entries.shrink_to_fit();
+        }
+        for rp in self.route_policies.values_mut() {
+            rp.statements.shrink_to_fit();
+            for stmt in &mut rp.statements {
+                stmt.match_prefix_lists.shrink_to_fit();
+                stmt.match_acls.shrink_to_fit();
+                stmt.match_communities.shrink_to_fit();
+                stmt.match_as_path_lists.shrink_to_fit();
+                stmt.set_as_path_prepend.shrink_to_fit();
+                stmt.set_communities.shrink_to_fit();
+                stmt.add_communities.shrink_to_fit();
+                stmt.delete_communities.shrink_to_fit();
+                stmt.match_not_prefix_lists.shrink_to_fit();
+                stmt.match_not_communities.shrink_to_fit();
+            }
+        }
+        self.ospf_processes.shrink_to_fit();
+        for proc in &mut self.ospf_processes {
+            proc.networks.shrink_to_fit();
+        }
+        self.ospfv3_processes.shrink_to_fit();
+        for rg in self.rib_groups.values_mut() {
+            rg.import_ribs.shrink_to_fit();
+        }
+        self.isis_processes.shrink_to_fit();
+        self.eigrp_processes.shrink_to_fit();
+        for proc in &mut self.eigrp_processes {
+            proc.networks.shrink_to_fit();
+        }
+        self.rip_processes.shrink_to_fit();
+        for proc in &mut self.rip_processes {
+            proc.networks.shrink_to_fit();
+        }
+        self.bgp_processes.shrink_to_fit();
+        for proc in &mut self.bgp_processes {
+            proc.confederation_peers.shrink_to_fit();
+            proc.dynamic_peer_ranges.shrink_to_fit();
+            proc.networks.shrink_to_fit();
+            proc.aggregates.shrink_to_fit();
+            for pg in proc.peer_groups.values_mut() {
+                pg.import_policy_chain.shrink_to_fit();
+                pg.export_policy_chain.shrink_to_fit();
+            }
+            for nbr in proc.neighbors.values_mut() {
+                nbr.import_policy_chain.shrink_to_fit();
+                nbr.export_policy_chain.shrink_to_fit();
+            }
+            if let Some(v6) = &mut proc.ipv6_unicast {
+                v6.networks.shrink_to_fit();
+                v6.activated_neighbors.shrink_to_fit();
+            }
+        }
+        self.static_routes.shrink_to_fit();
+    }
+
+    fn shrink_firewall_and_services(&mut self) {
+        self.structure_references.shrink_to_fit();
+        self.local_evpn_type2_routes.shrink_to_fit();
+        self.transparent_bridges.shrink_to_fit();
+        if let Some(sdwan) = &mut self.sdwan_overlay {
+            sdwan.path_policies.shrink_to_fit();
+            for policy in &mut sdwan.path_policies {
+                policy.preferred_colors.shrink_to_fit();
+                policy.backup_colors.shrink_to_fit();
+            }
+        }
+        for pool in self.lb_pools.values_mut() {
+            pool.members.shrink_to_fit();
+        }
+        self.zone_policies.shrink_to_fit();
+        for rule in &mut self.zone_policies {
+            rule.src_prefixes.shrink_to_fit();
+            rule.dst_prefixes.shrink_to_fit();
+            rule.ip_protocols.shrink_to_fit();
+            rule.dst_ports.shrink_to_fit();
+        }
+        self.linux_policy_rules.shrink_to_fit();
+        self.linux_mangle_rules.shrink_to_fit();
+        self.linux_tc.qdiscs.shrink_to_fit();
+        self.linux_tc.classes.shrink_to_fit();
+        self.linux_tc.filters.shrink_to_fit();
+        for filter in &mut self.linux_tc.filters {
+            filter.actions.shrink_to_fit();
+        }
+    }
+
     /// Serializes this model to JSON, redacting [`SecretValue`] fields unless
     /// `include_secrets` is `true`.
     ///

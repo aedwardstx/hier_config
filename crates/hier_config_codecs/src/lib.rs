@@ -28,7 +28,8 @@ pub mod stp_codecs;
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
     LowerError, NeutralConfig, NeutralDeviceConfig, PlatformCodec, RenderError, RenderMode,
-    RenderOutput, lower_tree_model_only_with_codec, lower_tree_with_codec, render_tree_with_codec,
+    RenderOutput, lower_tree_model_only_ref_with_codec, lower_tree_model_only_with_codec,
+    lower_tree_with_codec, render_tree_with_codec,
 };
 
 pub use checkpoint_codecs::parse_checkpoint_config;
@@ -92,6 +93,24 @@ pub fn lower_tree(tree: &Tree) -> Result<NeutralDeviceConfig, LowerError> {
     lower_tree_with_codec(tree, codec)
 }
 
+/// Lowers a borrowed `tree` into a [`NeutralConfig`] model without building a
+/// [`hier_config_ir::ResidualConfig`] tree, using the built-in codec for
+/// `tree.driver.platform`.
+///
+/// Avoids unnecessary [`Tree`] cloning via
+/// [`PlatformCodec::canonicalize_tree_cow`].
+///
+/// # Errors
+///
+/// Returns [`LowerError::UnsupportedPlatform`] if no codec is registered for
+/// `tree.driver.platform`, or propagates errors from
+/// [`lower_tree_model_only_ref_with_codec`].
+pub fn lower_tree_model_only_ref(tree: &Tree) -> Result<NeutralConfig, LowerError> {
+    let codec = codec_for_platform(tree.driver.platform)
+        .ok_or(LowerError::UnsupportedPlatform(tree.driver.platform))?;
+    lower_tree_model_only_ref_with_codec(tree, codec)
+}
+
 /// Lowers an owned `tree` into a [`NeutralConfig`] model without building a
 /// [`hier_config_ir::ResidualConfig`] tree, using the built-in codec for `tree.driver.platform`.
 ///
@@ -118,4 +137,25 @@ pub fn render_tree(
 ) -> Result<RenderOutput, RenderError> {
     let codec = codec_for_platform(target).ok_or(RenderError::UnsupportedPlatform(target))?;
     render_tree_with_codec(config, codec, mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lower_tree_model_only_ref_matches_owned_and_full() {
+        let ios = "\
+hostname edge-1
+interface GigabitEthernet0/1
+  ip address 10.0.0.1 255.255.255.0
+ip route 0.0.0.0 0.0.0.0 10.0.0.254
+";
+        let tree = Tree::from_str(Platform::CiscoIos, ios).expect("parse ios");
+        let full = lower_tree(&tree).expect("full").model;
+        let by_ref = lower_tree_model_only_ref(&tree).expect("ref");
+        let by_owned = lower_tree_model_only(tree).expect("owned");
+        assert_eq!(by_ref, full);
+        assert_eq!(by_owned, full);
+    }
 }

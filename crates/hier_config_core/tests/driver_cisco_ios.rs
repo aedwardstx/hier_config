@@ -149,3 +149,112 @@ fn test_cisco_ios_trunk_allowed_vlan_not_split() {
         .collect();
     assert_eq!(children, vec!["switchport trunk allowed vlan 150-166"]);
 }
+
+#[test]
+fn test_large_ipv4_acl_batch_update_equivalence_and_speed() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    const LINE_COUNT: usize = 2_000;
+    let mut config = String::with_capacity(LINE_COUNT * 56);
+    config.push_str("ip access-list extended LARGE_V4_ACL\n");
+    for i in 0..LINE_COUNT {
+        let third = i / 256;
+        let fourth = i % 256;
+        let _ = writeln!(
+            config,
+            " permit tcp 10.0.{third}.{fourth} 0.0.0.0 any eq 443"
+        );
+    }
+
+    let start = Instant::now();
+    let tree = Tree::from_str(Platform::CiscoIos, &config).unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed.as_secs_f64() < 5.0,
+        "2,000-line IPv4 ACL post-load took too long: {elapsed:?}"
+    );
+
+    let v4_acl = tree
+        .get_child_by_text(tree.root, "ip access-list extended LARGE_V4_ACL")
+        .expect("IPv4 ACL not found");
+    let v4_children: Vec<&str> = tree.arena[v4_acl]
+        .children
+        .iter()
+        .map(|id| tree.arena[id].text.as_ref())
+        .collect();
+    assert_eq!(v4_children.len(), LINE_COUNT);
+    for (i, line) in v4_children.iter().enumerate() {
+        let seq = (i + 1) * 10;
+        let third = i / 256;
+        let fourth = i % 256;
+        assert_eq!(
+            *line,
+            format!("{seq} permit tcp 10.0.{third}.{fourth} 0.0.0.0 any eq 443")
+        );
+    }
+    assert!(
+        tree.get_child_by_text(v4_acl, "10 permit tcp 10.0.0.0 0.0.0.0 any eq 443")
+            .is_some()
+    );
+    assert!(
+        tree.get_child_by_text(v4_acl, "20000 permit tcp 10.0.7.207 0.0.0.0 any eq 443")
+            .is_some()
+    );
+    assert!(
+        tree.get_child_by_text(v4_acl, "permit tcp 10.0.0.0 0.0.0.0 any eq 443")
+            .is_none()
+    );
+}
+
+#[test]
+fn test_large_ipv6_acl_batch_update_equivalence_and_speed() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    const LINE_COUNT: usize = 2_000;
+    let mut config = String::with_capacity(LINE_COUNT * 64);
+    config.push_str("ipv6 access-list LARGE_V6_ACL\n");
+    for i in 0..LINE_COUNT {
+        let seq = (i + 1) * 10;
+        let _ = writeln!(
+            config,
+            " sequence {seq} permit tcp 2001:db8::{i:x}/128 any eq 443"
+        );
+    }
+
+    let start = Instant::now();
+    let tree = Tree::from_str(Platform::CiscoIos, &config).unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed.as_secs_f64() < 5.0,
+        "2,000-line IPv6 ACL post-load took too long: {elapsed:?}"
+    );
+
+    let v6_acl = tree
+        .get_child_by_text(tree.root, "ipv6 access-list LARGE_V6_ACL")
+        .expect("IPv6 ACL not found");
+    let v6_children: Vec<&str> = tree.arena[v6_acl]
+        .children
+        .iter()
+        .map(|id| tree.arena[id].text.as_ref())
+        .collect();
+    assert_eq!(v6_children.len(), LINE_COUNT);
+    for (i, line) in v6_children.iter().enumerate() {
+        assert_eq!(*line, format!("permit tcp 2001:db8::{i:x}/128 any eq 443"));
+    }
+    assert!(
+        tree.get_child_by_text(v6_acl, "permit tcp 2001:db8::0/128 any eq 443")
+            .is_some()
+    );
+    assert!(
+        tree.get_child_by_text(v6_acl, "permit tcp 2001:db8::7cf/128 any eq 443")
+            .is_some()
+    );
+    assert!(
+        tree.get_child_by_text(v6_acl, "sequence 10 permit tcp 2001:db8::0/128 any eq 443")
+            .is_none()
+    );
+}

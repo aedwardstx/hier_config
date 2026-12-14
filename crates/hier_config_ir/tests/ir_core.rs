@@ -775,3 +775,206 @@ fn residual_consumed_and_model_constructor_helpers() {
     let lowered_eos = lower_tree_with_codec(&eos_tree, &MockEosCodec).expect("lower eos");
     assert!(!lowered_eos.residual.is_empty());
 }
+
+struct BorrowedNoCanonicalizeCodec;
+
+impl PlatformCodec for BorrowedNoCanonicalizeCodec {
+    fn platform(&self) -> Platform {
+        Platform::Generic
+    }
+
+    fn needs_canonicalize(&self) -> bool {
+        false
+    }
+
+    fn canonicalize_tree(&self, _tree: &Tree) -> Result<Tree, LowerError> {
+        Err(LowerError::InvalidConfig {
+            message: "canonicalize_tree must not be called when needs_canonicalize() is false"
+                .to_string(),
+        })
+    }
+
+    fn lower(
+        &self,
+        canonical_tree: &Tree,
+        consumed: &mut ConsumedNodes,
+    ) -> Result<NeutralConfig, LowerError> {
+        let mut model = NeutralConfig::new();
+        for child_id in canonical_tree.arena[canonical_tree.root].children.iter() {
+            if let Some(host) = canonical_tree.arena[child_id]
+                .text
+                .strip_prefix("hostname ")
+            {
+                model.hostname = Some(host.trim().to_string());
+                consumed.mark(child_id);
+            }
+        }
+        Ok(model)
+    }
+
+    fn emit(&self, _model: &NeutralConfig) -> Result<Tree, RenderError> {
+        Ok(Tree::new(hier_config_core::Driver::for_platform(
+            Platform::Generic,
+        )))
+    }
+}
+
+#[test]
+fn canonicalize_tree_cow_and_lower_tree_model_only_ref() {
+    use hier_config_ir::{lower_tree_model_only_ref_with_codec, lower_tree_model_only_with_codec};
+    use std::borrow::Cow;
+
+    let raw = "hostname branch-1\ninterface Gi0/1\n  description Uplink\n";
+    let source = Tree::from_str(Platform::CiscoIos, raw).expect("parse ios");
+
+    // Default needs_canonicalize() == true must invoke canonicalize_tree and return Owned.
+    let cow_owned = MockIosCodec
+        .canonicalize_tree_cow(&source)
+        .expect("cow owned");
+    assert!(matches!(cow_owned, Cow::Owned(_)));
+
+    let model_full = lower_tree_with_codec(&source, &MockIosCodec)
+        .expect("full")
+        .model;
+    let model_ref = lower_tree_model_only_ref_with_codec(&source, &MockIosCodec).expect("ref");
+    let model_owned =
+        lower_tree_model_only_with_codec(source.clone(), &MockIosCodec).expect("owned");
+    assert_eq!(model_ref, model_full);
+    assert_eq!(model_owned, model_full);
+
+    // needs_canonicalize() == false must borrow the input tree with zero clones.
+    let generic = Tree::from_str(Platform::Generic, "hostname zero-clone\n").expect("parse");
+    let cow_borrowed = BorrowedNoCanonicalizeCodec
+        .canonicalize_tree_cow(&generic)
+        .expect("cow borrowed");
+    match cow_borrowed {
+        Cow::Borrowed(ptr) => assert!(std::ptr::eq(ptr, &raw const generic)),
+        Cow::Owned(_) => panic!("expected Cow::Borrowed for non-canonicalizing codec"),
+    }
+
+    let model_zero_clone =
+        lower_tree_model_only_ref_with_codec(&generic, &BorrowedNoCanonicalizeCodec)
+            .expect("zero clone lower");
+    assert_eq!(model_zero_clone.hostname.as_deref(), Some("zero-clone"));
+}
+
+fn build_overallocated_neutral_config() -> NeutralConfig {
+    use hier_config_ir::{
+        AclAction, AclLine, BgpProcess, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
+        NetworkObjectGroup, OspfProcess, RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
+        StaticRoute, StaticRouteNextHop, ZonePolicyRule,
+    };
+
+    let mut cfg = NeutralConfig::new();
+
+    let mut iface = NeutralInterface::new("GigabitEthernet0/1");
+    iface.ipv4_addresses = Vec::with_capacity(64);
+    iface
+        .ipv4_addresses
+        .push("10.0.0.1/24".parse::<Ipv4Prefix>().expect("v4"));
+    cfg.interfaces.insert(iface.name.clone(), iface);
+
+    let mut acl = IpAccessList {
+        name: "EDGE_IN".to_string(),
+        lines: Vec::with_capacity(128),
+    };
+    let mut line = AclLine {
+        name: None,
+        sequence: Some(10),
+        action: AclAction::Permit,
+        protocol: IpProtocol::Tcp,
+        src_prefix: None,
+        dst_prefix: None,
+        src_ports: Vec::with_capacity(32),
+        dst_ports: Vec::with_capacity(32),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        log: false,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
+    };
+    line.dst_ports.push(PortRange::single(443));
+    acl.lines.push(line);
+    cfg.ipv4_acls.insert(acl.name.clone(), acl);
+
+    let mut og = NetworkObjectGroup {
+        name: "RFC1918".to_string(),
+        prefixes: Vec::with_capacity(64),
+        nested_groups: Vec::with_capacity(16),
+    };
+    og.prefixes
+        .push("10.0.0.0/8".parse::<Ipv4Prefix>().expect("v4"));
+    cfg.network_object_groups.insert(og.name.clone(), og);
+
+    let mut rp = RoutePolicy {
+        name: "RM_IN".to_string(),
+        statements: Vec::with_capacity(32),
+    };
+    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
+    stmt.match_prefix_lists = Vec::with_capacity(16);
+    stmt.match_prefix_lists.push("PL_A".to_string());
+    rp.statements.push(stmt);
+    cfg.route_policies.insert(rp.name.clone(), rp);
+
+    cfg.static_routes = Vec::with_capacity(128);
+    cfg.static_routes.push(StaticRoute {
+        vrf: "default".to_string(),
+        prefix: "0.0.0.0/0".parse::<IpPrefix>().expect("prefix"),
+        next_hop: StaticRouteNextHop::Discard,
+        admin_distance: None,
+        tag: None,
+        track_id: None,
+    });
+
+    cfg.bgp_processes = Vec::with_capacity(16);
+    let mut bgp = BgpProcess::new(65001);
+    bgp.networks = Vec::with_capacity(64);
+    cfg.bgp_processes.push(bgp);
+
+    cfg.ospf_processes = Vec::with_capacity(16);
+    let mut ospf = OspfProcess::new("1");
+    ospf.networks = Vec::with_capacity(64);
+    cfg.ospf_processes.push(ospf);
+
+    cfg.zone_policies = Vec::with_capacity(64);
+    let mut zrule = ZonePolicyRule::new("r1", AclAction::Permit);
+    zrule.src_prefixes = Vec::with_capacity(32);
+    cfg.zone_policies.push(zrule);
+
+    cfg
+}
+
+#[test]
+fn neutral_config_shrink_to_fit_reduces_vec_capacities_preserving_equality() {
+    let mut cfg = build_overallocated_neutral_config();
+    let before_json = cfg.to_json(false).expect("json before");
+    let before_clone = cfg.clone();
+
+    cfg.shrink_to_fit();
+
+    assert_eq!(cfg, before_clone);
+    assert_eq!(cfg.to_json(false).expect("json after"), before_json);
+    let capacities = [
+        cfg.interfaces["GigabitEthernet0/1"]
+            .ipv4_addresses
+            .capacity(),
+        cfg.ipv4_acls["EDGE_IN"].lines.capacity(),
+        cfg.ipv4_acls["EDGE_IN"].lines[0].dst_ports.capacity(),
+        cfg.ipv4_acls["EDGE_IN"].lines[0].src_ports.capacity(),
+        cfg.network_object_groups["RFC1918"].prefixes.capacity(),
+        cfg.route_policies["RM_IN"].statements.capacity(),
+        cfg.route_policies["RM_IN"].statements[0]
+            .match_prefix_lists
+            .capacity(),
+        cfg.static_routes.capacity(),
+        cfg.bgp_processes.capacity(),
+        cfg.bgp_processes[0].networks.capacity(),
+        cfg.ospf_processes.capacity(),
+        cfg.ospf_processes[0].networks.capacity(),
+        cfg.zone_policies.capacity(),
+        cfg.zone_policies[0].src_prefixes.capacity(),
+    ];
+    assert_eq!(capacities, [1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0]);
+}

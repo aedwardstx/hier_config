@@ -35,7 +35,8 @@ pub use canonical_acl::{
 };
 pub use codec::{
     LowerError, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec, RenderError, RenderMode, RenderOutput,
-    lower_tree_model_only_with_codec, lower_tree_with_codec, render_tree_with_codec,
+    lower_tree_model_only_ref_with_codec, lower_tree_model_only_with_codec, lower_tree_with_codec,
+    render_tree_with_codec,
 };
 pub use eigrp_rip::{
     DEFAULT_EIGRP_BANDWIDTH_KBPS, DEFAULT_EIGRP_DELAY_TENS_USEC, DEFAULT_EIGRP_EXTERNAL_AD,

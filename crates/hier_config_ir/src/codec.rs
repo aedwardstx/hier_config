@@ -4,6 +4,7 @@ use crate::residual::{ConsumedNodes, ResidualConfig};
 use crate::schema::{NeutralConfig, NeutralDeviceConfig};
 use hier_config_core::{DriverRules, Platform, Tree, TreeError};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 
 /// Maximum number of residual command lineages included in [`RenderError::UnmodeledVendorResiduals`].
@@ -175,6 +176,15 @@ pub trait PlatformCodec: Send + Sync {
     /// Returns the [`Platform`] handled by this codec.
     fn platform(&self) -> Platform;
 
+    /// Returns `true` if [`Self::canonicalize_tree`] transforms the input tree.
+    ///
+    /// Codecs whose canonicalization is a no-op can override this to return
+    /// `false` so [`Self::canonicalize_tree_cow`] and
+    /// [`Self::canonicalize_owned_tree`] skip cloning entirely.
+    fn needs_canonicalize(&self) -> bool {
+        true
+    }
+
     /// Normalizes abbreviated vendor section headers and tokens on a cloned
     /// [`Tree`] before lowering so [`Self::emit`] and [`ResidualConfig::tree`]
     /// share identical canonical parent headers.
@@ -186,13 +196,30 @@ pub trait PlatformCodec: Send + Sync {
         Ok(tree.clone())
     }
 
+    /// Normalizes a borrowed [`Tree`] before lowering, returning
+    /// [`Cow::Borrowed`] when [`Self::needs_canonicalize`] is `false` or
+    /// [`Cow::Owned`] when canonicalization produces a transformed tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LowerError`] if canonicalization fails.
+    fn canonicalize_tree_cow<'a>(&self, tree: &'a Tree) -> Result<Cow<'a, Tree>, LowerError> {
+        if !self.needs_canonicalize() {
+            return Ok(Cow::Borrowed(tree));
+        }
+        Ok(Cow::Owned(self.canonicalize_tree(tree)?))
+    }
+
     /// Normalizes an owned [`Tree`] before lowering, avoiding a full clone when
-    /// the codec can canonicalize in place.
+    /// the codec can canonicalize in place or does not need canonicalization.
     ///
     /// # Errors
     ///
     /// Returns [`LowerError`] if canonicalization fails.
     fn canonicalize_owned_tree(&self, tree: Tree) -> Result<Tree, LowerError> {
+        if !self.needs_canonicalize() {
+            return Ok(tree);
+        }
         self.canonicalize_tree(&tree)
     }
 
@@ -226,11 +253,33 @@ pub fn lower_tree_with_codec(
     tree: &Tree,
     codec: &dyn PlatformCodec,
 ) -> Result<NeutralDeviceConfig, LowerError> {
-    let canonical = codec.canonicalize_tree(tree)?;
+    let canonical = codec.canonicalize_tree_cow(tree)?;
     let mut consumed = ConsumedNodes::for_tree(&canonical);
-    let model = codec.lower(&canonical, &mut consumed)?;
+    let mut model = codec.lower(&canonical, &mut consumed)?;
+    model.shrink_to_fit();
     let residual = ResidualConfig::from_unconsumed(&canonical, &consumed)?;
     Ok(NeutralDeviceConfig { model, residual })
+}
+
+/// Lowers a borrowed `tree` into a [`NeutralConfig`] model without projecting
+/// an unmodeled [`ResidualConfig`] tree.
+///
+/// Uses [`PlatformCodec::canonicalize_tree_cow`] so codecs that do not require
+/// canonicalization perform zero [`Tree`] clones and codecs that do perform at
+/// most one clone.
+///
+/// # Errors
+///
+/// Returns [`LowerError`] if canonicalization or lowering fails.
+pub fn lower_tree_model_only_ref_with_codec(
+    tree: &Tree,
+    codec: &dyn PlatformCodec,
+) -> Result<NeutralConfig, LowerError> {
+    let canonical = codec.canonicalize_tree_cow(tree)?;
+    let mut consumed = ConsumedNodes::for_tree(&canonical);
+    let mut model = codec.lower(&canonical, &mut consumed)?;
+    model.shrink_to_fit();
+    Ok(model)
 }
 
 /// Lowers an owned `tree` into a [`NeutralConfig`] model without projecting an
@@ -256,7 +305,9 @@ pub fn lower_tree_model_only_with_codec(
     };
     let canonical = codec.canonicalize_owned_tree(tree)?;
     let mut consumed = ConsumedNodes::for_tree(&canonical);
-    codec.lower(&canonical, &mut consumed)
+    let mut model = codec.lower(&canonical, &mut consumed)?;
+    model.shrink_to_fit();
+    Ok(model)
 }
 
 /// Renders `config` using an explicit [`PlatformCodec`] and [`RenderMode`].
