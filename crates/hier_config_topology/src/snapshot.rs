@@ -196,9 +196,13 @@ pub struct SynthesizedTopology {
     /// Synthesized SD-WAN overlay tunnel edges across matching transport colors.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sdwan_overlay_edges: Vec<SdWanOverlayEdge>,
-    /// Converged per-VLAN Spanning Tree Protocol topology.
-    #[serde(default, skip_serializing_if = "StpTopology::is_empty")]
-    pub stp: StpTopology,
+    /// Converged per-VLAN Spanning Tree Protocol topology (shared with [`Layer2Topology`]).
+    #[serde(default, skip_serializing_if = "is_stp_arc_empty")]
+    pub stp: Arc<StpTopology>,
+}
+
+fn is_stp_arc_empty(stp: &Arc<StpTopology>) -> bool {
+    stp.is_empty()
 }
 
 /// External BGP route announcement injected into a snapshot (Batfish
@@ -912,7 +916,7 @@ impl NetworkSnapshot {
         } else {
             Vec::new()
         };
-        let stp = layer2.stp().clone();
+        let stp = layer2.stp_arc();
         SynthesizedTopology {
             layer1,
             layer2,

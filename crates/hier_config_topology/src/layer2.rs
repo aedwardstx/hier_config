@@ -6,8 +6,9 @@ use crate::layer1::{Layer1Topology, canonical_interfaces_match, canonicalize_int
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use crate::stp::StpTopology;
 use hier_config_ir::{NeutralInterface, SwitchportMode};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// A Layer 2 endpoint consisting of a `(node, interface)` pair and an optional
 /// 802.1Q VLAN context (`None` for untagged routed/host interfaces).
@@ -108,10 +109,113 @@ pub const fn is_l3_boundary_interface(iface: &NeutralInterface) -> bool {
         || iface.tunnel.is_some()
 }
 
+/// Compact 16-byte `Copy` representation of a directed Layer 2 adjacency edge
+/// referencing interned [`NodeInterface`] endpoint IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CompactL2Edge {
+    src: u32,
+    src_vlan: Option<u16>,
+    dst: u32,
+    dst_vlan: Option<u16>,
+}
+
+/// Compact 8-byte `Copy` representation of a `(endpoint_id, vlan)` union-find node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CompactL2Node {
+    endpoint: u32,
+    vlan: Option<u16>,
+}
+
+/// Temporary endpoint interner used during [`Layer2Topology`] synthesis and
+/// deserialization, then finalized into a canonically sorted `Vec<NodeInterface>`.
+#[derive(Debug, Default)]
+struct EndpointInterner {
+    endpoints: Vec<NodeInterface>,
+    ids: HashMap<NodeInterface, u32>,
+}
+
+impl EndpointInterner {
+    fn intern(&mut self, ep: NodeInterface) -> u32 {
+        if let Some(&id) = self.ids.get(&ep) {
+            return id;
+        }
+        let id = u32::try_from(self.endpoints.len()).expect("Layer2 endpoint count exceeds u32");
+        self.endpoints.push(ep.clone());
+        self.ids.insert(ep, id);
+        id
+    }
+
+    fn intern_ref(&mut self, ep: &NodeInterface) -> u32 {
+        if let Some(&id) = self.ids.get(ep) {
+            return id;
+        }
+        self.intern(ep.clone())
+    }
+
+    fn get(&self, id: u32) -> &NodeInterface {
+        &self.endpoints[id as usize]
+    }
+
+    /// Consumes the interner, sorting endpoints in canonical [`NodeInterface`] order
+    /// and returning `(sorted_endpoints, old_to_new_id_map)`.
+    fn into_sorted(self) -> (Vec<NodeInterface>, Vec<u32>) {
+        let mut indexed: Vec<(NodeInterface, u32)> = self
+            .endpoints
+            .into_iter()
+            .enumerate()
+            .map(|(idx, ep)| {
+                (
+                    ep,
+                    u32::try_from(idx).expect("Layer2 endpoint count exceeds u32"),
+                )
+            })
+            .collect();
+        indexed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let mut remap = vec![0u32; indexed.len()];
+        let mut endpoints = Vec::with_capacity(indexed.len());
+        for (new_idx, (ep, old_idx)) in indexed.into_iter().enumerate() {
+            remap[old_idx as usize] =
+                u32::try_from(new_idx).expect("Layer2 endpoint count exceeds u32");
+            endpoints.push(ep);
+        }
+        (endpoints, remap)
+    }
+}
+
 /// Synthesized Layer 2 topology containing inter-device L2 edges, LAG member
 /// resolution, and connected L2 broadcast domains.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// Internally stores each unique `(node, interface)` endpoint once in a
+/// canonically sorted table, broadcast domains and endpoint-to-domain indices
+/// in Compressed Sparse Row (CSR) `Vec<u32>` arrays, inter-device L2 edges as
+/// 16-byte `Copy` integer tuples materialized lazily on demand, and a shared
+/// `Arc<StpTopology>`.
+#[derive(Debug, Clone, Default)]
 pub struct Layer2Topology {
+    /// Canonically sorted, deduplicated table of all `(node, interface)` endpoints.
+    endpoints: Vec<NodeInterface>,
+    /// Sorted, deduplicated compact directed inter-device L2 edges.
+    edges: Vec<CompactL2Edge>,
+    /// Sorted `(physical_endpoint_id, logical_endpoint_id)` mappings for L1 links.
+    logical_interfaces: Vec<(u32, u32)>,
+    /// CSR offsets into `domain_members` (`len == num_domains + 1`, or empty when 0 domains).
+    domain_offsets: Vec<u32>,
+    /// Flat CSR array of sorted endpoint IDs per broadcast domain.
+    domain_members: Vec<u32>,
+    /// Primary 802.1Q VLAN ID per broadcast domain (`len == num_domains` or empty).
+    broadcast_domain_vlans: Vec<Option<u16>>,
+    /// Shared converged per-VLAN Spanning Tree Protocol topology.
+    stp: Arc<StpTopology>,
+    /// CSR offsets into `endpoint_domain_ids` (`len == endpoints.len() + 1`, or empty).
+    endpoint_domain_offsets: Vec<u32>,
+    /// Flat CSR array of sorted broadcast-domain IDs per endpoint ID.
+    endpoint_domain_ids: Vec<u32>,
+}
+
+/// Wire-compatible serde representation of [`Layer2Topology`].
+#[derive(Serialize, Deserialize)]
+struct Layer2TopologySerde {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     edges: BTreeSet<Layer2Edge>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -120,18 +224,153 @@ pub struct Layer2Topology {
     broadcast_domains: Vec<BTreeSet<NodeInterface>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     broadcast_domain_vlans: Vec<Option<u16>>,
-    #[serde(default, skip_serializing_if = "StpTopology::is_empty")]
-    stp: StpTopology,
-    #[serde(skip)]
-    endpoint_to_domains: HashMap<NodeInterface, Vec<u32>>,
+    #[serde(default, skip_serializing_if = "is_stp_empty")]
+    stp: Arc<StpTopology>,
+}
+
+fn is_stp_empty(stp: &Arc<StpTopology>) -> bool {
+    stp.is_empty()
+}
+
+impl Serialize for Layer2Topology {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut logical_interfaces: BTreeMap<String, BTreeMap<String, NodeInterface>> =
+            BTreeMap::new();
+        for &(phys_id, log_id) in &self.logical_interfaces {
+            let phys = &self.endpoints[phys_id as usize];
+            let logical = &self.endpoints[log_id as usize];
+            logical_interfaces
+                .entry(phys.node.clone())
+                .or_default()
+                .insert(phys.interface.clone(), logical.clone());
+        }
+
+        let wire = Layer2TopologySerde {
+            edges: self.edges(),
+            logical_interfaces,
+            broadcast_domains: self.broadcast_domains(),
+            broadcast_domain_vlans: self.broadcast_domain_vlans.clone(),
+            stp: Arc::clone(&self.stp),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Layer2Topology {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = Layer2TopologySerde::deserialize(deserializer)?;
+        let mut interner = EndpointInterner::default();
+
+        let mut raw_edges = Vec::with_capacity(wire.edges.len());
+        for edge in wire.edges {
+            let src = interner.intern(edge.node1.node_interface());
+            let dst = interner.intern(edge.node2.node_interface());
+            raw_edges.push(CompactL2Edge {
+                src,
+                src_vlan: edge.node1.vlan,
+                dst,
+                dst_vlan: edge.node2.vlan,
+            });
+        }
+
+        let mut raw_logical = Vec::new();
+        for (node, ifaces) in wire.logical_interfaces {
+            for (iface, logical_ep) in ifaces {
+                let phys_id = interner.intern(NodeInterface::new(node.clone(), iface));
+                let log_id = interner.intern(logical_ep);
+                raw_logical.push((phys_id, log_id));
+            }
+        }
+
+        let mut raw_domains: Vec<Vec<u32>> = Vec::with_capacity(wire.broadcast_domains.len());
+        for domain in wire.broadcast_domains {
+            let members = domain.into_iter().map(|ep| interner.intern(ep)).collect();
+            raw_domains.push(members);
+        }
+
+        let (endpoints, remap) = interner.into_sorted();
+
+        for edge in &mut raw_edges {
+            edge.src = remap[edge.src as usize];
+            edge.dst = remap[edge.dst as usize];
+        }
+        raw_edges.sort_unstable();
+        raw_edges.dedup();
+        raw_edges.shrink_to_fit();
+
+        let mut logical_interfaces: Vec<(u32, u32)> = raw_logical
+            .into_iter()
+            .map(|(phys, log)| (remap[phys as usize], remap[log as usize]))
+            .collect();
+        logical_interfaces.sort_unstable_by_key(|&(phys, _)| phys);
+        logical_interfaces.shrink_to_fit();
+
+        let mut domain_offsets = Vec::new();
+        let mut domain_members = Vec::new();
+        if !raw_domains.is_empty() {
+            domain_offsets.reserve(raw_domains.len() + 1);
+            domain_offsets.push(0);
+            for mut members in raw_domains {
+                for id in &mut members {
+                    *id = remap[*id as usize];
+                }
+                members.sort_unstable();
+                members.dedup();
+                domain_members.extend_from_slice(&members);
+                domain_offsets.push(
+                    u32::try_from(domain_members.len())
+                        .expect("Layer2 domain member count exceeds u32"),
+                );
+            }
+        }
+        domain_offsets.shrink_to_fit();
+        domain_members.shrink_to_fit();
+
+        let (endpoint_domain_offsets, endpoint_domain_ids) =
+            build_endpoint_domain_csr(endpoints.len(), &domain_offsets, &domain_members);
+
+        Ok(Self {
+            endpoints,
+            edges: raw_edges,
+            logical_interfaces,
+            domain_offsets,
+            domain_members,
+            broadcast_domain_vlans: wire.broadcast_domain_vlans,
+            stp: wire.stp,
+            endpoint_domain_offsets,
+            endpoint_domain_ids,
+        })
+    }
 }
 
 impl PartialEq for Layer2Topology {
     fn eq(&self, other: &Self) -> bool {
-        self.edges == other.edges
-            && self.logical_interfaces == other.logical_interfaces
-            && self.broadcast_domains == other.broadcast_domains
-            && self.stp == other.stp
+        if self.stp != other.stp
+            || self.edges.len() != other.edges.len()
+            || self.broadcast_domain_count() != other.broadcast_domain_count()
+            || self.logical_interfaces.len() != other.logical_interfaces.len()
+        {
+            return false;
+        }
+        if self.endpoints == other.endpoints {
+            return self.edges == other.edges
+                && self.logical_interfaces == other.logical_interfaces
+                && self.domain_offsets == other.domain_offsets
+                && self.domain_members == other.domain_members;
+        }
+        self.edges_iter().eq(other.edges_iter())
+            && self
+                .logical_interfaces
+                .iter()
+                .zip(&other.logical_interfaces)
+                .all(|(&(p1, l1), &(p2, l2))| {
+                    self.endpoints[p1 as usize] == other.endpoints[p2 as usize]
+                        && self.endpoints[l1 as usize] == other.endpoints[l2 as usize]
+                })
+            && (0..self.broadcast_domain_count()).all(|id| {
+                self.broadcast_domain_endpoints(id)
+                    .eq(other.broadcast_domain_endpoints(id))
+            })
     }
 }
 
@@ -141,14 +380,7 @@ impl Layer2Topology {
     /// Creates an empty [`Layer2Topology`].
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            edges: BTreeSet::new(),
-            logical_interfaces: BTreeMap::new(),
-            broadcast_domains: Vec::new(),
-            broadcast_domain_vlans: Vec::new(),
-            stp: StpTopology::new(),
-            endpoint_to_domains: HashMap::new(),
-        }
+        Self::default()
     }
 
     /// Synthesizes the Layer 2 topology for `snapshot` given an optional active
@@ -159,18 +391,17 @@ impl Layer2Topology {
     /// L1-linked switchports/LAGs' allowed and native VLANs) rather than meshing
     /// unrelated devices that happen to share a VLAN ID across sites.
     pub fn synthesize(snapshot: &NetworkSnapshot, active_l1: Option<&Layer1Topology>) -> Self {
-        let mut edges = BTreeSet::new();
-        let mut logical_interfaces: BTreeMap<String, BTreeMap<String, NodeInterface>> =
-            BTreeMap::new();
+        let mut interner = EndpointInterner::default();
+        let mut logical_interfaces_raw: HashMap<u32, u32> = HashMap::new();
         let mut uf = UnionFind::default();
 
         // 1. Register intra-device VLAN domains (switchports + SVIs) for every device.
-        register_intra_device_vlans(snapshot, &mut uf);
+        register_intra_device_vlans(snapshot, &mut interner, &mut uf);
 
         // 2. Collapse physical L1 links across LAG bundles and compute candidate L2 edges.
-        let mut raw_edges = BTreeSet::new();
+        let mut raw_edges = Vec::new();
         if let Some(l1) = active_l1 {
-            let mut seen_logical_pairs: BTreeSet<(NodeInterface, NodeInterface)> = BTreeSet::new();
+            let mut seen_logical_pairs: HashSet<(u32, u32)> = HashSet::new();
             for l1_edge in l1.edges() {
                 let Some(ep1) = resolve_logical_interface(snapshot, &l1_edge.node1) else {
                     continue;
@@ -181,95 +412,189 @@ impl Layer2Topology {
                 if ep1 == ep2 {
                     continue;
                 }
-                logical_interfaces
-                    .entry(l1_edge.node1.node.clone())
-                    .or_default()
-                    .insert(l1_edge.node1.interface.clone(), ep1.clone());
-                logical_interfaces
-                    .entry(l1_edge.node2.node.clone())
-                    .or_default()
-                    .insert(l1_edge.node2.interface.clone(), ep2.clone());
+                let phys1 = interner.intern_ref(&l1_edge.node1);
+                let phys2 = interner.intern_ref(&l1_edge.node2);
+                let log1 = interner.intern(ep1);
+                let log2 = interner.intern(ep2);
+                logical_interfaces_raw.insert(phys1, log1);
+                logical_interfaces_raw.insert(phys2, log2);
 
-                let pair = if ep1 <= ep2 { (ep1, ep2) } else { (ep2, ep1) };
-                if !seen_logical_pairs.insert(pair.clone()) {
+                let pair = if log1 <= log2 {
+                    (log1, log2)
+                } else {
+                    (log2, log1)
+                };
+                if !seen_logical_pairs.insert(pair) {
                     continue;
                 }
-                connect_logical_link(snapshot, &pair.0, &pair.1, &mut raw_edges);
+                let ep_a = interner.get(pair.0).clone();
+                let ep_b = interner.get(pair.1).clone();
+                connect_logical_link(snapshot, &ep_a, pair.0, &ep_b, pair.1, &mut raw_edges);
             }
         }
+        raw_edges.sort_unstable();
+        raw_edges.dedup();
 
         // 2b. Run IEEE 802.1D/802.1w per-VLAN STP election and prune blocked alternate ports
         // before constructing L2 broadcast domains and L3 SVI adjacencies.
-        let stp = if raw_edges.is_empty() {
-            StpTopology::new()
-        } else {
-            StpTopology::synthesize(snapshot, &raw_edges)
-        };
+        let stp = Arc::new(synthesize_stp_from_compact(snapshot, &interner, &raw_edges));
+        let mut active_edges = Vec::with_capacity(raw_edges.len());
         for edge in raw_edges {
             let blocked1 = edge
-                .node1
-                .vlan
-                .is_some_and(|v| stp.is_port_blocked(v, &edge.node1.node_interface()));
+                .src_vlan
+                .is_some_and(|v| stp.is_port_blocked(v, interner.get(edge.src)));
             let blocked2 = edge
-                .node2
-                .vlan
-                .is_some_and(|v| stp.is_port_blocked(v, &edge.node2.node_interface()));
+                .dst_vlan
+                .is_some_and(|v| stp.is_port_blocked(v, interner.get(edge.dst)));
             if blocked1 || blocked2 {
                 continue;
             }
-            uf.union(&edge.node1, &edge.node2);
-            edges.insert(edge);
+            uf.union(
+                CompactL2Node {
+                    endpoint: edge.src,
+                    vlan: edge.src_vlan,
+                },
+                CompactL2Node {
+                    endpoint: edge.dst,
+                    vlan: edge.dst_vlan,
+                },
+            );
+            active_edges.push(edge);
         }
 
         // 3. Merge multi-chassis LAGs (MLAG / vPC) across peer-link domains.
         if snapshot.devices().values().any(|d| d.model.mlag.is_some()) {
             let mlag_pairs = synthesize_mlag_pairs(snapshot, active_l1);
             for mlag_edge in mlag_member_l2_edges(snapshot, &mlag_pairs) {
-                uf.union(&mlag_edge.node1, &mlag_edge.node2);
-                edges.insert(mlag_edge);
+                let src = interner.intern(mlag_edge.node1.node_interface());
+                let dst = interner.intern(mlag_edge.node2.node_interface());
+                let compact = CompactL2Edge {
+                    src,
+                    src_vlan: mlag_edge.node1.vlan,
+                    dst,
+                    dst_vlan: mlag_edge.node2.vlan,
+                };
+                uf.union(
+                    CompactL2Node {
+                        endpoint: src,
+                        vlan: compact.src_vlan,
+                    },
+                    CompactL2Node {
+                        endpoint: dst,
+                        vlan: compact.dst_vlan,
+                    },
+                );
+                active_edges.push(compact);
             }
         }
 
-        let (broadcast_domains, broadcast_domain_vlans) = uf.into_broadcast_domains_with_vlans();
-        let endpoint_to_domains = build_endpoint_to_domains(&broadcast_domains);
-
-        Self {
-            edges,
-            logical_interfaces,
-            broadcast_domains,
-            broadcast_domain_vlans,
-            stp,
-            endpoint_to_domains,
-        }
+        finalize_layer2_topology(interner, active_edges, logical_interfaces_raw, uf, stp)
     }
 
-    /// Returns all directed inter-device Layer 2 edges.
-    pub const fn edges(&self) -> &BTreeSet<Layer2Edge> {
-        &self.edges
+    fn endpoint_id(&self, ep: &NodeInterface) -> Option<u32> {
+        self.endpoints
+            .binary_search(ep)
+            .ok()
+            .and_then(|idx| u32::try_from(idx).ok())
+    }
+
+    fn endpoint_domain_slice(&self, ep_id: u32) -> &[u32] {
+        let idx = ep_id as usize;
+        if idx + 1 >= self.endpoint_domain_offsets.len() {
+            return &[];
+        }
+        let start = self.endpoint_domain_offsets[idx] as usize;
+        let end = self.endpoint_domain_offsets[idx + 1] as usize;
+        &self.endpoint_domain_ids[start..end]
+    }
+
+    fn broadcast_domain_member_ids(&self, domain_id: usize) -> Option<&[u32]> {
+        if domain_id + 1 >= self.domain_offsets.len() {
+            return None;
+        }
+        let start = self.domain_offsets[domain_id] as usize;
+        let end = self.domain_offsets[domain_id + 1] as usize;
+        Some(&self.domain_members[start..end])
+    }
+
+    /// Returns the number of unique interned `(node, interface)` endpoints.
+    #[must_use]
+    pub const fn endpoint_count(&self) -> usize {
+        self.endpoints.len()
+    }
+
+    /// Lazily iterates over all directed inter-device Layer 2 edges in canonical order
+    /// without eagerly allocating a [`BTreeSet`] of [`Layer2Edge`] structs.
+    pub fn edges_iter(&self) -> impl ExactSizeIterator<Item = Layer2Edge> + '_ {
+        self.edges.iter().map(|edge| {
+            Layer2Edge::new(
+                Layer2Node::from_endpoint(&self.endpoints[edge.src as usize], edge.src_vlan),
+                Layer2Node::from_endpoint(&self.endpoints[edge.dst as usize], edge.dst_vlan),
+            )
+        })
+    }
+
+    /// Materializes and returns all directed inter-device Layer 2 edges as a [`BTreeSet`].
+    ///
+    /// Prefer [`Self::edges_iter`] when streaming or applying a row limit so
+    /// string-heavy [`Layer2Edge`] values are materialized lazily.
+    #[must_use]
+    pub fn edges(&self) -> BTreeSet<Layer2Edge> {
+        self.edges_iter().collect()
     }
 
     /// Returns `true` if there are no inter-device Layer 2 edges.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.edges.is_empty()
     }
 
     /// Returns the number of directed inter-device Layer 2 edges.
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.edges.len()
     }
 
     /// Resolves a physical [`NodeInterface`] to its logical interface (its
     /// parent LAG/Port-Channel bundle if aggregated, or itself otherwise).
     pub fn logical_interface(&self, physical: &NodeInterface) -> Option<&NodeInterface> {
-        self.logical_interfaces
-            .get(&physical.node)
-            .and_then(|ifaces| ifaces.get(&physical.interface))
+        let phys_id = self.endpoint_id(physical)?;
+        let idx = self
+            .logical_interfaces
+            .binary_search_by_key(&phys_id, |&(p, _)| p)
+            .ok()?;
+        let logical_id = self.logical_interfaces[idx].1;
+        self.endpoints.get(logical_id as usize)
     }
 
-    /// Returns all synthesized L2 broadcast domains as sets of participating
-    /// [`NodeInterface`] endpoints.
-    pub fn broadcast_domains(&self) -> &[BTreeSet<NodeInterface>] {
-        &self.broadcast_domains
+    /// Returns the number of synthesized Layer 2 broadcast domains.
+    #[must_use]
+    pub const fn broadcast_domain_count(&self) -> usize {
+        self.domain_offsets.len().saturating_sub(1)
+    }
+
+    /// Iterates over the participating [`NodeInterface`] endpoints in broadcast
+    /// domain `domain_id` in canonical order without allocating a [`BTreeSet`].
+    pub fn broadcast_domain_endpoints(
+        &self,
+        domain_id: usize,
+    ) -> impl ExactSizeIterator<Item = &NodeInterface> + '_ {
+        let members = self.broadcast_domain_member_ids(domain_id).unwrap_or(&[]);
+        members.iter().map(|&id| &self.endpoints[id as usize])
+    }
+
+    /// Materializes and returns all synthesized L2 broadcast domains as sets of
+    /// participating [`NodeInterface`] endpoints.
+    ///
+    /// Prefer [`Self::broadcast_domain_count`] and [`Self::broadcast_domain_endpoints`]
+    /// to read domains directly from the compact CSR backing arrays.
+    #[must_use]
+    pub fn broadcast_domains(&self) -> Vec<BTreeSet<NodeInterface>> {
+        (0..self.broadcast_domain_count())
+            .map(|domain_id| {
+                self.broadcast_domain_endpoints(domain_id)
+                    .cloned()
+                    .collect()
+            })
+            .collect()
     }
 
     /// Returns the primary 802.1Q VLAN ID associated with broadcast domain `domain_id`, if any.
@@ -278,70 +603,40 @@ impl Layer2Topology {
         if let Some(&vlan) = self.broadcast_domain_vlans.get(domain_id) {
             return vlan;
         }
-        self.broadcast_domains.get(domain_id).and_then(|domain| {
-            domain
-                .iter()
-                .filter_map(|ep| parse_svi_vlan(&ep.interface))
+        self.broadcast_domain_member_ids(domain_id).and_then(|ids| {
+            ids.iter()
+                .filter_map(|&id| parse_svi_vlan(&self.endpoints[id as usize].interface))
                 .min()
         })
     }
 
     /// Returns the primary Layer 2 broadcast-domain ID for `ep`, if any.
-    ///
-    /// Uses the O(1) internal index when populated and falls back to scanning
-    /// [`Self::broadcast_domains`] if the index is empty after deserialization.
     #[must_use]
     pub fn broadcast_domain_id(&self, ep: &NodeInterface) -> Option<u32> {
-        if self.endpoint_to_domains.is_empty() && !self.broadcast_domains.is_empty() {
-            return self
-                .broadcast_domains
-                .iter()
-                .enumerate()
-                .find_map(|(idx, domain)| {
-                    domain
-                        .contains(ep)
-                        .then(|| u32::try_from(idx).ok())
-                        .flatten()
-                });
-        }
-        self.endpoint_to_domains
-            .get(ep)
-            .and_then(|ids| ids.first().copied())
+        let ep_id = self.endpoint_id(ep)?;
+        self.endpoint_domain_slice(ep_id).first().copied()
     }
 
     pub(crate) fn for_each_broadcast_domain_id(&self, ep: &NodeInterface, mut f: impl FnMut(u32)) {
-        if self.endpoint_to_domains.is_empty() && !self.broadcast_domains.is_empty() {
-            for (idx, domain) in self.broadcast_domains.iter().enumerate() {
-                if domain.contains(ep)
-                    && let Ok(dom_id) = u32::try_from(idx)
-                {
-                    f(dom_id);
-                }
-            }
+        let Some(ep_id) = self.endpoint_id(ep) else {
             return;
-        }
-        if let Some(ids) = self.endpoint_to_domains.get(ep) {
-            for &dom_id in ids {
-                f(dom_id);
-            }
+        };
+        for &dom_id in self.endpoint_domain_slice(ep_id) {
+            f(dom_id);
         }
     }
 
     /// Returns `true` if `a` and `b` share at least one Layer 2 broadcast domain.
     #[must_use]
     pub fn in_same_broadcast_domain(&self, a: &NodeInterface, b: &NodeInterface) -> bool {
-        if self.endpoint_to_domains.is_empty() && !self.broadcast_domains.is_empty() {
-            return self
-                .broadcast_domains
-                .iter()
-                .any(|domain| domain.contains(a) && domain.contains(b));
-        }
-        let (Some(da), Some(db)) = (
-            self.endpoint_to_domains.get(a),
-            self.endpoint_to_domains.get(b),
-        ) else {
+        let (Some(id_a), Some(id_b)) = (self.endpoint_id(a), self.endpoint_id(b)) else {
             return false;
         };
+        let da = self.endpoint_domain_slice(id_a);
+        let db = self.endpoint_domain_slice(id_b);
+        if da.is_empty() || db.is_empty() {
+            return false;
+        }
         if da.len() == 1 && db.len() == 1 {
             return da[0] == db[0];
         }
@@ -350,8 +645,15 @@ impl Layer2Topology {
 
     /// Returns the converged per-VLAN Spanning Tree Protocol topology.
     #[must_use]
-    pub const fn stp(&self) -> &StpTopology {
+    pub fn stp(&self) -> &StpTopology {
         &self.stp
+    }
+
+    /// Returns a shared `Arc` handle to the converged per-VLAN Spanning Tree
+    /// Protocol topology without cloning its contents.
+    #[must_use]
+    pub fn stp_arc(&self) -> Arc<StpTopology> {
+        Arc::clone(&self.stp)
     }
 
     /// Computes explicit Layer 3 boundary metadata for every synthesized Layer 2
@@ -361,23 +663,96 @@ impl Layer2Topology {
         &self,
         snapshot: &NetworkSnapshot,
     ) -> Vec<BroadcastDomainBoundary> {
-        self.broadcast_domains
-            .iter()
-            .enumerate()
-            .map(|(domain_id, endpoints)| {
+        (0..self.broadcast_domain_count())
+            .map(|domain_id| {
+                let endpoints: BTreeSet<NodeInterface> = self
+                    .broadcast_domain_endpoints(domain_id)
+                    .cloned()
+                    .collect();
                 let vlan = self.broadcast_domain_vlan(domain_id);
-                let l3_gateways = collect_domain_l3_gateways(snapshot, endpoints);
+                let l3_gateways = collect_domain_l3_gateways(snapshot, &endpoints);
                 let routed_perimeter_interfaces =
-                    collect_domain_routed_perimeter(snapshot, endpoints);
+                    collect_domain_routed_perimeter(snapshot, &endpoints);
                 BroadcastDomainBoundary {
                     domain_id,
                     vlan,
-                    endpoints: endpoints.clone(),
+                    endpoints,
                     l3_gateways,
                     routed_perimeter_interfaces,
                 }
             })
             .collect()
+    }
+}
+
+fn synthesize_stp_from_compact(
+    snapshot: &NetworkSnapshot,
+    interner: &EndpointInterner,
+    raw_edges: &[CompactL2Edge],
+) -> StpTopology {
+    if raw_edges.is_empty() {
+        return StpTopology::new();
+    }
+    let mut stp_edges = BTreeSet::new();
+    for edge in raw_edges {
+        if edge.src >= edge.dst || edge.src_vlan.is_none() || edge.src_vlan != edge.dst_vlan {
+            continue;
+        }
+        let ep1 = interner.get(edge.src);
+        let ep2 = interner.get(edge.dst);
+        if ep1.node == ep2.node {
+            continue;
+        }
+        stp_edges.insert(Layer2Edge::new(
+            Layer2Node::from_endpoint(ep1, edge.src_vlan),
+            Layer2Node::from_endpoint(ep2, edge.dst_vlan),
+        ));
+    }
+    if stp_edges.is_empty() {
+        return StpTopology::new();
+    }
+    StpTopology::synthesize(snapshot, &stp_edges)
+}
+
+fn finalize_layer2_topology(
+    interner: EndpointInterner,
+    mut active_edges: Vec<CompactL2Edge>,
+    logical_interfaces_raw: HashMap<u32, u32>,
+    uf: UnionFind,
+    stp: Arc<StpTopology>,
+) -> Layer2Topology {
+    let (endpoints, remap) = interner.into_sorted();
+
+    for edge in &mut active_edges {
+        edge.src = remap[edge.src as usize];
+        edge.dst = remap[edge.dst as usize];
+    }
+    active_edges.sort_unstable();
+    active_edges.dedup();
+    active_edges.shrink_to_fit();
+
+    let mut logical_interfaces: Vec<(u32, u32)> = logical_interfaces_raw
+        .into_iter()
+        .map(|(phys, log)| (remap[phys as usize], remap[log as usize]))
+        .collect();
+    logical_interfaces.sort_unstable_by_key(|&(phys, _)| phys);
+    logical_interfaces.shrink_to_fit();
+
+    let (domain_offsets, domain_members, broadcast_domain_vlans) =
+        uf.into_csr_broadcast_domains_with_vlans(&remap);
+    let (endpoint_domain_offsets, endpoint_domain_ids) =
+        build_endpoint_domain_csr(endpoints.len(), &domain_offsets, &domain_members);
+
+    Layer2Topology {
+        endpoints,
+        edges: active_edges,
+        logical_interfaces,
+        domain_offsets,
+        domain_members,
+        broadcast_domain_vlans,
+        stp,
+        endpoint_domain_offsets,
+        endpoint_domain_ids,
     }
 }
 
@@ -434,19 +809,45 @@ fn collect_domain_routed_perimeter(
     perimeter
 }
 
-fn build_endpoint_to_domains(
-    broadcast_domains: &[BTreeSet<NodeInterface>],
-) -> HashMap<NodeInterface, Vec<u32>> {
-    let mut map: HashMap<NodeInterface, Vec<u32>> = HashMap::new();
-    for (idx, domain) in broadcast_domains.iter().enumerate() {
-        let Ok(dom_id) = u32::try_from(idx) else {
+fn build_endpoint_domain_csr(
+    endpoint_count: usize,
+    domain_offsets: &[u32],
+    domain_members: &[u32],
+) -> (Vec<u32>, Vec<u32>) {
+    let num_domains = domain_offsets.len().saturating_sub(1);
+    if endpoint_count == 0 || num_domains == 0 || domain_members.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut counts = vec![0u32; endpoint_count];
+    for &ep_id in domain_members {
+        counts[ep_id as usize] += 1;
+    }
+
+    let mut offsets = Vec::with_capacity(endpoint_count + 1);
+    let mut running = 0u32;
+    offsets.push(0);
+    for count in counts {
+        running += count;
+        offsets.push(running);
+    }
+
+    let mut domain_ids = vec![0u32; running as usize];
+    let mut cursor = offsets[..endpoint_count].to_vec();
+    for dom_idx in 0..num_domains {
+        let Ok(dom_id) = u32::try_from(dom_idx) else {
             continue;
         };
-        for ep in domain {
-            map.entry(ep.clone()).or_default().push(dom_id);
+        let start = domain_offsets[dom_idx] as usize;
+        let end = domain_offsets[dom_idx + 1] as usize;
+        for &ep_id in &domain_members[start..end] {
+            let slot = cursor[ep_id as usize] as usize;
+            domain_ids[slot] = dom_id;
+            cursor[ep_id as usize] += 1;
         }
     }
-    map
+
+    (offsets, domain_ids)
 }
 
 fn sorted_slices_intersect(a: &[u32], b: &[u32]) -> bool {
@@ -626,6 +1027,7 @@ fn register_dot1q_subinterface(
     iface: &NeutralInterface,
     parent: &str,
     sub_vlan: u16,
+    interner: &mut EndpointInterner,
     uf: &mut UnionFind,
 ) {
     if !snapshot.is_vlan_active(device_name, sub_vlan) {
@@ -634,25 +1036,72 @@ fn register_dot1q_subinterface(
     // Routed dot1q subinterfaces terminate a single parent trunk's VLAN
     // at Layer 3 and must never bridge into the device's L2 switchport
     // VLAN table or into other routed parents carrying the same VLAN ID.
-    let sub_node = Layer2Node::new(device_name.to_string(), iface.name.clone(), Some(sub_vlan));
-    uf.ensure(sub_node.clone());
+    let sub_ep = interner.intern(NodeInterface::new(device_name, iface.name.as_str()));
+    let sub_node = CompactL2Node {
+        endpoint: sub_ep,
+        vlan: Some(sub_vlan),
+    };
+    uf.ensure(sub_node);
     if let Some((parent_name, parent_iface)) =
         snapshot.resolve_interface(&NodeInterface::new(device_name, parent))
         && parent_iface.enabled
         && parent_iface.bundle_id.is_none()
     {
-        let parent_node = Layer2Node::new(
-            device_name.to_string(),
-            parent_name.to_string(),
-            Some(sub_vlan),
-        );
-        uf.union(&sub_node, &parent_node);
+        let parent_ep = interner.intern(NodeInterface::new(device_name, parent_name));
+        let parent_node = CompactL2Node {
+            endpoint: parent_ep,
+            vlan: Some(sub_vlan),
+        };
+        uf.union(sub_node, parent_node);
     }
 }
 
-fn register_intra_device_vlans(snapshot: &NetworkSnapshot, uf: &mut UnionFind) {
+fn register_switchport_vlans(
+    snapshot: &NetworkSnapshot,
+    device_name: &str,
+    iface: &NeutralInterface,
+    interner: &mut EndpointInterner,
+    uf: &mut UnionFind,
+    vlan_members: &mut BTreeMap<u16, Vec<CompactL2Node>>,
+) {
+    match interface_framing(snapshot, device_name, iface) {
+        Some(PortFraming::Access { vlan }) => {
+            let ep = interner.intern(NodeInterface::new(device_name, iface.name.as_str()));
+            let node = CompactL2Node {
+                endpoint: ep,
+                vlan: Some(vlan),
+            };
+            uf.ensure(node);
+            vlan_members.entry(vlan).or_default().push(node);
+        }
+        Some(PortFraming::Trunk {
+            native_vlan,
+            tagged_vlans,
+        }) => {
+            if native_vlan.is_none() && tagged_vlans.is_empty() {
+                return;
+            }
+            let ep = interner.intern(NodeInterface::new(device_name, iface.name.as_str()));
+            for vlan in native_vlan.into_iter().chain(tagged_vlans) {
+                let node = CompactL2Node {
+                    endpoint: ep,
+                    vlan: Some(vlan),
+                };
+                uf.ensure(node);
+                vlan_members.entry(vlan).or_default().push(node);
+            }
+        }
+        Some(PortFraming::Untagged) | None => {}
+    }
+}
+
+fn register_intra_device_vlans(
+    snapshot: &NetworkSnapshot,
+    interner: &mut EndpointInterner,
+    uf: &mut UnionFind,
+) {
     for (device_name, device) in snapshot.devices() {
-        let mut vlan_members: BTreeMap<u16, Vec<Layer2Node>> = BTreeMap::new();
+        let mut vlan_members: BTreeMap<u16, Vec<CompactL2Node>> = BTreeMap::new();
 
         for iface in device.model.interfaces.values() {
             if !iface.enabled || iface.bundle_id.is_some() {
@@ -661,56 +1110,48 @@ fn register_intra_device_vlans(snapshot: &NetworkSnapshot, uf: &mut UnionFind) {
 
             if let Some(svi_vlan) = parse_svi_vlan(&iface.name) {
                 if snapshot.is_vlan_active(device_name, svi_vlan) {
-                    let node =
-                        Layer2Node::new(device_name.clone(), iface.name.clone(), Some(svi_vlan));
-                    uf.ensure(node.clone());
+                    let ep = interner.intern(NodeInterface::new(device_name, iface.name.as_str()));
+                    let node = CompactL2Node {
+                        endpoint: ep,
+                        vlan: Some(svi_vlan),
+                    };
+                    uf.ensure(node);
                     vlan_members.entry(svi_vlan).or_default().push(node);
                 }
                 continue;
             }
 
             if let Some((parent, sub_vlan)) = parse_dot1q_subinterface(iface) {
-                register_dot1q_subinterface(snapshot, device_name, iface, parent, sub_vlan, uf);
+                register_dot1q_subinterface(
+                    snapshot,
+                    device_name,
+                    iface,
+                    parent,
+                    sub_vlan,
+                    interner,
+                    uf,
+                );
                 continue;
             }
 
-            if !matches!(
+            if matches!(
                 iface.switchport_mode,
                 Some(SwitchportMode::Access | SwitchportMode::Trunk)
             ) {
-                continue;
-            }
-
-            match interface_framing(snapshot, device_name, iface) {
-                Some(PortFraming::Access { vlan }) => {
-                    let node = Layer2Node::new(device_name.clone(), iface.name.clone(), Some(vlan));
-                    uf.ensure(node.clone());
-                    vlan_members.entry(vlan).or_default().push(node);
-                }
-                Some(PortFraming::Trunk {
-                    native_vlan,
-                    tagged_vlans,
-                }) => {
-                    if let Some(nv) = native_vlan {
-                        let node =
-                            Layer2Node::new(device_name.clone(), iface.name.clone(), Some(nv));
-                        uf.ensure(node.clone());
-                        vlan_members.entry(nv).or_default().push(node);
-                    }
-                    for vlan in tagged_vlans {
-                        let node =
-                            Layer2Node::new(device_name.clone(), iface.name.clone(), Some(vlan));
-                        uf.ensure(node.clone());
-                        vlan_members.entry(vlan).or_default().push(node);
-                    }
-                }
-                Some(PortFraming::Untagged) | None => {}
+                register_switchport_vlans(
+                    snapshot,
+                    device_name,
+                    iface,
+                    interner,
+                    uf,
+                    &mut vlan_members,
+                );
             }
         }
 
         for members in vlan_members.values() {
-            if let Some((first, rest)) = members.split_first() {
-                for other in rest {
+            if let Some((&first, rest)) = members.split_first() {
+                for &other in rest {
                     uf.union(first, other);
                 }
             }
@@ -721,8 +1162,10 @@ fn register_intra_device_vlans(snapshot: &NetworkSnapshot, uf: &mut UnionFind) {
 fn connect_logical_link(
     snapshot: &NetworkSnapshot,
     ep1: &NodeInterface,
+    ep1_id: u32,
     ep2: &NodeInterface,
-    edges: &mut BTreeSet<Layer2Edge>,
+    ep2_id: u32,
+    edges: &mut Vec<CompactL2Edge>,
 ) {
     let Some(f1) = port_framing(snapshot, ep1) else {
         return;
@@ -732,10 +1175,18 @@ fn connect_logical_link(
     };
 
     let mut add_pair = |v1: Option<u16>, v2: Option<u16>| {
-        let n1 = Layer2Node::from_endpoint(ep1, v1);
-        let n2 = Layer2Node::from_endpoint(ep2, v2);
-        edges.insert(Layer2Edge::new(n1.clone(), n2.clone()));
-        edges.insert(Layer2Edge::new(n2, n1));
+        edges.push(CompactL2Edge {
+            src: ep1_id,
+            src_vlan: v1,
+            dst: ep2_id,
+            dst_vlan: v2,
+        });
+        edges.push(CompactL2Edge {
+            src: ep2_id,
+            src_vlan: v2,
+            dst: ep1_id,
+            dst_vlan: v1,
+        });
     };
 
     let has_rewrite = snapshot
@@ -821,63 +1272,234 @@ fn connect_logical_link(
 
 #[derive(Debug, Default)]
 struct UnionFind {
-    index: BTreeMap<Layer2Node, usize>,
-    nodes: Vec<Layer2Node>,
-    parent: Vec<usize>,
+    index: HashMap<CompactL2Node, u32>,
+    nodes: Vec<CompactL2Node>,
+    parent: Vec<u32>,
 }
 
 impl UnionFind {
-    fn ensure(&mut self, node: Layer2Node) -> usize {
+    fn ensure(&mut self, node: CompactL2Node) -> u32 {
         if let Some(&id) = self.index.get(&node) {
             return id;
         }
-        let id = self.nodes.len();
-        self.nodes.push(node.clone());
+        let id = u32::try_from(self.nodes.len()).expect("Layer2 union-find size exceeds u32");
+        self.nodes.push(node);
         self.index.insert(node, id);
         self.parent.push(id);
         id
     }
 
-    fn find(&mut self, mut id: usize) -> usize {
-        while self.parent[id] != id {
-            let grand = self.parent[self.parent[id]];
-            self.parent[id] = grand;
+    fn find(&mut self, mut id: u32) -> u32 {
+        while self.parent[id as usize] != id {
+            let parent = self.parent[id as usize];
+            let grand = self.parent[parent as usize];
+            self.parent[id as usize] = grand;
             id = grand;
         }
         id
     }
 
-    fn union(&mut self, a: &Layer2Node, b: &Layer2Node) {
-        let ra = self.ensure(a.clone());
-        let rb = self.ensure(b.clone());
+    fn union(&mut self, a: CompactL2Node, b: CompactL2Node) {
+        let ra = self.ensure(a);
+        let rb = self.ensure(b);
         let root_a = self.find(ra);
         let root_b = self.find(rb);
         if root_a != root_b {
             if root_a < root_b {
-                self.parent[root_b] = root_a;
+                self.parent[root_b as usize] = root_a;
             } else {
-                self.parent[root_a] = root_b;
+                self.parent[root_a as usize] = root_b;
             }
         }
     }
 
-    fn into_broadcast_domains_with_vlans(
+    fn into_csr_broadcast_domains_with_vlans(
         mut self,
-    ) -> (Vec<BTreeSet<NodeInterface>>, Vec<Option<u16>>) {
-        let mut grouped: BTreeMap<usize, (BTreeSet<NodeInterface>, Option<u16>)> = BTreeMap::new();
-        for id in 0..self.nodes.len() {
+        remap: &[u32],
+    ) -> (Vec<u32>, Vec<u32>, Vec<Option<u16>>) {
+        let mut grouped: HashMap<u32, (Vec<u32>, Option<u16>)> = HashMap::new();
+        for idx in 0..self.nodes.len() {
+            let id = u32::try_from(idx).expect("Layer2 union-find size exceeds u32");
             let root = self.find(id);
-            let node = &self.nodes[id];
-            let iface = node.node_interface();
+            let node = self.nodes[idx];
+            let ep_id = remap[node.endpoint as usize];
             let entry = grouped.entry(root).or_default();
-            entry.0.insert(iface);
+            entry.0.push(ep_id);
             if let Some(vlan) = node.vlan {
                 entry.1 = Some(entry.1.map_or(vlan, |existing| existing.min(vlan)));
             }
         }
-        let mut domains: Vec<(BTreeSet<NodeInterface>, Option<u16>)> =
-            grouped.into_values().collect();
-        domains.sort_by(|a, b| a.0.cmp(&b.0));
-        domains.into_iter().unzip()
+        if grouped.is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+
+        let mut domains: Vec<(Vec<u32>, Option<u16>)> = grouped
+            .into_values()
+            .map(|(mut members, vlan)| {
+                members.sort_unstable();
+                members.dedup();
+                (members, vlan)
+            })
+            .collect();
+        domains.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let total_members: usize = domains.iter().map(|(m, _)| m.len()).sum();
+        let mut domain_offsets = Vec::with_capacity(domains.len() + 1);
+        let mut domain_members = Vec::with_capacity(total_members);
+        let mut domain_vlans = Vec::with_capacity(domains.len());
+        domain_offsets.push(0);
+        for (members, vlan) in domains {
+            domain_members.extend_from_slice(&members);
+            domain_offsets.push(
+                u32::try_from(domain_members.len())
+                    .expect("Layer2 domain member count exceeds u32"),
+            );
+            domain_vlans.push(vlan);
+        }
+        (domain_offsets, domain_members, domain_vlans)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hier_config_ir::{
+        NeutralConfig, NeutralDeviceConfig, NeutralVlan, StpConfig, StpMode, SwitchportMode,
+    };
+
+    fn make_stp_switch(priority: u16, vlans: &[u16]) -> NeutralDeviceConfig {
+        let mut model = NeutralConfig::default();
+        let mut stp = StpConfig::new(StpMode::RapidPvst);
+        for &v in vlans {
+            stp = stp.with_vlan_priority(v, priority);
+            model.vlans.insert(v, NeutralVlan::new(v));
+            let mut svi = NeutralInterface::new(format!("Vlan{v}"));
+            svi.switchport_mode = Some(SwitchportMode::Routed);
+            model.interfaces.insert(svi.name.clone(), svi);
+        }
+        model.stp = Some(stp);
+        for port in ["Ethernet1", "Ethernet2"] {
+            let mut trunk = NeutralInterface::new(port);
+            trunk.switchport_mode = Some(SwitchportMode::Trunk);
+            trunk.native_vlan = Some(1);
+            trunk.allowed_vlans = vlans.iter().copied().collect();
+            model.interfaces.insert(trunk.name.clone(), trunk);
+        }
+        let mut access = NeutralInterface::new("Ethernet3");
+        access.switchport_mode = Some(SwitchportMode::Access);
+        access.access_vlan = Some(vlans[0]);
+        model.interfaces.insert(access.name.clone(), access);
+        NeutralDeviceConfig::from_model(model)
+    }
+
+    #[test]
+    fn compact_l2_edge_is_16_bytes_and_copy() {
+        assert_eq!(size_of::<CompactL2Edge>(), 16);
+        let edge = CompactL2Edge {
+            src: 1,
+            src_vlan: Some(10),
+            dst: 2,
+            dst_vlan: Some(10),
+        };
+        let copy = edge;
+        assert_eq!(edge, copy);
+    }
+
+    fn make_three_switch_triangle() -> NetworkSnapshot {
+        let l1 = Layer1Topology::new()
+            .with_bidirectional_edge(
+                NodeInterface::new("sw1", "Ethernet1"),
+                NodeInterface::new("sw2", "Ethernet1"),
+            )
+            .with_bidirectional_edge(
+                NodeInterface::new("sw1", "Ethernet2"),
+                NodeInterface::new("sw3", "Ethernet1"),
+            )
+            .with_bidirectional_edge(
+                NodeInterface::new("sw2", "Ethernet2"),
+                NodeInterface::new("sw3", "Ethernet2"),
+            );
+
+        NetworkSnapshot::new()
+            .with_device("sw1", make_stp_switch(4096, &[10, 20]))
+            .with_device("sw2", make_stp_switch(8192, &[10, 20]))
+            .with_device("sw3", make_stp_switch(12288, &[10, 20]))
+            .with_layer1(l1)
+    }
+
+    #[test]
+    fn compact_csr_broadcast_domains_lazy_edges_and_shared_stp() {
+        let topo = make_three_switch_triangle().synthesize();
+
+        // Single shared Arc<StpTopology> between SynthesizedTopology and Layer2Topology.
+        assert!(Arc::ptr_eq(&topo.stp, &topo.layer2.stp_arc()));
+        assert_eq!(topo.stp.root_bridge(10), Some("sw1"));
+        assert!(!topo.stp.blocked_ports(10).is_empty());
+
+        // Each unique (node, interface) is interned once in canonical sorted order.
+        assert_eq!(topo.layer2.endpoint_count(), 15);
+        assert!(topo.layer2.endpoints.windows(2).all(|w| w[0] < w[1]));
+
+        // Compact CSR broadcast domains match materialized BTreeSet representation.
+        let materialized_domains = topo.layer2.broadcast_domains();
+        assert_eq!(
+            topo.layer2.broadcast_domain_count(),
+            materialized_domains.len()
+        );
+        assert_eq!(materialized_domains.len(), 2);
+        for (idx, expected) in materialized_domains.iter().enumerate() {
+            let csr_endpoints: BTreeSet<NodeInterface> = topo
+                .layer2
+                .broadcast_domain_endpoints(idx)
+                .cloned()
+                .collect();
+            assert_eq!(&csr_endpoints, expected);
+        }
+
+        // Lazy L2 edge iterator matches materialized BTreeSet<Layer2Edge> in order and count.
+        let lazy_edges: Vec<Layer2Edge> = topo.layer2.edges_iter().collect();
+        let materialized_edges = topo.layer2.edges();
+        assert_eq!(lazy_edges.len(), topo.layer2.len());
+        assert_eq!(lazy_edges.len(), materialized_edges.len());
+        assert!(lazy_edges.iter().eq(materialized_edges.iter()));
+
+        // O(log N) endpoint lookup + CSR domain intersection.
+        let sw1_acc = NodeInterface::new("sw1", "Ethernet3");
+        let sw3_svi10 = NodeInterface::new("sw3", "Vlan10");
+        let sw3_svi20 = NodeInterface::new("sw3", "Vlan20");
+        assert!(topo.layer2.in_same_broadcast_domain(&sw1_acc, &sw3_svi10));
+        assert!(!topo.layer2.in_same_broadcast_domain(&sw1_acc, &sw3_svi20));
+    }
+
+    #[test]
+    fn compact_layer2_serde_roundtrip_rebuilds_csr_lookups() {
+        let mut no_stp_snap = make_three_switch_triangle();
+        for dev in no_stp_snap.devices_mut().values_mut() {
+            dev.model.stp = Some(StpConfig::new(StpMode::Disabled));
+        }
+        let no_stp_topo = no_stp_snap.synthesize();
+        assert!(no_stp_topo.stp.is_empty());
+        assert!(Arc::ptr_eq(&no_stp_topo.stp, &no_stp_topo.layer2.stp_arc()));
+
+        let sw1_acc = NodeInterface::new("sw1", "Ethernet3");
+        let sw3_svi10 = NodeInterface::new("sw3", "Vlan10");
+        let sw3_svi20 = NodeInterface::new("sw3", "Vlan20");
+
+        let l2_json = serde_json::to_string(&no_stp_topo.layer2).expect("serialize Layer2Topology");
+        let l2_roundtrip: Layer2Topology =
+            serde_json::from_str(&l2_json).expect("deserialize Layer2Topology");
+        assert_eq!(l2_roundtrip, no_stp_topo.layer2);
+        assert_eq!(
+            l2_roundtrip.broadcast_domain_id(&sw1_acc),
+            no_stp_topo.layer2.broadcast_domain_id(&sw1_acc)
+        );
+        assert!(l2_roundtrip.in_same_broadcast_domain(&sw1_acc, &sw3_svi10));
+        assert!(!l2_roundtrip.in_same_broadcast_domain(&sw1_acc, &sw3_svi20));
+
+        let synth_json =
+            serde_json::to_string(&no_stp_topo).expect("serialize SynthesizedTopology");
+        let synth_roundtrip: crate::snapshot::SynthesizedTopology =
+            serde_json::from_str(&synth_json).expect("deserialize SynthesizedTopology");
+        assert_eq!(synth_roundtrip, no_stp_topo);
     }
 }
