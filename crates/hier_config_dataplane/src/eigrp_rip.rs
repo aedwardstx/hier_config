@@ -23,6 +23,75 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::rib::{RibNextHop, RibRoute, RouteProtocol, VrfRib, canonical_prefix};
+use crate::route_arena::{PackedVrfRib, RouteArena};
+
+trait V4RedistRibSource {
+    fn for_each_redist_v4(
+        &self,
+        device_name: &str,
+        vrf: &str,
+        redist_connected: bool,
+        redist_static: bool,
+        f: impl FnMut(IpPrefix),
+    );
+}
+
+impl V4RedistRibSource for BTreeMap<String, BTreeMap<String, VrfRib>> {
+    fn for_each_redist_v4(
+        &self,
+        device_name: &str,
+        vrf: &str,
+        redist_connected: bool,
+        redist_static: bool,
+        mut f: impl FnMut(IpPrefix),
+    ) {
+        let Some(vrf_rib) = self.get(device_name).and_then(|vrfs| vrfs.get(vrf)) else {
+            return;
+        };
+        for route in vrf_rib.all_routes() {
+            if !matches!(route.prefix, IpPrefix::V4(_)) {
+                continue;
+            }
+            let eligible = (redist_connected && route.protocol == RouteProtocol::Connected)
+                || (redist_static && route.protocol == RouteProtocol::Static);
+            if eligible {
+                f(route.prefix);
+            }
+        }
+    }
+}
+
+impl V4RedistRibSource
+    for (
+        &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+        &RouteArena,
+    )
+{
+    fn for_each_redist_v4(
+        &self,
+        device_name: &str,
+        vrf: &str,
+        redist_connected: bool,
+        redist_static: bool,
+        mut f: impl FnMut(IpPrefix),
+    ) {
+        let (packed_ribs, route_arena) = *self;
+        let Some(packed_rib) = packed_ribs.get(device_name).and_then(|vrfs| vrfs.get(vrf)) else {
+            return;
+        };
+        for entry in packed_rib.iter() {
+            let proto = entry.protocol();
+            let eligible = (redist_connected && proto == RouteProtocol::Connected)
+                || (redist_static && proto == RouteProtocol::Static);
+            if !eligible {
+                continue;
+            }
+            if let Some(prefix @ IpPrefix::V4(_)) = route_arena.prefixes.get(entry.prefix) {
+                f(prefix);
+            }
+        }
+    }
+}
 
 /// Maximum usable hop count in RIP (`1..=15`; `16` denotes infinity).
 pub const RIP_MAX_HOPS: u32 = 15;
@@ -272,6 +341,15 @@ pub fn compute_next_eigrp_tables(
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
     prev: &EigrpTables,
 ) -> EigrpTables {
+    compute_next_eigrp_tables_with_source(snapshot, adjacencies, ribs, prev)
+}
+
+fn compute_next_eigrp_tables_with_source<S: V4RedistRibSource>(
+    snapshot: &NetworkSnapshot,
+    adjacencies: &[EigrpAdjacency],
+    ribs: &S,
+    prev: &EigrpTables,
+) -> EigrpTables {
     let mut candidates: EigrpTables = BTreeMap::new();
     let proc_index = originate_eigrp_routes(snapshot, ribs, None, &mut candidates);
     propagate_eigrp_routes(adjacencies, &proc_index, prev, None, &mut candidates);
@@ -280,17 +358,21 @@ pub fn compute_next_eigrp_tables(
 
 /// Incrementally advances `eigrp_tables` in place for dirty `(node, vrf)` pairs only,
 /// returning the set of `(node, vrf)` keys whose EIGRP table changed on this iteration.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_eigrp_tables_dirty(
     iter: usize,
     snapshot: &NetworkSnapshot,
     adjacencies: &[EigrpAdjacency],
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
     prev_dirty_rib_vrfs: &FxHashSet<(String, String)>,
     prev_dirty_eigrp_vrfs: &FxHashSet<(String, String)>,
     eigrp_tables: &mut EigrpTables,
 ) -> FxHashSet<(String, String)> {
+    let rib_source = (packed_ribs, route_arena);
     if iter == 1 {
-        let next = compute_next_eigrp_tables(snapshot, adjacencies, ribs, eigrp_tables);
+        let next =
+            compute_next_eigrp_tables_with_source(snapshot, adjacencies, &rib_source, eigrp_tables);
         let mut changed = FxHashSet::default();
         for (key, val) in &next {
             if eigrp_tables.get(key) != Some(val) {
@@ -330,7 +412,8 @@ pub(crate) fn step_eigrp_tables_dirty(
     }
 
     let mut candidates: EigrpTables = BTreeMap::new();
-    let proc_index = originate_eigrp_routes(snapshot, ribs, Some(&dirty_keys), &mut candidates);
+    let proc_index =
+        originate_eigrp_routes(snapshot, &rib_source, Some(&dirty_keys), &mut candidates);
     propagate_eigrp_routes(
         adjacencies,
         &proc_index,
@@ -355,9 +438,9 @@ pub(crate) fn step_eigrp_tables_dirty(
     changed
 }
 
-fn originate_eigrp_routes<'a>(
+fn originate_eigrp_routes<'a, S: V4RedistRibSource>(
     snapshot: &'a NetworkSnapshot,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    ribs: &S,
     dirty_filter: Option<&FxHashSet<(String, String)>>,
     candidates: &mut EigrpTables,
 ) -> BTreeMap<(&'a str, &'a str, u32), &'a EigrpProcess> {
@@ -415,48 +498,46 @@ fn originate_eigrp_internal(
     internal_prefixes
 }
 
-fn originate_eigrp_external(
+fn originate_eigrp_external<S: V4RedistRibSource>(
     device_name: &str,
     proc: &EigrpProcess,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    ribs: &S,
     internal_prefixes: &BTreeSet<IpPrefix>,
     table: &mut BTreeMap<(u32, IpPrefix), Vec<EigrpRouteEntry>>,
 ) {
     if !proc.redistribute_connected && !proc.redistribute_static {
         return;
     }
-    let Some(vrf_rib) = ribs.get(device_name).and_then(|vrfs| vrfs.get(&proc.vrf)) else {
-        return;
-    };
     let seed_metric = eigrp_composite_metric(
         DEFAULT_EIGRP_BANDWIDTH_KBPS,
         DEFAULT_EIGRP_DELAY_TENS_USEC,
         proc.k_values,
     );
-    for route in vrf_rib.all_routes() {
-        if !matches!(route.prefix, IpPrefix::V4(_)) {
-            continue;
-        }
-        let eligible = (proc.redistribute_connected && route.protocol == RouteProtocol::Connected)
-            || (proc.redistribute_static && route.protocol == RouteProtocol::Static);
-        if !eligible || internal_prefixes.contains(&route.prefix) {
-            continue;
-        }
-        table
-            .entry((proc.asn, route.prefix))
-            .or_default()
-            .push(EigrpRouteEntry {
-                prefix: route.prefix,
-                is_external: true,
-                admin_distance: proc.external_ad,
-                min_bw_kbps: DEFAULT_EIGRP_BANDWIDTH_KBPS,
-                total_delay_tens_usec: DEFAULT_EIGRP_DELAY_TENS_USEC,
-                metric: seed_metric,
-                egress_iface: None,
-                next_hop_ip: None,
-                advertiser_node: None,
-            });
-    }
+    ribs.for_each_redist_v4(
+        device_name,
+        &proc.vrf,
+        proc.redistribute_connected,
+        proc.redistribute_static,
+        |prefix| {
+            if internal_prefixes.contains(&prefix) {
+                return;
+            }
+            table
+                .entry((proc.asn, prefix))
+                .or_default()
+                .push(EigrpRouteEntry {
+                    prefix,
+                    is_external: true,
+                    admin_distance: proc.external_ad,
+                    min_bw_kbps: DEFAULT_EIGRP_BANDWIDTH_KBPS,
+                    total_delay_tens_usec: DEFAULT_EIGRP_DELAY_TENS_USEC,
+                    metric: seed_metric,
+                    egress_iface: None,
+                    next_hop_ip: None,
+                    advertiser_node: None,
+                });
+        },
+    );
 }
 
 fn propagate_eigrp_routes(
@@ -661,18 +742,21 @@ pub fn compute_next_rip_tables(
 
 /// Incrementally advances `rip_tables` in place for dirty `(node, vrf)` pairs only,
 /// returning the set of `(node, vrf)` keys whose RIP table changed on this iteration.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_rip_tables_dirty(
     iter: usize,
     snapshot: &NetworkSnapshot,
     peerings: &[RipPeering],
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
     prev_dirty_rib_vrfs: &FxHashSet<(String, String)>,
     prev_rip_changed_keys: &FxHashSet<(String, String)>,
     rip_tables: &mut RipTables,
 ) -> FxHashSet<(String, String)> {
+    let rib_source = (packed_ribs, route_arena);
     if iter == 1 {
         let mut candidates: RipTables = BTreeMap::new();
-        let ad_by_node_vrf = originate_rip_routes(snapshot, ribs, None, &mut candidates);
+        let ad_by_node_vrf = originate_rip_routes(snapshot, &rib_source, None, &mut candidates);
         propagate_rip_routes(peerings, &ad_by_node_vrf, rip_tables, None, &mut candidates);
         let next = select_best_rip_routes(candidates);
         let mut changed = FxHashSet::default();
@@ -714,7 +798,8 @@ pub(crate) fn step_rip_tables_dirty(
     }
 
     let mut candidates: RipTables = BTreeMap::new();
-    let ad_by_node_vrf = originate_rip_routes(snapshot, ribs, Some(&dirty_keys), &mut candidates);
+    let ad_by_node_vrf =
+        originate_rip_routes(snapshot, &rib_source, Some(&dirty_keys), &mut candidates);
     propagate_rip_routes(
         peerings,
         &ad_by_node_vrf,
@@ -739,9 +824,9 @@ pub(crate) fn step_rip_tables_dirty(
     changed
 }
 
-fn originate_rip_routes<'a>(
+fn originate_rip_routes<'a, S: V4RedistRibSource>(
     snapshot: &'a NetworkSnapshot,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    ribs: &S,
     dirty_filter: Option<&FxHashSet<(String, String)>>,
     candidates: &mut RipTables,
 ) -> BTreeMap<(&'a str, &'a str), u8> {
@@ -778,28 +863,23 @@ fn originate_rip_routes<'a>(
                 }
             }
 
-            if (proc.redistribute_connected || proc.redistribute_static)
-                && let Some(vrf_rib) = ribs.get(device_name).and_then(|vrfs| vrfs.get(&proc.vrf))
-            {
-                for route in vrf_rib.all_routes() {
-                    if !matches!(route.prefix, IpPrefix::V4(_)) {
-                        continue;
-                    }
-                    let eligible = (proc.redistribute_connected
-                        && route.protocol == RouteProtocol::Connected)
-                        || (proc.redistribute_static && route.protocol == RouteProtocol::Static);
-                    if !eligible {
-                        continue;
-                    }
-                    table.entry(route.prefix).or_default().push(RipRouteEntry {
-                        prefix: route.prefix,
-                        admin_distance: proc.admin_distance,
-                        hops: 0,
-                        egress_iface: None,
-                        next_hop_ip: None,
-                        advertiser_node: None,
-                    });
-                }
+            if proc.redistribute_connected || proc.redistribute_static {
+                ribs.for_each_redist_v4(
+                    device_name,
+                    &proc.vrf,
+                    proc.redistribute_connected,
+                    proc.redistribute_static,
+                    |prefix| {
+                        table.entry(prefix).or_default().push(RipRouteEntry {
+                            prefix,
+                            admin_distance: proc.admin_distance,
+                            hops: 0,
+                            egress_iface: None,
+                            next_hop_ip: None,
+                            advertiser_node: None,
+                        });
+                    },
+                );
             }
         }
     }

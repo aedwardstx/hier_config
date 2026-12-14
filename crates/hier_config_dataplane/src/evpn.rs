@@ -6,16 +6,17 @@ use std::hash::Hash;
 use std::net::IpAddr;
 
 use hier_config_ir::{
-    DEFAULT_VRF, EvpnType2Route, EvpnType3Route, EvpnType5Route, IpPrefix, NeutralConfig,
-    VxlanVniConfig,
+    EvpnType2Route, EvpnType3Route, EvpnType5Route, IpPrefix, NeutralConfig, VxlanVniConfig,
 };
 use hier_config_topology::{NetworkSnapshot, resolve_vtep_ip};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+use crate::control_plane::{decode_packed_rib_next_hop, longest_prefix_match_packed};
 use crate::rib::{
-    EVPN_ADMIN_DISTANCE, ResolvedNextHop, RibNextHop, RibRoute, RouteProtocol, VrfRib,
+    EVPN_ADMIN_DISTANCE, MAX_RECURSION_DEPTH, ResolvedNextHop, RibNextHop, RibRoute, RouteProtocol,
 };
+use crate::route_arena::{CompactNextHop, PackedRibEntry, PackedVrfRib, RouteArena};
 
 /// Per-device converged EVPN Routing Information Base holding Type-2, Type-3,
 /// and Type-5 EVPN routes.
@@ -173,13 +174,14 @@ fn intern_route<T: Eq + Hash + Clone>(
 }
 
 /// Computes the next-iteration compact EVPN Type-2, Type-3, and Type-5 RIBs across all
-/// VXLAN-enabled devices in `snapshot`.
+/// VXLAN-enabled devices in `snapshot` directly from [`PackedVrfRib`]s.
 #[must_use]
 pub(crate) fn compute_next_evpn_tables(
     snapshot: &NetworkSnapshot,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
 ) -> CompactEvpnTables {
-    let originated = originate_evpn_routes(snapshot, ribs);
+    let originated = originate_evpn_routes(snapshot, packed_ribs, route_arena);
     import_evpn_routes(snapshot, originated)
 }
 
@@ -189,7 +191,8 @@ pub(crate) fn compute_next_evpn_tables(
 pub(crate) fn step_evpn_tables_dirty(
     iter: usize,
     snapshot: &NetworkSnapshot,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
     prev_dirty_rib_vrfs: &FxHashSet<(String, String)>,
     evpn_tables: &mut CompactEvpnTables,
 ) -> FxHashSet<String> {
@@ -207,7 +210,7 @@ pub(crate) fn step_evpn_tables_dirty(
         }
     }
 
-    let next = compute_next_evpn_tables(snapshot, ribs);
+    let next = compute_next_evpn_tables(snapshot, packed_ribs, route_arena);
     let same_t2_pool = evpn_tables.pool_type2 == next.pool_type2;
     let same_t3_pool = evpn_tables.pool_type3 == next.pool_type3;
     let same_t5_pool = evpn_tables.pool_type5 == next.pool_type5;
@@ -353,7 +356,8 @@ fn type5_entry_sets_equal(
 
 fn originate_evpn_routes(
     snapshot: &NetworkSnapshot,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
 ) -> OriginatedEvpnPools {
     let mut out = OriginatedEvpnPools::default();
     for (device_name, device) in snapshot.devices() {
@@ -376,7 +380,7 @@ fn originate_evpn_routes(
                     &mut out,
                 );
             } else if let Some(vrf_name) = &cfg.vrf
-                && let Some(vrf_rib) = ribs.get(device_name).and_then(|m| m.get(vrf_name))
+                && let Some(packed_rib) = packed_ribs.get(device_name).and_then(|m| m.get(vrf_name))
             {
                 originate_l3_vni_routes(
                     device_name,
@@ -385,7 +389,8 @@ fn originate_evpn_routes(
                     vtep_ip,
                     &rd,
                     &export_rts,
-                    vrf_rib,
+                    packed_rib,
+                    route_arena,
                     &mut out,
                 );
             }
@@ -449,25 +454,40 @@ fn originate_l3_vni_routes(
     vtep_ip: IpAddr,
     rd: &str,
     export_rts: &BTreeSet<String>,
-    vrf_rib: &VrfRib,
+    packed_rib: &PackedVrfRib,
+    route_arena: &RouteArena,
     out: &mut OriginatedEvpnPools,
 ) {
-    for rib_route in vrf_rib.all_routes() {
-        if rib_route.protocol == RouteProtocol::EvpnType5
-            || matches!(rib_route.next_hop, RibNextHop::Discard)
-        {
+    let mut candidates: Vec<(IpPrefix, u32)> = Vec::new();
+    for entry in packed_rib.iter() {
+        if entry.protocol() == RouteProtocol::EvpnType5 {
             continue;
         }
+        let Some(nhs) = route_arena.next_hop_groups.get(entry.nh_group) else {
+            continue;
+        };
+        if !nhs.iter().any(|nh| !matches!(nh, CompactNextHop::Discard)) {
+            continue;
+        }
+        let Some(prefix) = route_arena.prefixes.get(entry.prefix) else {
+            continue;
+        };
+        let (metric, _tag) = packed_rib.decode_metric_tag(*entry);
+        candidates.push((prefix, metric));
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    for (prefix, metric) in candidates {
         intern_route(
             EvpnType5Route {
                 vni,
                 vrf: vrf_name.to_string(),
-                prefix: rib_route.prefix,
+                prefix,
                 vtep_ip,
                 route_distinguisher: rd.to_string(),
                 route_targets: export_rts.clone(),
                 origin_node: device_name.to_string(),
-                metric: rib_route.metric,
+                metric,
             },
             vni,
             &mut out.pool_type5,
@@ -557,17 +577,17 @@ fn import_vni_routes(
 
 /// Appends remote EVPN Type-5 routes (symmetric IRB) into `dynamic_by_vrf` for
 /// `device_name`, verifying underlay reachability to each advertising VTEP IP
-/// in the device's `DEFAULT_VRF` RIB.
+/// in the device's `DEFAULT_VRF` packed RIB without unpacking `VrfRib`.
 pub(crate) fn append_evpn_type5_rib_routes(
     device_name: &str,
     evpn_tables: &CompactEvpnTables,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    underlay_rib: Option<&PackedVrfRib>,
+    route_arena: &RouteArena,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
 ) {
     let Some(evpn_rib) = evpn_tables.devices.get(device_name) else {
         return;
     };
-    let underlay_rib = ribs.get(device_name).and_then(|m| m.get(DEFAULT_VRF));
 
     for (id, dst_vrf) in &evpn_rib.type5_entries {
         let Some(r5) = evpn_tables.pool_type5.get(*id as usize) else {
@@ -576,7 +596,9 @@ pub(crate) fn append_evpn_type5_rib_routes(
         if r5.origin_node == device_name {
             continue;
         }
-        let Some(egress_iface) = resolve_underlay_egress(underlay_rib, r5.vtep_ip) else {
+        let Some(egress_iface) =
+            resolve_underlay_egress_packed(underlay_rib, route_arena, r5.vtep_ip)
+        else {
             continue;
         };
         dynamic_by_vrf
@@ -596,12 +618,141 @@ pub(crate) fn append_evpn_type5_rib_routes(
     }
 }
 
-fn resolve_underlay_egress(underlay_rib: Option<&VrfRib>, vtep_ip: IpAddr) -> Option<String> {
-    let rib = underlay_rib?;
-    let (_prefix, routes) = rib.longest_prefix_match(vtep_ip)?;
-    for route in routes {
-        for resolved in rib.resolve_route(route) {
-            match resolved {
+fn unpack_prefix_entries(
+    packed: &PackedVrfRib,
+    route_arena: &RouteArena,
+    prefix: IpPrefix,
+    entries: &[PackedRibEntry],
+) -> Vec<RibRoute> {
+    let mut routes = Vec::new();
+    for entry in entries {
+        let Some(nhs) = route_arena.next_hop_groups.get(entry.nh_group) else {
+            continue;
+        };
+        let (metric, tag) = packed.decode_metric_tag(*entry);
+        for &nh in nhs {
+            if let Some(next_hop) = decode_packed_rib_next_hop(packed, nh) {
+                routes.push(RibRoute {
+                    prefix,
+                    protocol: entry.protocol(),
+                    admin_distance: entry.admin_distance(),
+                    metric,
+                    next_hop,
+                    tag,
+                });
+            }
+        }
+    }
+    routes.sort();
+    routes.dedup();
+    routes
+}
+
+fn resolve_recursive_ip_packed(
+    packed: &PackedVrfRib,
+    route_arena: &RouteArena,
+    target_ip: IpAddr,
+    depth: usize,
+    visited: &mut [IpPrefix; MAX_RECURSION_DEPTH + 2],
+    visited_len: usize,
+    out: &mut Vec<ResolvedNextHop>,
+) {
+    if depth >= MAX_RECURSION_DEPTH {
+        return;
+    }
+    let Some((matched_prefix, entries)) =
+        longest_prefix_match_packed(packed, route_arena, target_ip)
+    else {
+        return;
+    };
+    if visited[..visited_len].contains(&matched_prefix) {
+        return;
+    }
+    visited[visited_len] = matched_prefix;
+    let routes = unpack_prefix_entries(packed, route_arena, matched_prefix, entries);
+    for route in &routes {
+        match &route.next_hop {
+            RibNextHop::Connected { interface } | RibNextHop::Interface { interface } => {
+                out.push(ResolvedNextHop::Forward {
+                    egress_iface: interface.clone(),
+                    arp_ip: Some(target_ip),
+                });
+            }
+            RibNextHop::InterfaceAndIp { interface, address } => {
+                out.push(ResolvedNextHop::Forward {
+                    egress_iface: interface.clone(),
+                    arp_ip: Some(*address),
+                });
+            }
+            RibNextHop::Discard => out.push(ResolvedNextHop::DropNullRoute),
+            RibNextHop::NextVrf { vrf } => out.push(ResolvedNextHop::NextVrf { vrf: vrf.clone() }),
+            RibNextHop::Ip { address } => {
+                resolve_recursive_ip_packed(
+                    packed,
+                    route_arena,
+                    *address,
+                    depth + 1,
+                    visited,
+                    visited_len + 1,
+                    out,
+                );
+            }
+        }
+    }
+}
+
+fn resolve_underlay_egress_packed(
+    underlay_rib: Option<&PackedVrfRib>,
+    route_arena: &RouteArena,
+    vtep_ip: IpAddr,
+) -> Option<String> {
+    let packed = underlay_rib?;
+    let (matched_prefix, entries) = longest_prefix_match_packed(packed, route_arena, vtep_ip)?;
+    let routes = unpack_prefix_entries(packed, route_arena, matched_prefix, entries);
+    let mut resolved = Vec::new();
+    for route in &routes {
+        resolved.clear();
+        match &route.next_hop {
+            RibNextHop::Connected { interface } => {
+                resolved.push(ResolvedNextHop::DeliverToSubnet {
+                    iface: interface.clone(),
+                });
+            }
+            RibNextHop::Interface { interface } => {
+                resolved.push(ResolvedNextHop::Forward {
+                    egress_iface: interface.clone(),
+                    arp_ip: None,
+                });
+            }
+            RibNextHop::InterfaceAndIp { interface, address } => {
+                resolved.push(ResolvedNextHop::Forward {
+                    egress_iface: interface.clone(),
+                    arp_ip: Some(*address),
+                });
+            }
+            RibNextHop::Discard => resolved.push(ResolvedNextHop::DropNullRoute),
+            RibNextHop::NextVrf { vrf } => {
+                resolved.push(ResolvedNextHop::NextVrf { vrf: vrf.clone() });
+            }
+            RibNextHop::Ip { address } => {
+                let mut visited = [route.prefix; MAX_RECURSION_DEPTH + 2];
+                resolve_recursive_ip_packed(
+                    packed,
+                    route_arena,
+                    *address,
+                    0,
+                    &mut visited,
+                    1,
+                    &mut resolved,
+                );
+            }
+        }
+        if resolved.len() > 1 {
+            resolved.sort();
+            resolved.dedup();
+        }
+        for res in resolved.drain(..) {
+            match res {
                 ResolvedNextHop::Forward { egress_iface, .. } => return Some(egress_iface),
                 ResolvedNextHop::DeliverToSubnet { iface } => return Some(iface),
                 ResolvedNextHop::DropNullRoute | ResolvedNextHop::NextVrf { .. } => {}
