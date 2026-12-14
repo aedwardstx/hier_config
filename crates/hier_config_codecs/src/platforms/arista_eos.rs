@@ -162,7 +162,7 @@ impl PlatformCodec for AristaEosCodec {
         crate::ipv6_routing_codecs::emit_ios_eos_ospfv3_processes(&mut tree, model, false)?;
         emit_isis_processes(&mut tree, &model.isis_processes)?;
         crate::eigrp_rip_codecs::emit_eigrp_and_rip_processes(&mut tree, model, false)?;
-        emit_bgp_processes(&mut tree, &model.bgp_processes)?;
+        emit_bgp_processes(&mut tree, &model.bgp_processes, &model.vxlan_vnis)?;
         emit_eos_track_objects(&mut tree, &model.track_objects)?;
         emit_static_routes(&mut tree, &model.static_routes)?;
         emit_policy_fwd(&mut tree, model)?;
@@ -346,22 +346,35 @@ fn canonicalize_interface_children_in_place(tree: &mut Tree, parent_id: NodeId) 
 }
 
 fn canonicalize_ip_address_line_cow<'a>(full_line: &'a str, rest: &str) -> Cow<'a, str> {
-    let mut iter = rest.split_whitespace();
+    let (is_virtual, effective_rest) = match rest.strip_prefix("virtual ") {
+        Some(after) => (true, after.trim()),
+        None => (false, rest),
+    };
+    let mut iter = effective_rest.split_whitespace();
     let Some(first) = iter.next() else {
         return Cow::Borrowed(full_line);
     };
-    let Some(second) = iter.next() else {
-        return Cow::Borrowed(full_line);
-    };
-    if let (Ok(ip), Ok(mask)) = (first.parse::<Ipv4Addr>(), second.parse::<Ipv4Addr>())
-        && let Some(prefix_len) = mask_to_prefix_len(mask)
-    {
-        let mut line = format!("ip address {ip}/{prefix_len}");
-        for extra in iter {
-            line.push(' ');
-            line.push_str(extra);
+    if let Some(second) = iter.next() {
+        if let (Ok(ip), Ok(mask)) = (first.parse::<Ipv4Addr>(), second.parse::<Ipv4Addr>())
+            && let Some(prefix_len) = mask_to_prefix_len(mask)
+        {
+            let mut line = format!("ip address {ip}/{prefix_len}");
+            for extra in iter {
+                line.push(' ');
+                line.push_str(extra);
+            }
+            return Cow::Owned(line);
         }
-        return Cow::Owned(line);
+        if is_virtual && first.parse::<Ipv4Prefix>().is_ok() {
+            let mut line = format!("ip address {first} {second}");
+            for extra in iter {
+                line.push(' ');
+                line.push_str(extra);
+            }
+            return Cow::Owned(line);
+        }
+    } else if is_virtual && first.parse::<Ipv4Prefix>().is_ok() {
+        return Cow::Owned(format!("ip address {first}"));
     }
     Cow::Borrowed(full_line)
 }
@@ -912,7 +925,8 @@ fn lower_interface_l3_leaf(
         return false;
     }
     if let Some(rest) = text.strip_prefix("ip address ") {
-        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let effective = rest.strip_prefix("virtual ").unwrap_or(rest).trim();
+        let tokens: Vec<&str> = effective.split_whitespace().collect();
         if let Some(first) = tokens.first()
             && let Ok(prefix) = first.parse::<Ipv4Prefix>()
             && (tokens.len() == 1 || (tokens.len() == 2 && tokens[1] == "secondary"))
@@ -2337,9 +2351,10 @@ fn lower_community_list_line(text: &str, model: &mut NeutralConfig) -> bool {
         return false;
     };
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    let (name, idx) = match tokens.as_slice() {
-        ["standard", name, ..] => (*name, 2),
-        [name, "permit" | "deny", ..] => (*name, 1),
+    let (expanded, name, idx) = match tokens.as_slice() {
+        ["standard", name, ..] => (false, *name, 2),
+        ["regexp" | "expanded", name, ..] => (true, *name, 2),
+        [name, "permit" | "deny", ..] => (false, *name, 1),
         _ => return false,
     };
     let action = match tokens.get(idx).copied() {
@@ -2357,19 +2372,19 @@ fn lower_community_list_line(text: &str, model: &mut NeutralConfig) -> bool {
         return false;
     }
 
-    model
+    let entry = model
         .community_lists
         .entry(name.to_string())
         .or_insert_with(|| CommunityList {
             name: name.to_string(),
-            expanded: false,
+            expanded,
             entries: Vec::new(),
-        })
-        .entries
-        .push(CommunityListEntry {
-            action,
-            communities,
         });
+    entry.expanded = expanded;
+    entry.entries.push(CommunityListEntry {
+        action,
+        communities,
+    });
     true
 }
 
@@ -2731,6 +2746,7 @@ fn lower_eos_ospf_child(child: &str, proc: &mut OspfProcess) -> bool {
     false
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_bgp_stanza(
     tree: &Tree,
     node_id: NodeId,
@@ -2792,6 +2808,13 @@ fn lower_bgp_stanza(
             }
             continue;
         }
+        if let Some(vlan_s) = child_text.strip_prefix("vlan ").map(str::trim)
+            && let Ok(vlan_id) = vlan_s.parse::<u16>()
+            && (1..=4094).contains(&vlan_id)
+        {
+            lower_eos_bgp_evpn_vlan(tree, cid, local_as, vlan_id, model, consumed);
+            continue;
+        }
         if let Some(vrf_name) = child_text.strip_prefix("vrf ").map(str::trim)
             && !vrf_name.is_empty()
         {
@@ -2841,6 +2864,73 @@ fn lower_bgp_stanza(
 
     model.bgp_processes.push(default_proc);
     model.bgp_processes.extend(vrf_procs.into_values());
+}
+
+fn lower_eos_bgp_evpn_vlan(
+    tree: &Tree,
+    vlan_node_id: NodeId,
+    local_as: u32,
+    vlan_id: u16,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    model.structure_references.push(StructureRef {
+        target: StructureId::new(StructureKind::Vlan, vlan_id.to_string()),
+        context: format!("router bgp {local_as} vlan"),
+        line_text: Some(format!("vlan {vlan_id}")),
+    });
+
+    let existing_vni_key = model
+        .vxlan_vnis
+        .iter()
+        .find(|(_, v)| !v.is_l3 && v.vlan == Some(vlan_id))
+        .map(|(&k, _)| k);
+    let vni_key = existing_vni_key.unwrap_or_else(|| u32::from(vlan_id));
+    let vni_cfg = model
+        .vxlan_vnis
+        .entry(vni_key)
+        .or_insert_with(|| hier_config_ir::VxlanVniConfig::l2(vni_key, vlan_id));
+
+    let mut all_consumed = true;
+    for cid in tree.arena[vlan_node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        if !child.is_leaf() {
+            all_consumed = false;
+            continue;
+        }
+        let text = child.text.trim();
+        if let Some(rd) = text.strip_prefix("rd ").map(str::trim)
+            && !rd.is_empty()
+        {
+            vni_cfg.route_distinguisher = Some(rd.to_string());
+            consumed.mark(cid);
+        } else if let Some(rt) = text.strip_prefix("route-target both ").map(str::trim)
+            && !rt.is_empty()
+        {
+            vni_cfg.import_rts.insert(rt.to_string());
+            vni_cfg.export_rts.insert(rt.to_string());
+            consumed.mark(cid);
+        } else if let Some(rt) = text.strip_prefix("route-target import ").map(str::trim)
+            && !rt.is_empty()
+        {
+            vni_cfg.import_rts.insert(rt.to_string());
+            consumed.mark(cid);
+        } else if let Some(rt) = text.strip_prefix("route-target export ").map(str::trim)
+            && !rt.is_empty()
+        {
+            vni_cfg.export_rts.insert(rt.to_string());
+            consumed.mark(cid);
+        } else if text == "redistribute learned" {
+            consumed.mark(cid);
+        } else {
+            all_consumed = false;
+        }
+    }
+    if all_consumed {
+        consumed.mark(vlan_node_id);
+    }
 }
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
@@ -3408,11 +3498,19 @@ fn emit_community_lists(
                 AclAction::Permit => "permit",
                 AclAction::Deny => "deny",
             };
-            let line = format!(
-                "ip community-list {} {act} {}",
-                cl.name,
-                entry.communities.join(" ")
-            );
+            let line = if cl.expanded {
+                format!(
+                    "ip community-list regexp {} {act} {}",
+                    cl.name,
+                    entry.communities.join(" ")
+                )
+            } else {
+                format!(
+                    "ip community-list {} {act} {}",
+                    cl.name,
+                    entry.communities.join(" ")
+                )
+            };
             tree.add_child(tree.root, &line, false, false)?;
         }
     }
@@ -3583,15 +3681,75 @@ fn emit_ospf_processes(
     Ok(())
 }
 
+fn emit_eos_bgp_evpn_vlans(
+    tree: &mut Tree,
+    bgp_id: NodeId,
+    vxlan_vnis: &BTreeMap<u32, hier_config_ir::VxlanVniConfig>,
+) -> Result<(), RenderError> {
+    let mut by_vlan: BTreeMap<u16, &hier_config_ir::VxlanVniConfig> = BTreeMap::new();
+    for vni in vxlan_vnis.values() {
+        if !vni.is_l3
+            && let Some(vlan_id) = vni.vlan
+            && (vni.route_distinguisher.is_some()
+                || !vni.import_rts.is_empty()
+                || !vni.export_rts.is_empty())
+        {
+            by_vlan.insert(vlan_id, vni);
+        }
+    }
+
+    for (vlan_id, vni) in by_vlan {
+        let vlan_node = tree.add_child(bgp_id, &format!("vlan {vlan_id}"), false, false)?;
+        if let Some(rd) = &vni.route_distinguisher {
+            tree.add_child(vlan_node, &format!("rd {rd}"), false, false)?;
+        }
+        let both: BTreeSet<&String> = vni.import_rts.intersection(&vni.export_rts).collect();
+        for rt in &both {
+            tree.add_child(vlan_node, &format!("route-target both {rt}"), false, false)?;
+        }
+        for rt in &vni.import_rts {
+            if !both.contains(rt) {
+                tree.add_child(
+                    vlan_node,
+                    &format!("route-target import {rt}"),
+                    false,
+                    false,
+                )?;
+            }
+        }
+        for rt in &vni.export_rts {
+            if !both.contains(rt) {
+                tree.add_child(
+                    vlan_node,
+                    &format!("route-target export {rt}"),
+                    false,
+                    false,
+                )?;
+            }
+        }
+        tree.add_child(vlan_node, "redistribute learned", false, false)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
-fn emit_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), RenderError> {
+fn emit_bgp_processes(
+    tree: &mut Tree,
+    procs: &[BgpProcess],
+    vxlan_vnis: &BTreeMap<u32, hier_config_ir::VxlanVniConfig>,
+) -> Result<(), RenderError> {
     let mut by_as: BTreeMap<u32, Vec<&BgpProcess>> = BTreeMap::new();
     for proc in procs {
         by_as.entry(proc.local_as).or_default().push(proc);
     }
+    let mut emitted_evpn_vlans = false;
 
     for (local_as, group) in by_as {
         let bgp_id = tree.add_child(tree.root, &format!("router bgp {local_as}"), false, false)?;
+        if !emitted_evpn_vlans {
+            emitted_evpn_vlans = true;
+            emit_eos_bgp_evpn_vlans(tree, bgp_id, vxlan_vnis)?;
+        }
         for proc in group {
             let parent_id = if proc.vrf == DEFAULT_VRF {
                 bgp_id

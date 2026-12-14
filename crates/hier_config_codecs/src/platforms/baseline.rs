@@ -1,7 +1,6 @@
 //! Baseline bidirectional [`PlatformCodec`] implementations for remaining platforms:
 //!
 //! - [`NokiaSrlCodec`] (`Platform::NokiaSrl`)
-//! - [`ArubaAoscxCodec`] (`Platform::ArubaAoscx`)
 //! - [`HpComware5Codec`] (`Platform::HpComware5`)
 //! - [`HuaweiVrpCodec`] (`Platform::HuaweiVrp`)
 //! - [`RuckusFastironCodec`] (`Platform::RuckusFastiron`)
@@ -27,13 +26,6 @@ pub struct NokiaSrlCodec;
 
 /// Shared static [`NokiaSrlCodec`] instance.
 pub static NOKIA_SRL_CODEC: NokiaSrlCodec = NokiaSrlCodec;
-
-/// Baseline [`PlatformCodec`] for Aruba AOS-CX (`Platform::ArubaAoscx`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ArubaAoscxCodec;
-
-/// Shared static [`ArubaAoscxCodec`] instance.
-pub static ARUBA_AOSCX_CODEC: ArubaAoscxCodec = ArubaAoscxCodec;
 
 /// Baseline [`PlatformCodec`] for HP Comware 5 (`Platform::HpComware5`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -295,19 +287,6 @@ struct HierarchicalSyntax {
     supports_mtu: bool,
 }
 
-const ARUBA_AOSCX_SYNTAX: HierarchicalSyntax = HierarchicalSyntax {
-    platform: Platform::ArubaAoscx,
-    hostname_kw: "hostname",
-    hostname_quote: QuoteStyle::Plain,
-    desc_kw: "description",
-    desc_quote: QuoteStyle::Plain,
-    disable_kw: "shutdown",
-    enable_kw: "no shutdown",
-    ipv4_format: Ipv4Format::Cidr,
-    supports_ipv6: true,
-    supports_mtu: true,
-};
-
 const HP_COMWARE5_SYNTAX: HierarchicalSyntax = HierarchicalSyntax {
     platform: Platform::HpComware5,
     hostname_kw: "sysname",
@@ -386,7 +365,6 @@ macro_rules! impl_hierarchical_baseline_codec {
     };
 }
 
-impl_hierarchical_baseline_codec!(ArubaAoscxCodec, ARUBA_AOSCX_SYNTAX);
 impl_hierarchical_baseline_codec!(HpComware5Codec, HP_COMWARE5_SYNTAX);
 impl_hierarchical_baseline_codec!(HuaweiVrpCodec, HUAWEI_VRP_SYNTAX);
 impl_hierarchical_baseline_codec!(RuckusFastironCodec, RUCKUS_FASTIRON_SYNTAX);

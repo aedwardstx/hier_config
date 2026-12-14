@@ -20,6 +20,7 @@ pub mod ospf_vrf_codecs;
 pub mod palo_alto_codecs;
 pub mod platforms;
 pub mod policy_fwd;
+pub mod preprocess;
 pub mod sros_and_legacy_codecs;
 pub mod stp_codecs;
 
@@ -50,6 +51,7 @@ pub use platforms::{
     JUNIPER_JUNOS_CODEC, JuniperJunosCodec, NOKIA_SRL_CODEC, NokiaSrlCodec, RUCKUS_FASTIRON_CODEC,
     RuckusFastironCodec, VYOS_CODEC, VyosCodec, expand_procurve_port_list,
 };
+pub use preprocess::{detect_platform_override, preprocess_config_text};
 pub use sros_and_legacy_codecs::{
     parse_fastpath_config, parse_mrv_config, parse_nokia_sros_config,
 };
