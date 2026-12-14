@@ -12,10 +12,10 @@ This document records the empirical latency, throughput, CPU instruction retirem
 | :--- | :--- | :--- | :--- | :--- |
 | **45-Scenario Common Suite (Wall Time, p50)** | $\ge 10\times$ faster | **`83.51 ms`** Rust / **`71.36 ms`** PyO3 | `32,616 - 38,721 ms` | **`311x - 543x` faster** |
 | **45-Scenario Common Suite (Memory)** | $\le \frac{1}{4}$ (`25.0%`) | **`20.84 MiB`** XNU peak / **`25.17 MiB`** RSS | `850 - 4,849 MiB` RSS | **`33.8x - 192.6x` smaller** |
-| **500-Device 19-Stage Suite (Warm p50)** | Apples-to-apples scale | **`0.615 s`** Rust (`19/19` pass) / **`1.109 s`** PyO3 | `37.49 s` (`73.20 s` all 19) | **`61.0x - 119.1x` faster** |
-| **500-Device Unconstrained `* -> *` Reachability** | All-destinations symbolic | **`22.6 ms`** Rust / **`34.6 ms`** PyO3 | `850.0 ms` | **`24.6x - 37.6x` faster** |
-| **500-Device Peak Memory (Max RSS)** | Apples-to-apples scale | **`549.5 MiB`** (`6` iters) | `11.38 GiB` (`16.80 GiB` XNU peak) | **`21.2x - 31.0x` smaller** |
-| **Heavy Enterprise Policy (`32k` ACL Lines)** | Warm p50 total / `filterLineReachability` | **`18.7 ms`** total / **`8.8 ms`** (`3.64M lines/s`) | `4,583.6 ms` total / `274.0 ms` | **`245.1x` total / `31.1x` FLR** |
+| **500-Device 19-Stage Suite (Warm p50)** | Apples-to-apples scale | **`0.575 s`** Rust (`19/19` pass) / **`1.056 s`** PyO3 | `37.49 s` (`73.20 s` all 19) | **`65.2x - 127.4x` faster** |
+| **500-Device Unconstrained `* -> *` Reachability** | All-destinations symbolic | **`24.8 ms`** Rust / **`34.7 ms`** PyO3 | `850.0 ms` | **`24.5x - 34.3x` faster** |
+| **500-Device Peak Memory (Max RSS)** | Apples-to-apples scale | **`290.0 MiB`** (`6` iters) | `11.38 GiB` (`16.80 GiB` XNU peak) | **`40.2x - 60.7x` smaller** |
+| **Heavy Enterprise Policy (`32k` ACL Lines)** | Warm p50 total / `filterLineReachability` | **`18.3 ms`** total / **`8.3 ms`** (`3.86M lines/s`) | `4,583.6 ms` total / `274.0 ms` | **`250.5x` total / `33.0x` FLR** |
 | **100% Safe Rust Core Analysis** | `#![forbid(unsafe_code)]` | Enforced across `ir`, `codecs`, `topology`, `dataplane`, `questions` | JVM (managed heap + JNI Z3) | PASS |
 
 ---
@@ -64,32 +64,32 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 
 | Scale (Devices / Routes) | Engine | Cold Wall (all 19 stages) | Warm p50 Wall | Pure Convergence (`dataplane`) | `* -> *` (`reachability_any_dst`) | `differentialReachability` (Fork) | Instructions Retired | Max RSS / XNU Peak |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **50 dev / 6.3k routes** | **`hier_config` Rust** | **`0.0213 s`** | - | **`7.6 ms`** | **`0.8 ms`** | **`1.3 ms`** *(CoW)* | **`0.42B`** | **`28.2 MiB / 22.8 MiB`** |
+| **50 dev / 6.3k routes** | **`hier_config` Rust** | **`0.0233 s`** | - | **`8.3 ms`** | **`0.8 ms`** | **`1.7 ms`** *(CoW)* | **`0.42B`** | **`27.4 MiB / 22.1 MiB`** |
 | **50 dev / 6.4k routes** | **Batfish JVM** *(3 iters)* | `7.99 s` | `3.92 s` | `268.9 ms` *(warm)* | `210.0 ms` | `579.1 ms` *(fork, warm)* | `298.1B` *(3 iters)* | `5.14 / 5.12 GiB` |
-| **200 dev / 92.2k routes** | **`hier_config` Rust** | **`0.1307 s`** | - | **`66.3 ms`** | **`5.1 ms`** | **`2.4 ms`** *(CoW)* | **`2.70B`** | **`98.7 MiB / 93.3 MiB`** |
+| **200 dev / 92.2k routes** | **`hier_config` Rust** | **`0.1226 s`** | - | **`65.2 ms`** | **`4.6 ms`** | **`2.9 ms`** *(CoW)* | **`2.58B`** | **`68.7 MiB / 63.3 MiB`** |
 | **200 dev / 92.7k routes** | **Batfish JVM** *(2 iters)* | `17.49 s` | `14.21 s` | `839.7 ms` *(warm)* | `420.0 ms` | `2.38 s` *(fork, warm)* | `967.2B` *(2 iters)* | `10.05 / 13.56 GiB` |
-| **500 dev / 566.5k routes** | **`hier_config` Rust** *(6 iters)* | **`0.7042 s`** | **`0.6145 s`** | **`356.9 ms`** *(warm)* | **`22.6 ms`** | **`4.6 ms`** *(CoW, warm)* | **`83.9B`** *(6 iters)* | **`549.5 / 554.3 MiB`** |
-| **500 dev / 566.5k routes** | **`hier_config` PyO3** *(6 iters)* | **`1.2305 s`** | **`1.1088 s`** | **`339.6 ms`** *(warm)* | **`34.6 ms`** | **`348.3 ms`** *(CoW, warm)* | - | **`801.6 MiB`** |
+| **500 dev / 566.5k routes** | **`hier_config` Rust** *(6 iters)* | **`0.5874 s`** | **`0.5746 s`** | **`352.2 ms`** *(warm)* | **`24.8 ms`** | **`4.8 ms`** *(CoW, warm)* | **`79.0B`** *(6 iters)* | **`290.0 / 283.5 MiB`** |
+| **500 dev / 566.5k routes** | **`hier_config` PyO3** *(6 iters)* | **`1.1160 s`** | **`1.0564 s`** | **`333.6 ms`** *(warm)* | **`34.7 ms`** | **`344.9 ms`** *(CoW, warm)* | - | **`476.9 MiB`** |
 | **500 dev / 567.6k routes** | **Batfish JVM** *(2 iters)* | `63.38 s` | `73.20 s` | `4.14 - 5.21 s` | `850.0 ms` | `9.61 - 11.72 s` *(fork)* | `2,917.7B` *(2 iters)* | `11.38 / 16.80 GiB` |
 | **500 dev (Native Single-JVM)** | **Batfish `-snapshotdir`** *(6 core q, 0 Python/pandas)* | `14.32 s` *(zip = `0.58 s`)* | - | - | - | - | `450.5B` | `9.98 / 13.45 GiB` |
-| **1,000 dev / 2.25M routes** | **`hier_config` Rust** | **`2.3997 s`** | - | **`1.445 s`** | **`88.1 ms`** | **`8.7 ms`** *(CoW)* | **`55.55B`** | **`1.62 GiB / 1.61 GiB`** |
-| **2,500 dev / 14.06M routes** | **`hier_config` Rust** | **`15.9137 s`** | - | **`9.511 s`** | **`605.0 ms`** | **`33.0 ms`** *(CoW)* | **`353.73B`** | **`8.18 GiB / 9.71 GiB`** |
+| **1,000 dev / 2.25M routes** | **`hier_config` Rust** | **`2.1618 s`** | - | **`1.374 s`** | **`87.5 ms`** | **`8.5 ms`** *(CoW)* | **`51.66B`** | **`803.0 MiB / 778.0 MiB`** |
+| **2,500 dev / 14.06M routes** | **`hier_config` Rust** | **`14.8017 s`** | - | **`10.421 s`** | **`517.0 ms`** | **`30.7 ms`** *(CoW)* | **`328.77B`** | **`4.21 GiB / 4.43 GiB`** |
 
 ### 4.2 Heavy Enterprise Policy Workload (20 Devices, 32,000 ACL Lines, Nested Object-Groups, 17-Clause BGP Route-Maps, 6 Iterations)
 
 | Metric (6 iters: 1 cold + 5 warm p50) | `hier_config` v4 (Rust) | `hier_config` v4 (`PyO3`) | Batfish `v2026.08.27` (JVM) | Warm Ratio (Rust vs. Batfish) |
 | :--- | ---: | ---: | ---: | :--- |
-| **Cold Total** | **`0.0201 s`** | **`0.0508 s`** | `8.4068 s` | **`418.2x` faster** |
-| **Warm p50 Total** | **`0.0187 s`** | **`0.0481 s`** | `4.5836 s` | **`245.1x` faster** |
-| `load` / `init_snapshot` *(warm)* | **`0.0057 s`** | **`0.0363 s`** *(serial Py)* | `3.1776 s` | **`557.5x` faster** |
-| `dataplane_converge` *(warm)* | **`0.0020 s`** | **`0.0018 s`** | `0.1152 s` | **`57.6x` faster** |
-| `filterLineReachability` *(32k ACL lines, warm)* | **`0.0088 s`** | **`0.0078 s`** | `0.2740 s` | **`31.1x` faster** |
-| `testFilters` *(32k ACL lines, warm)* | **`0.0008 s`** | **`0.0008 s`** | `0.0980 s` | **`122.5x` faster** |
-| `reachability` *(warm)* | **`0.0004 s`** | **`0.0005 s`** | `0.1840 s` | **`460.0x` faster** |
+| **Cold Total** | **`0.0228 s`** | **`0.0540 s`** | `8.4068 s` | **`368.7x` faster** |
+| **Warm p50 Total** | **`0.0183 s`** | **`0.0494 s`** | `4.5836 s` | **`250.5x` faster** |
+| `load` / `init_snapshot` *(warm)* | **`0.0056 s`** | **`0.0361 s`** *(serial Py)* | `3.1776 s` | **`567.4x` faster** |
+| `dataplane_converge` *(warm)* | **`0.0021 s`** | **`0.0018 s`** | `0.1152 s` | **`54.9x` faster** |
+| `filterLineReachability` *(32k ACL lines, warm)* | **`0.0083 s`** | **`0.0085 s`** | `0.2740 s` | **`33.0x` faster** |
+| `testFilters` *(32k ACL lines, warm)* | **`0.0008 s`** | **`0.0007 s`** | `0.0980 s` | **`122.5x` faster** |
+| `reachability` *(warm)* | **`0.0003 s`** | **`0.0005 s`** | `0.1840 s` | **`613.3x` faster** |
 | `searchRoutePolicies` *(Minesweeper, warm)* | **`0.0000 s`** | **`0.0000 s`** | `0.1124 s` | **`>1,000x` faster** |
 | `compareRoutePolicies` *(Minesweeper, warm)* | **`0.0000 s`** | **`0.0000 s`** | `0.1206 s` | **`>1,000x` faster** |
 | `multipathConsistency` *(warm)* | **`0.0001 s`** | **`0.0003 s`** | `0.2678 s` | **`2,678x` faster** |
-| **Max RSS / XNU Peak (6 iters)** | **`73.6 / 68.9 MiB`** | **`77.6 MiB`** | `1,779.6 / 1,756.5 MiB` *(+`90 MiB` client)* | **`24.2x` less RSS** |
+| **Max RSS / XNU Peak (6 iters)** | **`63.8 / 59.1 MiB`** | **`80.6 MiB`** | `1,779.6 / 1,756.5 MiB` *(+`90 MiB` client)* | **`27.9x` less RSS** |
 
 ---
 
@@ -99,17 +99,17 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 
 | Scale Point | Installed RIB Routes | `hier_config` Max RSS | `hier_config` Bytes / Route (All-In RSS) | `hier_config` Steady-State Route RAM (`B/route`) | Batfish JVM Max RSS | Batfish Bytes / Route (All-In RSS) | `hier_config` Convergence Throughput | Batfish Convergence Throughput |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **50 devices** | `6,250` | `28.23 MiB` | **`4,737 B`** *(base-dominated)* | `0.2 MiB` (`26.4 B`) | `5,263 MiB` | `883,053 B` | **`0.82M routes/s`** (`7.6 ms`) | `23.8k routes/s` (`268.9 ms`) |
-| **200 devices** | `92,224` | `98.72 MiB` | **`1,122 B`** | `1.4 MiB` (`15.9 B`) | `10,291 MiB` | `116,445 B` | **`1.39M routes/s`** (`66.3 ms`) | `110.4k routes/s` (`839.7 ms`) |
-| **500 devices** | `566,548` | `549.48 MiB` *(6 iters)* | `1,017 B` | `7.2 MiB` (`13.4 B`) | `11,653 MiB` | `21,532 B` | **`1.59M routes/s`** (`356.9 ms`) | `137.1k routes/s` (`4.14 s`) |
-| **1,000 devices** | `2,253,096` | `1,659.20 MiB` | **`772 B`** | `27.2 MiB` (`12.7 B`) | OOM (`>16 GiB`) | - | **`1.56M routes/s`** (`1.445 s`) | - |
-| **2,500 devices** | `14,063,340` | `8,376.33 MiB` | **`625 B`** | `166.0 MiB` (`12.4 B`) | OOM (`>16 GiB`) | - | **`1.48M routes/s`** (`9.511 s`) | - |
+| **50 devices** | `6,250` | `27.42 MiB` | **`4,601 B`** *(base-dominated)* | `0.2 MiB` (`26.4 B`) | `5,263 MiB` | `883,053 B` | **`0.75M routes/s`** (`8.3 ms`) | `23.8k routes/s` (`268.9 ms`) |
+| **200 devices** | `92,224` | `68.70 MiB` | **`781 B`** | `1.4 MiB` (`15.9 B`) | `10,291 MiB` | `116,445 B` | **`1.41M routes/s`** (`65.2 ms`) | `110.4k routes/s` (`839.7 ms`) |
+| **500 devices** | `566,548` | `290.03 MiB` *(6 iters)* | `537 B` | `7.2 MiB` (`13.4 B`) | `11,653 MiB` | `21,532 B` | **`1.61M routes/s`** (`352.2 ms`) | `137.1k routes/s` (`4.14 s`) |
+| **1,000 devices** | `2,253,096` | `802.97 MiB` | **`374 B`** | `27.2 MiB` (`12.7 B`) | OOM (`>16 GiB`) | - | **`1.64M routes/s`** (`1.374 s`) | - |
+| **2,500 devices** | `14,063,340` | `4,307.30 MiB` | **`321 B`** | `166.0 MiB` (`12.4 B`) | OOM (`>16 GiB`) | - | **`1.35M routes/s`** (`10.421 s`) | - |
 
 ### 5.2 Per-ACL-Line Memory & Verification Throughput
 
 | ACL Workload | Total ACL Lines | Unique ACL Templates | `hier_config` Max RSS | `hier_config` All-In Bytes / Line | Batfish JVM Max RSS | Batfish All-In Bytes / Line | `hier_config` `filterLineReachability` | Batfish `filterLineReachability` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Heavy Enterprise Policy (20 dev)** | `32,000` (+ nested object-groups) | `2` (`1,600` lines/ACL) | **`73.64 MiB`** *(6 iters)* | **`2,413 B`** *(incl. AST/IR + 6 iters)* | `1,779.6 MiB` | `58,314 B` | **`8.8 ms` (`3.64M lines/s`)** | `274.0 ms` (`116.8k lines/s`, **31.1x slower**) |
+| **Heavy Enterprise Policy (20 dev)** | `32,000` (+ nested object-groups) | `2` (`1,600` lines/ACL) | **`63.75 MiB`** *(6 iters)* | **`2,089 B`** *(incl. AST/IR + 6 iters)* | `1,779.6 MiB` | `58,314 B` | **`8.3 ms` (`3.86M lines/s`)** | `274.0 ms` (`116.8k lines/s`, **33.0x slower**) |
 | **1,000-Device Heavy Fabric** | `49,000` (`50k` routes) | `980` leaf ACLs | **`219.66 MiB`** *(PyO3)* | **`4,700 B`** *(incl. 50k routes + Py)* | `1,337.8 MiB` | `28,630 B` | **`< 15 ms`** | `> 400 ms` |
 
 ### 5.3 Extreme-Scale BMP Route & Fleet ACL Benchmarks (`hier_config` v4)
@@ -118,8 +118,8 @@ Measured via `./target/release/examples/bench_diverse_scale --bmp-scale` and `--
 
 | Scale Workload | Volume | Wall Time | Peak Max RSS / XNU Footprint | Core Memory Density | Instructions Retired |
 | :--- | :--- | ---: | ---: | :--- | ---: |
-| **Streaming BMP `Adj-RIB-In` + Hot `Loc-RIB`** (`50` peers x `200k` prefixes) | **`10,000,000` BMP routes** | **`1.375 s`** (`7.27M routes/s`) | **`39.97 / 37.94 MiB`** | **`4.19 B/route` RSS** (`6.0 MB` hot `Loc-RIB` + `10.0 MB` arena + `12.0 B/route` cold SoA) | `11.64B` |
-| **Fleet-Wide Content-Addressed ACLs** (`50,000` bindings x `5,000` lines, `100` templates) | **`250,000,000` deployed lines** | `14.57 s` | **`108.03 / 106.80 MiB`** | **`15.27 MiB` interned** (`0.064 B/deployed line`, `unique_acls = 100`) | `95.17B` |
+| **Streaming BMP `Adj-RIB-In` + Hot `Loc-RIB`** (`50` peers x `200k` prefixes) | **`10,000,000` BMP routes** | **`1.593 s`** (`6.28M routes/s`) | **`39.95 / 37.97 MiB`** | **`4.19 B/route` RSS** (`6.0 MB` hot `Loc-RIB` + `10.0 MB` arena + `12.0 B/route` cold SoA) | `11.66B` |
+| **Fleet-Wide Content-Addressed ACLs** (`50,000` bindings x `5,000` lines, `100` templates) | **`250,000,000` deployed lines** | `14.10 s` | **`108.00 / 106.81 MiB`** | **`15.27 MiB` interned** (`0.064 B/deployed line`, `unique_acls = 100`) | `95.31B` |
 | **Non-Expanding 3D Object-Group FDD Compile** (`1,000 x 1,000 x 100`) | **`100,000,000` virtual combos** | **`0.0001 s`** (`0.1 ms`) | *(included above)* | **Linear $O(\|S\|+\|D\|+\|P\|)$** - zero Cartesian expansion | - |
 
 ### 5.4 Core In-Memory Data Structure Sizes (`hier_config` v4)
