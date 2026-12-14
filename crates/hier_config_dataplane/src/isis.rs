@@ -18,6 +18,7 @@ use hier_config_ir::{
     IsisProcess, NeutralConfig, NeutralInterface, SwitchportMode,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::rib::{ISIS_ADMIN_DISTANCE, RibNextHop, RibRoute, RouteProtocol, VrfRib};
@@ -314,14 +315,86 @@ pub(crate) fn compute_next_isis_tables(
     prev_isis: &IsisTables,
 ) -> IsisTables {
     let mut candidates: BTreeMap<NodeVrfKey, Vec<IsisRoute>> = BTreeMap::new();
-    seed_local_isis_routes(snapshot, ribs, &mut candidates);
-    propagate_isis_across_adjacencies(adjacencies, prev_isis, &mut candidates);
+    seed_local_isis_routes(snapshot, ribs, None, &mut candidates);
+    propagate_isis_across_adjacencies(adjacencies, prev_isis, None, &mut candidates);
     rank_isis_candidates(candidates)
+}
+
+/// Incrementally advances `isis_tables` in place for dirty `(node, vrf)` pairs only,
+/// returning the set of `(node, vrf)` keys whose IS-IS table changed on this iteration.
+pub(crate) fn step_isis_tables_dirty(
+    iter: usize,
+    snapshot: &NetworkSnapshot,
+    adjacencies: &[IsisAdjacency],
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    prev_dirty_rib_vrfs: &FxHashSet<NodeVrfKey>,
+    prev_dirty_isis_vrfs: &FxHashSet<NodeVrfKey>,
+    isis_tables: &mut IsisTables,
+) -> FxHashSet<NodeVrfKey> {
+    if iter == 1 {
+        let next = compute_next_isis_tables(snapshot, adjacencies, ribs, isis_tables);
+        let mut changed = FxHashSet::default();
+        for (key, val) in &next {
+            if isis_tables.get(key) != Some(val) {
+                changed.insert(key.clone());
+            }
+        }
+        for key in isis_tables.keys() {
+            if !next.contains_key(key) {
+                changed.insert(key.clone());
+            }
+        }
+        *isis_tables = next;
+        return changed;
+    }
+
+    let mut dirty_keys: FxHashSet<NodeVrfKey> = FxHashSet::default();
+    for key in prev_dirty_rib_vrfs {
+        if let Some(dev) = snapshot.devices().get(&key.0)
+            && dev.model.isis_processes.iter().any(|p| {
+                p.vrf == key.1
+                    && p.net_address.is_some()
+                    && (p.redistribute_connected || p.redistribute_static)
+            })
+        {
+            dirty_keys.insert(key.clone());
+        }
+    }
+    if !prev_dirty_isis_vrfs.is_empty() {
+        for adj in adjacencies {
+            if prev_dirty_isis_vrfs.contains(&(adj.remote_node.clone(), adj.vrf.clone())) {
+                dirty_keys.insert((adj.node.clone(), adj.vrf.clone()));
+            }
+        }
+    }
+    if dirty_keys.is_empty() {
+        return FxHashSet::default();
+    }
+
+    let mut candidates: BTreeMap<NodeVrfKey, Vec<IsisRoute>> = BTreeMap::new();
+    seed_local_isis_routes(snapshot, ribs, Some(&dirty_keys), &mut candidates);
+    propagate_isis_across_adjacencies(adjacencies, isis_tables, Some(&dirty_keys), &mut candidates);
+    let mut ranked = rank_isis_candidates(candidates);
+
+    let mut changed = FxHashSet::default();
+    for key in dirty_keys {
+        let next_entry = ranked.remove(&key);
+        if isis_tables.get(&key) != next_entry.as_ref() {
+            changed.insert(key.clone());
+            if let Some(val) = next_entry {
+                isis_tables.insert(key, val);
+            } else {
+                isis_tables.remove(&key);
+            }
+        }
+    }
+    changed
 }
 
 fn seed_local_isis_routes(
     snapshot: &NetworkSnapshot,
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    dirty_filter: Option<&FxHashSet<NodeVrfKey>>,
     candidates: &mut BTreeMap<NodeVrfKey, Vec<IsisRoute>>,
 ) {
     for (device_name, device) in snapshot.devices() {
@@ -330,6 +403,11 @@ fn seed_local_isis_routes(
                 continue;
             }
             let key = (device_name.clone(), proc.vrf.clone());
+            if let Some(filter) = dirty_filter
+                && !filter.contains(&key)
+            {
+                continue;
+            }
             let bucket = candidates.entry(key).or_default();
 
             for iface in device.model.interfaces.values() {
@@ -438,14 +516,20 @@ fn push_local_isis_prefix(
 fn propagate_isis_across_adjacencies(
     adjacencies: &[IsisAdjacency],
     prev_isis: &IsisTables,
+    dirty_filter: Option<&FxHashSet<NodeVrfKey>>,
     candidates: &mut BTreeMap<NodeVrfKey, Vec<IsisRoute>>,
 ) {
     for adj in adjacencies {
+        let local_key = (adj.node.clone(), adj.vrf.clone());
+        if let Some(filter) = dirty_filter
+            && !filter.contains(&local_key)
+        {
+            continue;
+        }
         let remote_key = (adj.remote_node.clone(), adj.vrf.clone());
         let Some(remote_routes) = prev_isis.get(&remote_key) else {
             continue;
         };
-        let local_key = (adj.node.clone(), adj.vrf.clone());
         let local_bucket = candidates.entry(local_key).or_default();
 
         let next_hop = match adj.remote_ip {
@@ -520,10 +604,12 @@ pub(crate) fn append_isis_rib_routes(
     isis_tables: &IsisTables,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
 ) {
-    for ((node, vrf), routes) in isis_tables {
-        if node != device_name {
-            continue;
-        }
+    let lower = (device_name.to_string(), String::new());
+    for ((node, vrf), routes) in isis_tables
+        .range(lower..)
+        .take_while(|((n, _), _)| n == device_name)
+    {
+        debug_assert_eq!(node, device_name);
         let bucket = dynamic_by_vrf.entry(vrf.clone()).or_default();
         for group in routes.values() {
             for r in group {

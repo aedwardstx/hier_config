@@ -20,6 +20,7 @@ use hier_config_ir::{
     Ospfv3Process, RoutePolicyContext, evaluate_route_policy_full,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
+use rustc_hash::FxHashSet;
 
 use crate::control_plane::{
     BgpRoute, DEFAULT_BGP_LOCAL_PREFERENCE, LOCAL_BGP_WEIGHT, effective_bgp_router_id,
@@ -632,10 +633,12 @@ pub fn append_ospfv3_rib_routes(
     ospfv3_tables: &Ospfv3Tables,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
 ) {
-    for ((node, vrf), by_prefix) in ospfv3_tables {
-        if node != device_name {
-            continue;
-        }
+    let lower = (device_name.to_string(), String::new());
+    for ((node, vrf), by_prefix) in ospfv3_tables
+        .range(lower..)
+        .take_while(|((n, _), _)| n == device_name)
+    {
+        debug_assert_eq!(node, device_name);
         let target = dynamic_by_vrf.entry(vrf.clone()).or_default();
         for routes in by_prefix.values() {
             for r in routes {
@@ -650,6 +653,88 @@ pub fn append_ospfv3_rib_routes(
             }
         }
     }
+}
+
+/// Incrementally advances `ospfv3_tables` in place, skipping full Dijkstra SPF on
+/// iterations `> 1` when no redistributing `OSPFv3` VRF RIB changed, and returning
+/// the set of `(node, vrf)` keys whose `OSPFv3` table changed on this iteration.
+pub(crate) fn step_ospfv3_tables_dirty(
+    iter: usize,
+    snapshot: &NetworkSnapshot,
+    adjacencies: &[Ospfv3Adjacency],
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    prev_dirty_rib_vrfs: &FxHashSet<NodeVrfKey>,
+    ospfv3_tables: &mut Ospfv3Tables,
+) -> FxHashSet<NodeVrfKey> {
+    if iter > 1 {
+        let any_redist_dirty = prev_dirty_rib_vrfs.iter().any(|(dev_name, vrf)| {
+            snapshot.devices().get(dev_name).is_some_and(|d| {
+                d.model
+                    .ospfv3_processes
+                    .iter()
+                    .any(|p| p.vrf == *vrf && (p.redistribute_connected || p.redistribute_static))
+            })
+        });
+        if !any_redist_dirty {
+            return FxHashSet::default();
+        }
+    }
+
+    let next = compute_next_ospfv3_tables(snapshot, adjacencies, ribs);
+    let mut changed = FxHashSet::default();
+    for (key, val) in &next {
+        if ospfv3_tables.get(key) != Some(val) {
+            changed.insert(key.clone());
+        }
+    }
+    for key in ospfv3_tables.keys() {
+        if !next.contains_key(key) {
+            changed.insert(key.clone());
+        }
+    }
+    *ospfv3_tables = next;
+    changed
+}
+
+/// Incrementally advances `bgp_v6_tables` in place, skipping recomputation on
+/// iterations `> 1` when neither any `BGPv6` VRF RIB nor any `BGPv6` table changed,
+/// and returning the set of `(node, vrf)` keys whose `BGPv6` table changed.
+pub(crate) fn step_bgp_v6_tables_dirty(
+    iter: usize,
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    prev_dirty_rib_vrfs: &FxHashSet<NodeVrfKey>,
+    prev_dirty_bgp_v6_vrfs: &FxHashSet<NodeVrfKey>,
+    bgp_v6_tables: &mut BgpV6Tables,
+) -> FxHashSet<NodeVrfKey> {
+    if iter > 1 && prev_dirty_bgp_v6_vrfs.is_empty() {
+        let any_v6_rib_dirty = prev_dirty_rib_vrfs.iter().any(|(dev_name, vrf)| {
+            snapshot.devices().get(dev_name).is_some_and(|d| {
+                d.model.bgp_processes.iter().any(|p| {
+                    p.vrf == *vrf && p.ipv6_unicast.as_ref().is_some_and(|v6| !v6.is_empty())
+                })
+            })
+        });
+        if !any_v6_rib_dirty {
+            return FxHashSet::default();
+        }
+    }
+
+    let next = compute_next_bgp_v6_tables(snapshot, topology, ribs, bgp_v6_tables);
+    let mut changed = FxHashSet::default();
+    for (key, val) in &next {
+        if bgp_v6_tables.get(key) != Some(val) {
+            changed.insert(key.clone());
+        }
+    }
+    for key in bgp_v6_tables.keys() {
+        if !next.contains_key(key) {
+            changed.insert(key.clone());
+        }
+    }
+    *bgp_v6_tables = next;
+    changed
 }
 
 // ===========================================================================

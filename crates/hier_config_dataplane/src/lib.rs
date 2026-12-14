@@ -156,15 +156,33 @@ pub(crate) fn parallel_worker_count(item_count: usize) -> usize {
 }
 
 #[derive(Debug)]
+enum CompactBgpMultiTable {
+    /// Exact 1-to-1 match with `packed_bgp_loc[node][vrf]` (each prefix wrapped in a 1-element `Vec`).
+    SameAsLoc,
+    /// Distinct multipath or backup candidate list packed into `route_arena`.
+    Packed(PackedBgpTable),
+}
+
+type LazyBgpLocMap =
+    BTreeMap<String, BTreeMap<String, OnceLock<BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>>;
+type LazyBgpMultiMap =
+    BTreeMap<String, BTreeMap<String, OnceLock<BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>>>;
+
+#[derive(Debug)]
 struct DataplaneInner {
-    snapshot: NetworkSnapshot,
-    topology: SynthesizedTopology,
-    ribs: BTreeMap<String, BTreeMap<String, VrfRib>>,
-    bgp_loc_ribs: BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>,
-    bgp_multipath_ribs:
-        BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>>,
-    backup_bgp_routes:
-        BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>>,
+    snapshot: Arc<NetworkSnapshot>,
+    topology: Arc<SynthesizedTopology>,
+    route_arena: Arc<RouteArena>,
+    packed_ribs: BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    total_rib_routes: usize,
+    packed_bgp_loc: BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
+    packed_bgp_multipath: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
+    packed_backup_bgp: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
+    unpacked_ribs: OnceLock<BTreeMap<String, BTreeMap<String, VrfRib>>>,
+    unpacked_vrf_ribs: BTreeMap<String, BTreeMap<String, OnceLock<VrfRib>>>,
+    unpacked_bgp_loc: LazyBgpLocMap,
+    unpacked_bgp_multipath: LazyBgpMultiMap,
+    unpacked_backup_bgp: LazyBgpMultiMap,
     isis_adjacencies: Vec<IsisAdjacency>,
     eigrp_adjacencies: Vec<EigrpAdjacency>,
     evpn_ribs: EvpnTables,
@@ -215,6 +233,39 @@ impl Dataplane {
         )
     }
 
+    /// Builds a [`Dataplane`] reusing a pre-synthesized [`SynthesizedTopology`] so the
+    /// caller avoids redundant topology synthesis.
+    pub fn from_snapshot_with_topology(
+        snapshot: &NetworkSnapshot,
+        topology: Arc<SynthesizedTopology>,
+        lazy_fibs: bool,
+    ) -> Self {
+        Self::from_snapshot_arc_with_options(
+            Arc::new(snapshot.clone()),
+            topology,
+            MAX_CONTROL_PLANE_ITERATIONS,
+            &TrackEvaluator::new(),
+            lazy_fibs,
+        )
+    }
+
+    /// Builds a [`Dataplane`] from shared `Arc` handles to both [`NetworkSnapshot`] and
+    /// [`SynthesizedTopology`], avoiding both snapshot deep-cloning and topology
+    /// re-synthesis.
+    pub fn from_snapshot_arc_with_topology(
+        snapshot: Arc<NetworkSnapshot>,
+        topology: Arc<SynthesizedTopology>,
+        lazy_fibs: bool,
+    ) -> Self {
+        Self::from_snapshot_arc_with_options(
+            snapshot,
+            topology,
+            MAX_CONTROL_PLANE_ITERATIONS,
+            &TrackEvaluator::new(),
+            lazy_fibs,
+        )
+    }
+
     /// Synthesizes topology, converged per-VRF RIBs, and LPM FIBs using an explicit
     /// [`TrackEvaluator`] for IP SLA / tracker overrides.
     pub fn from_snapshot_with_tracks(snapshot: &NetworkSnapshot, tracks: &TrackEvaluator) -> Self {
@@ -236,9 +287,25 @@ impl Dataplane {
         tracks: &TrackEvaluator,
         lazy_fibs: bool,
     ) -> Self {
-        let topology = snapshot.synthesize();
+        let topology = Arc::new(snapshot.synthesize());
+        Self::from_snapshot_arc_with_options(
+            Arc::new(snapshot.clone()),
+            topology,
+            max_iterations,
+            tracks,
+            lazy_fibs,
+        )
+    }
+
+    fn from_snapshot_arc_with_options(
+        snapshot: Arc<NetworkSnapshot>,
+        topology: Arc<SynthesizedTopology>,
+        max_iterations: usize,
+        tracks: &TrackEvaluator,
+        lazy_fibs: bool,
+    ) -> Self {
         let cp = control_plane::converge_control_plane_with_tracks(
-            snapshot,
+            &snapshot,
             &topology,
             max_iterations,
             tracks,
@@ -255,18 +322,32 @@ impl Dataplane {
             }
             (OnceLock::new(), slots)
         } else {
-            let compiled = compile_all_fibs_for_snapshot(snapshot, &cp.ribs);
+            let compiled = compile_all_fibs_for_snapshot(&snapshot, &cp.ribs);
             (OnceLock::from(compiled), BTreeMap::new())
         };
 
+        let packed = pack_control_plane_tables(
+            cp.ribs,
+            &cp.bgp_loc_ribs,
+            cp.bgp_multipath_ribs,
+            cp.backup_bgp_routes,
+        );
+
         Self {
             inner: Arc::new(DataplaneInner {
-                snapshot: snapshot.clone(),
+                snapshot,
                 topology,
-                ribs: cp.ribs,
-                bgp_loc_ribs: cp.bgp_loc_ribs,
-                bgp_multipath_ribs: cp.bgp_multipath_ribs,
-                backup_bgp_routes: cp.backup_bgp_routes,
+                route_arena: packed.route_arena,
+                packed_ribs: packed.packed_ribs,
+                total_rib_routes: packed.total_rib_routes,
+                packed_bgp_loc: packed.packed_bgp_loc,
+                packed_bgp_multipath: packed.packed_bgp_multipath,
+                packed_backup_bgp: packed.packed_backup_bgp,
+                unpacked_ribs: OnceLock::new(),
+                unpacked_vrf_ribs: packed.unpacked_vrf_ribs,
+                unpacked_bgp_loc: packed.unpacked_bgp_loc,
+                unpacked_bgp_multipath: packed.unpacked_bgp_multipath,
+                unpacked_backup_bgp: packed.unpacked_backup_bgp,
                 isis_adjacencies: cp.isis_adjacencies,
                 eigrp_adjacencies: cp.eigrp_adjacencies,
                 evpn_ribs: cp.evpn_ribs,
@@ -280,9 +361,19 @@ impl Dataplane {
     }
 
     fn compile_single_vrf_fib(&self, node: &str, vrf: &str) -> VrfFib {
-        let Some(rib) = self.inner.ribs.get(node).and_then(|m| m.get(vrf)) else {
+        if let Some(all) = self.inner.unpacked_ribs.get()
+            && let Some(rib) = all.get(node).and_then(|m| m.get(vrf))
+        {
+            return self.compile_vrf_fib_from_rib(node, vrf, rib);
+        }
+        let Some(packed) = self.inner.packed_ribs.get(node).and_then(|m| m.get(vrf)) else {
             return VrfFib::new(vrf);
         };
+        let rib = packed.to_vrf_rib(&self.inner.route_arena);
+        self.compile_vrf_fib_from_rib(node, vrf, &rib)
+    }
+
+    fn compile_vrf_fib_from_rib(&self, node: &str, vrf: &str, rib: &VrfRib) -> VrfFib {
         if let Some(device) = self.inner.snapshot.devices().get(node) {
             let local_by_vrf = fib::collect_device_local_ips(&device.model);
             let empty = std::collections::BTreeSet::new();
@@ -294,6 +385,30 @@ impl Dataplane {
             return VrfFib::from_rib(rib, &local_ips);
         }
         VrfFib::from_rib(rib, &std::collections::BTreeSet::new())
+    }
+
+    /// Returns the shared [`RouteArena`] backing all packed RIB and BGP tables.
+    #[must_use]
+    pub fn route_arena(&self) -> &Arc<RouteArena> {
+        &self.inner.route_arena
+    }
+
+    /// Returns the compact [`PackedVrfRib`] for `(node, vrf)`, if present.
+    #[must_use]
+    pub fn packed_vrf_rib(&self, node: &str, vrf: &str) -> Option<&PackedVrfRib> {
+        self.inner
+            .packed_ribs
+            .get(node)
+            .and_then(|vrfs| vrfs.get(vrf))
+    }
+
+    /// Returns the compact [`PackedBgpTable`] Loc-RIB for `(node, vrf)`, if present.
+    #[must_use]
+    pub fn packed_bgp_routes(&self, node: &str, vrf: &str) -> Option<&PackedBgpTable> {
+        self.inner
+            .packed_bgp_loc
+            .get(node)
+            .and_then(|vrfs| vrfs.get(vrf))
     }
 
     /// Returns the control-plane convergence report for this dataplane.
@@ -312,10 +427,14 @@ impl Dataplane {
         node: &str,
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, BgpRoute>> {
-        self.inner
-            .bgp_loc_ribs
-            .get(node)
-            .and_then(|vrfs| vrfs.get(vrf))
+        let slot = self.inner.unpacked_bgp_loc.get(node)?.get(vrf)?;
+        Some(slot.get_or_init(|| {
+            self.inner
+                .packed_bgp_loc
+                .get(node)
+                .and_then(|m| m.get(vrf))
+                .map_or_else(BTreeMap::new, |p| p.to_bgp_loc_rib(&self.inner.route_arena))
+        }))
     }
 
     /// Returns the winning BGP multipath/ECMP routes for `(node, vrf)`, if present.
@@ -324,10 +443,19 @@ impl Dataplane {
         node: &str,
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>> {
-        self.inner
-            .bgp_multipath_ribs
-            .get(node)
-            .and_then(|vrfs| vrfs.get(vrf))
+        let slot = self.inner.unpacked_bgp_multipath.get(node)?.get(vrf)?;
+        Some(slot.get_or_init(|| {
+            let entry = self
+                .inner
+                .packed_bgp_multipath
+                .get(node)
+                .and_then(|m| m.get(vrf));
+            unpack_compact_bgp_multi(
+                entry,
+                self.inner.packed_bgp_loc.get(node).and_then(|m| m.get(vrf)),
+                &self.inner.route_arena,
+            )
+        }))
     }
 
     /// Returns all ranked BGP candidate routes (best + backups) for `(node, vrf)`, if present.
@@ -336,10 +464,19 @@ impl Dataplane {
         node: &str,
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>> {
-        self.inner
-            .backup_bgp_routes
-            .get(node)
-            .and_then(|vrfs| vrfs.get(vrf))
+        let slot = self.inner.unpacked_backup_bgp.get(node)?.get(vrf)?;
+        Some(slot.get_or_init(|| {
+            let entry = self
+                .inner
+                .packed_backup_bgp
+                .get(node)
+                .and_then(|m| m.get(vrf));
+            unpack_compact_bgp_multi(
+                entry,
+                self.inner.packed_bgp_loc.get(node).and_then(|m| m.get(vrf)),
+                &self.inner.route_arena,
+            )
+        }))
     }
 
     /// Returns all established directed IS-IS L1/L2 adjacencies in this dataplane.
@@ -382,26 +519,49 @@ impl Dataplane {
         &self.inner.topology
     }
 
-    /// Returns all per-node, per-VRF RIBs.
+    /// Returns all per-node, per-VRF RIBs (materializing from packed tables on demand).
     pub fn ribs(&self) -> &BTreeMap<String, BTreeMap<String, VrfRib>> {
-        &self.inner.ribs
+        self.inner
+            .unpacked_ribs
+            .get_or_init(|| unpack_all_ribs(&self.inner.packed_ribs, &self.inner.route_arena))
     }
 
     /// Returns all per-node, per-VRF FIBs (compiling and deduplicating lazily if needed).
     pub fn fibs(&self) -> &BTreeMap<String, BTreeMap<String, VrfFib>> {
-        self.inner
-            .fibs
-            .get_or_init(|| compile_all_fibs_for_snapshot(&self.inner.snapshot, &self.inner.ribs))
+        self.inner.fibs.get_or_init(|| {
+            if let Some(all_ribs) = self.inner.unpacked_ribs.get() {
+                compile_all_fibs_for_snapshot(&self.inner.snapshot, all_ribs)
+            } else {
+                compile_all_fibs_from_packed(
+                    &self.inner.snapshot,
+                    &self.inner.packed_ribs,
+                    &self.inner.route_arena,
+                )
+            }
+        })
     }
 
     /// Returns all VRF RIBs for `node`, if present.
     pub fn device_ribs(&self, node: &str) -> Option<&BTreeMap<String, VrfRib>> {
-        self.inner.ribs.get(node)
+        self.ribs().get(node)
     }
 
     /// Returns the [`VrfRib`] for `(node, vrf)`, if present.
     pub fn vrf_rib(&self, node: &str, vrf: &str) -> Option<&VrfRib> {
-        self.inner.ribs.get(node).and_then(|vrfs| vrfs.get(vrf))
+        if let Some(all) = self.inner.unpacked_ribs.get() {
+            return all.get(node).and_then(|vrfs| vrfs.get(vrf));
+        }
+        let slot = self.inner.unpacked_vrf_ribs.get(node)?.get(vrf)?;
+        Some(slot.get_or_init(|| {
+            self.inner
+                .packed_ribs
+                .get(node)
+                .and_then(|vrfs| vrfs.get(vrf))
+                .map_or_else(
+                    || VrfRib::new(vrf),
+                    |packed| packed.to_vrf_rib(&self.inner.route_arena),
+                )
+        }))
     }
 
     /// Returns all VRF FIBs for `node`, if present.
@@ -456,35 +616,45 @@ impl Dataplane {
     }
 
     /// Computes a [`DataplaneMemoryStats`] summary across all converged RIBs, BGP tables,
-    /// and compiled shared FIB tries.
+    /// and compiled shared FIB tries directly from the compact packed tables without
+    /// duplicating allocations.
     #[must_use]
     pub fn memory_stats(&self) -> DataplaneMemoryStats {
-        let mut arena = RouteArena::new();
-        let mut total_rib_routes = 0usize;
         let mut packed_route_bytes = 0usize;
 
-        for vrfs in self.inner.ribs.values() {
-            for rib in vrfs.values() {
-                total_rib_routes += rib.all_routes().len();
-                let packed = rib.to_packed(&mut arena);
+        for vrfs in self.inner.packed_ribs.values() {
+            for packed in vrfs.values() {
                 packed_route_bytes += packed.packed_bytes();
             }
         }
-        for vrfs in self.inner.bgp_loc_ribs.values() {
-            for loc_rib in vrfs.values() {
-                let packed = PackedBgpTable::from_bgp_loc_rib(loc_rib, &mut arena);
+        for vrfs in self.inner.packed_bgp_loc.values() {
+            for packed in vrfs.values() {
                 packed_route_bytes += packed.packed_bytes();
+            }
+        }
+        for vrfs in self.inner.packed_bgp_multipath.values() {
+            for entry in vrfs.values() {
+                if let CompactBgpMultiTable::Packed(packed) = entry {
+                    packed_route_bytes += packed.packed_bytes();
+                }
+            }
+        }
+        for vrfs in self.inner.packed_backup_bgp.values() {
+            for entry in vrfs.values() {
+                if let CompactBgpMultiTable::Packed(packed) = entry {
+                    packed_route_bytes += packed.packed_bytes();
+                }
             }
         }
 
         DataplaneMemoryStats {
-            unique_prefixes: arena.prefixes.len(),
-            unique_path_attrs: arena.path_attrs.len(),
-            unique_next_hop_groups: arena.next_hop_groups.len(),
-            total_rib_routes,
+            unique_prefixes: self.inner.route_arena.prefixes.len(),
+            unique_path_attrs: self.inner.route_arena.path_attrs.len(),
+            unique_next_hop_groups: self.inner.route_arena.next_hop_groups.len(),
+            total_rib_routes: self.inner.total_rib_routes,
             total_bmp_routes: 0,
             packed_route_bytes,
-            arena_bytes: arena.arena_bytes(),
+            arena_bytes: self.inner.route_arena.arena_bytes(),
             compiled_vrf_fibs: self.compiled_fib_count(),
             unique_shared_fibs: self.unique_shared_fib_count(),
             cold_bmp_bytes: 0,
@@ -495,6 +665,291 @@ impl Dataplane {
     pub fn traceroute(&self, start: &StartLocation, flow: Flow) -> Vec<Trace> {
         TracerouteEngine::new(self).trace(start, flow)
     }
+}
+
+struct PackedControlPlaneTables {
+    route_arena: Arc<RouteArena>,
+    packed_ribs: BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    total_rib_routes: usize,
+    packed_bgp_loc: BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
+    packed_bgp_multipath: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
+    packed_backup_bgp: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
+    unpacked_vrf_ribs: BTreeMap<String, BTreeMap<String, OnceLock<VrfRib>>>,
+    unpacked_bgp_loc: LazyBgpLocMap,
+    unpacked_bgp_multipath: LazyBgpMultiMap,
+    unpacked_backup_bgp: LazyBgpMultiMap,
+}
+
+fn multi_matches_loc(
+    multi: &BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>,
+    loc: Option<&BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>,
+) -> bool {
+    let Some(loc) = loc else {
+        return false;
+    };
+    if multi.len() != loc.len() {
+        return false;
+    }
+    multi
+        .iter()
+        .zip(loc.iter())
+        .all(|((mp, mroutes), (lp, lroute))| {
+            mp == lp && mroutes.len() == 1 && &mroutes[0] == lroute
+        })
+}
+
+fn pack_bgp_multi_tables(
+    source: BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>>,
+    loc_ribs: &BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>,
+    arena: &mut RouteArena,
+) -> (
+    BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
+    LazyBgpMultiMap,
+) {
+    let mut packed_out: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>> = BTreeMap::new();
+    let mut slots_out: LazyBgpMultiMap = BTreeMap::new();
+    for (node, vrfs) in source {
+        let mut node_packed = BTreeMap::new();
+        let mut node_slots = BTreeMap::new();
+        for (vrf, routes) in vrfs {
+            if routes.is_empty() {
+                continue;
+            }
+            let loc = loc_ribs.get(&node).and_then(|m| m.get(&vrf));
+            let compact = if multi_matches_loc(&routes, loc) {
+                CompactBgpMultiTable::SameAsLoc
+            } else {
+                CompactBgpMultiTable::Packed(PackedBgpTable::from_bgp_multi_rib(&routes, arena))
+            };
+            node_packed.insert(vrf.clone(), compact);
+            node_slots.insert(vrf, OnceLock::new());
+        }
+        if !node_packed.is_empty() {
+            packed_out.insert(node.clone(), node_packed);
+            slots_out.insert(node, node_slots);
+        }
+    }
+    (packed_out, slots_out)
+}
+
+fn pack_control_plane_tables(
+    ribs: BTreeMap<String, BTreeMap<String, VrfRib>>,
+    bgp_loc_ribs: &BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>,
+    bgp_multipath_ribs: BTreeMap<
+        String,
+        BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>,
+    >,
+    backup_bgp_routes: BTreeMap<
+        String,
+        BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>,
+    >,
+) -> PackedControlPlaneTables {
+    let mut arena = RouteArena::new();
+    let mut total_rib_routes = 0usize;
+    let mut packed_ribs: BTreeMap<String, BTreeMap<String, PackedVrfRib>> = BTreeMap::new();
+    let mut unpacked_vrf_ribs: BTreeMap<String, BTreeMap<String, OnceLock<VrfRib>>> =
+        BTreeMap::new();
+
+    for (node, vrfs) in ribs {
+        let mut node_packed = BTreeMap::new();
+        let mut node_slots = BTreeMap::new();
+        for (vrf, rib) in vrfs {
+            total_rib_routes += rib.all_routes().len();
+            let packed = rib.to_packed(&mut arena);
+            node_packed.insert(vrf.clone(), packed);
+            node_slots.insert(vrf, OnceLock::new());
+        }
+        packed_ribs.insert(node.clone(), node_packed);
+        unpacked_vrf_ribs.insert(node, node_slots);
+    }
+
+    let mut packed_bgp_loc: BTreeMap<String, BTreeMap<String, PackedBgpTable>> = BTreeMap::new();
+    let mut unpacked_bgp_loc: LazyBgpLocMap = BTreeMap::new();
+    for (node, vrfs) in bgp_loc_ribs {
+        let mut node_packed = BTreeMap::new();
+        let mut node_slots = BTreeMap::new();
+        for (vrf, loc_rib) in vrfs {
+            if loc_rib.is_empty() {
+                continue;
+            }
+            node_packed.insert(
+                vrf.clone(),
+                PackedBgpTable::from_bgp_loc_rib(loc_rib, &mut arena),
+            );
+            node_slots.insert(vrf.clone(), OnceLock::new());
+        }
+        if !node_packed.is_empty() {
+            packed_bgp_loc.insert(node.clone(), node_packed);
+            unpacked_bgp_loc.insert(node.clone(), node_slots);
+        }
+    }
+
+    let (packed_bgp_multipath, unpacked_bgp_multipath) =
+        pack_bgp_multi_tables(bgp_multipath_ribs, bgp_loc_ribs, &mut arena);
+    let (packed_backup_bgp, unpacked_backup_bgp) =
+        pack_bgp_multi_tables(backup_bgp_routes, bgp_loc_ribs, &mut arena);
+
+    PackedControlPlaneTables {
+        route_arena: Arc::new(arena),
+        packed_ribs,
+        total_rib_routes,
+        packed_bgp_loc,
+        packed_bgp_multipath,
+        packed_backup_bgp,
+        unpacked_vrf_ribs,
+        unpacked_bgp_loc,
+        unpacked_bgp_multipath,
+        unpacked_backup_bgp,
+    }
+}
+
+fn unpack_compact_bgp_multi(
+    entry: Option<&CompactBgpMultiTable>,
+    loc_packed: Option<&PackedBgpTable>,
+    arena: &RouteArena,
+) -> BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>> {
+    match entry {
+        Some(CompactBgpMultiTable::SameAsLoc) => {
+            loc_packed.map_or_else(BTreeMap::new, |p| p.to_bgp_multi_rib(arena))
+        }
+        Some(CompactBgpMultiTable::Packed(packed)) => packed.to_bgp_multi_rib(arena),
+        None => BTreeMap::new(),
+    }
+}
+
+fn unpack_all_ribs(
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    arena: &RouteArena,
+) -> BTreeMap<String, BTreeMap<String, VrfRib>> {
+    let items: Vec<(&String, &BTreeMap<String, PackedVrfRib>)> = packed_ribs.iter().collect();
+    let workers = parallel_worker_count(items.len());
+    let mut out: BTreeMap<String, BTreeMap<String, VrfRib>> = BTreeMap::new();
+    if workers <= 1 {
+        for (node, vrfs) in items {
+            let mut node_map = BTreeMap::new();
+            for (vrf, packed) in vrfs {
+                node_map.insert(vrf.clone(), packed.to_vrf_rib(arena));
+            }
+            out.insert(node.clone(), node_map);
+        }
+        return out;
+    }
+    let chunk_size = items.len().div_ceil(workers);
+    let chunk_results: Vec<Vec<(String, BTreeMap<String, VrfRib>)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|&(node, vrfs)| {
+                            let mut node_map = BTreeMap::new();
+                            for (vrf, packed) in vrfs {
+                                node_map.insert(vrf.clone(), packed.to_vrf_rib(arena));
+                            }
+                            (node.clone(), node_map)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut results = Vec::with_capacity(handles.len());
+        for h in handles {
+            results.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        results
+    });
+    for chunk in chunk_results {
+        for (node, node_map) in chunk {
+            out.insert(node, node_map);
+        }
+    }
+    out
+}
+
+fn compile_all_fibs_from_packed(
+    snapshot: &NetworkSnapshot,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    arena: &RouteArena,
+) -> BTreeMap<String, BTreeMap<String, VrfFib>> {
+    let mut fibs: BTreeMap<String, BTreeMap<String, VrfFib>> = BTreeMap::new();
+    let mut cache = SharedFibCache::new();
+
+    let dev_items: Vec<(
+        &String,
+        &hier_config_ir::NeutralConfig,
+        &BTreeMap<String, PackedVrfRib>,
+    )> = snapshot
+        .devices()
+        .iter()
+        .filter_map(|(device_name, device)| {
+            packed_ribs
+                .get(device_name)
+                .map(|routing_tables| (device_name, &device.model, routing_tables))
+        })
+        .collect();
+    let workers = parallel_worker_count(dev_items.len());
+    if workers <= 1 {
+        for (device_name, model, packed_vrfs) in dev_items {
+            let unpacked: BTreeMap<String, VrfRib> = packed_vrfs
+                .iter()
+                .map(|(vrf, p)| (vrf.clone(), p.to_vrf_rib(arena)))
+                .collect();
+            let forwarding_tables = compile_device_fibs_shared(model, &unpacked, &mut cache);
+            fibs.insert(device_name.clone(), forwarding_tables);
+        }
+    } else {
+        let chunk_size = dev_items.len().div_ceil(workers);
+        let chunk_results: Vec<Vec<(String, BTreeMap<String, VrfFib>)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = dev_items
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut local_cache = SharedFibCache::new();
+                        chunk
+                            .iter()
+                            .map(|&(device_name, model, packed_vrfs)| {
+                                let unpacked: BTreeMap<String, VrfRib> = packed_vrfs
+                                    .iter()
+                                    .map(|(vrf, p)| (vrf.clone(), p.to_vrf_rib(arena)))
+                                    .collect();
+                                (
+                                    device_name.clone(),
+                                    compile_device_fibs_shared(model, &unpacked, &mut local_cache),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut results = Vec::with_capacity(handles.len());
+            for h in handles {
+                results.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            }
+            results
+        });
+        for chunk in chunk_results {
+            for (device_name, mut forwarding_tables) in chunk {
+                for fib in forwarding_tables.values_mut() {
+                    fib.dedup_relative_with(&mut cache);
+                }
+                fibs.insert(device_name, forwarding_tables);
+            }
+        }
+    }
+
+    for (host_name, host) in snapshot.hosts() {
+        if let Some(packed_vrfs) = packed_ribs.get(host_name) {
+            let unpacked: BTreeMap<String, VrfRib> = packed_vrfs
+                .iter()
+                .map(|(vrf, p)| (vrf.clone(), p.to_vrf_rib(arena)))
+                .collect();
+            let forwarding_tables = compile_host_fibs_shared(host, &unpacked, &mut cache);
+            fibs.insert(host_name.clone(), forwarding_tables);
+        }
+    }
+
+    fibs
 }
 
 fn compile_all_fibs_for_snapshot(
