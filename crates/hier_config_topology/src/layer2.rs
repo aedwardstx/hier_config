@@ -90,6 +90,11 @@ impl Layer2Topology {
 
     /// Synthesizes the Layer 2 topology for `snapshot` given an optional active
     /// [`Layer1Topology`].
+    ///
+    /// When `active_l1` is `Some(l1)` and non-empty, inter-device Layer 2 edges
+    /// are synthesized strictly along explicit Layer 1 edges (intersecting the
+    /// L1-linked switchports/LAGs' allowed and native VLANs) rather than meshing
+    /// unrelated devices that happen to share a VLAN ID across sites.
     pub fn synthesize(snapshot: &NetworkSnapshot, active_l1: Option<&Layer1Topology>) -> Self {
         let mut edges = BTreeSet::new();
         let mut logical_interfaces: BTreeMap<String, BTreeMap<String, NodeInterface>> =
@@ -246,20 +251,23 @@ fn resolve_logical_interface(
     snapshot: &NetworkSnapshot,
     physical: &NodeInterface,
 ) -> Option<NodeInterface> {
-    if let Some(iface) = snapshot.interface(physical) {
+    if let Some((iface_name, iface)) = snapshot.resolve_interface(physical) {
         if !iface.enabled {
             return None;
         }
         if let Some(bundle_name) = &iface.bundle_id {
             let bundle_ep = NodeInterface::new(physical.node.clone(), bundle_name.clone());
-            let bundle_iface = snapshot.interface(&bundle_ep)?;
-            return bundle_iface.enabled.then_some(bundle_ep);
+            let (resolved_bundle_name, bundle_iface) = snapshot.resolve_interface(&bundle_ep)?;
+            return bundle_iface.enabled.then(|| {
+                NodeInterface::new(physical.node.clone(), resolved_bundle_name.to_string())
+            });
         }
-        return Some(physical.clone());
+        return Some(NodeInterface::new(
+            physical.node.clone(),
+            iface_name.to_string(),
+        ));
     }
-    snapshot
-        .is_interface_enabled(physical)
-        .then(|| physical.clone())
+    snapshot.resolve_enabled_endpoint(physical)
 }
 
 fn port_framing(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> Option<PortFraming> {
