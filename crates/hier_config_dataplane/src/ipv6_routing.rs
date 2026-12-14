@@ -24,11 +24,120 @@ use rustc_hash::FxHashSet;
 
 use crate::control_plane::{
     BgpRoute, DEFAULT_BGP_LOCAL_PREFERENCE, LOCAL_BGP_WEIGHT, effective_bgp_router_id,
+    longest_prefix_match_packed,
 };
 use crate::rib::{
     EBGP_ADMIN_DISTANCE, IBGP_ADMIN_DISTANCE, OSPF_ADMIN_DISTANCE, RibNextHop, RibRoute,
     RouteProtocol, VrfRib,
 };
+use crate::route_arena::{PackedVrfRib, RouteArena};
+
+trait V6RibSource {
+    fn has_prefix(&self, node: &str, vrf: &str, prefix: IpPrefix) -> bool;
+    fn has_lpm(&self, node: &str, vrf: &str, ip: IpAddr) -> bool;
+    fn redistributable_v6_prefixes(
+        &self,
+        node: &str,
+        vrf: &str,
+        redist_connected: bool,
+        redist_static: bool,
+    ) -> BTreeSet<IpPrefix>;
+}
+
+impl V6RibSource for BTreeMap<String, BTreeMap<String, VrfRib>> {
+    fn has_prefix(&self, node: &str, vrf: &str, prefix: IpPrefix) -> bool {
+        self.get(node)
+            .and_then(|m| m.get(vrf))
+            .is_some_and(|r| r.routes().contains_key(&prefix))
+    }
+
+    fn has_lpm(&self, node: &str, vrf: &str, ip: IpAddr) -> bool {
+        self.get(node)
+            .and_then(|m| m.get(vrf))
+            .is_some_and(|r| r.longest_prefix_match(ip).is_some())
+    }
+
+    fn redistributable_v6_prefixes(
+        &self,
+        node: &str,
+        vrf: &str,
+        redist_connected: bool,
+        redist_static: bool,
+    ) -> BTreeSet<IpPrefix> {
+        let mut out = BTreeSet::new();
+        let Some(vrf_rib) = self.get(node).and_then(|m| m.get(vrf)) else {
+            return out;
+        };
+        for (&prefix, routes) in vrf_rib.routes() {
+            let IpPrefix::V6(v6) = prefix else {
+                continue;
+            };
+            if is_ipv6_link_local(v6.addr()) {
+                continue;
+            }
+            let should_redist = routes.iter().any(|r| {
+                (redist_connected && r.protocol == RouteProtocol::Connected)
+                    || (redist_static && r.protocol == RouteProtocol::Static)
+            });
+            if should_redist {
+                out.insert(prefix);
+            }
+        }
+        out
+    }
+}
+
+impl V6RibSource
+    for (
+        &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+        &RouteArena,
+    )
+{
+    fn has_prefix(&self, node: &str, vrf: &str, prefix: IpPrefix) -> bool {
+        let (packed_ribs, route_arena) = *self;
+        packed_ribs
+            .get(node)
+            .and_then(|m| m.get(vrf))
+            .is_some_and(|r| !r.lookup_prefix(prefix, route_arena).is_empty())
+    }
+
+    fn has_lpm(&self, node: &str, vrf: &str, ip: IpAddr) -> bool {
+        let (packed_ribs, route_arena) = *self;
+        packed_ribs
+            .get(node)
+            .and_then(|m| m.get(vrf))
+            .is_some_and(|r| longest_prefix_match_packed(r, route_arena, ip).is_some())
+    }
+
+    fn redistributable_v6_prefixes(
+        &self,
+        node: &str,
+        vrf: &str,
+        redist_connected: bool,
+        redist_static: bool,
+    ) -> BTreeSet<IpPrefix> {
+        let mut out = BTreeSet::new();
+        let (packed_ribs, route_arena) = *self;
+        let Some(packed_rib) = packed_ribs.get(node).and_then(|m| m.get(vrf)) else {
+            return out;
+        };
+        for entry in packed_rib.iter() {
+            let proto = entry.protocol();
+            let should_redist = (redist_connected && proto == RouteProtocol::Connected)
+                || (redist_static && proto == RouteProtocol::Static);
+            if !should_redist {
+                continue;
+            }
+            let Some(prefix @ IpPrefix::V6(v6)) = route_arena.prefixes.get(entry.prefix) else {
+                continue;
+            };
+            if !is_ipv6_link_local(v6.addr()) {
+                out.insert(prefix);
+            }
+        }
+        out
+    }
+}
 
 /// Default metric for routes redistributed into `OSPFv3` as Type-2 external (`OspfE2`).
 pub const OSPFV3_DEFAULT_REDISTRIBUTE_METRIC: u32 = 20;
@@ -259,11 +368,19 @@ struct OriginatedExternalV6 {
 /// Computes the full multi-router `OSPFv3` routing tables via per-area Dijkstra SPF,
 /// ABR inter-area summary propagation, and Type-2 external redistribution.
 #[must_use]
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn compute_next_ospfv3_tables(
     snapshot: &NetworkSnapshot,
     adjacencies: &[Ospfv3Adjacency],
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+) -> Ospfv3Tables {
+    compute_next_ospfv3_tables_with_source(snapshot, adjacencies, ribs)
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
+    snapshot: &NetworkSnapshot,
+    adjacencies: &[Ospfv3Adjacency],
+    ribs: &S,
 ) -> Ospfv3Tables {
     // 1. Collect originated intra-area prefixes, external prefixes, and participating areas per (node, vrf).
     let mut intra_originated: BTreeMap<NodeVrfKey, Vec<OriginatedV6Prefix>> = BTreeMap::new();
@@ -302,28 +419,19 @@ pub fn compute_next_ospfv3_tables(
         for proc in &dev.model.ospfv3_processes {
             vrfs_seen.insert(proc.vrf.clone());
             let key = (node.clone(), proc.vrf.clone());
-            if (proc.redistribute_connected || proc.redistribute_static)
-                && let Some(vrf_rib) = ribs.get(node).and_then(|m| m.get(&proc.vrf))
-            {
-                for (&prefix, routes) in vrf_rib.routes() {
-                    let IpPrefix::V6(v6) = prefix else {
-                        continue;
-                    };
-                    if is_ipv6_link_local(v6.addr()) {
-                        continue;
-                    }
-                    let should_redist = routes.iter().any(|r| {
-                        (proc.redistribute_connected && r.protocol == RouteProtocol::Connected)
-                            || (proc.redistribute_static && r.protocol == RouteProtocol::Static)
-                    });
-                    if should_redist {
-                        external_originated.entry(key.clone()).or_default().push(
-                            OriginatedExternalV6 {
-                                prefix,
-                                metric: OSPFV3_DEFAULT_REDISTRIBUTE_METRIC,
-                            },
-                        );
-                    }
+            if proc.redistribute_connected || proc.redistribute_static {
+                for prefix in ribs.redistributable_v6_prefixes(
+                    node,
+                    &proc.vrf,
+                    proc.redistribute_connected,
+                    proc.redistribute_static,
+                ) {
+                    external_originated.entry(key.clone()).or_default().push(
+                        OriginatedExternalV6 {
+                            prefix,
+                            metric: OSPFV3_DEFAULT_REDISTRIBUTE_METRIC,
+                        },
+                    );
                 }
             }
         }
@@ -662,7 +770,8 @@ pub(crate) fn step_ospfv3_tables_dirty(
     iter: usize,
     snapshot: &NetworkSnapshot,
     adjacencies: &[Ospfv3Adjacency],
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
     prev_dirty_rib_vrfs: &FxHashSet<NodeVrfKey>,
     ospfv3_tables: &mut Ospfv3Tables,
 ) -> FxHashSet<NodeVrfKey> {
@@ -680,7 +789,8 @@ pub(crate) fn step_ospfv3_tables_dirty(
         }
     }
 
-    let next = compute_next_ospfv3_tables(snapshot, adjacencies, ribs);
+    let rib_source = (packed_ribs, route_arena);
+    let next = compute_next_ospfv3_tables_with_source(snapshot, adjacencies, &rib_source);
     let mut changed = FxHashSet::default();
     for (key, val) in &next {
         if ospfv3_tables.get(key) != Some(val) {
@@ -699,11 +809,13 @@ pub(crate) fn step_ospfv3_tables_dirty(
 /// Incrementally advances `bgp_v6_tables` in place, skipping recomputation on
 /// iterations `> 1` when neither any `BGPv6` VRF RIB nor any `BGPv6` table changed,
 /// and returning the set of `(node, vrf)` keys whose `BGPv6` table changed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_bgp_v6_tables_dirty(
     iter: usize,
     snapshot: &NetworkSnapshot,
     topology: &SynthesizedTopology,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
     prev_dirty_rib_vrfs: &FxHashSet<NodeVrfKey>,
     prev_dirty_bgp_v6_vrfs: &FxHashSet<NodeVrfKey>,
     bgp_v6_tables: &mut BgpV6Tables,
@@ -721,7 +833,9 @@ pub(crate) fn step_bgp_v6_tables_dirty(
         }
     }
 
-    let next = compute_next_bgp_v6_tables(snapshot, topology, ribs, bgp_v6_tables);
+    let rib_source = (packed_ribs, route_arena);
+    let next =
+        compute_next_bgp_v6_tables_with_source(snapshot, topology, &rib_source, bgp_v6_tables);
     let mut changed = FxHashSet::default();
     for (key, val) in &next {
         if bgp_v6_tables.get(key) != Some(val) {
@@ -756,11 +870,20 @@ struct BgpV6Session {
 
 /// Computes the next MP-BGP IPv6 unicast iteration across all devices in `snapshot`.
 #[must_use]
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn compute_next_bgp_v6_tables(
     snapshot: &NetworkSnapshot,
     topology: &SynthesizedTopology,
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    prev_tables: &BgpV6Tables,
+) -> BgpV6Tables {
+    compute_next_bgp_v6_tables_with_source(snapshot, topology, ribs, prev_tables)
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    ribs: &S,
     prev_tables: &BgpV6Tables,
 ) -> BgpV6Tables {
     // 1. Index global IPv6 interface addresses -> (node, vrf, iface) for non-link-local peer lookup.
@@ -792,13 +915,11 @@ pub fn compute_next_bgp_v6_tables(
             }
             let router_id = effective_bgp_router_id(&dev.model, proc);
             let nv_key = (node.clone(), proc.vrf.clone());
-            let vrf_rib = ribs.get(node).and_then(|m| m.get(&proc.vrf));
 
             // Explicitly configured `network <v6>` statements.
             for &net in &v6_cfg.networks {
                 let prefix = IpPrefix::V6(net.canonical());
-                let present = vrf_rib.is_some_and(|r| r.routes().contains_key(&prefix));
-                if !present {
+                if !ribs.has_prefix(node, &proc.vrf, prefix) {
                     continue;
                 }
                 candidates
@@ -825,43 +946,34 @@ pub fn compute_next_bgp_v6_tables(
             }
 
             // Redistribution of connected / static IPv6 routes.
-            if (v6_cfg.redistribute_connected || v6_cfg.redistribute_static)
-                && let Some(vrf_rib) = vrf_rib
-            {
-                for (&prefix, routes) in vrf_rib.routes() {
-                    let IpPrefix::V6(v6) = prefix else {
-                        continue;
-                    };
-                    if is_ipv6_link_local(v6.addr()) {
-                        continue;
-                    }
-                    let should_redist = routes.iter().any(|r| {
-                        (v6_cfg.redistribute_connected && r.protocol == RouteProtocol::Connected)
-                            || (v6_cfg.redistribute_static && r.protocol == RouteProtocol::Static)
-                    });
-                    if should_redist {
-                        candidates
-                            .entry(nv_key.clone())
-                            .or_default()
-                            .entry(prefix)
-                            .or_default()
-                            .push(BgpV6Route {
-                                prefix,
-                                next_hop: Ipv6Addr::UNSPECIFIED,
-                                egress_iface: None,
-                                is_ebgp: false,
-                                weight: LOCAL_BGP_WEIGHT,
-                                local_preference: DEFAULT_BGP_LOCAL_PREFERENCE,
-                                as_path: Vec::new(),
-                                origin: BgpOrigin::Incomplete,
-                                med: 0,
-                                communities: BTreeSet::new(),
-                                tag: None,
-                                origin_router_id: router_id,
-                                peer_ip: Ipv6Addr::UNSPECIFIED,
-                                locally_originated: true,
-                            });
-                    }
+            if v6_cfg.redistribute_connected || v6_cfg.redistribute_static {
+                for prefix in ribs.redistributable_v6_prefixes(
+                    node,
+                    &proc.vrf,
+                    v6_cfg.redistribute_connected,
+                    v6_cfg.redistribute_static,
+                ) {
+                    candidates
+                        .entry(nv_key.clone())
+                        .or_default()
+                        .entry(prefix)
+                        .or_default()
+                        .push(BgpV6Route {
+                            prefix,
+                            next_hop: Ipv6Addr::UNSPECIFIED,
+                            egress_iface: None,
+                            is_ebgp: false,
+                            weight: LOCAL_BGP_WEIGHT,
+                            local_preference: DEFAULT_BGP_LOCAL_PREFERENCE,
+                            as_path: Vec::new(),
+                            origin: BgpOrigin::Incomplete,
+                            med: 0,
+                            communities: BTreeSet::new(),
+                            tag: None,
+                            origin_router_id: router_id,
+                            peer_ip: Ipv6Addr::UNSPECIFIED,
+                            locally_originated: true,
+                        });
                 }
             }
         }
@@ -873,7 +985,6 @@ pub fn compute_next_bgp_v6_tables(
             let Some(v6_cfg) = &proc.ipv6_unicast else {
                 continue;
             };
-            let local_rib = ribs.get(node).and_then(|m| m.get(&proc.vrf));
 
             for local_v6_nbr in &v6_cfg.activated_neighbors {
                 let Some(session) = resolve_bgp_v6_session(
@@ -1027,10 +1138,7 @@ pub fn compute_next_bgp_v6_tables(
                         if is_ipv6_link_local(next_hop) {
                             continue;
                         }
-                        let reachable = local_rib.is_some_and(|r| {
-                            r.longest_prefix_match(IpAddr::V6(next_hop)).is_some()
-                        });
-                        if !reachable {
+                        if !ribs.has_lpm(node, &proc.vrf, IpAddr::V6(next_hop)) {
                             continue;
                         }
                     }
@@ -1080,10 +1188,10 @@ pub fn compute_next_bgp_v6_tables(
     next_tables
 }
 
-fn resolve_bgp_v6_session(
+fn resolve_bgp_v6_session<S: V6RibSource>(
     topology: &SynthesizedTopology,
     v6_owner: &BTreeMap<(String, Ipv6Addr), String>,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    ribs: &S,
     local_node: &str,
     local_model: &NeutralConfig,
     local_proc: &BgpProcess,
@@ -1135,10 +1243,11 @@ fn resolve_bgp_v6_session(
         return None;
     }
 
-    // 2. Non-direct session (iBGP or multihop eBGP): verify reachability via VrfRib.
+    // 2. Non-direct session (iBGP or multihop eBGP): verify reachability via VRF RIB.
     let peer_node = v6_owner.get(&(local_proc.vrf.clone(), peer_ip))?.clone();
-    let local_rib = ribs.get(local_node).and_then(|m| m.get(&local_proc.vrf))?;
-    local_rib.longest_prefix_match(IpAddr::V6(peer_ip))?;
+    if !ribs.has_lpm(local_node, &local_proc.vrf, IpAddr::V6(peer_ip)) {
+        return None;
+    }
 
     let local_ip = resolve_local_bgp_v6_ip(local_model, &local_proc.vrf, nbr)?;
     Some(BgpV6Session {
@@ -1209,10 +1318,12 @@ pub fn append_bgp_v6_rib_routes(
     bgp_v6_tables: &BgpV6Tables,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
 ) {
-    for ((node, vrf), by_prefix) in bgp_v6_tables {
-        if node != device_name {
-            continue;
-        }
+    let lower = (device_name.to_string(), String::new());
+    for ((node, vrf), by_prefix) in bgp_v6_tables
+        .range(lower..)
+        .take_while(|((n, _), _)| n == device_name)
+    {
+        debug_assert_eq!(node, device_name);
         let target = dynamic_by_vrf.entry(vrf.clone()).or_default();
         for route in by_prefix.values() {
             if route.locally_originated {

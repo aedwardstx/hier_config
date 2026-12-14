@@ -21,7 +21,9 @@ use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
-use crate::rib::{ISIS_ADMIN_DISTANCE, RibNextHop, RibRoute, RouteProtocol, VrfRib};
+use crate::control_plane::decode_packed_rib_next_hop;
+use crate::rib::{ISIS_ADMIN_DISTANCE, RibNextHop, RibRoute, RouteProtocol};
+use crate::route_arena::{PackedVrfRib, RouteArena};
 
 /// Established directed IS-IS neighbor adjacency between two router interfaces.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -311,28 +313,32 @@ pub(crate) type IsisTables = BTreeMap<NodeVrfKey, BTreeMap<IsisRouteKey, Vec<Isi
 pub(crate) fn compute_next_isis_tables(
     snapshot: &NetworkSnapshot,
     adjacencies: &[IsisAdjacency],
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
     prev_isis: &IsisTables,
 ) -> IsisTables {
     let mut candidates: BTreeMap<NodeVrfKey, Vec<IsisRoute>> = BTreeMap::new();
-    seed_local_isis_routes(snapshot, ribs, None, &mut candidates);
+    seed_local_isis_routes(snapshot, packed_ribs, route_arena, None, &mut candidates);
     propagate_isis_across_adjacencies(adjacencies, prev_isis, None, &mut candidates);
     rank_isis_candidates(candidates)
 }
 
 /// Incrementally advances `isis_tables` in place for dirty `(node, vrf)` pairs only,
 /// returning the set of `(node, vrf)` keys whose IS-IS table changed on this iteration.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_isis_tables_dirty(
     iter: usize,
     snapshot: &NetworkSnapshot,
     adjacencies: &[IsisAdjacency],
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
     prev_dirty_rib_vrfs: &FxHashSet<NodeVrfKey>,
     prev_dirty_isis_vrfs: &FxHashSet<NodeVrfKey>,
     isis_tables: &mut IsisTables,
 ) -> FxHashSet<NodeVrfKey> {
     if iter == 1 {
-        let next = compute_next_isis_tables(snapshot, adjacencies, ribs, isis_tables);
+        let next =
+            compute_next_isis_tables(snapshot, adjacencies, packed_ribs, route_arena, isis_tables);
         let mut changed = FxHashSet::default();
         for (key, val) in &next {
             if isis_tables.get(key) != Some(val) {
@@ -372,7 +378,13 @@ pub(crate) fn step_isis_tables_dirty(
     }
 
     let mut candidates: BTreeMap<NodeVrfKey, Vec<IsisRoute>> = BTreeMap::new();
-    seed_local_isis_routes(snapshot, ribs, Some(&dirty_keys), &mut candidates);
+    seed_local_isis_routes(
+        snapshot,
+        packed_ribs,
+        route_arena,
+        Some(&dirty_keys),
+        &mut candidates,
+    );
     propagate_isis_across_adjacencies(adjacencies, isis_tables, Some(&dirty_keys), &mut candidates);
     let mut ranked = rank_isis_candidates(candidates);
 
@@ -393,7 +405,8 @@ pub(crate) fn step_isis_tables_dirty(
 
 fn seed_local_isis_routes(
     snapshot: &NetworkSnapshot,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
     dirty_filter: Option<&FxHashSet<NodeVrfKey>>,
     candidates: &mut BTreeMap<NodeVrfKey, Vec<IsisRoute>>,
 ) {
@@ -448,34 +461,55 @@ fn seed_local_isis_routes(
             }
 
             if (proc.redistribute_connected || proc.redistribute_static)
-                && let Some(vrf_rib) = ribs.get(device_name).and_then(|m| m.get(&proc.vrf))
+                && let Some(packed_rib) =
+                    packed_ribs.get(device_name).and_then(|m| m.get(&proc.vrf))
             {
-                for route in vrf_rib.all_routes() {
-                    let include = (proc.redistribute_connected
-                        && route.protocol == RouteProtocol::Connected)
-                        || (proc.redistribute_static && route.protocol == RouteProtocol::Static);
-                    if !include {
-                        continue;
-                    }
-                    if proc.level.supports_l1() {
-                        bucket.push(IsisRoute {
-                            prefix: route.prefix,
-                            level: IsisLevel::Level1,
-                            metric: 0,
-                            next_hop: route.next_hop.clone(),
-                            locally_originated: true,
-                        });
-                    }
-                    if proc.level.supports_l2() {
-                        bucket.push(IsisRoute {
-                            prefix: route.prefix,
-                            level: IsisLevel::Level2,
-                            metric: 0,
-                            next_hop: route.next_hop.clone(),
-                            locally_originated: true,
-                        });
-                    }
-                }
+                seed_redistributed_isis_routes(proc, packed_rib, route_arena, bucket);
+            }
+        }
+    }
+}
+
+fn seed_redistributed_isis_routes(
+    proc: &IsisProcess,
+    packed_rib: &PackedVrfRib,
+    route_arena: &RouteArena,
+    bucket: &mut Vec<IsisRoute>,
+) {
+    for entry in packed_rib.iter() {
+        let proto = entry.protocol();
+        let include = (proc.redistribute_connected && proto == RouteProtocol::Connected)
+            || (proc.redistribute_static && proto == RouteProtocol::Static);
+        if !include {
+            continue;
+        }
+        let Some(prefix) = route_arena.prefixes.get(entry.prefix) else {
+            continue;
+        };
+        let Some(nhs) = route_arena.next_hop_groups.get(entry.nh_group) else {
+            continue;
+        };
+        for &nh in nhs {
+            let Some(next_hop) = decode_packed_rib_next_hop(packed_rib, nh) else {
+                continue;
+            };
+            if proc.level.supports_l1() {
+                bucket.push(IsisRoute {
+                    prefix,
+                    level: IsisLevel::Level1,
+                    metric: 0,
+                    next_hop: next_hop.clone(),
+                    locally_originated: true,
+                });
+            }
+            if proc.level.supports_l2() {
+                bucket.push(IsisRoute {
+                    prefix,
+                    level: IsisLevel::Level2,
+                    metric: 0,
+                    next_hop,
+                    locally_originated: true,
+                });
             }
         }
     }
