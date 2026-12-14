@@ -44,52 +44,125 @@ pub(crate) enum OspfRouteKind {
     ExternalE2,
 }
 
-/// Compact next-hop representation for internal OSPF convergence using `Arc<str>`
-/// to avoid per-route heap `String` allocations across fixed-point iterations.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// Compact next-hop representation for internal OSPF convergence.
+///
+/// Propagated routes (99%+ of table entries) store a 4-byte index into the
+/// owning node's `incoming_edges` rather than duplicating `Arc<str>` + `IpAddr`.
+/// Redistributed local routes box [`RibNextHop`] so the enum stays 16 bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum OspfNextHop {
-    Connected {
-        interface: Arc<str>,
-    },
-    InterfaceAndIp {
-        interface: Arc<str>,
-        address: IpAddr,
-    },
+    /// Propagated from `ctx.nodes[node_idx].incoming_edges[adj_idx]`.
+    Adjacency(u32),
+    /// Locally originated connected interface (unique per-node interface ID).
+    Connected(u32),
+    /// Locally originated discard/summary route (ABR default or `default-information originate`).
     Discard,
-    Other(RibNextHop),
+    /// Locally originated redistributed route (never exported to RIB as OSPF).
+    Other(Box<RibNextHop>),
 }
 
 impl OspfNextHop {
-    fn to_rib_next_hop(&self) -> RibNextHop {
+    fn to_rib_next_hop(&self, incoming_edges: &[OspfIncomingAdjacency]) -> RibNextHop {
         match self {
-            Self::Connected { interface } => RibNextHop::Connected {
-                interface: interface.to_string(),
-            },
-            Self::InterfaceAndIp { interface, address } => RibNextHop::InterfaceAndIp {
-                interface: interface.to_string(),
-                address: *address,
-            },
-            Self::Discard => RibNextHop::Discard,
-            Self::Other(nh) => nh.clone(),
+            Self::Adjacency(adj_idx) => {
+                let adj = &incoming_edges[*adj_idx as usize];
+                RibNextHop::InterfaceAndIp {
+                    interface: adj.egress_iface.to_string(),
+                    address: adj.peer_ip,
+                }
+            }
+            Self::Connected(_) | Self::Discard => RibNextHop::Discard,
+            Self::Other(nh) => (**nh).clone(),
         }
     }
 }
 
-/// Internal OSPF RIB entry tracked during iterative fixed-point convergence.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct OspfRoute {
-    pub prefix: IpPrefix,
+/// Compact internal OSPF RIB entry stored as the value in per-node prefix maps.
+///
+/// The prefix itself is stored once as the map key, keeping each entry at 32 bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct OspfRouteEntry {
     pub area: u32,
-    pub kind: OspfRouteKind,
     /// Total cost for `IntraArea`/`InterArea`/`ExternalE1`; external metric for `ExternalE2`.
     pub cost: u32,
     /// Internal OSPF cost to the ASBR/forwarder (tie-breaker for `ExternalE2`).
     pub forwarder_cost: u32,
+    pub next_hop: OspfNextHop,
+    pub kind: OspfRouteKind,
     /// `true` for NSSA Type-7 external LSAs scoped to `area`.
     pub nssa_type7: bool,
-    pub next_hop: OspfNextHop,
     pub locally_originated: bool,
 }
+
+/// Inline-1 ECMP route group avoiding per-prefix `Vec` heap allocations for
+/// single-path destinations (the common case on large OSPF fabrics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OspfRouteGroup {
+    Single(OspfRouteEntry),
+    Multiple(Vec<OspfRouteEntry>),
+}
+
+impl OspfRouteGroup {
+    fn best(&self) -> &OspfRouteEntry {
+        match self {
+            Self::Single(entry) => entry,
+            Self::Multiple(entries) => &entries[0],
+        }
+    }
+
+    const fn as_slice(&self) -> &[OspfRouteEntry] {
+        match self {
+            Self::Single(entry) => std::slice::from_ref(entry),
+            Self::Multiple(entries) => entries.as_slice(),
+        }
+    }
+
+    fn push(&mut self, entry: OspfRouteEntry) {
+        match std::mem::replace(self, Self::Multiple(Vec::new())) {
+            Self::Single(first) => {
+                *self = Self::Multiple(vec![first, entry]);
+            }
+            Self::Multiple(mut entries) => {
+                entries.push(entry);
+                *self = Self::Multiple(entries);
+            }
+        }
+    }
+
+    fn sort_and_dedup(&mut self) {
+        if let Self::Multiple(entries) = self {
+            if entries.len() > 1 {
+                entries.sort();
+                entries.dedup();
+            }
+            if entries.len() == 1 {
+                if let Some(only) = entries.pop() {
+                    *self = Self::Single(only);
+                }
+            } else {
+                entries.shrink_to_fit();
+            }
+        }
+    }
+}
+
+/// Copyable, next-hop-free route tuple carried in Bellman-Ford frontier deltas.
+///
+/// Deduplicated per prefix across ECMP paths so an N-way ECMP destination
+/// produces 1 delta entry (36 bytes) instead of N full route clones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OspfDeltaRoute {
+    prefix: IpPrefix,
+    area: u32,
+    cost: u32,
+    forwarder_cost: u32,
+    kind: OspfRouteKind,
+    nssa_type7: bool,
+    locally_originated: bool,
+}
+
+type OspfTable = FxHashMap<IpPrefix, OspfRouteGroup>;
+type PrefixedOspfRoute = (IpPrefix, OspfRouteEntry);
 
 #[derive(Debug, Clone)]
 struct OspfIncomingAdjacency {
@@ -114,7 +187,7 @@ struct OspfNodeMeta {
     /// `true` if any process in this node has redistribution or default-information-originate.
     has_dynamic_originations: bool,
     /// Static connected & ABR default routes originated on this node.
-    static_routes: Vec<OspfRoute>,
+    static_routes: Vec<PrefixedOspfRoute>,
     /// Precomputed incoming directed OSPF adjacencies into this node (for pull-based parallel SPF).
     incoming_edges: Vec<OspfIncomingAdjacency>,
 }
@@ -130,16 +203,24 @@ pub(crate) struct OspfContext {
 /// Per-iteration converged OSPF tables indexed by dense `OspfContext` node index.
 #[derive(Debug)]
 pub(crate) struct OspfState {
-    tables: Vec<Arc<FxHashMap<IpPrefix, Vec<OspfRoute>>>>,
+    tables: Vec<OspfTable>,
+    /// Order-independent `(entry_count, 128-bit hash)` fingerprint per node for
+    /// exact change detection without double-buffering the full 2,500-device tables.
+    table_fps: Vec<(usize, u128)>,
     changed: Vec<bool>,
+    /// Fingerprint of dynamic originations from the last converged step; used to
+    /// skip full re-propagation when RIB changes did not alter redistributed routes.
+    last_dynamic_fp: Option<(usize, u128)>,
 }
 
 impl OspfState {
     pub(crate) fn empty(ctx: &OspfContext) -> Self {
         let n = ctx.nodes.len();
         Self {
-            tables: (0..n).map(|_| Arc::new(FxHashMap::default())).collect(),
+            tables: (0..n).map(|_| FxHashMap::default()).collect(),
+            table_fps: vec![(0, 0); n],
             changed: vec![false; n],
+            last_dynamic_fp: None,
         }
     }
 
@@ -247,6 +328,8 @@ fn populate_ospf_node_process(
     let adv = process_advanced(model, ospf);
     let mut active_areas = BTreeSet::new();
 
+    let mut next_connected_id = u32::try_from(node.static_routes.len()).unwrap_or(0);
+
     for iface in model.interfaces.values() {
         if !iface.enabled || iface.bundle_id.is_some() {
             continue;
@@ -258,7 +341,8 @@ fn populate_ospf_node_process(
             active_areas.insert(area);
             let cost = ospf.cost_for_interface(&iface.name);
             let net_type = effective_network_type(adv, &iface.name);
-            let iface_arc: Arc<str> = Arc::from(iface.name.as_str());
+            let conn_id = next_connected_id;
+            next_connected_id = next_connected_id.saturating_add(1);
             for addr in &iface.ipv4_addresses {
                 let advertised = if net_type == OspfNetworkType::Loopback && addr.prefix_len() < 32
                 {
@@ -266,18 +350,18 @@ fn populate_ospf_node_process(
                 } else {
                     addr.canonical()
                 };
-                node.static_routes.push(OspfRoute {
-                    prefix: IpPrefix::V4(advertised),
-                    area,
-                    kind: OspfRouteKind::IntraArea,
-                    cost,
-                    forwarder_cost: 0,
-                    nssa_type7: false,
-                    next_hop: OspfNextHop::Connected {
-                        interface: Arc::clone(&iface_arc),
+                node.static_routes.push((
+                    IpPrefix::V4(advertised),
+                    OspfRouteEntry {
+                        area,
+                        kind: OspfRouteKind::IntraArea,
+                        cost,
+                        forwarder_cost: 0,
+                        nssa_type7: false,
+                        next_hop: OspfNextHop::Connected(conn_id),
+                        locally_originated: true,
                     },
-                    locally_originated: true,
-                });
+                ));
             }
         }
     }
@@ -414,6 +498,192 @@ fn effective_network_type(adv: Option<&OspfAdvancedConfig>, iface_name: &str) ->
     )
 }
 
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn hash_ospf_table_entry(prefix: IpPrefix, group: &OspfRouteGroup) -> u128 {
+    use std::hash::{Hash, Hasher};
+
+    let mut h1 = rustc_hash::FxHasher::default();
+    prefix.hash(&mut h1);
+    group.as_slice().hash(&mut h1);
+    let lo = splitmix64(h1.finish());
+
+    let mut h2 = rustc_hash::FxHasher::default();
+    0x517c_c1b7_2722_0a95_u64.hash(&mut h2);
+    group.as_slice().hash(&mut h2);
+    prefix.hash(&mut h2);
+    let hi = splitmix64(h2.finish());
+
+    (u128::from(hi) << 64) | u128::from(lo)
+}
+
+fn fingerprint_ospf_table(table: &OspfTable) -> (usize, u128) {
+    let mut acc: u128 = 0;
+    for (&prefix, group) in table {
+        acc = acc.wrapping_add(hash_ospf_table_entry(prefix, group));
+    }
+    (table.len(), acc)
+}
+
+fn hash_dynamic_route(node_idx: usize, prefix: IpPrefix, entry: &OspfRouteEntry) -> u128 {
+    use std::hash::{Hash, Hasher};
+
+    let mut h1 = rustc_hash::FxHasher::default();
+    node_idx.hash(&mut h1);
+    prefix.hash(&mut h1);
+    entry.hash(&mut h1);
+    let lo = splitmix64(h1.finish());
+
+    let mut h2 = rustc_hash::FxHasher::default();
+    0x9e37_79b9_7f4a_7c15_u64.hash(&mut h2);
+    entry.hash(&mut h2);
+    prefix.hash(&mut h2);
+    node_idx.hash(&mut h2);
+    let hi = splitmix64(h2.finish());
+
+    (u128::from(hi) << 64) | u128::from(lo)
+}
+
+struct DynamicOriginations {
+    per_node: FxHashMap<usize, Vec<PrefixedOspfRoute>>,
+    fingerprint: (usize, u128),
+}
+
+fn collect_dynamic_originations(
+    ctx: &OspfContext,
+    snapshot: &NetworkSnapshot,
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+) -> DynamicOriginations {
+    let mut per_node: FxHashMap<usize, Vec<PrefixedOspfRoute>> = FxHashMap::default();
+    let mut total_count: usize = 0;
+    let mut acc: u128 = 0;
+
+    for (idx, node) in ctx.nodes.iter().enumerate() {
+        if !node.has_dynamic_originations {
+            continue;
+        }
+        let Some(device) = snapshot.devices().get(&node.device_name) else {
+            continue;
+        };
+        let Some(vrf_rib) = ribs.get(&node.device_name).and_then(|m| m.get(&node.vrf)) else {
+            continue;
+        };
+        let mut dyn_buf = Vec::new();
+        for (&proc_idx, active_areas) in node
+            .process_indices
+            .iter()
+            .zip(node.active_areas_per_proc.iter())
+        {
+            let ospf = &device.model.ospf_processes[proc_idx];
+            let adv = process_advanced(&device.model, ospf);
+            seed_redistributed_routes(
+                &device.model,
+                ospf,
+                adv,
+                active_areas,
+                vrf_rib,
+                &mut dyn_buf,
+            );
+            seed_default_information_originate(
+                &device.model,
+                ospf,
+                adv,
+                active_areas,
+                vrf_rib,
+                &mut dyn_buf,
+            );
+        }
+        if !dyn_buf.is_empty() {
+            total_count += dyn_buf.len();
+            for (prefix, entry) in &dyn_buf {
+                acc = acc.wrapping_add(hash_dynamic_route(idx, *prefix, entry));
+            }
+            per_node.insert(idx, dyn_buf);
+        }
+    }
+
+    DynamicOriginations {
+        per_node,
+        fingerprint: (total_count, acc),
+    }
+}
+
+/// Converges per-`(device, vrf)` OSPF tables in-place without double-buffering
+/// the full fabric [`OspfState`], returning the set of device names whose OSPF
+/// tables changed.
+///
+/// On `iter > 1`, skips convergence entirely when no dynamic-origination node is
+/// dirty or when redistributed / default-originate inputs are unchanged.
+pub(crate) fn step_ospf_state_in_place(
+    iter: usize,
+    max_steps: usize,
+    ctx: &OspfContext,
+    snapshot: &NetworkSnapshot,
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    state: &mut OspfState,
+    dirty_devices: Option<&FxHashSet<String>>,
+) -> FxHashSet<String> {
+    if iter > 1 && !ctx.any_dynamic_originations {
+        state.clear_changed();
+        return FxHashSet::default();
+    }
+    if iter > 1
+        && let Some(dirty) = dirty_devices
+        && !ctx
+            .nodes
+            .iter()
+            .any(|n| n.has_dynamic_originations && dirty.contains(&n.device_name))
+    {
+        state.clear_changed();
+        return FxHashSet::default();
+    }
+
+    let dyn_orig = if ctx.any_dynamic_originations {
+        let collected = collect_dynamic_originations(ctx, snapshot, ribs);
+        if iter > 1 && state.last_dynamic_fp == Some(collected.fingerprint) {
+            state.clear_changed();
+            return FxHashSet::default();
+        }
+        state.last_dynamic_fp = Some(collected.fingerprint);
+        Some(collected.per_node)
+    } else {
+        None
+    };
+
+    let num_nodes = ctx.nodes.len();
+    for table in &mut state.tables {
+        table.clear();
+    }
+
+    let default_prefix = default_ipv4_prefix();
+    let mut local_defaults: Vec<Vec<OspfRouteEntry>> = vec![Vec::new(); num_nodes];
+    let mut deltas: Vec<Vec<OspfDeltaRoute>> = vec![Vec::new(); num_nodes];
+
+    seed_ospf_frontier(
+        ctx,
+        dyn_orig,
+        default_prefix,
+        &mut state.tables,
+        &mut local_defaults,
+        &mut deltas,
+    );
+    run_ospf_frontier_propagation(
+        ctx,
+        max_steps,
+        default_prefix,
+        &mut state.tables,
+        &mut deltas,
+    );
+    drop(deltas);
+    finalize_ospf_in_place(default_prefix, local_defaults, state);
+    state.changed_devices(ctx)
+}
+
 /// Converges per-`(device, vrf)` OSPF tables to a fixed point using frontier-based
 /// monotonic Bellman-Ford propagation over [`OspfContext`].
 pub(crate) fn compute_next_ospf_state(
@@ -427,95 +697,93 @@ pub(crate) fn compute_next_ospf_state(
     let num_nodes = ctx.nodes.len();
     if iter > 1 && !ctx.any_dynamic_originations {
         return OspfState {
-            tables: prev.tables.iter().map(Arc::clone).collect(),
+            tables: prev.tables.clone(),
+            table_fps: prev.table_fps.clone(),
             changed: vec![false; num_nodes],
+            last_dynamic_fp: prev.last_dynamic_fp,
         };
     }
 
-    let default_prefix = default_ipv4_prefix();
-    let mut tables: Vec<FxHashMap<IpPrefix, Vec<OspfRoute>>> = (0..num_nodes)
-        .map(|idx| {
-            FxHashMap::with_capacity_and_hasher(
-                prev.tables[idx]
-                    .len()
-                    .max(ctx.nodes[idx].static_routes.len()),
-                rustc_hash::FxBuildHasher,
-            )
-        })
-        .collect();
-    let mut local_defaults: Vec<Vec<OspfRoute>> = vec![Vec::new(); num_nodes];
-    let mut deltas: Vec<Vec<OspfRoute>> = vec![Vec::new(); num_nodes];
+    if iter > 1 && ctx.any_dynamic_originations {
+        let collected = collect_dynamic_originations(ctx, snapshot, ribs);
+        if prev.last_dynamic_fp == Some(collected.fingerprint) {
+            return OspfState {
+                tables: prev.tables.clone(),
+                table_fps: prev.table_fps.clone(),
+                changed: vec![false; num_nodes],
+                last_dynamic_fp: prev.last_dynamic_fp,
+            };
+        }
+    }
 
-    seed_ospf_frontier(
-        ctx,
-        snapshot,
-        ribs,
-        default_prefix,
-        &mut tables,
-        &mut local_defaults,
-        &mut deltas,
-    );
-    run_ospf_frontier_propagation(ctx, max_steps, default_prefix, &mut tables, &mut deltas);
-    finalize_ospf_state(default_prefix, tables, local_defaults, prev)
+    let mut next = OspfState {
+        tables: (0..num_nodes)
+            .map(|idx| {
+                FxHashMap::with_capacity_and_hasher(
+                    prev.tables[idx]
+                        .len()
+                        .max(ctx.nodes[idx].static_routes.len()),
+                    rustc_hash::FxBuildHasher,
+                )
+            })
+            .collect(),
+        table_fps: prev.table_fps.clone(),
+        changed: vec![false; num_nodes],
+        last_dynamic_fp: None,
+    };
+    let _ = step_ospf_state_in_place(iter, max_steps, ctx, snapshot, ribs, &mut next, None);
+    next
+}
+
+fn push_deduped_delta(
+    dst_delta: &mut Vec<OspfDeltaRoute>,
+    prefix: IpPrefix,
+    entries: &[OspfRouteEntry],
+) {
+    let start = dst_delta.len();
+    for entry in entries {
+        let cand = OspfDeltaRoute {
+            prefix,
+            area: entry.area,
+            cost: entry.cost,
+            forwarder_cost: entry.forwarder_cost,
+            kind: entry.kind,
+            nssa_type7: entry.nssa_type7,
+            locally_originated: entry.locally_originated,
+        };
+        if !dst_delta[start..].contains(&cand) {
+            dst_delta.push(cand);
+        }
+    }
 }
 
 fn seed_ospf_frontier(
     ctx: &OspfContext,
-    snapshot: &NetworkSnapshot,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+    mut dyn_orig: Option<FxHashMap<usize, Vec<PrefixedOspfRoute>>>,
     default_prefix: IpPrefix,
-    tables: &mut [FxHashMap<IpPrefix, Vec<OspfRoute>>],
-    local_defaults: &mut [Vec<OspfRoute>],
-    deltas: &mut [Vec<OspfRoute>],
+    tables: &mut [OspfTable],
+    local_defaults: &mut [Vec<OspfRouteEntry>],
+    deltas: &mut [Vec<OspfDeltaRoute>],
 ) {
     let mut fset: FxHashSet<IpPrefix> = FxHashSet::default();
     for (idx, node) in ctx.nodes.iter().enumerate() {
         fset.clear();
         let table = &mut tables[idx];
-        for r in &node.static_routes {
-            if r.prefix == default_prefix && r.locally_originated {
-                local_defaults[idx].push(r.clone());
+        for (prefix, entry) in &node.static_routes {
+            if *prefix == default_prefix && entry.locally_originated {
+                local_defaults[idx].push(entry.clone());
                 fset.insert(default_prefix);
-            } else if insert_ospf_candidate(table, r.clone()) {
-                fset.insert(r.prefix);
+            } else if insert_ospf_candidate(table, *prefix, entry.clone()) {
+                fset.insert(*prefix);
             }
         }
 
-        if node.has_dynamic_originations
-            && let Some(device) = snapshot.devices().get(&node.device_name)
-            && let Some(vrf_rib) = ribs.get(&node.device_name).and_then(|m| m.get(&node.vrf))
-        {
-            let mut dyn_buf = Vec::new();
-            for (&proc_idx, active_areas) in node
-                .process_indices
-                .iter()
-                .zip(node.active_areas_per_proc.iter())
-            {
-                let ospf = &device.model.ospf_processes[proc_idx];
-                let adv = process_advanced(&device.model, ospf);
-                seed_redistributed_routes(
-                    &device.model,
-                    ospf,
-                    adv,
-                    active_areas,
-                    vrf_rib,
-                    &mut dyn_buf,
-                );
-                seed_default_information_originate(
-                    &device.model,
-                    ospf,
-                    adv,
-                    active_areas,
-                    vrf_rib,
-                    &mut dyn_buf,
-                );
-            }
-            for r in dyn_buf {
-                let prefix = r.prefix;
-                if prefix == default_prefix && r.locally_originated {
-                    local_defaults[idx].push(r);
+        if let Some(dyn_buf) = dyn_orig.as_mut().and_then(|m| m.remove(&idx)) {
+            for (prefix, entry) in dyn_buf {
+                if prefix == default_prefix && entry.locally_originated {
+                    local_defaults[idx].push(entry);
                     fset.insert(default_prefix);
-                } else if insert_ospf_candidate(table, r) {
+                } else if insert_ospf_candidate(table, prefix, entry) {
                     fset.insert(prefix);
                 }
             }
@@ -523,11 +791,11 @@ fn seed_ospf_frontier(
 
         let delta = &mut deltas[idx];
         for &prefix in &fset {
-            if let Some(rs) = table.get(&prefix) {
-                delta.extend(rs.iter().cloned());
+            if let Some(group) = table.get(&prefix) {
+                push_deduped_delta(delta, prefix, group.as_slice());
             }
             if prefix == default_prefix && !local_defaults[idx].is_empty() {
-                delta.extend(local_defaults[idx].iter().cloned());
+                push_deduped_delta(delta, default_prefix, &local_defaults[idx]);
             }
         }
     }
@@ -537,9 +805,9 @@ fn relax_ospf_node_chunk(
     base_idx: usize,
     nodes: &[OspfNodeMeta],
     default_prefix: IpPrefix,
-    deltas: &[Vec<OspfRoute>],
-    table_chunk: &mut [FxHashMap<IpPrefix, Vec<OspfRoute>>],
-    next_delta_chunk: &mut [Vec<OspfRoute>],
+    deltas: &[Vec<OspfDeltaRoute>],
+    table_chunk: &mut [OspfTable],
+    next_delta_chunk: &mut [Vec<OspfDeltaRoute>],
 ) -> bool {
     let mut any_active = false;
     let mut changed_prefixes: FxHashSet<IpPrefix> = FxHashSet::default();
@@ -554,11 +822,12 @@ fn relax_ospf_node_chunk(
             continue;
         }
         changed_prefixes.clear();
-        for adj in in_edges {
+        for (adj_idx, adj) in in_edges.iter().enumerate() {
             let src_delta = &deltas[adj.src_idx];
             if src_delta.is_empty() {
                 continue;
             }
+            let adj_idx_u32 = u32::try_from(adj_idx).unwrap_or(u32::MAX);
             for r in src_delta {
                 let hop_cost = if adj.src_max_metric && !r.locally_originated {
                     OSPF_MAX_METRIC_COST
@@ -579,14 +848,14 @@ fn relax_ospf_node_chunk(
                 };
                 if insert_propagated_ospf_candidate(
                     dst_table,
+                    in_edges,
                     r.prefix,
                     adj.dst_area,
                     new_kind,
                     new_cost,
                     new_forwarder_cost,
                     new_nssa_type7,
-                    &adj.egress_iface,
-                    adj.peer_ip,
+                    adj_idx_u32,
                 ) {
                     changed_prefixes.insert(r.prefix);
                 }
@@ -595,8 +864,8 @@ fn relax_ospf_node_chunk(
         if !changed_prefixes.is_empty() {
             any_active = true;
             for &prefix in &changed_prefixes {
-                if let Some(rs) = dst_table.get(&prefix) {
-                    dst_next_delta.extend(rs.iter().cloned());
+                if let Some(group) = dst_table.get(&prefix) {
+                    push_deduped_delta(dst_next_delta, prefix, group.as_slice());
                 }
             }
         }
@@ -608,11 +877,11 @@ fn run_ospf_frontier_propagation(
     ctx: &OspfContext,
     max_steps: usize,
     default_prefix: IpPrefix,
-    tables: &mut [FxHashMap<IpPrefix, Vec<OspfRoute>>],
-    deltas: &mut Vec<Vec<OspfRoute>>,
+    tables: &mut [OspfTable],
+    deltas: &mut Vec<Vec<OspfDeltaRoute>>,
 ) {
     let num_nodes = ctx.nodes.len();
-    let mut next_deltas: Vec<Vec<OspfRoute>> = vec![Vec::new(); num_nodes];
+    let mut next_deltas: Vec<Vec<OspfDeltaRoute>> = vec![Vec::new(); num_nodes];
     let workers = crate::parallel_worker_count(num_nodes);
 
     for _step in 0..max_steps {
@@ -630,7 +899,7 @@ fn run_ospf_frontier_propagation(
             )
         } else {
             let chunk_size = num_nodes.div_ceil(workers);
-            let deltas_ref: &[Vec<OspfRoute>] = deltas;
+            let deltas_ref: &[Vec<OspfDeltaRoute>] = deltas;
             let nodes_ref: &[OspfNodeMeta] = &ctx.nodes;
             std::thread::scope(|s| {
                 let handles: Vec<_> = tables
@@ -668,105 +937,103 @@ fn run_ospf_frontier_propagation(
     }
 }
 
-type OspfTable = FxHashMap<IpPrefix, Vec<OspfRoute>>;
-type FinalizedOspfChunk = (Vec<Arc<OspfTable>>, Vec<bool>);
-
-fn finalize_ospf_chunk(
+fn finalize_ospf_chunk_in_place(
     default_prefix: IpPrefix,
     tables: &mut [OspfTable],
-    local_defaults: &mut [Vec<OspfRoute>],
-    prev_tables: &[Arc<OspfTable>],
-) -> FinalizedOspfChunk {
-    let len = tables.len();
-    let mut next_tables = Vec::with_capacity(len);
-    let mut next_changed = Vec::with_capacity(len);
-    for idx in 0..len {
-        let mut table = std::mem::take(&mut tables[idx]);
+    local_defaults: &mut [Vec<OspfRouteEntry>],
+    table_fps: &mut [(usize, u128)],
+    changed: &mut [bool],
+) {
+    for idx in 0..tables.len() {
+        let table = &mut tables[idx];
         if !local_defaults[idx].is_empty() {
-            table
-                .entry(default_prefix)
-                .or_default()
-                .extend(std::mem::take(&mut local_defaults[idx]));
-        }
-        for group in table.values_mut() {
-            if group.len() > 1 {
-                group.sort();
-                group.dedup();
+            let lds = std::mem::take(&mut local_defaults[idx]);
+            match table.entry(default_prefix) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let mut iter = lds.into_iter();
+                    if let Some(first) = iter.next() {
+                        let rest: Vec<_> = iter.collect();
+                        if rest.is_empty() {
+                            slot.insert(OspfRouteGroup::Single(first));
+                        } else {
+                            let mut entries = Vec::with_capacity(1 + rest.len());
+                            entries.push(first);
+                            entries.extend(rest);
+                            slot.insert(OspfRouteGroup::Multiple(entries));
+                        }
+                    }
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let group = slot.get_mut();
+                    for ld in lds {
+                        group.push(ld);
+                    }
+                }
             }
         }
-        let is_changed = table != *prev_tables[idx];
-        next_changed.push(is_changed);
-        if is_changed {
-            next_tables.push(Arc::new(table));
-        } else {
-            next_tables.push(Arc::clone(&prev_tables[idx]));
+        for group in table.values_mut() {
+            group.sort_and_dedup();
         }
+        let new_fp = fingerprint_ospf_table(table);
+        let is_changed = new_fp != table_fps[idx];
+        changed[idx] = is_changed;
+        table_fps[idx] = new_fp;
     }
-    (next_tables, next_changed)
 }
 
-fn finalize_ospf_state(
+fn finalize_ospf_in_place(
     default_prefix: IpPrefix,
-    mut tables: Vec<FxHashMap<IpPrefix, Vec<OspfRoute>>>,
-    mut local_defaults: Vec<Vec<OspfRoute>>,
-    prev: &OspfState,
-) -> OspfState {
-    let num_nodes = tables.len();
+    mut local_defaults: Vec<Vec<OspfRouteEntry>>,
+    state: &mut OspfState,
+) {
+    let num_nodes = state.tables.len();
     let workers = crate::parallel_worker_count(num_nodes);
     if workers <= 1 {
-        let (next_tables, next_changed) = finalize_ospf_chunk(
+        finalize_ospf_chunk_in_place(
             default_prefix,
-            &mut tables,
+            &mut state.tables,
             &mut local_defaults,
-            &prev.tables,
+            &mut state.table_fps,
+            &mut state.changed,
         );
-        return OspfState {
-            tables: next_tables,
-            changed: next_changed,
-        };
+        return;
     }
 
     let chunk_size = num_nodes.div_ceil(workers);
-    let chunk_results = std::thread::scope(|s| {
-        let handles: Vec<_> = tables
+    std::thread::scope(|s| {
+        let handles: Vec<_> = state
+            .tables
             .chunks_mut(chunk_size)
             .zip(local_defaults.chunks_mut(chunk_size))
-            .zip(prev.tables.chunks(chunk_size))
-            .map(|((t_chunk, ld_chunk), p_chunk)| {
-                s.spawn(move || finalize_ospf_chunk(default_prefix, t_chunk, ld_chunk, p_chunk))
+            .zip(state.table_fps.chunks_mut(chunk_size))
+            .zip(state.changed.chunks_mut(chunk_size))
+            .map(|(((t_chunk, ld_chunk), fp_chunk), ch_chunk)| {
+                s.spawn(move || {
+                    finalize_ospf_chunk_in_place(
+                        default_prefix,
+                        t_chunk,
+                        ld_chunk,
+                        fp_chunk,
+                        ch_chunk,
+                    );
+                })
             })
             .collect();
-        let mut results = Vec::with_capacity(handles.len());
         for h in handles {
-            results.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
         }
-        results
     });
-
-    let mut next_tables = Vec::with_capacity(num_nodes);
-    let mut next_changed = Vec::with_capacity(num_nodes);
-    for (ts, cs) in chunk_results {
-        next_tables.extend(ts);
-        next_changed.extend(cs);
-    }
-    OspfState {
-        tables: next_tables,
-        changed: next_changed,
-    }
 }
 
-fn insert_ospf_candidate(
-    table: &mut FxHashMap<IpPrefix, Vec<OspfRoute>>,
-    route: OspfRoute,
-) -> bool {
-    match table.entry(route.prefix) {
+fn insert_ospf_candidate(table: &mut OspfTable, prefix: IpPrefix, route: OspfRouteEntry) -> bool {
+    match table.entry(prefix) {
         std::collections::hash_map::Entry::Vacant(slot) => {
-            slot.insert(vec![route]);
+            slot.insert(OspfRouteGroup::Single(route));
             true
         }
         std::collections::hash_map::Entry::Occupied(mut slot) => {
             let group = slot.get_mut();
-            let best = &group[0];
+            let best = group.best();
             match (route.kind, route.cost, route.forwarder_cost).cmp(&(
                 best.kind,
                 best.cost,
@@ -774,12 +1041,11 @@ fn insert_ospf_candidate(
             )) {
                 std::cmp::Ordering::Greater => false,
                 std::cmp::Ordering::Less => {
-                    group.clear();
-                    group.push(route);
+                    *group = OspfRouteGroup::Single(route);
                     true
                 }
                 std::cmp::Ordering::Equal => {
-                    if group.contains(&route) {
+                    if group.as_slice().contains(&route) {
                         false
                     } else {
                         group.push(route);
@@ -793,82 +1059,65 @@ fn insert_ospf_candidate(
 
 #[allow(clippy::too_many_arguments)]
 fn insert_propagated_ospf_candidate(
-    table: &mut FxHashMap<IpPrefix, Vec<OspfRoute>>,
+    table: &mut OspfTable,
+    in_edges: &[OspfIncomingAdjacency],
     prefix: IpPrefix,
     area: u32,
     kind: OspfRouteKind,
     cost: u32,
     forwarder_cost: u32,
     nssa_type7: bool,
-    egress_iface: &Arc<str>,
-    peer_ip: IpAddr,
+    adj_idx: u32,
 ) -> bool {
+    let make_entry = || OspfRouteEntry {
+        area,
+        kind,
+        cost,
+        forwarder_cost,
+        nssa_type7,
+        next_hop: OspfNextHop::Adjacency(adj_idx),
+        locally_originated: false,
+    };
+
     match table.entry(prefix) {
         std::collections::hash_map::Entry::Vacant(slot) => {
-            slot.insert(vec![OspfRoute {
-                prefix,
-                area,
-                kind,
-                cost,
-                forwarder_cost,
-                nssa_type7,
-                next_hop: OspfNextHop::InterfaceAndIp {
-                    interface: Arc::clone(egress_iface),
-                    address: peer_ip,
-                },
-                locally_originated: false,
-            }]);
+            slot.insert(OspfRouteGroup::Single(make_entry()));
             true
         }
         std::collections::hash_map::Entry::Occupied(mut slot) => {
             let group = slot.get_mut();
-            let best = &group[0];
+            let best = group.best();
             match (kind, cost, forwarder_cost).cmp(&(best.kind, best.cost, best.forwarder_cost)) {
                 std::cmp::Ordering::Greater => false,
                 std::cmp::Ordering::Less => {
-                    group.clear();
-                    group.push(OspfRoute {
-                        prefix,
-                        area,
-                        kind,
-                        cost,
-                        forwarder_cost,
-                        nssa_type7,
-                        next_hop: OspfNextHop::InterfaceAndIp {
-                            interface: Arc::clone(egress_iface),
-                            address: peer_ip,
-                        },
-                        locally_originated: false,
-                    });
+                    *group = OspfRouteGroup::Single(make_entry());
                     true
                 }
                 std::cmp::Ordering::Equal => {
-                    let already_present = group.iter().any(|existing| {
-                        !existing.locally_originated
-                            && existing.area == area
-                            && existing.nssa_type7 == nssa_type7
-                            && matches!(
-                                &existing.next_hop,
-                                OspfNextHop::InterfaceAndIp { interface, address }
-                                    if *address == peer_ip && interface.as_ref() == egress_iface.as_ref()
-                            )
+                    let cand_adj = &in_edges[adj_idx as usize];
+                    let already_present = group.as_slice().iter().any(|existing| {
+                        if existing.locally_originated
+                            || existing.area != area
+                            || existing.nssa_type7 != nssa_type7
+                        {
+                            return false;
+                        }
+                        match existing.next_hop {
+                            OspfNextHop::Adjacency(existing_idx) => {
+                                existing_idx == adj_idx || {
+                                    let existing_adj = &in_edges[existing_idx as usize];
+                                    existing_adj.peer_ip == cand_adj.peer_ip
+                                        && existing_adj.egress_iface.as_ref()
+                                            == cand_adj.egress_iface.as_ref()
+                                }
+                            }
+                            _ => false,
+                        }
                     });
                     if already_present {
                         false
                     } else {
-                        group.push(OspfRoute {
-                            prefix,
-                            area,
-                            kind,
-                            cost,
-                            forwarder_cost,
-                            nssa_type7,
-                            next_hop: OspfNextHop::InterfaceAndIp {
-                                interface: Arc::clone(egress_iface),
-                                address: peer_ip,
-                            },
-                            locally_originated: false,
-                        });
+                        group.push(make_entry());
                         true
                     }
                 }
@@ -888,15 +1137,15 @@ pub(crate) fn append_ospf_rib_routes(
         return;
     };
     for &idx in indices {
-        let vrf = &ctx.nodes[idx].vrf;
+        let node = &ctx.nodes[idx];
         let routes = &ospf_state.tables[idx];
         if routes.is_empty() {
             continue;
         }
-        let bucket = dynamic_by_vrf.entry(vrf.clone()).or_default();
+        let bucket = dynamic_by_vrf.entry(node.vrf.clone()).or_default();
         bucket.reserve(routes.len());
-        for group in routes.values() {
-            for r in group {
+        for (&prefix, group) in routes {
+            for r in group.as_slice() {
                 if r.locally_originated {
                     continue;
                 }
@@ -907,11 +1156,11 @@ pub(crate) fn append_ospf_rib_routes(
                     OspfRouteKind::ExternalE2 => RouteProtocol::OspfE2,
                 };
                 bucket.push(RibRoute {
-                    prefix: r.prefix,
+                    prefix,
                     protocol,
                     admin_distance: OSPF_ADMIN_DISTANCE,
                     metric: r.cost,
-                    next_hop: r.next_hop.to_rib_next_hop(),
+                    next_hop: r.next_hop.to_rib_next_hop(&node.incoming_edges),
                     tag: None,
                 });
             }
@@ -923,7 +1172,7 @@ fn seed_abr_default_routes(
     ospf: &OspfProcess,
     adv: Option<&OspfAdvancedConfig>,
     active_areas: &BTreeSet<u32>,
-    bucket: &mut Vec<OspfRoute>,
+    bucket: &mut Vec<PrefixedOspfRoute>,
 ) {
     let default_prefix = default_ipv4_prefix();
     for &area_id in active_areas {
@@ -932,29 +1181,33 @@ fn seed_abr_default_routes(
         }
         let area_type = effective_area_type(ospf, adv, area_id);
         if area_type.auto_originates_abr_default() {
-            bucket.push(OspfRoute {
-                prefix: default_prefix,
-                area: area_id,
-                kind: OspfRouteKind::InterArea,
-                cost: 1,
-                forwarder_cost: 0,
-                nssa_type7: false,
-                next_hop: OspfNextHop::Discard,
-                locally_originated: true,
-            });
+            bucket.push((
+                default_prefix,
+                OspfRouteEntry {
+                    area: area_id,
+                    kind: OspfRouteKind::InterArea,
+                    cost: 1,
+                    forwarder_cost: 0,
+                    nssa_type7: false,
+                    next_hop: OspfNextHop::Discard,
+                    locally_originated: true,
+                },
+            ));
         } else if area_type.is_nssa_family()
             && adv.is_some_and(|a| a.nssa_default_originate.contains(&area_id))
         {
-            bucket.push(OspfRoute {
-                prefix: default_prefix,
-                area: area_id,
-                kind: OspfRouteKind::ExternalE2,
-                cost: 1,
-                forwarder_cost: 0,
-                nssa_type7: true,
-                next_hop: OspfNextHop::Discard,
-                locally_originated: true,
-            });
+            bucket.push((
+                default_prefix,
+                OspfRouteEntry {
+                    area: area_id,
+                    kind: OspfRouteKind::ExternalE2,
+                    cost: 1,
+                    forwarder_cost: 0,
+                    nssa_type7: true,
+                    next_hop: OspfNextHop::Discard,
+                    locally_originated: true,
+                },
+            ));
         }
     }
 }
@@ -965,7 +1218,7 @@ fn seed_redistributed_routes(
     adv: Option<&OspfAdvancedConfig>,
     active_areas: &BTreeSet<u32>,
     vrf_rib: &VrfRib,
-    bucket: &mut Vec<OspfRoute>,
+    bucket: &mut Vec<PrefixedOspfRoute>,
 ) {
     let default_prefix = default_ipv4_prefix();
     let normal_area = active_areas
@@ -1031,28 +1284,32 @@ fn seed_redistributed_routes(
         };
 
         if let Some(area) = normal_area {
-            bucket.push(OspfRoute {
-                prefix: route.prefix,
-                area,
-                kind,
-                cost: ctx.metric,
-                forwarder_cost: 0,
-                nssa_type7: false,
-                next_hop: OspfNextHop::Other(route.next_hop.clone()),
-                locally_originated: true,
-            });
+            bucket.push((
+                route.prefix,
+                OspfRouteEntry {
+                    area,
+                    kind,
+                    cost: ctx.metric,
+                    forwarder_cost: 0,
+                    nssa_type7: false,
+                    next_hop: OspfNextHop::Other(Box::new(route.next_hop.clone())),
+                    locally_originated: true,
+                },
+            ));
         }
         for &nssa_area in &nssa_areas {
-            bucket.push(OspfRoute {
-                prefix: route.prefix,
-                area: nssa_area,
-                kind,
-                cost: ctx.metric,
-                forwarder_cost: 0,
-                nssa_type7: true,
-                next_hop: OspfNextHop::Other(route.next_hop.clone()),
-                locally_originated: true,
-            });
+            bucket.push((
+                route.prefix,
+                OspfRouteEntry {
+                    area: nssa_area,
+                    kind,
+                    cost: ctx.metric,
+                    forwarder_cost: 0,
+                    nssa_type7: true,
+                    next_hop: OspfNextHop::Other(Box::new(route.next_hop.clone())),
+                    locally_originated: true,
+                },
+            ));
         }
     }
 }
@@ -1086,7 +1343,7 @@ fn seed_default_information_originate(
     adv: Option<&OspfAdvancedConfig>,
     active_areas: &BTreeSet<u32>,
     vrf_rib: &VrfRib,
-    bucket: &mut Vec<OspfRoute>,
+    bucket: &mut Vec<PrefixedOspfRoute>,
 ) {
     let Some(def_cfg) = adv.and_then(|a| a.default_information_originate.as_ref()) else {
         return;
@@ -1142,21 +1399,23 @@ fn seed_default_information_originate(
         .copied()
         .find(|&a| effective_area_type(ospf, adv, a) == OspfAreaType::Normal);
     if let Some(area) = normal_area {
-        bucket.push(OspfRoute {
-            prefix: default_prefix,
-            area,
-            kind,
-            cost: ctx.metric,
-            forwarder_cost: 0,
-            nssa_type7: false,
-            next_hop: OspfNextHop::Discard,
-            locally_originated: true,
-        });
+        bucket.push((
+            default_prefix,
+            OspfRouteEntry {
+                area,
+                kind,
+                cost: ctx.metric,
+                forwarder_cost: 0,
+                nssa_type7: false,
+                next_hop: OspfNextHop::Discard,
+                locally_originated: true,
+            },
+        ));
     }
 }
 
 fn evaluate_propagated_route(
-    r: &OspfRoute,
+    r: &OspfDeltaRoute,
     dst_area: u32,
     dst_area_type: OspfAreaType,
     src_is_abr: bool,
@@ -1245,4 +1504,103 @@ fn find_active_ospf_iface<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_prefix(octet: u8) -> IpPrefix {
+        IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, octet, 0), 24).expect("valid prefix"))
+    }
+
+    fn sample_entry(cost: u32, adj_idx: u32) -> OspfRouteEntry {
+        OspfRouteEntry {
+            area: 0,
+            cost,
+            forwarder_cost: cost,
+            next_hop: OspfNextHop::Adjacency(adj_idx),
+            kind: OspfRouteKind::IntraArea,
+            nssa_type7: false,
+            locally_originated: false,
+        }
+    }
+
+    #[test]
+    fn compact_ospf_type_sizes_stay_bounded() {
+        assert!(size_of::<OspfNextHop>() <= 16);
+        assert!(size_of::<OspfRouteEntry>() <= 32);
+        assert!(size_of::<OspfRouteGroup>() <= 40);
+        assert!(size_of::<OspfDeltaRoute>() <= 40);
+    }
+
+    #[test]
+    fn route_group_inline_single_and_ecmp_transitions() {
+        let p = sample_prefix(1);
+        let mut table = OspfTable::default();
+        assert!(insert_ospf_candidate(&mut table, p, sample_entry(10, 0)));
+        assert!(matches!(table.get(&p), Some(OspfRouteGroup::Single(_))));
+
+        // Equal-cost ECMP promotes to Multiple; duplicate and worse-cost are ignored.
+        assert!(insert_ospf_candidate(&mut table, p, sample_entry(10, 1)));
+        assert_eq!(table.get(&p).map(|g| g.as_slice().len()), Some(2));
+        assert!(!insert_ospf_candidate(&mut table, p, sample_entry(10, 1)));
+        assert!(!insert_ospf_candidate(&mut table, p, sample_entry(20, 2)));
+
+        // Better cost demotes back to inline Single.
+        assert!(insert_ospf_candidate(&mut table, p, sample_entry(5, 3)));
+        assert_eq!(table.get(&p).map(|g| g.best().cost), Some(5));
+    }
+
+    #[test]
+    fn route_group_sort_and_dedup_collapses_singleton() {
+        let mut grp = OspfRouteGroup::Multiple(vec![sample_entry(10, 0), sample_entry(10, 0)]);
+        grp.sort_and_dedup();
+        assert!(matches!(grp, OspfRouteGroup::Single(_)));
+    }
+
+    #[test]
+    fn push_deduped_delta_collapses_ecmp_next_hops() {
+        let p = sample_prefix(2);
+        let entries = vec![
+            sample_entry(10, 0),
+            sample_entry(10, 1),
+            sample_entry(10, 2),
+            sample_entry(10, 3),
+        ];
+        let mut delta = Vec::new();
+        push_deduped_delta(&mut delta, p, &entries);
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].prefix, p);
+        assert_eq!(delta[0].cost, 10);
+
+        // Distinct area is preserved.
+        let mut area1 = sample_entry(10, 4);
+        area1.area = 1;
+        let mut mixed = entries;
+        mixed.push(area1);
+        delta.clear();
+        push_deduped_delta(&mut delta, p, &mixed);
+        assert_eq!(delta.len(), 2);
+    }
+
+    #[test]
+    fn table_fingerprint_is_order_independent_and_sensitive() {
+        let p1 = sample_prefix(10);
+        let p2 = sample_prefix(20);
+
+        let mut t_a = OspfTable::default();
+        t_a.insert(p1, OspfRouteGroup::Single(sample_entry(10, 0)));
+        t_a.insert(p2, OspfRouteGroup::Single(sample_entry(20, 1)));
+
+        let mut t_b = OspfTable::default();
+        t_b.insert(p2, OspfRouteGroup::Single(sample_entry(20, 1)));
+        t_b.insert(p1, OspfRouteGroup::Single(sample_entry(10, 0)));
+
+        assert_eq!(fingerprint_ospf_table(&t_a), fingerprint_ospf_table(&t_b));
+
+        // Mutating cost changes fingerprint.
+        t_b.insert(p2, OspfRouteGroup::Single(sample_entry(21, 1)));
+        assert_ne!(fingerprint_ospf_table(&t_a), fingerprint_ospf_table(&t_b));
+    }
 }
