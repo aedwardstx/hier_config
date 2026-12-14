@@ -135,8 +135,8 @@ pub use rib::{
 pub use route_arena::{
     BgpPathAttrArena, BgpPathAttrs, CompactNextHop, ExtCommunityId, IfaceOrdinal, NeighborSlot,
     NextHopGroupArena, NextHopGroupId, PackedBgpEntry, PackedBgpTable, PackedRibEntry,
-    PackedVrfRib, PathAttrId, PrefixArena, PrefixId, RouteArena, VrfId, pack_community,
-    unpack_community,
+    PackedVrfRib, PathAttrId, PrefixArena, PrefixId, RouteArena, SharedRibCache, VrfId,
+    pack_community, unpack_community,
 };
 pub use symbolic::{
     DifferentialReachabilityResult, DispositionDiff, ReachabilityResult, SymbolicReachabilityEngine,
@@ -313,16 +313,9 @@ impl Dataplane {
             tracks,
         );
 
-        let packed = pack_control_plane_tables(
-            cp.ribs,
-            cp.bgp_loc_ribs,
-            cp.bgp_multipath_overrides,
-            cp.backup_bgp_overrides,
-        );
-
         let (fibs, lazy_fib_slots) = if lazy_fibs {
             let mut slots: BTreeMap<String, BTreeMap<String, OnceLock<VrfFib>>> = BTreeMap::new();
-            for (node, vrfs) in &packed.packed_ribs {
+            for (node, vrfs) in &cp.ribs {
                 let mut node_slots = BTreeMap::new();
                 for vrf in vrfs.keys() {
                     node_slots.insert(vrf.clone(), OnceLock::new());
@@ -331,10 +324,16 @@ impl Dataplane {
             }
             (OnceLock::new(), slots)
         } else {
-            let compiled =
-                compile_all_fibs_from_packed(&snapshot, &packed.packed_ribs, &packed.route_arena);
+            let compiled = compile_all_fibs_for_snapshot(&snapshot, &cp.ribs);
             (OnceLock::from(compiled), BTreeMap::new())
         };
+
+        let packed = pack_control_plane_tables(
+            cp.ribs,
+            cp.bgp_loc_ribs,
+            cp.bgp_multipath_overrides,
+            cp.backup_bgp_overrides,
+        );
 
         let unpacked_evpn_devices: BTreeMap<String, OnceLock<EvpnRib>> = cp
             .evpn_ribs
@@ -766,6 +765,7 @@ fn pack_control_plane_tables(
     >,
 ) -> PackedControlPlaneTables {
     let mut arena = RouteArena::new();
+    let mut rib_cache = SharedRibCache::new();
     let mut total_rib_routes = 0usize;
     let mut packed_ribs: BTreeMap<String, BTreeMap<String, PackedVrfRib>> = BTreeMap::new();
     let mut unpacked_vrf_ribs: BTreeMap<String, BTreeMap<String, OnceLock<VrfRib>>> =
@@ -776,7 +776,8 @@ fn pack_control_plane_tables(
         let mut node_slots = BTreeMap::new();
         for (vrf, rib) in vrfs {
             total_rib_routes += rib.all_routes().len();
-            let packed = rib.to_packed(&mut arena);
+            let mut packed = rib.to_packed(&mut arena);
+            rib_cache.intern_rib(&mut packed);
             node_packed.insert(vrf.clone(), packed);
             node_slots.insert(vrf, OnceLock::new());
         }
@@ -811,10 +812,9 @@ fn pack_control_plane_tables(
                 .into_iter()
                 .map(|(prefix, route)| (prefix, route.to_bgp_route()))
                 .collect();
-            node_loc_packed.insert(
-                vrf.clone(),
-                PackedBgpTable::from_bgp_loc_rib(&temp_loc, &mut arena),
-            );
+            let mut packed_loc = PackedBgpTable::from_bgp_loc_rib(&temp_loc, &mut arena);
+            rib_cache.intern_bgp(&mut packed_loc);
+            node_loc_packed.insert(vrf.clone(), packed_loc);
             node_loc_slots.insert(vrf.clone(), OnceLock::new());
 
             let compact_mp = node_mp_overrides

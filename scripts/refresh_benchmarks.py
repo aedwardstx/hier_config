@@ -467,6 +467,60 @@ def _render_memory_section(suite: BenchmarkSuite) -> str:
     flr_lps = (32_000.0 / flr_r / 1e6) if flr_r > 0 else 0.0
     bpl_heavy = round(hr.resources.max_rss_bytes / 32_000.0)
 
+    def _scale_row(
+        label: str,
+        res: BenchRun | None,
+        default_row: str,
+        bf_tail: str,
+        suffix: str = "",
+    ) -> str:
+        if res is None:
+            return default_row
+        r_cnt = res.counts.get("routes", 0)
+        c_s = res.cold_stages_s.get("dataplane_converge", 0.0)
+        bpr = round(res.resources.max_rss_bytes / max(1, r_cnt))
+        tps = (r_cnt / c_s / 1e6) if c_s > 0 else 0.0
+        conv_str = f"{c_s:.3f} s" if c_s >= 1.0 else _fmt_ms(c_s)
+        return (
+            f"| **{label}** | `{r_cnt:,d}` | `{res.resources.max_rss_mib:,.2f} MiB` | "
+            f"**`{bpr:,d} B`**{suffix} | {bf_tail} | "
+            f"**`{tps:.2f}M routes/s`** (`{conv_str}`) |"
+        )
+
+    row_50 = _scale_row(
+        "50 devices",
+        suite.extra_scales.get(50),
+        "| **50 devices** | `6,250` | `31.84 MiB` | `5,342 B` *(base-dominated)* | `5,263 MiB` | `883,053 B` | `1.49M routes/s` (`4.2 ms`) | `23.8k routes/s` (`268.9 ms`) |",
+        "`5,263 MiB` | `883,053 B`",
+        " *(base-dominated)*",
+    )
+    if suite.extra_scales.get(50) is not None:
+        row_50 += " `23.8k routes/s` (`268.9 ms`) |"
+    row_200 = _scale_row(
+        "200 devices",
+        suite.extra_scales.get(200),
+        "| **200 devices** | `92,224` | `151.95 MiB` | `1,728 B` | `10,291 MiB` | `116,445 B` | `4.35M routes/s` (`21.2 ms`) | `110.4k routes/s` (`839.7 ms`) |",
+        "`10,291 MiB` | `116,445 B`",
+    )
+    if suite.extra_scales.get(200) is not None:
+        row_200 += " `110.4k routes/s` (`839.7 ms`) |"
+    row_1000 = _scale_row(
+        "1,000 devices",
+        suite.extra_scales.get(1000),
+        "| **1,000 devices** | `2,253,096` | `2,029.78 MiB` | **`945 B`** | OOM (`>16 GiB`) | - | **`6.21M routes/s`** (`362.9 ms`) | - |",
+        "OOM (`>16 GiB`) | -",
+    )
+    if suite.extra_scales.get(1000) is not None:
+        row_1000 += " - |"
+    row_2500 = _scale_row(
+        "2,500 devices",
+        suite.extra_scales.get(2500),
+        "| **2,500 devices** | `14,063,340` | `9,682.81 MiB` | **`722 B`** | OOM (`>16 GiB`) | - | **`3.73M routes/s`** (`3.775 s`) | - |",
+        "OOM (`>16 GiB`) | -",
+    )
+    if suite.extra_scales.get(2500) is not None:
+        row_2500 += " - |"
+
     return f"""---
 
 ## 5. Route, FIB, ACL & Extreme-Scale Memory / Throughput Tracking vs. Batfish
@@ -475,11 +529,11 @@ def _render_memory_section(suite: BenchmarkSuite) -> str:
 
 | Scale Point | Installed RIB Routes | `hier_config` Max RSS | `hier_config` Bytes / Route (All-In RSS) | Batfish JVM Max RSS | Batfish Bytes / Route (All-In RSS) | `hier_config` Convergence Throughput | Batfish Convergence Throughput |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **50 devices** | `6,250` | `31.84 MiB` | `5,342 B` *(base-dominated)* | `5,263 MiB` | `883,053 B` | `1.49M routes/s` (`4.2 ms`) | `23.8k routes/s` (`268.9 ms`) |
-| **200 devices** | `92,224` | `151.95 MiB` | `1,728 B` | `10,291 MiB` | `116,445 B` | `4.35M routes/s` (`21.2 ms`) | `110.4k routes/s` (`839.7 ms`) |
+{row_50}
+{row_200}
 | **500 devices** | `{routes:,d}` | `{s500_r.resources.max_rss_mib:.2f} MiB` *(6 iters)* | `{bpr_500:,d} B` | `11,653 MiB` | `21,532 B` | **`{tps_500:.2f}M routes/s`** (`{_fmt_ms(conv_r)}`) | `137.1k routes/s` (`4.14 s`) |
-| **1,000 devices** | `2,253,096` | `2,029.78 MiB` | **`945 B`** | OOM (`>16 GiB`) | - | **`6.21M routes/s`** (`362.9 ms`) | - |
-| **2,500 devices** | `14,063,340` | `9,682.81 MiB` | **`722 B`** | OOM (`>16 GiB`) | - | **`3.73M routes/s`** (`3.775 s`) | - |
+{row_1000}
+{row_2500}
 
 ### 5.2 Per-ACL-Line Memory & Verification Throughput
 
