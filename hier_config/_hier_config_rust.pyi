@@ -988,6 +988,7 @@ class NetworkSnapshot:
         items: list[tuple[str, hier_config.models.Platform | str, str]],
         *,
         retain_residual: bool = False,
+        active_only: bool = True,
         preprocess: bool = True,
         detect_platform: bool = True,
         strict: bool = True,
@@ -1005,6 +1006,7 @@ class NetworkSnapshot:
         items: list[tuple[str, hier_config.models.Platform | str, str]],
         *,
         retain_residual: bool = False,
+        active_only: bool = True,
         preprocess: bool = True,
         detect_platform: bool = True,
         strict: bool = True,
@@ -1017,6 +1019,13 @@ class NetworkSnapshot:
 
         Returns a dict mapping failed `device_name -> error_message`, or raises
         `ValueError` if `strict=True` and any device failed.
+        """
+    def hydrate_device(self, device_name: str) -> int:
+        r"""
+        Promotes dormant structures for `device_name` into its active `NeutralConfig`
+        model (from `residual.tree` when retained, or by re-reading its registered
+        `DeviceSource` file in full lowering mode), invalidates cached topology and
+        dataplane state, and returns the number of dormant structures promoted.
         """
     def add_layer1_edge(
         self,
@@ -1477,7 +1486,11 @@ class NeutralConfig:
         """
     @classmethod
     def from_hconfig(
-        cls, hconfig: HConfig, *, retain_residual: bool = True
+        cls,
+        hconfig: HConfig,
+        *,
+        retain_residual: bool = True,
+        active_only: bool = False,
     ) -> NeutralConfig:
         r"""
         Lowers a vendor `HConfig` into a vendor-neutral `NeutralConfig`.
@@ -1486,6 +1499,9 @@ class NeutralConfig:
         preserved in `residual_config` for lossless same-vendor round-tripping.
         Set `retain_residual=False` for read-only fleet analysis to omit the
         residual `Tree` arena and cut memory consumption dramatically.
+        Set `active_only=True` to prune unreferenced or disabled policy/object
+        definitions into `dormant_structures` (leaving their source subtrees in
+        `residual_config` when `retain_residual=True`).
         """
     @staticmethod
     def preprocess_text(platform: hier_config.models.Platform | str, text: str) -> str:

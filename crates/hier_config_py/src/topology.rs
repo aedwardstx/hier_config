@@ -478,7 +478,8 @@ impl PyNetworkSnapshot {
         py: Python<'_>,
         #[gen_stub(override_type(type_repr="str", imports=()))] device_name: &str,
     ) -> PyResult<usize> {
-        let mut snap = NetworkSnapshot::clone(&self.snapshot_clone()?);
+        let snap_arc = self.snapshot_clone()?;
+        let mut snap = NetworkSnapshot::clone(&snap_arc);
         let name = device_name.to_owned();
         let (updated_snap, count) = py
             .detach(move || {

@@ -4,7 +4,7 @@
 
 ## Status
 
-- **State:** Proposed
+- **State:** ✅ Shipped
 - **Owner:** hier_config maintainers
 - **Last updated:** 2026-12-14
 - **Workflow:** interactive
@@ -206,8 +206,8 @@ Per the shared baseline `security.instructions.md`.
 
 ## Open Questions
 
-- [ ] **Default `LoweringMode` on standalone `NeutralConfig.from_hconfig()`:** Should `ActiveOnly` be the default only on `NetworkSnapshot` loaders (`load_files_parallel`, `load_devices_parallel`, `add_hconfig`) while standalone `NeutralConfig.from_hconfig()` defaults to `Full` (recommended for 100% backward compatibility with single-snippet inspection), or should `from_hconfig()` also default to `ActiveOnly`?
-- [ ] **Policies bound exclusively to administratively `shutdown` interfaces:** Should bindings on `shutdown` interfaces stay in the active root set so `no shutdown` on a `snap.fork()` branch is $O(1)$ zero-parse (recommended, `< 0.5%` RAM impact), or should `shutdown` interfaces be treated as dormant roots hydrated on `no shutdown`?
+- [x] **Default `LoweringMode` on standalone `NeutralConfig.from_hconfig()`:** — resolved: `active_only=True` defaults on `NetworkSnapshot` batch loaders (`load_files_parallel`, `load_devices_parallel`), while standalone `NeutralConfig.from_hconfig()` defaults to `active_only=False` (`Full`) with opt-in `active_only=True`.
+- [x] **Policies bound exclusively to administratively `shutdown` interfaces:** — resolved: configured interface bindings remain in the active root set even when `shutdown` (`< 0.5%` RAM, $O(1)$ `no shutdown` on `snap.fork()`).
 
 ## Cross-references
 
