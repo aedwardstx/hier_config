@@ -264,8 +264,8 @@ fn fixture_vlan_lag_vrf_r1_and_r2_ios_roundtrip_losslessly() {
     assert_eq!(lowered_r1.model.hostname.as_deref(), Some("r1-ios"));
     assert!(lowered_r1.model.vrfs.contains_key("BLUE"));
     assert!(lowered_r1.model.vrfs.contains_key("RED"));
-    // `address-family ipv4` stays in residual under `vrf definition BLUE/RED`.
-    assert_eq!(lowered_r1.residual.leaf_lineages().len(), 2);
+    // `address-family ipv4` under `vrf definition BLUE/RED` is now modeled cleanly.
+    assert!(lowered_r1.residual.is_empty());
 
     let po1_10 = &lowered_r1.model.interfaces["Port-channel1.10"];
     assert_eq!(po1_10.native_vlan, Some(10));
