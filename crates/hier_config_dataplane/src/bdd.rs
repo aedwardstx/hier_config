@@ -216,6 +216,12 @@ impl BddArena {
         self.live_nodes
     }
 
+    /// Returns the total number of allocated node slots (including the terminal sentinel
+    /// at index `0` and any currently freed slots).
+    pub const fn allocated_slots(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// Returns the configured maximum number of live non-terminal decision nodes.
     pub const fn max_nodes(&self) -> usize {
         self.max_nodes
@@ -226,51 +232,8 @@ impl BddArena {
         self.max_nodes = max_nodes;
     }
 
-    /// Reclaims all non-terminal nodes unreachable from `roots` via iterative
-    /// mark-and-sweep garbage collection, returning the number of freed nodes.
-    ///
-    /// Live `BddId` handles in `roots` (and all nodes reachable from them) remain
-    /// valid with unchanged indices.
-    pub fn collect_garbage(&mut self, roots: &[BddId]) -> usize {
-        if self.live_nodes == 0 {
-            return 0;
-        }
-        self.gc_gen = self.gc_gen.wrapping_add(1);
-        if self.gc_gen == 0 {
-            for node in &mut self.nodes {
-                node.mark_gen = 0;
-            }
-            self.gc_gen = 1;
-        }
-        let epoch = self.gc_gen;
-
-        let mut stack: Vec<u32> = Vec::with_capacity(roots.len().saturating_mul(2));
-        for &root in roots {
-            if !root.is_terminal() {
-                stack.push(root.slot());
-            }
-        }
-        while let Some(slot) = stack.pop() {
-            let idx = slot as usize;
-            let Some(node) = self.nodes.get_mut(idx) else {
-                continue;
-            };
-            if node.mark_gen == epoch {
-                continue;
-            }
-            node.mark_gen = epoch;
-            let lo = node.low;
-            let hi = node.high;
-            if !lo.is_terminal() {
-                stack.push(lo.slot());
-            }
-            if !hi.is_terminal() {
-                stack.push(hi.slot());
-            }
-        }
-
-        self.ctrl.fill(CTRL_EMPTY);
-        self.slots.fill(EMPTY_SLOT);
+    /// Clears the direct-mapped `and`, `xor`, and `ite` apply caches without reclaiming nodes.
+    pub fn clear_apply_caches(&mut self) {
         self.and_cache.fill(BinaryCacheEntry::EMPTY);
         if !self.xor_cache.is_empty() {
             self.xor_cache.fill(BinaryCacheEntry::EMPTY);
@@ -278,6 +241,34 @@ impl BddArena {
         if !self.ite_cache.is_empty() {
             self.ite_cache.fill(IteCacheEntry::EMPTY);
         }
+    }
+
+    /// Reclaims all non-terminal nodes unreachable from `roots` via iterative
+    /// mark-and-sweep garbage collection, returning the number of freed nodes.
+    ///
+    /// Live `BddId` handles in `roots` (and all nodes reachable from them) remain
+    /// valid with unchanged indices.
+    pub fn collect_garbage(&mut self, roots: &[BddId]) -> usize {
+        self.collect_garbage_since(1, roots)
+    }
+
+    /// Reclaims unreachable non-terminal nodes allocated at slot index `>= pinned_prefix`
+    /// while preserving all live nodes at slot index `< pinned_prefix` (and everything
+    /// reachable from either them or `roots`).
+    ///
+    /// This allows scoped algorithms (such as multi-origin symbolic reachability) to
+    /// sweep their own dead intermediate nodes without invalidating any `BddId` handles
+    /// created by the caller prior to `pinned_prefix = arena.allocated_slots()`.
+    pub fn collect_garbage_since(&mut self, pinned_prefix: usize, roots: &[BddId]) -> usize {
+        if self.live_nodes == 0 {
+            return 0;
+        }
+        let epoch = self.advance_gc_epoch();
+        self.mark_reachable_slots(pinned_prefix, roots, epoch);
+
+        self.ctrl.fill(CTRL_EMPTY);
+        self.slots.fill(EMPTY_SLOT);
+        self.clear_apply_caches();
 
         let prev_live = self.live_nodes;
         let mut new_live = 0usize;
@@ -299,6 +290,133 @@ impl BddArena {
 
         self.live_nodes = new_live;
         prev_live.saturating_sub(new_live)
+    }
+
+    fn advance_gc_epoch(&mut self) -> u16 {
+        self.gc_gen = self.gc_gen.wrapping_add(1);
+        if self.gc_gen == 0 {
+            for node in &mut self.nodes {
+                node.mark_gen = 0;
+            }
+            self.gc_gen = 1;
+        }
+        self.gc_gen
+    }
+
+    fn mark_reachable_slots(&mut self, pinned_prefix: usize, roots: &[BddId], epoch: u16) {
+        let mut stack: Vec<u32> = Vec::with_capacity(roots.len().saturating_mul(2));
+        if pinned_prefix > 1 {
+            for (i, &c) in self.ctrl.iter().enumerate() {
+                if c != CTRL_EMPTY && (self.slots[i] as usize) < pinned_prefix {
+                    stack.push(self.slots[i]);
+                }
+            }
+        }
+        for &root in roots {
+            if !root.is_terminal() {
+                stack.push(root.slot());
+            }
+        }
+        while let Some(slot) = stack.pop() {
+            let Some(node) = self.nodes.get_mut(slot as usize) else {
+                continue;
+            };
+            if node.mark_gen == epoch {
+                continue;
+            }
+            node.mark_gen = epoch;
+            let (lo, hi) = (node.low, node.high);
+            if !lo.is_terminal() {
+                stack.push(lo.slot());
+            }
+            if !hi.is_terminal() {
+                stack.push(hi.slot());
+            }
+        }
+    }
+
+    /// Walks a contiguous MSB-first range of variables `start_var..start_var + width`
+    /// starting at `id` and extracts the longest leading prefix of variables whose values
+    /// are uniquely fixed across every satisfying assignment of `id`.
+    ///
+    /// Returns `Some((bits, fixed_len))` where the top `fixed_len` bits of `bits`
+    /// (MSB-aligned in `u32`) hold the forced values and the remaining bits are zero.
+    /// Returns `None` if `id` is [`BddId::FALSE`].
+    pub fn fixed_leading_bits_u32(
+        &self,
+        id: BddId,
+        start_var: BddVar,
+        width: u8,
+    ) -> Option<(u32, u8)> {
+        if id.is_false() {
+            return None;
+        }
+        let max_bits = width.min(32);
+        let mut curr = id;
+        let mut bits = 0u32;
+        let mut len = 0u8;
+        for bit in 0..max_bits {
+            let Some((var, low, high)) = self.node(curr) else {
+                break;
+            };
+            let expected = start_var.saturating_add(u16::from(bit));
+            if var != expected {
+                break;
+            }
+            if low.is_false() {
+                bits |= 1u32 << (31 - bit);
+                curr = high;
+                len += 1;
+            } else if high.is_false() {
+                curr = low;
+                len += 1;
+            } else {
+                break;
+            }
+        }
+        Some((bits, len))
+    }
+
+    /// Walks a contiguous MSB-first range of variables `start_var..start_var + width`
+    /// starting at `id` and extracts the longest leading prefix of variables whose values
+    /// are uniquely fixed across every satisfying assignment of `id`.
+    ///
+    /// Returns `Some((bits, fixed_len))` where the top `fixed_len` bits of `bits`
+    /// (MSB-aligned in `u128`) hold the forced values and the remaining bits are zero.
+    /// Returns `None` if `id` is [`BddId::FALSE`].
+    pub fn fixed_leading_bits_u128(
+        &self,
+        id: BddId,
+        start_var: BddVar,
+        width: u8,
+    ) -> Option<(u128, u8)> {
+        if id.is_false() {
+            return None;
+        }
+        let max_bits = width.min(128);
+        let mut curr = id;
+        let mut bits = 0u128;
+        let mut len = 0u8;
+        for bit in 0..max_bits {
+            let Some((var, low, high)) = self.node(curr) else {
+                break;
+            };
+            let expected = start_var.saturating_add(u16::from(bit));
+            if var != expected {
+                break;
+            }
+            if low.is_false() {
+                bits |= 1u128 << (127 - bit);
+                curr = high;
+                len += 1;
+            } else if high.is_false() {
+                curr = low;
+                len += 1;
+            } else {
+                break;
+            }
+        }
+        Some((bits, len))
     }
 
     /// Returns `(var, low, high)` for a non-terminal node (with complement edge
@@ -940,4 +1058,109 @@ const fn hash_triple(a: BddId, b: BddId, c: BddId) -> usize {
     h ^= (c.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^= h >> 29;
     h as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_bits_u32(
+        arena: &mut BddArena,
+        start_var: BddVar,
+        bits: u32,
+        prefix_len: u8,
+    ) -> BddId {
+        let mut acc = BddId::TRUE;
+        for bit in (0..prefix_len).rev() {
+            let val = ((bits >> (31 - bit)) & 1) != 0;
+            acc = arena
+                .conj_var_above(start_var + u16::from(bit), val, acc)
+                .expect("encode bit");
+        }
+        acc
+    }
+
+    #[test]
+    fn fixed_leading_bits_u32_and_u128_extract_exact_prefixes() {
+        let mut arena = BddArena::new();
+        assert_eq!(arena.fixed_leading_bits_u32(BddId::FALSE, 1, 32), None);
+        assert_eq!(
+            arena.fixed_leading_bits_u32(BddId::TRUE, 1, 32),
+            Some((0, 0))
+        );
+
+        // /24 prefix with an extra constraint on a lower variable (e.g. dst_port at var 137).
+        let ip_24 = u32::from_be_bytes([172, 43, 214, 0]);
+        let p24 = encode_bits_u32(&mut arena, 1, ip_24, 24);
+        let port_bit = arena.literal(137, true).expect("port bit");
+        let p24_with_port = arena.and(p24, port_bit).expect("and");
+        assert_eq!(
+            arena.fixed_leading_bits_u32(p24_with_port, 1, 32),
+            Some((ip_24, 24))
+        );
+
+        // /32 exact host.
+        let ip_32 = u32::from_be_bytes([10, 20, 30, 40]);
+        let p32 = encode_bits_u32(&mut arena, 1, ip_32, 32);
+        assert_eq!(arena.fixed_leading_bits_u32(p32, 1, 32), Some((ip_32, 32)));
+
+        // Union of adjacent /24s (10.1.2.0/24 || 10.1.3.0/24) collapses to 10.1.2.0/23.
+        let a = encode_bits_u32(&mut arena, 1, u32::from_be_bytes([10, 1, 2, 0]), 24);
+        let b = encode_bits_u32(&mut arena, 1, u32::from_be_bytes([10, 1, 3, 0]), 24);
+        let union = arena.or(a, b).expect("or");
+        assert_eq!(
+            arena.fixed_leading_bits_u32(union, 1, 32),
+            Some((u32::from_be_bytes([10, 1, 2, 0]), 23))
+        );
+
+        // IPv6 /48 extraction.
+        let v6_bits: u128 = 0x2001_0db8_abcd_0000_0000_0000_0000_0000;
+        let mut v6_bdd = BddId::TRUE;
+        for bit in (0..48u8).rev() {
+            let val = ((v6_bits >> (127 - bit)) & 1) != 0;
+            v6_bdd = arena
+                .conj_var_above(1 + u16::from(bit), val, v6_bdd)
+                .expect("encode v6 bit");
+        }
+        assert_eq!(
+            arena.fixed_leading_bits_u128(v6_bdd, 1, 128),
+            Some((v6_bits, 48))
+        );
+    }
+
+    #[test]
+    fn collect_garbage_since_preserves_pinned_prefix_and_reclaims_scoped_garbage() {
+        let mut arena = BddArena::new();
+        // Caller-owned BDD created before the scoped operation.
+        let caller_bdd = encode_bits_u32(&mut arena, 1, u32::from_be_bytes([192, 168, 1, 0]), 24);
+        let pinned_prefix = arena.allocated_slots();
+
+        // Scoped operation allocates many temporary BDDs and retains only one root.
+        let mut kept = BddId::FALSE;
+        for i in 0u8..120 {
+            let tmp = encode_bits_u32(&mut arena, 1, u32::from_be_bytes([10, i, i, 0]), 24);
+            let combined = arena.or(kept, tmp).expect("or");
+            if i == 119 {
+                kept = tmp;
+            } else {
+                // Keep `combined` dead after next iteration.
+                let _ = combined;
+            }
+        }
+        let before = arena.node_count();
+        // Deliberately omit `caller_bdd` from `roots`: `pinned_prefix` must keep it alive!
+        let freed = arena.collect_garbage_since(pinned_prefix, &[kept]);
+        assert!(freed > 0, "expected dead scoped nodes to be freed");
+        assert!(arena.node_count() < before);
+
+        // Verify both `caller_bdd` and `kept` remain 100% intact.
+        assert_eq!(
+            arena.fixed_leading_bits_u32(caller_bdd, 1, 32),
+            Some((u32::from_be_bytes([192, 168, 1, 0]), 24))
+        );
+        assert_eq!(
+            arena.fixed_leading_bits_u32(kept, 1, 32),
+            Some((u32::from_be_bytes([10, 119, 119, 0]), 24))
+        );
+    }
 }
