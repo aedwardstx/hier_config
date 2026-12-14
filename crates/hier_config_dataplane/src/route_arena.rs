@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use hier_config_ir::{BgpOrigin, IpPrefix};
 use rustc_hash::FxHashMap;
@@ -955,10 +955,13 @@ fn hash_packed_bgp_entries(entries: &[PackedBgpEntry]) -> u128 {
 /// Content-addressing cache deduplicating structurally identical remote [`PackedRibEntry`]
 /// slices across [`PackedVrfRib`]s and identical [`PackedBgpEntry`] slices across
 /// [`PackedBgpTable`]s using a deterministic 128-bit hash + full slice equality verification.
+///
+/// Entries are held via [`Weak`] references so superseded slices are released as soon as all
+/// owning tables are dropped rather than being pinned in memory by the cache.
 #[derive(Debug, Default)]
 pub struct SharedRibCache {
-    rib_buckets: FxHashMap<u128, Vec<Arc<[PackedRibEntry]>>>,
-    bgp_buckets: FxHashMap<u128, Vec<Arc<[PackedBgpEntry]>>>,
+    rib_buckets: FxHashMap<u128, Vec<Weak<[PackedRibEntry]>>>,
+    bgp_buckets: FxHashMap<u128, Vec<Weak<[PackedBgpEntry]>>>,
 }
 
 impl SharedRibCache {
@@ -973,13 +976,19 @@ impl SharedRibCache {
     pub fn intern_rib(&mut self, rib: &mut PackedVrfRib) {
         let hash = hash_packed_rib_entries(&rib.shared_remote);
         let bucket = self.rib_buckets.entry(hash).or_default();
-        for existing in bucket.iter() {
-            if existing.as_ref() == rib.shared_remote.as_ref() {
-                rib.shared_remote = Arc::clone(existing);
-                return;
+        let mut idx = 0;
+        while idx < bucket.len() {
+            if let Some(upgraded) = bucket[idx].upgrade() {
+                if upgraded.as_ref() == rib.shared_remote.as_ref() {
+                    rib.shared_remote = upgraded;
+                    return;
+                }
+                idx += 1;
+            } else {
+                bucket.swap_remove(idx);
             }
         }
-        bucket.push(Arc::clone(&rib.shared_remote));
+        bucket.push(Arc::downgrade(&rib.shared_remote));
     }
 
     /// Deduplicates `table`'s [`PackedBgpEntry`] slice against previously interned BGP
@@ -987,25 +996,51 @@ impl SharedRibCache {
     pub fn intern_bgp(&mut self, table: &mut PackedBgpTable) {
         let hash = hash_packed_bgp_entries(&table.entries);
         let bucket = self.bgp_buckets.entry(hash).or_default();
-        for existing in bucket.iter() {
-            if existing.as_ref() == table.entries.as_ref() {
-                table.entries = Arc::clone(existing);
-                return;
+        let mut idx = 0;
+        while idx < bucket.len() {
+            if let Some(upgraded) = bucket[idx].upgrade() {
+                if upgraded.as_ref() == table.entries.as_ref() {
+                    table.entries = upgraded;
+                    return;
+                }
+                idx += 1;
+            } else {
+                bucket.swap_remove(idx);
             }
         }
-        bucket.push(Arc::clone(&table.entries));
+        bucket.push(Arc::downgrade(&table.entries));
     }
 
-    /// Returns the number of unique remote [`PackedRibEntry`] slices cached.
+    /// Returns the number of live unique remote [`PackedRibEntry`] slices cached.
     #[must_use]
     pub fn unique_rib_count(&self) -> usize {
-        self.rib_buckets.values().map(Vec::len).sum()
+        self.rib_buckets
+            .values()
+            .flat_map(|bucket| bucket.iter())
+            .filter(|w| w.strong_count() > 0)
+            .count()
     }
 
-    /// Returns the number of unique [`PackedBgpEntry`] slices cached.
+    /// Returns the number of live unique [`PackedBgpEntry`] slices cached.
     #[must_use]
     pub fn unique_bgp_count(&self) -> usize {
-        self.bgp_buckets.values().map(Vec::len).sum()
+        self.bgp_buckets
+            .values()
+            .flat_map(|bucket| bucket.iter())
+            .filter(|w| w.strong_count() > 0)
+            .count()
+    }
+
+    /// Removes all expired [`Weak`] entries and drops any buckets that become empty.
+    pub fn prune_dead(&mut self) {
+        self.rib_buckets.retain(|_, bucket| {
+            bucket.retain(|w| w.strong_count() > 0);
+            !bucket.is_empty()
+        });
+        self.bgp_buckets.retain(|_, bucket| {
+            bucket.retain(|w| w.strong_count() > 0);
+            !bucket.is_empty()
+        });
     }
 }
 
@@ -2053,5 +2088,100 @@ mod tests {
         assert!(!Arc::ptr_eq(bgp1.entries(), bgp3.entries()));
         assert_eq!(cache.unique_bgp_count(), 2);
         assert_eq!(bgp3.to_bgp_loc_rib(&arena), loc3);
+    }
+
+    fn build_test_bgp_loc_rib(peer_octet: u8, router_id_octet: u8) -> BTreeMap<IpPrefix, BgpRoute> {
+        let mut loc = BTreeMap::new();
+        for i in 0u8..4 {
+            let pfx = v4(10, 30, i, 0, 24);
+            loc.insert(
+                pfx,
+                BgpRoute {
+                    prefix: pfx,
+                    next_hop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, peer_octet)),
+                    is_ebgp: true,
+                    weight: 0,
+                    local_preference: 100,
+                    as_path: vec![65001],
+                    confed_as_path: Vec::new(),
+                    origin: BgpOrigin::Igp,
+                    med: 0,
+                    communities: BTreeSet::from(["65000:200".to_string()]),
+                    tag: None,
+                    origin_router_id: Ipv4Addr::new(192, 0, 2, router_id_octet),
+                    peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, peer_octet)),
+                    locally_originated: false,
+                },
+            );
+        }
+        loc
+    }
+
+    #[test]
+    fn shared_rib_cache_weak_releases_superseded_slices() {
+        let rib1 = build_symmetric_leaf_rib(
+            v4(10, 0, 0, 0, 30),
+            v4(192, 0, 2, 1, 32),
+            v4(198, 51, 100, 0, 30),
+            Ipv4Addr::new(198, 51, 100, 1),
+            None,
+        );
+        let rib2 = build_symmetric_leaf_rib(
+            v4(10, 250, 0, 0, 30),
+            v4(192, 0, 2, 2, 32),
+            v4(198, 51, 100, 4, 30),
+            Ipv4Addr::new(198, 51, 100, 5),
+            None,
+        );
+
+        let mut arena = RouteArena::new();
+        let mut cache = SharedRibCache::new();
+
+        // PackedVrfRib deduplication and release on drop.
+        let mut packed1 = PackedVrfRib::from_vrf_rib(&rib1, &mut arena);
+        let mut packed2 = PackedVrfRib::from_vrf_rib(&rib2, &mut arena);
+        cache.intern_rib(&mut packed1);
+        cache.intern_rib(&mut packed2);
+        assert!(Arc::ptr_eq(
+            packed1.shared_remote(),
+            packed2.shared_remote()
+        ));
+        assert_eq!(cache.unique_rib_count(), 1);
+
+        drop(packed1);
+        assert_eq!(cache.unique_rib_count(), 1);
+        drop(packed2);
+        assert_eq!(cache.unique_rib_count(), 0);
+
+        let mut packed3 = PackedVrfRib::from_vrf_rib(&rib1, &mut arena);
+        cache.intern_rib(&mut packed3);
+        assert_eq!(cache.unique_rib_count(), 1);
+        drop(packed3);
+        assert_eq!(cache.unique_rib_count(), 0);
+        cache.prune_dead();
+        assert!(cache.rib_buckets.is_empty());
+
+        // PackedBgpTable deduplication and release on drop.
+        let loc1 = build_test_bgp_loc_rib(1, 10);
+        let loc2 = build_test_bgp_loc_rib(5, 20);
+        let mut bgp1 = PackedBgpTable::from_bgp_loc_rib(&loc1, &mut arena);
+        let mut bgp2 = PackedBgpTable::from_bgp_loc_rib(&loc2, &mut arena);
+        cache.intern_bgp(&mut bgp1);
+        cache.intern_bgp(&mut bgp2);
+        assert!(Arc::ptr_eq(bgp1.entries(), bgp2.entries()));
+        assert_eq!(cache.unique_bgp_count(), 1);
+
+        drop(bgp1);
+        assert_eq!(cache.unique_bgp_count(), 1);
+        drop(bgp2);
+        assert_eq!(cache.unique_bgp_count(), 0);
+
+        let mut bgp3 = PackedBgpTable::from_bgp_loc_rib(&loc1, &mut arena);
+        cache.intern_bgp(&mut bgp3);
+        assert_eq!(cache.unique_bgp_count(), 1);
+        drop(bgp3);
+        assert_eq!(cache.unique_bgp_count(), 0);
+        cache.prune_dead();
+        assert!(cache.bgp_buckets.is_empty());
     }
 }
