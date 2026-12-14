@@ -1196,3 +1196,160 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
     assert!(stats["unique_prefixes"] > 0);
     assert!(stats["total_rib_routes"] > 0);
 }
+
+#[test]
+fn fork_with_snapshot_reuses_routing_state_on_acl_only_delta() {
+    let snap = build_multi_pod_fabric_snapshot();
+    let dp = Dataplane::from_snapshot(&snap);
+    assert!(dp.report().converged);
+    assert!(!dp.has_unpacked_ribs());
+
+    // Mutate only an interface packet-filter ACL on leaf1 Ethernet3 (host1-facing LAN).
+    let mut delta = snap;
+    let leaf1 = &mut delta.devices_mut().get_mut("leaf1").expect("leaf1").model;
+    let deny_h4 = hier_config_ir::AclLine {
+        name: None,
+        sequence: Some(10),
+        action: AclAction::Deny,
+        protocol: hier_config_ir::IpProtocol::Any,
+        src_prefix: None,
+        dst_prefix: Some(Ipv4Prefix::new(v4_addr("10.10.4.10"), 32).expect("v4 prefix")),
+        src_ports: Vec::new(),
+        dst_ports: Vec::new(),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        log: false,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
+    };
+    let permit_any = hier_config_ir::AclLine {
+        name: None,
+        sequence: Some(20),
+        action: AclAction::Permit,
+        protocol: hier_config_ir::IpProtocol::Any,
+        src_prefix: None,
+        dst_prefix: None,
+        src_ports: Vec::new(),
+        dst_ports: Vec::new(),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        log: false,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
+    };
+    leaf1.ipv4_acls.insert(
+        "BLOCK_HOST4".to_string(),
+        hier_config_ir::IpAccessList {
+            name: "BLOCK_HOST4".to_string(),
+            lines: vec![deny_h4, permit_any],
+        },
+    );
+    leaf1
+        .interfaces
+        .get_mut("Ethernet3")
+        .expect("leaf1 Ethernet3")
+        .ingress_ipv4_acl = Some("BLOCK_HOST4".to_string());
+
+    let forked = dp.fork_with_snapshot(&delta);
+
+    // O(1) zero-reconvergence reuse: identical RouteArena Arc and no unpacked RIBs materialized.
+    assert!(
+        std::sync::Arc::ptr_eq(dp.route_arena(), forked.route_arena()),
+        "ACL-only delta must share RouteArena via Arc::ptr_eq"
+    );
+    assert!(
+        !forked.has_unpacked_ribs(),
+        "fork_with_snapshot must not materialize unpacked RIBs"
+    );
+
+    // Concrete traceroute sees the new ACL deny on the forked dataplane while base still accepts.
+    let flow = icmp_v4_flow(v4_addr("10.10.1.10"), v4_addr("10.10.4.10"));
+    let base_traces =
+        TracerouteEngine::new(&dp).trace(&StartLocation::node_vrf("host1", DEFAULT_VRF), flow);
+    assert!(
+        base_traces
+            .iter()
+            .all(|t| t.disposition == FlowDisposition::Accepted)
+    );
+    let forked_traces =
+        TracerouteEngine::new(&forked).trace(&StartLocation::node_vrf("host1", DEFAULT_VRF), flow);
+    assert_eq!(forked_traces.len(), 1);
+    assert_eq!(forked_traces[0].disposition, FlowDisposition::DeniedIn);
+
+    // Symbolic differentialReachability detects the newly blocked traffic.
+    let mut arena = BddArena::new();
+    let dst_h4 = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, hs_v4("10.10.4.10/32"))
+        .expect("dst h4 bdd");
+    let diff = SymbolicReachabilityEngine::differential_reachability(
+        &mut arena,
+        &dp,
+        &forked,
+        &StartLocation::node_vrf("host1", DEFAULT_VRF),
+        dst_h4,
+        &[FlowDisposition::Accepted],
+    )
+    .expect("differential reachability on ACL-only fork");
+    assert!(diff.has_differences());
+    let witness = diff
+        .decreased_witness(&arena)
+        .expect("expected decreased reachability witness for blocked host4");
+    assert_eq!(witness.dst_ip, IpAddr::V4(v4_addr("10.10.4.10")));
+}
+
+#[test]
+fn fork_with_snapshot_reconverges_on_routing_delta() {
+    let snap = build_multi_pod_fabric_snapshot();
+    let dp = Dataplane::from_snapshot(&snap);
+    assert!(dp.report().converged);
+
+    // Mutate routing state on leaf1: shut down Ethernet1 (to spine1) and add a Null0 static route.
+    let mut delta = snap;
+    let leaf1 = &mut delta.devices_mut().get_mut("leaf1").expect("leaf1").model;
+    leaf1
+        .interfaces
+        .get_mut("Ethernet1")
+        .expect("leaf1 Ethernet1")
+        .enabled = false;
+    leaf1.static_routes.push(make_static(
+        DEFAULT_VRF,
+        "198.18.0.0/24",
+        StaticRouteNextHop::Discard,
+        None,
+        None,
+    ));
+
+    let forked = dp.fork_with_snapshot(&delta);
+    assert!(forked.report().converged);
+
+    // Must reconverge with a fresh RouteArena rather than reusing the stale routing state.
+    assert!(
+        !std::sync::Arc::ptr_eq(dp.route_arena(), forked.route_arena()),
+        "routing delta must trigger full reconvergence"
+    );
+
+    // New Null0 static route is present in forked FIB/RIB and absent in base.
+    let base_fib = dp.vrf_fib("leaf1", DEFAULT_VRF).expect("base leaf1 FIB");
+    assert_ne!(
+        base_fib.lookup(IpAddr::V4(v4_addr("198.18.0.1"))),
+        Some(&[FibAction::DropNullRoute][..])
+    );
+    let forked_fib = forked
+        .vrf_fib("leaf1", DEFAULT_VRF)
+        .expect("forked leaf1 FIB");
+    assert_eq!(
+        forked_fib.lookup(IpAddr::V4(v4_addr("198.18.0.1"))),
+        Some(&[FibAction::DropNullRoute][..])
+    );
+
+    // Shutting Ethernet1 shifts host1 -> host4 forwarding to single-path via spine2.
+    let flow = icmp_v4_flow(v4_addr("10.10.1.10"), v4_addr("10.10.4.10"));
+    let traces =
+        TracerouteEngine::new(&forked).trace(&StartLocation::node_vrf("host1", DEFAULT_VRF), flow);
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
+    assert_eq!(traces[0].hops[2].node, "spine2");
+}

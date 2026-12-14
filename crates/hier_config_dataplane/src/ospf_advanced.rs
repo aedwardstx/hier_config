@@ -686,6 +686,7 @@ pub(crate) fn step_ospf_state_in_place(
 
 /// Converges per-`(device, vrf)` OSPF tables to a fixed point using frontier-based
 /// monotonic Bellman-Ford propagation over [`OspfContext`].
+#[allow(dead_code)]
 pub(crate) fn compute_next_ospf_state(
     iter: usize,
     max_steps: usize,

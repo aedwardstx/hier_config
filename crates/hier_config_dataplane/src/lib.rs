@@ -77,7 +77,8 @@ pub use evpn::{CompactEvpnRib, CompactEvpnTables, EvpnRib, EvpnTables};
 pub use fdd::{CompiledFddAcl, FddArena, FddField, FddId, IntervalEdge};
 pub use fib::{
     FibAction, FibDeviceBinding, RelativeFibAction, RelativeVrfFib, SharedFibCache, SharedFibTrie,
-    VrfFib, compile_device_fibs, compile_device_fibs_shared, compile_host_fibs,
+    VrfFib, compile_device_fibs, compile_device_fibs_from_packed_shared,
+    compile_device_fibs_shared, compile_host_fibs, compile_host_fibs_from_packed_shared,
     compile_host_fibs_shared,
 };
 pub use firewall::{
@@ -169,8 +170,7 @@ type LazyBgpMultiMap =
     BTreeMap<String, BTreeMap<String, OnceLock<BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>>>;
 
 #[derive(Debug)]
-struct DataplaneInner {
-    snapshot: Arc<NetworkSnapshot>,
+struct ConvergedState {
     topology: Arc<SynthesizedTopology>,
     route_arena: Arc<RouteArena>,
     packed_ribs: BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
@@ -193,6 +193,12 @@ struct DataplaneInner {
     lazy_fib_slots: BTreeMap<String, BTreeMap<String, OnceLock<VrfFib>>>,
     tracks: TrackEvaluator,
     report: DataplaneReport,
+}
+
+#[derive(Debug)]
+struct DataplaneInner {
+    snapshot: Arc<NetworkSnapshot>,
+    converged: Arc<ConvergedState>,
 }
 
 /// Compiled multi-device dataplane synthesized from a [`NetworkSnapshot`].
@@ -313,9 +319,36 @@ impl Dataplane {
             tracks,
         );
 
+        let mut arena = cp.route_arena;
+        let mut rib_cache = cp.rib_cache;
+        let packed_ribs = cp.packed_ribs;
+        let total_rib_routes = cp.total_rib_routes;
+
+        let unpacked_vrf_ribs: BTreeMap<String, BTreeMap<String, OnceLock<VrfRib>>> = packed_ribs
+            .iter()
+            .map(|(node, vrfs)| {
+                let slots = vrfs
+                    .keys()
+                    .map(|vrf| (vrf.clone(), OnceLock::new()))
+                    .collect();
+                (node.clone(), slots)
+            })
+            .collect();
+
+        // Pack and drop BGP tables immediately before FIB compilation to minimize peak RSS.
+        let packed_bgp = pack_bgp_tables(
+            cp.bgp_loc_ribs,
+            cp.bgp_multipath_overrides,
+            cp.backup_bgp_overrides,
+            &mut arena,
+            &mut rib_cache,
+        );
+        drop(rib_cache);
+        let route_arena = Arc::new(arena);
+
         let (fibs, lazy_fib_slots) = if lazy_fibs {
             let mut slots: BTreeMap<String, BTreeMap<String, OnceLock<VrfFib>>> = BTreeMap::new();
-            for (node, vrfs) in &cp.ribs {
+            for (node, vrfs) in &packed_ribs {
                 let mut node_slots = BTreeMap::new();
                 for vrf in vrfs.keys() {
                     node_slots.insert(vrf.clone(), OnceLock::new());
@@ -324,16 +357,9 @@ impl Dataplane {
             }
             (OnceLock::new(), slots)
         } else {
-            let compiled = compile_all_fibs_for_snapshot(&snapshot, &cp.ribs);
+            let compiled = compile_all_fibs_from_packed(&snapshot, &packed_ribs, &route_arena);
             (OnceLock::from(compiled), BTreeMap::new())
         };
-
-        let packed = pack_control_plane_tables(
-            cp.ribs,
-            cp.bgp_loc_ribs,
-            cp.bgp_multipath_overrides,
-            cp.backup_bgp_overrides,
-        );
 
         let unpacked_evpn_devices: BTreeMap<String, OnceLock<EvpnRib>> = cp
             .evpn_ribs
@@ -345,69 +371,114 @@ impl Dataplane {
         Self {
             inner: Arc::new(DataplaneInner {
                 snapshot,
-                topology,
-                route_arena: packed.route_arena,
-                packed_ribs: packed.packed_ribs,
-                total_rib_routes: packed.total_rib_routes,
-                packed_bgp_loc: packed.packed_bgp_loc,
-                packed_bgp_multipath: packed.packed_bgp_multipath,
-                packed_backup_bgp: packed.packed_backup_bgp,
-                unpacked_ribs: OnceLock::new(),
-                unpacked_vrf_ribs: packed.unpacked_vrf_ribs,
-                unpacked_bgp_loc: packed.unpacked_bgp_loc,
-                unpacked_bgp_multipath: packed.unpacked_bgp_multipath,
-                unpacked_backup_bgp: packed.unpacked_backup_bgp,
-                isis_adjacencies: cp.isis_adjacencies,
-                eigrp_adjacencies: cp.eigrp_adjacencies,
-                compact_evpn: cp.evpn_ribs,
-                unpacked_evpn: OnceLock::new(),
-                unpacked_evpn_devices,
-                vrf_leaks: cp.vrf_leaks,
-                fibs,
-                lazy_fib_slots,
-                tracks: tracks.clone(),
-                report: cp.report,
+                converged: Arc::new(ConvergedState {
+                    topology,
+                    route_arena,
+                    packed_ribs,
+                    total_rib_routes,
+                    packed_bgp_loc: packed_bgp.packed_bgp_loc,
+                    packed_bgp_multipath: packed_bgp.packed_bgp_multipath,
+                    packed_backup_bgp: packed_bgp.packed_backup_bgp,
+                    unpacked_ribs: OnceLock::new(),
+                    unpacked_vrf_ribs,
+                    unpacked_bgp_loc: packed_bgp.unpacked_bgp_loc,
+                    unpacked_bgp_multipath: packed_bgp.unpacked_bgp_multipath,
+                    unpacked_backup_bgp: packed_bgp.unpacked_backup_bgp,
+                    isis_adjacencies: cp.isis_adjacencies,
+                    eigrp_adjacencies: cp.eigrp_adjacencies,
+                    compact_evpn: cp.evpn_ribs,
+                    unpacked_evpn: OnceLock::new(),
+                    unpacked_evpn_devices,
+                    vrf_leaks: cp.vrf_leaks,
+                    fibs,
+                    lazy_fib_slots,
+                    tracks: tracks.clone(),
+                    report: cp.report,
+                }),
             }),
         }
     }
 
-    fn compile_single_vrf_fib(&self, node: &str, vrf: &str) -> VrfFib {
-        if let Some(all) = self.inner.unpacked_ribs.get()
-            && let Some(rib) = all.get(node).and_then(|m| m.get(vrf))
-        {
-            return self.compile_vrf_fib_from_rib(node, vrf, rib);
+    /// Incrementally forks this [`Dataplane`] onto `delta_snapshot`.
+    ///
+    /// When all routing- and topology-relevant inputs (L1/L2/L3 topology, interfaces,
+    /// VRFs, static routes, IGP/BGP/EVPN/VRF-leak processes, route policies, and any
+    /// ACLs referenced by route-filtering policies) are identical between `self.snapshot()`
+    /// and `delta_snapshot` — such as ACL-, firewall-, NAT-, or PBR-only deltas — the
+    /// returned [`Dataplane`] shares `self`'s converged topology, [`RouteArena`], packed
+    /// RIB/BGP tables, and compiled FIB tries in `O(1)` via [`Arc`] with zero re-convergence.
+    ///
+    /// Otherwise, falls back to full control-plane convergence on `delta_snapshot`.
+    #[must_use]
+    pub fn fork_with_snapshot(&self, delta_snapshot: &NetworkSnapshot) -> Self {
+        if routing_inputs_equal(&self.inner.snapshot, delta_snapshot) {
+            return Self {
+                inner: Arc::new(DataplaneInner {
+                    snapshot: Arc::new(delta_snapshot.clone()),
+                    converged: Arc::clone(&self.inner.converged),
+                }),
+            };
         }
-        let Some(packed) = self.inner.packed_ribs.get(node).and_then(|m| m.get(vrf)) else {
-            return VrfFib::new(vrf);
-        };
-        let rib = packed.to_vrf_rib(&self.inner.route_arena);
-        self.compile_vrf_fib_from_rib(node, vrf, &rib)
+        let lazy_fibs = self.inner.converged.fibs.get().is_none()
+            && !self.inner.converged.lazy_fib_slots.is_empty();
+        Self::from_snapshot_with_options(
+            delta_snapshot,
+            MAX_CONTROL_PLANE_ITERATIONS,
+            &self.inner.converged.tracks,
+            lazy_fibs,
+        )
     }
 
-    fn compile_vrf_fib_from_rib(&self, node: &str, vrf: &str, rib: &VrfRib) -> VrfFib {
+    fn compile_single_vrf_fib(&self, node: &str, vrf: &str) -> VrfFib {
+        let Some(packed) = self
+            .inner
+            .converged
+            .packed_ribs
+            .get(node)
+            .and_then(|m| m.get(vrf))
+        else {
+            return VrfFib::new(vrf);
+        };
+        let mut cache = SharedFibCache::new();
         if let Some(device) = self.inner.snapshot.devices().get(node) {
             let local_by_vrf = fib::collect_device_local_ips(&device.model);
             let empty = std::collections::BTreeSet::new();
             let local_ips = local_by_vrf.get(vrf).unwrap_or(&empty);
-            return VrfFib::from_rib(rib, local_ips);
+            return VrfFib::from_packed_rib_shared(
+                packed,
+                &self.inner.converged.route_arena,
+                local_ips,
+                &mut cache,
+            );
         }
         if let Some(host) = self.inner.snapshot.hosts().get(node) {
             let local_ips = fib::collect_host_local_ips(host);
-            return VrfFib::from_rib(rib, &local_ips);
+            return VrfFib::from_packed_rib_shared(
+                packed,
+                &self.inner.converged.route_arena,
+                &local_ips,
+                &mut cache,
+            );
         }
-        VrfFib::from_rib(rib, &std::collections::BTreeSet::new())
+        VrfFib::from_packed_rib_shared(
+            packed,
+            &self.inner.converged.route_arena,
+            &std::collections::BTreeSet::new(),
+            &mut cache,
+        )
     }
 
     /// Returns the shared [`RouteArena`] backing all packed RIB and BGP tables.
     #[must_use]
     pub fn route_arena(&self) -> &Arc<RouteArena> {
-        &self.inner.route_arena
+        &self.inner.converged.route_arena
     }
 
     /// Returns the compact [`PackedVrfRib`] for `(node, vrf)`, if present.
     #[must_use]
     pub fn packed_vrf_rib(&self, node: &str, vrf: &str) -> Option<&PackedVrfRib> {
         self.inner
+            .converged
             .packed_ribs
             .get(node)
             .and_then(|vrfs| vrfs.get(vrf))
@@ -416,25 +487,26 @@ impl Dataplane {
     /// Returns all per-node, per-VRF compact [`PackedVrfRib`] tables without unpacking.
     #[must_use]
     pub fn packed_ribs(&self) -> &BTreeMap<String, BTreeMap<String, PackedVrfRib>> {
-        &self.inner.packed_ribs
+        &self.inner.converged.packed_ribs
     }
 
     /// Returns `true` if the full unpacked [`VrfRib`] cache has been materialized.
     #[must_use]
     pub fn has_unpacked_ribs(&self) -> bool {
-        self.inner.unpacked_ribs.get().is_some()
+        self.inner.converged.unpacked_ribs.get().is_some()
     }
 
     /// Returns all per-node, per-VRF compact [`PackedBgpTable`] Loc-RIBs without unpacking.
     #[must_use]
     pub fn packed_bgp_loc_ribs(&self) -> &BTreeMap<String, BTreeMap<String, PackedBgpTable>> {
-        &self.inner.packed_bgp_loc
+        &self.inner.converged.packed_bgp_loc
     }
 
     /// Returns the compact [`PackedBgpTable`] Loc-RIB for `(node, vrf)`, if present.
     #[must_use]
     pub fn packed_bgp_routes(&self, node: &str, vrf: &str) -> Option<&PackedBgpTable> {
         self.inner
+            .converged
             .packed_bgp_loc
             .get(node)
             .and_then(|vrfs| vrfs.get(vrf))
@@ -442,12 +514,12 @@ impl Dataplane {
 
     /// Returns the control-plane convergence report for this dataplane.
     pub fn report(&self) -> &DataplaneReport {
-        &self.inner.report
+        &self.inner.converged.report
     }
 
     /// Returns the [`TrackEvaluator`] used to build this dataplane.
     pub fn tracks(&self) -> &TrackEvaluator {
-        &self.inner.tracks
+        &self.inner.converged.tracks
     }
 
     /// Returns the converged BGP Loc-RIB for `(node, vrf)`, if present.
@@ -456,13 +528,16 @@ impl Dataplane {
         node: &str,
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, BgpRoute>> {
-        let slot = self.inner.unpacked_bgp_loc.get(node)?.get(vrf)?;
+        let slot = self.inner.converged.unpacked_bgp_loc.get(node)?.get(vrf)?;
         Some(slot.get_or_init(|| {
             self.inner
+                .converged
                 .packed_bgp_loc
                 .get(node)
                 .and_then(|m| m.get(vrf))
-                .map_or_else(BTreeMap::new, |p| p.to_bgp_loc_rib(&self.inner.route_arena))
+                .map_or_else(BTreeMap::new, |p| {
+                    p.to_bgp_loc_rib(&self.inner.converged.route_arena)
+                })
         }))
     }
 
@@ -472,17 +547,27 @@ impl Dataplane {
         node: &str,
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>> {
-        let slot = self.inner.unpacked_bgp_multipath.get(node)?.get(vrf)?;
+        let slot = self
+            .inner
+            .converged
+            .unpacked_bgp_multipath
+            .get(node)?
+            .get(vrf)?;
         Some(slot.get_or_init(|| {
             let entry = self
                 .inner
+                .converged
                 .packed_bgp_multipath
                 .get(node)
                 .and_then(|m| m.get(vrf));
             unpack_compact_bgp_multi(
                 entry,
-                self.inner.packed_bgp_loc.get(node).and_then(|m| m.get(vrf)),
-                &self.inner.route_arena,
+                self.inner
+                    .converged
+                    .packed_bgp_loc
+                    .get(node)
+                    .and_then(|m| m.get(vrf)),
+                &self.inner.converged.route_arena,
             )
         }))
     }
@@ -493,52 +578,64 @@ impl Dataplane {
         node: &str,
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>> {
-        let slot = self.inner.unpacked_backup_bgp.get(node)?.get(vrf)?;
+        let slot = self
+            .inner
+            .converged
+            .unpacked_backup_bgp
+            .get(node)?
+            .get(vrf)?;
         Some(slot.get_or_init(|| {
             let entry = self
                 .inner
+                .converged
                 .packed_backup_bgp
                 .get(node)
                 .and_then(|m| m.get(vrf));
             unpack_compact_bgp_multi(
                 entry,
-                self.inner.packed_bgp_loc.get(node).and_then(|m| m.get(vrf)),
-                &self.inner.route_arena,
+                self.inner
+                    .converged
+                    .packed_bgp_loc
+                    .get(node)
+                    .and_then(|m| m.get(vrf)),
+                &self.inner.converged.route_arena,
             )
         }))
     }
 
     /// Returns all established directed IS-IS L1/L2 adjacencies in this dataplane.
     pub fn isis_adjacencies(&self) -> &[IsisAdjacency] {
-        &self.inner.isis_adjacencies
+        &self.inner.converged.isis_adjacencies
     }
 
     /// Returns all established directed EIGRP adjacencies in this dataplane.
     pub fn eigrp_adjacencies(&self) -> &[EigrpAdjacency] {
-        &self.inner.eigrp_adjacencies
+        &self.inner.converged.eigrp_adjacencies
     }
 
     /// Returns the compact deduplicated [`CompactEvpnTables`] backing EVPN RIB queries.
     #[must_use]
     pub fn compact_evpn_tables(&self) -> &CompactEvpnTables {
-        &self.inner.compact_evpn
+        &self.inner.converged.compact_evpn
     }
 
     /// Returns all per-device converged EVPN RIBs (materializing from compact tables on demand).
     pub fn evpn_ribs(&self) -> &EvpnTables {
         self.inner
+            .converged
             .unpacked_evpn
-            .get_or_init(|| self.inner.compact_evpn.unpack_all())
+            .get_or_init(|| self.inner.converged.compact_evpn.unpack_all())
     }
 
     /// Returns the converged [`EvpnRib`] for `node`, if present (materializing on demand).
     pub fn evpn_rib(&self, node: &str) -> Option<&EvpnRib> {
-        if let Some(all) = self.inner.unpacked_evpn.get() {
+        if let Some(all) = self.inner.converged.unpacked_evpn.get() {
             return all.get(node);
         }
-        let slot = self.inner.unpacked_evpn_devices.get(node)?;
+        let slot = self.inner.converged.unpacked_evpn_devices.get(node)?;
         Some(slot.get_or_init(|| {
             self.inner
+                .converged
                 .compact_evpn
                 .unpack_device(node)
                 .unwrap_or_default()
@@ -547,12 +644,16 @@ impl Dataplane {
 
     /// Returns all cross-VRF leaked route provenance records per device.
     pub fn vrf_leaks(&self) -> &BTreeMap<String, Vec<hier_config_ir::CrossVrfRouteProvenance>> {
-        &self.inner.vrf_leaks
+        &self.inner.converged.vrf_leaks
     }
 
     /// Returns the cross-VRF leaked route provenance records for `node`.
     pub fn vrf_leak_provenance(&self, node: &str) -> &[hier_config_ir::CrossVrfRouteProvenance] {
-        self.inner.vrf_leaks.get(node).map_or(&[], Vec::as_slice)
+        self.inner
+            .converged
+            .vrf_leaks
+            .get(node)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Returns the underlying [`NetworkSnapshot`].
@@ -562,28 +663,27 @@ impl Dataplane {
 
     /// Returns the synthesized L1/L2/L3 topology.
     pub fn topology(&self) -> &SynthesizedTopology {
-        &self.inner.topology
+        &self.inner.converged.topology
     }
 
     /// Returns all per-node, per-VRF RIBs (materializing from packed tables on demand).
     pub fn ribs(&self) -> &BTreeMap<String, BTreeMap<String, VrfRib>> {
-        self.inner
-            .unpacked_ribs
-            .get_or_init(|| unpack_all_ribs(&self.inner.packed_ribs, &self.inner.route_arena))
+        self.inner.converged.unpacked_ribs.get_or_init(|| {
+            unpack_all_ribs(
+                &self.inner.converged.packed_ribs,
+                &self.inner.converged.route_arena,
+            )
+        })
     }
 
     /// Returns all per-node, per-VRF FIBs (compiling and deduplicating lazily if needed).
     pub fn fibs(&self) -> &BTreeMap<String, BTreeMap<String, VrfFib>> {
-        self.inner.fibs.get_or_init(|| {
-            if let Some(all_ribs) = self.inner.unpacked_ribs.get() {
-                compile_all_fibs_for_snapshot(&self.inner.snapshot, all_ribs)
-            } else {
-                compile_all_fibs_from_packed(
-                    &self.inner.snapshot,
-                    &self.inner.packed_ribs,
-                    &self.inner.route_arena,
-                )
-            }
+        self.inner.converged.fibs.get_or_init(|| {
+            compile_all_fibs_from_packed(
+                &self.inner.snapshot,
+                &self.inner.converged.packed_ribs,
+                &self.inner.converged.route_arena,
+            )
         })
     }
 
@@ -594,18 +694,19 @@ impl Dataplane {
 
     /// Returns the [`VrfRib`] for `(node, vrf)`, if present.
     pub fn vrf_rib(&self, node: &str, vrf: &str) -> Option<&VrfRib> {
-        if let Some(all) = self.inner.unpacked_ribs.get() {
+        if let Some(all) = self.inner.converged.unpacked_ribs.get() {
             return all.get(node).and_then(|vrfs| vrfs.get(vrf));
         }
-        let slot = self.inner.unpacked_vrf_ribs.get(node)?.get(vrf)?;
+        let slot = self.inner.converged.unpacked_vrf_ribs.get(node)?.get(vrf)?;
         Some(slot.get_or_init(|| {
             self.inner
+                .converged
                 .packed_ribs
                 .get(node)
                 .and_then(|vrfs| vrfs.get(vrf))
                 .map_or_else(
                     || VrfRib::new(vrf),
-                    |packed| packed.to_vrf_rib(&self.inner.route_arena),
+                    |packed| packed.to_vrf_rib(&self.inner.converged.route_arena),
                 )
         }))
     }
@@ -618,20 +719,21 @@ impl Dataplane {
     /// Returns the [`VrfFib`] for `(node, vrf)`, compiling only that VRF's slot on demand
     /// when constructed via [`Self::from_snapshot_lazy`].
     pub fn vrf_fib(&self, node: &str, vrf: &str) -> Option<&VrfFib> {
-        if let Some(all) = self.inner.fibs.get() {
+        if let Some(all) = self.inner.converged.fibs.get() {
             return all.get(node).and_then(|vrfs| vrfs.get(vrf));
         }
-        let slot = self.inner.lazy_fib_slots.get(node)?.get(vrf)?;
+        let slot = self.inner.converged.lazy_fib_slots.get(node)?.get(vrf)?;
         Some(slot.get_or_init(|| self.compile_single_vrf_fib(node, vrf)))
     }
 
     /// Returns the number of per-`(node, vrf)` FIBs currently compiled in memory.
     #[must_use]
     pub fn compiled_fib_count(&self) -> usize {
-        if let Some(all) = self.inner.fibs.get() {
+        if let Some(all) = self.inner.converged.fibs.get() {
             return all.values().map(BTreeMap::len).sum();
         }
         self.inner
+            .converged
             .lazy_fib_slots
             .values()
             .flat_map(BTreeMap::values)
@@ -643,14 +745,14 @@ impl Dataplane {
     #[must_use]
     pub fn unique_shared_fib_count(&self) -> usize {
         let mut ptrs: FxHashSet<usize> = FxHashSet::default();
-        if let Some(all) = self.inner.fibs.get() {
+        if let Some(all) = self.inner.converged.fibs.get() {
             for vrfs in all.values() {
                 for fib in vrfs.values() {
                     ptrs.insert(Arc::as_ptr(fib.relative_fib()) as usize);
                 }
             }
         } else {
-            for vrfs in self.inner.lazy_fib_slots.values() {
+            for vrfs in self.inner.converged.lazy_fib_slots.values() {
                 for slot in vrfs.values() {
                     if let Some(fib) = slot.get() {
                         ptrs.insert(Arc::as_ptr(fib.relative_fib()) as usize);
@@ -666,26 +768,27 @@ impl Dataplane {
     /// duplicating allocations.
     #[must_use]
     pub fn memory_stats(&self) -> DataplaneMemoryStats {
+        let conv = &self.inner.converged;
         let mut packed_route_bytes = 0usize;
 
-        for vrfs in self.inner.packed_ribs.values() {
+        for vrfs in conv.packed_ribs.values() {
             for packed in vrfs.values() {
                 packed_route_bytes += packed.packed_bytes();
             }
         }
-        for vrfs in self.inner.packed_bgp_loc.values() {
+        for vrfs in conv.packed_bgp_loc.values() {
             for packed in vrfs.values() {
                 packed_route_bytes += packed.packed_bytes();
             }
         }
-        for vrfs in self.inner.packed_bgp_multipath.values() {
+        for vrfs in conv.packed_bgp_multipath.values() {
             for entry in vrfs.values() {
                 if let CompactBgpMultiTable::Packed(packed) = entry {
                     packed_route_bytes += packed.packed_bytes();
                 }
             }
         }
-        for vrfs in self.inner.packed_backup_bgp.values() {
+        for vrfs in conv.packed_backup_bgp.values() {
             for entry in vrfs.values() {
                 if let CompactBgpMultiTable::Packed(packed) = entry {
                     packed_route_bytes += packed.packed_bytes();
@@ -694,13 +797,13 @@ impl Dataplane {
         }
 
         DataplaneMemoryStats {
-            unique_prefixes: self.inner.route_arena.prefixes.len(),
-            unique_path_attrs: self.inner.route_arena.path_attrs.len(),
-            unique_next_hop_groups: self.inner.route_arena.next_hop_groups.len(),
-            total_rib_routes: self.inner.total_rib_routes,
+            unique_prefixes: conv.route_arena.prefixes.len(),
+            unique_path_attrs: conv.route_arena.path_attrs.len(),
+            unique_next_hop_groups: conv.route_arena.next_hop_groups.len(),
+            total_rib_routes: conv.total_rib_routes,
             total_bmp_routes: 0,
             packed_route_bytes,
-            arena_bytes: self.inner.route_arena.arena_bytes(),
+            arena_bytes: conv.route_arena.arena_bytes(),
             compiled_vrf_fibs: self.compiled_fib_count(),
             unique_shared_fibs: self.unique_shared_fib_count(),
             cold_bmp_bytes: 0,
@@ -713,14 +816,10 @@ impl Dataplane {
     }
 }
 
-struct PackedControlPlaneTables {
-    route_arena: Arc<RouteArena>,
-    packed_ribs: BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
-    total_rib_routes: usize,
+struct PackedBgpTables {
     packed_bgp_loc: BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
     packed_bgp_multipath: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
     packed_backup_bgp: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
-    unpacked_vrf_ribs: BTreeMap<String, BTreeMap<String, OnceLock<VrfRib>>>,
     unpacked_bgp_loc: LazyBgpLocMap,
     unpacked_bgp_multipath: LazyBgpMultiMap,
     unpacked_backup_bgp: LazyBgpMultiMap,
@@ -749,8 +848,7 @@ fn pack_bgp_multi_from_overrides(
     CompactBgpMultiTable::Packed(PackedBgpTable::from_bgp_multi_rib(&temp_multi, arena))
 }
 
-fn pack_control_plane_tables(
-    ribs: BTreeMap<String, BTreeMap<String, VrfRib>>,
+fn pack_bgp_tables(
     bgp_loc_ribs: BTreeMap<
         String,
         BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, control_plane::ConvBgpRoute>>,
@@ -763,28 +861,9 @@ fn pack_control_plane_tables(
         String,
         BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<control_plane::ConvBgpRoute>>>,
     >,
-) -> PackedControlPlaneTables {
-    let mut arena = RouteArena::new();
-    let mut rib_cache = SharedRibCache::new();
-    let mut total_rib_routes = 0usize;
-    let mut packed_ribs: BTreeMap<String, BTreeMap<String, PackedVrfRib>> = BTreeMap::new();
-    let mut unpacked_vrf_ribs: BTreeMap<String, BTreeMap<String, OnceLock<VrfRib>>> =
-        BTreeMap::new();
-
-    for (node, vrfs) in ribs {
-        let mut node_packed = BTreeMap::new();
-        let mut node_slots = BTreeMap::new();
-        for (vrf, rib) in vrfs {
-            total_rib_routes += rib.all_routes().len();
-            let mut packed = rib.to_packed(&mut arena);
-            rib_cache.intern_rib(&mut packed);
-            node_packed.insert(vrf.clone(), packed);
-            node_slots.insert(vrf, OnceLock::new());
-        }
-        packed_ribs.insert(node.clone(), node_packed);
-        unpacked_vrf_ribs.insert(node, node_slots);
-    }
-
+    arena: &mut RouteArena,
+    rib_cache: &mut SharedRibCache,
+) -> PackedBgpTables {
     let mut packed_bgp_loc: BTreeMap<String, BTreeMap<String, PackedBgpTable>> = BTreeMap::new();
     let mut unpacked_bgp_loc: LazyBgpLocMap = BTreeMap::new();
     let mut packed_bgp_multipath: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>> =
@@ -812,7 +891,7 @@ fn pack_control_plane_tables(
                 .into_iter()
                 .map(|(prefix, route)| (prefix, route.to_bgp_route()))
                 .collect();
-            let mut packed_loc = PackedBgpTable::from_bgp_loc_rib(&temp_loc, &mut arena);
+            let mut packed_loc = PackedBgpTable::from_bgp_loc_rib(&temp_loc, arena);
             rib_cache.intern_bgp(&mut packed_loc);
             node_loc_packed.insert(vrf.clone(), packed_loc);
             node_loc_slots.insert(vrf.clone(), OnceLock::new());
@@ -821,7 +900,7 @@ fn pack_control_plane_tables(
                 .as_mut()
                 .and_then(|m| m.remove(&vrf))
                 .map_or(CompactBgpMultiTable::SameAsLoc, |ov| {
-                    pack_bgp_multi_from_overrides(&temp_loc, ov, &mut arena)
+                    pack_bgp_multi_from_overrides(&temp_loc, ov, arena)
                 });
             node_mp_packed.insert(vrf.clone(), compact_mp);
             node_mp_slots.insert(vrf.clone(), OnceLock::new());
@@ -830,7 +909,7 @@ fn pack_control_plane_tables(
                 .as_mut()
                 .and_then(|m| m.remove(&vrf))
                 .map_or(CompactBgpMultiTable::SameAsLoc, |ov| {
-                    pack_bgp_multi_from_overrides(&temp_loc, ov, &mut arena)
+                    pack_bgp_multi_from_overrides(&temp_loc, ov, arena)
                 });
             node_backup_packed.insert(vrf.clone(), compact_backup);
             node_backup_slots.insert(vrf, OnceLock::new());
@@ -846,14 +925,10 @@ fn pack_control_plane_tables(
         }
     }
 
-    PackedControlPlaneTables {
-        route_arena: Arc::new(arena),
-        packed_ribs,
-        total_rib_routes,
+    PackedBgpTables {
         packed_bgp_loc,
         packed_bgp_multipath,
         packed_backup_bgp,
-        unpacked_vrf_ribs,
         unpacked_bgp_loc,
         unpacked_bgp_multipath,
         unpacked_backup_bgp,
@@ -948,11 +1023,8 @@ fn compile_all_fibs_from_packed(
     let workers = parallel_worker_count(dev_items.len());
     if workers <= 1 {
         for (device_name, model, packed_vrfs) in dev_items {
-            let unpacked: BTreeMap<String, VrfRib> = packed_vrfs
-                .iter()
-                .map(|(vrf, p)| (vrf.clone(), p.to_vrf_rib(arena)))
-                .collect();
-            let forwarding_tables = compile_device_fibs_shared(model, &unpacked, &mut cache);
+            let forwarding_tables =
+                compile_device_fibs_from_packed_shared(model, packed_vrfs, arena, &mut cache);
             fibs.insert(device_name.clone(), forwarding_tables);
         }
     } else {
@@ -966,90 +1038,12 @@ fn compile_all_fibs_from_packed(
                         chunk
                             .iter()
                             .map(|&(device_name, model, packed_vrfs)| {
-                                let unpacked: BTreeMap<String, VrfRib> = packed_vrfs
-                                    .iter()
-                                    .map(|(vrf, p)| (vrf.clone(), p.to_vrf_rib(arena)))
-                                    .collect();
                                 (
                                     device_name.clone(),
-                                    compile_device_fibs_shared(model, &unpacked, &mut local_cache),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            let mut results = Vec::with_capacity(handles.len());
-            for h in handles {
-                results.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
-            }
-            results
-        });
-        for chunk in chunk_results {
-            for (device_name, mut forwarding_tables) in chunk {
-                for fib in forwarding_tables.values_mut() {
-                    fib.dedup_relative_with(&mut cache);
-                }
-                fibs.insert(device_name, forwarding_tables);
-            }
-        }
-    }
-
-    for (host_name, host) in snapshot.hosts() {
-        if let Some(packed_vrfs) = packed_ribs.get(host_name) {
-            let unpacked: BTreeMap<String, VrfRib> = packed_vrfs
-                .iter()
-                .map(|(vrf, p)| (vrf.clone(), p.to_vrf_rib(arena)))
-                .collect();
-            let forwarding_tables = compile_host_fibs_shared(host, &unpacked, &mut cache);
-            fibs.insert(host_name.clone(), forwarding_tables);
-        }
-    }
-
-    fibs
-}
-
-fn compile_all_fibs_for_snapshot(
-    snapshot: &NetworkSnapshot,
-    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
-) -> BTreeMap<String, BTreeMap<String, VrfFib>> {
-    let mut fibs: BTreeMap<String, BTreeMap<String, VrfFib>> = BTreeMap::new();
-    let mut cache = SharedFibCache::new();
-
-    let dev_items: Vec<(
-        &String,
-        &hier_config_ir::NeutralConfig,
-        &BTreeMap<String, VrfRib>,
-    )> = snapshot
-        .devices()
-        .iter()
-        .filter_map(|(device_name, device)| {
-            ribs.get(device_name)
-                .map(|routing_tables| (device_name, &device.model, routing_tables))
-        })
-        .collect();
-    let workers = parallel_worker_count(dev_items.len());
-    if workers <= 1 {
-        for (device_name, model, routing_tables) in dev_items {
-            let forwarding_tables = compile_device_fibs_shared(model, routing_tables, &mut cache);
-            fibs.insert(device_name.clone(), forwarding_tables);
-        }
-    } else {
-        let chunk_size = dev_items.len().div_ceil(workers);
-        let chunk_results: Vec<Vec<(String, BTreeMap<String, VrfFib>)>> = std::thread::scope(|s| {
-            let handles: Vec<_> = dev_items
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    s.spawn(move || {
-                        let mut local_cache = SharedFibCache::new();
-                        chunk
-                            .iter()
-                            .map(|&(device_name, model, routing_tables)| {
-                                (
-                                    device_name.clone(),
-                                    compile_device_fibs_shared(
+                                    compile_device_fibs_from_packed_shared(
                                         model,
-                                        routing_tables,
+                                        packed_vrfs,
+                                        arena,
                                         &mut local_cache,
                                     ),
                                 )
@@ -1075,11 +1069,145 @@ fn compile_all_fibs_for_snapshot(
     }
 
     for (host_name, host) in snapshot.hosts() {
-        if let Some(routing_tables) = ribs.get(host_name) {
-            let forwarding_tables = compile_host_fibs_shared(host, routing_tables, &mut cache);
+        if let Some(packed_vrfs) = packed_ribs.get(host_name) {
+            let forwarding_tables =
+                compile_host_fibs_from_packed_shared(host, packed_vrfs, arena, &mut cache);
             fibs.insert(host_name.clone(), forwarding_tables);
         }
     }
 
     fibs
+}
+
+fn interface_routing_equal(
+    a: &hier_config_ir::NeutralInterface,
+    b: &hier_config_ir::NeutralInterface,
+) -> bool {
+    a.name == b.name
+        && a.enabled == b.enabled
+        && a.vrf == b.vrf
+        && a.mtu == b.mtu
+        && a.ipv4_addresses == b.ipv4_addresses
+        && a.ipv6_addresses == b.ipv6_addresses
+        && a.switchport_mode == b.switchport_mode
+        && a.access_vlan == b.access_vlan
+        && a.native_vlan == b.native_vlan
+        && a.allowed_vlans == b.allowed_vlans
+        && a.bundle_id == b.bundle_id
+        && a.isis == b.isis
+        && a.eigrp == b.eigrp
+        && a.vlan_rewrite == b.vlan_rewrite
+        && a.fhrp_groups == b.fhrp_groups
+        && a.tunnel == b.tunnel
+        && a.stp == b.stp
+        && a.ospfv3 == b.ospfv3
+}
+
+fn routing_referenced_acls_equal(
+    a: &hier_config_ir::NeutralConfig,
+    b: &hier_config_ir::NeutralConfig,
+) -> bool {
+    if a.ipv4_acls == b.ipv4_acls {
+        return true;
+    }
+    for bgp in &a.bgp_processes {
+        for nbr in bgp.neighbors.values() {
+            if let Some(name) = &nbr.distribute_list_in
+                && a.ipv4_acls.get(name) != b.ipv4_acls.get(name)
+            {
+                return false;
+            }
+            if let Some(name) = &nbr.distribute_list_out
+                && a.ipv4_acls.get(name) != b.ipv4_acls.get(name)
+            {
+                return false;
+            }
+        }
+        for pg in bgp.peer_groups.values() {
+            if let Some(name) = &pg.distribute_list_in
+                && a.ipv4_acls.get(name) != b.ipv4_acls.get(name)
+            {
+                return false;
+            }
+            if let Some(name) = &pg.distribute_list_out
+                && a.ipv4_acls.get(name) != b.ipv4_acls.get(name)
+            {
+                return false;
+            }
+        }
+    }
+    for pol in a.route_policies.values() {
+        for stmt in &pol.statements {
+            for name in &stmt.match_acls {
+                if a.ipv4_acls.get(name) != b.ipv4_acls.get(name) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn neutral_config_routing_equal(
+    a: &hier_config_ir::NeutralConfig,
+    b: &hier_config_ir::NeutralConfig,
+) -> bool {
+    if a.ip_forwarding != b.ip_forwarding
+        || a.stp != b.stp
+        || a.vrfs != b.vrfs
+        || a.vlans != b.vlans
+        || a.interfaces.len() != b.interfaces.len()
+        || a.prefix_lists != b.prefix_lists
+        || a.community_lists != b.community_lists
+        || a.as_path_lists != b.as_path_lists
+        || a.route_policies != b.route_policies
+        || a.ospf_processes != b.ospf_processes
+        || a.ospfv3_processes != b.ospfv3_processes
+        || a.ospf_advanced != b.ospf_advanced
+        || a.vrf_leak_configs != b.vrf_leak_configs
+        || a.rib_groups != b.rib_groups
+        || a.isis_processes != b.isis_processes
+        || a.eigrp_processes != b.eigrp_processes
+        || a.rip_processes != b.rip_processes
+        || a.bgp_processes != b.bgp_processes
+        || a.static_routes != b.static_routes
+        || a.track_objects != b.track_objects
+        || a.vxlan_vnis != b.vxlan_vnis
+        || a.mlag != b.mlag
+        || a.local_evpn_type2_routes != b.local_evpn_type2_routes
+        || a.transparent_bridges != b.transparent_bridges
+        || a.sdwan_overlay != b.sdwan_overlay
+        || a.linux_policy_rules != b.linux_policy_rules
+    {
+        return false;
+    }
+    for (if_name, if_a) in &a.interfaces {
+        let Some(if_b) = b.interfaces.get(if_name) else {
+            return false;
+        };
+        if !interface_routing_equal(if_a, if_b) {
+            return false;
+        }
+    }
+    routing_referenced_acls_equal(a, b)
+}
+
+fn routing_inputs_equal(a: &NetworkSnapshot, b: &NetworkSnapshot) -> bool {
+    if a.hosts() != b.hosts()
+        || a.raw_layer1() != b.raw_layer1()
+        || a.external_bgp_announcements() != b.external_bgp_announcements()
+        || a.endpoint_locations() != b.endpoint_locations()
+        || a.devices().len() != b.devices().len()
+    {
+        return false;
+    }
+    for (name, dev_a) in a.devices() {
+        let Some(dev_b) = b.devices().get(name) else {
+            return false;
+        };
+        if !neutral_config_routing_equal(&dev_a.model, &dev_b.model) {
+            return false;
+        }
+    }
+    true
 }

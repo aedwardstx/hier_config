@@ -526,7 +526,7 @@ fn run_scale_once(dir: &Path) -> Result<RunOutcome, String> {
         for (name, dev) in delta_loaded.snapshot.devices() {
             forked = forked.with_device(name.clone(), dev.clone());
         }
-        let cand_dp = Dataplane::from_snapshot(&forked);
+        let cand_dp = dp.fork_with_snapshot(&forked);
         let diff_rows = DifferentialReachabilityQuestion::new()
             .with_start_location(start)
             .with_headers(single_headers)
