@@ -100,30 +100,50 @@ Yet process RSS still reaches **`~3.0 GiB` post-ingest** and **`~4.6 GiB` after 
 
 ---
 
-## 5. Deferred Convergence-Memory Optimizations (`#5–#7`)
+## 5. Remaining Convergence & Dataplane Recommendations (`#4–#7` + Role-Symmetry)
 
-For large-scale routed fabrics (`2,500` devices / `14M` routes), convergence-memory optimizations **`#1–#4`** are implemented in the current branch. Three additional convergence- and dataplane-memory recommendations (**`#5`**, **`#6`**, **`#7`**) are deferred for follow-up waves:
+For large-scale routed fabrics (`1,000–2,500` devices / up to `14M` routes), two waves of convergence-memory and dataplane optimizations are **now implemented in the current branch**:
 
-| ID | Recommendation | Est. Savings (`2,500` dev / `14M` routes) | Performance Impact | Confidence |
+- **Earlier wave:** `Weak`-interned `SharedRibCache` with dead-slice pruning, per-node OSPF dirty-prefix bitsets + flat CSR delta buffer, lazy on-demand `bgp_backup_rib` computation (skipping `bgp_all_overrides` when Add-Path is inactive), and the initial `DirectVrfRib` fast path.
+- **Fresh wave (`#1–#3`, now landed on branch):**
+  1. **Zero-unpack EIGRP/IS-IS/RIP/EVPN/v6 convergence** — eliminates unconditional `VrfRib` unpacking for protocol steps without active redistribution/underlay readers and fast-skips idle protocol iterations.
+  2. **Per-device multi-protocol `DirectVrfRib` (including initial Connected/Static pass)** — folds EIGRP, IS-IS, RIP, OSPFv3, and BGPv6 directly into `DirectVrfRib`, gates `DirectVrfRib` per device rather than globally, and packs iteration-0 Connected/Static routes directly without transient `VrfRib` heap allocations.
+  3. **`16 B` `CompactOspfEntry` (`inline_nhs: [u16; 4]`)** — shrinks per-slot OSPF table entries from `32 B` to `16 B` while keeping 1–4-way ECMP next-hops inline with zero heap allocations and seamless spill to `overflow`.
+
+Four high-leverage convergence & dataplane optimizations (**`#4–#7`**), along with longer-horizon **Role-Symmetry Template Convergence**, remain as prioritized follow-up waves:
+
+| ID | Recommendation | Est. Savings (`1,000` / `2,500` dev) | Performance Impact | Confidence |
 |---:|---|---|---|---:|
-| **#5** | **Streaming / Worker-Sized Convergence Batches** (`RIB_CHUNK_SIZE` / `BGP_CHUNK_SIZE`: `64 → num_workers`) | **`-0.2 to -0.5 GiB`** | Neutral to slightly slower (`0–5%` from more `thread::scope` barriers unless paired with a persistent worker pool/channel) | **High (80%)** |
-| **#6** | **Default Large-Scale Selective Workflows to `Dataplane::from_snapshot_lazy()` + Post-Convergence `RouteArena` GC** | **`-0.1 to -0.3 GiB`** on symmetric fabrics (significantly larger on non-symmetric enterprise fleets) | Faster initial `from_snapshot` (`+10–20%`); `~0.1–1 ms` one-time compile on first query to an uncompiled VRF; `~20–50 ms` one-time arena GC at end of convergence | **Medium-High (75%)** |
-| **#7** | **OSPF/BGP Role-Symmetry Compression (Bonsai-Style Template Convergence)** | **`-50% to -90%`** on highly symmetric branch/pod fleets | `3×–10×` faster convergence on symmetric fleets; adds `~50–200 ms` upfront symmetry-clustering cost and requires strict equivalence proofs to preserve exactness | **Medium (65%)** |
+| **#4** | **Zero-Clone BGP Route-Policy Evaluation & `PathAttrId` Policy Memoization** | **`-50 MiB` / `-200 to -400 MiB`** *(transient slab pressure)* | **Major speedup (`+25–45%` BGP convergence)** on route-map-heavy fabrics | **High (88%)** |
+| **#5** | **Atomic Work-Stealing `num_workers` Streaming Batches with Reusable Thread-Local Scratch Buffers** | **`-40 MiB` / `-200 to -400 MiB`** | **Faster (`+5–15%` convergence)** by eliminating `40` barrier syncs per iteration and map re-allocations | **High (85%)** |
+| **#6** | **`"Base Table ∖ Local Connected"` Pod/Role Sharing (`SharedRibCache` & `SharedFibCache`)** | **`-20 MiB` / `-130 to -150 MiB`** *(steady-state: `166 MiB → ~15–25 MiB` for `14M` routes)* | **Faster (`+5%` query/FIB cache locality)**; ~neutral convergence | **High (85%)** |
+| **#7** | **Post-Convergence `RouteArena` Compaction + `from_snapshot_lazy()` Default** | **`-25 MiB` / `-100 to -300 MiB`** *(larger on non-symmetric fleets)* | **`+10–15%` faster `from_snapshot`**; `~0.1–1 ms` first-query VRF compile; `~20–40 ms` one-time arena sweep | **Medium-High (75%)** |
+| **Symmetry** | **OSPF/BGP Role-Symmetry Compression (Bonsai-Style Template Convergence)** | **`-50% to -90%`** *(symmetric branch/pod fleets)* | **`3×–10×` faster convergence** on symmetric fleets; `~50–200 ms` upfront clustering + strict equivalence proofs | **Medium (65%)** |
 
-### #5 — Streaming / Worker-Sized Convergence Batches (`RIB_CHUNK_SIZE` / `BGP_CHUNK_SIZE`: `64 → num_workers`)
-- **Confidence:** **80% (High)**
-- **Expected Savings:** **`-0.2 to -0.5 GiB`** (`2,500` devices / `14M` routes)
-- **Performance Impact:** Neutral to slightly slower (`0–5%` due to additional `thread::scope` barriers unless paired with a persistent worker pool/channel).
-- **Mechanism:** Stream 1–2 devices per worker thread instead of 64-device batches to bound the transient unpacked `candidates` / `VrfRib` working set by **`5.3×`**.
+### #4 — Zero-Clone BGP Route-Policy Evaluation & `PathAttrId` Policy Memoization
+- **Confidence:** **88% (High)**
+- **Expected Savings:** **`-50 MiB`** (`1,000` devices) / **`-200 to -400 MiB`** (`2,500` devices transient allocator/slab pressure)
+- **Performance Impact:** Major speedup (**`+25–45%` faster BGP convergence**) on route-map-heavy fabrics.
+- **Mechanism:** Borrow `&[u32]` AS-paths and `&[u64]` community slices copy-on-write inside `RoutePolicyContext`—allocating owned vectors only when a policy `set` clause actually mutates them—and memoize prefix-independent route-policy outcomes keyed by `(policy_id, PathAttrId)`.
 
-### #6 — Default Large-Scale Selective Workflows to `Dataplane::from_snapshot_lazy()` + Post-Convergence `RouteArena` GC
-- **Confidence:** **75% (Medium-High)**
-- **Expected Savings:** **`-0.1 to -0.3 GiB`** on symmetric fabrics (significantly larger on non-symmetric enterprise fleets).
-- **Performance Impact:** Faster initial `from_snapshot` (`+10–20%`); `~0.1–1 ms` one-time compile on first query to an uncompiled VRF; `~20–50 ms` one-time arena GC at end of convergence.
-- **Mechanism:** Defer LPM `PrefixTrie` compilation until a `(node, vrf)` is actually queried, and sweep orphaned `NextHopGroupId` / `PathAttrId` entries interned during non-converged intermediate iterations.
+### #5 — Atomic Work-Stealing `num_workers` Streaming Batches with Reusable Thread-Local Scratch Buffers
+- **Confidence:** **85% (High)**
+- **Expected Savings:** **`-40 MiB`** (`1,000` devices) / **`-200 to -400 MiB`** (`2,500` devices)
+- **Performance Impact:** Faster (**`+5–15%` convergence**) by eliminating `~40` chunk barrier synchronizations per iteration and avoiding repeated hash-map re-allocations.
+- **Mechanism:** Replace 64-device chunk barriers (`RIB_CHUNK_SIZE` / `BGP_CHUNK_SIZE`) with a single `std::thread::scope` per iteration of `N` (`num_workers`) persistent worker threads pulling device indices from an `AtomicUsize` work counter and reusing pre-cleared thread-local scratch maps (bounding concurrent live scratch maps to `N`—e.g. `12` instead of `64`).
 
-### #7 — OSPF/BGP Role-Symmetry Compression (Bonsai-Style Template Convergence)
-- **Confidence:** **65% (Medium)**
-- **Expected Savings:** **`-50% to -90%`** on highly symmetric branch/pod fleets.
-- **Performance Impact:** `3×–10×` faster convergence on symmetric fleets; adds `~50–200 ms` upfront symmetry-clustering cost and requires strict equivalence proofs to preserve exactness.
-- **Mechanism:** Detect structurally symmetric sites/leaves (up to local Connected prefixes), converge one representative per equivalence class, and fan out per-device local deltas.
+### #6 — `"Base Table ∖ Local Connected"` Pod/Role Sharing (`SharedRibCache` & `SharedFibCache`)
+- **Confidence:** **85% (High)**
+- **Expected Savings:** **`-20 MiB`** (`1,000` devices) / **`-130 to -150 MiB`** steady-state (`166 MiB → ~15–25 MiB` across `14M` routes on `2,500` devices)
+- **Performance Impact:** Faster (**`+5%` query and FIB lookup cache locality**); approximately neutral convergence time.
+- **Mechanism:** Retain locally shadowed remote routes inside `shared_remote` (shadowed at lookup and FIB-compilation time by higher-precedence `local_entries` such as Connected AD `0`) so every leaf sharing the same spine/pod upstream produces a **100% bit-identical `shared_remote` slice**, eliminating cache misses previously caused by each leaf omitting its own local `/24` connected prefixes.
+
+### #7 — Post-Convergence `RouteArena` Compaction + `from_snapshot_lazy()` Default *(+ Role-Symmetry Template Convergence)*
+- **Post-Convergence `RouteArena` Compaction + `Dataplane::from_snapshot_lazy()` Default:**
+  - **Confidence:** **75% (Medium-High)**
+  - **Expected Savings:** **`-25 MiB`** (`1,000` devices) / **`-100 to -300 MiB`** (`2,500` devices; significantly larger on non-symmetric enterprise fleets)
+  - **Trade-offs & Performance Impact:** **`+10–15%` faster `from_snapshot`** by deferring LPM `PrefixTrie` compilation until a `(node, vrf)` is first queried (`~0.1–1 ms` one-time first-query compile), paired with a **`~20–40 ms` one-time post-convergence arena sweep** to reclaim orphaned `NextHopGroupId` / `PathAttrId` entries interned during intermediate non-converged iterations.
+- **OSPF/BGP Role-Symmetry Compression (Bonsai-Style Template Convergence):**
+  - **Confidence:** **65% (Medium)**
+  - **Expected Savings:** **`-50% to -90%`** on highly symmetric branch and pod fleets
+  - **Trade-offs & Performance Impact:** **`3×–10×` faster convergence** on symmetric fleets by detecting structurally isomorphic sites/leaves (up to local Connected prefixes), converging one canonical representative per equivalence class, and fanning out per-device local deltas; trades off **`~50–200 ms` upfront symmetry-clustering overhead** and requires strict equivalence proofs (policy, tie-break, and failure-asymmetry guards) to guarantee 100% exactness.
