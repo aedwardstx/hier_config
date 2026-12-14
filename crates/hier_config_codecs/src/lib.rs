@@ -16,6 +16,7 @@ pub mod frr_cumulus_codecs;
 pub mod ipv6_routing_codecs;
 pub mod lb_codecs;
 pub mod linux_codecs;
+pub mod nac_codecs;
 pub mod ospf_vrf_codecs;
 pub mod palo_alto_codecs;
 pub mod platforms;

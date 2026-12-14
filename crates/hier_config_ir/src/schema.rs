@@ -9,6 +9,7 @@ use crate::ipv6_routing::{Ospfv3InterfaceConfig, Ospfv3Process};
 use crate::isis::{IsisInterfaceConfig, IsisProcess};
 use crate::linux_tc::{LinuxMangleRule, LinuxPolicyRule, LinuxTrafficControl};
 use crate::load_balancer::{LoadBalancerPool, VirtualServer};
+use crate::nac::{NacUserRole, SwitchportNacPolicy};
 use crate::nfv_sdwan::{SdWanOverlayConfig, TransparentBridgeChain};
 use crate::policy_fwd::{NatPool, NatRule, NetworkObjectGroup, PbrPolicy, ServiceObjectGroup};
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
@@ -163,6 +164,9 @@ pub struct NeutralInterface {
     /// Optional per-interface `OSPFv3` configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ospfv3: Option<Ospfv3InterfaceConfig>,
+    /// Optional per-switchport Network Access Control (802.1X / MAB) policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nac_policy: Option<SwitchportNacPolicy>,
 }
 
 impl NeutralInterface {
@@ -193,6 +197,7 @@ impl NeutralInterface {
             pbr_policy: None,
             stp: None,
             ospfv3: None,
+            nac_policy: None,
         }
     }
 }
@@ -715,6 +720,12 @@ pub struct NeutralConfig {
     /// Linux Traffic Control (`tc`) qdiscs, classes, and filters.
     #[serde(default, skip_serializing_if = "LinuxTrafficControl::is_empty")]
     pub linux_tc: LinuxTrafficControl,
+    /// Whether global 802.1X / NAC authentication is enabled on the device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nac_global_enabled: bool,
+    /// Named AAA authorization user roles keyed by role name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nac_user_roles: BTreeMap<String, NacUserRole>,
 }
 
 impl NeutralConfig {
