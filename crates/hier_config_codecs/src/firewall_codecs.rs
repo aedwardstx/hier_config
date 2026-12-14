@@ -3,6 +3,7 @@
 
 use crate::platforms::cisco_ios::canonicalize_interface_name;
 use hier_config_core::{NodeId, Tree};
+use hier_config_ir::catalog::SharedStrSet;
 use hier_config_ir::codec::{LowerError, RenderError};
 use hier_config_ir::firewall::{SecurityZone, ZonePolicyRule};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix};
@@ -97,7 +98,7 @@ fn parse_fortios_subnet(rest: &str) -> Option<IpPrefix> {
 
 fn format_zone_policy_services(rule: &ZonePolicyRule) -> Vec<String> {
     if !rule.applications.is_empty() {
-        return rule.applications.iter().cloned().collect();
+        return rule.applications.iter().map(str::to_owned).collect();
     }
     if rule.ip_protocols.is_empty() && rule.dst_ports.is_empty() {
         return vec!["ALL".to_string()];
@@ -489,11 +490,7 @@ fn lower_fortios_policy_leaf(
     lower_fortios_policy_flags(text, rule)
 }
 
-fn collect_fortios_policy_zones(
-    rest: &str,
-    model: &mut NeutralConfig,
-    target: &mut BTreeSet<String>,
-) {
+fn collect_fortios_policy_zones(rest: &str, model: &mut NeutralConfig, target: &mut SharedStrSet) {
     for z in split_quoted_tokens(rest) {
         if !z.eq_ignore_ascii_case("any") {
             ensure_implicit_zone(model, &z);
@@ -549,7 +546,7 @@ fn collect_fortios_policy_addrs(
     rest: &str,
     address_book: &BTreeMap<String, IpPrefix>,
     target_prefixes: &mut Vec<IpPrefix>,
-    target_groups: &mut BTreeSet<String>,
+    target_groups: &mut SharedStrSet,
 ) {
     for tok in split_quoted_tokens(rest) {
         if tok.eq_ignore_ascii_case("all") {
@@ -566,9 +563,9 @@ fn collect_fortios_policy_addrs(
     }
 }
 
-fn format_fortios_policy_addrs(groups: &BTreeSet<String>, prefixes: &[IpPrefix]) -> String {
+fn format_fortios_policy_addrs(groups: &SharedStrSet, prefixes: &[IpPrefix]) -> String {
     if !groups.is_empty() {
-        let refs: Vec<&str> = groups.iter().map(String::as_str).collect();
+        let refs: Vec<&str> = groups.iter().collect();
         format_quoted_list(refs)
     } else if !prefixes.is_empty() {
         let strings: Vec<String> = prefixes.iter().map(ToString::to_string).collect();
@@ -633,7 +630,7 @@ pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(
             let src_line = if rule.src_zones.is_empty() {
                 "set srcintf \"any\"".to_string()
             } else {
-                let refs: Vec<&str> = rule.src_zones.iter().map(String::as_str).collect();
+                let refs: Vec<&str> = rule.src_zones.iter().collect();
                 format!("set srcintf {}", format_quoted_list(refs))
             };
             tree.add_child(edit, &src_line, false, false)?;
@@ -641,7 +638,7 @@ pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(
             let dst_line = if rule.dst_zones.is_empty() {
                 "set dstintf \"any\"".to_string()
             } else {
-                let refs: Vec<&str> = rule.dst_zones.iter().map(String::as_str).collect();
+                let refs: Vec<&str> = rule.dst_zones.iter().collect();
                 format!("set dstintf {}", format_quoted_list(refs))
             };
             tree.add_child(edit, &dst_line, false, false)?;
@@ -1052,12 +1049,12 @@ pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
         let src_zones: Vec<&str> = if rule.src_zones.is_empty() {
             vec!["any"]
         } else {
-            rule.src_zones.iter().map(String::as_str).collect()
+            rule.src_zones.iter().collect()
         };
         let dst_zones: Vec<&str> = if rule.dst_zones.is_empty() {
             vec!["any"]
         } else {
-            rule.dst_zones.iter().map(String::as_str).collect()
+            rule.dst_zones.iter().collect()
         };
 
         for src in &src_zones {
@@ -1249,7 +1246,7 @@ pub fn finalize_junos_firewall(state: JunosFirewallLowerState, model: &mut Neutr
             }
         }
 
-        rule.applications.clone_from(&builder.applications);
+        rule.applications = builder.applications.iter().cloned().collect();
         model.zone_policies.push(std::sync::Arc::new(rule));
     }
 }
@@ -1285,12 +1282,12 @@ fn emit_junos_srx_policy_rule(tree: &mut Tree, rule: &ZonePolicyRule) -> Result<
     let src_zones: Vec<&str> = if rule.src_zones.is_empty() {
         vec!["any"]
     } else {
-        rule.src_zones.iter().map(String::as_str).collect()
+        rule.src_zones.iter().collect()
     };
     let dst_zones: Vec<&str> = if rule.dst_zones.is_empty() {
         vec!["any"]
     } else {
-        rule.dst_zones.iter().map(String::as_str).collect()
+        rule.dst_zones.iter().collect()
     };
 
     for src in &src_zones {

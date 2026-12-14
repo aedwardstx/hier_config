@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod canonical_acl;
+pub mod catalog;
 pub mod codec;
 pub mod eigrp_rip;
 pub mod evpn;
@@ -32,6 +33,9 @@ pub mod vrf_leak;
 pub use canonical_acl::{
     AclLineMeta, AclStore, CanonicalIpv4Acl, CanonicalIpv6Acl, PackedIpv4AclLine,
     PackedIpv6AclLine, SoaIpv4AclMatcher,
+};
+pub use catalog::{
+    CatalogMap, CatalogMapIter, CatalogMapKeys, CatalogMapValues, SharedStrSet, SharedStrSetIter,
 };
 pub use codec::{
     LowerError, LoweringMode, LoweringOptions, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec,

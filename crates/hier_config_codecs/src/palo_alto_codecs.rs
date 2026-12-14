@@ -90,11 +90,11 @@ pub fn emit_palo_alto_set(model: &NeutralConfig) -> String {
     for rule in &model.zone_policies {
         let base = format!("set vsys vsys1 rulebase security rules {}", rule.name);
         if !rule.src_zones.is_empty() {
-            let zs: Vec<&str> = rule.src_zones.iter().map(String::as_str).collect();
+            let zs: Vec<&str> = rule.src_zones.iter().collect();
             lines.push(format!("{base} from [ {} ]", zs.join(" ")));
         }
         if !rule.dst_zones.is_empty() {
-            let zs: Vec<&str> = rule.dst_zones.iter().map(String::as_str).collect();
+            let zs: Vec<&str> = rule.dst_zones.iter().collect();
             lines.push(format!("{base} to [ {} ]", zs.join(" ")));
         }
         let act = match rule.action {

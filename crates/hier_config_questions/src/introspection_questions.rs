@@ -569,6 +569,16 @@ fn insert_key_names<V>(
     }
 }
 
+fn insert_catalog_key_names<V>(
+    set: &mut BTreeSet<(String, String)>,
+    kind: &str,
+    map: &hier_config_ir::CatalogMap<V>,
+) {
+    for name in map.keys() {
+        set.insert((kind.to_string(), name.to_string()));
+    }
+}
+
 fn collect_all_defined_structures(model: &NeutralConfig) -> BTreeSet<(String, String)> {
     let mut set = BTreeSet::new();
     for sid in &model.defined_structures {
@@ -588,12 +598,12 @@ fn collect_all_defined_structures(model: &NeutralConfig) -> BTreeSet<(String, St
     insert_key_names(&mut set, "as_path_access_list", &model.as_path_lists);
     insert_key_names(&mut set, "vrf", &model.vrfs);
     insert_key_names(&mut set, "interface", &model.interfaces);
-    insert_key_names(
+    insert_catalog_key_names(
         &mut set,
         "network_object_group",
         &model.network_object_groups,
     );
-    insert_key_names(
+    insert_catalog_key_names(
         &mut set,
         "service_object_group",
         &model.service_object_groups,
@@ -776,6 +786,18 @@ fn push_serialized<V: Serialize>(
     }
 }
 
+fn push_serialized_catalog<V: Serialize>(
+    out: &mut Vec<(String, String, String)>,
+    kind: &str,
+    map: &hier_config_ir::CatalogMap<V>,
+) {
+    for (name, val) in map {
+        if let Ok(json) = serde_json::to_string(val.as_ref()) {
+            out.push((kind.to_string(), name.to_string(), json));
+        }
+    }
+}
+
 fn collect_named_structure_defs(model: &NeutralConfig) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     push_serialized(&mut out, "ipv4_acl", &model.ipv4_acls);
@@ -784,12 +806,12 @@ fn collect_named_structure_defs(model: &NeutralConfig) -> Vec<(String, String, S
     push_serialized(&mut out, "route_policy", &model.route_policies);
     push_serialized(&mut out, "community_list", &model.community_lists);
     push_serialized(&mut out, "as_path_list", &model.as_path_lists);
-    push_serialized(
+    push_serialized_catalog(
         &mut out,
         "network_object_group",
         &model.network_object_groups,
     );
-    push_serialized(
+    push_serialized_catalog(
         &mut out,
         "service_object_group",
         &model.service_object_groups,

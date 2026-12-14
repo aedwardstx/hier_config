@@ -1,5 +1,6 @@
 //! Vendor-neutral device configuration schema (`NeutralConfig` and `NeutralDeviceConfig`).
 
+use crate::catalog::CatalogMap;
 use crate::eigrp_rip::{EigrpInterfaceConfig, EigrpProcess, RipProcess};
 use crate::evpn::{
     EvpnType2Route, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
@@ -636,11 +637,11 @@ pub struct NeutralConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ipv6_acls: BTreeMap<String, Ipv6AccessList>,
     /// Configured IPv4 network object-groups keyed by name (content-addressable via [`Arc`]).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub network_object_groups: BTreeMap<String, Arc<NetworkObjectGroup>>,
+    #[serde(default, skip_serializing_if = "CatalogMap::is_empty")]
+    pub network_object_groups: CatalogMap<NetworkObjectGroup>,
     /// Configured service object-groups keyed by name (content-addressable via [`Arc`]).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub service_object_groups: BTreeMap<String, Arc<ServiceObjectGroup>>,
+    #[serde(default, skip_serializing_if = "CatalogMap::is_empty")]
+    pub service_object_groups: CatalogMap<ServiceObjectGroup>,
     /// Configured NAT address pools keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nat_pools: BTreeMap<String, NatPool>,
@@ -972,13 +973,13 @@ impl NeutralConfig {
             active,
             &mut pruned,
         );
-        prune_structure_map(
+        prune_catalog_map(
             &mut self.network_object_groups,
             StructureKind::NetworkObjectGroup,
             active,
             &mut pruned,
         );
-        prune_structure_map(
+        prune_catalog_map(
             &mut self.service_object_groups,
             StructureKind::ServiceObjectGroup,
             active,
@@ -1687,6 +1688,23 @@ fn prune_structure_map<V>(
 ) {
     map.retain(|name, _| {
         let id = StructureId::new(kind, name);
+        if active.contains(&id) {
+            true
+        } else {
+            pruned.insert(id);
+            false
+        }
+    });
+}
+
+fn prune_catalog_map<V>(
+    map: &mut CatalogMap<V>,
+    kind: StructureKind,
+    active: &BTreeSet<StructureId>,
+    pruned: &mut BTreeSet<StructureId>,
+) {
+    map.retain(|name, _| {
+        let id = StructureId::new(kind, name.as_ref());
         if active.contains(&id) {
             true
         } else {
