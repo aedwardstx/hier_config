@@ -1158,6 +1158,50 @@ impl PackedVrfRib {
         }
     }
 
+    /// Constructs a [`PackedVrfRib`] directly from pre-sorted remote/local entry vectors and
+    /// device-local binding tables without building an intermediate [`VrfRib`].
+    #[must_use]
+    pub(crate) fn from_parts(
+        vrf: String,
+        mut remote_entries: Vec<PackedRibEntry>,
+        mut local_entries: Vec<PackedRibEntry>,
+        ifaces: Vec<String>,
+        neighbors: Vec<IpAddr>,
+        next_vrfs: Vec<String>,
+        metric_tag_overflow: Vec<(u32, Option<u32>)>,
+    ) -> Self {
+        remote_entries.sort_unstable();
+        local_entries.sort_unstable();
+        Self {
+            vrf,
+            shared_remote: Arc::from(remote_entries),
+            local_entries: local_entries.into_boxed_slice(),
+            ifaces: ifaces.into_boxed_slice(),
+            neighbors: neighbors.into_boxed_slice(),
+            next_vrfs: next_vrfs.into_boxed_slice(),
+            metric_tag_overflow: metric_tag_overflow.into_boxed_slice(),
+        }
+    }
+
+    /// Encodes `(metric, tag)` into a `metric_slot`, inserting into `overflow` when needed.
+    pub(crate) fn encode_metric_tag(
+        metric: u32,
+        tag: Option<u32>,
+        overflow: &mut Vec<(u32, Option<u32>)>,
+        overflow_map: &mut FxHashMap<(u32, Option<u32>), u16>,
+    ) -> u16 {
+        if tag.is_none() && metric < u32::from(OVERFLOW_FLAG) {
+            u16::try_from(metric).unwrap_or_else(|_| unreachable!())
+        } else {
+            let idx = *overflow_map.entry((metric, tag)).or_insert_with(|| {
+                let next = u16::try_from(overflow.len()).unwrap_or_else(|_| unreachable!());
+                overflow.push((metric, tag));
+                next
+            });
+            OVERFLOW_FLAG | (idx & OVERFLOW_MASK)
+        }
+    }
+
     /// Reconstructs an equivalent [`VrfRib`] using `arena`.
     #[must_use]
     pub fn to_vrf_rib(&self, arena: &RouteArena) -> VrfRib {
@@ -1696,6 +1740,12 @@ impl PackedBgpTable {
     #[must_use]
     pub const fn entries(&self) -> &Arc<[PackedBgpEntry]> {
         &self.entries
+    }
+
+    /// Returns the device-local BGP next-hop IP table indexed by `entry.nh_slot()`.
+    #[must_use]
+    pub(crate) fn next_hops(&self) -> &[IpAddr] {
+        &self.next_hops
     }
 
     /// Returns the number of packed BGP routes.

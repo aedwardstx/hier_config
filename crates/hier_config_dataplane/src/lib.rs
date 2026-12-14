@@ -574,21 +574,25 @@ impl Dataplane {
             .get(node)?
             .get(vrf)?;
         Some(slot.get_or_init(|| {
-            let entry = self
-                .inner
-                .converged
-                .packed_backup_bgp
-                .get(node)
-                .and_then(|m| m.get(vrf));
-            unpack_compact_bgp_multi(
-                entry,
-                self.inner
-                    .converged
-                    .packed_bgp_loc
-                    .get(node)
-                    .and_then(|m| m.get(vrf)),
-                &self.inner.converged.route_arena,
-            )
+            let conv = &self.inner.converged;
+            if let Some(entry) = conv.packed_backup_bgp.get(node).and_then(|m| m.get(vrf)) {
+                unpack_compact_bgp_multi(
+                    Some(entry),
+                    conv.packed_bgp_loc.get(node).and_then(|m| m.get(vrf)),
+                    &conv.route_arena,
+                )
+            } else {
+                control_plane::compute_single_vrf_bgp_backup_rib(
+                    &self.inner.snapshot,
+                    &conv.topology,
+                    &conv.packed_ribs,
+                    &conv.packed_bgp_loc,
+                    &conv.packed_backup_bgp,
+                    &conv.route_arena,
+                    node,
+                    vrf,
+                )
+            }
         }))
     }
 

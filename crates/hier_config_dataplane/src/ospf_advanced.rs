@@ -2019,6 +2019,119 @@ fn finalize_ospf_in_place(
     });
 }
 
+/// Borrowed view of an OSPF next-hop for zero-allocation direct [`crate::PackedVrfRib`]
+/// construction.
+pub(crate) enum BorrowedOspfNextHop<'a> {
+    /// Adjacency index into the VRF's [`OspfVrfView::adjacencies`] sequence.
+    Adjacency(usize),
+    /// Discard / summary null next-hop.
+    Discard,
+    /// Rare fallback for non-adjacency `OspfNextHop::Other` routes.
+    Other(&'a RibNextHop),
+}
+
+/// Read-only view over a single `(device, vrf)` converged OSPF table and its incoming adjacencies.
+pub(crate) struct OspfVrfView<'a> {
+    vrf: &'a str,
+    prefixes: &'a [IpPrefix],
+    incoming_edges: &'a [OspfIncomingAdjacency],
+    table: &'a OspfTable,
+}
+
+impl<'a> OspfVrfView<'a> {
+    #[inline]
+    pub(crate) const fn vrf(&self) -> &'a str {
+        self.vrf
+    }
+
+    #[inline]
+    pub(crate) fn route_count(&self) -> usize {
+        self.table.len()
+    }
+
+    pub(crate) fn adjacencies(&self) -> impl Iterator<Item = (&'a str, IpAddr)> + 'a {
+        self.incoming_edges
+            .iter()
+            .map(|adj| (adj.egress_iface.as_ref(), adj.peer_ip))
+    }
+
+    pub(crate) fn for_each_route(
+        &self,
+        mut f: impl FnMut(IpPrefix, RouteProtocol, u32, BorrowedOspfNextHop<'a>),
+    ) {
+        self.table.for_each_occupied(|prefix_id, entry| {
+            let prefix = self.prefixes[prefix_id as usize];
+            if entry.is_overflow() {
+                for r in &self.table.overflow[entry.overflow_idx()] {
+                    if r.locally_originated {
+                        continue;
+                    }
+                    let protocol = match r.kind {
+                        OspfRouteKind::IntraArea => RouteProtocol::Ospf,
+                        OspfRouteKind::InterArea => RouteProtocol::OspfInterArea,
+                        OspfRouteKind::ExternalE1 => RouteProtocol::OspfE1,
+                        OspfRouteKind::ExternalE2 => RouteProtocol::OspfE2,
+                    };
+                    let nh = match &r.next_hop {
+                        OspfNextHop::Adjacency(adj_idx) => {
+                            BorrowedOspfNextHop::Adjacency(*adj_idx as usize)
+                        }
+                        OspfNextHop::Connected(_) | OspfNextHop::Discard => {
+                            BorrowedOspfNextHop::Discard
+                        }
+                        OspfNextHop::Other(rib_nh) => BorrowedOspfNextHop::Other(rib_nh),
+                    };
+                    f(prefix, protocol, r.cost, nh);
+                }
+            } else {
+                if entry.locally_originated() {
+                    return;
+                }
+                let protocol = match entry.kind() {
+                    OspfRouteKind::IntraArea => RouteProtocol::Ospf,
+                    OspfRouteKind::InterArea => RouteProtocol::OspfInterArea,
+                    OspfRouteKind::ExternalE1 => RouteProtocol::OspfE1,
+                    OspfRouteKind::ExternalE2 => RouteProtocol::OspfE2,
+                };
+                let len = entry.inline_len();
+                for &nh_code in &entry.inline_nhs[..len] {
+                    let nh = if nh_code < NH_CONNECTED_BIT {
+                        BorrowedOspfNextHop::Adjacency(nh_code as usize)
+                    } else {
+                        BorrowedOspfNextHop::Discard
+                    };
+                    f(prefix, protocol, entry.cost, nh);
+                }
+            }
+        });
+    }
+}
+
+/// Visits each non-empty converged OSPF VRF table for `device_name` without allocating `RibRoute`s.
+pub(crate) fn for_each_device_ospf_vrf<'a>(
+    device_name: &str,
+    ctx: &'a OspfContext,
+    ospf_state: &'a OspfState,
+    mut f: impl FnMut(OspfVrfView<'a>),
+) {
+    let Some(indices) = ctx.nodes_by_device.get(device_name) else {
+        return;
+    };
+    for &idx in indices {
+        let node = &ctx.nodes[idx];
+        let table = &ospf_state.tables[idx];
+        if table.is_empty() {
+            continue;
+        }
+        f(OspfVrfView {
+            vrf: node.vrf.as_str(),
+            prefixes: &ospf_state.prefixes,
+            incoming_edges: &node.incoming_edges,
+            table,
+        });
+    }
+}
+
 /// Appends converged remote OSPF routes for `device_name` into `dynamic_by_vrf`.
 pub(crate) fn append_ospf_rib_routes(
     device_name: &str,
