@@ -983,6 +983,41 @@ class NetworkSnapshot:
         r"""
         Lowers a vendor `HConfig` to `NeutralConfig` and inserts it under `name`.
         """
+    def load_devices_parallel(
+        self,
+        items: list[tuple[str, hier_config.models.Platform | str, str]],
+        *,
+        retain_residual: bool = False,
+        preprocess: bool = True,
+        detect_platform: bool = True,
+        strict: bool = True,
+    ) -> dict[str, str]:
+        r"""
+        Parses and lowers a batch of `(device_name, platform, config_text)` tuples in
+        parallel across native Rust worker threads (releasing the GIL) and inserts all
+        succeeded devices into this snapshot in a single batch mutation.
+
+        Returns a dict mapping failed `device_name -> error_message`, or raises
+        `ValueError` if `strict=True` and any device failed.
+        """
+    def load_files_parallel(
+        self,
+        items: list[tuple[str, hier_config.models.Platform | str, str]],
+        *,
+        retain_residual: bool = False,
+        preprocess: bool = True,
+        detect_platform: bool = True,
+        strict: bool = True,
+    ) -> dict[str, str]:
+        r"""
+        Reads, parses, and lowers a batch of `(device_name, platform, file_path)` tuples
+        directly in native Rust worker threads (releasing the GIL and avoiding Python
+        string allocations for raw config files), then inserts all succeeded devices in a
+        single batch mutation.
+
+        Returns a dict mapping failed `device_name -> error_message`, or raises
+        `ValueError` if `strict=True` and any device failed.
+        """
     def add_layer1_edge(
         self,
         node1: str,
@@ -1138,7 +1173,12 @@ class NetworkSnapshot:
         Queries compiled per-VRF RIB entries across this snapshot.
         """
     def edges(
-        self, edge_type: str = "layer3", *, nodes: list[str] | None = None
+        self,
+        edge_type: str = "layer3",
+        *,
+        nodes: list[str] | None = None,
+        limit: int | None = None,
+        summary: bool = False,
     ) -> AnswerTable:
         r"""
         Returns Layer 1, Layer 2, or Layer 3 topology edges as a sorted `AnswerTable`.

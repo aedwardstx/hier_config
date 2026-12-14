@@ -90,7 +90,7 @@ impl PyNeutralConfig {
                 hier_config_codecs::lower_tree(&tree).map_err(lower_err_to_py)
             } else {
                 let platform = tree.driver.platform;
-                let model = hier_config_codecs::lower_tree_model_only(tree.clone())
+                let model = hier_config_codecs::lower_tree_model_only_ref(&tree)
                     .map_err(lower_err_to_py)?;
                 Ok(NeutralDeviceConfig::new(
                     model,

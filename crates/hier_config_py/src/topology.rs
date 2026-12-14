@@ -249,7 +249,9 @@ impl PyNetworkSnapshot {
             return Ok(dp.clone());
         }
         let snapshot = self.snapshot_clone()?;
-        let dp = py.detach(move || Dataplane::from_snapshot_lazy(&snapshot));
+        let topology = self.synthesized_topology(py)?;
+        let dp =
+            py.detach(move || Dataplane::from_snapshot_arc_with_topology(snapshot, topology, true));
         *self.cached_dataplane.write_py()? = Some(dp.clone());
         Ok(dp)
     }
@@ -1863,12 +1865,17 @@ impl PyNetworkSnapshot {
     /// interned routes, shared relative FIBs, cold BMP segments, and canonical ACLs.
     #[gen_stub(override_return_type(type_repr="dict[str, int]", imports=()))]
     fn memory_stats(&self, py: Python<'_>) -> PyResult<BTreeMap<String, u64>> {
-        let mut snap = (*self.snapshot_clone()?).clone();
+        let snap = self.snapshot_clone()?;
         let dp = self.dataplane(py)?;
         let stats = py.detach(move || {
-            snap.intern_device_acls();
             let dp_stats = dp.memory_stats();
-            let acl_stats = snap.acl_memory_stats();
+            let acl_stats = if snap.acl_memory_stats().total_bindings > 0 {
+                snap.acl_memory_stats()
+            } else {
+                let mut cache = hier_config_topology::SnapshotAclCache::new();
+                cache.intern_devices(snap.devices());
+                cache.memory_stats()
+            };
             let mut map = BTreeMap::new();
             map.insert(
                 "unique_prefixes".to_owned(),
