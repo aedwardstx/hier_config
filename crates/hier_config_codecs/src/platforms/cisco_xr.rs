@@ -1635,52 +1635,7 @@ fn lower_xr_route_policy(
     let mut all_ok = true;
 
     for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let line = child.text.trim();
-        if line == "end-policy" || line == "endif" {
-            if let Some(stmt) = current.take() {
-                statements.push(stmt);
-            }
-            consumed.mark(cid);
-            continue;
-        }
-        if let Some(cond) = line
-            .strip_prefix("if ")
-            .or_else(|| line.strip_prefix("elseif "))
-        {
-            if let Some(stmt) = current.take() {
-                statements.push(stmt);
-            }
-            let cond = cond.strip_suffix(" then").unwrap_or(cond).trim();
-            let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-            if parse_rpl_condition(cond, &mut stmt) {
-                current = Some(stmt);
-                consumed.mark(cid);
-            } else {
-                all_ok = false;
-            }
-            continue;
-        }
-        if line == "else" {
-            if let Some(stmt) = current.take() {
-                statements.push(stmt);
-            }
-            current = Some(RoutePolicyStatement::new(RoutePolicyAction::Permit));
-            consumed.mark(cid);
-            continue;
-        }
-        let target =
-            current.get_or_insert_with(|| RoutePolicyStatement::new(RoutePolicyAction::Permit));
-        if apply_rpl_action_line(line, target) {
-            consumed.mark(cid);
-            if matches!(line, "drop" | "done" | "pass")
-                && let Some(stmt) = current.take()
-            {
-                statements.push(stmt);
-            }
-        } else {
+        if !lower_xr_route_policy_child(tree, cid, &mut current, &mut statements, consumed) {
             all_ok = false;
         }
     }
@@ -1700,6 +1655,102 @@ fn lower_xr_route_policy(
             statements,
         },
     );
+}
+
+fn lower_xr_route_policy_child(
+    tree: &Tree,
+    cid: NodeId,
+    current: &mut Option<RoutePolicyStatement>,
+    statements: &mut Vec<RoutePolicyStatement>,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let Some(child) = tree.get(cid) else {
+        return true;
+    };
+    let line = child.text.trim();
+    if line == "end-policy" || line == "endif" {
+        if let Some(stmt) = current.take() {
+            statements.push(stmt);
+        }
+        consumed.mark(cid);
+        return true;
+    }
+    if let Some(cond) = line
+        .strip_prefix("if ")
+        .or_else(|| line.strip_prefix("elseif "))
+    {
+        if let Some(stmt) = current.take() {
+            statements.push(stmt);
+        }
+        let cond = cond.strip_suffix(" then").unwrap_or(cond).trim();
+        let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
+        if !parse_rpl_condition(cond, &mut stmt) {
+            return false;
+        }
+        *current = Some(stmt);
+        if lower_xr_rpl_branch_children(tree, cid, current, statements, consumed) {
+            consumed.mark(cid);
+            return true;
+        }
+        return false;
+    }
+    if line == "else" {
+        if let Some(stmt) = current.take() {
+            statements.push(stmt);
+        }
+        *current = Some(RoutePolicyStatement::new(RoutePolicyAction::Permit));
+        if lower_xr_rpl_branch_children(tree, cid, current, statements, consumed) {
+            consumed.mark(cid);
+            return true;
+        }
+        return false;
+    }
+    let target =
+        current.get_or_insert_with(|| RoutePolicyStatement::new(RoutePolicyAction::Permit));
+    if apply_rpl_action_line(line, target) {
+        consumed.mark(cid);
+        if matches!(line, "drop" | "done" | "pass")
+            && let Some(stmt) = current.take()
+        {
+            statements.push(stmt);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn lower_xr_rpl_branch_children(
+    tree: &Tree,
+    branch_id: NodeId,
+    current: &mut Option<RoutePolicyStatement>,
+    statements: &mut Vec<RoutePolicyStatement>,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let mut branch_ok = true;
+    for gcid in tree.arena[branch_id].children.iter() {
+        let Some(grandchild) = tree.get(gcid) else {
+            continue;
+        };
+        if !grandchild.is_leaf() {
+            branch_ok = false;
+            continue;
+        }
+        let gline = grandchild.text.trim();
+        let target =
+            current.get_or_insert_with(|| RoutePolicyStatement::new(RoutePolicyAction::Permit));
+        if apply_rpl_action_line(gline, target) {
+            consumed.mark(gcid);
+            if matches!(gline, "drop" | "done" | "pass")
+                && let Some(stmt) = current.take()
+            {
+                statements.push(stmt);
+            }
+        } else {
+            branch_ok = false;
+        }
+    }
+    branch_ok
 }
 
 fn parse_rpl_condition(cond: &str, stmt: &mut RoutePolicyStatement) -> bool {
