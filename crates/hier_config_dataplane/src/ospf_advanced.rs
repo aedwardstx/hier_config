@@ -45,7 +45,7 @@ pub(crate) enum OspfRouteKind {
 }
 
 impl OspfRouteKind {
-    const fn to_bits(self) -> u8 {
+    const fn to_bits(self) -> u16 {
         match self {
             Self::IntraArea => 0,
             Self::InterArea => 1,
@@ -54,7 +54,7 @@ impl OspfRouteKind {
         }
     }
 
-    const fn from_bits(bits: u8) -> Self {
+    const fn from_bits(bits: u16) -> Self {
         match bits & 0b11 {
             0 => Self::IntraArea,
             1 => Self::InterArea,
@@ -114,46 +114,60 @@ pub(crate) struct OspfRouteEntry {
     pub locally_originated: bool,
 }
 
-const MODE_MASK: u8 = 0x0F;
-const MODE_EMPTY: u8 = 0;
-const MODE_OVERFLOW: u8 = 0x0F;
-const KIND_SHIFT: u8 = 4;
-const FLAG_NSSA_TYPE7: u8 = 0x40;
-const FLAG_LOCALLY_ORIGINATED: u8 = 0x80;
+const MODE_MASK: u16 = 0x0007;
+const MODE_EMPTY: u16 = 0;
+const MODE_OVERFLOW: u16 = 7;
+const KIND_SHIFT: u16 = 3;
+const FLAG_NSSA_TYPE7: u16 = 0x0020;
+const FLAG_LOCALLY_ORIGINATED: u16 = 0x0040;
 
-const NH_CONNECTED_BIT: u32 = 0x8000_0000;
-const NH_DISCARD: u32 = u32::MAX;
+const NH_MAX_ADJACENCY: u32 = 0x7FFF;
+const NH_CONNECTED_BIT: u16 = 0x8000;
+const NH_MAX_CONNECTED: u32 = 0x7FFD;
+const NH_DISCARD: u16 = 0xFFFE;
 
 /// Prefix-count threshold below which each node uses a dense `Vec<CompactOspfEntry>`
 /// indexed directly by interned `prefix_id`, eliminating `HashMap` overhead.
 const DENSE_TABLE_MAX_PREFIXES: usize = 65_536;
 
-const fn encode_inline_next_hop(nh: &OspfNextHop) -> Option<u32> {
+const fn low_u16(v: u32) -> u16 {
+    let [b0, b1, _, _] = v.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
+}
+
+const fn split_u32_to_u16s(v: u32) -> (u16, u16) {
+    let [b0, b1, b2, b3] = v.to_le_bytes();
+    (u16::from_le_bytes([b0, b1]), u16::from_le_bytes([b2, b3]))
+}
+
+fn encode_inline_area(area: u32) -> Option<u16> {
+    u16::try_from(area).ok()
+}
+
+const fn encode_inline_next_hop(nh: &OspfNextHop) -> Option<u16> {
     match nh {
-        OspfNextHop::Adjacency(adj_idx) if *adj_idx < NH_CONNECTED_BIT => Some(*adj_idx),
-        OspfNextHop::Connected(conn_id)
-            if *conn_id < NH_CONNECTED_BIT && (*conn_id | NH_CONNECTED_BIT) != NH_DISCARD =>
-        {
-            Some(*conn_id | NH_CONNECTED_BIT)
+        OspfNextHop::Adjacency(adj_idx) if *adj_idx <= NH_MAX_ADJACENCY => Some(low_u16(*adj_idx)),
+        OspfNextHop::Connected(conn_id) if *conn_id <= NH_MAX_CONNECTED => {
+            Some(low_u16(*conn_id) | NH_CONNECTED_BIT)
         }
         OspfNextHop::Discard => Some(NH_DISCARD),
         OspfNextHop::Adjacency(_) | OspfNextHop::Connected(_) | OspfNextHop::Other(_) => None,
     }
 }
 
-const fn decode_inline_next_hop(code: u32) -> OspfNextHop {
+fn decode_inline_next_hop(code: u16) -> OspfNextHop {
     if code == NH_DISCARD {
         OspfNextHop::Discard
     } else if (code & NH_CONNECTED_BIT) != 0 {
-        OspfNextHop::Connected(code & !NH_CONNECTED_BIT)
+        OspfNextHop::Connected(u32::from(code & 0x7FFF))
     } else {
-        OspfNextHop::Adjacency(code)
+        OspfNextHop::Adjacency(u32::from(code))
     }
 }
 
-fn inline_next_hop_to_rib(code: u32, incoming_edges: &[OspfIncomingAdjacency]) -> RibNextHop {
+fn inline_next_hop_to_rib(code: u16, incoming_edges: &[OspfIncomingAdjacency]) -> RibNextHop {
     if code < NH_CONNECTED_BIT {
-        let adj = &incoming_edges[code as usize];
+        let adj = &incoming_edges[usize::from(code)];
         RibNextHop::InterfaceAndIp {
             interface: adj.egress_iface.to_string(),
             address: adj.peer_ip,
@@ -163,36 +177,39 @@ fn inline_next_hop_to_rib(code: u32, incoming_edges: &[OspfIncomingAdjacency]) -
     }
 }
 
-/// 32-byte inline-4 ECMP OSPF table slot with lossless overflow fallback.
+/// 16-byte inline-4 ECMP OSPF table slot with lossless overflow fallback.
 ///
 /// Stores 1-, 2-, 3-, and 4-way ECMP routes completely inline with zero heap
-/// allocations. Rare cases (>4-way ECMP, mixed-area/mixed-flag ECMP, or
-/// `OspfNextHop::Other` redistributed routes) spill into the owning table's
-/// `overflow` vector referenced by `inline_nhs[0]`.
+/// allocations. Cases with `forwarder_cost != 0` (Type-2 externals with
+/// non-zero ASBR cost), `area > 65_535`, wide next-hop indices,
+/// `OspfNextHop::Other` redistributed routes, >4-way ECMP, or mixed metadata
+/// spill into the owning table's `overflow` vector referenced by
+/// `u32::from(inline_nhs[0]) | (u32::from(inline_nhs[1]) << 16)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CompactOspfEntry {
     cost: u32,
-    forwarder_cost: u32,
-    area: u32,
-    inline_nhs: [u32; 4],
-    flags: u8,
+    area: u16,
+    inline_nhs: [u16; 4],
+    flags: u16,
 }
+
+const _: () = assert!(size_of::<CompactOspfEntry>() == 16);
+const _: () = assert!(align_of::<CompactOspfEntry>() == 4);
 
 impl CompactOspfEntry {
     const EMPTY: Self = Self {
         cost: 0,
-        forwarder_cost: 0,
         area: 0,
         inline_nhs: [0; 4],
         flags: MODE_EMPTY,
     };
 
     const fn make_flags(
-        mode: u8,
+        mode: u16,
         kind: OspfRouteKind,
         nssa_type7: bool,
         locally_originated: bool,
-    ) -> u8 {
+    ) -> u16 {
         (mode & MODE_MASK)
             | (kind.to_bits() << KIND_SHIFT)
             | if nssa_type7 { FLAG_NSSA_TYPE7 } else { 0 }
@@ -203,7 +220,7 @@ impl CompactOspfEntry {
             }
     }
 
-    const fn mode(self) -> u8 {
+    const fn mode(self) -> u16 {
         self.flags & MODE_MASK
     }
 
@@ -219,7 +236,7 @@ impl CompactOspfEntry {
         self.mode() as usize
     }
 
-    const fn set_inline_len(&mut self, len: u8) {
+    const fn set_inline_len(&mut self, len: u16) {
         self.flags = (self.flags & !MODE_MASK) | (len & MODE_MASK);
     }
 
@@ -235,22 +252,37 @@ impl CompactOspfEntry {
         (self.flags & FLAG_LOCALLY_ORIGINATED) != 0
     }
 
-    const fn overflow_idx(self) -> usize {
-        self.inline_nhs[0] as usize
+    fn inline_area(self) -> u32 {
+        debug_assert!(!self.is_overflow());
+        u32::from(self.area)
+    }
+
+    fn overflow_idx_u32(self) -> u32 {
+        u32::from(self.inline_nhs[0]) | (u32::from(self.inline_nhs[1]) << 16)
+    }
+
+    fn overflow_idx(self) -> usize {
+        self.overflow_idx_u32() as usize
+    }
+
+    fn forwarder_cost(self) -> u32 {
+        if self.is_overflow() {
+            u32::from(self.inline_nhs[2]) | (u32::from(self.inline_nhs[3]) << 16)
+        } else {
+            0
+        }
     }
 
     const fn new_inline(
-        area: u32,
+        area: u16,
         cost: u32,
-        forwarder_cost: u32,
         kind: OspfRouteKind,
         nssa_type7: bool,
         locally_originated: bool,
-        nh_code: u32,
+        nh_code: u16,
     ) -> Self {
         Self {
             cost,
-            forwarder_cost,
             area,
             inline_nhs: [nh_code, 0, 0, 0],
             flags: Self::make_flags(1, kind, nssa_type7, locally_originated),
@@ -258,11 +290,12 @@ impl CompactOspfEntry {
     }
 
     const fn new_overflow(first: &OspfRouteEntry, ov_idx: u32) -> Self {
+        let (ov_lo, ov_hi) = split_u32_to_u16s(ov_idx);
+        let (fc_lo, fc_hi) = split_u32_to_u16s(first.forwarder_cost);
         Self {
             cost: first.cost,
-            forwarder_cost: first.forwarder_cost,
-            area: first.area,
-            inline_nhs: [ov_idx, 0, 0, 0],
+            area: low_u16(first.area),
+            inline_nhs: [ov_lo, ov_hi, fc_lo, fc_hi],
             flags: Self::make_flags(
                 MODE_OVERFLOW,
                 first.kind,
@@ -274,9 +307,8 @@ impl CompactOspfEntry {
 
     fn expand_inline(self) -> Vec<OspfRouteEntry> {
         let len = self.inline_len();
-        let area = self.area;
+        let area = self.inline_area();
         let cost = self.cost;
-        let forwarder_cost = self.forwarder_cost;
         let kind = self.kind();
         let nssa_type7 = self.nssa_type7();
         let locally_originated = self.locally_originated();
@@ -285,7 +317,7 @@ impl CompactOspfEntry {
             out.push(OspfRouteEntry {
                 area,
                 cost,
-                forwarder_cost,
+                forwarder_cost: 0,
                 next_hop: decode_inline_next_hop(code),
                 kind,
                 nssa_type7,
@@ -301,11 +333,15 @@ impl CompactOspfEntry {
             return None;
         }
         let first = &entries[0];
-        let mut inline_nhs = [0u32; 4];
+        if first.forwarder_cost != 0 {
+            return None;
+        }
+        let area = encode_inline_area(first.area)?;
+        let mut inline_nhs = [0u16; 4];
         for (slot, entry) in inline_nhs.iter_mut().zip(entries.iter()) {
             if entry.area != first.area
                 || entry.cost != first.cost
-                || entry.forwarder_cost != first.forwarder_cost
+                || entry.forwarder_cost != 0
                 || entry.kind != first.kind
                 || entry.nssa_type7 != first.nssa_type7
                 || entry.locally_originated != first.locally_originated
@@ -316,11 +352,10 @@ impl CompactOspfEntry {
         }
         Some(Self {
             cost: first.cost,
-            forwarder_cost: first.forwarder_cost,
-            area: first.area,
+            area,
             inline_nhs,
             flags: Self::make_flags(
-                u8::try_from(len).unwrap_or(4),
+                u16::try_from(len).unwrap_or(4),
                 first.kind,
                 first.nssa_type7,
                 first.locally_originated,
@@ -341,7 +376,7 @@ impl CompactOspfEntry {
                 write += 1;
             }
         }
-        self.set_inline_len(u8::try_from(write).unwrap_or(4));
+        self.set_inline_len(u16::try_from(write).unwrap_or(4));
     }
 }
 
@@ -577,9 +612,9 @@ impl OspfTable {
         } else {
             dst_delta.push(OspfDeltaRoute {
                 prefix_id,
-                area: entry.area,
+                area: entry.inline_area(),
                 cost: entry.cost,
-                forwarder_cost: entry.forwarder_cost,
+                forwarder_cost: 0,
                 kind: entry.kind(),
                 nssa_type7: entry.nssa_type7(),
                 locally_originated: entry.locally_originated(),
@@ -587,20 +622,28 @@ impl OspfTable {
         }
     }
 
+    fn try_single_inline(route: &OspfRouteEntry) -> Option<CompactOspfEntry> {
+        if route.forwarder_cost != 0 {
+            return None;
+        }
+        let area = encode_inline_area(route.area)?;
+        let nh_code = encode_inline_next_hop(&route.next_hop)?;
+        Some(CompactOspfEntry::new_inline(
+            area,
+            route.cost,
+            route.kind,
+            route.nssa_type7,
+            route.locally_originated,
+            nh_code,
+        ))
+    }
+
     fn make_entry_for_route(
         overflow: &mut Vec<Vec<OspfRouteEntry>>,
         route: OspfRouteEntry,
     ) -> CompactOspfEntry {
-        if let Some(nh_code) = encode_inline_next_hop(&route.next_hop) {
-            CompactOspfEntry::new_inline(
-                route.area,
-                route.cost,
-                route.forwarder_cost,
-                route.kind,
-                route.nssa_type7,
-                route.locally_originated,
-                nh_code,
-            )
+        if let Some(inline) = Self::try_single_inline(&route) {
+            inline
         } else {
             let ov_idx = u32::try_from(overflow.len()).unwrap_or(u32::MAX);
             let compact = CompactOspfEntry::new_overflow(&route, ov_idx);
@@ -626,11 +669,22 @@ impl OspfTable {
         overflow: &mut Vec<Vec<OspfRouteEntry>>,
         route: OspfRouteEntry,
     ) {
-        if slot.is_overflow() {
-            let ov_idx = slot.overflow_idx();
-            overflow[ov_idx].clear();
+        if let Some(inline) = Self::try_single_inline(&route) {
+            if slot.is_overflow() {
+                overflow[slot.overflow_idx()].clear();
+            }
+            *slot = inline;
+        } else if slot.is_overflow() {
+            let ov_idx_u32 = slot.overflow_idx_u32();
+            let bucket = &mut overflow[ov_idx_u32 as usize];
+            bucket.clear();
+            *slot = CompactOspfEntry::new_overflow(&route, ov_idx_u32);
+            bucket.push(route);
+        } else {
+            let ov_idx = u32::try_from(overflow.len()).unwrap_or(u32::MAX);
+            *slot = CompactOspfEntry::new_overflow(&route, ov_idx);
+            overflow.push(vec![route]);
         }
-        *slot = Self::make_entry_for_route(overflow, route);
     }
 
     fn insert_candidate(&mut self, prefix_id: u32, route: OspfRouteEntry) -> bool {
@@ -665,7 +719,7 @@ impl OspfTable {
         match (route.kind, route.cost, route.forwarder_cost).cmp(&(
             slot.kind(),
             slot.cost,
-            slot.forwarder_cost,
+            slot.forwarder_cost(),
         )) {
             std::cmp::Ordering::Greater => false,
             std::cmp::Ordering::Less => {
@@ -682,7 +736,8 @@ impl OspfTable {
                     return true;
                 }
                 let inline_len = slot.inline_len();
-                let same_meta = slot.area == route.area
+                let same_meta = route.forwarder_cost == 0
+                    && slot.inline_area() == route.area
                     && slot.nssa_type7() == route.nssa_type7
                     && slot.locally_originated() == route.locally_originated;
                 if same_meta && let Some(nh_code) = encode_inline_next_hop(&route.next_hop) {
@@ -691,7 +746,7 @@ impl OspfTable {
                     }
                     if inline_len < 4 {
                         slot.inline_nhs[inline_len] = nh_code;
-                        slot.set_inline_len(u8::try_from(inline_len + 1).unwrap_or(4));
+                        slot.set_inline_len(u16::try_from(inline_len + 1).unwrap_or(4));
                         return true;
                     }
                 }
@@ -781,29 +836,25 @@ impl OspfTable {
         nssa_type7: bool,
         adj_idx: u32,
     ) -> CompactOspfEntry {
-        if adj_idx < NH_CONNECTED_BIT {
-            CompactOspfEntry::new_inline(
+        if forwarder_cost == 0
+            && adj_idx <= NH_MAX_ADJACENCY
+            && let Some(area_u16) = encode_inline_area(area)
+        {
+            CompactOspfEntry::new_inline(area_u16, cost, kind, nssa_type7, false, low_u16(adj_idx))
+        } else {
+            let route = OspfRouteEntry {
                 area,
                 cost,
                 forwarder_cost,
+                next_hop: OspfNextHop::Adjacency(adj_idx),
                 kind,
                 nssa_type7,
-                false,
-                adj_idx,
-            )
-        } else {
-            Self::make_entry_for_route(
-                overflow,
-                OspfRouteEntry {
-                    area,
-                    cost,
-                    forwarder_cost,
-                    next_hop: OspfNextHop::Adjacency(adj_idx),
-                    kind,
-                    nssa_type7,
-                    locally_originated: false,
-                },
-            )
+                locally_originated: false,
+            };
+            let ov_idx = u32::try_from(overflow.len()).unwrap_or(u32::MAX);
+            let compact = CompactOspfEntry::new_overflow(&route, ov_idx);
+            overflow.push(vec![route]);
+            compact
         }
     }
 
@@ -819,21 +870,21 @@ impl OspfTable {
         nssa_type7: bool,
         adj_idx: u32,
     ) -> bool {
-        match (kind, cost, forwarder_cost).cmp(&(slot.kind(), slot.cost, slot.forwarder_cost)) {
+        match (kind, cost, forwarder_cost).cmp(&(slot.kind(), slot.cost, slot.forwarder_cost())) {
             std::cmp::Ordering::Greater => false,
             std::cmp::Ordering::Less => {
-                if slot.is_overflow() {
-                    let ov_idx = slot.overflow_idx();
-                    overflow[ov_idx].clear();
-                }
-                *slot = Self::make_propagated_entry(
+                Self::replace_slot_with_route(
+                    slot,
                     overflow,
-                    area,
-                    kind,
-                    cost,
-                    forwarder_cost,
-                    nssa_type7,
-                    adj_idx,
+                    OspfRouteEntry {
+                        area,
+                        cost,
+                        forwarder_cost,
+                        next_hop: OspfNextHop::Adjacency(adj_idx),
+                        kind,
+                        nssa_type7,
+                        locally_originated: false,
+                    },
                 );
                 true
             }
@@ -877,15 +928,16 @@ impl OspfTable {
 
                 let inline_len = slot.inline_len();
                 let same_meta = !slot.locally_originated()
-                    && slot.area == area
+                    && forwarder_cost == 0
+                    && slot.inline_area() == area
                     && slot.nssa_type7() == nssa_type7;
                 if same_meta {
                     let already_present = slot.inline_nhs[..inline_len].iter().any(|&code| {
                         if code >= NH_CONNECTED_BIT {
                             return false;
                         }
-                        code == adj_idx || {
-                            let existing_adj = &in_edges[code as usize];
+                        u32::from(code) == adj_idx || {
+                            let existing_adj = &in_edges[usize::from(code)];
                             existing_adj.peer_ip == cand_adj.peer_ip
                                 && existing_adj.egress_iface.as_ref()
                                     == cand_adj.egress_iface.as_ref()
@@ -894,9 +946,9 @@ impl OspfTable {
                     if already_present {
                         return false;
                     }
-                    if inline_len < 4 && adj_idx < NH_CONNECTED_BIT {
-                        slot.inline_nhs[inline_len] = adj_idx;
-                        slot.set_inline_len(u8::try_from(inline_len + 1).unwrap_or(4));
+                    if inline_len < 4 && adj_idx <= NH_MAX_ADJACENCY {
+                        slot.inline_nhs[inline_len] = low_u16(adj_idx);
+                        slot.set_inline_len(u16::try_from(inline_len + 1).unwrap_or(4));
                         return true;
                     }
                 }
@@ -970,8 +1022,8 @@ impl OspfTable {
             let inline_len = slot.inline_len();
             let same_meta = slot.kind() == route.kind
                 && slot.cost == route.cost
-                && slot.forwarder_cost == route.forwarder_cost
-                && slot.area == route.area
+                && route.forwarder_cost == 0
+                && slot.inline_area() == route.area
                 && slot.nssa_type7() == route.nssa_type7
                 && slot.locally_originated() == route.locally_originated;
             if same_meta
@@ -979,7 +1031,7 @@ impl OspfTable {
                 && let Some(nh_code) = encode_inline_next_hop(&route.next_hop)
             {
                 slot.inline_nhs[inline_len] = nh_code;
-                slot.set_inline_len(u8::try_from(inline_len + 1).unwrap_or(4));
+                slot.set_inline_len(u16::try_from(inline_len + 1).unwrap_or(4));
             } else {
                 let mut vec = slot.expand_inline();
                 vec.push(route);
@@ -999,7 +1051,8 @@ impl OspfTable {
                 return;
             }
             if slot.is_overflow() {
-                let entries = &mut overflow[slot.overflow_idx()];
+                let ov_idx_u32 = slot.overflow_idx_u32();
+                let entries = &mut overflow[ov_idx_u32 as usize];
                 if entries.len() > 1 {
                     entries.sort();
                     entries.dedup();
@@ -1007,8 +1060,11 @@ impl OspfTable {
                 if let Some(packed) = CompactOspfEntry::try_pack_inline(entries) {
                     *slot = packed;
                     entries.clear();
-                } else if let Some(first) = entries.first() {
-                    *slot = CompactOspfEntry::new_overflow(first, slot.inline_nhs[0]);
+                } else if let Some(best) = entries
+                    .iter()
+                    .min_by_key(|r| (r.kind, r.cost, r.forwarder_cost))
+                {
+                    *slot = CompactOspfEntry::new_overflow(best, ov_idx_u32);
                 }
                 entries.shrink_to_fit();
             } else {
@@ -1474,9 +1530,8 @@ fn hash_compact_entry_routes(
     } else {
         let len = entry.inline_len();
         len.hash(hasher);
-        let area = entry.area;
+        let area = entry.inline_area();
         let cost = entry.cost;
-        let forwarder_cost = entry.forwarder_cost;
         let kind = entry.kind();
         let nssa_type7 = entry.nssa_type7();
         let locally_originated = entry.locally_originated();
@@ -1484,7 +1539,7 @@ fn hash_compact_entry_routes(
             let r = OspfRouteEntry {
                 area,
                 cost,
-                forwarder_cost,
+                forwarder_cost: 0,
                 next_hop: decode_inline_next_hop(code),
                 kind,
                 nssa_type7,
@@ -2096,7 +2151,7 @@ impl<'a> OspfVrfView<'a> {
                 let len = entry.inline_len();
                 for &nh_code in &entry.inline_nhs[..len] {
                     let nh = if nh_code < NH_CONNECTED_BIT {
-                        BorrowedOspfNextHop::Adjacency(nh_code as usize)
+                        BorrowedOspfNextHop::Adjacency(usize::from(nh_code))
                     } else {
                         BorrowedOspfNextHop::Discard
                     };
@@ -2464,10 +2519,9 @@ const fn evaluate_propagated_route(
 
     let (new_cost, new_forwarder_cost) = match new_kind {
         OspfRouteKind::ExternalE2 => (r.cost, r.forwarder_cost.saturating_add(hop_cost)),
-        OspfRouteKind::IntraArea | OspfRouteKind::InterArea | OspfRouteKind::ExternalE1 => (
-            r.cost.saturating_add(hop_cost),
-            r.forwarder_cost.saturating_add(hop_cost),
-        ),
+        OspfRouteKind::IntraArea | OspfRouteKind::InterArea | OspfRouteKind::ExternalE1 => {
+            (r.cost.saturating_add(hop_cost), 0)
+        }
     };
 
     Some((new_kind, new_nssa_type7, new_cost, new_forwarder_cost))
@@ -2508,7 +2562,7 @@ mod tests {
         OspfRouteEntry {
             area: 0,
             cost,
-            forwarder_cost: cost,
+            forwarder_cost: 0,
             next_hop: OspfNextHop::Adjacency(adj_idx),
             kind: OspfRouteKind::IntraArea,
             nssa_type7: false,
@@ -2520,8 +2574,195 @@ mod tests {
     fn compact_ospf_type_sizes_stay_bounded() {
         assert!(size_of::<OspfNextHop>() <= 16);
         assert!(size_of::<OspfRouteEntry>() <= 32);
-        assert_eq!(size_of::<CompactOspfEntry>(), 32);
+        assert_eq!(size_of::<CompactOspfEntry>(), 16);
+        assert_eq!(align_of::<CompactOspfEntry>(), 4);
         assert!(size_of::<OspfDeltaRoute>() <= 20);
+    }
+
+    fn assert_next_hop_u16_encoding_boundaries() {
+        for (nh, expected_code) in [
+            (OspfNextHop::Adjacency(0), Some(0x0000_u16)),
+            (OspfNextHop::Adjacency(0x7FFF), Some(0x7FFF_u16)),
+            (OspfNextHop::Adjacency(0x8000), None),
+            (OspfNextHop::Connected(0), Some(0x8000_u16)),
+            (OspfNextHop::Connected(0x7FFD), Some(0xFFFD_u16)),
+            (OspfNextHop::Connected(0x7FFE), None),
+            (OspfNextHop::Discard, Some(0xFFFE_u16)),
+            (OspfNextHop::Other(Box::new(RibNextHop::Discard)), None),
+        ] {
+            let encoded = encode_inline_next_hop(&nh);
+            assert_eq!(encoded, expected_code);
+            if let Some(code) = encoded {
+                assert_eq!(decode_inline_next_hop(code), nh);
+            }
+        }
+
+        let ov_probe = CompactOspfEntry::new_overflow(&sample_entry(10, 0), 0x0001_0005);
+        assert_eq!(ov_probe.mode(), MODE_OVERFLOW);
+        assert_eq!(
+            u32::from(ov_probe.inline_nhs[0]) | (u32::from(ov_probe.inline_nhs[1]) << 16),
+            0x0001_0005
+        );
+        assert_eq!(ov_probe.overflow_idx(), 0x0001_0005);
+    }
+
+    fn verify_view_and_rib_export_match(
+        prefixes: &[IpPrefix],
+        in_edges: &[OspfIncomingAdjacency],
+        table: &OspfTable,
+        expected_rib_len: usize,
+    ) {
+        let (fp_count, fp_hash) = fingerprint_ospf_table(table, prefixes);
+        assert_eq!(fp_count, prefixes.len());
+        assert_ne!(fp_hash, 0);
+
+        let view = OspfVrfView {
+            vrf: DEFAULT_VRF,
+            prefixes,
+            incoming_edges: in_edges,
+            table,
+        };
+        assert_eq!(view.route_count(), prefixes.len());
+        let mut viewed = Vec::new();
+        view.for_each_route(|pfx, proto, metric, nh| {
+            let rib_nh = match nh {
+                BorrowedOspfNextHop::Adjacency(idx) => RibNextHop::InterfaceAndIp {
+                    interface: in_edges[idx].egress_iface.to_string(),
+                    address: in_edges[idx].peer_ip,
+                },
+                BorrowedOspfNextHop::Discard => RibNextHop::Discard,
+                BorrowedOspfNextHop::Other(other) => other.clone(),
+            };
+            viewed.push(RibRoute {
+                prefix: pfx,
+                protocol: proto,
+                admin_distance: OSPF_ADMIN_DISTANCE,
+                metric,
+                next_hop: rib_nh,
+                tag: None,
+            });
+        });
+
+        let mut appended = Vec::new();
+        table.append_rib_routes(prefixes, in_edges, &mut appended);
+        assert_eq!(appended.len(), expected_rib_len);
+        assert_eq!(viewed, appended);
+    }
+
+    #[test]
+    fn compact_16b_entry_inline_and_overflow_lossless_fidelity() {
+        assert_eq!(size_of::<CompactOspfEntry>(), 16);
+        assert_eq!(align_of::<CompactOspfEntry>(), 4);
+        assert_next_hop_u16_encoding_boundaries();
+
+        let prefixes = vec![
+            sample_prefix(1),
+            sample_prefix(2),
+            sample_prefix(3),
+            sample_prefix(4),
+        ];
+        let in_edges: Vec<OspfIncomingAdjacency> = (0_u8..5)
+            .map(|i| OspfIncomingAdjacency {
+                src_idx: usize::from(i),
+                dst_area: 0,
+                effective_link_area_type: OspfAreaType::Normal,
+                src_is_abr: false,
+                src_max_metric: false,
+                dst_cost: 10,
+                egress_iface: Arc::from(format!("Ethernet{i}")),
+                peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, i + 1)),
+            })
+            .collect();
+
+        let mut table = OspfTable::empty();
+        table.reset_for_prefix_count(prefixes.len());
+
+        // 1. 4-way inline ECMP at max inline area (65_535) with zero overflow allocations.
+        for adj_idx in [3_u32, 1, 2, 0] {
+            assert!(table.insert_propagated_candidate(
+                &in_edges,
+                0,
+                65_535,
+                OspfRouteKind::InterArea,
+                42,
+                0,
+                false,
+                adj_idx,
+            ));
+        }
+        assert_eq!(table.overflow.len(), 0);
+        let p0 = table.get(0).expect("prefix 0");
+        assert!(!p0.is_overflow());
+        assert_eq!(p0.inline_len(), 4);
+        assert_eq!(p0.inline_area(), 65_535);
+        assert_eq!(p0.forwarder_cost(), 0);
+
+        // 2. ExternalE2 with forwarder_cost != 0 spills seamlessly and tie-breaks accurately.
+        for (fc, adj_idx, expected) in [(30, 0, true), (40, 1, false), (15, 2, true), (15, 1, true)]
+        {
+            assert_eq!(
+                table.insert_propagated_candidate(
+                    &in_edges,
+                    1,
+                    0,
+                    OspfRouteKind::ExternalE2,
+                    20,
+                    fc,
+                    false,
+                    adj_idx,
+                ),
+                expected
+            );
+        }
+        let p1 = table.get(1).expect("prefix 1");
+        assert_eq!(p1.mode(), 7);
+        assert_eq!(p1.forwarder_cost(), 15);
+        assert_eq!(table.overflow[p1.overflow_idx()].len(), 2);
+
+        // 3. Area > 65_535 (e.g. 16_777_217) spills seamlessly without truncating area.
+        let wide_area = 16_777_217_u32;
+        assert!(table.insert_propagated_candidate(
+            &in_edges,
+            2,
+            wide_area,
+            OspfRouteKind::IntraArea,
+            12,
+            0,
+            false,
+            0,
+        ));
+        let p2 = table.get(2).expect("prefix 2");
+        assert!(p2.is_overflow());
+        assert_eq!(table.overflow[p2.overflow_idx()][0].area, wide_area);
+
+        // 4. 5-way ECMP starts inline up to 4 paths and spills cleanly on the 5th path.
+        for adj_idx in 0..5 {
+            assert!(table.insert_propagated_candidate(
+                &in_edges,
+                3,
+                0,
+                OspfRouteKind::ExternalE1,
+                55,
+                0,
+                false,
+                adj_idx,
+            ));
+        }
+        let p3 = table.get(3).expect("prefix 3");
+        assert!(p3.is_overflow());
+        assert_eq!(table.overflow[p3.overflow_idx()].len(), 5);
+
+        table.sort_and_dedup();
+        assert_eq!(table.get(0).expect("p0").inline_nhs, [0_u16, 1, 2, 3]);
+
+        let mut delta = Vec::new();
+        table.push_deduped_delta(&mut delta, 1);
+        assert_eq!(delta[0].forwarder_cost, 15);
+        delta.clear();
+        table.push_deduped_delta(&mut delta, 2);
+        assert_eq!(delta[0].area, wide_area);
+
+        verify_view_and_rib_export_match(&prefixes, &in_edges, &table, 4 + 2 + 1 + 5);
     }
 
     #[test]
