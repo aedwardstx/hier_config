@@ -3,8 +3,8 @@ use hier_config_ir::{
 };
 use hier_config_topology::{
     ArpEntry, DeviceFactBundle, EndpointLocation, InterfaceOperStatus, Layer1Topology,
-    LldpNeighborEntry, MacTableEntry, NetworkSnapshot, NodeInterface, OperationalFactBundle,
-    canonicalize_interface_name, canonicalize_mac_address,
+    Layer2Topology, LldpNeighborEntry, MacTableEntry, NetworkSnapshot, NodeInterface,
+    OperationalFactBundle, canonicalize_interface_name, canonicalize_mac_address,
 };
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -442,4 +442,67 @@ fn apply_fact_bundle_respects_apply_oper_status_false_and_preserves_none_layer1(
         &NodeInterface::new("sw1", "Vlan10"),
         &NodeInterface::new("sw2", "Vlan10"),
     ));
+}
+
+#[test]
+fn overlapping_subnets_across_1000_isolated_branches_synthesize_fast_with_zero_cross_site_edges() {
+    let mut snapshot = NetworkSnapshot::new();
+
+    for idx in 0_u16..1000 {
+        let name = format!("branch-{idx:04}");
+        let dev = device_with_interfaces(
+            &name,
+            [
+                access_iface("GigabitEthernet1/0/1", 10),
+                svi_iface("Vlan10", "192.0.2.1/24"),
+            ],
+        );
+        snapshot = snapshot.with_device(&name, dev);
+    }
+
+    // Explicit L1 topology (even empty) activates L1/L2 broadcast-domain scoping.
+    snapshot = snapshot.with_layer1(Layer1Topology::new());
+
+    let start = Instant::now();
+    let topo = snapshot.synthesize();
+    let elapsed = start.elapsed();
+
+    assert!(
+        topo.layer3.is_empty(),
+        "expected 0 cross-site L3 edges across isolated branches, got {}",
+        topo.layer3.len()
+    );
+    assert_eq!(topo.layer2.broadcast_domains().len(), 1000);
+
+    let b0_svi = NodeInterface::new("branch-0000", "Vlan10");
+    let b0_lan = NodeInterface::new("branch-0000", "GigabitEthernet1/0/1");
+    let b1_svi = NodeInterface::new("branch-0001", "Vlan10");
+    assert_eq!(
+        topo.layer2.broadcast_domain_id(&b0_svi),
+        topo.layer2.broadcast_domain_id(&b0_lan)
+    );
+    assert_ne!(
+        topo.layer2.broadcast_domain_id(&b0_svi),
+        topo.layer2.broadcast_domain_id(&b1_svi)
+    );
+    assert!(topo.layer2.in_same_broadcast_domain(&b0_svi, &b0_lan));
+    assert!(!topo.layer2.in_same_broadcast_domain(&b0_svi, &b1_svi));
+
+    // Verify serde roundtrip preserves equality and fallback domain lookup.
+    let json = serde_json::to_string(&topo.layer2).expect("serialize Layer2Topology");
+    let roundtripped: Layer2Topology =
+        serde_json::from_str(&json).expect("deserialize Layer2Topology");
+    assert_eq!(roundtripped, topo.layer2);
+    assert_eq!(
+        roundtripped.broadcast_domain_id(&b0_svi),
+        topo.layer2.broadcast_domain_id(&b0_svi)
+    );
+    assert!(roundtripped.in_same_broadcast_domain(&b0_svi, &b0_lan));
+    assert!(!roundtripped.in_same_broadcast_domain(&b0_svi, &b1_svi));
+
+    assert!(
+        elapsed.as_millis() < 200,
+        "1000-device overlapping-subnet synthesis took {} ms (budget < 200 ms)",
+        elapsed.as_millis()
+    );
 }

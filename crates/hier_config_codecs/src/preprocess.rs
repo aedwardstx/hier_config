@@ -36,14 +36,16 @@ pub fn detect_platform_override(platform: Platform, text: &str) -> Platform {
 /// [`hier_config_core::Tree::from_str`].
 ///
 /// Transformations performed:
-/// - **Cisco NX-OS**: merges repeated top-level `vsan database` blocks (keeping
-///   unique children in encounter order) and deduplicates repeated top-level
-///   `snmp-server enable traps ...` lines.
+/// - **Cisco NX-OS**: merges repeated top-level `vsan database` and
+///   `interface ...` blocks (keeping unique children in encounter order) and
+///   deduplicates repeated top-level `snmp-server enable traps ...` lines.
 /// - **Cisco IOS**: deduplicates repeated top-level
 ///   `ipv6 neighbor tracking auto-source override` lines.
+/// - **Cisco IOS-XR**: deduplicates identical lines inside `prefix-set` blocks.
 /// - **All platforms**: disambiguates repeated redaction placeholder lines
-///   (e.g. `*:redacted ...`, `<REDACTED>`, `[REDACTED]`) within the same
-///   parent scope by appending a unique occurrence suffix (`#1`, `#2`, ...).
+///   (e.g. `*:redacted ...`, `<prefix>:redacted ...`, `<REDACTED>`,
+///   `[REDACTED]`) at any indentation depth within the same parent scope by
+///   appending a unique occurrence suffix (`#1`, `#2`, ...).
 /// - **All platforms**: closes an unterminated `banner ...` block at EOF by
 ///   appending its closing delimiter.
 #[must_use]
@@ -68,6 +70,61 @@ fn is_deduped_top_level_line(platform: Platform, trimmed: &str) -> bool {
             && trimmed == "ipv6 neighbor tracking auto-source override")
 }
 
+fn is_mergeable_nxos_block(platform: Platform, trimmed: &str) -> bool {
+    platform == Platform::CiscoNxos
+        && (trimmed == "vsan database" || trimmed.starts_with("interface "))
+}
+
+enum OutputItem {
+    Line(String),
+    Block(usize),
+}
+
+struct MergedBlock {
+    header: String,
+    base_indent: Option<usize>,
+    children: Vec<String>,
+    seen: HashSet<(Option<String>, String)>,
+}
+
+impl MergedBlock {
+    fn new(header: String) -> Self {
+        Self {
+            header,
+            base_indent: None,
+            children: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    fn extend_children(&mut self, block_children: &[&str]) {
+        if self.base_indent.is_none() {
+            self.base_indent = block_children.iter().map(|c| leading_indent(c)).min();
+        }
+        let base_indent = self.base_indent.unwrap_or(0);
+        let mut current_direct_child: Option<String> = None;
+
+        for &child in block_children {
+            let child_trimmed = child.trim();
+            let indent = leading_indent(child);
+            if indent <= base_indent {
+                current_direct_child = Some(child_trimmed.to_string());
+                if is_redaction_placeholder(child_trimmed)
+                    || self.seen.insert((None, child_trimmed.to_string()))
+                {
+                    self.children.push(child.to_string());
+                }
+            } else if is_redaction_placeholder(child_trimmed)
+                || self
+                    .seen
+                    .insert((current_direct_child.clone(), child_trimmed.to_string()))
+            {
+                self.children.push(child.to_string());
+            }
+        }
+    }
+}
+
 fn collect_indented_block<'a>(raw_lines: &[&'a str], start: usize) -> (Vec<&'a str>, usize) {
     let mut j = start;
     let mut children = Vec::new();
@@ -87,19 +144,50 @@ fn collect_indented_block<'a>(raw_lines: &[&'a str], start: usize) -> (Vec<&'a s
     (children, j)
 }
 
+fn collect_deduped_prefix_set(
+    raw_lines: &[&str],
+    start: usize,
+    plan: &mut Vec<OutputItem>,
+) -> usize {
+    let mut i = start;
+    let mut seen_entries: HashSet<String> = HashSet::new();
+    while i < raw_lines.len() {
+        let next = raw_lines[i];
+        let next_trimmed = next.trim();
+        let next_top_level = !next.starts_with(' ') && !next.starts_with('\t');
+        if next_top_level && next_trimmed == "end-set" {
+            plan.push(OutputItem::Line(next.to_string()));
+            i += 1;
+            break;
+        }
+        if next_trimmed.is_empty() {
+            plan.push(OutputItem::Line(next.to_string()));
+            i += 1;
+            continue;
+        }
+        if next_top_level {
+            break;
+        }
+        if is_redaction_placeholder(next_trimmed) || seen_entries.insert(next_trimmed.to_string()) {
+            plan.push(OutputItem::Line(next.to_string()));
+        }
+        i += 1;
+    }
+    i
+}
+
 fn merge_benign_duplicates(platform: Platform, raw_lines: &[&str]) -> Vec<String> {
-    let mut merged: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut plan: Vec<OutputItem> = Vec::with_capacity(raw_lines.len());
+    let mut blocks: Vec<MergedBlock> = Vec::new();
+    let mut block_by_header: HashMap<String, usize> = HashMap::new();
     let mut banner = BannerTracker::default();
-    let mut first_vsan_idx: Option<usize> = None;
-    let mut vsan_children: Vec<String> = Vec::new();
-    let mut vsan_child_seen: HashSet<String> = HashSet::new();
     let mut seen_top_lines: HashSet<String> = HashSet::new();
 
     let mut i = 0;
     while i < raw_lines.len() {
         let line = raw_lines[i];
         if banner.in_banner {
-            merged.push(line.to_string());
+            plan.push(OutputItem::Line(line.to_string()));
             banner.feed_line(line);
             i += 1;
             continue;
@@ -109,43 +197,58 @@ fn merge_benign_duplicates(platform: Platform, raw_lines: &[&str]) -> Vec<String
         let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
 
         if is_top_level && banner.check_start(trimmed) {
-            merged.push(line.to_string());
+            plan.push(OutputItem::Line(line.to_string()));
             i += 1;
             continue;
         }
 
-        if platform == Platform::CiscoNxos && is_top_level && trimmed == "vsan database" {
+        if is_top_level && is_mergeable_nxos_block(platform, trimmed) {
             let (block_children, next_idx) = collect_indented_block(raw_lines, i + 1);
-            if first_vsan_idx.is_none() {
-                first_vsan_idx = Some(merged.len());
-                merged.push(line.to_string());
-            }
-            for child in block_children {
-                if vsan_child_seen.insert(child.trim().to_string()) {
-                    vsan_children.push(child.to_string());
-                }
-            }
+            let block_idx = if let Some(&existing_idx) = block_by_header.get(trimmed) {
+                existing_idx
+            } else {
+                let idx = blocks.len();
+                blocks.push(MergedBlock::new(line.to_string()));
+                block_by_header.insert(trimmed.to_string(), idx);
+                plan.push(OutputItem::Block(idx));
+                idx
+            };
+            blocks[block_idx].extend_children(&block_children);
             i = next_idx;
+            continue;
+        }
+
+        if is_top_level
+            && matches!(platform, Platform::CiscoXr | Platform::CiscoIos)
+            && trimmed.starts_with("prefix-set ")
+        {
+            plan.push(OutputItem::Line(line.to_string()));
+            i = collect_deduped_prefix_set(raw_lines, i + 1, &mut plan);
             continue;
         }
 
         if is_top_level && is_deduped_top_level_line(platform, trimmed) {
             if seen_top_lines.insert(trimmed.to_string()) {
-                merged.push(line.to_string());
+                plan.push(OutputItem::Line(line.to_string()));
             }
             i += 1;
             continue;
         }
 
-        merged.push(line.to_string());
+        plan.push(OutputItem::Line(line.to_string()));
         i += 1;
     }
 
-    if let Some(vsan_pos) = first_vsan_idx
-        && !vsan_children.is_empty()
-    {
-        let insert_at = vsan_pos + 1;
-        merged.splice(insert_at..insert_at, vsan_children);
+    let mut merged: Vec<String> = Vec::with_capacity(raw_lines.len());
+    for item in plan {
+        match item {
+            OutputItem::Line(line) => merged.push(line),
+            OutputItem::Block(idx) => {
+                let block = &mut blocks[idx];
+                merged.push(std::mem::take(&mut block.header));
+                merged.append(&mut block.children);
+            }
+        }
     }
 
     if banner.in_banner {
@@ -159,7 +262,7 @@ fn merge_benign_duplicates(platform: Platform, raw_lines: &[&str]) -> Vec<String
 /// repeated verbatim in scrubbed configurations.
 fn is_redaction_placeholder(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("*:redacted")
+    lower.contains(":redacted")
         || lower.starts_with("*redacted*")
         || lower == "redacted"
         || lower.contains("<redacted>")

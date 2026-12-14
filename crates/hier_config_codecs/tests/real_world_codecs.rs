@@ -183,6 +183,98 @@ end-policy
     );
 }
 
+#[test]
+fn preprocess_nxos_merges_duplicate_fc_interface_blocks() {
+    let raw = "\
+hostname nxos-san-01
+interface fc1/1
+  description Storage-Port-A
+  switchport mode E
+  no shutdown
+interface fc1/2
+  description Storage-Port-B
+  no shutdown
+interface fc1/1
+  switchport speed 16000
+  no shutdown
+";
+
+    let cleaned = preprocess_config_text(Platform::CiscoNxos, raw);
+    let tree = Tree::from_str(Platform::CiscoNxos, &cleaned)
+        .expect("preprocessed NX-OS config with duplicate interface fc1/1 must parse");
+    let lines = tree.lines(tree.root, false);
+
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.as_str() == "interface fc1/1")
+            .count(),
+        1
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.trim() == "description Storage-Port-A")
+    );
+    assert!(lines.iter().any(|l| l.trim() == "switchport mode E"));
+    assert!(lines.iter().any(|l| l.trim() == "switchport speed 16000"));
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.as_str() == "interface fc1/2")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn preprocess_disambiguates_indented_redaction_placeholders() {
+    let raw = "\
+hostname ios-scrub-01
+crypto pki certificate chain LAB-TP
+ certificate self-signed 01
+  *:redacted quit
+  *:redacted quit
+  scrub:redacted quit
+  scrub:redacted quit
+";
+
+    let cleaned = preprocess_config_text(Platform::CiscoIos, raw);
+    assert!(cleaned.contains("  *:redacted quit #1"));
+    assert!(cleaned.contains("  *:redacted quit #2"));
+    assert!(cleaned.contains("  scrub:redacted quit #1"));
+    assert!(cleaned.contains("  scrub:redacted quit #2"));
+
+    Tree::from_str(Platform::CiscoIos, &cleaned)
+        .expect("preprocessed config with indented redaction placeholders must parse");
+}
+
+#[test]
+fn preprocess_iosxr_deduplicates_prefix_set_entries() {
+    let raw = "\
+hostname xr-edge-01
+prefix-set RFC5737_NETS
+  192.0.2.0/24,
+  198.51.100.0/24,
+  192.0.2.0/24,
+  203.0.113.0/24
+end-set
+";
+
+    let cleaned = preprocess_config_text(Platform::CiscoXr, raw);
+    let tree = Tree::from_str(Platform::CiscoXr, &cleaned)
+        .expect("preprocessed IOS-XR config with duplicate prefix-set entries must parse");
+    let lines = tree.lines(tree.root, false);
+
+    assert_eq!(
+        lines.iter().filter(|l| l.trim() == "192.0.2.0/24,").count(),
+        1
+    );
+    assert!(lines.iter().any(|l| l.trim() == "198.51.100.0/24,"));
+    assert!(lines.iter().any(|l| l.trim() == "203.0.113.0/24"));
+    assert!(cleaned.contains("end-set"));
+}
+
 // ---------------------------------------------------------------------------
 // Rec #5a: Cisco NX-OS Codec Upgrades
 // ---------------------------------------------------------------------------

@@ -7,7 +7,7 @@ use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use crate::stp::StpTopology;
 use hier_config_ir::{NeutralInterface, SwitchportMode};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// A Layer 2 endpoint consisting of a `(node, interface)` pair and an optional
 /// 802.1Q VLAN context (`None` for untagged routed/host interfaces).
@@ -65,7 +65,7 @@ impl Layer2Edge {
 
 /// Synthesized Layer 2 topology containing inter-device L2 edges, LAG member
 /// resolution, and connected L2 broadcast domains.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Layer2Topology {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     edges: BTreeSet<Layer2Edge>,
@@ -75,16 +75,31 @@ pub struct Layer2Topology {
     broadcast_domains: Vec<BTreeSet<NodeInterface>>,
     #[serde(default, skip_serializing_if = "StpTopology::is_empty")]
     stp: StpTopology,
+    #[serde(skip)]
+    endpoint_to_domains: HashMap<NodeInterface, Vec<u32>>,
 }
+
+impl PartialEq for Layer2Topology {
+    fn eq(&self, other: &Self) -> bool {
+        self.edges == other.edges
+            && self.logical_interfaces == other.logical_interfaces
+            && self.broadcast_domains == other.broadcast_domains
+            && self.stp == other.stp
+    }
+}
+
+impl Eq for Layer2Topology {}
 
 impl Layer2Topology {
     /// Creates an empty [`Layer2Topology`].
-    pub const fn new() -> Self {
+    #[must_use]
+    pub fn new() -> Self {
         Self {
             edges: BTreeSet::new(),
             logical_interfaces: BTreeMap::new(),
             broadcast_domains: Vec::new(),
             stp: StpTopology::new(),
+            endpoint_to_domains: HashMap::new(),
         }
     }
 
@@ -168,12 +183,14 @@ impl Layer2Topology {
         }
 
         let broadcast_domains = uf.into_broadcast_domains();
+        let endpoint_to_domains = build_endpoint_to_domains(&broadcast_domains);
 
         Self {
             edges,
             logical_interfaces,
             broadcast_domains,
             stp,
+            endpoint_to_domains,
         }
     }
 
@@ -206,11 +223,66 @@ impl Layer2Topology {
         &self.broadcast_domains
     }
 
+    /// Returns the primary Layer 2 broadcast-domain ID for `ep`, if any.
+    ///
+    /// Uses the O(1) internal index when populated and falls back to scanning
+    /// [`Self::broadcast_domains`] if the index is empty after deserialization.
+    #[must_use]
+    pub fn broadcast_domain_id(&self, ep: &NodeInterface) -> Option<u32> {
+        if self.endpoint_to_domains.is_empty() && !self.broadcast_domains.is_empty() {
+            return self
+                .broadcast_domains
+                .iter()
+                .enumerate()
+                .find_map(|(idx, domain)| {
+                    domain
+                        .contains(ep)
+                        .then(|| u32::try_from(idx).ok())
+                        .flatten()
+                });
+        }
+        self.endpoint_to_domains
+            .get(ep)
+            .and_then(|ids| ids.first().copied())
+    }
+
+    pub(crate) fn for_each_broadcast_domain_id(&self, ep: &NodeInterface, mut f: impl FnMut(u32)) {
+        if self.endpoint_to_domains.is_empty() && !self.broadcast_domains.is_empty() {
+            for (idx, domain) in self.broadcast_domains.iter().enumerate() {
+                if domain.contains(ep)
+                    && let Ok(dom_id) = u32::try_from(idx)
+                {
+                    f(dom_id);
+                }
+            }
+            return;
+        }
+        if let Some(ids) = self.endpoint_to_domains.get(ep) {
+            for &dom_id in ids {
+                f(dom_id);
+            }
+        }
+    }
+
     /// Returns `true` if `a` and `b` share at least one Layer 2 broadcast domain.
+    #[must_use]
     pub fn in_same_broadcast_domain(&self, a: &NodeInterface, b: &NodeInterface) -> bool {
-        self.broadcast_domains
-            .iter()
-            .any(|domain| domain.contains(a) && domain.contains(b))
+        if self.endpoint_to_domains.is_empty() && !self.broadcast_domains.is_empty() {
+            return self
+                .broadcast_domains
+                .iter()
+                .any(|domain| domain.contains(a) && domain.contains(b));
+        }
+        let (Some(da), Some(db)) = (
+            self.endpoint_to_domains.get(a),
+            self.endpoint_to_domains.get(b),
+        ) else {
+            return false;
+        };
+        if da.len() == 1 && db.len() == 1 {
+            return da[0] == db[0];
+        }
+        sorted_slices_intersect(da, db)
     }
 
     /// Returns the converged per-VLAN Spanning Tree Protocol topology.
@@ -218,6 +290,33 @@ impl Layer2Topology {
     pub const fn stp(&self) -> &StpTopology {
         &self.stp
     }
+}
+
+fn build_endpoint_to_domains(
+    broadcast_domains: &[BTreeSet<NodeInterface>],
+) -> HashMap<NodeInterface, Vec<u32>> {
+    let mut map: HashMap<NodeInterface, Vec<u32>> = HashMap::new();
+    for (idx, domain) in broadcast_domains.iter().enumerate() {
+        let Ok(dom_id) = u32::try_from(idx) else {
+            continue;
+        };
+        for ep in domain {
+            map.entry(ep.clone()).or_default().push(dom_id);
+        }
+    }
+    map
+}
+
+fn sorted_slices_intersect(a: &[u32], b: &[u32]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    false
 }
 
 /// Parses an SVI VLAN ID from canonical vendor SVI interface names such as

@@ -6,7 +6,7 @@ use crate::layer3::{Layer3Edge, is_valid_ipv4_peering_address, is_valid_ipv6_pee
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, SdWanTopologyMode, SwitchportMode};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
 /// Maximum number of chained inline NFV hops traversed along a single bump-in-the-wire path.
@@ -344,51 +344,154 @@ fn dfs_transparent_chains(
     }
 }
 
+struct SdWanNodeInfo<'a> {
+    name: &'a str,
+    cfg: &'a hier_config_ir::SdWanOverlayConfig,
+    enabled_by_color: HashMap<&'a str, Vec<&'a str>>,
+}
+
+struct SdWanIndex<'a> {
+    nodes: Vec<SdWanNodeInfo<'a>>,
+    by_name: HashMap<&'a str, usize>,
+    by_color: HashMap<&'a str, Vec<usize>>,
+}
+
+fn build_sdwan_index(snapshot: &NetworkSnapshot) -> SdWanIndex<'_> {
+    let mut nodes: Vec<SdWanNodeInfo<'_>> = Vec::new();
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    let mut by_color: HashMap<&str, Vec<usize>> = HashMap::new();
+
+    for (name, dev) in snapshot.devices() {
+        let Some(cfg) = dev.model.sdwan_overlay.as_ref() else {
+            continue;
+        };
+        let mut enabled_by_color: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (iface, color) in &cfg.tunnel_colors {
+            if is_sdwan_iface_enabled(snapshot, name, iface) {
+                enabled_by_color
+                    .entry(color.as_str())
+                    .or_default()
+                    .push(iface.as_str());
+            }
+        }
+        if enabled_by_color.is_empty() {
+            continue;
+        }
+        let idx = nodes.len();
+        by_name.insert(name.as_str(), idx);
+        for &color in enabled_by_color.keys() {
+            by_color.entry(color).or_default().push(idx);
+        }
+        nodes.push(SdWanNodeInfo {
+            name: name.as_str(),
+            cfg,
+            enabled_by_color,
+        });
+    }
+
+    SdWanIndex {
+        nodes,
+        by_name,
+        by_color,
+    }
+}
+
+fn emit_sdwan_color_pairs(
+    out: &mut BTreeSet<SdWanOverlayEdge>,
+    local: &SdWanNodeInfo<'_>,
+    peer: &SdWanNodeInfo<'_>,
+    color: &str,
+    ifaces1: &[&str],
+    ifaces2: &[&str],
+) {
+    for &iface1 in ifaces1 {
+        for &iface2 in ifaces2 {
+            out.insert(SdWanOverlayEdge {
+                node1: local.name.to_string(),
+                iface1: iface1.to_string(),
+                site_id1: local.cfg.site_id,
+                system_ip1: local.cfg.system_ip,
+                node2: peer.name.to_string(),
+                iface2: iface2.to_string(),
+                site_id2: peer.cfg.site_id,
+                system_ip2: peer.cfg.system_ip,
+                color: color.to_string(),
+            });
+        }
+    }
+}
+
 /// Synthesizes directed SD-WAN overlay tunnel edges ([`SdWanOverlayEdge`]) across
 /// all devices in `snapshot` configured with [`hier_config_ir::SdWanOverlayConfig`],
 /// respecting `FullMesh` and `HubAndSpoke` peering rules and matching transport colors.
 pub fn synthesize_sdwan_overlay_edges(snapshot: &NetworkSnapshot) -> Vec<SdWanOverlayEdge> {
-    let sdwan_nodes: Vec<(&String, &hier_config_ir::SdWanOverlayConfig)> = snapshot
-        .devices()
-        .iter()
-        .filter_map(|(name, dev)| dev.model.sdwan_overlay.as_ref().map(|cfg| (name, cfg)))
-        .collect();
-
+    let index = build_sdwan_index(snapshot);
     let mut edges: BTreeSet<SdWanOverlayEdge> = BTreeSet::new();
 
-    for (n1, cfg1) in &sdwan_nodes {
-        for (n2, cfg2) in &sdwan_nodes {
-            if n1 == n2 {
+    for (idx1, local) in index.nodes.iter().enumerate() {
+        if let SdWanTopologyMode::HubAndSpoke { hubs } = &local.cfg.topology_mode
+            && !hubs.contains(local.name)
+        {
+            emit_spoke_to_hub_edges(&mut edges, &index, idx1, local, hubs);
+            continue;
+        }
+
+        for (&color, ifaces1) in &local.enabled_by_color {
+            let Some(peer_indices) = index.by_color.get(color) else {
                 continue;
-            }
-            if !sdwan_pair_allowed(n1, &cfg1.topology_mode, n2, &cfg2.topology_mode) {
-                continue;
-            }
-            for (iface1, color1) in &cfg1.tunnel_colors {
-                if !is_sdwan_iface_enabled(snapshot, n1, iface1) {
+            };
+            for &idx2 in peer_indices {
+                if idx1 == idx2 {
                     continue;
                 }
-                for (iface2, color2) in &cfg2.tunnel_colors {
-                    if color1 != color2 || !is_sdwan_iface_enabled(snapshot, n2, iface2) {
-                        continue;
-                    }
-                    edges.insert(SdWanOverlayEdge {
-                        node1: (*n1).clone(),
-                        iface1: iface1.clone(),
-                        site_id1: cfg1.site_id,
-                        system_ip1: cfg1.system_ip,
-                        node2: (*n2).clone(),
-                        iface2: iface2.clone(),
-                        site_id2: cfg2.site_id,
-                        system_ip2: cfg2.system_ip,
-                        color: color1.clone(),
-                    });
+                let peer = &index.nodes[idx2];
+                if !sdwan_pair_allowed(
+                    local.name,
+                    &local.cfg.topology_mode,
+                    peer.name,
+                    &peer.cfg.topology_mode,
+                ) {
+                    continue;
+                }
+                if let Some(ifaces2) = peer.enabled_by_color.get(color) {
+                    emit_sdwan_color_pairs(&mut edges, local, peer, color, ifaces1, ifaces2);
                 }
             }
         }
     }
 
     edges.into_iter().collect()
+}
+
+fn emit_spoke_to_hub_edges(
+    out: &mut BTreeSet<SdWanOverlayEdge>,
+    index: &SdWanIndex<'_>,
+    idx1: usize,
+    local: &SdWanNodeInfo<'_>,
+    hubs: &BTreeSet<String>,
+) {
+    for hub_name in hubs {
+        let Some(&idx2) = index.by_name.get(hub_name.as_str()) else {
+            continue;
+        };
+        if idx1 == idx2 {
+            continue;
+        }
+        let peer = &index.nodes[idx2];
+        if !sdwan_pair_allowed(
+            local.name,
+            &local.cfg.topology_mode,
+            peer.name,
+            &peer.cfg.topology_mode,
+        ) {
+            continue;
+        }
+        for (&color, ifaces1) in &local.enabled_by_color {
+            if let Some(ifaces2) = peer.enabled_by_color.get(color) {
+                emit_sdwan_color_pairs(out, local, peer, color, ifaces1, ifaces2);
+            }
+        }
+    }
 }
 
 fn sdwan_pair_allowed(

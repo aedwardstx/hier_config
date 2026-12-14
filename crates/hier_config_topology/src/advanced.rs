@@ -15,7 +15,7 @@ use hier_config_ir::{
     VlanRewrite, VxlanVniConfig,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
 // ---------------------------------------------------------------------------
@@ -567,17 +567,17 @@ fn partition_fhrp_candidates(
     if !scoped_by_l1 || candidates.len() <= 1 {
         return vec![candidates];
     }
-    let mut partitions: Vec<Vec<FhrpCandidate>> = Vec::new();
+    let mut by_domain: HashMap<u32, Vec<FhrpCandidate>> = HashMap::new();
+    let mut unmapped: Vec<Vec<FhrpCandidate>> = Vec::new();
     for cand in candidates {
-        if let Some(group) = partitions.iter_mut().find(|g| {
-            g.iter()
-                .any(|existing| layer2.in_same_broadcast_domain(&existing.endpoint, &cand.endpoint))
-        }) {
-            group.push(cand);
+        if let Some(dom_id) = layer2.broadcast_domain_id(&cand.endpoint) {
+            by_domain.entry(dom_id).or_default().push(cand);
         } else {
-            partitions.push(vec![cand]);
+            unmapped.push(vec![cand]);
         }
     }
+    let mut partitions: Vec<Vec<FhrpCandidate>> = by_domain.into_values().collect();
+    partitions.extend(unmapped);
     partitions
 }
 
@@ -651,13 +651,26 @@ pub fn synthesize_tunnel_edges(snapshot: &NetworkSnapshot) -> Vec<TunnelEdge> {
         }
     }
 
+    let mut by_src_dst: HashMap<(IpAddr, IpAddr), Vec<usize>> =
+        HashMap::with_capacity(endpoints.len());
+    for (idx, ep) in endpoints.iter().enumerate() {
+        by_src_dst
+            .entry((ep.source_ip, ep.destination_ip))
+            .or_default()
+            .push(idx);
+    }
+
     let mut edges = BTreeSet::new();
-    for (idx, a) in endpoints.iter().enumerate() {
-        for b in &endpoints[idx + 1..] {
-            if a.endpoint.node == b.endpoint.node {
+    for (idx_a, a) in endpoints.iter().enumerate() {
+        let Some(peers) = by_src_dst.get(&(a.destination_ip, a.source_ip)) else {
+            continue;
+        };
+        for &idx_b in peers {
+            if idx_b <= idx_a {
                 continue;
             }
-            if a.source_ip != b.destination_ip || a.destination_ip != b.source_ip {
+            let b = &endpoints[idx_b];
+            if a.endpoint.node == b.endpoint.node {
                 continue;
             }
             if a.tunnel_key != b.tunnel_key {

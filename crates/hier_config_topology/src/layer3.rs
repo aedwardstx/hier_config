@@ -9,7 +9,7 @@ use crate::nfv_sdwan::{InlineNfvHop, synthesize_transparent_nfv_l3_edges};
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, SwitchportMode};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 
 /// Directed Layer 3 adjacency between two IP-configured interfaces or hosts.
@@ -109,27 +109,25 @@ impl Layer3Topology {
         let mut edges = BTreeSet::new();
 
         for ((vrf, canonical_prefix), endpoints) in buckets {
-            for (idx, a) in endpoints.iter().enumerate() {
-                for b in &endpoints[idx + 1..] {
-                    if !endpoints_can_peer(a, b, scoped_by_l1, layer2) {
-                        continue;
+            if endpoints.len() < 2 {
+                continue;
+            }
+            if scoped_by_l1 {
+                synthesize_scoped_bucket_edges(
+                    &mut edges,
+                    &endpoints,
+                    canonical_prefix,
+                    &vrf,
+                    layer2,
+                );
+            } else {
+                for (idx, a) in endpoints.iter().enumerate() {
+                    for b in &endpoints[idx + 1..] {
+                        if !endpoints_can_peer(a, b, false, layer2) {
+                            continue;
+                        }
+                        insert_l3_edge_pair(&mut edges, a, b, canonical_prefix, &vrf);
                     }
-                    edges.insert(Layer3Edge::new(
-                        a.endpoint.clone(),
-                        b.endpoint.clone(),
-                        a.ip,
-                        b.ip,
-                        canonical_prefix,
-                        vrf.clone(),
-                    ));
-                    edges.insert(Layer3Edge::new(
-                        b.endpoint.clone(),
-                        a.endpoint.clone(),
-                        b.ip,
-                        a.ip,
-                        canonical_prefix,
-                        vrf.clone(),
-                    ));
                 }
             }
         }
@@ -320,6 +318,68 @@ pub const fn is_valid_ipv6_peering_address(prefix: Ipv6Prefix) -> bool {
         return true;
     }
     prefix.addr().to_bits() != prefix.network().to_bits()
+}
+
+fn synthesize_scoped_bucket_edges(
+    edges: &mut BTreeSet<Layer3Edge>,
+    endpoints: &[L3Candidate],
+    canonical_prefix: IpPrefix,
+    vrf: &str,
+    layer2: &Layer2Topology,
+) {
+    let mut domain_buckets: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (idx, ep) in endpoints.iter().enumerate() {
+        let mut add_to_domain = |dom_id: u32| {
+            let group = domain_buckets.entry(dom_id).or_default();
+            if group.last().copied() != Some(idx) {
+                group.push(idx);
+            }
+        };
+        layer2.for_each_broadcast_domain_id(&ep.endpoint, &mut add_to_domain);
+        if let Some(parent) = parent_physical_endpoint(&ep.endpoint) {
+            layer2.for_each_broadcast_domain_id(&parent, &mut add_to_domain);
+        }
+    }
+
+    for group in domain_buckets.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        for (pos, &idx_a) in group.iter().enumerate() {
+            let a = &endpoints[idx_a];
+            for &idx_b in &group[pos + 1..] {
+                let b = &endpoints[idx_b];
+                if endpoints_can_peer(a, b, true, layer2) {
+                    insert_l3_edge_pair(edges, a, b, canonical_prefix, vrf);
+                }
+            }
+        }
+    }
+}
+
+fn insert_l3_edge_pair(
+    edges: &mut BTreeSet<Layer3Edge>,
+    a: &L3Candidate,
+    b: &L3Candidate,
+    canonical_prefix: IpPrefix,
+    vrf: &str,
+) {
+    edges.insert(Layer3Edge::new(
+        a.endpoint.clone(),
+        b.endpoint.clone(),
+        a.ip,
+        b.ip,
+        canonical_prefix,
+        vrf.to_string(),
+    ));
+    edges.insert(Layer3Edge::new(
+        b.endpoint.clone(),
+        a.endpoint.clone(),
+        b.ip,
+        a.ip,
+        canonical_prefix,
+        vrf.to_string(),
+    ));
 }
 
 fn parent_physical_endpoint(ep: &NodeInterface) -> Option<NodeInterface> {
