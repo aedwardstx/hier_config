@@ -251,7 +251,11 @@ fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_scale_once(dir: &Path) -> Result<RunOutcome, String> {
+fn run_scale_once(
+    dir: &Path,
+    stop_after: Option<&str>,
+    lazy_fibs: bool,
+) -> Result<RunOutcome, String> {
     let mut stages = BTreeMap::new();
     let mut counts = BTreeMap::new();
     let meta = load_meta(dir);
@@ -265,6 +269,9 @@ fn run_scale_once(dir: &Path) -> Result<RunOutcome, String> {
         round4(t0.elapsed().as_secs_f64()),
     );
     counts.insert("devices".to_owned(), snapshot.devices().len().into());
+    if stop_after == Some("load_and_lower") {
+        return Ok((round4(t0.elapsed().as_secs_f64()), stages, counts));
+    }
 
     let l3_start = Instant::now();
     let l3_edges = EdgesQuestion::new(EdgeType::Layer3)
@@ -277,7 +284,11 @@ fn run_scale_once(dir: &Path) -> Result<RunOutcome, String> {
     counts.insert("l3_edges".to_owned(), l3_edges.into());
 
     let dp_start = Instant::now();
-    let dp = Dataplane::from_snapshot(&snapshot);
+    let dp = if lazy_fibs {
+        Dataplane::from_snapshot_lazy(&snapshot)
+    } else {
+        Dataplane::from_snapshot(&snapshot)
+    };
     stages.insert(
         "dataplane_converge".to_owned(),
         round4(dp_start.elapsed().as_secs_f64()),
@@ -292,6 +303,9 @@ fn run_scale_once(dir: &Path) -> Result<RunOutcome, String> {
         mem.packed_route_bytes.into(),
     );
     counts.insert("route_arena_bytes".to_owned(), mem.arena_bytes.into());
+    if stop_after == Some("dataplane_converge") {
+        return Ok((round4(t0.elapsed().as_secs_f64()), stages, counts));
+    }
 
     let spine_routes_start = Instant::now();
     let routes_spine01 = RoutesQuestion::new()
@@ -311,6 +325,9 @@ fn run_scale_once(dir: &Path) -> Result<RunOutcome, String> {
         round4(routes_start.elapsed().as_secs_f64()),
     );
     counts.insert("routes".to_owned(), routes_n.into());
+    if stop_after == Some("routes_all") {
+        return Ok((round4(t0.elapsed().as_secs_f64()), stages, counts));
+    }
 
     let bgp_start = Instant::now();
     let bgp_compat = BgpSessionCompatibilityQuestion::new().execute(&dp).len();
@@ -774,6 +791,8 @@ fn main() -> ExitCode {
     let mut acl_scale = false;
     let mut bmp_peers: usize = 50;
     let mut bmp_prefixes: usize = 200_000;
+    let mut stop_after: Option<String> = None;
+    let mut lazy_fibs = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -788,6 +807,10 @@ fn main() -> ExitCode {
             "--heavy" => heavy = true,
             "--bmp-scale" => bmp_scale = true,
             "--acl-scale" => acl_scale = true,
+            "--lazy-fibs" => lazy_fibs = true,
+            "--stop-after" => {
+                stop_after = args.next();
+            }
             "--bmp-peers" => {
                 if let Some(val) = args.next()
                     && let Ok(n) = val.parse::<usize>()
@@ -815,7 +838,7 @@ fn main() -> ExitCode {
         } else if heavy {
             run_heavy_once(&dir)
         } else {
-            run_scale_once(&dir)
+            run_scale_once(&dir, stop_after.as_deref(), lazy_fibs)
         };
         match res {
             Ok(run) => runs.push(run),
