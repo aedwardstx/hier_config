@@ -5,7 +5,10 @@ use crate::advanced::{
     IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, synthesize_mlag_pairs, synthesize_tunnel_edges,
     synthesize_vxlan_edges,
 };
-use crate::layer1::Layer1Topology;
+use crate::fact_bundle::{
+    EndpointLocation, FactBundleReport, OperationalFactBundle, apply_fact_bundle_to_snapshot,
+};
+use crate::layer1::{Layer1Topology, canonical_interfaces_match, canonicalize_interface_name};
 use crate::layer2::Layer2Topology;
 use crate::layer3::Layer3Topology;
 use crate::nfv_sdwan::{SdWanOverlayEdge, synthesize_sdwan_overlay_edges};
@@ -261,6 +264,8 @@ struct NetworkSnapshotData {
     layer1: Option<Layer1Topology>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     external_bgp_announcements: Vec<ExternalBgpAnnouncement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    endpoint_locations: Vec<EndpointLocation>,
     #[serde(skip)]
     acl_cache: SnapshotAclCache,
 }
@@ -271,6 +276,7 @@ impl NetworkSnapshotData {
             && self.hosts.is_empty()
             && self.layer1.is_none()
             && self.external_bgp_announcements.is_empty()
+            && self.endpoint_locations.is_empty()
     }
 }
 
@@ -495,34 +501,145 @@ impl NetworkSnapshot {
         self.inner.as_deref().and_then(|d| d.layer1.as_ref())
     }
 
-    /// Looks up a device's [`NeutralInterface`] by [`NodeInterface`].
+    /// Replaces the raw Layer 1 topology on this snapshot in place.
+    pub(crate) fn set_layer1(&mut self, layer1: Layer1Topology) {
+        self.data_mut().layer1 = Some(layer1);
+    }
+
+    /// Returns all correlated end-host [`EndpointLocation`] records attached to
+    /// this snapshot (populated by [`Self::apply_fact_bundle`]).
+    pub fn endpoint_locations(&self) -> &[EndpointLocation] {
+        self.inner
+            .as_deref()
+            .map_or(&[], |d| d.endpoint_locations.as_slice())
+    }
+
+    /// Merges new [`EndpointLocation`] records into this snapshot in sorted,
+    /// deduplicated order.
+    pub(crate) fn merge_endpoint_locations(&mut self, locations: &[EndpointLocation]) {
+        let data = self.data_mut();
+        let mut merged: BTreeSet<EndpointLocation> =
+            data.endpoint_locations.iter().cloned().collect();
+        merged.extend(locations.iter().cloned());
+        data.endpoint_locations = merged.into_iter().collect();
+    }
+
+    /// Applies an [`OperationalFactBundle`] to this snapshot:
+    /// - Optionally disables interfaces whose live `oper_up == false` or `admin_up == false`
+    /// - Resolves LLDP/CDP neighbors into bidirectional Layer 1 edges
+    /// - Correlates ARP + MAC table entries into [`EndpointLocation`] records
+    pub fn apply_fact_bundle(&mut self, bundle: &OperationalFactBundle) -> FactBundleReport {
+        apply_fact_bundle_to_snapshot(self, bundle)
+    }
+
+    /// Resolves a device hostname against this snapshot using exact match,
+    /// case-insensitive match, or case-insensitive short-hostname (domain-stripped)
+    /// fallback.
+    pub fn resolve_device_name(&self, name: &str) -> Option<&str> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let devices = self.devices();
+        if let Some((key, _)) = devices.get_key_value(trimmed) {
+            return Some(key.as_str());
+        }
+        if let Some((key, _)) = devices
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(key.as_str());
+        }
+        let short_target = short_hostname(trimmed);
+        devices
+            .keys()
+            .find(|k| short_hostname(k).eq_ignore_ascii_case(short_target))
+            .map(String::as_str)
+    }
+
+    /// Resolves `interface_name` on `device_name` to its exact key in
+    /// `device.model.interfaces`, using canonical interface-name normalization
+    /// (e.g., `Gi1/0/1` -> `GigabitEthernet1/0/1`) when an exact key is absent.
+    pub fn resolve_interface_name(&self, device_name: &str, interface_name: &str) -> Option<&str> {
+        let device = self.devices().get(device_name)?;
+        if let Some((key, _)) = device.model.interfaces.get_key_value(interface_name) {
+            return Some(key.as_str());
+        }
+        let target = canonicalize_interface_name(interface_name);
+        device
+            .model
+            .interfaces
+            .keys()
+            .find(|key| canonical_interfaces_match(&target, &canonicalize_interface_name(key)))
+            .map(String::as_str)
+    }
+
+    /// Resolves `endpoint` to its canonical `(interface_name, &NeutralInterface)`
+    /// pair on the target device.
+    pub(crate) fn resolve_interface(
+        &self,
+        endpoint: &NodeInterface,
+    ) -> Option<(&str, &NeutralInterface)> {
+        let device = self.devices().get(&endpoint.node)?;
+        if let Some((key, iface)) = device.model.interfaces.get_key_value(&endpoint.interface) {
+            return Some((key.as_str(), iface));
+        }
+        let target = canonicalize_interface_name(&endpoint.interface);
+        device
+            .model
+            .interfaces
+            .iter()
+            .find(|(key, _)| canonical_interfaces_match(&target, &canonicalize_interface_name(key)))
+            .map(|(key, iface)| (key.as_str(), iface))
+    }
+
+    /// Resolves `endpoint` to a canonical enabled [`NodeInterface`] (matching
+    /// device interfaces via canonical name normalization, parent interfaces of
+    /// enabled 802.1Q subinterfaces, or enabled host endpoints).
+    pub(crate) fn resolve_enabled_endpoint(
+        &self,
+        endpoint: &NodeInterface,
+    ) -> Option<NodeInterface> {
+        if let Some((iface_name, iface)) = self.resolve_interface(endpoint) {
+            return iface
+                .enabled
+                .then(|| NodeInterface::new(endpoint.node.clone(), iface_name.to_string()));
+        }
+        if let Some(device) = self.devices().get(&endpoint.node) {
+            let target = canonicalize_interface_name(&endpoint.interface);
+            for iface in device.model.interfaces.values() {
+                if !iface.enabled {
+                    continue;
+                }
+                if let Some((parent, _unit)) = iface.name.rsplit_once('.')
+                    && canonical_interfaces_match(&target, &canonicalize_interface_name(parent))
+                {
+                    return Some(NodeInterface::new(
+                        endpoint.node.clone(),
+                        parent.to_string(),
+                    ));
+                }
+            }
+        }
+        if let Some(host) = self.hosts().get(&endpoint.node)
+            && host.enabled
+            && host.interface.eq_ignore_ascii_case(&endpoint.interface)
+        {
+            return Some(host.node_interface());
+        }
+        None
+    }
+
+    /// Looks up a device's [`NeutralInterface`] by [`NodeInterface`], falling
+    /// back to canonical interface-name matching when an exact key is absent.
     pub fn interface(&self, endpoint: &NodeInterface) -> Option<&NeutralInterface> {
-        self.devices()
-            .get(&endpoint.node)
-            .and_then(|device| device.model.interfaces.get(&endpoint.interface))
+        self.resolve_interface(endpoint).map(|(_, iface)| iface)
     }
 
     /// Returns `true` if `endpoint` exists on either a device or a host in this
     /// snapshot and is administratively enabled.
     pub fn is_interface_enabled(&self, endpoint: &NodeInterface) -> bool {
-        if let Some(iface) = self.interface(endpoint) {
-            return iface.enabled;
-        }
-        if let Some(device) = self.devices().get(&endpoint.node) {
-            let subiface_prefix = format!("{}.", endpoint.interface);
-            if device
-                .model
-                .interfaces
-                .values()
-                .any(|iface| iface.enabled && iface.name.starts_with(&subiface_prefix))
-            {
-                return true;
-            }
-        }
-        if let Some(host) = self.hosts().get(&endpoint.node) {
-            return host.enabled && host.interface == endpoint.interface;
-        }
-        false
+        self.resolve_enabled_endpoint(endpoint).is_some()
     }
 
     /// Returns `true` if `vlan_id` is administratively active on `device_name`.
@@ -613,4 +730,8 @@ impl NetworkSnapshot {
             stp,
         }
     }
+}
+
+fn short_hostname(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
 }

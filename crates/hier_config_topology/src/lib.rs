@@ -20,6 +20,7 @@
 
 pub mod acl_intern;
 pub mod advanced;
+pub mod fact_bundle;
 pub mod isp;
 pub mod layer1;
 pub mod layer2;
@@ -34,12 +35,16 @@ pub use advanced::{
     resolve_fhrp_active_owners, resolve_vtep_ip, synthesize_mlag_pairs, synthesize_tunnel_edges,
     synthesize_tunnel_l3_edges, synthesize_vxlan_edges,
 };
+pub use fact_bundle::{
+    ArpEntry, DeviceFactBundle, EndpointLocation, FactBundleReport, InterfaceOperStatus,
+    LldpNeighborEntry, MacTableEntry, OperationalFactBundle, canonicalize_mac_address,
+};
 pub use isp::{
     BgpPeerInfo, BorderInterfaceInfo, IspAnnouncement, IspAttachment, IspConfiguration, IspFilter,
     IspModelingSummary, IspNodeInfo, IspPeerEndpoint, IspPeeringInfo, NodeInterfacePair,
     apply_isp_configuration, apply_isp_configuration_json,
 };
-pub use layer1::{Layer1Edge, Layer1Topology};
+pub use layer1::{Layer1Edge, Layer1Topology, canonicalize_interface_name};
 pub use layer2::{Layer2Edge, Layer2Node, Layer2Topology};
 pub use layer3::{Layer3Edge, Layer3Topology};
 pub use nfv_sdwan::{

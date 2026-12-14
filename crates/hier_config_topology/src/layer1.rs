@@ -1,8 +1,81 @@
-//! Layer 1 physical topology representation and administrative status filtering.
+//! Layer 1 physical topology representation, interface-name canonicalization,
+//! and administrative status filtering.
 
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// Canonicalizes a vendor interface name into a lowercase, expanded form suitable
+/// for cross-vendor LLDP/Layer-1 endpoint matching.
+///
+/// Examples:
+/// - `"Gi1/0/1"` / `"GigabitEthernet 1/0/1"` -> `"gigabitethernet1/0/1"`
+/// - `"Te1/1/1"` / `"TenGigabitEthernet1/1/1"` -> `"tengigabitethernet1/1/1"`
+/// - `"Eth1/1"` / `"Et1/1"` / `"Ethernet1/1"` -> `"ethernet1/1"`
+/// - `"Po1"` / `"Port-Channel1"` / `"Port-channel 1"` -> `"port-channel1"`
+/// - `"1/1"` -> `"1/1"` (matched against `"ethernet1/1"` during endpoint resolution)
+/// - `"et-0/0/0"` -> `"et-0/0/0"` (Juniper hyphenated prefixes are preserved)
+#[must_use]
+pub fn canonicalize_interface_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(digit_idx) = lower.bytes().position(|b| b.is_ascii_digit()) else {
+        return lower;
+    };
+    if digit_idx == 0 {
+        return lower.split_whitespace().collect();
+    }
+
+    let raw_prefix = lower[..digit_idx].trim_end();
+    let suffix: String = lower[digit_idx..].split_whitespace().collect();
+
+    if raw_prefix.ends_with('-') {
+        return format!("{raw_prefix}{suffix}");
+    }
+
+    let canonical_prefix = match raw_prefix {
+        "hu" | "hundredgige" | "hundredgigabitethernet" | "hundredgig" => "hundredgigabitethernet",
+        "fo" | "fortygige" | "fortygigabitethernet" | "fortygig" => "fortygigabitethernet",
+        "twe" | "tf" | "twentyfivegige" | "twentyfivegigabitethernet" | "twentyfivegig" => {
+            "twentyfivegigabitethernet"
+        }
+        "te" | "tengige" | "tengigabitethernet" | "tengig" | "xg" => "tengigabitethernet",
+        "fi" | "fivegigabitethernet" | "fivegig" => "fivegigabitethernet",
+        "tw" | "twogigabitethernet" | "twogig" => "twogigabitethernet",
+        "gi" | "gige" | "gigabitethernet" | "gig" => "gigabitethernet",
+        "fa" | "fastethernet" | "fast" => "fastethernet",
+        "et" | "eth" | "ethernet" => "ethernet",
+        "po" | "port-channel" | "portchannel" => "port-channel",
+        "be" | "bundle-ether" | "bundleether" => "bundle-ether",
+        "lo" | "loopback" => "loopback",
+        "vl" | "vlan" => "vlan",
+        "mg" | "mgmt" | "management" => "management",
+        "tu" | "tunnel" => "tunnel",
+        "se" | "serial" => "serial",
+        "ap" | "appgigabitethernet" => "appgigabitethernet",
+        other => other,
+    };
+
+    format!("{canonical_prefix}{suffix}")
+}
+
+/// Returns `true` when two already-canonicalized interface names refer to the
+/// same physical/logical port, including bare slot/port identifiers (`"1/1"`)
+/// matched against `"ethernet1/1"` or `"ethernet-1/1"`.
+pub(crate) fn canonical_interfaces_match(a_canon: &str, b_canon: &str) -> bool {
+    if a_canon == b_canon {
+        return true;
+    }
+    let bare_vs_eth = |bare: &str, full: &str| {
+        bare.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && (full.strip_prefix("ethernet") == Some(bare)
+                || full.strip_prefix("ethernet-") == Some(bare))
+    };
+    bare_vs_eth(a_canon, b_canon) || bare_vs_eth(b_canon, a_canon)
+}
 
 /// Directed Layer 1 physical link between two [`NodeInterface`] endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -109,6 +182,8 @@ impl Layer1Topology {
     /// Filters this topology against `snapshot`, retaining only non-self-loop
     /// edges whose endpoints both exist and are administratively enabled.
     ///
+    /// Endpoint interface names are resolved against `snapshot` using canonical
+    /// interface-name normalization (e.g., `Gi1/0/1` -> `GigabitEthernet1/0/1`).
     /// Active physical links are symmetrized so both `(node1, node2)` and
     /// `(node2, node1)` appear in the resulting active topology.
     #[must_use]
@@ -118,11 +193,16 @@ impl Layer1Topology {
             if edge.node1 == edge.node2 {
                 continue;
             }
-            if snapshot.is_interface_enabled(&edge.node1)
-                && snapshot.is_interface_enabled(&edge.node2)
-            {
-                active.add_bidirectional_edge(edge.node1.clone(), edge.node2.clone());
+            let Some(ep1) = snapshot.resolve_enabled_endpoint(&edge.node1) else {
+                continue;
+            };
+            let Some(ep2) = snapshot.resolve_enabled_endpoint(&edge.node2) else {
+                continue;
+            };
+            if ep1 == ep2 {
+                continue;
             }
+            active.add_bidirectional_edge(ep1, ep2);
         }
         active
     }
