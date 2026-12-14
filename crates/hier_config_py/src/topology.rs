@@ -1567,6 +1567,44 @@ impl PyNetworkSnapshot {
         self.invalidate_cache()
     }
 
+    /// Applies a canonical vendor-neutral `OperationalFactBundle` JSON document
+    /// (LLDP L1 links, live interface oper-status overrides, and ARP/MAC endpoint
+    /// bindings) to this snapshot and returns summary counters.
+    #[pyo3(signature = (json_str, *, apply_oper_status = true))]
+    #[gen_stub(override_return_type(type_repr="dict[str, int]", imports=()))]
+    fn apply_fact_bundle_json(
+        &self,
+        #[gen_stub(override_type(type_repr="str", imports=()))] json_str: &str,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] apply_oper_status: bool,
+    ) -> PyResult<std::collections::BTreeMap<String, usize>> {
+        let mut bundle = hier_config_topology::OperationalFactBundle::from_json(json_str)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        bundle.apply_oper_status = apply_oper_status;
+        let mut guard = self.inner.write_py()?;
+        let report = guard.apply_fact_bundle(&bundle);
+        drop(guard);
+        self.invalidate_cache()?;
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("lldp_links_added".to_owned(), report.lldp_links_added);
+        map.insert(
+            "lldp_entries_unresolved".to_owned(),
+            report.lldp_entries_unresolved,
+        );
+        map.insert(
+            "interfaces_marked_down".to_owned(),
+            report.interfaces_marked_down,
+        );
+        map.insert(
+            "interface_status_unresolved".to_owned(),
+            report.interface_status_unresolved,
+        );
+        map.insert(
+            "endpoints_correlated".to_owned(),
+            report.endpoint_locations.len(),
+        );
+        Ok(map)
+    }
+
     /// Returns deterministic memory and deduplication statistics covering
     /// interned routes, shared relative FIBs, cold BMP segments, and canonical ACLs.
     #[gen_stub(override_return_type(type_repr="dict[str, int]", imports=()))]

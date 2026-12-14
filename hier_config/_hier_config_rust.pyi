@@ -1394,6 +1394,14 @@ class NetworkSnapshot:
         r"""
         Lowers an Azure cloud JSON snapshot (`VNets`, Subnets, NSGs, UDRs, VMs) into this snapshot.
         """
+    def apply_fact_bundle_json(
+        self, json_str: str, *, apply_oper_status: bool = True
+    ) -> dict[str, int]:
+        r"""
+        Applies a canonical vendor-neutral `OperationalFactBundle` JSON document
+        (LLDP L1 links, live interface oper-status overrides, and ARP/MAC endpoint
+        bindings) to this snapshot and returns summary counters.
+        """
     def memory_stats(self) -> dict[str, int]:
         r"""
         Returns deterministic memory and deduplication statistics covering
@@ -1428,10 +1436,30 @@ class NeutralConfig:
         The device hostname, if configured.
         """
     @classmethod
-    def from_hconfig(cls, hconfig: HConfig) -> NeutralConfig:
+    def from_hconfig(
+        cls, hconfig: HConfig, *, retain_residual: bool = True
+    ) -> NeutralConfig:
         r"""
-        Lowers a vendor `HConfig` into a vendor-neutral `NeutralConfig` with
-        any unmodeled vendor commands preserved in `residual_config`.
+        Lowers a vendor `HConfig` into a vendor-neutral `NeutralConfig`.
+
+        When `retain_residual` is `True` (default), unmodeled vendor commands are
+        preserved in `residual_config` for lossless same-vendor round-tripping.
+        Set `retain_residual=False` for read-only fleet analysis to omit the
+        residual `Tree` arena and cut memory consumption dramatically.
+        """
+    @staticmethod
+    def preprocess_text(platform: hier_config.models.Platform | str, text: str) -> str:
+        r"""
+        Normalizes benign repeated sections, redaction placeholders, and
+        unterminated banners in raw vendor configuration text before `HConfig.from_text`.
+        """
+    @staticmethod
+    def detect_platform(
+        platform: hier_config.models.Platform | str, text: str
+    ) -> hier_config.models.Platform:
+        r"""
+        Detects platform overrides from raw configuration text (e.g. upgrading
+        `CISCO_IOS` to `CISCO_XR` when IOS-XR RPL markers such as `end-set` are present).
         """
     @classmethod
     def from_linux_text(cls, text: str) -> NeutralConfig:

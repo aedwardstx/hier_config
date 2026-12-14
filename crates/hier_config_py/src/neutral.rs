@@ -65,14 +65,19 @@ pub struct PyNeutralConfig {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyNeutralConfig {
-    /// Lowers a vendor `HConfig` into a vendor-neutral `NeutralConfig` with
-    /// any unmodeled vendor commands preserved in `residual_config`.
+    /// Lowers a vendor `HConfig` into a vendor-neutral `NeutralConfig`.
+    ///
+    /// When `retain_residual` is `True` (default), unmodeled vendor commands are
+    /// preserved in `residual_config` for lossless same-vendor round-tripping.
+    /// Set `retain_residual=False` for read-only fleet analysis to omit the
+    /// residual `Tree` arena and cut memory consumption dramatically.
     #[classmethod]
-    #[pyo3(signature = (hconfig))]
+    #[pyo3(signature = (hconfig, *, retain_residual = true))]
     #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
     fn from_hconfig(
         cls: &Bound<'_, PyType>,
         #[gen_stub(override_type(type_repr="HConfig", imports=()))] hconfig: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] retain_residual: bool,
     ) -> PyResult<Self> {
         let py = cls.py();
         let hconfig_ref = hconfig.extract::<PyRef<'_, PyHConfig>>()?;
@@ -81,11 +86,51 @@ impl PyNeutralConfig {
         let shared = Arc::clone(&base.tree);
         let device = py.detach(move || {
             let tree = shared.tree.read_py()?;
-            hier_config_codecs::lower_tree(&tree).map_err(lower_err_to_py)
+            if retain_residual {
+                hier_config_codecs::lower_tree(&tree).map_err(lower_err_to_py)
+            } else {
+                let platform = tree.driver.platform;
+                let model = hier_config_codecs::lower_tree_model_only(tree.clone())
+                    .map_err(lower_err_to_py)?;
+                Ok(NeutralDeviceConfig::new(
+                    model,
+                    hier_config_ir::ResidualConfig::empty_for_platform(platform),
+                ))
+            }
         })?;
         Ok(Self {
             inner: Arc::new(device),
         })
+    }
+
+    /// Normalizes benign repeated sections, redaction placeholders, and
+    /// unterminated banners in raw vendor configuration text before `HConfig.from_text`.
+    #[staticmethod]
+    #[pyo3(signature = (platform, text))]
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn preprocess_text(
+        #[gen_stub(override_type(type_repr="hier_config.models.Platform | str", imports=("hier_config.models")))]
+        platform: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
+    ) -> PyResult<String> {
+        let plat = parse_platform_arg(platform)?;
+        Ok(hier_config_codecs::preprocess_config_text(plat, text))
+    }
+
+    /// Detects platform overrides from raw configuration text (e.g. upgrading
+    /// `CISCO_IOS` to `CISCO_XR` when IOS-XR RPL markers such as `end-set` are present).
+    #[staticmethod]
+    #[pyo3(signature = (platform, text))]
+    #[gen_stub(override_return_type(type_repr="hier_config.models.Platform", imports=("hier_config.models")))]
+    fn detect_platform(
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="hier_config.models.Platform | str", imports=("hier_config.models")))]
+        platform: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let plat = parse_platform_arg(platform)?;
+        let detected = hier_config_codecs::detect_platform_override(plat, text);
+        platform_to_py_enum(py, detected)
     }
 
     /// Parses a Linux networking snippet (`ip`, `iptables-save`, `nftables`, `tc`)
