@@ -97,3 +97,33 @@ Yet process RSS still reaches **`~3.0 GiB` post-ingest** and **`~4.6 GiB` after 
 
 1. **Wave 1 (Fastest ROI, Zero Public IR Breakage — R1 + R2 + R5a):** Streaming bounded-channel ingest + allocator purge (**R1**), lazy `Option<Tree>` in `ResidualConfig::empty_for_platform` (**R5a**), and CSR `CompactEndpoint` `Layer2Topology` (**R2**). Together these cut peak RSS from `~4.6 GiB` right down to **`~2.3–2.5 GiB`** without touching `NeutralConfig` field types.
 2. **Wave 2 (Crosses `< 2.0 GiB` Comfortably — R3 + R4 + R5b/c + R6):** `Arc<str>` symbol interning + `CatalogMap` cohort sharing for `network_object_groups` (**R3**), `Arc<[Arc<str>]>` slices in `ZonePolicyRule` (**R4**), compact `VlanSet` + boxed cold `NeutralInterface` extras (**R5b/c**), and compact `StructureRef` (**R6**), bringing full-pipeline peak RSS down to **`~1.3–1.75 GiB`**.
+
+---
+
+## 5. Deferred Convergence-Memory Optimizations (`#5–#7`)
+
+For large-scale routed fabrics (`2,500` devices / `14M` routes), convergence-memory optimizations **`#1–#4`** are implemented in the current branch. Three additional convergence- and dataplane-memory recommendations (**`#5`**, **`#6`**, **`#7`**) are deferred for follow-up waves:
+
+| ID | Recommendation | Est. Savings (`2,500` dev / `14M` routes) | Performance Impact | Confidence |
+|---:|---|---|---|---:|
+| **#5** | **Streaming / Worker-Sized Convergence Batches** (`RIB_CHUNK_SIZE` / `BGP_CHUNK_SIZE`: `64 → num_workers`) | **`-0.2 to -0.5 GiB`** | Neutral to slightly slower (`0–5%` from more `thread::scope` barriers unless paired with a persistent worker pool/channel) | **High (80%)** |
+| **#6** | **Default Large-Scale Selective Workflows to `Dataplane::from_snapshot_lazy()` + Post-Convergence `RouteArena` GC** | **`-0.1 to -0.3 GiB`** on symmetric fabrics (significantly larger on non-symmetric enterprise fleets) | Faster initial `from_snapshot` (`+10–20%`); `~0.1–1 ms` one-time compile on first query to an uncompiled VRF; `~20–50 ms` one-time arena GC at end of convergence | **Medium-High (75%)** |
+| **#7** | **OSPF/BGP Role-Symmetry Compression (Bonsai-Style Template Convergence)** | **`-50% to -90%`** on highly symmetric branch/pod fleets | `3×–10×` faster convergence on symmetric fleets; adds `~50–200 ms` upfront symmetry-clustering cost and requires strict equivalence proofs to preserve exactness | **Medium (65%)** |
+
+### #5 — Streaming / Worker-Sized Convergence Batches (`RIB_CHUNK_SIZE` / `BGP_CHUNK_SIZE`: `64 → num_workers`)
+- **Confidence:** **80% (High)**
+- **Expected Savings:** **`-0.2 to -0.5 GiB`** (`2,500` devices / `14M` routes)
+- **Performance Impact:** Neutral to slightly slower (`0–5%` due to additional `thread::scope` barriers unless paired with a persistent worker pool/channel).
+- **Mechanism:** Stream 1–2 devices per worker thread instead of 64-device batches to bound the transient unpacked `candidates` / `VrfRib` working set by **`5.3×`**.
+
+### #6 — Default Large-Scale Selective Workflows to `Dataplane::from_snapshot_lazy()` + Post-Convergence `RouteArena` GC
+- **Confidence:** **75% (Medium-High)**
+- **Expected Savings:** **`-0.1 to -0.3 GiB`** on symmetric fabrics (significantly larger on non-symmetric enterprise fleets).
+- **Performance Impact:** Faster initial `from_snapshot` (`+10–20%`); `~0.1–1 ms` one-time compile on first query to an uncompiled VRF; `~20–50 ms` one-time arena GC at end of convergence.
+- **Mechanism:** Defer LPM `PrefixTrie` compilation until a `(node, vrf)` is actually queried, and sweep orphaned `NextHopGroupId` / `PathAttrId` entries interned during non-converged intermediate iterations.
+
+### #7 — OSPF/BGP Role-Symmetry Compression (Bonsai-Style Template Convergence)
+- **Confidence:** **65% (Medium)**
+- **Expected Savings:** **`-50% to -90%`** on highly symmetric branch/pod fleets.
+- **Performance Impact:** `3×–10×` faster convergence on symmetric fleets; adds `~50–200 ms` upfront symmetry-clustering cost and requires strict equivalence proofs to preserve exactness.
+- **Mechanism:** Detect structurally symmetric sites/leaves (up to local Connected prefixes), converge one representative per equivalence class, and fan out per-device local deltas.
