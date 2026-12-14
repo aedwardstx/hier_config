@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use hier_config_core::{Platform, Tree};
@@ -152,32 +152,56 @@ fn parse_and_lower_single(
     }
 }
 
+const MAX_BATCH_WORKERS: usize = 8;
+
 fn load_batch_parallel_inner(
+    snap: &mut NetworkSnapshot,
     work: &[(String, Platform, String)],
     from_files: bool,
     opts: BatchLoadOptions,
-) -> (Vec<(String, NeutralDeviceConfig)>, BTreeMap<String, String>) {
+    strict: bool,
+) -> (bool, BTreeMap<String, String>) {
     if work.is_empty() {
-        return (Vec::new(), BTreeMap::new());
+        return (false, BTreeMap::new());
     }
     let num_workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
-        .min(work.len());
-    let next_idx = AtomicUsize::new(0);
-    let mut indexed_results: Vec<(usize, String, Result<NeutralDeviceConfig, String>)> =
-        Vec::with_capacity(work.len());
+        .min(work.len())
+        .min(MAX_BATCH_WORKERS);
+
+    let mut order: Vec<usize> = (0..work.len()).collect();
+    if from_files {
+        order.sort_by_cached_key(|&idx| {
+            std::cmp::Reverse(std::fs::metadata(&work[idx].2).map_or(0, |m| m.len()))
+        });
+    }
+
+    let next_pos = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let mut failed = BTreeMap::new();
+    let mut inserted_any = false;
 
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(num_workers);
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<(usize, String, Result<NeutralDeviceConfig, String>)>(
+                num_workers * 2,
+            );
+
         for _ in 0..num_workers {
-            let next_ref = &next_idx;
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
+            let tx_worker = tx.clone();
+            let next_ref = &next_pos;
+            let abort_ref = &abort;
+            let order_ref = order.as_slice();
+            scope.spawn(move || {
                 loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= work.len() {
+                    if abort_ref.load(Ordering::Relaxed) {
                         break;
                     }
+                    let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if pos >= order_ref.len() {
+                        break;
+                    }
+                    let idx = order_ref[pos];
                     let (name, platform, payload) = &work[idx];
                     let res = if from_files {
                         std::fs::read_to_string(payload)
@@ -186,30 +210,42 @@ fn load_batch_parallel_inner(
                     } else {
                         parse_and_lower_single(*platform, payload, opts)
                     };
-                    local.push((idx, name.clone(), res));
+                    if tx_worker.send((idx, name.clone(), res)).is_err() {
+                        break;
+                    }
                 }
-                local
-            }));
+            });
         }
-        for handle in handles {
-            if let Ok(local) = handle.join() {
-                indexed_results.extend(local);
+        // Drop the main thread's sender so `rx` terminates once all workers finish.
+        drop(tx);
+
+        for (idx, name, res) in rx {
+            match res {
+                Ok(cfg) => {
+                    if from_files {
+                        let path = &work[idx].2;
+                        snap.set_device_source(
+                            name.clone(),
+                            DeviceSource::new(cfg.residual.tree.driver.platform, path.clone()),
+                        );
+                    }
+                    snap.insert_devices(std::iter::once((name, cfg)));
+                    inserted_any = true;
+                }
+                Err(msg) => {
+                    failed.insert(name, msg);
+                    if strict {
+                        abort.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
             }
         }
+        // `rx` is dropped here at the end of the `for` loop before `scope` joins,
+        // unblocking any worker waiting on a full `sync_channel` without deadlock.
     });
 
-    indexed_results.sort_by_key(|(idx, _, _)| *idx);
-    let mut succeeded = Vec::with_capacity(indexed_results.len());
-    let mut failed = BTreeMap::new();
-    for (_, name, res) in indexed_results {
-        match res {
-            Ok(cfg) => succeeded.push((name, cfg)),
-            Err(msg) => {
-                failed.insert(name, msg);
-            }
-        }
-    }
-    (succeeded, failed)
+    (inserted_any, failed)
 }
 
 fn format_batch_load_errors(failed: &BTreeMap<String, String>) -> String {
@@ -371,44 +407,18 @@ impl PyNetworkSnapshot {
         strict: bool,
     ) -> PyResult<BTreeMap<String, String>> {
         let mut work = Vec::with_capacity(items.len());
-        let mut file_paths = BTreeMap::new();
         for (name, platform_obj, payload) in items {
             let platform = parse_platform_arg(platform_obj.bind(py))?;
-            if from_files {
-                file_paths.insert(name.clone(), payload.clone());
-            }
             work.push((name, platform, payload));
         }
-        let batch_intern_chunk = 128usize;
+        if work.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let snap_arc = self.snapshot_clone()?;
         let mut snap = NetworkSnapshot::clone(&snap_arc);
         let (updated_snap, inserted_any, failed) = py.detach(move || {
-            let mut failed = BTreeMap::new();
-            let mut inserted_any = false;
-            for chunk in work.chunks(batch_intern_chunk) {
-                let (succeeded, chunk_failed) = load_batch_parallel_inner(chunk, from_files, opts);
-                failed.extend(chunk_failed);
-                if strict && !failed.is_empty() {
-                    break;
-                }
-                if !succeeded.is_empty() {
-                    if from_files {
-                        for (name, cfg) in &succeeded {
-                            if let Some(path) = file_paths.get(name) {
-                                snap.set_device_source(
-                                    name.clone(),
-                                    DeviceSource::new(
-                                        cfg.residual.tree.driver.platform,
-                                        path.clone(),
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                    snap.insert_devices(succeeded);
-                    inserted_any = true;
-                }
-            }
+            let (inserted_any, failed) =
+                load_batch_parallel_inner(&mut snap, &work, from_files, opts, strict);
             (snap, inserted_any, failed)
         });
         if strict && !failed.is_empty() {
@@ -2280,30 +2290,37 @@ mod tests {
             ("xr1".to_owned(), Platform::CiscoIos, xr_cfg.to_owned()),
         ];
 
-        let (succeeded, failed) = load_batch_parallel_inner(&work, false, opts);
+        let mut snap = NetworkSnapshot::new();
+        let (inserted_any, failed) = load_batch_parallel_inner(&mut snap, &work, false, opts, true);
+        assert!(inserted_any);
         assert!(failed.is_empty(), "unexpected failures: {failed:?}");
-        assert_eq!(succeeded.len(), 3);
-        assert_eq!(succeeded[0].0, "r1");
-        assert_eq!(succeeded[1].0, "r2");
-        assert_eq!(succeeded[2].0, "xr1");
+        assert_eq!(snap.devices().len(), 3);
+        assert!(snap.device("r1").is_some());
+        assert!(snap.device("r2").is_some());
         assert_eq!(
-            succeeded[2].1.residual.tree.driver.platform,
+            snap.device("xr1")
+                .expect("xr1 present")
+                .residual
+                .tree
+                .driver
+                .platform,
             Platform::CiscoXr
         );
 
-        let mut snap = NetworkSnapshot::new();
-        snap.insert_devices(succeeded);
-        assert_eq!(snap.devices().len(), 3);
-
-        // File-based parallel loading + error reporting for missing file.
         let tmp_dir = std::env::temp_dir().join(format!(
             "hier_config_parallel_load_test_{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
         let r1_path = tmp_dir.join("r1.cfg");
+        let r2_path = tmp_dir.join("r2.cfg");
         let missing_path = tmp_dir.join("missing.cfg");
         std::fs::write(&r1_path, r1_cfg).expect("write r1.cfg");
+        std::fs::write(
+            &r2_path,
+            format!("{r2_cfg}\n! padding for larger file size\n"),
+        )
+        .expect("write r2.cfg");
 
         let file_work = vec![
             (
@@ -2316,8 +2333,15 @@ mod tests {
                 Platform::CiscoIos,
                 missing_path.to_string_lossy().into_owned(),
             ),
+            (
+                "r2".to_owned(),
+                Platform::CiscoIos,
+                r2_path.to_string_lossy().into_owned(),
+            ),
         ];
-        let (file_ok, file_err) = load_batch_parallel_inner(
+        let mut file_snap = NetworkSnapshot::new();
+        let (file_inserted, file_err) = load_batch_parallel_inner(
+            &mut file_snap,
             &file_work,
             true,
             BatchLoadOptions {
@@ -2326,14 +2350,75 @@ mod tests {
                 preprocess: true,
                 detect_platform: true,
             },
+            false,
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
-        assert_eq!(file_ok.len(), 1);
-        assert_eq!(file_ok[0].0, "r1");
+        assert!(file_inserted);
+        assert_eq!(file_snap.devices().len(), 2);
+        assert_eq!(
+            file_snap
+                .device_source("r1")
+                .expect("r1 DeviceSource")
+                .file_path,
+            r1_path.to_string_lossy()
+        );
+        assert_eq!(
+            file_snap
+                .device_source("r2")
+                .expect("r2 DeviceSource")
+                .file_path,
+            r2_path.to_string_lossy()
+        );
         assert_eq!(file_err.len(), 1);
         assert!(file_err.contains_key("missing"));
         let summary = format_batch_load_errors(&file_err);
         assert!(summary.contains("failed to load 1 device(s): missing:"));
+    }
+
+    #[test]
+    fn parallel_batch_load_strict_abort_and_empty() {
+        let opts = BatchLoadOptions {
+            retain_residual: false,
+            active_only: true,
+            preprocess: true,
+            detect_platform: true,
+        };
+        let mut empty_snap = NetworkSnapshot::new();
+        let (empty_inserted, empty_err) =
+            load_batch_parallel_inner(&mut empty_snap, &[], false, opts, true);
+        assert!(!empty_inserted);
+        assert!(empty_err.is_empty());
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hier_config_parallel_strict_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let valid_path = tmp_dir.join("valid.cfg");
+        let missing_path = tmp_dir.join("missing.cfg");
+        std::fs::write(&valid_path, "hostname r1\n").expect("write valid.cfg");
+
+        let mut strict_work = Vec::with_capacity(40);
+        for i in 0..40 {
+            let (name, path) = if i == 0 {
+                ("missing".to_owned(), &missing_path)
+            } else {
+                (format!("dev-{i}"), &valid_path)
+            };
+            strict_work.push((
+                name,
+                Platform::CiscoIos,
+                path.to_string_lossy().into_owned(),
+            ));
+        }
+
+        let mut strict_snap = NetworkSnapshot::new();
+        let (_strict_inserted, strict_err) =
+            load_batch_parallel_inner(&mut strict_snap, &strict_work, true, opts, true);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert!(!strict_err.is_empty());
+        assert!(strict_err.contains_key("missing"));
     }
 }
