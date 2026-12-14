@@ -294,6 +294,16 @@ impl Tree {
     /// A rule with empty `match_rules` matches the root's empty lineage, which
     /// is how a driver opts the top level into duplicates (#215).
     pub fn is_duplicate_child_allowed(&self, parent_id: NodeId) -> bool {
+        if !self.driver.rules.parent_allows_duplicate_child.is_empty() {
+            let parent_text = (parent_id != self.root)
+                .then(|| self.arena.get(parent_id).map(|n| n.text.as_ref()))
+                .flatten();
+            if crate::platforms::platform_ops(self.driver.platform)
+                .allows_duplicate_child(parent_text)
+            {
+                return true;
+            }
+        }
         self.driver
             .rules
             .parent_allows_duplicate_child
