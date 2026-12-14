@@ -45,7 +45,9 @@ pub use isp::{
     apply_isp_configuration, apply_isp_configuration_json,
 };
 pub use layer1::{Layer1Edge, Layer1Topology, canonicalize_interface_name};
-pub use layer2::{Layer2Edge, Layer2Node, Layer2Topology};
+pub use layer2::{
+    BroadcastDomainBoundary, Layer2Edge, Layer2Node, Layer2Topology, is_l3_boundary_interface,
+};
 pub use layer3::{Layer3Edge, Layer3Topology};
 pub use nfv_sdwan::{
     InlineNfvHop, MAX_INLINE_NFV_CHAIN_DEPTH, SdWanOverlayEdge, synthesize_sdwan_overlay_edges,
