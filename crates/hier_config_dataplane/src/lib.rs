@@ -413,6 +413,24 @@ impl Dataplane {
             .and_then(|vrfs| vrfs.get(vrf))
     }
 
+    /// Returns all per-node, per-VRF compact [`PackedVrfRib`] tables without unpacking.
+    #[must_use]
+    pub fn packed_ribs(&self) -> &BTreeMap<String, BTreeMap<String, PackedVrfRib>> {
+        &self.inner.packed_ribs
+    }
+
+    /// Returns `true` if the full unpacked [`VrfRib`] cache has been materialized.
+    #[must_use]
+    pub fn has_unpacked_ribs(&self) -> bool {
+        self.inner.unpacked_ribs.get().is_some()
+    }
+
+    /// Returns all per-node, per-VRF compact [`PackedBgpTable`] Loc-RIBs without unpacking.
+    #[must_use]
+    pub fn packed_bgp_loc_ribs(&self) -> &BTreeMap<String, BTreeMap<String, PackedBgpTable>> {
+        &self.inner.packed_bgp_loc
+    }
+
     /// Returns the compact [`PackedBgpTable`] Loc-RIB for `(node, vrf)`, if present.
     #[must_use]
     pub fn packed_bgp_routes(&self, node: &str, vrf: &str) -> Option<&PackedBgpTable> {
