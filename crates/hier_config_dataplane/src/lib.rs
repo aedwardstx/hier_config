@@ -313,9 +313,16 @@ impl Dataplane {
             tracks,
         );
 
+        let packed = pack_control_plane_tables(
+            cp.ribs,
+            cp.bgp_loc_ribs,
+            cp.bgp_multipath_overrides,
+            cp.backup_bgp_overrides,
+        );
+
         let (fibs, lazy_fib_slots) = if lazy_fibs {
             let mut slots: BTreeMap<String, BTreeMap<String, OnceLock<VrfFib>>> = BTreeMap::new();
-            for (node, vrfs) in &cp.ribs {
+            for (node, vrfs) in &packed.packed_ribs {
                 let mut node_slots = BTreeMap::new();
                 for vrf in vrfs.keys() {
                     node_slots.insert(vrf.clone(), OnceLock::new());
@@ -324,16 +331,10 @@ impl Dataplane {
             }
             (OnceLock::new(), slots)
         } else {
-            let compiled = compile_all_fibs_for_snapshot(&snapshot, &cp.ribs);
+            let compiled =
+                compile_all_fibs_from_packed(&snapshot, &packed.packed_ribs, &packed.route_arena);
             (OnceLock::from(compiled), BTreeMap::new())
         };
-
-        let packed = pack_control_plane_tables(
-            cp.ribs,
-            &cp.bgp_loc_ribs,
-            cp.bgp_multipath_ribs,
-            cp.backup_bgp_routes,
-        );
 
         let unpacked_evpn_devices: BTreeMap<String, OnceLock<EvpnRib>> = cp
             .evpn_ribs
@@ -726,68 +727,42 @@ struct PackedControlPlaneTables {
     unpacked_backup_bgp: LazyBgpMultiMap,
 }
 
-fn multi_matches_loc(
-    multi: &BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>,
-    loc: Option<&BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>,
-) -> bool {
-    let Some(loc) = loc else {
-        return false;
-    };
-    if multi.len() != loc.len() {
-        return false;
-    }
-    multi
-        .iter()
-        .zip(loc.iter())
-        .all(|((mp, mroutes), (lp, lroute))| {
-            mp == lp && mroutes.len() == 1 && &mroutes[0] == lroute
-        })
-}
-
-fn pack_bgp_multi_tables(
-    source: BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>>,
-    loc_ribs: &BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>,
+fn pack_bgp_multi_from_overrides(
+    temp_loc: &BTreeMap<hier_config_ir::IpPrefix, BgpRoute>,
+    mut overrides: BTreeMap<hier_config_ir::IpPrefix, Vec<control_plane::ConvBgpRoute>>,
     arena: &mut RouteArena,
-) -> (
-    BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>>,
-    LazyBgpMultiMap,
-) {
-    let mut packed_out: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>> = BTreeMap::new();
-    let mut slots_out: LazyBgpMultiMap = BTreeMap::new();
-    for (node, vrfs) in source {
-        let mut node_packed = BTreeMap::new();
-        let mut node_slots = BTreeMap::new();
-        for (vrf, routes) in vrfs {
-            if routes.is_empty() {
-                continue;
-            }
-            let loc = loc_ribs.get(&node).and_then(|m| m.get(&vrf));
-            let compact = if multi_matches_loc(&routes, loc) {
-                CompactBgpMultiTable::SameAsLoc
-            } else {
-                CompactBgpMultiTable::Packed(PackedBgpTable::from_bgp_multi_rib(&routes, arena))
-            };
-            node_packed.insert(vrf.clone(), compact);
-            node_slots.insert(vrf, OnceLock::new());
-        }
-        if !node_packed.is_empty() {
-            packed_out.insert(node.clone(), node_packed);
-            slots_out.insert(node, node_slots);
-        }
+) -> CompactBgpMultiTable {
+    if overrides.is_empty() {
+        return CompactBgpMultiTable::SameAsLoc;
     }
-    (packed_out, slots_out)
+    let mut temp_multi: BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>> = BTreeMap::new();
+    for (&prefix, best) in temp_loc {
+        let group = if let Some(conv_routes) = overrides.remove(&prefix) {
+            conv_routes
+                .iter()
+                .map(control_plane::ConvBgpRoute::to_bgp_route)
+                .collect()
+        } else {
+            vec![best.clone()]
+        };
+        temp_multi.insert(prefix, group);
+    }
+    CompactBgpMultiTable::Packed(PackedBgpTable::from_bgp_multi_rib(&temp_multi, arena))
 }
 
 fn pack_control_plane_tables(
     ribs: BTreeMap<String, BTreeMap<String, VrfRib>>,
-    bgp_loc_ribs: &BTreeMap<String, BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, BgpRoute>>>,
-    bgp_multipath_ribs: BTreeMap<
+    bgp_loc_ribs: BTreeMap<
         String,
-        BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>,
+        BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, control_plane::ConvBgpRoute>>,
     >,
-    backup_bgp_routes: BTreeMap<
+    mut bgp_multipath_overrides: BTreeMap<
         String,
-        BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>>,
+        BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<control_plane::ConvBgpRoute>>>,
+    >,
+    mut backup_bgp_overrides: BTreeMap<
+        String,
+        BTreeMap<String, BTreeMap<hier_config_ir::IpPrefix, Vec<control_plane::ConvBgpRoute>>>,
     >,
 ) -> PackedControlPlaneTables {
     let mut arena = RouteArena::new();
@@ -811,29 +786,65 @@ fn pack_control_plane_tables(
 
     let mut packed_bgp_loc: BTreeMap<String, BTreeMap<String, PackedBgpTable>> = BTreeMap::new();
     let mut unpacked_bgp_loc: LazyBgpLocMap = BTreeMap::new();
+    let mut packed_bgp_multipath: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>> =
+        BTreeMap::new();
+    let mut unpacked_bgp_multipath: LazyBgpMultiMap = BTreeMap::new();
+    let mut packed_backup_bgp: BTreeMap<String, BTreeMap<String, CompactBgpMultiTable>> =
+        BTreeMap::new();
+    let mut unpacked_backup_bgp: LazyBgpMultiMap = BTreeMap::new();
+
     for (node, vrfs) in bgp_loc_ribs {
-        let mut node_packed = BTreeMap::new();
-        let mut node_slots = BTreeMap::new();
+        let mut node_mp_overrides = bgp_multipath_overrides.remove(&node);
+        let mut node_backup_overrides = backup_bgp_overrides.remove(&node);
+        let mut node_loc_packed = BTreeMap::new();
+        let mut node_loc_slots = BTreeMap::new();
+        let mut node_mp_packed = BTreeMap::new();
+        let mut node_mp_slots = BTreeMap::new();
+        let mut node_backup_packed = BTreeMap::new();
+        let mut node_backup_slots = BTreeMap::new();
+
         for (vrf, loc_rib) in vrfs {
             if loc_rib.is_empty() {
                 continue;
             }
-            node_packed.insert(
+            let temp_loc: BTreeMap<hier_config_ir::IpPrefix, BgpRoute> = loc_rib
+                .into_iter()
+                .map(|(prefix, route)| (prefix, route.to_bgp_route()))
+                .collect();
+            node_loc_packed.insert(
                 vrf.clone(),
-                PackedBgpTable::from_bgp_loc_rib(loc_rib, &mut arena),
+                PackedBgpTable::from_bgp_loc_rib(&temp_loc, &mut arena),
             );
-            node_slots.insert(vrf.clone(), OnceLock::new());
+            node_loc_slots.insert(vrf.clone(), OnceLock::new());
+
+            let compact_mp = node_mp_overrides
+                .as_mut()
+                .and_then(|m| m.remove(&vrf))
+                .map_or(CompactBgpMultiTable::SameAsLoc, |ov| {
+                    pack_bgp_multi_from_overrides(&temp_loc, ov, &mut arena)
+                });
+            node_mp_packed.insert(vrf.clone(), compact_mp);
+            node_mp_slots.insert(vrf.clone(), OnceLock::new());
+
+            let compact_backup = node_backup_overrides
+                .as_mut()
+                .and_then(|m| m.remove(&vrf))
+                .map_or(CompactBgpMultiTable::SameAsLoc, |ov| {
+                    pack_bgp_multi_from_overrides(&temp_loc, ov, &mut arena)
+                });
+            node_backup_packed.insert(vrf.clone(), compact_backup);
+            node_backup_slots.insert(vrf, OnceLock::new());
         }
-        if !node_packed.is_empty() {
-            packed_bgp_loc.insert(node.clone(), node_packed);
-            unpacked_bgp_loc.insert(node.clone(), node_slots);
+
+        if !node_loc_packed.is_empty() {
+            packed_bgp_loc.insert(node.clone(), node_loc_packed);
+            unpacked_bgp_loc.insert(node.clone(), node_loc_slots);
+            packed_bgp_multipath.insert(node.clone(), node_mp_packed);
+            unpacked_bgp_multipath.insert(node.clone(), node_mp_slots);
+            packed_backup_bgp.insert(node.clone(), node_backup_packed);
+            unpacked_backup_bgp.insert(node, node_backup_slots);
         }
     }
-
-    let (packed_bgp_multipath, unpacked_bgp_multipath) =
-        pack_bgp_multi_tables(bgp_multipath_ribs, bgp_loc_ribs, &mut arena);
-    let (packed_backup_bgp, unpacked_backup_bgp) =
-        pack_bgp_multi_tables(backup_bgp_routes, bgp_loc_ribs, &mut arena);
 
     PackedControlPlaneTables {
         route_arena: Arc::new(arena),
