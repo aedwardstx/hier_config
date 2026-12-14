@@ -2894,9 +2894,24 @@ mod tests {
                 // Strictly more specific /32 inside 192.168.0.0/24!
                 (v4_pfx(192, 168, 0, 99, 32), uplink_nh.clone()),
                 (v6_pfx("2001:db8::", 32), uplink_nh_v6.clone()),
-                (v6_pfx("2001:db8:1::99", 128), uplink_nh_v6),
+                (v6_pfx("2001:db8:1::99", 128), uplink_nh_v6.clone()),
             ] {
                 routes.insert(pfx, vec![route(pfx, RouteProtocol::Ospf, nh)]);
+            }
+            // Peer leaves' advertised /24 and /64 subnets learned via OSPF.
+            for peer_idx in 0u8..3 {
+                if peer_idx != leaf_idx {
+                    let peer_v4 = v4_pfx(192, 168, peer_idx, 0, 24);
+                    routes.insert(
+                        peer_v4,
+                        vec![route(peer_v4, RouteProtocol::Ospf, uplink_nh.clone())],
+                    );
+                    let peer_v6 = v6_pfx(&format!("2001:db8:{}::", peer_idx + 1), 64);
+                    routes.insert(
+                        peer_v6,
+                        vec![route(peer_v6, RouteProtocol::Ospf, uplink_nh_v6.clone())],
+                    );
+                }
             }
 
             // Distinct local Connected /24 and /64 per leaf.
