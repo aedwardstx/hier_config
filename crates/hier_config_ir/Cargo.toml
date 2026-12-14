@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+hier_config_simd.workspace = true
 hier_config_core.workspace = true
 regex.workspace = true
 serde.workspace = true

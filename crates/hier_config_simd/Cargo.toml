@@ -1,0 +1,14 @@
+[package]
+name = "hier_config_simd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Safe portable runtime-dispatched SIMD kernels for hier_config powered by fearless_simd"
+
+[dependencies]
+fearless_simd.workspace = true
+
+[lints]
+workspace = true
