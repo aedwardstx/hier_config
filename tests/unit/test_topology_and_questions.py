@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -29,6 +30,9 @@ from hier_config.experimental.questions import Trace as QuestionsTrace
 from hier_config.experimental.topology import (
     NetworkSnapshot as TopologyNetworkSnapshot,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _two_router_snapshot() -> NetworkSnapshot:
@@ -315,3 +319,98 @@ def test_workflow_remediation_differential_reachability() -> None:
     )
     assert diff.question == "differential_reachability"
     assert any(row["change"] == "decreased" for row in diff.rows())
+
+
+def test_targeted_policy_questions_auto_hydrate_dormant_structures(
+    tmp_path: Path,
+) -> None:
+    """Targeted ACL and route-policy questions auto-hydrate dormant structures."""
+    ios_cfg = (
+        "hostname r1\n"
+        "interface GigabitEthernet0/0\n"
+        " ip address 10.0.12.1 255.255.255.252\n"
+        " ip access-group ACTIVE_ACL in\n"
+        " no shutdown\n"
+        "ip access-list extended ACTIVE_ACL\n"
+        " permit tcp any any eq 443\n"
+        " deny ip any any\n"
+        "ip access-list extended ORPHAN_ACL\n"
+        " permit tcp any any eq 8443\n"
+        " deny ip any any\n"
+        "route-map ORPHAN_RMAP permit 10\n"
+        " set local-preference 200\n"
+    )
+
+    # 1. Auto-hydration from retained residual tree.
+    snap_res = NetworkSnapshot()
+    snap_res.load_devices_parallel(
+        [("r1", Platform.CISCO_IOS, ios_cfg)],
+        retain_residual=True,
+        active_only=True,
+    )
+    assert snap_res.memory_stats()["dormant_structures_count"] >= 2
+
+    flow_8443 = Flow(
+        "10.0.0.10", "192.0.2.1", ip_protocol=6, src_port=50000, dst_port=8443
+    )
+    tested = snap_res.test_filters(flow_8443, nodes=["r1"], filters=["ORPHAN_ACL"])
+    assert len(tested) == 1
+    assert tested.rows()[0]["action"] == "permit"
+    assert snap_res.memory_stats()["dormant_structures_count"] == 0
+
+    compared = snap_res.compare_filters("r1", "ACTIVE_ACL", "ORPHAN_ACL")
+    assert len(compared) >= 1
+
+    # 2. Cold auto-hydration from registered DeviceSource (retain_residual=False).
+    cfg_file = tmp_path / "r1.cfg"
+    cfg_file.write_text(ios_cfg, encoding="utf-8")
+    snap_cold = NetworkSnapshot()
+    snap_cold.load_files_parallel(
+        [("r1", Platform.CISCO_IOS, str(cfg_file))],
+        retain_residual=False,
+        active_only=True,
+    )
+    assert snap_cold.memory_stats()["dormant_structures_count"] >= 2
+
+    witnesses = snap_cold.search_route_policies(
+        "ORPHAN_RMAP", action="permit", node="r1"
+    )
+    assert len(witnesses) >= 1
+    assert snap_cold.memory_stats()["dormant_structures_count"] == 0
+
+
+def test_fleet_policy_interning_deduplicates_object_groups_in_place() -> None:
+    """Identical object groups across devices share one interned entry in memory."""
+    fw_cfg = (
+        "config system global\n"
+        '    set hostname "fw"\n'
+        "end\n"
+        "config firewall address\n"
+        '    edit "NET_CORP"\n'
+        "        set subnet 10.10.0.0 255.255.0.0\n"
+        "    next\n"
+        "end\n"
+        "config firewall policy\n"
+        "    edit 1\n"
+        '        set srcintf "port1"\n'
+        '        set dstintf "port2"\n'
+        '        set srcaddr "NET_CORP"\n'
+        '        set dstaddr "all"\n'
+        "        set action accept\n"
+        '        set service "ALL"\n'
+        "    next\n"
+        "end\n"
+    )
+    snap = NetworkSnapshot()
+    snap.load_devices_parallel(
+        [
+            ("fw1", Platform.FORTINET_FORTIOS, fw_cfg),
+            ("fw2", Platform.FORTINET_FORTIOS, fw_cfg),
+        ],
+        retain_residual=False,
+        active_only=True,
+    )
+    stats = snap.memory_stats()
+    assert stats["total_object_group_bindings"] >= 2
+    assert stats["unique_object_groups"] == 1
+    assert stats["unique_zone_policy_sets"] == 1

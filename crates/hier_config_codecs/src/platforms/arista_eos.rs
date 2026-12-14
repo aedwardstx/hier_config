@@ -1712,16 +1712,6 @@ fn ipv4_routed_vrfs(model: &NeutralConfig) -> BTreeSet<String> {
             vrfs.insert(route.vrf.clone());
         }
     }
-    for proc in &model.ospf_processes {
-        if proc.vrf != DEFAULT_VRF {
-            vrfs.insert(proc.vrf.clone());
-        }
-    }
-    for proc in &model.bgp_processes {
-        if proc.vrf != DEFAULT_VRF {
-            vrfs.insert(proc.vrf.clone());
-        }
-    }
     vrfs
 }
 

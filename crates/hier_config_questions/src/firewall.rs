@@ -265,7 +265,7 @@ mod tests {
             "untrust".to_string(),
             SecurityZone::new("untrust").with_interface("port2"),
         );
-        fw.zone_policies.push(
+        std::sync::Arc::make_mut(&mut fw.zone_policies).push(
             ZonePolicyRule::new("allow-https", AclAction::Permit)
                 .with_src_zone("trust")
                 .with_dst_zone("untrust")
@@ -276,7 +276,7 @@ mod tests {
                 .with_application("HTTPS")
                 .with_log(true),
         );
-        fw.zone_policies.push(
+        std::sync::Arc::make_mut(&mut fw.zone_policies).push(
             ZonePolicyRule::new("deny-all", AclAction::Deny)
                 .with_src_zone("untrust")
                 .with_dst_zone("trust"),

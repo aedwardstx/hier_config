@@ -715,11 +715,11 @@ fn run_acl_scale_once() -> Result<RunOutcome, String> {
         });
     }
     cfg.network_object_groups
-        .insert(src_og.name.clone(), src_og);
+        .insert(src_og.name.clone(), src_og.into());
     cfg.network_object_groups
-        .insert(dst_og.name.clone(), dst_og);
+        .insert(dst_og.name.clone(), dst_og.into());
     cfg.service_object_groups
-        .insert(service_group.name.clone(), service_group);
+        .insert(service_group.name.clone(), service_group.into());
 
     let og_acl = IpAccessList {
         name: "OG_100M".to_owned(),

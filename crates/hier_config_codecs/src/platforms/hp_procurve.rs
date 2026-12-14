@@ -218,9 +218,6 @@ impl PlatformCodec for HpProcurveCodec {
             Some(true) => {
                 tree.add_child(root, "ip routing", false, false)?;
             }
-            None if !model.static_routes.is_empty() || !model.ospf_processes.is_empty() => {
-                tree.add_child(root, "ip routing", false, false)?;
-            }
             None => {}
         }
 
@@ -633,10 +630,6 @@ fn lower_interface_section(
 }
 
 fn assign_untagged_vlan(model: &mut NeutralConfig, port: &str, vlan_id: u16) {
-    model
-        .vlans
-        .entry(vlan_id)
-        .or_insert_with(|| NeutralVlan::new(vlan_id));
     let iface = model
         .interfaces
         .entry(port.to_string())
@@ -651,10 +644,6 @@ fn assign_untagged_vlan(model: &mut NeutralConfig, port: &str, vlan_id: u16) {
 }
 
 fn assign_tagged_vlan(model: &mut NeutralConfig, port: &str, vlan_id: u16) {
-    model
-        .vlans
-        .entry(vlan_id)
-        .or_insert_with(|| NeutralVlan::new(vlan_id));
     let iface = model
         .interfaces
         .entry(port.to_string())

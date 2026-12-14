@@ -131,12 +131,14 @@ fn parse_checkpoint_management_json(root: &serde_json::Value) -> NeutralConfig {
                 }
                 if !name.is_empty() {
                     obj_prefixes.insert(name.to_string(), prefix);
-                    model
-                        .network_object_groups
-                        .entry(name.to_string())
-                        .or_insert_with(|| NetworkObjectGroup::new(name))
-                        .prefixes
-                        .push(prefix);
+                    std::sync::Arc::make_mut(
+                        model
+                            .network_object_groups
+                            .entry(name.to_string())
+                            .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(name))),
+                    )
+                    .prefixes
+                    .push(prefix);
                 }
             }
         }
@@ -179,7 +181,7 @@ fn parse_checkpoint_management_json(root: &serde_json::Value) -> NeutralConfig {
                     }
                 }
             }
-            model.zone_policies.push(zp);
+            std::sync::Arc::make_mut(&mut model.zone_policies).push(zp);
         }
     }
 

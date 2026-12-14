@@ -87,7 +87,7 @@ pub fn emit_palo_alto_set(model: &NeutralConfig) -> String {
             }
         }
     }
-    for rule in &model.zone_policies {
+    for rule in model.zone_policies.iter() {
         let base = format!("set vsys vsys1 rulebase security rules {}", rule.name);
         if !rule.src_zones.is_empty() {
             let zs: Vec<&str> = rule.src_zones.iter().map(String::as_str).collect();
@@ -231,10 +231,12 @@ fn parse_flat_set_lines(lines: &[String]) -> NeutralConfig {
             let pfx_str = unquote(tokens[pos + 3]);
             if let Some(pfx) = parse_host_or_cidr(&pfx_str) {
                 addresses.insert(name.clone(), pfx);
-                let grp = model
-                    .network_object_groups
-                    .entry(name.clone())
-                    .or_insert_with(|| NetworkObjectGroup::new(name));
+                let grp = std::sync::Arc::make_mut(
+                    model
+                        .network_object_groups
+                        .entry(name.clone())
+                        .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(name))),
+                );
                 if !grp.prefixes.contains(&pfx) {
                     grp.prefixes.push(pfx);
                 }
@@ -411,7 +413,7 @@ fn parse_flat_set_lines(lines: &[String]) -> NeutralConfig {
         for svc in &pending.services {
             apply_panos_service(svc, &mut policy);
         }
-        model.zone_policies.push(policy);
+        std::sync::Arc::make_mut(&mut model.zone_policies).push(policy);
     }
 
     // Materialize NAT rules.
@@ -488,12 +490,14 @@ fn parse_scm_terraform_plan_json(root: &serde_json::Value) -> NeutralConfig {
             && let Some(pfx) = parse_host_or_cidr(cidr)
         {
             addresses.insert(name.to_string(), pfx);
-            model
-                .network_object_groups
-                .entry(name.to_string())
-                .or_insert_with(|| NetworkObjectGroup::new(name))
-                .prefixes
-                .push(pfx);
+            std::sync::Arc::make_mut(
+                model
+                    .network_object_groups
+                    .entry(name.to_string())
+                    .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(name))),
+            )
+            .prefixes
+            .push(pfx);
         }
     }
 
@@ -528,7 +532,7 @@ fn parse_scm_terraform_plan_json(root: &serde_json::Value) -> NeutralConfig {
             for svc in &json_str_list(vals.get("service")) {
                 apply_panos_service(svc, &mut rule);
             }
-            model.zone_policies.push(rule);
+            std::sync::Arc::make_mut(&mut model.zone_policies).push(rule);
         }
     }
 

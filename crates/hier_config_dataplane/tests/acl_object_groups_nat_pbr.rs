@@ -90,39 +90,39 @@ fn build_nested_object_group_config() -> NeutralConfig {
 
     cfg.network_object_groups.insert(
         "CORP_ALL".to_string(),
-        NetworkObjectGroup {
+        std::sync::Arc::new(NetworkObjectGroup {
             name: "CORP_ALL".to_string(),
             prefixes: vec![v4_prefix("192.0.2.0/25")],
             nested_groups: vec!["CORP_EXTRA".to_string(), "CYCLE_A".to_string()],
-        },
+        }),
     );
     cfg.network_object_groups.insert(
         "CORP_EXTRA".to_string(),
-        NetworkObjectGroup {
+        std::sync::Arc::new(NetworkObjectGroup {
             name: "CORP_EXTRA".to_string(),
             prefixes: vec![v4_prefix("198.51.100.10/32")],
             nested_groups: Vec::new(),
-        },
+        }),
     );
     cfg.network_object_groups.insert(
         "CYCLE_A".to_string(),
-        NetworkObjectGroup {
+        std::sync::Arc::new(NetworkObjectGroup {
             name: "CYCLE_A".to_string(),
             prefixes: vec![v4_prefix("203.0.113.10/32")],
             nested_groups: vec!["CYCLE_B".to_string()],
-        },
+        }),
     );
     cfg.network_object_groups.insert(
         "CYCLE_B".to_string(),
-        NetworkObjectGroup {
+        std::sync::Arc::new(NetworkObjectGroup {
             name: "CYCLE_B".to_string(),
             prefixes: vec![v4_prefix("203.0.113.11/32")],
             nested_groups: vec!["CYCLE_A".to_string()],
-        },
+        }),
     );
     cfg.service_object_groups.insert(
         "WEB_ALL".to_string(),
-        ServiceObjectGroup {
+        std::sync::Arc::new(ServiceObjectGroup {
             name: "WEB_ALL".to_string(),
             entries: vec![ServiceObjectEntry {
                 protocol: IpProtocol::Tcp,
@@ -130,11 +130,11 @@ fn build_nested_object_group_config() -> NeutralConfig {
                 ..ServiceObjectEntry::default()
             }],
             nested_groups: vec!["WEB_TLS".to_string()],
-        },
+        }),
     );
     cfg.service_object_groups.insert(
         "WEB_TLS".to_string(),
-        ServiceObjectGroup {
+        std::sync::Arc::new(ServiceObjectGroup {
             name: "WEB_TLS".to_string(),
             entries: vec![ServiceObjectEntry {
                 protocol: IpProtocol::Tcp,
@@ -142,7 +142,7 @@ fn build_nested_object_group_config() -> NeutralConfig {
                 ..ServiceObjectEntry::default()
             }],
             nested_groups: vec!["WEB_ALL".to_string()],
-        },
+        }),
     );
     cfg
 }

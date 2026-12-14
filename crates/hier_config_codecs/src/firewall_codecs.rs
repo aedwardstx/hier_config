@@ -434,7 +434,7 @@ fn lower_fortios_policies(
                 StructureId::new(StructureKind::FirewallPolicy, &rule.name),
                 edit_id,
             );
-            model.zone_policies.push(rule);
+            std::sync::Arc::make_mut(&mut model.zone_policies).push(rule);
         }
     }
 }
@@ -876,14 +876,14 @@ fn synthesize_ios_zone_policies(
                         rule.applications.insert(proto.clone());
                     }
                 }
-                model.zone_policies.push(rule);
+                std::sync::Arc::make_mut(&mut model.zone_policies).push(rule);
             }
         } else {
             let rule = ZonePolicyRule::new(pair_name, AclAction::Permit)
                 .with_src_zone(&src_zone)
                 .with_dst_zone(&dst_zone)
                 .with_stateful(true);
-            model.zone_policies.push(rule);
+            std::sync::Arc::make_mut(&mut model.zone_policies).push(rule);
         }
     }
 }
@@ -1013,7 +1013,7 @@ pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
         )?;
     }
 
-    for rule in &model.zone_policies {
+    for rule in model.zone_policies.iter() {
         let class_name = format!("{}-class", rule.name);
         let pmap_name = format!("{}-pmap", rule.name);
 
@@ -1250,7 +1250,7 @@ pub fn finalize_junos_firewall(state: JunosFirewallLowerState, model: &mut Neutr
         }
 
         rule.applications.clone_from(&builder.applications);
-        model.zone_policies.push(rule);
+        std::sync::Arc::make_mut(&mut model.zone_policies).push(rule);
     }
 }
 
@@ -1274,7 +1274,7 @@ pub fn emit_junos_srx_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result
         }
     }
 
-    for rule in &model.zone_policies {
+    for rule in model.zone_policies.iter() {
         emit_junos_srx_policy_rule(tree, rule)?;
     }
 

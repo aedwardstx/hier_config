@@ -13,7 +13,7 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::{
     AclAction, IpPrefix, Ipv4Prefix, Ipv6Prefix, LowerError, LoweringMode, LoweringOptions,
-    NeutralDeviceConfig, ResidualConfig, RoutePolicyAction,
+    NeutralDeviceConfig, ResidualConfig, RoutePolicyAction, StructureKind,
 };
 use hier_config_questions::{
     BgpRibQuestion, BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion,
@@ -104,6 +104,7 @@ fn parse_route_policy_action(raw: &str) -> PyResult<RoutePolicyAction> {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 struct BatchLoadOptions {
     retain_residual: bool,
     active_only: bool,
@@ -227,6 +228,40 @@ fn format_batch_load_errors(failed: &BTreeMap<String, String>) -> String {
     msg
 }
 
+fn hydrate_single_device_in_snapshot(
+    snap: &mut NetworkSnapshot,
+    device_name: &str,
+) -> Result<usize, String> {
+    snap.hydrate_device_from_residual_or_source::<_, _, String>(
+        device_name,
+        |device| {
+            let platform = device.residual.tree.driver.platform;
+            let codec = hier_config_codecs::codec_for_platform(platform)
+                .ok_or_else(|| LowerError::UnsupportedPlatform(platform).to_string())?;
+            hier_config_ir::lower_tree_with_codec_opts(
+                &device.residual.tree,
+                codec,
+                LoweringOptions::full(),
+            )
+            .map_err(|err| err.to_string())
+        },
+        |source| {
+            let text = std::fs::read_to_string(&source.file_path)
+                .map_err(|err| format!("failed to read '{}': {err}", source.file_path))?;
+            parse_and_lower_single(
+                source.platform,
+                &text,
+                BatchLoadOptions {
+                    retain_residual: false,
+                    active_only: false,
+                    preprocess: true,
+                    detect_platform: true,
+                },
+            )
+        },
+    )
+}
+
 /// Multi-device network snapshot holding vendor-neutral device configurations,
 /// end-host definitions, and optional explicit Layer 1 physical wiring.
 #[pyo3_stub_gen::derive::gen_stub_pyclass]
@@ -241,6 +276,59 @@ pub struct PyNetworkSnapshot {
 impl PyNetworkSnapshot {
     pub(crate) fn snapshot_clone(&self) -> PyResult<Arc<NetworkSnapshot>> {
         self.inner.read_py().map(|guard| Arc::clone(&*guard))
+    }
+
+    fn snapshot_with_hydrated_structures(
+        &self,
+        py: Python<'_>,
+        nodes: Option<&[String]>,
+        names: &[&str],
+        kinds: &[StructureKind],
+    ) -> PyResult<Arc<NetworkSnapshot>> {
+        let snapshot = self.snapshot_clone()?;
+        if names.is_empty() || kinds.is_empty() {
+            return Ok(snapshot);
+        }
+        let has_matching_dormant = |device: &NeutralDeviceConfig| {
+            device
+                .model
+                .dormant_structures
+                .iter()
+                .any(|s| kinds.contains(&s.kind) && names.iter().any(|n| *n == s.name))
+        };
+        let to_hydrate: Vec<String> = match nodes {
+            Some(target_nodes) => target_nodes
+                .iter()
+                .filter(|name| snapshot.device(name).is_some_and(has_matching_dormant))
+                .cloned()
+                .collect(),
+            None => snapshot
+                .devices()
+                .iter()
+                .filter(|(_, device)| has_matching_dormant(device))
+                .map(|(name, _)| name.clone())
+                .collect(),
+        };
+        if to_hydrate.is_empty() {
+            return Ok(snapshot);
+        }
+        let mut snap = NetworkSnapshot::clone(&snapshot);
+        let (updated_snap, promoted_total) = py
+            .detach(move || {
+                let mut total = 0usize;
+                for device_name in &to_hydrate {
+                    total += hydrate_single_device_in_snapshot(&mut snap, device_name)?;
+                }
+                Ok::<(NetworkSnapshot, usize), String>((snap, total))
+            })
+            .map_err(PyValueError::new_err)?;
+        if promoted_total > 0 {
+            let arc_snap = Arc::new(updated_snap);
+            *self.inner.write_py()? = Arc::clone(&arc_snap);
+            self.invalidate_cache()?;
+            return Ok(arc_snap);
+        }
+        Ok(snapshot)
     }
 
     pub(crate) fn synthesized_topology(
@@ -398,6 +486,7 @@ impl PyNetworkSnapshot {
         strict = true,
     ))]
     #[allow(clippy::fn_params_excessive_bools)]
+    #[allow(clippy::too_many_arguments)]
     #[gen_stub(override_return_type(type_repr="dict[str, str]", imports=()))]
     fn load_devices_parallel(
         &self,
@@ -441,6 +530,7 @@ impl PyNetworkSnapshot {
         strict = true,
     ))]
     #[allow(clippy::fn_params_excessive_bools)]
+    #[allow(clippy::too_many_arguments)]
     #[gen_stub(override_return_type(type_repr="dict[str, str]", imports=()))]
     fn load_files_parallel(
         &self,
@@ -483,35 +573,7 @@ impl PyNetworkSnapshot {
         let name = device_name.to_owned();
         let (updated_snap, count) = py
             .detach(move || {
-                let promoted = snap.hydrate_device_from_residual_or_source::<_, _, String>(
-                    &name,
-                    |device| {
-                        let platform = device.residual.tree.driver.platform;
-                        let codec = hier_config_codecs::codec_for_platform(platform)
-                            .ok_or_else(|| LowerError::UnsupportedPlatform(platform).to_string())?;
-                        hier_config_ir::lower_tree_with_codec_opts(
-                            &device.residual.tree,
-                            codec,
-                            LoweringOptions::full(),
-                        )
-                        .map_err(|err| err.to_string())
-                    },
-                    |source| {
-                        let text = std::fs::read_to_string(&source.file_path).map_err(|err| {
-                            format!("failed to read '{}': {err}", source.file_path)
-                        })?;
-                        parse_and_lower_single(
-                            source.platform,
-                            &text,
-                            BatchLoadOptions {
-                                retain_residual: false,
-                                active_only: false,
-                                preprocess: true,
-                                detect_platform: true,
-                            },
-                        )
-                    },
-                )?;
+                let promoted = hydrate_single_device_in_snapshot(&mut snap, &name)?;
                 Ok::<(NetworkSnapshot, usize), String>((snap, promoted))
             })
             .map_err(PyValueError::new_err)?;
@@ -957,6 +1019,17 @@ impl PyNetworkSnapshot {
             Vec<String>,
         >,
     ) -> PyResult<PyAnswerTable> {
+        let snapshot = if let Some(ref f) = filters {
+            let names: Vec<&str> = f.iter().map(String::as_str).collect();
+            self.snapshot_with_hydrated_structures(
+                py,
+                nodes.as_deref(),
+                &names,
+                &[StructureKind::Ipv4Acl, StructureKind::Ipv6Acl],
+            )?
+        } else {
+            self.snapshot_clone()?
+        };
         let mut question = TestFiltersQuestion::new(flow.inner);
         if let Some(n) = nodes {
             question = question.with_nodes(n);
@@ -964,7 +1037,6 @@ impl PyNetworkSnapshot {
         if let Some(f) = filters {
             question = question.with_filters(f);
         }
-        let snapshot = self.snapshot_clone()?;
         let table = py.detach(move || question.execute(&snapshot));
         Ok(PyAnswerTable::from_table(table))
     }
@@ -983,6 +1055,17 @@ impl PyNetworkSnapshot {
         >,
         #[gen_stub(override_type(type_repr="int | None", imports=()))] max_bdd_nodes: Option<usize>,
     ) -> PyResult<PyAnswerTable> {
+        let snapshot = if let Some(ref f) = filters {
+            let names: Vec<&str> = f.iter().map(String::as_str).collect();
+            self.snapshot_with_hydrated_structures(
+                py,
+                nodes.as_deref(),
+                &names,
+                &[StructureKind::Ipv4Acl, StructureKind::Ipv6Acl],
+            )?
+        } else {
+            self.snapshot_clone()?
+        };
         let mut question = FilterLineReachabilityQuestion::new();
         if let Some(n) = nodes {
             question = question.with_nodes(n);
@@ -993,7 +1076,6 @@ impl PyNetworkSnapshot {
         if let Some(limit) = max_bdd_nodes {
             question = question.with_max_bdd_nodes(limit);
         }
-        let snapshot = self.snapshot_clone()?;
         let table = py
             .detach(move || question.execute(&snapshot))
             .map_err(question_err_to_py)?;
@@ -1551,9 +1633,15 @@ impl PyNetworkSnapshot {
         #[gen_stub(override_type(type_repr="str", imports=()))] filter_a: &str,
         #[gen_stub(override_type(type_repr="str", imports=()))] filter_b: &str,
     ) -> PyResult<PyAnswerTable> {
+        let target_nodes = [node.to_owned()];
+        let snapshot = self.snapshot_with_hydrated_structures(
+            py,
+            Some(&target_nodes),
+            &[filter_a, filter_b],
+            &[StructureKind::Ipv4Acl, StructureKind::Ipv6Acl],
+        )?;
         let question =
             CompareFiltersQuestion::pair(filter_a, filter_b).with_nodes(vec![node.to_owned()]);
-        let snapshot = self.snapshot_clone()?;
         let table = py
             .detach(move || question.execute_same_snapshot(&snapshot))
             .map_err(question_err_to_py)?;
@@ -1587,6 +1675,17 @@ impl PyNetworkSnapshot {
         >,
         #[gen_stub(override_type(type_repr="str | None", imports=()))] action: Option<String>,
     ) -> PyResult<PyAnswerTable> {
+        let target_nodes = node.as_ref().map(|n| vec![n.clone()]);
+        let snapshot = if let Some(ref f) = filter_name {
+            self.snapshot_with_hydrated_structures(
+                py,
+                target_nodes.as_deref(),
+                &[f.as_str()],
+                &[StructureKind::Ipv4Acl, StructureKind::Ipv6Acl],
+            )?
+        } else {
+            self.snapshot_clone()?
+        };
         let headers = build_header_constraint(None, dst_ips, ip_protocols, None, dst_ports, None)?;
         let mut question = FindMatchingFilterLinesQuestion::new().with_headers(headers);
         if let Some(n) = node {
@@ -1598,7 +1697,6 @@ impl PyNetworkSnapshot {
         if let Some(raw_action) = action {
             question = question.with_action(parse_acl_action(&raw_action)?);
         }
-        let snapshot = self.snapshot_clone()?;
         let table = py
             .detach(move || question.execute(&snapshot))
             .map_err(question_err_to_py)?;
@@ -1660,12 +1758,18 @@ impl PyNetworkSnapshot {
                 max_prefix_len,
             ));
         }
+        let target_nodes = node.as_ref().map(|n| vec![n.clone()]);
+        let snapshot = self.snapshot_with_hydrated_structures(
+            py,
+            target_nodes.as_deref(),
+            &[policy_name],
+            &[StructureKind::RoutePolicy],
+        )?;
         let mut question = SearchRoutePoliciesQuestion::new(constraints, parsed_action)
             .with_policies(vec![policy_name.to_owned()]);
         if let Some(n) = node {
             question = question.with_nodes(vec![n]);
         }
-        let snapshot = self.snapshot_clone()?;
         let table = py.detach(move || question.execute(&snapshot));
         Ok(PyAnswerTable::from_table(table))
     }
@@ -1682,6 +1786,13 @@ impl PyNetworkSnapshot {
         #[gen_stub(override_type(type_repr="str", imports=()))] policy_b: &str,
         #[gen_stub(override_type(type_repr="str | None", imports=()))] prefix: Option<String>,
     ) -> PyResult<PyAnswerTable> {
+        let target_nodes = [node.to_owned()];
+        let snapshot = self.snapshot_with_hydrated_structures(
+            py,
+            Some(&target_nodes),
+            &[policy_a, policy_b],
+            &[StructureKind::RoutePolicy],
+        )?;
         let mut question =
             CompareRoutePoliciesQuestion::new(policy_a, policy_b).with_nodes(vec![node.to_owned()]);
         if let Some(raw_prefix) = prefix {
@@ -1690,7 +1801,6 @@ impl PyNetworkSnapshot {
                 BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::subtree(parsed)),
             );
         }
-        let snapshot = self.snapshot_clone()?;
         let table = py.detach(move || question.execute(&snapshot));
         Ok(PyAnswerTable::from_table(table))
     }

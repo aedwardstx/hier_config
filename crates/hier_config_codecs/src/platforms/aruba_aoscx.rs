@@ -1362,9 +1362,6 @@ fn emit_aoscx_interface_l2(
     node: NodeId,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    if iface.name.starts_with("lag ") {
-        tree.add_child(node, "lacp mode active", false, false)?;
-    }
     if matches!(
         iface.switchport_mode,
         Some(SwitchportMode::Access | SwitchportMode::Trunk)

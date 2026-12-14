@@ -63,7 +63,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                 model
                     .network_object_groups
                     .entry(gname.clone())
-                    .or_insert_with(|| NetworkObjectGroup::new(gname.clone()));
+                    .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(gname.clone())));
                 current_obj_group = Some(gname);
                 continue;
             }
@@ -121,7 +121,8 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
             }
         } else if let Some(gname) = &current_obj_group {
             let toks: Vec<&str> = trimmed.split_whitespace().collect();
-            if let Some(grp) = model.network_object_groups.get_mut(gname) {
+            if let Some(grp_arc) = model.network_object_groups.get_mut(gname) {
+                let grp = std::sync::Arc::make_mut(grp_arc);
                 match toks.first().copied() {
                     Some("host") if toks.len() >= 2 => {
                         if let Ok(ip) = toks[1].parse::<Ipv4Addr>()
@@ -174,7 +175,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
             let mut rule = ZonePolicyRule::new(format!("asa-seclevel-{src_z}-to-{dst_z}"), action);
             rule.src_zones.insert(src_z.clone());
             rule.dst_zones.insert(dst_z.clone());
-            model.zone_policies.push(rule);
+            std::sync::Arc::make_mut(&mut model.zone_policies).push(rule);
         }
     }
 

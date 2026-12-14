@@ -417,11 +417,10 @@ pub struct FleetPolicyStats {
 pub struct FleetPolicyStore {
     object_groups: BTreeMap<u128, Vec<Arc<NetworkObjectGroup>>>,
     service_groups: BTreeMap<u128, Vec<Arc<ServiceObjectGroup>>>,
-    zone_policy_sets: BTreeMap<u128, Vec<Arc<[ZonePolicyRule]>>>,
-    object_group_bindings: BTreeMap<(String, String), Arc<NetworkObjectGroup>>,
-    service_group_bindings: BTreeMap<(String, String), Arc<ServiceObjectGroup>>,
-    zone_policy_bindings: BTreeMap<String, Arc<[ZonePolicyRule]>>,
-    dormant_counts: BTreeMap<String, usize>,
+    #[allow(clippy::rc_buffer)]
+    zone_policy_sets: BTreeMap<u128, Vec<Arc<Vec<ZonePolicyRule>>>>,
+    /// Per-device `(object_group_count, service_group_count, dormant_count)` counters.
+    device_counts: BTreeMap<String, (usize, usize, usize)>,
     unique_object_groups: usize,
     unique_service_groups: usize,
     unique_zone_policy_sets: usize,
@@ -443,10 +442,7 @@ impl FleetPolicyStore {
             object_groups: BTreeMap::new(),
             service_groups: BTreeMap::new(),
             zone_policy_sets: BTreeMap::new(),
-            object_group_bindings: BTreeMap::new(),
-            service_group_bindings: BTreeMap::new(),
-            zone_policy_bindings: BTreeMap::new(),
-            dormant_counts: BTreeMap::new(),
+            device_counts: BTreeMap::new(),
             unique_object_groups: 0,
             unique_service_groups: 0,
             unique_zone_policy_sets: 0,
@@ -454,152 +450,128 @@ impl FleetPolicyStore {
         }
     }
 
-    /// Returns `true` if no bindings or dormant counts have been recorded yet.
+    /// Returns `true` if no devices or interned entries have been recorded yet.
     pub fn is_empty(&self) -> bool {
-        self.object_group_bindings.is_empty()
-            && self.service_group_bindings.is_empty()
-            && self.zone_policy_bindings.is_empty()
-            && self.dormant_counts.is_empty()
+        self.device_counts.is_empty()
+            && self.object_groups.is_empty()
+            && self.service_groups.is_empty()
+            && self.zone_policy_sets.is_empty()
     }
 
-    /// Clears all interned entries and bindings.
+    /// Clears all interned entries and device counters.
     pub fn clear(&mut self) {
         self.object_groups.clear();
         self.service_groups.clear();
         self.zone_policy_sets.clear();
-        self.object_group_bindings.clear();
-        self.service_group_bindings.clear();
-        self.zone_policy_bindings.clear();
-        self.dormant_counts.clear();
+        self.device_counts.clear();
         self.unique_object_groups = 0;
         self.unique_service_groups = 0;
         self.unique_zone_policy_sets = 0;
         self.interned_policy_bytes = 0;
     }
 
-    /// Interns a [`NetworkObjectGroup`] for `(device, binding_name)` and returns
-    /// the shared [`Arc`] handle.
-    pub fn intern_object_group(
+    /// Interns an `Arc<NetworkObjectGroup>` and returns the canonical shared [`Arc`].
+    pub fn intern_object_group_arc(
         &mut self,
-        device: impl Into<String>,
-        binding_name: impl Into<String>,
-        group: &NetworkObjectGroup,
+        group: &Arc<NetworkObjectGroup>,
     ) -> Arc<NetworkObjectGroup> {
         let hash = hash_network_object_group(group);
         let bucket = self.object_groups.entry(hash).or_default();
-        let arc = if let Some(existing) = bucket.iter().find(|candidate| ***candidate == *group) {
+        if let Some(existing) = bucket.iter().find(|candidate| ***candidate == **group) {
             Arc::clone(existing)
         } else {
-            let fresh = Arc::new(group.clone());
+            let fresh = Arc::clone(group);
             self.unique_object_groups += 1;
             self.interned_policy_bytes += network_object_group_bytes(group);
             bucket.push(Arc::clone(&fresh));
             fresh
-        };
-        self.object_group_bindings
-            .insert((device.into(), binding_name.into()), Arc::clone(&arc));
-        arc
+        }
     }
 
-    /// Interns a [`ServiceObjectGroup`] for `(device, binding_name)` and returns
-    /// the shared [`Arc`] handle.
-    pub fn intern_service_group(
+    /// Interns an `Arc<ServiceObjectGroup>` and returns the canonical shared [`Arc`].
+    pub fn intern_service_group_arc(
         &mut self,
-        device: impl Into<String>,
-        binding_name: impl Into<String>,
-        group: &ServiceObjectGroup,
+        group: &Arc<ServiceObjectGroup>,
     ) -> Arc<ServiceObjectGroup> {
         let hash = hash_service_object_group(group);
         let bucket = self.service_groups.entry(hash).or_default();
-        let arc = if let Some(existing) = bucket.iter().find(|candidate| ***candidate == *group) {
+        if let Some(existing) = bucket.iter().find(|candidate| ***candidate == **group) {
             Arc::clone(existing)
         } else {
-            let fresh = Arc::new(group.clone());
+            let fresh = Arc::clone(group);
             self.unique_service_groups += 1;
             self.interned_policy_bytes += service_object_group_bytes(group);
             bucket.push(Arc::clone(&fresh));
             fresh
-        };
-        self.service_group_bindings
-            .insert((device.into(), binding_name.into()), Arc::clone(&arc));
-        arc
+        }
     }
 
-    /// Interns a device's ordered [`ZonePolicyRule`] slice and returns the shared
-    /// [`Arc`] handle.
-    pub fn intern_zone_policies(
+    /// Interns an `Arc<Vec<ZonePolicyRule>>` and returns the canonical shared [`Arc`].
+    pub fn intern_zone_policies_arc(
         &mut self,
-        device: impl Into<String>,
-        rules: &[ZonePolicyRule],
-    ) -> Arc<[ZonePolicyRule]> {
+        rules: &Arc<Vec<ZonePolicyRule>>,
+    ) -> Arc<Vec<ZonePolicyRule>> {
         let hash = hash_zone_policy_rules(rules);
         let bucket = self.zone_policy_sets.entry(hash).or_default();
-        let arc = if let Some(existing) = bucket.iter().find(|candidate| &***candidate == rules) {
+        if let Some(existing) = bucket.iter().find(|candidate| ***candidate == **rules) {
             Arc::clone(existing)
         } else {
-            let fresh: Arc<[ZonePolicyRule]> = Arc::from(rules);
+            let fresh = Arc::clone(rules);
             self.unique_zone_policy_sets += 1;
             self.interned_policy_bytes += zone_policy_rules_bytes(rules);
             bucket.push(Arc::clone(&fresh));
             fresh
-        };
-        self.zone_policy_bindings
-            .insert(device.into(), Arc::clone(&arc));
-        arc
+        }
     }
 
-    /// Interns all object groups, service groups, zone policies, and dormant
-    /// structure counts for a single device.
-    pub fn intern_device(&mut self, device_name: &str, device: &NeutralDeviceConfig) {
-        for (name, group) in &device.model.network_object_groups {
-            self.intern_object_group(device_name, name, group);
+    /// Replaces all object groups, service groups, and zone policies inside `device.model`
+    /// with canonical shared [`Arc`] handles from this store, freeing duplicate allocations
+    /// immediately.
+    pub fn intern_device_in_place(&mut self, device_name: &str, device: &mut NeutralDeviceConfig) {
+        for group in device.model.network_object_groups.values_mut() {
+            *group = self.intern_object_group_arc(group);
         }
-        for (name, group) in &device.model.service_object_groups {
-            self.intern_service_group(device_name, name, group);
+        for group in device.model.service_object_groups.values_mut() {
+            *group = self.intern_service_group_arc(group);
         }
         if !device.model.zone_policies.is_empty() {
-            self.intern_zone_policies(device_name, &device.model.zone_policies);
+            device.model.zone_policies = self.intern_zone_policies_arc(&device.model.zone_policies);
         }
-        self.dormant_counts.insert(
+        self.device_counts.insert(
             device_name.to_owned(),
-            device.model.dormant_structures.len(),
+            (
+                device.model.network_object_groups.len(),
+                device.model.service_object_groups.len(),
+                device.model.dormant_structures.len(),
+            ),
         );
     }
 
-    /// Interns all object groups, service groups, zone policies, and dormant
-    /// structure counts across all supplied devices.
-    pub fn intern_devices(&mut self, devices: &BTreeMap<String, NeutralDeviceConfig>) {
+    /// Interns all devices in `devices` in-place so identical templates share one [`Arc`].
+    pub fn intern_devices_in_place(&mut self, devices: &mut BTreeMap<String, NeutralDeviceConfig>) {
         for (device_name, device) in devices {
-            self.intern_device(device_name, device);
+            self.intern_device_in_place(device_name, device);
         }
     }
 
-    /// Looks up the interned [`NetworkObjectGroup`] bound to `(device, name)`.
-    pub fn get_object_group(&self, device: &str, name: &str) -> Option<&Arc<NetworkObjectGroup>> {
-        self.object_group_bindings
-            .get(&(device.to_owned(), name.to_owned()))
-    }
-
-    /// Looks up the interned [`ServiceObjectGroup`] bound to `(device, name)`.
-    pub fn get_service_group(&self, device: &str, name: &str) -> Option<&Arc<ServiceObjectGroup>> {
-        self.service_group_bindings
-            .get(&(device.to_owned(), name.to_owned()))
-    }
-
-    /// Looks up the interned [`ZonePolicyRule`] set bound to `device`.
-    pub fn get_zone_policies(&self, device: &str) -> Option<&Arc<[ZonePolicyRule]>> {
-        self.zone_policy_bindings.get(device)
-    }
-
-    /// Computes [`FleetPolicyStats`] for all interned policy objects and bindings.
+    /// Computes [`FleetPolicyStats`] across all devices tracked in this store without
+    /// duplicating per-device binding keys.
     pub fn memory_stats(&self) -> FleetPolicyStats {
+        let mut total_object_groups = 0usize;
+        let mut total_service_groups = 0usize;
+        let mut total_dormant = 0usize;
+        for &(object_group_count, service_group_count, dormant) in self.device_counts.values() {
+            total_object_groups += object_group_count;
+            total_service_groups += service_group_count;
+            total_dormant += dormant;
+        }
         FleetPolicyStats {
             unique_object_groups: self.unique_object_groups,
-            total_object_group_bindings: self.object_group_bindings.len(),
+            total_object_group_bindings: total_object_groups,
             unique_service_groups: self.unique_service_groups,
-            total_service_group_bindings: self.service_group_bindings.len(),
+            total_service_group_bindings: total_service_groups,
             unique_zone_policy_sets: self.unique_zone_policy_sets,
-            dormant_structures_count: self.dormant_counts.values().sum(),
+            dormant_structures_count: total_dormant,
             interned_policy_bytes: self.interned_policy_bytes,
         }
     }
@@ -632,11 +604,11 @@ mod tests {
             let mut model = NeutralConfig::default();
             model
                 .network_object_groups
-                .insert("CORP_NETS".to_owned(), net_group.clone());
+                .insert("CORP_NETS".to_owned(), Arc::new(net_group.clone()));
             model
                 .service_object_groups
-                .insert("WEB_PORTS".to_owned(), svc_group.clone());
-            model.zone_policies.push(rule.clone());
+                .insert("WEB_PORTS".to_owned(), Arc::new(svc_group.clone()));
+            Arc::make_mut(&mut model.zone_policies).push(rule.clone());
             model.dormant_structures.insert(StructureId::new(
                 StructureKind::NetworkObjectGroup,
                 format!("ORPHAN_{idx}"),
@@ -645,7 +617,7 @@ mod tests {
         }
 
         let mut store = FleetPolicyStore::new();
-        store.intern_devices(&devices);
+        store.intern_devices_in_place(&mut devices);
 
         let stats = store.memory_stats();
         assert_eq!(stats.unique_object_groups, 1);
@@ -656,16 +628,16 @@ mod tests {
         assert_eq!(stats.dormant_structures_count, 10);
         assert!(stats.interned_policy_bytes > 0);
 
-        let g0 = store.get_object_group("fw-0", "CORP_NETS").expect("fw-0");
-        let g9 = store.get_object_group("fw-9", "CORP_NETS").expect("fw-9");
+        let g0 = &devices["fw-0"].model.network_object_groups["CORP_NETS"];
+        let g9 = &devices["fw-9"].model.network_object_groups["CORP_NETS"];
         assert!(Arc::ptr_eq(g0, g9));
 
-        let s0 = store.get_service_group("fw-0", "WEB_PORTS").expect("fw-0");
-        let s9 = store.get_service_group("fw-9", "WEB_PORTS").expect("fw-9");
+        let s0 = &devices["fw-0"].model.service_object_groups["WEB_PORTS"];
+        let s9 = &devices["fw-9"].model.service_object_groups["WEB_PORTS"];
         assert!(Arc::ptr_eq(s0, s9));
 
-        let z0 = store.get_zone_policies("fw-0").expect("fw-0");
-        let z9 = store.get_zone_policies("fw-9").expect("fw-9");
+        let z0 = &devices["fw-0"].model.zone_policies;
+        let z9 = &devices["fw-9"].model.zone_policies;
         assert!(Arc::ptr_eq(z0, z9));
     }
 
@@ -679,14 +651,12 @@ mod tests {
             .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24).expect("valid prefix"));
 
         let mut store = FleetPolicyStore::new();
-        let a = store.intern_object_group("fw-1", "GRP", &g1);
-        let b = store.intern_object_group("fw-2", "GRP", &g2);
-        let c = store.intern_object_group("fw-3", "GRP", &g1);
+        let a = store.intern_object_group_arc(&Arc::new(g1.clone()));
+        let b = store.intern_object_group_arc(&Arc::new(g2));
+        let c = store.intern_object_group_arc(&Arc::new(g1));
 
         assert!(!Arc::ptr_eq(&a, &b));
         assert!(Arc::ptr_eq(&a, &c));
-        let stats = store.memory_stats();
-        assert_eq!(stats.unique_object_groups, 2);
-        assert_eq!(stats.total_object_group_bindings, 3);
+        assert_eq!(store.memory_stats().unique_object_groups, 2);
     }
 }

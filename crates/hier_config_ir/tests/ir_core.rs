@@ -906,7 +906,8 @@ fn build_overallocated_neutral_config() -> NeutralConfig {
     };
     og.prefixes
         .push("10.0.0.0/8".parse::<Ipv4Prefix>().expect("v4"));
-    cfg.network_object_groups.insert(og.name.clone(), og);
+    cfg.network_object_groups
+        .insert(og.name.clone(), std::sync::Arc::new(og));
 
     let mut rp = RoutePolicy {
         name: "RM_IN".to_string(),
@@ -938,10 +939,11 @@ fn build_overallocated_neutral_config() -> NeutralConfig {
     ospf.networks = Vec::with_capacity(64);
     cfg.ospf_processes.push(ospf);
 
-    cfg.zone_policies = Vec::with_capacity(64);
+    let mut zp = Vec::with_capacity(64);
     let mut zrule = ZonePolicyRule::new("r1", AclAction::Permit);
     zrule.src_prefixes = Vec::with_capacity(32);
-    cfg.zone_policies.push(zrule);
+    zp.push(zrule);
+    cfg.zone_policies = std::sync::Arc::new(zp);
 
     cfg
 }
@@ -950,7 +952,7 @@ fn build_overallocated_neutral_config() -> NeutralConfig {
 fn neutral_config_shrink_to_fit_reduces_vec_capacities_preserving_equality() {
     let mut cfg = build_overallocated_neutral_config();
     let before_json = cfg.to_json(false).expect("json before");
-    let before_clone = cfg.clone();
+    let before_clone: NeutralConfig = serde_json::from_str(&before_json).expect("json before");
 
     cfg.shrink_to_fit();
 
@@ -1099,39 +1101,39 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
     let mut net_parent = NetworkObjectGroup::new("NET_PARENT");
     net_parent.nested_groups.push("NET_CHILD".to_string());
     cfg.network_object_groups
-        .insert("NET_PARENT".to_string(), net_parent);
+        .insert("NET_PARENT".to_string(), std::sync::Arc::new(net_parent));
     cfg.network_object_groups.insert(
         "NET_CHILD".to_string(),
-        NetworkObjectGroup::new("NET_CHILD"),
+        std::sync::Arc::new(NetworkObjectGroup::new("NET_CHILD")),
     );
     cfg.network_object_groups.insert(
         "ORPHAN_NET".to_string(),
-        NetworkObjectGroup::new("ORPHAN_NET"),
+        std::sync::Arc::new(NetworkObjectGroup::new("ORPHAN_NET")),
     );
     cfg.network_object_groups.insert(
         "FW_ACTIVE_NET".to_string(),
-        NetworkObjectGroup::new("FW_ACTIVE_NET"),
+        std::sync::Arc::new(NetworkObjectGroup::new("FW_ACTIVE_NET")),
     );
     cfg.network_object_groups.insert(
         "FW_DISABLED_NET".to_string(),
-        NetworkObjectGroup::new("FW_DISABLED_NET"),
+        std::sync::Arc::new(NetworkObjectGroup::new("FW_DISABLED_NET")),
     );
 
     let mut svc_parent = ServiceObjectGroup::new("SVC_PARENT");
     svc_parent.nested_groups.push("SVC_CHILD".to_string());
     cfg.service_object_groups
-        .insert("SVC_PARENT".to_string(), svc_parent);
+        .insert("SVC_PARENT".to_string(), std::sync::Arc::new(svc_parent));
     cfg.service_object_groups.insert(
         "SVC_CHILD".to_string(),
-        ServiceObjectGroup::new("SVC_CHILD"),
+        std::sync::Arc::new(ServiceObjectGroup::new("SVC_CHILD")),
     );
     cfg.service_object_groups.insert(
         "FW_ACTIVE_SVC".to_string(),
-        ServiceObjectGroup::new("FW_ACTIVE_SVC"),
+        std::sync::Arc::new(ServiceObjectGroup::new("FW_ACTIVE_SVC")),
     );
     cfg.service_object_groups.insert(
         "ORPHAN_SVC".to_string(),
-        ServiceObjectGroup::new("ORPHAN_SVC"),
+        std::sync::Arc::new(ServiceObjectGroup::new("ORPHAN_SVC")),
     );
 
     // PBR -> ACL.
@@ -1347,14 +1349,14 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
     // Enabled vs disabled ZonePolicyRule.
     cfg.security_zones
         .insert("trust".to_string(), SecurityZone::new("trust"));
-    cfg.zone_policies.push(
+    std::sync::Arc::make_mut(&mut cfg.zone_policies).push(
         ZonePolicyRule::new("FW_ENABLED", AclAction::Permit)
             .with_src_zone("trust")
             .with_src_object_group("FW_ACTIVE_NET")
             .with_application("FW_ACTIVE_SVC")
             .with_enabled(true),
     );
-    cfg.zone_policies.push(
+    std::sync::Arc::make_mut(&mut cfg.zone_policies).push(
         ZonePolicyRule::new("FW_DISABLED", AclAction::Permit)
             .with_src_zone("trust")
             .with_src_object_group("FW_DISABLED_NET")
@@ -1472,14 +1474,16 @@ fn active_structure_closure_handles_cycles_in_nested_groups_and_route_policies()
     g_a.nested_groups.push("G_B".to_string());
     let mut g_b = NetworkObjectGroup::new("G_B");
     g_b.nested_groups.push("G_A".to_string());
-    cfg.network_object_groups.insert("G_A".to_string(), g_a);
-    cfg.network_object_groups.insert("G_B".to_string(), g_b);
+    cfg.network_object_groups
+        .insert("G_A".to_string(), std::sync::Arc::new(g_a));
+    cfg.network_object_groups
+        .insert("G_B".to_string(), std::sync::Arc::new(g_b));
 
     // Self-cycle: S_SELF -> S_SELF
     let mut s_self = ServiceObjectGroup::new("S_SELF");
     s_self.nested_groups.push("S_SELF".to_string());
     cfg.service_object_groups
-        .insert("S_SELF".to_string(), s_self);
+        .insert("S_SELF".to_string(), std::sync::Arc::new(s_self));
 
     // Route-policy call cycle: RP_A -> RP_B -> RP_A
     let mut bgp = BgpProcess::new(65001);

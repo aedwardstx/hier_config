@@ -87,7 +87,7 @@ fn base_two_zone_fw_model() -> NeutralConfig {
     );
 
     // One-way stateful policy: trust -> untrust HTTPS only. No reverse policy!
-    fw.zone_policies.push(
+    std::sync::Arc::make_mut(&mut fw.zone_policies).push(
         ZonePolicyRule::new("allow-https-out", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
@@ -176,7 +176,7 @@ fn stateful_zone_permit_allows_return_flow_and_blocks_unsolicited_reverse() {
 fn stateless_rule_and_disabled_session_config_block_return_flows() {
     // Case A: rule has stateful = false -> forward succeeds, return denied.
     let mut fw_stateless = base_two_zone_fw_model();
-    fw_stateless.zone_policies[0].stateful = false;
+    std::sync::Arc::make_mut(&mut fw_stateless.zone_policies)[0].stateful = false;
     let snap_a = build_firewall_snapshot(fw_stateless);
     let dp_a = Dataplane::from_snapshot(&snap_a);
     let flow = tcp_flow(
@@ -539,7 +539,7 @@ end
     assert!(fgt_ir.model.zone_policies[1].log);
 
     // Add a programmatic rule with explicit protocols and port ranges to exercise FortiOS service emission.
-    fgt_ir.model.zone_policies.push(
+    std::sync::Arc::make_mut(&mut fgt_ir.model.zone_policies).push(
         ZonePolicyRule::new("proto-ports", AclAction::Permit)
             .with_src_zone("dmz")
             .with_dst_zone("port1")
@@ -638,21 +638,21 @@ fn dataplane_firewall_icmp_sessions_and_symbolic_app_rules() {
 
     let mut fw = base_two_zone_fw_model();
     // Add an ICMP stateful rule and an explicit deny rule for HTTP, plus an IPv6 rule.
-    fw.zone_policies.insert(
+    std::sync::Arc::make_mut(&mut fw.zone_policies).insert(
         0,
         ZonePolicyRule::new("deny-http", AclAction::Deny)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
             .with_application("HTTP"),
     );
-    fw.zone_policies.push(
+    std::sync::Arc::make_mut(&mut fw.zone_policies).push(
         ZonePolicyRule::new("allow-icmp", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
             .with_application("PING")
             .with_stateful(true),
     );
-    fw.zone_policies.push(
+    std::sync::Arc::make_mut(&mut fw.zone_policies).push(
         ZonePolicyRule::new("allow-v6-ospf", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")

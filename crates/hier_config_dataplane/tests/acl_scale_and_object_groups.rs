@@ -299,7 +299,7 @@ fn build_3d_object_group_config() -> (NeutralConfig, IpAccessList) {
             .push(Ipv4Prefix::new(Ipv4Addr::new(10, 10, third, fourth), 32).expect("valid prefix"));
     }
     cfg.network_object_groups
-        .insert("SRC_1000".to_string(), src_group);
+        .insert("SRC_1000".to_string(), Arc::new(src_group));
 
     // 1,000 destination /32 hosts
     let mut dst_group = NetworkObjectGroup::new("DST_1000");
@@ -311,7 +311,7 @@ fn build_3d_object_group_config() -> (NeutralConfig, IpAccessList) {
             .push(Ipv4Prefix::new(Ipv4Addr::new(10, 20, third, fourth), 32).expect("valid prefix"));
     }
     cfg.network_object_groups
-        .insert("DST_1000".to_string(), dst_group);
+        .insert("DST_1000".to_string(), Arc::new(dst_group));
 
     // 100 service entries (50 TCP ports + 50 UDP ports) -> 1,000 x 1,000 x 100 = 100M combinations
     let mut service_group = ServiceObjectGroup::new("SVC_100");
@@ -330,7 +330,7 @@ fn build_3d_object_group_config() -> (NeutralConfig, IpAccessList) {
         });
     }
     cfg.service_object_groups
-        .insert("SVC_100".to_string(), service_group);
+        .insert("SVC_100".to_string(), Arc::new(service_group));
 
     let acl = IpAccessList {
         name: "HUGE_3D_OG".to_string(),
@@ -460,42 +460,42 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
     // Mutual cycle: NET_A -> NET_B -> NET_A
     cfg.network_object_groups.insert(
         "NET_A".to_string(),
-        NetworkObjectGroup {
+        Arc::new(NetworkObjectGroup {
             name: "NET_A".to_string(),
             prefixes: vec![v4("192.0.2.0/24")],
             nested_groups: vec!["NET_B".to_string()],
-        },
+        }),
     );
     cfg.network_object_groups.insert(
         "NET_B".to_string(),
-        NetworkObjectGroup {
+        Arc::new(NetworkObjectGroup {
             name: "NET_B".to_string(),
             prefixes: vec![v4("198.51.100.0/24")],
             nested_groups: vec!["NET_A".to_string()],
-        },
+        }),
     );
     // Pure empty cycle: EMPTY_A -> EMPTY_B -> EMPTY_A
     cfg.network_object_groups.insert(
         "EMPTY_A".to_string(),
-        NetworkObjectGroup {
+        Arc::new(NetworkObjectGroup {
             name: "EMPTY_A".to_string(),
             prefixes: Vec::new(),
             nested_groups: vec!["EMPTY_B".to_string()],
-        },
+        }),
     );
     cfg.network_object_groups.insert(
         "EMPTY_B".to_string(),
-        NetworkObjectGroup {
+        Arc::new(NetworkObjectGroup {
             name: "EMPTY_B".to_string(),
             prefixes: Vec::new(),
             nested_groups: vec!["EMPTY_A".to_string()],
-        },
+        }),
     );
 
     // Cyclic service group: SVC_A -> SVC_B -> SVC_A
     cfg.service_object_groups.insert(
         "SVC_A".to_string(),
-        ServiceObjectGroup {
+        Arc::new(ServiceObjectGroup {
             name: "SVC_A".to_string(),
             entries: vec![ServiceObjectEntry {
                 protocol: IpProtocol::Tcp,
@@ -503,11 +503,11 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
                 ..ServiceObjectEntry::default()
             }],
             nested_groups: vec!["SVC_B".to_string()],
-        },
+        }),
     );
     cfg.service_object_groups.insert(
         "SVC_B".to_string(),
-        ServiceObjectGroup {
+        Arc::new(ServiceObjectGroup {
             name: "SVC_B".to_string(),
             entries: vec![ServiceObjectEntry {
                 protocol: IpProtocol::Udp,
@@ -515,7 +515,7 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
                 ..ServiceObjectEntry::default()
             }],
             nested_groups: vec!["SVC_A".to_string()],
-        },
+        }),
     );
 
     let acl = IpAccessList {

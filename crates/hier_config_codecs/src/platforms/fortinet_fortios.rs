@@ -1054,10 +1054,12 @@ fn lower_firewall_address(
             StructureId::new(StructureKind::NetworkObjectGroup, &name),
             edit_id,
         );
-        let group = model
-            .network_object_groups
-            .entry(name.clone())
-            .or_insert_with(|| NetworkObjectGroup::new(&name));
+        let group = std::sync::Arc::make_mut(
+            model
+                .network_object_groups
+                .entry(name.clone())
+                .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(&name))),
+        );
 
         let children: Vec<NodeId> = tree.arena[edit_id].children.iter().collect();
         if children.is_empty() {
@@ -1129,10 +1131,12 @@ fn lower_firewall_addrgrp(
             StructureId::new(StructureKind::NetworkObjectGroup, &name),
             edit_id,
         );
-        let group = model
-            .network_object_groups
-            .entry(name.clone())
-            .or_insert_with(|| NetworkObjectGroup::new(&name));
+        let group = std::sync::Arc::make_mut(
+            model
+                .network_object_groups
+                .entry(name.clone())
+                .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(&name))),
+        );
 
         let children: Vec<NodeId> = tree.arena[edit_id].children.iter().collect();
         if children.is_empty() {
@@ -1918,10 +1922,11 @@ fn emit_interfaces(
 
 fn emit_firewall_object_groups(
     tree: &mut Tree,
-    groups: &BTreeMap<String, NetworkObjectGroup>,
+    groups: &BTreeMap<String, std::sync::Arc<NetworkObjectGroup>>,
 ) -> Result<(), RenderError> {
     let addr_groups: Vec<&NetworkObjectGroup> = groups
         .values()
+        .map(std::sync::Arc::as_ref)
         .filter(|g| !g.prefixes.is_empty() || g.nested_groups.is_empty())
         .collect();
     if !addr_groups.is_empty() {
@@ -1945,6 +1950,7 @@ fn emit_firewall_object_groups(
 
     let nested_groups: Vec<&NetworkObjectGroup> = groups
         .values()
+        .map(std::sync::Arc::as_ref)
         .filter(|g| !g.nested_groups.is_empty())
         .collect();
     if !nested_groups.is_empty() {

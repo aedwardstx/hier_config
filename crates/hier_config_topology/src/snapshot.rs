@@ -390,16 +390,16 @@ impl NetworkSnapshot {
 
     /// Inserts a named [`NeutralDeviceConfig`] into this snapshot.
     #[must_use]
-    pub fn with_device(mut self, name: impl Into<String>, config: NeutralDeviceConfig) -> Self {
+    pub fn with_device(mut self, name: impl Into<String>, mut config: NeutralDeviceConfig) -> Self {
         let name = name.into();
         let data = self.data_mut();
-        data.policy_cache.intern_device(&name, &config);
+        data.policy_cache.intern_device_in_place(&name, &mut config);
         data.devices.insert(name, config);
         self
     }
 
     /// Inserts a batch of named [`NeutralDeviceConfig`] devices into this snapshot
-    /// in a single copy-on-write mutation.
+    /// in a single copy-on-write mutation, deduplicating identical policy objects in-place.
     pub fn insert_devices(
         &mut self,
         devices: impl IntoIterator<Item = (String, NeutralDeviceConfig)>,
@@ -409,8 +409,8 @@ impl NetworkSnapshot {
             return;
         }
         let data = self.data_mut();
-        for (name, config) in iter {
-            data.policy_cache.intern_device(&name, &config);
+        for (name, mut config) in iter {
+            data.policy_cache.intern_device_in_place(&name, &mut config);
             data.devices.insert(name, config);
         }
     }
@@ -557,7 +557,7 @@ impl NetworkSnapshot {
     pub fn intern_device_policies(&mut self) -> FleetPolicyStats {
         let data = self.data_mut();
         data.policy_cache.clear();
-        data.policy_cache.intern_devices(&data.devices);
+        data.policy_cache.intern_devices_in_place(&mut data.devices);
         data.policy_cache.memory_stats()
     }
 
@@ -579,9 +579,13 @@ impl NetworkSnapshot {
                 .sum();
             return stats;
         }
-        let mut store = FleetPolicyStore::new();
-        store.intern_devices(&data.devices);
-        store.memory_stats()
+        let mut stats = FleetPolicyStats::default();
+        for dev in data.devices.values() {
+            stats.total_object_group_bindings += dev.model.network_object_groups.len();
+            stats.total_service_group_bindings += dev.model.service_object_groups.len();
+            stats.dormant_structures_count += dev.model.dormant_structures.len();
+        }
+        stats
     }
 
     /// Hydrates dormant structures for `device_name` by promoting them into the
@@ -640,8 +644,9 @@ impl NetworkSnapshot {
                 merge_hydrated_model(&mut device.model, promoted.model);
                 device.model.dormant_structures.clear();
                 device.residual = promoted.residual;
+                data.policy_cache
+                    .intern_device_in_place(device_name, device);
             }
-            data.policy_cache.clear();
             return Ok(dormant_count);
         }
 
@@ -653,8 +658,9 @@ impl NetworkSnapshot {
         let mut hydrated = hydrate_from_source(&source)?;
         hydrated.model.dormant_structures.clear();
         let data = self.data_mut();
+        data.policy_cache
+            .intern_device_in_place(device_name, &mut hydrated);
         data.devices.insert(device_name.to_owned(), hydrated);
-        data.policy_cache.clear();
         Ok(dormant_count)
     }
 
@@ -958,9 +964,10 @@ fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
             .iter()
             .map(|r| r.name.clone())
             .collect();
-        for rule in promoted.zone_policies {
+        let target_policies = Arc::make_mut(&mut target.zone_policies);
+        for rule in promoted.zone_policies.iter() {
             if !existing.contains(&rule.name) {
-                target.zone_policies.push(rule);
+                target_policies.push(rule.clone());
             }
         }
     }
@@ -1010,7 +1017,7 @@ mod tests {
                         Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24).expect("valid prefix"),
                     );
                     full.network_object_groups
-                        .insert("ORPHAN_NET".to_owned(), grp);
+                        .insert("ORPHAN_NET".to_owned(), Arc::new(grp));
                     Ok(NeutralDeviceConfig::from_model(full))
                 },
             )
@@ -1035,7 +1042,7 @@ mod tests {
             let mut model = NeutralConfig::default();
             model
                 .network_object_groups
-                .insert("SHARED".to_owned(), grp.clone());
+                .insert("SHARED".to_owned(), Arc::new(grp.clone()));
             batch.push((format!("fw-{idx}"), NeutralDeviceConfig::from_model(model)));
         }
 

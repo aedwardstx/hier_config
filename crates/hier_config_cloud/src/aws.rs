@@ -391,7 +391,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, aws: &AwsSnapshot
             {
                 zp.dst_ports.push(range);
             }
-            vpc.zone_policies.push(zp);
+            std::sync::Arc::make_mut(&mut vpc.zone_policies).push(zp);
         }
     }
 

@@ -232,10 +232,12 @@ fn lower_network_object_group(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let group = model
-        .network_object_groups
-        .entry(name.to_string())
-        .or_insert_with(|| NetworkObjectGroup::new(name));
+    let group = std::sync::Arc::make_mut(
+        model
+            .network_object_groups
+            .entry(name.to_string())
+            .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(name))),
+    );
     consumed.mark(node_id);
     consumed.record_definition(
         StructureId::new(StructureKind::NetworkObjectGroup, name),
@@ -287,10 +289,12 @@ fn lower_service_object_group(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let group = model
-        .service_object_groups
-        .entry(name.to_string())
-        .or_insert_with(|| ServiceObjectGroup::new(name));
+    let group = std::sync::Arc::make_mut(
+        model
+            .service_object_groups
+            .entry(name.to_string())
+            .or_insert_with(|| std::sync::Arc::new(ServiceObjectGroup::new(name))),
+    );
     consumed.mark(node_id);
     consumed.record_definition(
         StructureId::new(StructureKind::ServiceObjectGroup, name),

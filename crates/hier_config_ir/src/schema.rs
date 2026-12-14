@@ -23,6 +23,7 @@ use crate::vrf_leak::{OspfAdvancedConfig, RibGroup, VrfLeakConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 /// Default VRF name used when a route or interface is in the global routing table.
 pub const DEFAULT_VRF: &str = "default";
@@ -33,6 +34,11 @@ const fn default_true() -> bool {
 
 fn default_vrf_name() -> String {
     DEFAULT_VRF.to_string()
+}
+
+#[allow(clippy::rc_buffer)]
+fn arc_vec_is_empty<T>(v: &Arc<Vec<T>>) -> bool {
+    v.is_empty()
 }
 
 /// Vendor-neutral Virtual Routing and Forwarding (VRF) definition.
@@ -634,12 +640,12 @@ pub struct NeutralConfig {
     /// Configured IPv6 ACLs keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ipv6_acls: BTreeMap<String, Ipv6AccessList>,
-    /// Configured IPv4 network object-groups keyed by name.
+    /// Configured IPv4 network object-groups keyed by name (content-addressable via [`Arc`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub network_object_groups: BTreeMap<String, NetworkObjectGroup>,
-    /// Configured service object-groups keyed by name.
+    pub network_object_groups: BTreeMap<String, Arc<NetworkObjectGroup>>,
+    /// Configured service object-groups keyed by name (content-addressable via [`Arc`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub service_object_groups: BTreeMap<String, ServiceObjectGroup>,
+    pub service_object_groups: BTreeMap<String, Arc<ServiceObjectGroup>>,
     /// Configured NAT address pools keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nat_pools: BTreeMap<String, NatPool>,
@@ -731,9 +737,9 @@ pub struct NeutralConfig {
     /// Named security zones keyed by canonical zone name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub security_zones: BTreeMap<String, SecurityZone>,
-    /// Ordered zone-to-zone firewall policy rules.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub zone_policies: Vec<ZonePolicyRule>,
+    /// Ordered zone-to-zone firewall policy rules (content-addressable via [`Arc`]).
+    #[serde(default, skip_serializing_if = "arc_vec_is_empty")]
+    pub zone_policies: Arc<Vec<ZonePolicyRule>>,
     /// Device-level stateful firewall session tracking configuration.
     #[serde(default, skip_serializing_if = "FirewallSessionConfig::is_default")]
     pub firewall_sessions: FirewallSessionConfig,
@@ -795,16 +801,20 @@ impl NeutralConfig {
             }
         }
         for group in self.network_object_groups.values_mut() {
-            group.prefixes.shrink_to_fit();
-            group.nested_groups.shrink_to_fit();
+            if let Some(g) = Arc::get_mut(group) {
+                g.prefixes.shrink_to_fit();
+                g.nested_groups.shrink_to_fit();
+            }
         }
         for group in self.service_object_groups.values_mut() {
-            group.entries.shrink_to_fit();
-            for entry in &mut group.entries {
-                entry.src_ports.shrink_to_fit();
-                entry.dst_ports.shrink_to_fit();
+            if let Some(g) = Arc::get_mut(group) {
+                g.entries.shrink_to_fit();
+                for entry in &mut g.entries {
+                    entry.src_ports.shrink_to_fit();
+                    entry.dst_ports.shrink_to_fit();
+                }
+                g.nested_groups.shrink_to_fit();
             }
-            group.nested_groups.shrink_to_fit();
         }
         self.nat_rules.shrink_to_fit();
         for policy in self.pbr_policies.values_mut() {
@@ -893,12 +903,14 @@ impl NeutralConfig {
         for pool in self.lb_pools.values_mut() {
             pool.members.shrink_to_fit();
         }
-        self.zone_policies.shrink_to_fit();
-        for rule in &mut self.zone_policies {
-            rule.src_prefixes.shrink_to_fit();
-            rule.dst_prefixes.shrink_to_fit();
-            rule.ip_protocols.shrink_to_fit();
-            rule.dst_ports.shrink_to_fit();
+        if let Some(policies) = Arc::get_mut(&mut self.zone_policies) {
+            policies.shrink_to_fit();
+            for rule in policies {
+                rule.src_prefixes.shrink_to_fit();
+                rule.dst_prefixes.shrink_to_fit();
+                rule.ip_protocols.shrink_to_fit();
+                rule.dst_ports.shrink_to_fit();
+            }
         }
         self.linux_policy_rules.shrink_to_fit();
         self.linux_mangle_rules.shrink_to_fit();
@@ -1026,15 +1038,21 @@ impl NeutralConfig {
             &mut pruned,
         );
 
-        self.zone_policies.retain(|rule| {
+        let any_pruned_policy = self.zone_policies.iter().any(|rule| {
             let id = StructureId::new(StructureKind::FirewallPolicy, &rule.name);
-            if rule.enabled && active.contains(&id) {
-                true
-            } else {
-                pruned.insert(id);
-                false
-            }
+            !(rule.enabled && active.contains(&id))
         });
+        if any_pruned_policy {
+            Arc::make_mut(&mut self.zone_policies).retain(|rule| {
+                let id = StructureId::new(StructureKind::FirewallPolicy, &rule.name);
+                if rule.enabled && active.contains(&id) {
+                    true
+                } else {
+                    pruned.insert(id);
+                    false
+                }
+            });
+        }
 
         for id in &pruned {
             self.defined_structures.remove(id);

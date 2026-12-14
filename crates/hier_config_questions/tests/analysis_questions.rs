@@ -691,7 +691,7 @@ fn build_stateful_firewall_snapshot(include_return_route: bool) -> NetworkSnapsh
         "untrust".to_string(),
         SecurityZone::new("untrust").with_interface("port2"),
     );
-    fw.zone_policies.push(
+    std::sync::Arc::make_mut(&mut fw.zone_policies).push(
         ZonePolicyRule::new("allow-https", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
@@ -700,7 +700,7 @@ fn build_stateful_firewall_snapshot(include_return_route: bool) -> NetworkSnapsh
             .with_ip_protocol(IpProtocol::Tcp)
             .with_dst_port(PortRange::single(443)),
     );
-    fw.zone_policies.push(
+    std::sync::Arc::make_mut(&mut fw.zone_policies).push(
         ZonePolicyRule::new("deny-untrust", AclAction::Deny)
             .with_src_zone("untrust")
             .with_dst_zone("trust"),
