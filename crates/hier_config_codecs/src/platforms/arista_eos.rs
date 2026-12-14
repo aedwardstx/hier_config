@@ -109,41 +109,41 @@ impl PlatformCodec for AristaEosCodec {
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
 
-        let routed_vrfs = ipv4_routed_vrfs(&model);
         for (node_id, vrf_name) in ip_routing_vrf_nodes {
-            if routed_vrfs.contains(&vrf_name) {
-                model
-                    .vrfs
-                    .entry(vrf_name.clone())
-                    .or_insert_with(|| NeutralVrf {
-                        name: vrf_name.clone(),
-                        ..NeutralVrf::default()
-                    });
-                model
-                    .defined_structures
-                    .insert(StructureId::new(StructureKind::Vrf, vrf_name.clone()));
-                model.structure_references.push(StructureRef {
-                    target: StructureId::new(StructureKind::Vrf, vrf_name.clone()),
-                    context: format!("ip routing vrf {vrf_name}"),
-                    line_text: Some(format!("ip routing vrf {vrf_name}")),
+            model
+                .vrfs
+                .entry(vrf_name.clone())
+                .or_insert_with(|| NeutralVrf {
+                    name: vrf_name.clone(),
+                    ..NeutralVrf::default()
                 });
-                consumed.mark(node_id);
-            }
+            model
+                .defined_structures
+                .insert(StructureId::new(StructureKind::Vrf, vrf_name.clone()));
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Vrf, vrf_name.clone()),
+                context: format!("ip routing vrf {vrf_name}"),
+                line_text: Some(format!("ip routing vrf {vrf_name}")),
+            });
+            consumed.mark(node_id);
         }
         for (node_id, vrf_name) in no_ip_routing_vrf_nodes {
-            if !routed_vrfs.contains(&vrf_name) {
-                model
-                    .vrfs
-                    .entry(vrf_name.clone())
-                    .or_insert_with(|| NeutralVrf {
-                        name: vrf_name.clone(),
-                        ..NeutralVrf::default()
-                    });
-                model
-                    .defined_structures
-                    .insert(StructureId::new(StructureKind::Vrf, vrf_name));
-                consumed.mark(node_id);
-            }
+            model
+                .vrfs
+                .entry(vrf_name.clone())
+                .or_insert_with(|| NeutralVrf {
+                    name: vrf_name.clone(),
+                    ..NeutralVrf::default()
+                });
+            model
+                .defined_structures
+                .insert(StructureId::new(StructureKind::Vrf, vrf_name.clone()));
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Vrf, vrf_name.clone()),
+                context: format!("no ip routing vrf {vrf_name}"),
+                line_text: Some(format!("no ip routing vrf {vrf_name}")),
+            });
+            consumed.mark(node_id);
         }
 
         model.structure_references.sort_by(|a, b| {
@@ -174,8 +174,43 @@ impl PlatformCodec for AristaEosCodec {
         emit_eos_mlag(&mut tree, model)?;
 
         let routed_vrfs = ipv4_routed_vrfs(model);
+        let explicit_ip_routing_vrfs: BTreeSet<&str> = model
+            .structure_references
+            .iter()
+            .filter_map(|r| {
+                if r.target.kind == StructureKind::Vrf
+                    && r.context == format!("ip routing vrf {}", r.target.name)
+                {
+                    Some(r.target.name.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let no_ip_routing_vrfs: BTreeSet<&str> = model
+            .structure_references
+            .iter()
+            .filter_map(|r| {
+                if r.target.kind == StructureKind::Vrf
+                    && r.context == format!("no ip routing vrf {}", r.target.name)
+                {
+                    Some(r.target.name.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
         for vrf_name in model.vrfs.keys() {
-            if routed_vrfs.contains(vrf_name) {
+            if no_ip_routing_vrfs.contains(vrf_name.as_str()) {
+                tree.add_child(
+                    tree.root,
+                    &format!("no ip routing vrf {vrf_name}"),
+                    false,
+                    false,
+                )?;
+            } else if explicit_ip_routing_vrfs.contains(vrf_name.as_str())
+                || routed_vrfs.contains(vrf_name)
+            {
                 tree.add_child(
                     tree.root,
                     &format!("ip routing vrf {vrf_name}"),

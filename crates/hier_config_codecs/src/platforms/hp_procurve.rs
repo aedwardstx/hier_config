@@ -425,13 +425,24 @@ fn lower_vlan_section(
         .defined_structures
         .insert(StructureId::new(StructureKind::Vlan, vlan_id.to_string()));
     let svi_name = format!("Vlan{vlan_id}");
+    let has_static_ipv6 = tree.arena[section_id].children.iter().any(|cid| {
+        tree.get(cid)
+            .and_then(|c| c.text.trim().strip_prefix("ipv6 address "))
+            .is_some_and(|rest| rest.trim().parse::<Ipv6Prefix>().is_ok())
+    });
     let mut all_consumed = true;
 
     for child_id in tree.arena[section_id].children.iter() {
         let Some(child) = tree.get(child_id) else {
             continue;
         };
-        if lower_vlan_section_line(child.text.trim(), vlan_id, &svi_name, model) {
+        if lower_vlan_section_line(
+            child.text.trim(),
+            vlan_id,
+            &svi_name,
+            has_static_ipv6,
+            model,
+        ) {
             consumed.mark(child_id);
         } else {
             all_consumed = false;
@@ -447,6 +458,7 @@ fn lower_vlan_section_line(
     line: &str,
     vlan_id: u16,
     svi_name: &str,
+    has_static_ipv6: bool,
     model: &mut NeutralConfig,
 ) -> bool {
     if let Some(rest) = line.strip_prefix("name ") {
@@ -454,21 +466,7 @@ fn lower_vlan_section_line(
             v.name = Some(unquote(rest));
         }
         true
-    } else if let Some(rest) = line.strip_prefix("ip address ") {
-        let tokens: Vec<&str> = rest.split_whitespace().collect();
-        if let Some((pfx, _)) = parse_ipv4_prefix_tokens(&tokens) {
-            let svi = model
-                .interfaces
-                .entry(svi_name.to_string())
-                .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
-            if !svi.ipv4_addresses.contains(&pfx) {
-                svi.ipv4_addresses.push(pfx);
-            }
-            true
-        } else {
-            false
-        }
-    } else if line.eq_ignore_ascii_case("no ip address") {
+    } else if lower_vlan_ip_address(line, svi_name, has_static_ipv6, model) {
         true
     } else if let Some(rest) = line.strip_prefix("untagged ") {
         for port in expand_procurve_port_list(rest) {
@@ -489,6 +487,45 @@ fn lower_vlan_section_line(
     } else {
         false
     }
+}
+
+fn lower_vlan_ip_address(
+    line: &str,
+    svi_name: &str,
+    has_static_ipv6: bool,
+    model: &mut NeutralConfig,
+) -> bool {
+    if let Some(rest) = line.strip_prefix("ip address ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let Some((pfx, _)) = parse_ipv4_prefix_tokens(&tokens) {
+            let svi = model
+                .interfaces
+                .entry(svi_name.to_string())
+                .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
+            if !svi.ipv4_addresses.contains(&pfx) {
+                svi.ipv4_addresses.push(pfx);
+            }
+            return true;
+        }
+        return false;
+    }
+    if line.eq_ignore_ascii_case("no ip address") {
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix("ipv6 address ") {
+        if let Ok(pfx) = rest.trim().parse::<Ipv6Prefix>() {
+            let svi = model
+                .interfaces
+                .entry(svi_name.to_string())
+                .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
+            if !svi.ipv6_addresses.contains(&pfx) {
+                svi.ipv6_addresses.push(pfx);
+            }
+            return true;
+        }
+        return false;
+    }
+    line.eq_ignore_ascii_case("ipv6 enable") && has_static_ipv6
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -1646,6 +1683,12 @@ fn emit_vlans(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<()
             for pfx in &svi.ipv4_addresses {
                 let (ip, mask) = format_ipv4_mask(*pfx);
                 tree.add_child(vh, &format!("ip address {ip} {mask}"), false, false)?;
+            }
+            if !svi.ipv6_addresses.is_empty() {
+                tree.add_child(vh, "ipv6 enable", false, false)?;
+                for pfx in &svi.ipv6_addresses {
+                    tree.add_child(vh, &format!("ipv6 address {pfx}"), false, false)?;
+                }
             }
             if let Some(acl) = &svi.ingress_ipv4_acl {
                 tree.add_child(vh, &format!("ip access-group \"{acl}\" in"), false, false)?;
