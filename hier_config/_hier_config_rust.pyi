@@ -1027,6 +1027,20 @@ class NetworkSnapshot:
         `DeviceSource` file in full lowering mode), invalidates cached topology and
         dataplane state, and returns the number of dormant structures promoted.
         """
+    def bind_and_hydrate(
+        self,
+        device_name: str,
+        interface_name: str,
+        acl_name: str,
+        *,
+        direction: str = "in",
+        ip_version: int = 4,
+    ) -> int:
+        r"""
+        Binds `acl_name` to `interface_name` on `device_name` (for what-if `fork()`
+        workflows), automatically hydrating `device_name` first if `acl_name` is
+        currently dormant. Returns the number of dormant structures promoted.
+        """
     def add_layer1_edge(
         self,
         node1: str,

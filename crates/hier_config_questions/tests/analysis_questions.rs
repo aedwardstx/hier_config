@@ -691,7 +691,7 @@ fn build_stateful_firewall_snapshot(include_return_route: bool) -> NetworkSnapsh
         "untrust".to_string(),
         SecurityZone::new("untrust").with_interface("port2"),
     );
-    std::sync::Arc::make_mut(&mut fw.zone_policies).push(
+    fw.zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("allow-https", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
@@ -699,12 +699,12 @@ fn build_stateful_firewall_snapshot(include_return_route: bool) -> NetworkSnapsh
             .with_dst_prefix(IpPrefix::V4(v4(198, 51, 100, 0, 24)))
             .with_ip_protocol(IpProtocol::Tcp)
             .with_dst_port(PortRange::single(443)),
-    );
-    std::sync::Arc::make_mut(&mut fw.zone_policies).push(
+    ));
+    fw.zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("deny-untrust", AclAction::Deny)
             .with_src_zone("untrust")
             .with_dst_zone("trust"),
-    );
+    ));
 
     let mut server = HostEndpoint::new("server", "eth0").with_ipv4(v4(198, 51, 100, 10, 24));
     if include_return_route {

@@ -604,7 +604,7 @@ fn collect_all_defined_structures(model: &NeutralConfig) -> BTreeSet<(String, St
     insert_key_names(&mut set, "virtual_server", &model.virtual_servers);
     insert_key_names(&mut set, "security_zone", &model.security_zones);
     insert_key_names(&mut set, "nac_user_role", &model.nac_user_roles);
-    for rule in model.zone_policies.iter() {
+    for rule in &model.zone_policies {
         set.insert(("firewall_policy".to_string(), rule.name.clone()));
     }
     set

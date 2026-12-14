@@ -87,7 +87,7 @@ pub fn emit_palo_alto_set(model: &NeutralConfig) -> String {
             }
         }
     }
-    for rule in model.zone_policies.iter() {
+    for rule in &model.zone_policies {
         let base = format!("set vsys vsys1 rulebase security rules {}", rule.name);
         if !rule.src_zones.is_empty() {
             let zs: Vec<&str> = rule.src_zones.iter().map(String::as_str).collect();
@@ -413,7 +413,7 @@ fn parse_flat_set_lines(lines: &[String]) -> NeutralConfig {
         for svc in &pending.services {
             apply_panos_service(svc, &mut policy);
         }
-        std::sync::Arc::make_mut(&mut model.zone_policies).push(policy);
+        model.zone_policies.push(std::sync::Arc::new(policy));
     }
 
     // Materialize NAT rules.
@@ -532,7 +532,7 @@ fn parse_scm_terraform_plan_json(root: &serde_json::Value) -> NeutralConfig {
             for svc in &json_str_list(vals.get("service")) {
                 apply_panos_service(svc, &mut rule);
             }
-            std::sync::Arc::make_mut(&mut model.zone_policies).push(rule);
+            model.zone_policies.push(std::sync::Arc::new(rule));
         }
     }
 

@@ -379,26 +379,43 @@ impl PyNetworkSnapshot {
             }
             work.push((name, platform, payload));
         }
-        let (succeeded, failed) =
-            py.detach(move || load_batch_parallel_inner(&work, from_files, opts));
+        let batch_intern_chunk = 128usize;
+        let snap_arc = self.snapshot_clone()?;
+        let mut snap = NetworkSnapshot::clone(&snap_arc);
+        let (updated_snap, inserted_any, failed) = py.detach(move || {
+            let mut failed = BTreeMap::new();
+            let mut inserted_any = false;
+            for chunk in work.chunks(batch_intern_chunk) {
+                let (succeeded, chunk_failed) = load_batch_parallel_inner(chunk, from_files, opts);
+                failed.extend(chunk_failed);
+                if strict && !failed.is_empty() {
+                    break;
+                }
+                if !succeeded.is_empty() {
+                    if from_files {
+                        for (name, cfg) in &succeeded {
+                            if let Some(path) = file_paths.get(name) {
+                                snap.set_device_source(
+                                    name.clone(),
+                                    DeviceSource::new(
+                                        cfg.residual.tree.driver.platform,
+                                        path.clone(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    snap.insert_devices(succeeded);
+                    inserted_any = true;
+                }
+            }
+            (snap, inserted_any, failed)
+        });
         if strict && !failed.is_empty() {
             return Err(PyValueError::new_err(format_batch_load_errors(&failed)));
         }
-        if !succeeded.is_empty() {
-            let mut guard = self.inner.write_py()?;
-            let snap = Arc::make_mut(&mut *guard);
-            if from_files {
-                for (name, cfg) in &succeeded {
-                    if let Some(path) = file_paths.get(name) {
-                        snap.set_device_source(
-                            name.clone(),
-                            DeviceSource::new(cfg.residual.tree.driver.platform, path.clone()),
-                        );
-                    }
-                }
-            }
-            snap.insert_devices(succeeded);
-            drop(guard);
+        if inserted_any {
+            *self.inner.write_py()? = Arc::new(updated_snap);
             self.invalidate_cache()?;
         }
         Ok(failed)
@@ -582,6 +599,79 @@ impl PyNetworkSnapshot {
             self.invalidate_cache()?;
         }
         Ok(count)
+    }
+
+    /// Binds `acl_name` to `interface_name` on `device_name` (for what-if `fork()`
+    /// workflows), automatically hydrating `device_name` first if `acl_name` is
+    /// currently dormant. Returns the number of dormant structures promoted.
+    #[pyo3(signature = (device_name, interface_name, acl_name, *, direction = "in", ip_version = 4))]
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn bind_and_hydrate(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] interface_name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] acl_name: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] direction: &str,
+        #[gen_stub(override_type(type_repr="int", imports=()))] ip_version: u8,
+    ) -> PyResult<usize> {
+        let is_ingress = match direction.to_ascii_lowercase().as_str() {
+            "in" | "ingress" => true,
+            "out" | "egress" => false,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported direction '{other}'; expected 'in' or 'out'"
+                )));
+            }
+        };
+        let acl_kind = match ip_version {
+            4 => StructureKind::Ipv4Acl,
+            6 => StructureKind::Ipv6Acl,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported ip_version {other}; expected 4 or 6"
+                )));
+            }
+        };
+        let snap_arc = self.snapshot_clone()?;
+        let mut snap = NetworkSnapshot::clone(&snap_arc);
+        let dev_name = device_name.to_owned();
+        let if_name = interface_name.to_owned();
+        let acl = acl_name.to_owned();
+        let (updated_snap, promoted) = py
+            .detach(move || {
+                let needs_hydration = snap.device(&dev_name).is_some_and(|device| {
+                    device
+                        .model
+                        .dormant_structures
+                        .iter()
+                        .any(|s| s.kind == acl_kind && s.name == acl)
+                });
+                let promoted = if needs_hydration {
+                    hydrate_single_device_in_snapshot(&mut snap, &dev_name)?
+                } else {
+                    0
+                };
+                let device = snap
+                    .devices_mut()
+                    .get_mut(&dev_name)
+                    .ok_or_else(|| format!("device '{dev_name}' not found in snapshot"))?;
+                let iface = device.model.interfaces.get_mut(&if_name).ok_or_else(|| {
+                    format!("interface '{if_name}' not found on device '{dev_name}'")
+                })?;
+                match (ip_version, is_ingress) {
+                    (4, true) => iface.ingress_ipv4_acl = Some(acl),
+                    (4, false) => iface.egress_ipv4_acl = Some(acl),
+                    (_, true) => iface.ingress_ipv6_acl = Some(acl),
+                    (_, false) => iface.egress_ipv6_acl = Some(acl),
+                }
+                snap.intern_device_policies();
+                Ok::<(NetworkSnapshot, usize), String>((snap, promoted))
+            })
+            .map_err(PyValueError::new_err)?;
+        *self.inner.write_py()? = Arc::new(updated_snap);
+        self.invalidate_cache()?;
+        Ok(promoted)
     }
 
     /// Adds an explicit Layer 1 physical link between `(node1, interface1)` and

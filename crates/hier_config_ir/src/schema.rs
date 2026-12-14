@@ -36,11 +36,6 @@ fn default_vrf_name() -> String {
     DEFAULT_VRF.to_string()
 }
 
-#[allow(clippy::rc_buffer)]
-fn arc_vec_is_empty<T>(v: &Arc<Vec<T>>) -> bool {
-    v.is_empty()
-}
-
 /// Vendor-neutral Virtual Routing and Forwarding (VRF) definition.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeutralVrf {
@@ -737,9 +732,9 @@ pub struct NeutralConfig {
     /// Named security zones keyed by canonical zone name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub security_zones: BTreeMap<String, SecurityZone>,
-    /// Ordered zone-to-zone firewall policy rules (content-addressable via [`Arc`]).
-    #[serde(default, skip_serializing_if = "arc_vec_is_empty")]
-    pub zone_policies: Arc<Vec<ZonePolicyRule>>,
+    /// Ordered zone-to-zone firewall policy rules (per-rule content-addressable via [`Arc`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zone_policies: Vec<Arc<ZonePolicyRule>>,
     /// Device-level stateful firewall session tracking configuration.
     #[serde(default, skip_serializing_if = "FirewallSessionConfig::is_default")]
     pub firewall_sessions: FirewallSessionConfig,
@@ -903,9 +898,9 @@ impl NeutralConfig {
         for pool in self.lb_pools.values_mut() {
             pool.members.shrink_to_fit();
         }
-        if let Some(policies) = Arc::get_mut(&mut self.zone_policies) {
-            policies.shrink_to_fit();
-            for rule in policies {
+        self.zone_policies.shrink_to_fit();
+        for rule_arc in &mut self.zone_policies {
+            if let Some(rule) = Arc::get_mut(rule_arc) {
                 rule.src_prefixes.shrink_to_fit();
                 rule.dst_prefixes.shrink_to_fit();
                 rule.ip_protocols.shrink_to_fit();
@@ -1043,7 +1038,7 @@ impl NeutralConfig {
             !(rule.enabled && active.contains(&id))
         });
         if any_pruned_policy {
-            Arc::make_mut(&mut self.zone_policies).retain(|rule| {
+            self.zone_policies.retain(|rule| {
                 let id = StructureId::new(StructureKind::FirewallPolicy, &rule.name);
                 if rule.enabled && active.contains(&id) {
                     true

@@ -964,10 +964,9 @@ fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
             .iter()
             .map(|r| r.name.clone())
             .collect();
-        let target_policies = Arc::make_mut(&mut target.zone_policies);
-        for rule in promoted.zone_policies.iter() {
+        for rule in promoted.zone_policies {
             if !existing.contains(&rule.name) {
-                target_policies.push(rule.clone());
+                target.zone_policies.push(rule);
             }
         }
     }

@@ -299,40 +299,37 @@ fn hash_service_object_group(group: &ServiceObjectGroup) -> u128 {
     h.finish()
 }
 
-fn hash_zone_policy_rules(rules: &[ZonePolicyRule]) -> u128 {
+fn hash_zone_policy_rule(rule: &ZonePolicyRule) -> u128 {
     let mut h = Fnv1a128::new();
-    h.write_usize(rules.len());
-    for rule in rules {
-        h.write_str(&rule.name);
-        h.write_str_set(&rule.src_zones);
-        h.write_str_set(&rule.dst_zones);
-        h.write_usize(rule.src_prefixes.len());
-        for &p in &rule.src_prefixes {
-            h.write_ip_prefix(p);
-        }
-        h.write_usize(rule.dst_prefixes.len());
-        for &p in &rule.dst_prefixes {
-            h.write_ip_prefix(p);
-        }
-        h.write_usize(rule.ip_protocols.len());
-        for &proto in &rule.ip_protocols {
-            h.write_ip_protocol(proto);
-        }
-        h.write_usize(rule.dst_ports.len());
-        for &port in &rule.dst_ports {
-            h.write_port_range(port);
-        }
-        h.write_str_set(&rule.applications);
-        h.write_str_set(&rule.src_object_groups);
-        h.write_str_set(&rule.dst_object_groups);
-        h.write_u8(match rule.action {
-            AclAction::Permit => 1,
-            AclAction::Deny => 0,
-        });
-        h.write_bool(rule.enabled);
-        h.write_bool(rule.stateful);
-        h.write_bool(rule.log);
+    h.write_str(&rule.name);
+    h.write_str_set(&rule.src_zones);
+    h.write_str_set(&rule.dst_zones);
+    h.write_usize(rule.src_prefixes.len());
+    for &p in &rule.src_prefixes {
+        h.write_ip_prefix(p);
     }
+    h.write_usize(rule.dst_prefixes.len());
+    for &p in &rule.dst_prefixes {
+        h.write_ip_prefix(p);
+    }
+    h.write_usize(rule.ip_protocols.len());
+    for &proto in &rule.ip_protocols {
+        h.write_ip_protocol(proto);
+    }
+    h.write_usize(rule.dst_ports.len());
+    for &port in &rule.dst_ports {
+        h.write_port_range(port);
+    }
+    h.write_str_set(&rule.applications);
+    h.write_str_set(&rule.src_object_groups);
+    h.write_str_set(&rule.dst_object_groups);
+    h.write_u8(match rule.action {
+        AclAction::Permit => 1,
+        AclAction::Deny => 0,
+    });
+    h.write_bool(rule.enabled);
+    h.write_bool(rule.stateful);
+    h.write_bool(rule.log);
     h.finish()
 }
 
@@ -382,10 +379,6 @@ fn zone_policy_rule_bytes(rule: &ZonePolicyRule) -> usize {
         + string_set_bytes(&rule.dst_object_groups)
 }
 
-fn zone_policy_rules_bytes(rules: &[ZonePolicyRule]) -> usize {
-    rules.iter().map(zone_policy_rule_bytes).sum()
-}
-
 /// Memory and deduplication statistics for interned firewall/policy objects
 /// and dormant structures across a [`crate::NetworkSnapshot`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,8 +410,7 @@ pub struct FleetPolicyStats {
 pub struct FleetPolicyStore {
     object_groups: BTreeMap<u128, Vec<Arc<NetworkObjectGroup>>>,
     service_groups: BTreeMap<u128, Vec<Arc<ServiceObjectGroup>>>,
-    #[allow(clippy::rc_buffer)]
-    zone_policy_sets: BTreeMap<u128, Vec<Arc<Vec<ZonePolicyRule>>>>,
+    zone_policy_rules: BTreeMap<u128, Vec<Arc<ZonePolicyRule>>>,
     /// Per-device `(object_group_count, service_group_count, dormant_count)` counters.
     device_counts: BTreeMap<String, (usize, usize, usize)>,
     unique_object_groups: usize,
@@ -441,7 +433,7 @@ impl FleetPolicyStore {
         Self {
             object_groups: BTreeMap::new(),
             service_groups: BTreeMap::new(),
-            zone_policy_sets: BTreeMap::new(),
+            zone_policy_rules: BTreeMap::new(),
             device_counts: BTreeMap::new(),
             unique_object_groups: 0,
             unique_service_groups: 0,
@@ -455,14 +447,14 @@ impl FleetPolicyStore {
         self.device_counts.is_empty()
             && self.object_groups.is_empty()
             && self.service_groups.is_empty()
-            && self.zone_policy_sets.is_empty()
+            && self.zone_policy_rules.is_empty()
     }
 
     /// Clears all interned entries and device counters.
     pub fn clear(&mut self) {
         self.object_groups.clear();
         self.service_groups.clear();
-        self.zone_policy_sets.clear();
+        self.zone_policy_rules.clear();
         self.device_counts.clear();
         self.unique_object_groups = 0;
         self.unique_service_groups = 0;
@@ -506,25 +498,25 @@ impl FleetPolicyStore {
         }
     }
 
-    /// Interns an `Arc<Vec<ZonePolicyRule>>` and returns the canonical shared [`Arc`].
-    pub fn intern_zone_policies_arc(
+    /// Interns an individual `Arc<ZonePolicyRule>` and returns the canonical shared [`Arc`].
+    pub fn intern_zone_policy_rule_arc(
         &mut self,
-        rules: &Arc<Vec<ZonePolicyRule>>,
-    ) -> Arc<Vec<ZonePolicyRule>> {
-        let hash = hash_zone_policy_rules(rules);
-        let bucket = self.zone_policy_sets.entry(hash).or_default();
-        if let Some(existing) = bucket.iter().find(|candidate| ***candidate == **rules) {
+        rule: &Arc<ZonePolicyRule>,
+    ) -> Arc<ZonePolicyRule> {
+        let hash = hash_zone_policy_rule(rule);
+        let bucket = self.zone_policy_rules.entry(hash).or_default();
+        if let Some(existing) = bucket.iter().find(|candidate| ***candidate == **rule) {
             Arc::clone(existing)
         } else {
-            let fresh = Arc::clone(rules);
+            let fresh = Arc::clone(rule);
             self.unique_zone_policy_sets += 1;
-            self.interned_policy_bytes += zone_policy_rules_bytes(rules);
+            self.interned_policy_bytes += zone_policy_rule_bytes(rule);
             bucket.push(Arc::clone(&fresh));
             fresh
         }
     }
 
-    /// Replaces all object groups, service groups, and zone policies inside `device.model`
+    /// Replaces all object groups, service groups, and zone policy rules inside `device.model`
     /// with canonical shared [`Arc`] handles from this store, freeing duplicate allocations
     /// immediately.
     pub fn intern_device_in_place(&mut self, device_name: &str, device: &mut NeutralDeviceConfig) {
@@ -534,8 +526,8 @@ impl FleetPolicyStore {
         for group in device.model.service_object_groups.values_mut() {
             *group = self.intern_service_group_arc(group);
         }
-        if !device.model.zone_policies.is_empty() {
-            device.model.zone_policies = self.intern_zone_policies_arc(&device.model.zone_policies);
+        for rule in &mut device.model.zone_policies {
+            *rule = self.intern_zone_policy_rule_arc(rule);
         }
         self.device_counts.insert(
             device_name.to_owned(),
@@ -608,7 +600,7 @@ mod tests {
             model
                 .service_object_groups
                 .insert("WEB_PORTS".to_owned(), Arc::new(svc_group.clone()));
-            Arc::make_mut(&mut model.zone_policies).push(rule.clone());
+            model.zone_policies.push(Arc::new(rule.clone()));
             model.dormant_structures.insert(StructureId::new(
                 StructureKind::NetworkObjectGroup,
                 format!("ORPHAN_{idx}"),
@@ -636,9 +628,68 @@ mod tests {
         let s9 = &devices["fw-9"].model.service_object_groups["WEB_PORTS"];
         assert!(Arc::ptr_eq(s0, s9));
 
-        let z0 = &devices["fw-0"].model.zone_policies;
-        let z9 = &devices["fw-9"].model.zone_policies;
+        let z0 = &devices["fw-0"].model.zone_policies[0];
+        let z9 = &devices["fw-9"].model.zone_policies[0];
         assert!(Arc::ptr_eq(z0, z9));
+    }
+
+    #[test]
+    fn fleet_policy_store_deduplicates_1000_templated_firewalls_with_per_store_deltas() {
+        let shared_groups: Vec<NetworkObjectGroup> = (0..50)
+            .map(|i| {
+                let mut g = NetworkObjectGroup::new(format!("SHARED_GRP_{i}"));
+                g.prefixes.push(
+                    Ipv4Prefix::new(Ipv4Addr::new(10, (i / 256) as u8, (i % 256) as u8, 0), 24)
+                        .expect("valid prefix"),
+                );
+                g
+            })
+            .collect();
+        let shared_rules: Vec<ZonePolicyRule> = (0..20)
+            .map(|i| ZonePolicyRule::new(format!("GLOBAL_RULE_{i}"), AclAction::Permit))
+            .collect();
+
+        let mut devices = BTreeMap::new();
+        for idx in 0..1000 {
+            let mut model = NeutralConfig::default();
+            for g in &shared_groups {
+                model
+                    .network_object_groups
+                    .insert(g.name.clone(), Arc::new(g.clone()));
+            }
+            for r in &shared_rules {
+                model.zone_policies.push(Arc::new(r.clone()));
+            }
+            // Add one store-specific rule so every device's full rule list is distinct.
+            model.zone_policies.push(Arc::new(ZonePolicyRule::new(
+                format!("LOCAL_RULE_{idx}"),
+                AclAction::Permit,
+            )));
+            devices.insert(format!("fw-{idx}"), NeutralDeviceConfig::from_model(model));
+        }
+
+        let mut store = FleetPolicyStore::new();
+        store.intern_devices_in_place(&mut devices);
+
+        let stats = store.memory_stats();
+        assert_eq!(stats.unique_object_groups, 50);
+        assert_eq!(stats.total_object_group_bindings, 50_000);
+        // 20 shared global rules + 1000 distinct local rules (not 21,000!).
+        assert_eq!(stats.unique_zone_policy_sets, 1020);
+        assert!(Arc::ptr_eq(
+            &devices["fw-0"].model.zone_policies[0],
+            &devices["fw-999"].model.zone_policies[0]
+        ));
+        // 1000 devices + 1 reference held by FleetPolicyStore.
+        assert_eq!(
+            Arc::strong_count(&devices["fw-0"].model.zone_policies[0]),
+            1001
+        );
+
+        // Mutating one device via Arc::make_mut leaves the other 999 untouched.
+        Arc::make_mut(&mut devices.get_mut("fw-0").unwrap().model.zone_policies[0]).enabled = false;
+        assert!(!devices["fw-0"].model.zone_policies[0].enabled);
+        assert!(devices["fw-999"].model.zone_policies[0].enabled);
     }
 
     #[test]

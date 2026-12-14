@@ -414,3 +414,60 @@ def test_fleet_policy_interning_deduplicates_object_groups_in_place() -> None:
     assert stats["total_object_group_bindings"] >= 2
     assert stats["unique_object_groups"] == 1
     assert stats["unique_zone_policy_sets"] == 1
+
+
+def test_fork_bind_and_hydrate_promotes_dormant_acl_without_mutating_parent(
+    tmp_path: Path,
+) -> None:
+    """Binding a dormant ACL on a forked snapshot auto-hydrates and isolates parent."""
+    ios_cfg = (
+        "hostname fw1\n"
+        "interface GigabitEthernet0/0\n"
+        " ip address 192.0.2.1 255.255.255.0\n"
+        " no shutdown\n"
+        "interface GigabitEthernet0/1\n"
+        " ip address 198.51.100.1 255.255.255.0\n"
+        " no shutdown\n"
+        "ip access-list extended BLOCK_HTTP\n"
+        " deny tcp any any eq 80\n"
+        " permit ip any any\n"
+    )
+    cfg_file = tmp_path / "fw1.cfg"
+    cfg_file.write_text(ios_cfg, encoding="utf-8")
+
+    parent = NetworkSnapshot()
+    parent.load_files_parallel(
+        [("fw1", Platform.CISCO_IOS, str(cfg_file))],
+        retain_residual=False,
+        active_only=True,
+    )
+    parent.add_host(
+        "client",
+        ipv4_addresses=["192.0.2.10/24"],
+        gateway_ipv4="192.0.2.1",
+    )
+    parent.add_host(
+        "server",
+        ipv4_addresses=["198.51.100.10/24"],
+        gateway_ipv4="198.51.100.1",
+    )
+    parent.add_layer1_edge("client", "eth0", "fw1", "GigabitEthernet0/0")
+    parent.add_layer1_edge("server", "eth0", "fw1", "GigabitEthernet0/1")
+    assert parent.memory_stats()["dormant_structures_count"] >= 1
+
+    http_flow = Flow(
+        "192.0.2.10", "198.51.100.10", ip_protocol=6, src_port=50000, dst_port=80
+    )
+    assert parent.traceroute("client", http_flow)[0].disposition == "accepted"
+
+    branch = parent.fork()
+    promoted = branch.bind_and_hydrate(
+        "fw1", "GigabitEthernet0/0", "BLOCK_HTTP", direction="in", ip_version=4
+    )
+    assert promoted >= 1
+    assert branch.memory_stats()["dormant_structures_count"] == 0
+    assert branch.traceroute("client", http_flow)[0].disposition == "denied_in"
+
+    # Parent snapshot remains isolated and unmodified.
+    assert parent.memory_stats()["dormant_structures_count"] >= 1
+    assert parent.traceroute("client", http_flow)[0].disposition == "accepted"

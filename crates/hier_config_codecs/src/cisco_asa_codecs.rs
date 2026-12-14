@@ -175,7 +175,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
             let mut rule = ZonePolicyRule::new(format!("asa-seclevel-{src_z}-to-{dst_z}"), action);
             rule.src_zones.insert(src_z.clone());
             rule.dst_zones.insert(dst_z.clone());
-            std::sync::Arc::make_mut(&mut model.zone_policies).push(rule);
+            model.zone_policies.push(std::sync::Arc::new(rule));
         }
     }
 

@@ -942,8 +942,8 @@ fn build_overallocated_neutral_config() -> NeutralConfig {
     let mut zp = Vec::with_capacity(64);
     let mut zrule = ZonePolicyRule::new("r1", AclAction::Permit);
     zrule.src_prefixes = Vec::with_capacity(32);
-    zp.push(zrule);
-    cfg.zone_policies = std::sync::Arc::new(zp);
+    zp.push(std::sync::Arc::new(zrule));
+    cfg.zone_policies = zp;
 
     cfg
 }
@@ -1349,19 +1349,19 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
     // Enabled vs disabled ZonePolicyRule.
     cfg.security_zones
         .insert("trust".to_string(), SecurityZone::new("trust"));
-    std::sync::Arc::make_mut(&mut cfg.zone_policies).push(
+    cfg.zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("FW_ENABLED", AclAction::Permit)
             .with_src_zone("trust")
             .with_src_object_group("FW_ACTIVE_NET")
             .with_application("FW_ACTIVE_SVC")
             .with_enabled(true),
-    );
-    std::sync::Arc::make_mut(&mut cfg.zone_policies).push(
+    ));
+    cfg.zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("FW_DISABLED", AclAction::Permit)
             .with_src_zone("trust")
             .with_src_object_group("FW_DISABLED_NET")
             .with_enabled(false),
-    );
+    ));
 
     cfg.defined_structures
         .insert(StructureId::new(StructureKind::Ipv4Acl, "ACTIVE_ACL"));

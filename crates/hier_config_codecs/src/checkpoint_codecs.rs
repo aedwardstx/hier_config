@@ -181,7 +181,7 @@ fn parse_checkpoint_management_json(root: &serde_json::Value) -> NeutralConfig {
                     }
                 }
             }
-            std::sync::Arc::make_mut(&mut model.zone_policies).push(zp);
+            model.zone_policies.push(std::sync::Arc::new(zp));
         }
     }
 

@@ -265,7 +265,7 @@ mod tests {
             "untrust".to_string(),
             SecurityZone::new("untrust").with_interface("port2"),
         );
-        std::sync::Arc::make_mut(&mut fw.zone_policies).push(
+        fw.zone_policies.push(std::sync::Arc::new(
             ZonePolicyRule::new("allow-https", AclAction::Permit)
                 .with_src_zone("trust")
                 .with_dst_zone("untrust")
@@ -275,12 +275,12 @@ mod tests {
                 .with_dst_port(PortRange::single(443))
                 .with_application("HTTPS")
                 .with_log(true),
-        );
-        std::sync::Arc::make_mut(&mut fw.zone_policies).push(
+        ));
+        fw.zone_policies.push(std::sync::Arc::new(
             ZonePolicyRule::new("deny-all", AclAction::Deny)
                 .with_src_zone("untrust")
                 .with_dst_zone("trust"),
-        );
+        ));
 
         NetworkSnapshot::new()
             .with_device("fw1", NeutralDeviceConfig::from_model(fw))

@@ -234,7 +234,7 @@ pub fn evaluate_zone_transition(
     }
 
     // 2. Evaluate explicit zone policy rules top-down.
-    for rule in config.zone_policies.iter() {
+    for rule in &config.zone_policies {
         if rule.matches_zones(&src_zone.name, &dst_zone.name) && zone_rule_matches_flow(rule, flow)
         {
             if rule.action == AclAction::Permit
@@ -376,7 +376,7 @@ pub fn compile_zone_policy_to_bdds(
     let mut permit_bdd = BddId::FALSE;
     let mut deny_bdd = BddId::FALSE;
 
-    for rule in config.zone_policies.iter() {
+    for rule in &config.zone_policies {
         if !rule.matches_zones(src_zone, dst_zone) {
             continue;
         }

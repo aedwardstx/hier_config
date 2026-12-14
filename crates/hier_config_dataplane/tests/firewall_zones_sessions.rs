@@ -87,7 +87,7 @@ fn base_two_zone_fw_model() -> NeutralConfig {
     );
 
     // One-way stateful policy: trust -> untrust HTTPS only. No reverse policy!
-    std::sync::Arc::make_mut(&mut fw.zone_policies).push(
+    fw.zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("allow-https-out", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
@@ -97,7 +97,7 @@ fn base_two_zone_fw_model() -> NeutralConfig {
             .with_dst_port(PortRange::single(443))
             .with_stateful(true)
             .with_log(true),
-    );
+    ));
     fw
 }
 
@@ -176,7 +176,7 @@ fn stateful_zone_permit_allows_return_flow_and_blocks_unsolicited_reverse() {
 fn stateless_rule_and_disabled_session_config_block_return_flows() {
     // Case A: rule has stateful = false -> forward succeeds, return denied.
     let mut fw_stateless = base_two_zone_fw_model();
-    std::sync::Arc::make_mut(&mut fw_stateless.zone_policies)[0].stateful = false;
+    std::sync::Arc::make_mut(&mut fw_stateless.zone_policies[0]).stateful = false;
     let snap_a = build_firewall_snapshot(fw_stateless);
     let dp_a = Dataplane::from_snapshot(&snap_a);
     let flow = tcp_flow(
@@ -539,7 +539,7 @@ end
     assert!(fgt_ir.model.zone_policies[1].log);
 
     // Add a programmatic rule with explicit protocols and port ranges to exercise FortiOS service emission.
-    std::sync::Arc::make_mut(&mut fgt_ir.model.zone_policies).push(
+    fgt_ir.model.zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("proto-ports", AclAction::Permit)
             .with_src_zone("dmz")
             .with_dst_zone("port1")
@@ -556,7 +556,7 @@ end
             .with_dst_port(PortRange::single(80))
             .with_dst_port(PortRange::single(53))
             .with_dst_port(PortRange::new(8000, 8080).expect("range")),
-    );
+    ));
     let fgt_rendered = render_tree(
         &NeutralDeviceConfig::from_model(fgt_ir.model),
         Platform::FortinetFortios,
@@ -638,21 +638,23 @@ fn dataplane_firewall_icmp_sessions_and_symbolic_app_rules() {
 
     let mut fw = base_two_zone_fw_model();
     // Add an ICMP stateful rule and an explicit deny rule for HTTP, plus an IPv6 rule.
-    std::sync::Arc::make_mut(&mut fw.zone_policies).insert(
+    fw.zone_policies.insert(
         0,
-        ZonePolicyRule::new("deny-http", AclAction::Deny)
-            .with_src_zone("trust")
-            .with_dst_zone("untrust")
-            .with_application("HTTP"),
+        std::sync::Arc::new(
+            ZonePolicyRule::new("deny-http", AclAction::Deny)
+                .with_src_zone("trust")
+                .with_dst_zone("untrust")
+                .with_application("HTTP"),
+        ),
     );
-    std::sync::Arc::make_mut(&mut fw.zone_policies).push(
+    fw.zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("allow-icmp", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
             .with_application("PING")
             .with_stateful(true),
-    );
-    std::sync::Arc::make_mut(&mut fw.zone_policies).push(
+    ));
+    fw.zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("allow-v6-ospf", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
@@ -669,7 +671,7 @@ fn dataplane_firewall_icmp_sessions_and_symbolic_app_rules() {
             .with_ip_protocol(IpProtocol::Igmp)
             .with_ip_protocol(IpProtocol::Icmpv6)
             .with_ip_protocol(IpProtocol::Number(132)),
-    );
+    ));
 
     // Compile zone policies to BDDs and verify permit/deny partitions are non-empty.
     let mut arena = BddArena::new();
