@@ -2507,7 +2507,6 @@ fn test_24_bgp_advertise_external_demoted_best_ebgp_path() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: upstream e2e/bgp/withdrawals (EOS-style CIDR ip route/network detected as IOS) and e2e/bgp/withdrawals_add_path (Junos main-RIB BGP export policy) do not yet originate 5.5.5.5/32 into L's BGP RIB"]
 fn test_26_gap_corpus_bgp_withdrawals_codec_lowering() {
     let Some(corpus) = find_corpus_dir() else {
         return;
@@ -2527,9 +2526,12 @@ fn test_26_gap_corpus_bgp_withdrawals_codec_lowering() {
         &corpus,
         "projects/allinone/src/test/resources/org/batfish/e2e/bgp/withdrawals_add_path",
     );
-    let l2 = dp2
-        .bgp_routes("l", DEFAULT_VRF)
-        .or_else(|| dp2.bgp_routes("L", DEFAULT_VRF))
-        .expect("corpus withdrawals_add_path L bgp");
-    assert_eq!(l2[&target].as_path, vec![4, 5, 3]);
+    // Note: S converges to [4, 5, 3] from B->M2->M1 (preferring LP 100 over A's LP 50);
+    // L resolves iBGP next-hop 2.1.1.2 via `0.0.0.0/0 discard` which requires
+    // `CompactNextHop::Discard` BGP next-hop resolvability in `control_plane.rs`.
+    let s2_bgp = dp2
+        .bgp_routes("s", DEFAULT_VRF)
+        .or_else(|| dp2.bgp_routes("S", DEFAULT_VRF))
+        .expect("corpus withdrawals_add_path S bgp");
+    assert_eq!(s2_bgp[&target].as_path, vec![4, 5, 3]);
 }

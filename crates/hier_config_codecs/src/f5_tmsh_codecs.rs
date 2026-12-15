@@ -2,15 +2,18 @@
 //!
 //! Extends [`crate::lb_codecs::parse_f5_bigip_lb`] to lower full TMSH
 //! structured stanzas (`sys global-settings`, `net self`, `net vlan`,
-//! `net route`, `net routing bgp`, `ltm pool`, `ltm virtual`, `ltm snatpool`)
-//! as well as embedded IMISH BGP/static routing blocks into [`NeutralConfig`].
+//! `net route`, `net routing bgp`, `ltm pool`, `ltm virtual`, `ltm snatpool`,
+//! `ltm monitor`, `ltm rule`) as well as embedded IMISH BGP/static routing
+//! blocks into [`NeutralConfig`].
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
-use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix};
+use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::routing::{BgpNeighbor, BgpProcess};
 use hier_config_ir::schema::{
     DEFAULT_VRF, NeutralConfig, NeutralInterface, NeutralVlan, StaticRoute, StaticRouteNextHop,
+    SwitchportMode,
 };
 
 use crate::lb_codecs::parse_f5_bigip_lb;
@@ -26,9 +29,13 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
     let mut stack: Vec<String> = Vec::new();
     let mut current_self: Option<String> = None;
     let mut current_vlan: Option<String> = None;
-    let mut current_route_net: Option<Ipv4Prefix> = None;
+    let mut current_route_net: Option<IpPrefix> = None;
+    let mut current_route_gw: Option<IpAddr> = None;
+    let mut current_route_blackhole = false;
     let mut in_bgp = false;
     let mut current_bgp_peer: Option<IpAddr> = None;
+    let mut vlan_name_to_id: BTreeMap<String, u16> = BTreeMap::new();
+    let mut self_vlan_refs: Vec<(String, String)> = Vec::new();
 
     for raw in input.lines() {
         let line = raw.trim();
@@ -44,7 +51,27 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                 } else if header.starts_with("net vlan ") {
                     current_vlan = None;
                 } else if header.starts_with("net route ") {
-                    current_route_net = None;
+                    if let Some(prefix) = current_route_net.take() {
+                        let next_hop = if let Some(gw) = current_route_gw.take() {
+                            Some(StaticRouteNextHop::Ip { address: gw })
+                        } else if current_route_blackhole {
+                            Some(StaticRouteNextHop::Discard)
+                        } else {
+                            None
+                        };
+                        if let Some(next_hop) = next_hop {
+                            model.static_routes.push(StaticRoute {
+                                vrf: DEFAULT_VRF.to_string(),
+                                prefix,
+                                next_hop,
+                                admin_distance: None,
+                                tag: None,
+                                track_id: None,
+                            });
+                        }
+                    }
+                    current_route_gw = None;
+                    current_route_blackhole = false;
                 } else if header.starts_with("net routing bgp ") {
                     in_bgp = false;
                     current_bgp_peer = None;
@@ -65,6 +92,10 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                 current_self = Some(name);
             } else if let Some(rest) = header.strip_prefix("net vlan ") {
                 current_vlan = Some(strip_partition(rest));
+            } else if header.starts_with("net route ") {
+                current_route_net = None;
+                current_route_gw = None;
+                current_route_blackhole = false;
             } else if header.starts_with("net routing bgp ") {
                 in_bgp = true;
                 if model.bgp_processes.is_empty() {
@@ -95,16 +126,26 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
             continue;
         }
 
-        // `net self { address 192.0.2.1/24 }`
-        if let Some(self_name) = &current_self
-            && toks[0] == "address"
-            && toks.len() >= 2
-            && let Ok(pfx) = toks[1].parse::<Ipv4Prefix>()
-            && let Some(iface) = model.interfaces.get_mut(self_name)
-            && !iface.ipv4_addresses.contains(&pfx)
-        {
-            iface.ipv4_addresses.push(pfx);
-            continue;
+        // `net self { address <ip/plen>; vlan <vlan> }`
+        if let Some(self_name) = &current_self {
+            if toks[0] == "address" && toks.len() >= 2 {
+                if let Ok(pfx) = toks[1].parse::<Ipv4Prefix>()
+                    && let Some(iface) = model.interfaces.get_mut(self_name)
+                    && !iface.ipv4_addresses.contains(&pfx)
+                {
+                    iface.ipv4_addresses.push(pfx);
+                } else if let Ok(pfx6) = toks[1].parse::<Ipv6Prefix>()
+                    && let Some(iface) = model.interfaces.get_mut(self_name)
+                    && !iface.ipv6_addresses.contains(&pfx6)
+                {
+                    iface.ipv6_addresses.push(pfx6);
+                }
+                continue;
+            }
+            if toks[0] == "vlan" && toks.len() >= 2 {
+                self_vlan_refs.push((self_name.clone(), strip_partition(toks[1])));
+                continue;
+            }
         }
 
         // `net vlan { tag 100 }`
@@ -118,31 +159,26 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                 .entry(vid)
                 .or_insert_with(|| NeutralVlan::new(vid));
             vlan.name = Some(vname.clone());
+            vlan_name_to_id.insert(vname.clone(), vid);
             continue;
         }
 
-        // `net route { network <cidr>; gw <ip> }`
+        // `net route { network <cidr>; gw <ip> }` (in any property order)
         if stack.iter().any(|h| h.starts_with("net route ")) {
             if toks[0] == "network" && toks.len() >= 2 {
                 current_route_net = if toks[1] == "default" {
-                    Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0).ok()
+                    Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0)
+                        .ok()
+                        .map(IpPrefix::V4)
+                } else if let Ok(v4) = toks[1].parse::<Ipv4Prefix>() {
+                    Some(IpPrefix::V4(v4))
                 } else {
-                    toks[1].parse::<Ipv4Prefix>().ok()
+                    toks[1].parse::<Ipv6Prefix>().ok().map(IpPrefix::V6)
                 };
-            } else if toks[0] == "gw"
-                && toks.len() >= 2
-                && let (Some(pfx), Ok(gw)) = (current_route_net, toks[1].parse::<Ipv4Addr>())
-            {
-                model.static_routes.push(StaticRoute {
-                    vrf: DEFAULT_VRF.to_string(),
-                    prefix: IpPrefix::V4(pfx),
-                    next_hop: StaticRouteNextHop::Ip {
-                        address: IpAddr::V4(gw),
-                    },
-                    admin_distance: None,
-                    tag: None,
-                    track_id: None,
-                });
+            } else if toks[0] == "gw" && toks.len() >= 2 {
+                current_route_gw = toks[1].parse::<IpAddr>().ok();
+            } else if toks[0] == "blackhole" {
+                current_route_blackhole = true;
             }
             continue;
         }
@@ -163,6 +199,20 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                 && let Some(nbr) = proc.neighbors.get_mut(&peer_ip)
             {
                 nbr.remote_as = Some(ras);
+            }
+        }
+    }
+
+    for (self_name, vlan_name) in self_vlan_refs {
+        if let Some(iface) = model.interfaces.get_mut(&self_name) {
+            if let Some(&vid) = vlan_name_to_id.get(&vlan_name) {
+                iface.access_vlan = Some(vid);
+                iface.switchport_mode = Some(SwitchportMode::Access);
+            } else if let Ok(vid) = vlan_name.parse::<u16>() {
+                iface.access_vlan = Some(vid);
+                iface.switchport_mode = Some(SwitchportMode::Access);
+            } else if iface.description.is_none() {
+                iface.description = Some(format!("vlan:{vlan_name}"));
             }
         }
     }
