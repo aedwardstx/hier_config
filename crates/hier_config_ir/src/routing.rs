@@ -457,6 +457,14 @@ pub struct BgpNeighbor {
     /// Optional peer-group name for inheritance and lossless round-trip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_group: Option<String>,
+    /// Optional VRF used to establish the BGP TCP session (Junos `forwarding-context`),
+    /// when different from the owning [`BgpProcess::vrf`] where routes are exchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_vrf: Option<String>,
+    /// Whether to advertise the best eBGP candidate path to this iBGP peer even when
+    /// an iBGP path is selected as overall best (Junos `advertise-external`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub advertise_external: bool,
 }
 
 impl BgpNeighbor {
@@ -492,6 +500,8 @@ impl BgpNeighbor {
             activated: None,
             enabled: true,
             peer_group: None,
+            session_vrf: None,
+            advertise_external: false,
         }
     }
 

@@ -409,7 +409,6 @@ fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
 /// but `node2` owns that IP on a loopback, ARP fails on `node1` with `NeighborUnreachable`
 /// (rather than `DeliveredToSubnet`) because the IP is owned internally elsewhere in the snapshot.
 #[test]
-#[ignore = "KNOWN GAP: hier_config_dataplane classifies an unlinked connected-subnet host IP as DeliveredToSubnet even when another disconnected device owns that IP on a loopback; Batfish distinguishes internal-owned ARP failure as NeighborUnreachable."]
 fn bdd_reachability_arp_failure_dst_in_subnet_owned_elsewhere_is_neighbor_unreachable() {
     let mut n1 = NeutralConfig::new();
     n1.hostname = Some("node1".to_string());

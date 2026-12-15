@@ -159,8 +159,17 @@ fn evaluate_bgp_neighbor(
     ip_owners: &BTreeMap<(String, IpAddr), String>,
     direct_l3: &BTreeSet<(String, IpAddr, IpAddr)>,
 ) -> AnswerRow {
-    let local_ip = resolve_local_bgp_ip_packed(device_model, &bgp.vrf, nbr, local_rib, route_arena);
-    let remote_node = ip_owners.get(&(bgp.vrf.clone(), nbr.peer_ip)).cloned();
+    let session_vrf = nbr.session_vrf.as_deref().unwrap_or(&bgp.vrf);
+    let session_rib = if session_vrf == bgp.vrf {
+        local_rib
+    } else {
+        dataplane.packed_vrf_rib(device_name, session_vrf)
+    };
+    let local_ip =
+        resolve_local_bgp_ip_packed(device_model, session_vrf, nbr, session_rib, route_arena);
+    let remote_node = ip_owners
+        .get(&(session_vrf.to_string(), nbr.peer_ip))
+        .cloned();
 
     let Some(remote_as) = nbr.remote_as else {
         return make_bgp_row(
@@ -296,15 +305,16 @@ fn evaluate_bgp_neighbor(
         );
     };
 
+    let peer_session_vrf = peer_nbr.session_vrf.as_deref().unwrap_or(&peer_bgp.vrf);
     let (status, reason) = check_reciprocal_bgp_compatibility(
-        &bgp.vrf,
+        session_vrf,
         bgp.local_as,
         src_ip,
         nbr,
         peer_nbr,
         is_ebgp,
-        local_rib,
-        dataplane.packed_vrf_rib(&peer_node_name, &bgp.vrf),
+        session_rib,
+        dataplane.packed_vrf_rib(&peer_node_name, peer_session_vrf),
         route_arena,
         direct_l3,
     );

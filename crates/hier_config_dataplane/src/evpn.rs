@@ -154,7 +154,7 @@ struct OriginatedEvpnPools {
     by_vni_type3: FxHashMap<u32, Vec<u32>>,
     pool_type5: Vec<EvpnType5Route>,
     seen_type5: FxHashMap<EvpnType5Route, u32>,
-    by_vni_type5: FxHashMap<u32, Vec<u32>>,
+    by_rt_type5: FxHashMap<String, Vec<u32>>,
 }
 
 fn intern_route<T: Eq + Hash + Clone>(
@@ -171,6 +171,23 @@ fn intern_route<T: Eq + Hash + Clone>(
     seen.insert(route.clone(), id);
     pool.push(route);
     by_vni.entry(vni).or_default().push(id);
+}
+
+fn intern_type5_route(
+    route: EvpnType5Route,
+    pool: &mut Vec<EvpnType5Route>,
+    seen: &mut FxHashMap<EvpnType5Route, u32>,
+    by_rt: &mut FxHashMap<String, Vec<u32>>,
+) {
+    if seen.contains_key(&route) {
+        return;
+    }
+    let id = u32::try_from(pool.len()).expect("EVPN route pool exceeds u32::MAX");
+    for rt in &route.route_targets {
+        by_rt.entry(rt.clone()).or_default().push(id);
+    }
+    seen.insert(route.clone(), id);
+    pool.push(route);
 }
 
 /// Computes the next-iteration compact EVPN Type-2, Type-3, and Type-5 RIBs across all
@@ -515,7 +532,7 @@ fn originate_l3_vni_routes(
     candidates.sort_unstable();
     candidates.dedup();
     for (prefix, metric) in candidates {
-        intern_route(
+        intern_type5_route(
             EvpnType5Route {
                 vni,
                 vrf: vrf_name.to_string(),
@@ -526,10 +543,9 @@ fn originate_l3_vni_routes(
                 origin_node: device_name.to_string(),
                 metric,
             },
-            vni,
             &mut out.pool_type5,
             &mut out.seen_type5,
-            &mut out.by_vni_type5,
+            &mut out.by_rt_type5,
         );
     }
 }
@@ -598,15 +614,12 @@ fn import_vni_routes(
                 }
             }
         }
-    } else if let Some(dst_vrf) = &cfg.vrf
-        && let Some(ids) = originated.by_vni_type5.get(&vni)
-    {
-        for &id in ids {
-            if !originated.pool_type5[id as usize]
-                .route_targets
-                .is_disjoint(import_rts)
-            {
-                evpn_rib.type5_entries.push((id, dst_vrf.clone()));
+    } else if let Some(dst_vrf) = &cfg.vrf {
+        for rt in import_rts {
+            if let Some(ids) = originated.by_rt_type5.get(rt) {
+                for &id in ids {
+                    evpn_rib.type5_entries.push((id, dst_vrf.clone()));
+                }
             }
         }
     }
@@ -631,6 +644,22 @@ pub(crate) fn append_evpn_type5_rib_routes(
             continue;
         };
         if r5.origin_node == device_name {
+            if r5.vrf == *dst_vrf {
+                continue;
+            }
+            dynamic_by_vrf
+                .entry(dst_vrf.clone())
+                .or_default()
+                .push(RibRoute {
+                    prefix: r5.prefix,
+                    protocol: RouteProtocol::EvpnType5,
+                    admin_distance: EVPN_ADMIN_DISTANCE,
+                    metric: r5.metric,
+                    next_hop: RibNextHop::NextVrf {
+                        vrf: r5.vrf.clone(),
+                    },
+                    tag: Some(r5.vni),
+                });
             continue;
         }
         let Some(egress_iface) =
@@ -810,6 +839,37 @@ fn effective_rd(model: &NeutralConfig, cfg: &VxlanVniConfig, vtep_ip: IpAddr) ->
         return rd.clone();
     }
     format!("{vtep_ip}:{}", cfg.vni)
+}
+
+/// Resolves the decapsulation target VRF on a remote VTEP `model` for an EVPN
+/// Type-5 route `r5`, preferring an exact L3 VNI match and falling back to
+/// Route-Target intersection or matching VRF name.
+#[must_use]
+pub(crate) fn resolve_remote_vtep_vrf(
+    model: &NeutralConfig,
+    r5: &EvpnType5Route,
+) -> Option<String> {
+    if let Some(cfg) = model.vxlan_vnis.get(&r5.vni)
+        && cfg.is_l3
+        && let Some(vrf) = &cfg.vrf
+    {
+        return Some(vrf.clone());
+    }
+    for cfg in model.vxlan_vnis.values() {
+        if !cfg.is_l3 {
+            continue;
+        }
+        let Some(vrf) = &cfg.vrf else {
+            continue;
+        };
+        let export_rts = effective_export_rts(model, cfg);
+        let import_rts = effective_import_rts(model, cfg);
+        if !export_rts.is_disjoint(&r5.route_targets) || !import_rts.is_disjoint(&r5.route_targets)
+        {
+            return Some(vrf.clone());
+        }
+    }
+    model.vrfs.contains_key(&r5.vrf).then(|| r5.vrf.clone())
 }
 
 fn effective_export_rts(model: &NeutralConfig, cfg: &VxlanVniConfig) -> BTreeSet<String> {

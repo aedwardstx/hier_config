@@ -9,16 +9,17 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, IpAccessList, Ipv6AccessList, NatDirection, TcDirection,
+    AclAction, DEFAULT_VRF, IpAccessList, IpPrefix, Ipv6AccessList, NatDirection, TcDirection,
 };
-use hier_config_topology::{Layer3Edge, NodeInterface};
+use hier_config_topology::{Layer3Edge, NodeInterface, resolve_vtep_ip};
 use serde::{Deserialize, Serialize};
 
 use crate::Dataplane;
 use crate::acl::{FilterResult, test_filter, test_ipv6_filter};
+use crate::evpn::resolve_remote_vtep_vrf;
 use crate::fib::FibAction;
 use crate::firewall::{FirewallSessionTable, build_return_flow, evaluate_zone_transition};
-use crate::header_space::Flow;
+use crate::header_space::{Flow, TcpFlags};
 use crate::linux_tc::{
     LinuxPolicyDecision, PacketMeta, eval_linux_mangle, eval_linux_policy_rules, eval_tc_filters,
 };
@@ -1099,17 +1100,32 @@ impl<'a> TracerouteEngine<'a> {
             .collect();
 
         if matching_peers.is_empty() {
-            steps.push(TraceHopStep::DeliveredToSubnet {
-                egress_iface: effective_iface,
-            });
-            push_terminal(
-                results,
-                hops,
-                node,
-                vrf,
-                steps,
-                FlowDisposition::DeliveredToSubnet,
-            );
+            if self.is_ip_owned_in_snapshot(flow.dst_ip) {
+                steps.push(TraceHopStep::NeighborUnreachable {
+                    egress_iface: effective_iface,
+                    arp_ip: flow.dst_ip,
+                });
+                push_terminal(
+                    results,
+                    hops,
+                    node,
+                    vrf,
+                    steps,
+                    FlowDisposition::NeighborUnreachable,
+                );
+            } else {
+                steps.push(TraceHopStep::DeliveredToSubnet {
+                    egress_iface: effective_iface,
+                });
+                push_terminal(
+                    results,
+                    hops,
+                    node,
+                    vrf,
+                    steps,
+                    FlowDisposition::DeliveredToSubnet,
+                );
+            }
             return;
         }
 
@@ -1189,6 +1205,21 @@ impl<'a> TracerouteEngine<'a> {
             .collect();
 
         if let Some(target_ip) = arp_ip {
+            if self.try_handle_evpn_vtep_forward(
+                node,
+                vrf,
+                target_ip,
+                flow,
+                meta,
+                depth,
+                &steps,
+                visited,
+                hops,
+                results,
+                sessions.as_deref_mut(),
+            ) {
+                return;
+            }
             let matching: Vec<&Layer3Edge> = all_peers
                 .into_iter()
                 .filter(|edge| edge.ip2 == target_ip)
@@ -1261,6 +1292,168 @@ impl<'a> TracerouteEngine<'a> {
             results,
             sessions,
         );
+    }
+
+    fn is_ip_owned_in_snapshot(&self, ip: IpAddr) -> bool {
+        let snapshot = self.dataplane.snapshot();
+        for dev in snapshot.devices().values() {
+            for iface in dev.model.interfaces.values() {
+                if !iface.enabled {
+                    continue;
+                }
+                match ip {
+                    IpAddr::V4(v4) => {
+                        if iface.ipv4_addresses.iter().any(|p| p.addr() == v4) {
+                            return true;
+                        }
+                    }
+                    IpAddr::V6(v6) => {
+                        if iface.ipv6_addresses.iter().any(|p| p.addr() == v6) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        for host in snapshot.hosts().values() {
+            match ip {
+                IpAddr::V4(v4) => {
+                    if host.ipv4_addresses.iter().any(|p| p.addr() == v4) {
+                        return true;
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    if host.ipv6_addresses.iter().any(|p| p.addr() == v6) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_handle_evpn_vtep_forward(
+        &self,
+        node: &str,
+        vrf: &str,
+        vtep_ip: IpAddr,
+        flow: Flow,
+        meta: PacketMeta,
+        depth: usize,
+        steps: &[TraceHopStep],
+        visited: &mut BTreeSet<VisitKey>,
+        hops: &mut Vec<TraceHop>,
+        results: &mut Vec<Trace>,
+        mut sessions: Option<&mut FirewallSessionTable>,
+    ) -> bool {
+        let Some(evpn_rib) = self.dataplane.evpn_rib(node) else {
+            return false;
+        };
+        let matching_r5 = evpn_rib
+            .type5_routes
+            .iter()
+            .filter(|r| {
+                r.vrf == vrf
+                    && r.vtep_ip == vtep_ip
+                    && match (r.prefix, flow.dst_ip) {
+                        (IpPrefix::V4(p), IpAddr::V4(ip)) => p.contains(ip),
+                        (IpPrefix::V6(p), IpAddr::V6(ip)) => p.contains(ip),
+                        _ => false,
+                    }
+            })
+            .max_by_key(|r| r.prefix.prefix_len());
+        let Some(r5) = matching_r5 else {
+            return false;
+        };
+
+        let local_vtep_ip = self
+            .dataplane
+            .snapshot()
+            .device(node)
+            .and_then(|dev| {
+                dev.model
+                    .vxlan_vnis
+                    .values()
+                    .find(|cfg| cfg.is_l3 && cfg.vrf.as_deref() == Some(vrf))
+                    .and_then(|cfg| resolve_vtep_ip(&dev.model, cfg))
+            })
+            .unwrap_or(flow.src_ip);
+
+        let outer_flow = Flow {
+            src_ip: local_vtep_ip,
+            dst_ip: vtep_ip,
+            ip_protocol: 17,
+            src_port: 49_152,
+            dst_port: 4_789,
+            icmp_type: 0,
+            icmp_code: 0,
+            tcp_flags: TcpFlags::default(),
+        };
+        let underlay_traces = self.trace(
+            &StartLocation::NodeVrf {
+                node: node.to_string(),
+                vrf: DEFAULT_VRF.to_string(),
+            },
+            outer_flow,
+        );
+
+        hops.push(TraceHop {
+            node: node.to_string(),
+            vrf: vrf.to_string(),
+            steps: steps.to_vec(),
+        });
+
+        if underlay_traces.is_empty() {
+            results.push(Trace {
+                hops: hops.clone(),
+                disposition: FlowDisposition::NoRoute,
+            });
+            hops.pop();
+            return true;
+        }
+
+        for utrace in underlay_traces {
+            let prev_len = hops.len();
+            let remote_node = utrace.hops.last().map(|h| h.node.clone());
+            hops.extend(utrace.hops);
+
+            if utrace.disposition == FlowDisposition::Accepted
+                && let Some(remote) = remote_node
+                && let Some(target_vrf) = self
+                    .dataplane
+                    .snapshot()
+                    .device(&remote)
+                    .and_then(|dev| resolve_remote_vtep_vrf(&dev.model, r5))
+            {
+                self.visit_hop(
+                    &remote,
+                    &target_vrf,
+                    None,
+                    flow,
+                    meta,
+                    depth + 1,
+                    visited,
+                    hops,
+                    results,
+                    sessions.as_deref_mut(),
+                );
+            } else {
+                let disp = if utrace.disposition == FlowDisposition::Accepted {
+                    FlowDisposition::NoRoute
+                } else {
+                    utrace.disposition
+                };
+                results.push(Trace {
+                    hops: hops.clone(),
+                    disposition: disp,
+                });
+            }
+            hops.truncate(prev_len);
+        }
+
+        hops.pop();
+        true
     }
 
     fn apply_egress_tc(

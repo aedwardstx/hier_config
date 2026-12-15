@@ -1677,8 +1677,13 @@ impl BgpPrecomputedContext {
                         }
                     }
                 }
-                let needs_all_overrides = effective_neighbors.iter().any(|n| n.add_path_send)
-                    || bgp.neighbors.values().any(|n| n.add_path_send)
+                let needs_all_overrides = effective_neighbors
+                    .iter()
+                    .any(|n| n.add_path_send || n.advertise_external)
+                    || bgp
+                        .neighbors
+                        .values()
+                        .any(|n| n.add_path_send || n.advertise_external)
                     || bgp.peer_groups.values().any(|g| g.add_path_send);
                 processes.push(PrecomputedBgpProcess {
                     device_name: device_name.clone(),
@@ -2350,7 +2355,8 @@ fn collect_peer_source_ips(
         }
         return ips;
     }
-    collect_device_vrf_ips(config, vrf)
+    let session_vrf = peer_nbr.session_vrf.as_deref().unwrap_or(vrf);
+    collect_device_vrf_ips(config, session_vrf)
 }
 
 fn collect_device_vrf_ips(config: &NeutralConfig, vrf: &str) -> BTreeSet<IpAddr> {
@@ -2518,6 +2524,7 @@ fn find_peer_neighbor_including_dynamic(
 struct MatchedBgpPeer<'a> {
     node: String,
     vrf: String,
+    session_vrf: String,
     dev: &'a hier_config_ir::NeutralDeviceConfig,
     bgp: &'a BgpProcess,
     nbr: BgpNeighbor,
@@ -2528,7 +2535,7 @@ struct MatchedBgpPeer<'a> {
 
 fn find_matching_bgp_peer<'a>(
     device_name: &str,
-    vrf: &str,
+    local_session_vrf: &str,
     local_ip: IpAddr,
     bgp: &BgpProcess,
     nbr: &BgpNeighbor,
@@ -2542,11 +2549,11 @@ fn find_matching_bgp_peer<'a>(
         .unwrap_or(bgp.local_as);
     let same_vrf_owners = owners
         .iter()
-        .filter(|(cand_vrf, _)| cand_vrf == vrf)
+        .filter(|(cand_vrf, _)| cand_vrf == local_session_vrf)
         .map(|(cand_vrf, node)| (node.as_str(), cand_vrf.as_str()));
     let cross_vrf_owners = owners
         .iter()
-        .filter(|(cand_vrf, _)| cand_vrf != vrf)
+        .filter(|(cand_vrf, _)| cand_vrf != local_session_vrf)
         .map(|(cand_vrf, node)| (node.as_str(), cand_vrf.as_str()));
 
     same_vrf_owners
@@ -2557,14 +2564,18 @@ fn find_matching_bgp_peer<'a>(
             }
             let dev = snapshot.devices().get(candidate_node)?;
             for p_bgp in &dev.model.bgp_processes {
-                if p_bgp.vrf != candidate_vrf {
-                    continue;
-                }
                 let Some(resolved_p_nbr) =
                     find_peer_neighbor_including_dynamic(p_bgp, local_ip, local_presented_as)
                 else {
                     continue;
                 };
+                let peer_session_vrf = resolved_p_nbr
+                    .session_vrf
+                    .as_deref()
+                    .unwrap_or(p_bgp.vrf.as_str());
+                if peer_session_vrf != candidate_vrf {
+                    continue;
+                }
                 if !resolved_p_nbr.enabled || nbr.password != resolved_p_nbr.password {
                     continue;
                 }
@@ -2573,7 +2584,8 @@ fn find_matching_bgp_peer<'a>(
                 {
                     return Some(MatchedBgpPeer {
                         node: candidate_node.to_string(),
-                        vrf: candidate_vrf.to_string(),
+                        vrf: p_bgp.vrf.clone(),
+                        session_vrf: peer_session_vrf.to_string(),
                         dev,
                         bgp: p_bgp,
                         nbr: resolved_p_nbr,
@@ -2610,14 +2622,26 @@ fn collect_peer_bgp_routes(
         return;
     }
     let vrf = &bgp.vrf;
-    let Some(local_ip) =
-        resolve_local_bgp_ip_packed(device_model, vrf, nbr, local_rib, route_arena)
-    else {
+    let local_session_vrf = nbr.session_vrf.as_deref().unwrap_or(vrf.as_str());
+    let local_session_rib = if local_session_vrf == vrf.as_str() {
+        local_rib
+    } else {
+        packed_ribs
+            .get(device_name)
+            .and_then(|m| m.get(local_session_vrf))
+    };
+    let Some(local_ip) = resolve_local_bgp_ip_packed(
+        device_model,
+        local_session_vrf,
+        nbr,
+        local_session_rib,
+        route_arena,
+    ) else {
         return;
     };
     let Some(peer) = find_matching_bgp_peer(
         device_name,
-        vrf,
+        local_session_vrf,
         local_ip,
         bgp,
         nbr,
@@ -2629,20 +2653,33 @@ fn collect_peer_bgp_routes(
 
     let is_ebgp = peer.session_kind != BgpSessionKind::Ibgp;
     let peer_rib = packed_ribs.get(&peer.node).and_then(|m| m.get(&peer.vrf));
-    let cross_vrf_direct =
-        peer.vrf != *vrf && ip_in_same_subnet(device_model, vrf, local_ip, nbr.peer_ip);
+    let peer_session_rib = if peer.session_vrf == peer.vrf {
+        peer_rib
+    } else {
+        packed_ribs
+            .get(&peer.node)
+            .and_then(|m| m.get(&peer.session_vrf))
+    };
+    let cross_vrf_direct = peer.session_vrf != local_session_vrf
+        && ip_in_same_subnet(device_model, local_session_vrf, local_ip, nbr.peer_ip);
+    let mut session_igp_cache = FxHashMap::default();
+    let reachable_cache = if local_session_vrf == vrf.as_str() {
+        &mut *igp_cost_cache
+    } else {
+        &mut session_igp_cache
+    };
     if !cross_vrf_direct
         && !bgp_session_reachable(
-            vrf,
+            local_session_vrf,
             local_ip,
             nbr,
             &peer.nbr,
             is_ebgp,
-            local_rib,
-            peer_rib,
+            local_session_rib,
+            peer_session_rib,
             route_arena,
             direct_l3_pairs,
-            igp_cost_cache,
+            reachable_cache,
         )
     {
         return;
@@ -2687,6 +2724,45 @@ fn collect_peer_bgp_routes(
                         })
                         .unwrap_or_else(|| (peer_loc, std::slice::from_ref(entry)));
                     slice.iter().map(move |&e| (tbl, e))
+                }),
+                &peer,
+                local_ip,
+                local_router_id,
+                bgp,
+                nbr,
+                device_model,
+                peer_router_id,
+                local_rib,
+                route_arena,
+                igp_cost_cache,
+                attr_cache,
+                candidates,
+            );
+        }
+    } else if peer.session_kind == BgpSessionKind::Ibgp && peer.nbr.advertise_external {
+        if let Some(peer_loc) = prev_bgp.get(&peer.node, &peer.vrf) {
+            let peer_all = prev_bgp_all_overrides.get(&peer.node, &peer.vrf);
+            ingest_peer_advertisements(
+                peer_loc.entries().iter().flat_map(|&entry| {
+                    let extra_ebgp = route_arena
+                        .path_attrs
+                        .get(entry.attr)
+                        .filter(|attrs| !attrs.is_ebgp && !attrs.locally_originated)
+                        .and(peer_all)
+                        .and_then(|all_tbl| {
+                            all_tbl
+                                .lookup_prefix_id(entry.prefix)
+                                .iter()
+                                .copied()
+                                .find(|e| {
+                                    route_arena
+                                        .path_attrs
+                                        .get(e.attr)
+                                        .is_some_and(|a| a.is_ebgp)
+                                })
+                                .map(|ebgp_entry| (all_tbl, ebgp_entry))
+                        });
+                    std::iter::once((peer_loc, entry)).chain(extra_ebgp)
                 }),
                 &peer,
                 local_ip,
@@ -4038,8 +4114,9 @@ pub fn resolve_local_bgp_ip(
     }
 
     // Check for an interface in the same subnet as peer_ip.
+    let session_vrf = nbr.session_vrf.as_deref().unwrap_or(vrf);
     for iface in config.interfaces.values() {
-        if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+        if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != session_vrf {
             continue;
         }
         match nbr.peer_ip {
