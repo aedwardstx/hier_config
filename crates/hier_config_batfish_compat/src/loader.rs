@@ -545,6 +545,9 @@ impl BatfishSnapshotLoader {
             }
 
             let raw_json = tracker.read_utf8_file(&confined_file)?;
+            if raw_json.trim().is_empty() {
+                continue;
+            }
             let parsed: BatfishHostFile =
                 serde_json::from_str(&raw_json).map_err(|err| SnapshotLoadError::Json {
                     path: confined_file.clone(),
@@ -844,7 +847,9 @@ fn should_strip_batfish_line(platform: Platform, line: &str) -> bool {
         return true;
     }
     let trimmed = line.trim();
-    if platform == Platform::JuniperJunos && trimmed.starts_with('#') {
+    if platform == Platform::JuniperJunos
+        && (trimmed.starts_with('#') || trimmed.starts_with("set #"))
+    {
         return true;
     }
     matches!(
@@ -870,6 +875,106 @@ fn preprocess_batfish_config(platform: Platform, config_text: &str) -> Cow<'_, s
         out.push('\n');
     }
     Cow::Owned(out)
+}
+
+#[derive(Debug)]
+struct RawConfigSection {
+    indent: isize,
+    line: String,
+    children: Vec<Self>,
+}
+
+fn merge_raw_section(siblings: &mut Vec<RawConfigSection>, incoming: RawConfigSection) {
+    let incoming_key = incoming.line.trim();
+    if let Some(existing) = siblings
+        .iter_mut()
+        .find(|sec| sec.line.trim() == incoming_key)
+    {
+        for child in incoming.children {
+            merge_raw_section(&mut existing.children, child);
+        }
+    } else {
+        siblings.push(incoming);
+    }
+}
+
+fn render_raw_sections(sections: &[RawConfigSection], out: &mut String) {
+    for sec in sections {
+        out.push_str(&sec.line);
+        out.push('\n');
+        render_raw_sections(&sec.children, out);
+    }
+}
+
+fn line_indent_width(line: &str) -> isize {
+    let width: usize = line
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum();
+    isize::try_from(width).unwrap_or(isize::MAX)
+}
+
+/// Merges duplicate hierarchical sections and deduplicates repeated lines while
+/// preserving first-seen order. Used as a safe fallback when `parse_tree`
+/// reports a duplicate section in multi-block Batfish corpus configs.
+fn merge_duplicate_config_sections(platform: Platform, config_text: &str) -> String {
+    if platform == Platform::JuniperJunos {
+        let mut seen = BTreeSet::new();
+        let mut out = String::with_capacity(config_text.len());
+        let is_brace_style = config_text.contains('{') && config_text.contains('}');
+        for line in config_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("set #") {
+                continue;
+            }
+            if is_brace_style || seen.insert(trimmed.to_string()) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        return out;
+    }
+
+    let mut stack = vec![RawConfigSection {
+        indent: -1,
+        line: String::new(),
+        children: Vec::new(),
+    }];
+
+    for line in config_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') {
+            continue;
+        }
+        let indent = line_indent_width(line);
+        while stack.len() > 1 && stack.last().is_some_and(|top| top.indent >= indent) {
+            if let Some(finished) = stack.pop()
+                && let Some(parent) = stack.last_mut()
+            {
+                merge_raw_section(&mut parent.children, finished);
+            }
+        }
+        stack.push(RawConfigSection {
+            indent,
+            line: line.to_string(),
+            children: Vec::new(),
+        });
+    }
+
+    while stack.len() > 1 {
+        if let Some(finished) = stack.pop()
+            && let Some(parent) = stack.last_mut()
+        {
+            merge_raw_section(&mut parent.children, finished);
+        }
+    }
+
+    let mut out = String::with_capacity(config_text.len());
+    if let Some(root) = stack.first() {
+        render_raw_sections(&root.children, &mut out);
+    }
+    out
 }
 
 struct ConfigLoadTask {
@@ -908,11 +1013,24 @@ fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, Sn
         message: err.to_string(),
     })?;
     let driver = (*Driver::cached_for_platform(platform)).clone();
-    let tree = parse_tree(driver, &cleaned_text).map_err(|err| SnapshotLoadError::ConfigParse {
-        path: task.confined_file.clone(),
-        platform,
-        message: err.to_string(),
-    })?;
+    let tree = match parse_tree(driver.clone(), &cleaned_text) {
+        Ok(tree) => tree,
+        Err(err) if err.to_string().contains("Found a duplicate section") => {
+            let merged = merge_duplicate_config_sections(platform, &cleaned_text);
+            parse_tree(driver, &merged).map_err(|retry_err| SnapshotLoadError::ConfigParse {
+                path: task.confined_file.clone(),
+                platform,
+                message: retry_err.to_string(),
+            })?
+        }
+        Err(err) => {
+            return Err(SnapshotLoadError::ConfigParse {
+                path: task.confined_file.clone(),
+                platform,
+                message: err.to_string(),
+            });
+        }
+    };
     let model = lower_tree_model_only(tree).map_err(|err| SnapshotLoadError::ConfigLower {
         path: task.confined_file.clone(),
         platform,
@@ -1817,5 +1935,158 @@ interface GigabitEthernet0/1
             ),
             Platform::CiscoXr
         );
+    }
+
+    #[test]
+    fn junos_set_hash_comments_and_duplicate_sections_load_cleanly() {
+        let dir = temp_dir("dup_and_junos_comments");
+        let configs = dir.join("configs");
+        fs::create_dir_all(&configs).expect("configs dir");
+
+        fs::write(
+            configs.join("junos_comments.cfg"),
+            "# RANCID-CONTENT-TYPE: juniper\n\
+             set #\n\
+             set # Sensitive line SCRUBBED by netconan\n\
+             set # Sensitive line SCRUBBED by netconan\n\
+             set system host-name junos-clean\n\
+             set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30\n",
+        )
+        .expect("write junos config");
+
+        fs::write(
+            configs.join("cisco_dups.cfg"),
+            "!\n\
+hostname cisco-dups\n\
+!\n\
+interface GigabitEthernet0/0\n\
+\x20ip address 10.1.0.1 255.255.255.0\n\
+!\n\
+interface GigabitEthernet0/0\n\
+\x20description merged-second-block\n\
+!\n\
+router bgp 65001\n\
+\x20bgp router-id 10.1.0.1\n\
+\x20neighbor 10.1.0.2 remote-as 65002\n\
+!\n\
+router bgp 65001\n\
+\x20neighbor 10.1.0.3 remote-as 65003\n\
+!\n\
+ipv6 access-list V6_TEST\n\
+\x20deny icmpv6 any any nd\n\
+\x20deny icmpv6 any any nd\n\
+\x20permit ipv6 any any\n\
+!\n",
+        )
+        .expect("write cisco dup config");
+
+        let loader = BatfishSnapshotLoader::new();
+        let loaded = loader.load(&dir).expect("load snapshot with dups & set #");
+
+        assert!(loaded.snapshot.device("junos-clean").is_some());
+        let cisco = loaded.snapshot.device("cisco-dups").expect("cisco-dups");
+        assert!(cisco.model.interfaces.contains_key("GigabitEthernet0/0"));
+        assert_eq!(cisco.model.bgp_processes.len(), 1);
+        assert_eq!(cisco.model.bgp_processes[0].neighbors.len(), 2);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unit_tests_corpus_loads_via_snapshot_loader() {
+        let Ok(corpus_env) = std::env::var("BATFISH_CORPUS_DIR") else {
+            return;
+        };
+        let unit_tests_dir =
+            PathBuf::from(corpus_env).join("tests/parsing-tests/networks/unit-tests");
+        if !unit_tests_dir.is_dir() {
+            return;
+        }
+        let loader = BatfishSnapshotLoader::new();
+        let loaded = loader
+            .load(&unit_tests_dir)
+            .expect("unit-tests corpus must load cleanly without duplicate-section failures");
+        assert!(
+            loaded.snapshot.devices().len() >= 220,
+            "expected >= 220 devices from unit-tests corpus, got {}",
+            loaded.snapshot.devices().len()
+        );
+    }
+
+    #[test]
+    fn example_live_parse_status_and_outliers_match_golden_refs() {
+        let Ok(corpus_env) = std::env::var("BATFISH_CORPUS_DIR") else {
+            return;
+        };
+        let live_dir = PathBuf::from(corpus_env).join("networks/example/live");
+        if !live_dir.is_dir() {
+            return;
+        }
+        let loaded = BatfishSnapshotLoader::new()
+            .load(&live_dir)
+            .expect("load networks/example/live");
+
+        // 1. parse-status.ref: 13 routers + 2 hosts + 2 iptables = 17 rows
+        let fps = hier_config_questions::FileParseStatusQuestion::new()
+            .with_include_hosts(true)
+            .execute(&loaded.snapshot);
+        assert_eq!(
+            fps.len(),
+            17,
+            "expected 17 parse status rows on example/live"
+        );
+
+        // 2. outliers.ref: sameDefinition flags ACL 103 on as1border2 and ACL 102 on as2dept1
+        let same_def = hier_config_questions::OutliersQuestion::new()
+            .with_hypothesis("sameDefinition")
+            .execute(&loaded.snapshot);
+        let pairs: BTreeSet<(String, String)> = same_def
+            .rows()
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r.get("structure_name")
+                        .and_then(hier_config_questions::AnswerValue::as_str)?
+                        .to_string(),
+                    r.get("node")
+                        .and_then(hier_config_questions::AnswerValue::as_str)?
+                        .to_string(),
+                ))
+            })
+            .collect();
+        assert!(
+            pairs.contains(&("103".to_string(), "as1border2".to_string())),
+            "missing golden ACL 103 outlier on as1border2; got {pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("102".to_string(), "as2dept1".to_string())),
+            "missing golden ACL 102 outlier on as2dept1; got {pairs:?}"
+        );
+
+        // 3. outliers2.ref: sameName flags host1 & host2 missing router interfaces
+        let same_name = hier_config_questions::OutliersQuestion::new()
+            .with_hypothesis("sameName")
+            .with_structure_types(vec!["interface".to_string()])
+            .execute(&loaded.snapshot);
+        let sn_ifaces: BTreeSet<String> = same_name
+            .rows()
+            .iter()
+            .filter_map(|r| {
+                r.get("structure_name")
+                    .and_then(hier_config_questions::AnswerValue::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        for expected in [
+            "Ethernet0/0",
+            "GigabitEthernet0/0",
+            "GigabitEthernet1/0",
+            "Loopback0",
+        ] {
+            assert!(
+                sn_ifaces.contains(expected),
+                "missing golden sameName interface outlier '{expected}'; got {sn_ifaces:?}"
+            );
+        }
     }
 }

@@ -180,10 +180,15 @@ fn count_undefined_references(model: &NeutralConfig) -> usize {
 /// status, detected format, node association, and residual unmodeled line count.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileParseStatusQuestion {
-    /// Optional device name filter (empty inspects all devices).
+    /// Optional device/host name filter (empty inspects all devices, and hosts when enabled).
     pub nodes: Vec<String>,
-    /// Optional mapping of device name -> explicit source file name.
+    /// Optional mapping of device or host name -> explicit source file name.
     pub file_names: BTreeMap<String, String>,
+    /// Optional mapping of host name -> explicit iptables file name.
+    pub iptables_files: BTreeMap<String, String>,
+    /// When `true`, also emit `HOST` and `IPTABLES` rows for snapshot hosts
+    /// (matching Batfish `tests/basic/parse-status.ref`).
+    pub include_hosts: bool,
 }
 
 impl FileParseStatusQuestion {
@@ -193,17 +198,32 @@ impl FileParseStatusQuestion {
         Self::default()
     }
 
-    /// Restricts evaluation to the specified device names.
+    /// Restricts evaluation to the specified device or host names.
     #[must_use]
     pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
         self.nodes = nodes;
         self
     }
 
-    /// Supplies explicit source file names for devices (`node -> file_name`).
+    /// Supplies explicit source file names for devices or hosts (`node -> file_name`).
     #[must_use]
     pub fn with_file_names(mut self, file_names: BTreeMap<String, String>) -> Self {
         self.file_names = file_names;
+        self
+    }
+
+    /// Supplies explicit iptables file names for hosts (`host -> iptables_file`).
+    #[must_use]
+    pub fn with_iptables_files(mut self, iptables_files: BTreeMap<String, String>) -> Self {
+        self.iptables_files = iptables_files;
+        self
+    }
+
+    /// Includes snapshot host JSON files (`HOST`) and associated host iptables
+    /// files (`IPTABLES`) in the parse status table.
+    #[must_use]
+    pub const fn with_include_hosts(mut self, include_hosts: bool) -> Self {
+        self.include_hosts = include_hosts;
         self
     }
 
@@ -246,6 +266,54 @@ impl FileParseStatusQuestion {
                     )
                     .with_value("Residual_Lines", residual_lines),
             );
+        }
+
+        if self.include_hosts {
+            let mut host_iptables_rows = Vec::new();
+            for (host_name, host) in snapshot.hosts() {
+                if !matches_filter(&self.nodes, host_name) {
+                    continue;
+                }
+                let host_file = self
+                    .file_names
+                    .get(host_name)
+                    .cloned()
+                    .unwrap_or_else(|| format!("hosts/{host_name}.json"));
+                rows.push(
+                    AnswerRow::new()
+                        .with_value("File_Name", host_file)
+                        .with_value("Status", "PASSED")
+                        .with_value("File_Format", "HOST")
+                        .with_value(
+                            "Nodes",
+                            AnswerValue::List(vec![AnswerValue::from(host_name.as_str())]),
+                        )
+                        .with_value("Residual_Lines", 0_usize),
+                );
+
+                if host.ingress_ipv4_acl.is_some()
+                    || host.egress_ipv4_acl.is_some()
+                    || self.iptables_files.contains_key(host_name)
+                {
+                    let ipt_file = self
+                        .iptables_files
+                        .get(host_name)
+                        .cloned()
+                        .unwrap_or_else(|| format!("iptables/{host_name}.iptables"));
+                    host_iptables_rows.push(
+                        AnswerRow::new()
+                            .with_value("File_Name", ipt_file.clone())
+                            .with_value("Status", "PASSED")
+                            .with_value("File_Format", "IPTABLES")
+                            .with_value(
+                                "Nodes",
+                                AnswerValue::List(vec![AnswerValue::from(ipt_file)]),
+                            )
+                            .with_value("Residual_Lines", 0_usize),
+                    );
+                }
+            }
+            rows.extend(host_iptables_rows);
         }
 
         AnswerTable::new("file_parse_status", columns).with_rows(rows)
@@ -2507,13 +2575,25 @@ fn parse_snmp_community_tokens(tokens: &[&str]) -> Option<(String, String, Optio
 // ===========================================================================
 
 /// Batfish-analogous `outliers` question flagging devices whose configured
-/// property values deviate from the strict majority cohort.
+/// property values or named structures (`sameDefinition` / `sameName`)
+/// deviate from the strict majority cohort.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutliersQuestion {
-    /// Optional device name filter.
+    /// Optional device/host name filter.
     pub nodes: Vec<String>,
-    /// Optional property name filter (empty checks all built-in cohort properties).
+    /// Optional property name filter (empty checks all built-in cohort properties
+    /// and named structures).
     pub properties: Vec<String>,
+    /// Optional structure type filter for named-structure outliers
+    /// (e.g. `"ipv4_acl"`, `"route_policy"`, `"prefix_list"`, `"interface"`).
+    pub structure_types: Vec<String>,
+    /// Optional outlier hypothesis filter:
+    /// - `None`: evaluates node properties and `sameDefinition` named-structure outliers
+    /// - `Some("property")`: node properties only
+    /// - `Some("sameDefinition")`: named-structure definition outliers only
+    /// - `Some("sameName")`: named-structure presence outliers only
+    /// - `Some("all")`: node properties, `sameDefinition`, and `sameName`
+    pub hypothesis: Option<String>,
     /// Minimum number of devices required to evaluate a cohort (default `3`).
     pub min_cohort_size: usize,
 }
@@ -2523,6 +2603,8 @@ impl Default for OutliersQuestion {
         Self {
             nodes: Vec::new(),
             properties: Vec::new(),
+            structure_types: Vec::new(),
+            hypothesis: None,
             min_cohort_size: 3,
         }
     }
@@ -2535,7 +2617,7 @@ impl OutliersQuestion {
         Self::default()
     }
 
-    /// Restricts evaluation to the specified device names.
+    /// Restricts evaluation to the specified device or host names.
     #[must_use]
     pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
         self.nodes = nodes;
@@ -2546,6 +2628,21 @@ impl OutliersQuestion {
     #[must_use]
     pub fn with_properties(mut self, properties: Vec<String>) -> Self {
         self.properties = properties;
+        self
+    }
+
+    /// Restricts named-structure outlier evaluation to the specified structure types.
+    #[must_use]
+    pub fn with_structure_types(mut self, structure_types: Vec<String>) -> Self {
+        self.structure_types = structure_types;
+        self
+    }
+
+    /// Selects a specific outlier hypothesis (`"property"`, `"sameDefinition"`,
+    /// `"sameName"`, or `"all"`).
+    #[must_use]
+    pub fn with_hypothesis(mut self, hypothesis: impl Into<String>) -> Self {
+        self.hypothesis = Some(hypothesis.into());
         self
     }
 
@@ -2566,8 +2663,39 @@ impl OutliersQuestion {
             AnswerColumn::new("majority_value", AnswerColumnType::String),
             AnswerColumn::new("majority_count", AnswerColumnType::Integer),
             AnswerColumn::new("cohort_size", AnswerColumnType::Integer),
+            AnswerColumn::new("hypothesis", AnswerColumnType::String),
+            AnswerColumn::new("structure_type", AnswerColumnType::String),
+            AnswerColumn::new("structure_name", AnswerColumnType::String),
         ];
 
+        let run_property = match self.hypothesis.as_deref() {
+            None => self.structure_types.is_empty(),
+            Some(h) => h.eq_ignore_ascii_case("property") || h.eq_ignore_ascii_case("all"),
+        };
+        let run_same_def = match self.hypothesis.as_deref() {
+            None => true,
+            Some(h) => h.eq_ignore_ascii_case("sameDefinition") || h.eq_ignore_ascii_case("all"),
+        };
+        let run_same_name = self
+            .hypothesis
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case("sameName") || h.eq_ignore_ascii_case("all"));
+
+        let mut rows = Vec::new();
+        if run_property {
+            self.append_property_outliers(snapshot, &mut rows);
+        }
+        if run_same_def {
+            self.append_same_definition_outliers(snapshot, &mut rows);
+        }
+        if run_same_name {
+            self.append_same_name_outliers(snapshot, &mut rows);
+        }
+
+        AnswerTable::new("outliers", columns).with_rows(rows)
+    }
+
+    fn append_property_outliers(&self, snapshot: &NetworkSnapshot, rows: &mut Vec<AnswerRow>) {
         // Collect property -> (node -> value) across all selected devices.
         let mut by_property: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for (node, device) in snapshot.devices() {
@@ -2585,22 +2713,12 @@ impl OutliersQuestion {
             }
         }
 
-        let mut rows = Vec::new();
         for (prop, node_vals) in by_property {
             let cohort_size = node_vals.len();
             if cohort_size < self.min_cohort_size {
                 continue;
             }
-            let mut freq: BTreeMap<&str, usize> = BTreeMap::new();
-            for val in node_vals.values() {
-                *freq.entry(val.as_str()).or_insert(0) += 1;
-            }
-            // Strict majority: count * 2 > cohort_size and count >= 2.
-            let Some((&majority_val, &majority_count)) = freq
-                .iter()
-                .max_by_key(|&(_, count)| *count)
-                .filter(|&(_, &count)| count >= 2 && count * 2 > cohort_size)
-            else {
+            let Some((majority_val, majority_count)) = strict_majority_value(&node_vals) else {
                 continue;
             };
             for (node, actual) in &node_vals {
@@ -2612,14 +2730,156 @@ impl OutliersQuestion {
                             .with_value("actual_value", actual.as_str())
                             .with_value("majority_value", majority_val)
                             .with_value("majority_count", majority_count)
-                            .with_value("cohort_size", cohort_size),
+                            .with_value("cohort_size", cohort_size)
+                            .with_value("hypothesis", "property")
+                            .with_value("structure_type", AnswerValue::Null)
+                            .with_value("structure_name", AnswerValue::Null),
                     );
                 }
             }
         }
-
-        AnswerTable::new("outliers", columns).with_rows(rows)
     }
+
+    fn append_same_definition_outliers(
+        &self,
+        snapshot: &NetworkSnapshot,
+        rows: &mut Vec<AnswerRow>,
+    ) {
+        // Group (structure_type, structure_name) -> (node -> canonical_json).
+        let mut grouped: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
+        for (node, device) in snapshot.devices() {
+            if !matches_filter(&self.nodes, node) {
+                continue;
+            }
+            for (stype, sname, def_json) in collect_named_structure_defs(&device.model) {
+                if !matches_filter(&self.structure_types, &stype) {
+                    continue;
+                }
+                grouped
+                    .entry((stype, sname))
+                    .or_default()
+                    .insert(node.clone(), def_json);
+            }
+        }
+
+        for ((stype, sname), node_defs) in grouped {
+            let cohort_size = node_defs.len();
+            if cohort_size < self.min_cohort_size {
+                continue;
+            }
+            let prop_key = format!("named_structure:{stype}:{sname}");
+            if !matches_filter(&self.properties, &prop_key) {
+                continue;
+            }
+            let Some((majority_def, majority_count)) = strict_majority_value(&node_defs) else {
+                continue;
+            };
+            if majority_count == cohort_size {
+                continue;
+            }
+            for (node, actual_def) in &node_defs {
+                if actual_def.as_str() != majority_def {
+                    rows.push(
+                        AnswerRow::new()
+                            .with_value("node", node.as_str())
+                            .with_value("property", prop_key.as_str())
+                            .with_value("actual_value", actual_def.as_str())
+                            .with_value("majority_value", majority_def)
+                            .with_value("majority_count", majority_count)
+                            .with_value("cohort_size", cohort_size)
+                            .with_value("hypothesis", "sameDefinition")
+                            .with_value("structure_type", stype.as_str())
+                            .with_value("structure_name", sname.as_str()),
+                    );
+                }
+            }
+        }
+    }
+
+    fn append_same_name_outliers(&self, snapshot: &NetworkSnapshot, rows: &mut Vec<AnswerRow>) {
+        let mut all_nodes: BTreeSet<String> = BTreeSet::new();
+        let mut presence: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+
+        for (node, device) in snapshot.devices() {
+            if !matches_filter(&self.nodes, node) {
+                continue;
+            }
+            all_nodes.insert(node.clone());
+            for iface_name in device.model.interfaces.keys() {
+                if matches_filter(&self.structure_types, "interface") {
+                    presence
+                        .entry(("interface".to_string(), iface_name.clone()))
+                        .or_default()
+                        .insert(node.clone());
+                }
+            }
+            for (stype, sname, _) in collect_named_structure_defs(&device.model) {
+                if matches_filter(&self.structure_types, &stype) {
+                    presence
+                        .entry((stype, sname))
+                        .or_default()
+                        .insert(node.clone());
+                }
+            }
+        }
+
+        for (host_name, host) in snapshot.hosts() {
+            if !matches_filter(&self.nodes, host_name) {
+                continue;
+            }
+            all_nodes.insert(host_name.clone());
+            if matches_filter(&self.structure_types, "interface") {
+                presence
+                    .entry(("interface".to_string(), host.interface.clone()))
+                    .or_default()
+                    .insert(host_name.clone());
+            }
+        }
+
+        let cohort_size = all_nodes.len();
+        if cohort_size < self.min_cohort_size {
+            return;
+        }
+
+        for ((stype, sname), present_nodes) in presence {
+            let majority_count = present_nodes.len();
+            if majority_count < 2
+                || majority_count * 2 <= cohort_size
+                || majority_count == cohort_size
+            {
+                continue;
+            }
+            let prop_key = format!("named_structure_presence:{stype}:{sname}");
+            if !matches_filter(&self.properties, &prop_key) {
+                continue;
+            }
+            for node in all_nodes.difference(&present_nodes) {
+                rows.push(
+                    AnswerRow::new()
+                        .with_value("node", node.as_str())
+                        .with_value("property", prop_key.as_str())
+                        .with_value("actual_value", "absent")
+                        .with_value("majority_value", "present")
+                        .with_value("majority_count", majority_count)
+                        .with_value("cohort_size", cohort_size)
+                        .with_value("hypothesis", "sameName")
+                        .with_value("structure_type", stype.as_str())
+                        .with_value("structure_name", sname.as_str()),
+                );
+            }
+        }
+    }
+}
+
+fn strict_majority_value<'a>(node_vals: &'a BTreeMap<String, String>) -> Option<(&'a str, usize)> {
+    let cohort_size = node_vals.len();
+    let mut freq: BTreeMap<&'a str, usize> = BTreeMap::new();
+    for val in node_vals.values() {
+        *freq.entry(val.as_str()).or_insert(0) += 1;
+    }
+    freq.into_iter()
+        .max_by_key(|&(_, count)| count)
+        .filter(|&(_, count)| count >= 2 && count * 2 > cohort_size)
 }
 
 fn extract_outlier_properties(device: &NeutralDeviceConfig) -> Vec<(String, String)> {
@@ -2790,5 +3050,157 @@ impl CompareSameNameQuestion {
         }
 
         AnswerTable::new("compare_same_name", columns).with_rows(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hier_config_ir::{
+        AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix, NeutralInterface,
+    };
+    use hier_config_topology::HostEndpoint;
+
+    fn make_acl(name: &str, prefixes: &[&str]) -> IpAccessList {
+        IpAccessList {
+            name: name.to_string(),
+            lines: prefixes
+                .iter()
+                .map(|p| AclLine {
+                    name: None,
+                    sequence: None,
+                    action: AclAction::Permit,
+                    protocol: IpProtocol::Any,
+                    src_prefix: Some(p.parse::<Ipv4Prefix>().expect("prefix")),
+                    dst_prefix: None,
+                    src_ports: Vec::new(),
+                    dst_ports: Vec::new(),
+                    tcp_flags: None,
+                    icmp_type: None,
+                    icmp_code: None,
+                    log: false,
+                    src_object_group: None,
+                    dst_object_group: None,
+                    service_object_group: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn file_parse_status_includes_hosts_and_iptables_when_enabled() {
+        let mut snap = NetworkSnapshot::new();
+        for name in ["r1", "r2"] {
+            let mut model = NeutralConfig::default();
+            model.hostname = Some(name.to_string());
+            snap = snap.with_device(name.to_string(), NeutralDeviceConfig::from_model(model));
+        }
+
+        let mut h1 = HostEndpoint::new("host1", "eth0");
+        h1.ingress_ipv4_acl = Some(make_acl("filter::INPUT", &["10.0.0.0/24"]));
+        let h2 = HostEndpoint::new("host2", "eth0");
+        snap = snap.with_host(h1).with_host(h2);
+
+        // Default preserves router-only count
+        let default_fps = FileParseStatusQuestion::new().execute(&snap);
+        assert_eq!(default_fps.len(), 2);
+
+        // include_hosts emits 2 routers + 2 hosts + 1 iptables = 5 rows
+        let full_fps = FileParseStatusQuestion::new()
+            .with_include_hosts(true)
+            .execute(&snap);
+        assert_eq!(full_fps.len(), 5);
+
+        let formats: Vec<(&str, &str)> = full_fps
+            .rows()
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r.get("File_Name").and_then(AnswerValue::as_str)?,
+                    r.get("File_Format").and_then(AnswerValue::as_str)?,
+                ))
+            })
+            .collect();
+        assert!(formats.contains(&("hosts/host1.json", "HOST")));
+        assert!(formats.contains(&("hosts/host2.json", "HOST")));
+        assert!(formats.contains(&("iptables/host1.iptables", "IPTABLES")));
+    }
+
+    #[test]
+    fn outliers_detects_named_structure_same_definition_and_same_name() {
+        let mut snap = NetworkSnapshot::new();
+        for name in ["as1border1", "as2border1", "as2border2", "as3border1"] {
+            let mut model = NeutralConfig::default();
+            model.hostname = Some(name.to_string());
+            model
+                .interfaces
+                .insert("Loopback0".to_string(), NeutralInterface::new("Loopback0"));
+            model.ipv4_acls.insert(
+                "103".to_string(),
+                make_acl("103", &["3.0.1.0/24", "3.0.2.0/24"]),
+            );
+            snap = snap.with_device(name.to_string(), NeutralDeviceConfig::from_model(model));
+        }
+        // Outlier router: ACL 103 missing 3.0.2.0/24
+        let mut outlier_model = NeutralConfig::default();
+        outlier_model.hostname = Some("as1border2".to_string());
+        outlier_model
+            .interfaces
+            .insert("Loopback0".to_string(), NeutralInterface::new("Loopback0"));
+        outlier_model
+            .ipv4_acls
+            .insert("103".to_string(), make_acl("103", &["3.0.1.0/24"]));
+        snap = snap.with_device(
+            "as1border2".to_string(),
+            NeutralDeviceConfig::from_model(outlier_model),
+        );
+        snap = snap.with_host(HostEndpoint::new("host1", "eth0"));
+
+        // sameDefinition flags as1border2 on ACL 103 (4 conformers vs 1 outlier)
+        let same_def = OutliersQuestion::new()
+            .with_hypothesis("sameDefinition")
+            .execute(&snap);
+        assert_eq!(same_def.len(), 1);
+        let row = &same_def.rows()[0];
+        assert_eq!(
+            row.get("node").and_then(AnswerValue::as_str),
+            Some("as1border2")
+        );
+        assert_eq!(
+            row.get("hypothesis").and_then(AnswerValue::as_str),
+            Some("sameDefinition")
+        );
+        assert_eq!(
+            row.get("structure_type").and_then(AnswerValue::as_str),
+            Some("ipv4_acl")
+        );
+        assert_eq!(
+            row.get("structure_name").and_then(AnswerValue::as_str),
+            Some("103")
+        );
+        assert_eq!(
+            row.get("majority_count").and_then(AnswerValue::as_u64),
+            Some(4)
+        );
+        assert_eq!(
+            row.get("cohort_size").and_then(AnswerValue::as_u64),
+            Some(5)
+        );
+
+        // sameName flags host1 missing Loopback0 (5 routers have it, 1 host lacks it)
+        let same_name = OutliersQuestion::new()
+            .with_hypothesis("sameName")
+            .with_structure_types(vec!["interface".to_string()])
+            .execute(&snap);
+        assert_eq!(same_name.len(), 1);
+        let sn_row = &same_name.rows()[0];
+        assert_eq!(
+            sn_row.get("node").and_then(AnswerValue::as_str),
+            Some("host1")
+        );
+        assert_eq!(
+            sn_row.get("structure_name").and_then(AnswerValue::as_str),
+            Some("Loopback0")
+        );
     }
 }
