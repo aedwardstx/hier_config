@@ -1048,6 +1048,8 @@ impl RelativeTrieAccumulator<'_> {
     }
 }
 
+const MAX_STATIC_ONLY_OVERLAY: usize = 32;
+
 fn populate_v4_trie(
     non_local: &[(Ipv4Prefix, u32, bool)],
     mut shadow: Vec<Ipv4Prefix>,
@@ -1060,9 +1062,15 @@ fn populate_v4_trie(
     let cap = (non_local.len() + shadow.len() + connected_hosts.len()).saturating_mul(2);
     let mut trie = PrefixTrie::with_capacity(cap);
     let Some(dom_act_id) = find_dominant_dynamic_action_id(non_local) else {
-        for &(canon, act_id, _) in non_local {
-            let rel_id = acc.intern_rel(act_id, &mut relativize);
-            trie.insert_v4(canon.network().to_bits(), canon.prefix_len(), rel_id);
+        let offload_static = non_local.len() <= MAX_STATIC_ONLY_OVERLAY;
+        for &(canon, act_id, is_static) in non_local {
+            if offload_static && is_static {
+                let local_id = acc.intern_local(act_id, &mut to_concrete);
+                local_overlay.push((canon, local_id));
+            } else {
+                let rel_id = acc.intern_rel(act_id, &mut relativize);
+                trie.insert_v4(canon.network().to_bits(), canon.prefix_len(), rel_id);
+            }
         }
         return trie;
     };
@@ -1108,9 +1116,15 @@ fn populate_v6_trie(
 ) -> PrefixTrie {
     let mut trie = PrefixTrie::new();
     let Some(dom_act_id) = find_dominant_dynamic_action_id(non_local) else {
-        for &(canon, act_id, _) in non_local {
-            let rel_id = acc.intern_rel(act_id, &mut relativize);
-            trie.insert_v6(canon.network().to_bits(), canon.prefix_len(), rel_id);
+        let offload_static = non_local.len() <= MAX_STATIC_ONLY_OVERLAY;
+        for &(canon, act_id, is_static) in non_local {
+            if offload_static && is_static {
+                let local_id = acc.intern_local(act_id, &mut to_concrete);
+                local_overlay.push((canon, local_id));
+            } else {
+                let rel_id = acc.intern_rel(act_id, &mut relativize);
+                trie.insert_v6(canon.network().to_bits(), canon.prefix_len(), rel_id);
+            }
         }
         return trie;
     };
@@ -2724,10 +2738,12 @@ mod tests {
 
         // Dominant-remote shadowing inserts Connected 198.51.100.0/30 into the shared v4 trie
         // (alongside 0.0.0.0/0 and 10.0.0.0/16) while local_connected_v4 overrides it losslessly.
+        // Static-only IPv6 routes are kept in the per-VRF local overlay so they never defeat
+        // SharedFibCache deduplication of the shared IPv4 trie.
         assert_eq!(fib.relative_fib().v4_entry_count(), 3);
-        assert_eq!(fib.relative_fib().v6_entry_count(), 1);
+        assert_eq!(fib.relative_fib().v6_entry_count(), 0);
         assert_eq!(fib.relative_fib().collect_v4_entries().len(), 3);
-        assert_eq!(fib.relative_fib().collect_v6_entries().len(), 1);
+        assert_eq!(fib.relative_fib().collect_v6_entries().len(), 0);
 
         let v4_entries = fib.ipv4_entries_most_specific_first();
         assert_eq!(v4_entries.len(), 4);
@@ -3737,14 +3753,131 @@ mod tests {
 
         let mut shared_v6 = Vec::new();
         fib_ecmp.for_each_shared_v6_entry(|pfx, _| shared_v6.push(pfx));
-        assert_eq!(shared_v6.len(), 1);
-        assert_eq!(IpPrefix::V6(shared_v6[0]), v6_remote);
+        assert_eq!(shared_v6.len(), 0);
 
         let local_v6: Vec<(Ipv6Prefix, Vec<FibAction>)> = fib_ecmp
             .local_v6_overlay_entries()
             .map(|(p, acts)| (p, acts.to_vec()))
             .collect();
-        assert_eq!(local_v6.len(), 1);
-        assert_eq!(local_v6[0].1, vec![FibAction::Accept]);
+        assert_eq!(local_v6.len(), 2);
+        assert!(local_v6.iter().any(|(p, _)| IpPrefix::V6(*p) == v6_remote));
+        assert!(
+            local_v6
+                .iter()
+                .any(|(_, acts)| acts == &[FibAction::Accept])
+        );
+    }
+
+    #[test]
+    fn dual_stack_static_only_ipv6_preserves_shared_ipv4_fib_dedup() {
+        let mut cache = SharedFibCache::new();
+        let build_leaf = |leaf_id: u8, cache: &mut SharedFibCache| -> VrfFib {
+            let mut routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
+            let v4_link = v4_pfx(10, 0, leaf_id, 0, 30);
+            routes.insert(
+                v4_link,
+                vec![make_route(
+                    v4_link,
+                    RouteProtocol::Connected,
+                    0,
+                    0,
+                    RibNextHop::Connected {
+                        interface: "Eth1".to_string(),
+                    },
+                    None,
+                )],
+            );
+            // Peer leaf's link subnet learned via OSPF (symmetric across the OSPF fabric).
+            let other_id = if leaf_id == 1 { 2 } else { 1 };
+            let other_link = v4_pfx(10, 0, other_id, 0, 30);
+            routes.insert(
+                other_link,
+                vec![make_route(
+                    other_link,
+                    RouteProtocol::Ospf,
+                    110,
+                    20,
+                    RibNextHop::InterfaceAndIp {
+                        interface: "Eth1".to_string(),
+                        address: IpAddr::V4(Ipv4Addr::new(10, 0, leaf_id, 1)),
+                    },
+                    None,
+                )],
+            );
+            // Identical dynamic IPv4 routes pointing at leaf's uplink peer.
+            for net_b in 1u8..=8 {
+                let pfx = v4_pfx(172, 16, net_b, 0, 24);
+                routes.insert(
+                    pfx,
+                    vec![make_route(
+                        pfx,
+                        RouteProtocol::Ospf,
+                        110,
+                        10,
+                        RibNextHop::InterfaceAndIp {
+                            interface: "Eth1".to_string(),
+                            address: IpAddr::V4(Ipv4Addr::new(10, 0, leaf_id, 1)),
+                        },
+                        None,
+                    )],
+                );
+            }
+            // Unique per-leaf IPv6 static routes (no dynamic IPv6 routes).
+            let v6_lan = v6_pfx(&format!("2001:db8:a:{leaf_id:x}::"), 64);
+            routes.insert(
+                v6_lan,
+                vec![make_route(
+                    v6_lan,
+                    RouteProtocol::Connected,
+                    0,
+                    0,
+                    RibNextHop::Connected {
+                        interface: "Eth2".to_string(),
+                    },
+                    None,
+                )],
+            );
+            let v6_static = v6_pfx(&format!("2001:db8:100:{leaf_id:x}::"), 64);
+            let v6_nh = IpAddr::V6(
+                format!("2001:db8:a:{leaf_id:x}::fe")
+                    .parse()
+                    .expect("valid v6 nh"),
+            );
+            routes.insert(
+                v6_static,
+                vec![make_route(
+                    v6_static,
+                    RouteProtocol::Static,
+                    1,
+                    0,
+                    RibNextHop::Ip { address: v6_nh },
+                    None,
+                )],
+            );
+            let local_ips = BTreeSet::from([
+                IpAddr::V4(Ipv4Addr::new(10, 0, leaf_id, 2)),
+                IpAddr::V6(
+                    format!("2001:db8:a:{leaf_id:x}::1")
+                        .parse()
+                        .expect("valid v6 local"),
+                ),
+            ]);
+            let rib = VrfRib::from_routes_map(DEFAULT_VRF, routes);
+            VrfFib::from_rib_shared(&rib, &local_ips, cache)
+        };
+
+        let fib1 = build_leaf(1, &mut cache);
+        let fib2 = build_leaf(2, &mut cache);
+        assert!(
+            Arc::ptr_eq(fib1.relative_fib(), fib2.relative_fib()),
+            "static-only per-device IPv6 routes must not defeat SharedFibCache deduplication"
+        );
+        // Verify IPv6 static LPM lookup still resolves accurately on both leaves.
+        let dst1: IpAddr = "2001:db8:100:1::42".parse().expect("v6");
+        let dst2: IpAddr = "2001:db8:100:2::42".parse().expect("v6");
+        assert!(fib1.lookup(dst1).is_some());
+        assert!(fib1.lookup(dst2).is_none());
+        assert!(fib2.lookup(dst2).is_some());
+        assert!(fib2.lookup(dst1).is_none());
     }
 }
