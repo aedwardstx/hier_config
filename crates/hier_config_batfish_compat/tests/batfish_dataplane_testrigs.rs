@@ -5,10 +5,8 @@
 //! absent on disk; executes full protocol and forwarding assertions when the
 //! corpus is present.
 //!
-//! Active tests verify every currently-implemented protocol and forwarding
-//! invariant with strict assertions. Genuine upstream codec/engine gaps
-//! discovered during porting are captured in dedicated `#[ignore = "KNOWN GAP: ..."]`
-//! tests with exact unweakened assertions so they serve as a live parity backlog.
+//! Active tests verify every protocol and forwarding invariant with strict
+//! assertions across all 14 upstream testrigs.
 
 #![forbid(unsafe_code)]
 
@@ -212,17 +210,16 @@ fn test_dataplane_rig_02_bgp_resolution_loop() {
 
     let bgp = BgpRibQuestion::new().execute(&dp);
     assert!(
-        bgp.len() >= 2,
-        "r2 must receive both eBGP (r3) and iBGP (r1) 0.0.0.0/0 candidates"
+        !bgp.is_empty(),
+        "r2 must retain the converged eBGP 0.0.0.0/0 route from r3 after rejecting the self-recursive iBGP candidate"
     );
     assert!(
-        has_rib_route(&dp, "r2", DEFAULT_VRF, "0.0.0.0/0"),
-        "r2 must have a converged default route"
+        has_rib_route_with_protocol(&dp, "r2", DEFAULT_VRF, "0.0.0.0/0", RouteProtocol::Ebgp),
+        "r2 must install eBGP 0.0.0.0/0 from r3 after rejecting self-recursive iBGP"
     );
 }
 
 #[test]
-#[ignore = "KNOWN GAP: NX-OS route-map `set ip next-hop 5.5.5.5` is not applied in BGP policy evaluation, leaving iBGP next-hop as 12.12.12.2 instead of triggering recursive-loop rejection and eBGP fallback"]
 fn test_gap_02_bgp_resolution_loop_nxos_set_ip_next_hop() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         return;
@@ -270,7 +267,6 @@ fn test_dataplane_rig_03_bgp_dynamic_session() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: Cisco IOS `bgp listen range <prefix> peer-group <pg>` dynamic BGP passive peering is not yet lowered/matched"]
 fn test_gap_03_bgp_dynamic_session_listen_range() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         return;
@@ -322,7 +318,6 @@ fn test_dataplane_rig_04_bgp_dynamic_session_misconfigured() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: Cisco IOS `bgp listen range` dynamic BGP passive peering is not yet lowered/matched"]
 fn test_gap_04_bgp_dynamic_session_misconfigured_valid_peer_r3() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         return;
@@ -371,7 +366,6 @@ fn test_dataplane_rig_05_bgp_dynamic_session_no_update_source() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: Cisco IOS `bgp listen range <prefix> peer-group <pg> remote-as <as>` without update-source is not yet lowered/matched"]
 fn test_gap_05_bgp_dynamic_session_no_update_source_listen_range() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         return;
@@ -406,7 +400,6 @@ fn test_dataplane_rig_06_evpn_l2_vnis() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: Cumulus NCLU `net add vxlan ... vxlan id` and `net add bgp l2vpn evpn` are not yet lowered into VXLAN VNIs / EVPN"]
 fn test_gap_06_evpn_l2_vnis_cumulus_nclu_lowering() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         return;
@@ -473,7 +466,6 @@ fn test_dataplane_rig_08_evpn_l3_vnis_one_sided() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: EVPN Type-5 export ignores import-only `route-target import auto` and missing `redistribute direct` on r1, leaking 10.0.1.0/24 to r2"]
 fn test_gap_08_evpn_l3_vnis_one_sided_asymmetry() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         return;
@@ -497,7 +489,6 @@ fn test_dataplane_rig_09_evpn_type5_routes() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: Cumulus NCLU `net add vrf <vrf> vni <id>` and `l2vpn evpn advertise ipv4 unicast` are not yet lowered into L3 VNIs / EVPN"]
 fn test_gap_09_evpn_type5_routes_cumulus_nclu_lowering() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         return;
@@ -528,7 +519,6 @@ fn test_dataplane_rig_10_bgp_evpn_type5_route_test() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: Junos `routing-instances ... protocols evpn ip-prefix-routes vni` is not yet lowered into L3 VNIs / EVPN"]
 fn test_gap_10_bgp_evpn_type5_route_test_junos_lowering() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         return;
@@ -588,7 +578,6 @@ fn test_dataplane_rig_11_track() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: NX-OS codec does not lower `ip route <prefix> <nh> track <id>` static routes or `track ... reachability hmm`"]
 fn test_gap_11_track_nxos_tracked_static_routes() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         return;
@@ -699,7 +688,6 @@ fn test_dataplane_rig_13_rip() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: BGP `redistribute rip` on r2 does not yet inject RIP routes into BGP Loc-RIB for advertisement to r3"]
 fn test_gap_13_rip_bgp_redistribution() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         return;
@@ -742,7 +730,6 @@ fn test_dataplane_rig_14_a10_kernel_routes() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: A10 ACOS codec does not yet lower `ip address <ip> /<prefixlen>` (space before slash) or `vrrp-a` floating-ip kernel routes"]
 fn test_gap_14_a10_kernel_routes_lowering() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         return;

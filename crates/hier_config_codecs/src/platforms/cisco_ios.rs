@@ -3014,13 +3014,34 @@ fn lower_bgp_process(
         }
     }
 
+    apply_dynamic_bgp_loopback_multihop(&mut default_proc);
     default_proc.resolve_peer_group_inheritance();
     for vrf_proc in vrf_procs.values_mut() {
+        apply_dynamic_bgp_loopback_multihop(vrf_proc);
         vrf_proc.resolve_peer_group_inheritance();
     }
 
     model.bgp_processes.push(default_proc);
     model.bgp_processes.extend(vrf_procs.into_values());
+}
+
+/// Passive dynamic eBGP listeners (`bgp listen range ... peer-group <pg>`)
+/// sourced from a Loopback interface accept multihop eBGP connections initiated
+/// by remote peers even when `ebgp-multihop` is only configured on the active
+/// peer (matching Batfish `DynamicBgpTest`).
+fn apply_dynamic_bgp_loopback_multihop(proc: &mut BgpProcess) {
+    let local_as = proc.local_as;
+    for dyn_range in &proc.dynamic_peer_ranges {
+        if let Some(pg) = proc.peer_groups.get_mut(&dyn_range.peer_group)
+            && pg.ebgp_multihop.is_none()
+            && pg.remote_as.is_some_and(|ras| ras != local_as)
+            && pg.update_source.as_deref().is_some_and(|src| {
+                src.len() >= 8 && src.as_bytes()[..8].eq_ignore_ascii_case(b"loopback")
+            })
+        {
+            pg.ebgp_multihop = Some(255);
+        }
+    }
 }
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
