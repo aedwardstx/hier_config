@@ -3,11 +3,12 @@
 //! / `slb service-group`), and `HAProxy` (`frontend` / `backend` `server ...`).
 
 use hier_config_ir::{
-    DEFAULT_VRF, LbAlgorithm, LoadBalancerPool, NeutralConfig, PoolMember, SnatMode, VirtualServer,
+    BgpNeighbor, BgpProcess, DEFAULT_VRF, IpPrefix, Ipv4Prefix, LbAlgorithm, LoadBalancerPool,
+    NeutralConfig, NeutralInterface, PoolMember, SnatMode, VirtualServer,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Supported load-balancer configuration syntaxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -140,11 +141,14 @@ pub fn emit_f5_bigip_lb(model: &NeutralConfig) -> String {
     out
 }
 
-/// Parses A10 ACOS `slb server`, `slb service-group`, and `slb virtual-server`
-/// blocks into `model`.
+/// Parses A10 ACOS `slb server`, `slb service-group`, `slb virtual-server`,
+/// `interface`, `vrrp-a vrid`, and `router bgp` blocks into `model`.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
     let lines: Vec<&str> = text.lines().collect();
     let mut servers: BTreeMap<String, IpAddr> = BTreeMap::new();
+    let mut floating_ips: Vec<Ipv4Addr> = Vec::new();
+    let mut bgp_redistribute_floating = false;
 
     for line in &lines {
         let trimmed = line.trim();
@@ -164,7 +168,12 @@ pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
         let trimmed = line.trim();
         let base_indent = leading_spaces(line);
 
-        if let Some(rest) = trimmed.strip_prefix("slb service-group ") {
+        if let Some(host) = trimmed.strip_prefix("hostname ") {
+            let host = host.trim();
+            if !host.is_empty() {
+                model.hostname = Some(host.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("slb service-group ") {
             let mut parts = rest.split_whitespace();
             if let Some(name) = parts.next() {
                 let (children, next_idx) = collect_indented_block(&lines, idx + 1, base_indent);
@@ -185,10 +194,170 @@ pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
                 idx = next_idx;
                 continue;
             }
+        } else if let Some(rest) = trimmed.strip_prefix("interface ") {
+            let ifname = rest.trim();
+            if !ifname.is_empty() {
+                let (children, next_idx) = collect_indented_block(&lines, idx + 1, base_indent);
+                parse_a10_interface(ifname, &children, model);
+                idx = next_idx;
+                continue;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("vrrp-a vrid ") {
+            let vrid = rest.trim();
+            if !vrid.is_empty() {
+                let (children, next_idx) = collect_indented_block(&lines, idx + 1, base_indent);
+                parse_a10_vrrp_vrid(vrid, &children, model, &mut floating_ips);
+                idx = next_idx;
+                continue;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("router bgp ")
+            && let Ok(asn) = rest.trim().parse::<u32>()
+        {
+            let (children, next_idx) = collect_indented_block(&lines, idx + 1, base_indent);
+            if parse_a10_bgp(asn, &children, model) {
+                bgp_redistribute_floating = true;
+            }
+            idx = next_idx;
+            continue;
         }
 
         idx += 1;
     }
+
+    if bgp_redistribute_floating && !floating_ips.is_empty() {
+        for proc in &mut model.bgp_processes {
+            for &ip in &floating_ips {
+                if let Ok(pfx) = Ipv4Prefix::new(ip, 32) {
+                    let ip_pfx = IpPrefix::V4(pfx);
+                    if !proc.networks.contains(&ip_pfx) {
+                        proc.networks.push(ip_pfx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_a10_ipv4_address(rest: &str) -> Option<Ipv4Prefix> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    match tokens.as_slice() {
+        [cidr] => cidr.parse::<Ipv4Prefix>().ok(),
+        [ip_s, mask_or_slash] => {
+            let ip = ip_s.parse::<Ipv4Addr>().ok()?;
+            let len = if let Some(len_s) = mask_or_slash.strip_prefix('/') {
+                len_s.parse::<u8>().ok()?
+            } else {
+                let mask = mask_or_slash.parse::<Ipv4Addr>().ok()?;
+                let bits = u32::from(mask);
+                if (!bits).wrapping_add(1).is_power_of_two() && bits != 0 {
+                    u8::try_from(bits.count_ones()).ok()?
+                } else if bits == 0 {
+                    0
+                } else {
+                    return None;
+                }
+            };
+            Ipv4Prefix::new(ip, len).ok()
+        }
+        _ => None,
+    }
+}
+
+fn parse_a10_interface(name: &str, children: &[&str], model: &mut NeutralConfig) {
+    let iface = model
+        .interfaces
+        .entry(name.to_string())
+        .or_insert_with(|| NeutralInterface::new(name));
+    for child in children {
+        let line = child.trim();
+        if let Some(rest) = line.strip_prefix("ip address ") {
+            if let Some(pfx) = parse_a10_ipv4_address(rest)
+                && !iface.ipv4_addresses.contains(&pfx)
+            {
+                iface.ipv4_addresses.push(pfx);
+            }
+        } else if let Some(mtu_s) = line.strip_prefix("mtu ") {
+            if let Ok(mtu) = mtu_s.trim().parse::<u32>() {
+                iface.mtu = Some(mtu);
+            }
+        } else if line == "enable" {
+            iface.enabled = true;
+        } else if line == "disable" {
+            iface.enabled = false;
+        }
+    }
+}
+
+fn parse_a10_vrrp_vrid(
+    vrid: &str,
+    children: &[&str],
+    model: &mut NeutralConfig,
+    floating_ips: &mut Vec<Ipv4Addr>,
+) {
+    let iface_name = format!("vrrp-a-vrid-{vrid}");
+    for child in children {
+        let line = child.trim();
+        if let Some(ip_s) = line.strip_prefix("floating-ip ")
+            && let Some(first_tok) = ip_s.split_whitespace().next()
+            && let Ok(ip) = first_tok.parse::<Ipv4Addr>()
+            && let Ok(pfx) = Ipv4Prefix::new(ip, 32)
+        {
+            if !floating_ips.contains(&ip) {
+                floating_ips.push(ip);
+            }
+            let iface = model
+                .interfaces
+                .entry(iface_name.clone())
+                .or_insert_with(|| NeutralInterface::new(iface_name.clone()));
+            if !iface.ipv4_addresses.contains(&pfx) {
+                iface.ipv4_addresses.push(pfx);
+            }
+        }
+    }
+}
+
+fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool {
+    let mut proc = BgpProcess::new(asn);
+    let mut redistribute_floating = false;
+    for child in children {
+        let line = child.trim();
+        if let Some(rid_s) = line.strip_prefix("bgp router-id ") {
+            if let Ok(rid) = rid_s.trim().parse::<Ipv4Addr>() {
+                proc.router_id = Some(rid);
+            }
+        } else if let Some(rest) = line.strip_prefix("neighbor ") {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if let Some(Ok(peer_ip)) = toks.first().map(|s| s.parse::<IpAddr>()) {
+                let nbr = proc
+                    .neighbors
+                    .entry(peer_ip)
+                    .or_insert_with(|| BgpNeighbor::new(peer_ip));
+                match toks.get(1..) {
+                    Some(["remote-as", ras_s]) => {
+                        if let Ok(ras) = ras_s.parse::<u32>() {
+                            nbr.remote_as = Some(ras);
+                        }
+                    }
+                    Some(["update-source", src]) => {
+                        if let Ok(src_ip) = src.parse::<IpAddr>() {
+                            nbr.local_address = Some(src_ip);
+                        } else {
+                            nbr.update_source = Some((*src).to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if line == "redistribute floating-ip" {
+            redistribute_floating = true;
+        } else if line == "redistribute connected" {
+            proc.redistribute_connected = true;
+        } else if line == "redistribute static" {
+            proc.redistribute_static = true;
+        }
+    }
+    model.bgp_processes.push(proc);
+    redistribute_floating
 }
 
 /// Emits `model.lb_pools` and `model.virtual_servers` in canonical A10 ACOS SLB syntax.
@@ -1268,6 +1437,74 @@ backend edge-be
         assert_eq!(
             parse_haproxy_algorithm("static-rr"),
             LbAlgorithm::WeightedRoundRobin
+        );
+    }
+
+    #[test]
+    fn a10_acos_interfaces_vrrp_a_floating_ip_and_bgp_redistribute() {
+        let cfg = "\
+!BATFISH_FORMAT: a10_acos
+hostname r1
+!
+vrrp-a vrid 1
+  floating-ip 10.0.1.10
+  blade-parameters
+    priority 100
+!
+interface ethernet 1
+  mtu 1500
+  enable
+  ip address 10.0.1.1 /24
+!
+interface ethernet 2
+  mtu 1500
+  enable
+  ip address 10.0.2.1 /24
+!
+router bgp 1
+  bgp router-id 10.0.1.1
+  neighbor 10.0.1.2 remote-as 2
+  neighbor 10.0.1.2 activate
+  neighbor 10.0.1.2 update-source 10.0.1.1
+  redistribute floating-ip
+!
+";
+        let mut model = NeutralConfig::new();
+        parse_a10_slb(cfg, &mut model);
+        assert_eq!(model.hostname.as_deref(), Some("r1"));
+        let eth1 = model.interfaces.get("ethernet 1").expect("ethernet 1");
+        assert_eq!(
+            eth1.ipv4_addresses,
+            vec!["10.0.1.1/24".parse::<Ipv4Prefix>().expect("prefix")]
+        );
+        assert_eq!(eth1.mtu, Some(1500));
+        assert!(eth1.enabled);
+
+        let vrid1 = model
+            .interfaces
+            .get("vrrp-a-vrid-1")
+            .expect("vrrp-a-vrid-1");
+        assert_eq!(
+            vrid1.ipv4_addresses,
+            vec!["10.0.1.10/32".parse::<Ipv4Prefix>().expect("floating")]
+        );
+
+        assert_eq!(model.bgp_processes.len(), 1);
+        let bgp = &model.bgp_processes[0];
+        assert_eq!(bgp.local_as, 1);
+        assert_eq!(bgp.router_id, Some(Ipv4Addr::new(10, 0, 1, 1)));
+        assert!(
+            bgp.networks
+                .contains(&"10.0.1.10/32".parse::<IpPrefix>().expect("pfx"))
+        );
+        let nbr = bgp
+            .neighbors
+            .get(&IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)))
+            .expect("bgp neighbor");
+        assert_eq!(nbr.remote_as, Some(2));
+        assert_eq!(
+            nbr.local_address,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)))
         );
     }
 }

@@ -3095,8 +3095,17 @@ fn lower_eos_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<Struct
     if let Some(rest) = child.strip_prefix("bgp listen range ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         match tokens.as_slice() {
-            [prefix_s, "peer-group", pg_name, ..] | [prefix_s, "peer", "group", pg_name, ..] => {
+            [prefix_s, "peer-group", pg_name, tail @ ..]
+            | [prefix_s, "peer", "group", pg_name, tail @ ..] => {
                 if let Ok(listen_range) = prefix_s.parse::<IpPrefix>() {
+                    if let ["remote-as", asn_s, ..] = tail
+                        && let Ok(asn) = asn_s.parse::<u32>()
+                    {
+                        proc.peer_groups
+                            .entry((*pg_name).to_string())
+                            .or_insert_with(|| BgpPeerGroup::new(*pg_name))
+                            .remote_as = Some(asn);
+                    }
                     proc.dynamic_peer_ranges.push(BgpDynamicPeerRange {
                         listen_range,
                         peer_group: (*pg_name).to_string(),
@@ -3211,6 +3220,20 @@ fn lower_eos_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<Struct
                 refs.push(StructureRef {
                     target: StructureId::new(StructureKind::RoutePolicy, *rm),
                     context: format!("router bgp {} redistribute ospf", proc.local_as),
+                    line_text: Some(child.to_string()),
+                });
+                return true;
+            }
+            ["rip"] => {
+                proc.redistribute_rip = true;
+                return true;
+            }
+            ["rip", "route-map", rm] => {
+                proc.redistribute_rip = true;
+                proc.redistribute_rip_policy = Some((*rm).to_string());
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, *rm),
+                    context: format!("router bgp {} redistribute rip", proc.local_as),
                     line_text: Some(child.to_string()),
                 });
                 return true;
@@ -3994,6 +4017,13 @@ fn emit_bgp_processes(
                 let line = proc.redistribute_ospf_policy.as_ref().map_or_else(
                     || "redistribute ospf".to_string(),
                     |rm| format!("redistribute ospf route-map {rm}"),
+                );
+                tree.add_child(parent_id, &line, false, false)?;
+            }
+            if proc.redistribute_rip {
+                let line = proc.redistribute_rip_policy.as_ref().map_or_else(
+                    || "redistribute rip".to_string(),
+                    |rm| format!("redistribute rip route-map {rm}"),
                 );
                 tree.add_child(parent_id, &line, false, false)?;
             }

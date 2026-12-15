@@ -5,6 +5,7 @@ use crate::platforms::arista_eos::canonicalize_port_token_cow;
 use crate::stp_codecs::{emit_junos_stp, lower_junos_stp_tokens};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
+use hier_config_ir::evpn::VxlanVniConfig;
 use hier_config_ir::isis::{
     IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess,
 };
@@ -146,6 +147,7 @@ impl PlatformCodec for JuniperJunosCodec {
         emit_routing_options_globals(&mut tree, model)?;
         emit_global_static_routes(&mut tree, &model.static_routes)?;
         emit_routing_instances(&mut tree, model)?;
+        emit_junos_evpn_vnis(&mut tree, model)?;
         emit_policy_options(&mut tree, model)?;
         emit_protocols_ospf(&mut tree, &model.ospf_processes, model)?;
         crate::ipv6_routing_codecs::emit_junos_ospf3(&mut tree, model)?;
@@ -193,6 +195,10 @@ struct JunosLowerState {
     bgp_multipath_relax: bool,
     /// Accumulated Junos SRX security zone/policy state.
     firewall: crate::firewall_codecs::JunosFirewallLowerState,
+    /// Pending VLAN-to-VNI mappings (`vlan_name`, `vni`).
+    pending_vlan_vnis: Vec<(String, u32)>,
+    /// Global or instance VTEP source interface (`switch-options vtep-source-interface <iface>`).
+    vtep_source_interface: Option<String>,
 }
 
 #[derive(Default)]
@@ -487,6 +493,20 @@ fn lower_set_tokens(
             lower_interface_tokens(iface, rest, line_text, node_id, model, state)
         }
         ["vlans", vlan_name, "vlan-id", vid_str] => lower_vlan_tokens(vlan_name, vid_str, model),
+        ["vlans", vlan_name, "vxlan", "vni", vni_s] => {
+            if let Ok(vni) = vni_s.parse::<u32>() {
+                state
+                    .pending_vlan_vnis
+                    .push(((*vlan_name).to_string(), vni));
+                true
+            } else {
+                false
+            }
+        }
+        ["switch-options", "vtep-source-interface", iface] => {
+            state.vtep_source_interface = Some((*iface).to_string());
+            true
+        }
         ["routing-options", rest @ ..] => {
             crate::ospf_vrf_codecs::lower_junos_rib_group_tokens(rest, line_text, model)
                 || lower_routing_options_tokens(DEFAULT_VRF, rest, line_text, node_id, state)
@@ -839,6 +859,29 @@ fn lower_routing_instance_tokens(
         ["vrf-target", ..] => {
             crate::ospf_vrf_codecs::lower_junos_vrf_target_tokens(vrf_name, rest, model)
         }
+        ["vtep-source-interface", iface] => {
+            ensure_vrf(model, vrf_name);
+            state.vtep_source_interface = Some((*iface).to_string());
+            true
+        }
+        [
+            "protocols",
+            "evpn",
+            "ip-prefix-routes" | "irb-symmetric-routing",
+            "vni",
+            vni_s,
+        ] => {
+            if let Ok(vni) = vni_s.parse::<u32>() {
+                ensure_vrf(model, vrf_name);
+                model
+                    .vxlan_vnis
+                    .entry(vni)
+                    .or_insert_with(|| VxlanVniConfig::l3(vni, vrf_name));
+                true
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -1110,7 +1153,63 @@ fn finalize_junos_state(
         consumed,
     );
     finalize_isis(state.isis, model);
+    finalize_junos_evpn_vnis(
+        state.pending_vlan_vnis,
+        state.vtep_source_interface.as_deref(),
+        model,
+    );
     crate::firewall_codecs::finalize_junos_firewall(state.firewall, model);
+}
+
+fn finalize_junos_evpn_vnis(
+    pending_vlan_vnis: Vec<(String, u32)>,
+    vtep_source_interface: Option<&str>,
+    model: &mut NeutralConfig,
+) {
+    for (vlan_name, vni) in pending_vlan_vnis {
+        if let Some(vid) = model.vlans.values().find_map(|v| {
+            (v.name.as_deref() == Some(vlan_name.as_str()) || format!("vlan{}", v.id) == vlan_name)
+                .then_some(v.id)
+        }) {
+            model
+                .vxlan_vnis
+                .entry(vni)
+                .or_insert_with(|| VxlanVniConfig::l2(vni, vid));
+        }
+    }
+
+    let resolved_vtep_ip = vtep_source_interface.and_then(|src| {
+        let iface = model.interfaces.get(src).or_else(|| {
+            src.strip_suffix(".0")
+                .and_then(|base| model.interfaces.get(base))
+        })?;
+        iface.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr()))
+    });
+
+    for cfg in model.vxlan_vnis.values_mut() {
+        if cfg.source_interface.is_none() {
+            cfg.source_interface = vtep_source_interface.map(str::to_string);
+        }
+        if cfg.vtep_ip.is_none() {
+            cfg.vtep_ip = resolved_vtep_ip;
+        }
+        if cfg.is_l3
+            && let Some(vrf_name) = cfg.vrf.as_deref()
+            && let Some(vrf) = model.vrfs.get(vrf_name)
+        {
+            if cfg.route_distinguisher.is_none() {
+                cfg.route_distinguisher.clone_from(&vrf.route_distinguisher);
+            }
+            if cfg.import_rts.is_empty() {
+                cfg.import_rts
+                    .extend(vrf.import_route_targets.iter().cloned());
+            }
+            if cfg.export_rts.is_empty() {
+                cfg.export_rts
+                    .extend(vrf.export_route_targets.iter().cloned());
+            }
+        }
+    }
 }
 
 fn finalize_pending_iface_vlans(
@@ -1650,6 +1749,35 @@ fn emit_routing_instances(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
                 false,
             )?;
         }
+        if !vrf.import_route_targets.is_empty()
+            && vrf.import_route_targets == vrf.export_route_targets
+        {
+            for rt in &vrf.import_route_targets {
+                tree.add_child(
+                    tree.root,
+                    &format!("set routing-instances {name} vrf-target target:{rt}"),
+                    false,
+                    false,
+                )?;
+            }
+        } else {
+            for rt in &vrf.import_route_targets {
+                tree.add_child(
+                    tree.root,
+                    &format!("set routing-instances {name} vrf-target import target:{rt}"),
+                    false,
+                    false,
+                )?;
+            }
+            for rt in &vrf.export_route_targets {
+                tree.add_child(
+                    tree.root,
+                    &format!("set routing-instances {name} vrf-target export target:{rt}"),
+                    false,
+                    false,
+                )?;
+            }
+        }
         for iface in model.interfaces.values() {
             if iface.vrf.as_deref() == Some(name.as_str()) {
                 let junos_if = if iface.name.contains('.') {
@@ -1669,6 +1797,52 @@ fn emit_routing_instances(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
             if route.vrf == *name {
                 emit_single_static_route(tree, Some(name), route)?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn emit_junos_evpn_vnis(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    if model.vxlan_vnis.is_empty() {
+        return Ok(());
+    }
+    if let Some(src) = model
+        .vxlan_vnis
+        .values()
+        .find_map(|cfg| cfg.source_interface.as_deref())
+    {
+        tree.add_child(
+            tree.root,
+            &format!("set switch-options vtep-source-interface {src}"),
+            false,
+            false,
+        )?;
+    }
+    for cfg in model.vxlan_vnis.values() {
+        if cfg.is_l3 {
+            if let Some(vrf) = &cfg.vrf {
+                tree.add_child(
+                    tree.root,
+                    &format!(
+                        "set routing-instances {vrf} protocols evpn ip-prefix-routes vni {}",
+                        cfg.vni
+                    ),
+                    false,
+                    false,
+                )?;
+            }
+        } else if let Some(vid) = cfg.vlan {
+            let vlan_name = model
+                .vlans
+                .get(&vid)
+                .and_then(|v| v.name.clone())
+                .unwrap_or_else(|| format!("vlan{vid}"));
+            tree.add_child(
+                tree.root,
+                &format!("set vlans {vlan_name} vxlan vni {}", cfg.vni),
+                false,
+                false,
+            )?;
         }
     }
     Ok(())

@@ -624,6 +624,9 @@ pub struct BgpProcess {
     /// Whether OSPF routes are redistributed into BGP.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redistribute_ospf: bool,
+    /// Whether RIP routes are redistributed into BGP.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_rip: bool,
     /// Optional policy applied when redistributing connected routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redistribute_connected_policy: Option<String>,
@@ -633,6 +636,9 @@ pub struct BgpProcess {
     /// Optional policy applied when redistributing OSPF routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redistribute_ospf_policy: Option<String>,
+    /// Optional policy applied when redistributing RIP routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redistribute_rip_policy: Option<String>,
     /// Optional MP-BGP IPv6 unicast (`address-family ipv6 unicast`) configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6_unicast: Option<BgpIpv6UnicastConfig>,
@@ -658,9 +664,11 @@ impl BgpProcess {
             redistribute_connected: false,
             redistribute_static: false,
             redistribute_ospf: false,
+            redistribute_rip: false,
             redistribute_connected_policy: None,
             redistribute_static_policy: None,
             redistribute_ospf_policy: None,
+            redistribute_rip_policy: None,
             ipv6_unicast: None,
         }
     }
