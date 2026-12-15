@@ -14,7 +14,8 @@ use hier_config_codecs::{lower_tree_model_only, parse_frr_cumulus_sonic_config};
 use hier_config_core::{Driver, Platform, parse_tree, reject_structured_format};
 use hier_config_ir::{
     AclAction, AclLine, BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
-    Ipv6Prefix, NeutralDeviceConfig, PortRange,
+    Ipv6Prefix, NeutralConfig, NeutralDeviceConfig, PortRange, PrefixList, PrefixListEntry,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
 };
 use hier_config_topology::{
     ExternalBgpAnnouncement, HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot,
@@ -849,6 +850,295 @@ fn is_arista_line(trimmed: &str) -> bool {
         || trimmed == "transceiver qsfp default-mode 4x10G"
         || trimmed.contains("cEOS")
         || trimmed.contains("EOS-")
+        || has_cidr_token_after(trimmed, "ip address ")
+        || has_cidr_token_after(trimmed, "ip route ")
+        || has_cidr_token_after(trimmed, "network ")
+}
+
+fn has_cidr_token_after(trimmed: &str, prefix: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(first) = rest.split_whitespace().next() else {
+        return false;
+    };
+    first.contains('/') && first.parse::<Ipv4Prefix>().is_ok()
+}
+
+#[derive(Default)]
+struct JunosPolicySupplement {
+    term_order: Vec<String>,
+    term_local_pref: BTreeMap<String, u32>,
+    term_metric: BTreeMap<String, u32>,
+    term_actions: BTreeMap<String, RoutePolicyAction>,
+    default_route_filters: Vec<Ipv4Prefix>,
+    default_action: Option<RoutePolicyAction>,
+}
+
+/// Propagates unconditional `route-map <name> permit <seq>` / `set weight <w>`
+/// clauses onto referencing BGP neighbors' `weight` field for EOS/IOS/NX-OS
+/// Batfish configs where `RoutePolicyStatement` does not model per-clause weight.
+fn normalize_route_map_weights(raw_text: &str, model: &mut NeutralConfig) {
+    let mut rm_weights: BTreeMap<String, u32> = BTreeMap::new();
+    let mut current_rm: Option<(String, bool, Option<u32>)> = None;
+
+    let flush = |cur: &mut Option<(String, bool, Option<u32>)>, out: &mut BTreeMap<String, u32>| {
+        if let Some((name, has_match, Some(weight))) = cur.take()
+            && !has_match
+        {
+            out.entry(name).or_insert(weight);
+        }
+    };
+
+    for line in raw_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') {
+            continue;
+        }
+        if line_indent_width(line) == 0 {
+            flush(&mut current_rm, &mut rm_weights);
+            if let Some(rest) = trimmed.strip_prefix("route-map ") {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                if toks.len() >= 2 && toks[1] == "permit" {
+                    current_rm = Some((toks[0].to_string(), false, None));
+                }
+            }
+        } else if let Some((_, has_match, weight_opt)) = &mut current_rm {
+            if trimmed.starts_with("match ") {
+                *has_match = true;
+            } else if let Some(w_str) = trimmed.strip_prefix("set weight ")
+                && let Ok(w) = w_str.trim().parse::<u32>()
+            {
+                *weight_opt = Some(w);
+            }
+        }
+    }
+    flush(&mut current_rm, &mut rm_weights);
+
+    if rm_weights.is_empty() {
+        return;
+    }
+
+    for proc in &mut model.bgp_processes {
+        for nbr in proc.neighbors.values_mut() {
+            if nbr.weight.is_none()
+                && let Some(pol) = nbr.import_policy.as_deref()
+                && let Some(&w) = rm_weights.get(pol)
+            {
+                nbr.weight = Some(w);
+            }
+        }
+    }
+}
+
+fn record_junos_term(entry: &mut JunosPolicySupplement, term_name: &str) {
+    if !entry.term_order.iter().any(|t| t == term_name) {
+        entry.term_order.push(term_name.to_string());
+    }
+}
+
+fn collect_junos_policy_supplements(
+    raw_text: &str,
+) -> (
+    BTreeMap<String, JunosPolicySupplement>,
+    Option<u32>,
+    Option<IpAddr>,
+) {
+    let mut policies: BTreeMap<String, JunosPolicySupplement> = BTreeMap::new();
+    let mut proto_local_as: Option<u32> = None;
+    let mut proto_local_addr: Option<IpAddr> = None;
+
+    for line in raw_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("set protocols bgp local-as ")
+            && let Some(asn_s) = rest.split_whitespace().next()
+            && let Ok(asn) = asn_s.parse::<u32>()
+        {
+            proto_local_as = Some(asn);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("set protocols bgp local-address ")
+            && let Some(ip_s) = rest.split_whitespace().next()
+            && let Ok(ip) = ip_s.parse::<IpAddr>()
+        {
+            proto_local_addr = Some(ip);
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("set policy-options policy-statement ") else {
+            continue;
+        };
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        match toks.as_slice() {
+            [pol, "term", term_name, "then", "local-preference", lp_s] => {
+                if let Ok(lp) = lp_s.parse::<u32>() {
+                    let entry = policies.entry((*pol).to_string()).or_default();
+                    record_junos_term(entry, term_name);
+                    entry.term_local_pref.insert((*term_name).to_string(), lp);
+                }
+            }
+            [pol, "term", term_name, "then", "metric", med_s] => {
+                if let Ok(med) = med_s.parse::<u32>() {
+                    let entry = policies.entry((*pol).to_string()).or_default();
+                    record_junos_term(entry, term_name);
+                    entry.term_metric.insert((*term_name).to_string(), med);
+                }
+            }
+            [pol, "term", term_name, "then", "accept"] => {
+                let entry = policies.entry((*pol).to_string()).or_default();
+                record_junos_term(entry, term_name);
+                entry
+                    .term_actions
+                    .insert((*term_name).to_string(), RoutePolicyAction::Permit);
+            }
+            [pol, "term", term_name, "then", "reject"] => {
+                let entry = policies.entry((*pol).to_string()).or_default();
+                record_junos_term(entry, term_name);
+                entry
+                    .term_actions
+                    .insert((*term_name).to_string(), RoutePolicyAction::Deny);
+            }
+            [pol, "from", "route-filter", cidr_s, "exact"] => {
+                if let Ok(pfx) = cidr_s.parse::<Ipv4Prefix>() {
+                    let entry = policies.entry((*pol).to_string()).or_default();
+                    if !entry.default_route_filters.contains(&pfx) {
+                        entry.default_route_filters.push(pfx);
+                    }
+                }
+            }
+            [pol, "then", "accept"] => {
+                policies
+                    .entry((*pol).to_string())
+                    .or_default()
+                    .default_action = Some(RoutePolicyAction::Permit);
+            }
+            [pol, "then", "reject"] => {
+                policies
+                    .entry((*pol).to_string())
+                    .or_default()
+                    .default_action = Some(RoutePolicyAction::Deny);
+            }
+            _ => {}
+        }
+    }
+
+    (policies, proto_local_as, proto_local_addr)
+}
+
+fn build_junos_policy_statements(
+    pol_name: &str,
+    sup: &JunosPolicySupplement,
+    default_action: RoutePolicyAction,
+    model: &mut NeutralConfig,
+) -> Vec<RoutePolicyStatement> {
+    if !sup.term_order.is_empty() {
+        return sup
+            .term_order
+            .iter()
+            .map(|term_name| {
+                let action = sup
+                    .term_actions
+                    .get(term_name)
+                    .copied()
+                    .unwrap_or(default_action);
+                let mut stmt = RoutePolicyStatement::new(action);
+                stmt.name = Some(term_name.clone());
+                stmt.set_local_preference = sup.term_local_pref.get(term_name).copied();
+                stmt.set_metric = sup.term_metric.get(term_name).copied();
+                stmt
+            })
+            .collect();
+    }
+    if !sup.default_route_filters.is_empty() {
+        let filter_list_name = format!("__junos_rf_{pol_name}");
+        let entries = sup
+            .default_route_filters
+            .iter()
+            .enumerate()
+            .map(|(i, &prefix)| PrefixListEntry {
+                sequence: u32::try_from((i + 1) * 10).ok(),
+                action: AclAction::Permit,
+                prefix: IpPrefix::V4(prefix),
+                min_prefix_len: None,
+                max_prefix_len: None,
+            })
+            .collect();
+        model.prefix_lists.insert(
+            filter_list_name.clone(),
+            PrefixList {
+                name: filter_list_name.clone(),
+                entries,
+            },
+        );
+        let mut stmt = RoutePolicyStatement::new(default_action);
+        stmt.match_prefix_lists.push(filter_list_name);
+        return vec![stmt];
+    }
+    vec![RoutePolicyStatement::new(default_action)]
+}
+
+/// Normalizes Junos policy-level (`policy-statement <name> from/then ...`
+/// without `term`) statements, term fallthrough to policy-level default
+/// actions, protocol-level BGP `local-as`/`local-address`, and BGP
+/// export-policy main-RIB route origination for Batfish snapshot configs.
+fn normalize_junos_batfish_policies(raw_text: &str, model: &mut NeutralConfig) {
+    let (policies, proto_local_as, proto_local_addr) = collect_junos_policy_supplements(raw_text);
+
+    if proto_local_as.is_some() || proto_local_addr.is_some() {
+        for proc in &mut model.bgp_processes {
+            if let Some(asn) = proto_local_as
+                && proc.local_as == 0
+            {
+                proc.local_as = asn;
+            }
+            if let Some(ip) = proto_local_addr {
+                for nbr in proc.neighbors.values_mut() {
+                    if nbr.local_address.is_none() {
+                        nbr.local_address = Some(ip);
+                    }
+                }
+                if proc.router_id.is_none()
+                    && let IpAddr::V4(v4) = ip
+                {
+                    proc.router_id = Some(v4);
+                }
+            }
+        }
+    }
+
+    for (pol_name, sup) in policies {
+        if !model.route_policies.contains_key(&pol_name)
+            && let Some(default_action) = sup.default_action
+        {
+            let statements = build_junos_policy_statements(&pol_name, &sup, default_action, model);
+            model.route_policies.insert(
+                pol_name.clone(),
+                RoutePolicy {
+                    name: pol_name.clone(),
+                    statements,
+                },
+            );
+        }
+
+        // Junos BGP export policies originate matching main-RIB prefixes into BGP.
+        if sup.default_action == Some(RoutePolicyAction::Permit)
+            && !sup.default_route_filters.is_empty()
+        {
+            for proc in &mut model.bgp_processes {
+                let uses_export = proc.neighbors.values().any(|nbr| {
+                    nbr.export_policy.as_deref() == Some(pol_name.as_str())
+                        || nbr.export_policy_chain.iter().any(|p| p == &pol_name)
+                });
+                if uses_export {
+                    for &cidr in &sup.default_route_filters {
+                        let ip_pfx = IpPrefix::V4(cidr);
+                        if !proc.networks.contains(&ip_pfx) {
+                            proc.networks.push(ip_pfx);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn should_strip_batfish_line(platform: Platform, line: &str) -> bool {
@@ -1064,11 +1354,19 @@ fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, Sn
             });
         }
     };
-    let model = lower_tree_model_only(tree).map_err(|err| SnapshotLoadError::ConfigLower {
+    let mut model = lower_tree_model_only(tree).map_err(|err| SnapshotLoadError::ConfigLower {
         path: task.confined_file.clone(),
         platform,
         message: err.to_string(),
     })?;
+    if platform == Platform::JuniperJunos {
+        normalize_junos_batfish_policies(&raw_text, &mut model);
+    } else if matches!(
+        platform,
+        Platform::AristaEos | Platform::CiscoIos | Platform::CiscoNxos
+    ) {
+        normalize_route_map_weights(&raw_text, &mut model);
+    }
     let device = NeutralDeviceConfig::from_model(model);
     let device_name = device
         .model

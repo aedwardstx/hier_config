@@ -4,7 +4,8 @@
 
 use hier_config_ir::{
     BgpNeighbor, BgpProcess, DEFAULT_VRF, IpPrefix, Ipv4Prefix, LbAlgorithm, LoadBalancerPool,
-    NeutralConfig, NeutralInterface, PoolMember, SnatMode, VirtualServer,
+    NatDirection, NatKind, NatPool, NatRule, NeutralConfig, NeutralInterface, PoolMember, SnatMode,
+    VirtualServer,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -41,23 +42,92 @@ pub fn emit_lb_config(vendor: LbVendor, model: &NeutralConfig) -> String {
     }
 }
 
-/// Parses F5 BIG-IP `ltm pool` and `ltm virtual` blocks into `model`.
+/// Parses F5 BIG-IP `ltm snatpool`, `ltm monitor`, `ltm rule`, `ltm pool`, and
+/// `ltm virtual` blocks into `model`.
+#[allow(clippy::cognitive_complexity)]
 pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
     let lines: Vec<&str> = text.lines().collect();
-    let mut idx = 0;
+    let mut snatpools: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+    let mut monitors: BTreeMap<String, String> = BTreeMap::new();
+    let mut irule_pools: BTreeMap<String, String> = BTreeMap::new();
 
+    // Pass 1: collect `ltm snatpool`, `ltm monitor`, and `ltm rule` definitions
+    // so forward/reverse references from `ltm pool` and `ltm virtual` resolve cleanly.
+    let mut idx = 0;
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if let Some(rest) = trimmed.strip_prefix("ltm snatpool ") {
+            let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
+            let (block, next_idx) = collect_brace_block(&lines, idx);
+            let members = parse_f5_snatpool_members(&block);
+            if !members.is_empty() {
+                let v4_members: Vec<Ipv4Addr> = members
+                    .iter()
+                    .filter_map(|ip| match ip {
+                        IpAddr::V4(v4) => Some(*v4),
+                        IpAddr::V6(_) => None,
+                    })
+                    .collect();
+                if let (Some(&start_ip), Some(&end_ip)) =
+                    (v4_members.iter().min(), v4_members.iter().max())
+                {
+                    model.nat_pools.insert(
+                        name.clone(),
+                        NatPool {
+                            name: name.clone(),
+                            start_ip,
+                            end_ip,
+                            prefix_len: 32,
+                        },
+                    );
+                }
+                snatpools.insert(name, members);
+            }
+            idx = next_idx;
+        } else if let Some(rest) = trimmed.strip_prefix("ltm monitor ") {
+            let header = rest.trim_end_matches('{').trim();
+            let mut parts = header.split_whitespace();
+            if let (Some(kind), Some(raw_name)) = (parts.next(), parts.next()) {
+                let mon_name = strip_f5_partition(raw_name).to_string();
+                monitors.insert(mon_name, kind.to_ascii_lowercase());
+            }
+            let (_block, next_idx) = if trimmed.contains('{') {
+                collect_brace_block(&lines, idx)
+            } else {
+                (Vec::new(), idx + 1)
+            };
+            idx = next_idx;
+        } else if let Some(rest) = trimmed.strip_prefix("ltm rule ") {
+            let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
+            let (block, next_idx) = collect_brace_block(&lines, idx);
+            if let Some(pool_name) = parse_f5_irule_default_pool(&block) {
+                irule_pools.insert(name, pool_name);
+            }
+            idx = next_idx;
+        } else {
+            idx += 1;
+        }
+    }
+
+    // Pass 2: parse `ltm pool` and `ltm virtual` using collected tables.
+    idx = 0;
     while idx < lines.len() {
         let trimmed = lines[idx].trim();
         if let Some(rest) = trimmed.strip_prefix("ltm pool ") {
             let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
             let (block, next_idx) = collect_brace_block(&lines, idx);
-            let pool = parse_f5_pool_block(&name, &block);
+            let pool = parse_f5_pool_block(&name, &block, &monitors);
             model.lb_pools.insert(name, pool);
             idx = next_idx;
         } else if let Some(rest) = trimmed.strip_prefix("ltm virtual ") {
             let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
             let (block, next_idx) = collect_brace_block(&lines, idx);
-            if let Some(vs) = parse_f5_virtual_block(&name, &block) {
+            if let Some((vs, snat_rule)) =
+                parse_f5_virtual_block(&name, &block, &snatpools, &irule_pools)
+            {
+                if let Some(rule) = snat_rule {
+                    model.nat_rules.push(rule);
+                }
                 model.virtual_servers.insert(name, vs);
             }
             idx = next_idx;
@@ -159,6 +229,10 @@ pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
             {
                 servers.insert(name.to_string(), ip);
             }
+        } else if let Some(rest) = trimmed.strip_prefix("ip nat pool ")
+            && let Some(nat_pool) = parse_a10_nat_pool(rest)
+        {
+            model.nat_pools.insert(nat_pool.name.clone(), nat_pool);
         }
     }
 
@@ -188,9 +262,12 @@ pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
                 && let Ok(vip) = ip_str.parse::<IpAddr>()
             {
                 let (children, next_idx) = collect_indented_block(&lines, idx + 1, base_indent);
-                for vs in parse_a10_virtual_server(name, vip, &children) {
+                let (vservers, snat_rules) =
+                    parse_a10_virtual_server(name, vip, &children, &model.nat_pools);
+                for vs in vservers {
                     model.virtual_servers.insert(vs.name.clone(), vs);
                 }
+                model.nat_rules.extend(snat_rules);
                 idx = next_idx;
                 continue;
             }
@@ -674,7 +751,156 @@ fn apply_haproxy_backend_line(
     }
 }
 
-fn parse_f5_pool_block(name: &str, block: &[&str]) -> LoadBalancerPool {
+fn parse_f5_snatpool_members(block: &[&str]) -> Vec<IpAddr> {
+    let mut members = Vec::new();
+    let mut in_members = false;
+    let mut depth = 0i32;
+
+    for raw in block {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !in_members {
+            if let Some(after) = trimmed.strip_prefix("members")
+                && after.trim_start().starts_with('{')
+            {
+                in_members = true;
+                let opens = i32::try_from(trimmed.matches('{').count()).unwrap_or(0);
+                let closes = i32::try_from(trimmed.matches('}').count()).unwrap_or(0);
+                depth = opens - closes;
+                // Handle inline `members { /Common/198.51.100.1 198.51.100.2 }`
+                if let Some((_, inner)) = trimmed.split_once('{') {
+                    let inner = inner.trim_end_matches('}').trim();
+                    for tok in inner.split_whitespace() {
+                        let cleaned =
+                            strip_f5_partition(tok.trim_matches(|c| c == '{' || c == '}'));
+                        if let Ok(ip) = cleaned.parse::<IpAddr>()
+                            && !members.contains(&ip)
+                        {
+                            members.push(ip);
+                        }
+                    }
+                }
+                if depth <= 0 {
+                    in_members = false;
+                }
+            }
+            continue;
+        }
+
+        let opens = i32::try_from(trimmed.matches('{').count()).unwrap_or(0);
+        let closes = i32::try_from(trimmed.matches('}').count()).unwrap_or(0);
+        let next_depth = depth + opens - closes;
+
+        for tok in trimmed.split_whitespace() {
+            let cleaned = strip_f5_partition(tok.trim_matches(|c| c == '{' || c == '}'));
+            if let Ok(ip) = cleaned.parse::<IpAddr>()
+                && !members.contains(&ip)
+            {
+                members.push(ip);
+            }
+        }
+
+        depth = next_depth;
+        if depth <= 0 {
+            in_members = false;
+        }
+    }
+
+    members
+}
+
+fn parse_f5_irule_default_pool(block: &[&str]) -> Option<String> {
+    let mut first_pool: Option<String> = None;
+    let mut fallback_pool: Option<String> = None;
+    let mut in_fallback_branch = false;
+    let mut fallback_depth = 0i32;
+
+    for raw in block {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let opens = i32::try_from(trimmed.matches('{').count()).unwrap_or(0);
+        let closes = i32::try_from(trimmed.matches('}').count()).unwrap_or(0);
+
+        if trimmed.contains("else") && trimmed.ends_with('{')
+            || trimmed.starts_with("default") && trimmed.ends_with('{')
+        {
+            in_fallback_branch = true;
+            fallback_depth = 1;
+        } else if in_fallback_branch {
+            fallback_depth += opens - closes;
+            if fallback_depth <= 0 {
+                in_fallback_branch = false;
+            }
+        }
+
+        // Look for `pool <pool_name>` statements (skipping `[active_members ...]`).
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[0] == "pool" {
+                let candidate = pair[1].trim_matches(|c: char| {
+                    c == '"' || c == ';' || c == '{' || c == '}' || c == ']'
+                });
+                if !candidate.is_empty()
+                    && !candidate.starts_with('$')
+                    && !candidate.starts_with('[')
+                {
+                    let pool_name = strip_f5_partition(candidate).to_string();
+                    if first_pool.is_none() {
+                        first_pool = Some(pool_name.clone());
+                    }
+                    if in_fallback_branch {
+                        fallback_pool = Some(pool_name);
+                    }
+                }
+            }
+        }
+    }
+
+    fallback_pool.or(first_pool)
+}
+
+fn parse_f5_monitor_ref(raw: &str, monitors: &BTreeMap<String, String>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+
+    // Handle `min <n> of { /Common/mon_a /Common/mon_b }` or `/Common/mon_a and /Common/mon_b`.
+    let candidates: Vec<&str> = if let Some((_, inner)) = trimmed.split_once('{') {
+        inner
+            .trim_end_matches('}')
+            .split_whitespace()
+            .filter(|t| !t.is_empty() && *t != "and")
+            .collect()
+    } else {
+        trimmed
+            .split_whitespace()
+            .filter(|t| !t.is_empty() && *t != "and" && *t != "min" && *t != "of")
+            .collect()
+    };
+
+    // Prefer a candidate that matches a declared `ltm monitor` stanza, else first token.
+    for cand in &candidates {
+        let stripped = strip_f5_partition(cand.trim_matches(|c| c == '{' || c == '}'));
+        if monitors.contains_key(stripped) {
+            return Some(stripped.to_string());
+        }
+    }
+
+    candidates
+        .first()
+        .map(|cand| strip_f5_partition(cand.trim_matches(|c| c == '{' || c == '}')).to_string())
+}
+
+fn parse_f5_pool_block(
+    name: &str,
+    block: &[&str],
+    monitors: &BTreeMap<String, String>,
+) -> LoadBalancerPool {
     let mut pool = LoadBalancerPool::new(name);
     let mut idx = 0;
 
@@ -684,7 +910,7 @@ fn parse_f5_pool_block(name: &str, block: &[&str]) -> LoadBalancerPool {
             pool.algorithm = parse_f5_algorithm(rest.trim());
             idx += 1;
         } else if let Some(rest) = trimmed.strip_prefix("monitor ") {
-            pool.health_monitor = Some(strip_f5_partition(rest.trim()).to_string());
+            pool.health_monitor = parse_f5_monitor_ref(rest, monitors);
             idx += 1;
         } else if trimmed.starts_with("members ") && trimmed.ends_with('{') {
             let (members_block, next_idx) = collect_brace_block(block, idx);
@@ -755,13 +981,75 @@ fn parse_f5_members_block(block: &[&str], out: &mut Vec<PoolMember>) {
     }
 }
 
-fn parse_f5_virtual_block(name: &str, block: &[&str]) -> Option<VirtualServer> {
+fn build_lb_snat_nat_rule(
+    prefix: &str,
+    vs_name: &str,
+    pool_name: String,
+    vip: IpAddr,
+    vrf: &str,
+    match_acl: Option<String>,
+) -> NatRule {
+    NatRule {
+        name: format!("{prefix}-snat-{vs_name}-{pool_name}"),
+        direction: NatDirection::Source,
+        kind: NatKind::DynamicPool,
+        match_acl,
+        match_prefix: match vip {
+            IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).ok(),
+            IpAddr::V6(_) => None,
+        },
+        translated_prefix: None,
+        pool_name: Some(pool_name),
+        interface: None,
+        vrf: if vrf == DEFAULT_VRF {
+            None
+        } else {
+            Some(vrf.to_string())
+        },
+        overload: true,
+    }
+}
+
+fn collect_f5_rules_tokens(block: &[&str], idx: usize, out: &mut Vec<String>) -> usize {
+    let trimmed = block[idx].trim();
+    if let Some((_, inner)) = trimmed.split_once('{')
+        && trimmed.contains('}')
+    {
+        for tok in inner.trim_end_matches('}').split_whitespace() {
+            let rname = strip_f5_partition(tok).to_string();
+            if !rname.is_empty() {
+                out.push(rname);
+            }
+        }
+        return idx + 1;
+    }
+    let (rules_block, next_idx) = collect_brace_block(block, idx);
+    for rule_line in rules_block {
+        for tok in rule_line.split_whitespace() {
+            let cleaned = tok.trim_matches(|c| c == '{' || c == '}');
+            if !cleaned.is_empty() && !cleaned.starts_with('#') {
+                out.push(strip_f5_partition(cleaned).to_string());
+            }
+        }
+    }
+    next_idx
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn parse_f5_virtual_block(
+    name: &str,
+    block: &[&str],
+    snatpools: &BTreeMap<String, Vec<IpAddr>>,
+    irule_pools: &BTreeMap<String, String>,
+) -> Option<(VirtualServer, Option<NatRule>)> {
     let mut vrf = DEFAULT_VRF.to_string();
     let mut vip: Option<IpAddr> = None;
     let mut vip_port: Option<u16> = None;
     let mut protocol: Option<u8> = None;
     let mut pool_name: Option<String> = None;
+    let mut attached_rules: Vec<String> = Vec::new();
     let mut snat = SnatMode::None;
+    let mut snat_pool_name: Option<String> = None;
     let mut enabled = true;
     let mut source_filter_acl: Option<String> = None;
 
@@ -792,48 +1080,114 @@ fn parse_f5_virtual_block(name: &str, block: &[&str]) -> Option<VirtualServer> {
             idx += 1;
         } else if trimmed.starts_with("source-address-translation") && trimmed.ends_with('{') {
             let (snat_block, next_idx) = collect_brace_block(block, idx);
-            snat = parse_f5_snat_block(&snat_block);
+            let (parsed_snat, parsed_pool_name) = parse_f5_snat_block(&snat_block, snatpools);
+            snat = parsed_snat;
+            snat_pool_name = parsed_pool_name;
             idx = next_idx;
+        } else if trimmed.starts_with("rules") && trimmed.contains('{') {
+            idx = collect_f5_rules_tokens(block, idx, &mut attached_rules);
         } else {
             idx += 1;
         }
     }
 
-    Some(VirtualServer {
-        name: name.to_string(),
-        vrf,
-        vip: vip?,
-        vip_port,
-        protocol,
-        pool_name: pool_name?,
-        snat,
-        enabled,
-        source_filter_acl,
-    })
+    if pool_name.is_none() {
+        pool_name = attached_rules
+            .iter()
+            .find_map(|rule_name| irule_pools.get(rule_name).cloned());
+    }
+
+    let vip = vip?;
+    let pool_name = pool_name?;
+    let snat_rule = snat_pool_name.map(|sp_name| {
+        build_lb_snat_nat_rule("f5", name, sp_name, vip, &vrf, source_filter_acl.clone())
+    });
+
+    Some((
+        VirtualServer {
+            name: name.to_string(),
+            vrf,
+            vip,
+            vip_port,
+            protocol,
+            pool_name,
+            snat,
+            enabled,
+            source_filter_acl,
+        },
+        snat_rule,
+    ))
 }
 
-fn parse_f5_snat_block(block: &[&str]) -> SnatMode {
+fn parse_f5_snat_block(
+    block: &[&str],
+    snatpools: &BTreeMap<String, Vec<IpAddr>>,
+) -> (SnatMode, Option<String>) {
     let mut is_automap = false;
     let mut pool_ip: Option<IpAddr> = None;
+    let mut pool_name: Option<String> = None;
 
     for line in block {
         let trimmed = line.trim();
         if trimmed == "type automap" {
             is_automap = true;
-        } else if let Some(rest) = trimmed.strip_prefix("pool ")
-            && let Ok(ip) = strip_f5_partition(rest.trim()).parse::<IpAddr>()
-        {
-            pool_ip = Some(ip);
+        } else if let Some(rest) = trimmed.strip_prefix("pool ") {
+            let ref_str = strip_f5_partition(rest.trim());
+            if let Ok(ip) = ref_str.parse::<IpAddr>() {
+                pool_ip = Some(ip);
+            } else if !ref_str.is_empty() {
+                pool_name = Some(ref_str.to_string());
+                if let Some(members) = snatpools.get(ref_str)
+                    && let Some(&first_ip) = members.first()
+                {
+                    pool_ip = Some(first_ip);
+                }
+            }
         }
     }
 
     if is_automap {
-        SnatMode::Automap
+        (SnatMode::Automap, None)
     } else if let Some(ip) = pool_ip {
-        SnatMode::Pool(ip)
+        (SnatMode::Pool(ip), pool_name)
     } else {
-        SnatMode::None
+        (SnatMode::None, pool_name)
     }
+}
+
+fn parse_a10_nat_pool(rest: &str) -> Option<NatPool> {
+    // `ip nat pool <name> <start_ip> <end_ip> netmask <mask_or_slash>`
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.len() < 5 {
+        return None;
+    }
+    let name = toks[0].to_string();
+    let start_ip = toks[1].parse::<Ipv4Addr>().ok()?;
+    let end_ip = toks[2].parse::<Ipv4Addr>().ok()?;
+    let mask_idx = toks.iter().position(|&t| t == "netmask")?;
+    let mask_tok = *toks.get(mask_idx + 1)?;
+    let prefix_len = if let Some(len_s) = mask_tok.strip_prefix('/') {
+        len_s.parse::<u8>().ok()?
+    } else {
+        let mask = mask_tok.parse::<Ipv4Addr>().ok()?;
+        let bits = u32::from(mask);
+        if bits == 0 {
+            0
+        } else if (!bits).wrapping_add(1).is_power_of_two() {
+            u8::try_from(bits.count_ones()).ok()?
+        } else {
+            return None;
+        }
+    };
+    if prefix_len > 32 {
+        return None;
+    }
+    Some(NatPool {
+        name,
+        start_ip,
+        end_ip,
+        prefix_len,
+    })
 }
 
 fn parse_a10_service_group(
@@ -856,27 +1210,53 @@ fn parse_a10_service_group(
             pool.health_monitor = Some(rest.trim().to_string());
             idx += 1;
         } else if let Some(rest) = trimmed.strip_prefix("member ") {
-            let mut parts = rest.split_whitespace();
-            let target = parts.next();
-            let port = parts
-                .next()
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(0);
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            let (target_opt, port, extra_start) = if let Some(&first) = toks.first() {
+                if let Some((ip, p_opt)) = parse_ip_port(first)
+                    && p_opt.is_some()
+                {
+                    (Some((Some(ip), first)), p_opt.unwrap_or(0), 1)
+                } else if let Some((srv_part, port_part)) = first.rsplit_once(':')
+                    && let Ok(p) = port_part.parse::<u16>()
+                {
+                    (Some((None, srv_part)), p, 1)
+                } else {
+                    let p = toks.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+                    (Some((None, first)), p, 2)
+                }
+            } else {
+                (None, 0, 0)
+            };
+
             let (sub, next_idx) = collect_indented_block(children, idx + 1, indent);
 
-            if let Some(tok) = target
-                && let Some(ip) = tok
-                    .parse::<IpAddr>()
-                    .ok()
+            if let Some((direct_ip, tok)) = target_opt
+                && let Some(ip) = direct_ip
+                    .or_else(|| tok.parse::<IpAddr>().ok())
                     .or_else(|| servers.get(tok).copied())
             {
                 let mut member = PoolMember::new(ip, port);
+
+                // Parse inline `[priority|weight <w>]` tokens on the `member` line.
+                let mut k = extra_start;
+                while k < toks.len() {
+                    if (toks[k] == "weight" || toks[k] == "priority")
+                        && let Some(w) = toks.get(k + 1).and_then(|v| v.parse::<u32>().ok())
+                    {
+                        member.weight = w;
+                        k += 2;
+                        continue;
+                    }
+                    k += 1;
+                }
+
                 for sub_line in &sub {
                     let s = sub_line.trim();
                     if s == "disable" {
                         member.enabled = false;
                     } else if let Some(w) = s
                         .strip_prefix("weight ")
+                        .or_else(|| s.strip_prefix("priority "))
                         .and_then(|v| v.trim().parse().ok())
                     {
                         member.weight = w;
@@ -897,7 +1277,13 @@ fn parse_a10_service_group(
     pool
 }
 
-fn parse_a10_virtual_server(name: &str, vip: IpAddr, children: &[&str]) -> Vec<VirtualServer> {
+#[allow(clippy::cognitive_complexity)]
+fn parse_a10_virtual_server(
+    name: &str,
+    vip: IpAddr,
+    children: &[&str],
+    nat_pools: &BTreeMap<String, NatPool>,
+) -> (Vec<VirtualServer>, Vec<NatRule>) {
     let mut vrf = DEFAULT_VRF.to_string();
     let mut vs_enabled = true;
     let mut port_blocks: Vec<(Option<u16>, Option<u8>, Vec<&str>)> = Vec::new();
@@ -931,9 +1317,11 @@ fn parse_a10_virtual_server(name: &str, vip: IpAddr, children: &[&str]) -> Vec<V
 
     let multiple = port_blocks.len() > 1;
     let mut out = Vec::new();
+    let mut nat_rules = Vec::new();
     for (port, proto, sub) in port_blocks {
         let mut pool_name: Option<String> = None;
         let mut snat = SnatMode::None;
+        let mut snat_pool_ref: Option<String> = None;
         let mut enabled = vs_enabled;
         let mut source_filter_acl: Option<String> = None;
 
@@ -944,8 +1332,14 @@ fn parse_a10_virtual_server(name: &str, vip: IpAddr, children: &[&str]) -> Vec<V
             } else if s == "source-nat auto" {
                 snat = SnatMode::Automap;
             } else if let Some(rest) = s.strip_prefix("source-nat pool ") {
-                if let Ok(ip) = rest.trim().parse::<IpAddr>() {
+                let target = rest.trim();
+                if let Ok(ip) = target.parse::<IpAddr>() {
                     snat = SnatMode::Pool(ip);
+                } else if !target.is_empty() {
+                    snat_pool_ref = Some(target.to_string());
+                    if let Some(np) = nat_pools.get(target) {
+                        snat = SnatMode::Pool(IpAddr::V4(np.start_ip));
+                    }
                 }
             } else if s == "disable" {
                 enabled = false;
@@ -960,6 +1354,16 @@ fn parse_a10_virtual_server(name: &str, vip: IpAddr, children: &[&str]) -> Vec<V
             } else {
                 name.to_string()
             };
+            if let Some(np_name) = snat_pool_ref {
+                nat_rules.push(build_lb_snat_nat_rule(
+                    "a10",
+                    &vs_name,
+                    np_name,
+                    vip,
+                    &vrf,
+                    source_filter_acl.clone(),
+                ));
+            }
             out.push(VirtualServer {
                 name: vs_name,
                 vrf: vrf.clone(),
@@ -974,7 +1378,7 @@ fn parse_a10_virtual_server(name: &str, vip: IpAddr, children: &[&str]) -> Vec<V
         }
     }
 
-    out
+    (out, nat_rules)
 }
 
 fn collect_brace_block<'a>(lines: &[&'a str], start_idx: usize) -> (Vec<&'a str>, usize) {
@@ -1095,7 +1499,12 @@ fn format_ip_port(ip: IpAddr, port: u16) -> String {
 }
 
 fn parse_ip_protocol(raw: &str) -> Option<u8> {
-    if raw.eq_ignore_ascii_case("tcp") {
+    if raw.eq_ignore_ascii_case("tcp")
+        || raw.eq_ignore_ascii_case("http")
+        || raw.eq_ignore_ascii_case("https")
+        || raw.eq_ignore_ascii_case("tcp-proxy")
+        || raw.eq_ignore_ascii_case("ssl-proxy")
+    {
         Some(6)
     } else if raw.eq_ignore_ascii_case("udp") {
         Some(17)
