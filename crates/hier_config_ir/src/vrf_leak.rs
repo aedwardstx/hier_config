@@ -4,10 +4,11 @@
 //! Kept in a dedicated module so [`crate::schema::NeutralConfig`] stays
 //! modular and conflict-free across concurrent protocol work.
 
-use crate::primitives::IpPrefix;
+use crate::primitives::{IpPrefix, Ipv4Prefix};
 use crate::routing::OspfArea;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 
 /// OSPF area type governing Type-3 inter-area and Type-5/7 external LSA flooding.
 #[derive(
@@ -148,6 +149,30 @@ pub fn is_loopback_interface_name(iface_name: &str) -> bool {
     lower.starts_with("loopback") || lower.starts_with("lo")
 }
 
+/// `OSPFv2` virtual-link configuration (`area <transit-area> virtual-link <peer-rid>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OspfVirtualLink {
+    /// Non-backbone transit area traversed by the virtual link.
+    pub transit_area: OspfArea,
+    /// OSPF router ID of the remote virtual-link endpoint.
+    pub peer_router_id: Ipv4Addr,
+}
+
+/// OSPF ABR Type-3 summary range (`area <area> range <prefix> <mask> [not-advertise]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OspfAreaRange {
+    /// Source OSPF area whose intra-area routes are summarized or suppressed.
+    pub area_id: u32,
+    /// Summary prefix covering intra-area routes in `area_id`.
+    pub prefix: Ipv4Prefix,
+    /// When `true`, suppresses Type-3 summary advertisement (`not-advertise`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_advertise: bool,
+    /// Optional explicit summary cost (`cost <n>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<u32>,
+}
+
 /// Advanced OSPF configuration extending [`crate::routing::OspfProcess`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OspfAdvancedConfig {
@@ -172,6 +197,12 @@ pub struct OspfAdvancedConfig {
     /// Per-interface OSPF network type overrides keyed by canonical interface name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ospf_network_type: BTreeMap<String, OspfNetworkType>,
+    /// `OSPFv2` virtual links configured on this process (`area <transit> virtual-link <rid>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_links: Vec<OspfVirtualLink>,
+    /// ABR Type-3 summary ranges (`area <id> range <prefix> <mask> [not-advertise]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub area_ranges: Vec<OspfAreaRange>,
 }
 
 impl OspfAdvancedConfig {
@@ -185,6 +216,8 @@ impl OspfAdvancedConfig {
             && !self.max_metric_router_lsa
             && self.redistribute_policies.is_empty()
             && self.ospf_network_type.is_empty()
+            && self.virtual_links.is_empty()
+            && self.area_ranges.is_empty()
     }
 
     /// Resolves the effective [`OspfAreaType`] for `area_id`, falling back to
