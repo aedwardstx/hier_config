@@ -1549,8 +1549,11 @@ fn lower_firewall_vip(
                 direction: NatDirection::Destination,
                 kind: NatKind::Static,
                 match_acl: None,
-                match_prefix: Some(ext_pfx),
-                translated_prefix: Some(mapped_pfx),
+                match_prefix: Some(IpPrefix::V4(ext_pfx)),
+                translated_prefix: Some(IpPrefix::V4(mapped_pfx)),
+                ip_protocol: entry.protocol,
+                match_port: entry.extport,
+                translated_port: entry.mappedport.or(entry.extport),
                 pool_name: None,
                 interface: entry.extintf,
                 vrf: None,
@@ -1656,7 +1659,10 @@ fn lower_firewall_ippool(
                 kind: NatKind::DynamicPool,
                 match_acl: None,
                 match_prefix: None,
-                translated_prefix: translated_pfx,
+                translated_prefix: translated_pfx.map(IpPrefix::V4),
+                ip_protocol: None,
+                match_port: None,
+                translated_port: None,
                 pool_name: Some(name),
                 interface: None,
                 vrf: None,
@@ -1702,10 +1708,10 @@ fn emit_firewall_nat(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
         let section = tree.add_child(tree.root, "config firewall vip", false, false)?;
         for vip in vips {
             let edit = tree.add_child(section, &format!("edit \"{}\"", vip.name), false, false)?;
-            if let Some(ext) = vip.match_prefix {
+            if let Some(ext) = vip.match_ipv4_prefix() {
                 tree.add_child(edit, &format!("set extip {}", ext.addr()), false, false)?;
             }
-            if let Some(mapped) = vip.translated_prefix {
+            if let Some(mapped) = vip.translated_ipv4_prefix() {
                 tree.add_child(
                     edit,
                     &format!("set mappedip \"{}\"", mapped.addr()),

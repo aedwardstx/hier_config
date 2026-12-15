@@ -357,12 +357,12 @@ impl DetectLoopsQuestion {
             self.start_locations.clone()
         };
 
-        // Pre-prune provably loop-free IPv4 destination intervals via atomic-interval
+        // Pre-prune provably loop-free IPv4 and IPv6 destination intervals via atomic-interval
         // forwarding-graph cycle/depth analysis before running exact 5-tuple BDD verification.
         let prune = prune_loop_free_ipv4_intervals(dataplane, max_hops);
         if let Some(ref plan) = prune
             && plan.suspect_v4_prefixes.is_empty()
-            && !plan.has_ipv6
+            && plan.suspect_v6_prefixes.is_empty()
         {
             return Ok(AnswerTable::new("detect_loops", flow_traces_columns()));
         }
@@ -380,9 +380,9 @@ impl DetectLoopsQuestion {
                     let p_bdd = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, prefix)?;
                     scope_bdd = arena.or(scope_bdd, p_bdd)?;
                 }
-                if plan.has_ipv6 {
-                    let v6_bdd = HeaderSpace::encode_ipv6_only(&mut arena)?;
-                    scope_bdd = arena.or(scope_bdd, v6_bdd)?;
+                for &prefix in &plan.suspect_v6_prefixes {
+                    let p_bdd = HeaderSpace::encode_dst_ipv6_prefix(&mut arena, prefix)?;
+                    scope_bdd = arena.or(scope_bdd, p_bdd)?;
                 }
                 header_bdd = arena.and(header_bdd, scope_bdd)?;
                 if header_bdd.is_false() {
@@ -414,7 +414,7 @@ impl DetectLoopsQuestion {
 
 struct LoopPrunePlan {
     suspect_v4_prefixes: Vec<HsIpv4Prefix>,
-    has_ipv6: bool,
+    suspect_v6_prefixes: Vec<HsIpv6Prefix>,
 }
 
 #[derive(Clone, Copy)]
@@ -851,6 +851,8 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
     let snapshot = dataplane.snapshot();
     let mut suspect_set: BTreeSet<HsIpv4Prefix> = BTreeSet::new();
 
+    let mut suspect_v6_set: BTreeSet<HsIpv6Prefix> = BTreeSet::new();
+
     for device in snapshot.devices().values() {
         if !device.model.pbr_policies.is_empty() || !device.model.virtual_servers.is_empty() {
             return None;
@@ -860,9 +862,18 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
                 if rule.match_acl.is_some() {
                     return None;
                 }
-                let prefix = rule.match_prefix?;
-                let hs_prefix = HsIpv4Prefix::new(prefix.addr(), prefix.prefix_len()).ok()?;
-                suspect_set.insert(hs_prefix);
+                match rule.match_prefix? {
+                    hier_config_ir::IpPrefix::V4(prefix) => {
+                        let hs_prefix =
+                            HsIpv4Prefix::new(prefix.addr(), prefix.prefix_len()).ok()?;
+                        suspect_set.insert(hs_prefix);
+                    }
+                    hier_config_ir::IpPrefix::V6(prefix) => {
+                        let hs_prefix =
+                            HsIpv6Prefix::new(prefix.addr(), prefix.prefix_len()).ok()?;
+                        suspect_v6_set.insert(hs_prefix);
+                    }
+                }
             }
         }
     }
@@ -881,7 +892,7 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
     if num_vrfs == 0 {
         return Some(LoopPrunePlan {
             suspect_v4_prefixes: Vec::new(),
-            has_ipv6: false,
+            suspect_v6_prefixes: Vec::new(),
         });
     }
     let num_vrfs_u32 = u32::try_from(num_vrfs).ok()?;
@@ -1049,9 +1060,18 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         for (start, end) in intervals {
             push_interval_as_cidrs(start, end, &mut suspect_set);
         }
+        if has_ipv6 {
+            collect_suspect_ipv6_prefixes(
+                dataplane,
+                &vrf_list,
+                &vrf_indices,
+                max_hops,
+                &mut suspect_v6_set,
+            );
+        }
         return Some(LoopPrunePlan {
             suspect_v4_prefixes: suspect_set.into_iter().collect(),
-            has_ipv6,
+            suspect_v6_prefixes: suspect_v6_set.into_iter().collect(),
         });
     }
 
@@ -1245,10 +1265,375 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         push_interval_as_cidrs(start, end, &mut suspect_set);
     }
 
+    if has_ipv6 {
+        collect_suspect_ipv6_prefixes(
+            dataplane,
+            &vrf_list,
+            &vrf_indices,
+            max_hops,
+            &mut suspect_v6_set,
+        );
+    }
+
     Some(LoopPrunePlan {
         suspect_v4_prefixes: suspect_set.into_iter().collect(),
-        has_ipv6,
+        suspect_v6_prefixes: suspect_v6_set.into_iter().collect(),
     })
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn collect_suspect_ipv6_prefixes(
+    dataplane: &Dataplane,
+    vrf_list: &[(&str, &str)],
+    vrf_indices: &HashMap<(&str, &str), usize>,
+    max_hops: usize,
+    suspect_v6_set: &mut BTreeSet<HsIpv6Prefix>,
+) {
+    #[derive(Clone, Copy)]
+    struct V6Event {
+        pos: u128,
+        is_enter: bool,
+        plen: u8,
+        vrf_idx: u32,
+        target_id: u32,
+    }
+
+    const NO_TARGET: u32 = u32::MAX;
+    let snapshot = dataplane.snapshot();
+    let num_vrfs = vrf_list.len();
+    let num_vrfs_u32 = u32::try_from(num_vrfs).unwrap_or(u32::MAX - 1);
+
+    let mut l3_v6_by_node: HashMap<&str, Vec<(&str, u128, usize)>> = HashMap::new();
+    for edge in dataplane.topology().layer3.edges() {
+        let IpAddr::V6(peer_v6) = edge.ip2 else {
+            continue;
+        };
+        let dst_vrf = snapshot
+            .device(&edge.node2.node)
+            .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+            .and_then(|i| i.vrf.as_deref())
+            .unwrap_or(DEFAULT_VRF);
+        if let Some(&dst_idx) = vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf)) {
+            l3_v6_by_node
+                .entry(edge.node1.node.as_str())
+                .or_default()
+                .push((edge.node1.interface.as_str(), peer_v6.to_bits(), dst_idx));
+        }
+    }
+    for nbrs in l3_v6_by_node.values_mut() {
+        nbrs.sort_unstable_by_key(|x| x.1);
+    }
+
+    let mut multi_targets: Vec<Vec<usize>> = Vec::new();
+    let mut multi_intern: HashMap<Vec<usize>, u32> = HashMap::new();
+    let mut events: Vec<V6Event> = Vec::new();
+    let mut targets_buf: Vec<usize> = Vec::new();
+
+    for (vrf_idx, &(node, vrf)) in vrf_list.iter().enumerate() {
+        let Some(fib) = dataplane.vrf_fib(node, vrf) else {
+            continue;
+        };
+        if !fib.has_ipv6_entries() {
+            continue;
+        }
+        let vrf_u32 = u32::try_from(vrf_idx).unwrap_or(u32::MAX);
+        let node_nbrs = l3_v6_by_node.get(node).map_or(&[][..], Vec::as_slice);
+
+        for (prefix, actions) in fib.ipv6_entries_most_specific_first() {
+            targets_buf.clear();
+            for action in actions {
+                match action {
+                    FibAction::Forward {
+                        egress_iface,
+                        arp_ip,
+                    } => match arp_ip {
+                        Some(IpAddr::V6(nh)) => {
+                            let nh_bits = nh.to_bits();
+                            let start = node_nbrs.partition_point(|x| x.1 < nh_bits);
+                            for &(iface, bits, dst_idx) in &node_nbrs[start..] {
+                                if bits != nh_bits {
+                                    break;
+                                }
+                                if iface == egress_iface && !targets_buf.contains(&dst_idx) {
+                                    targets_buf.push(dst_idx);
+                                }
+                            }
+                        }
+                        None => {
+                            for &(iface, _, dst_idx) in node_nbrs {
+                                if iface == egress_iface && !targets_buf.contains(&dst_idx) {
+                                    targets_buf.push(dst_idx);
+                                }
+                            }
+                        }
+                        Some(IpAddr::V4(_)) => {}
+                    },
+                    FibAction::DeliverToSubnet { iface } => {
+                        for &(nif, bits, dst_idx) in node_nbrs {
+                            if nif == iface && prefix.contains(std::net::Ipv6Addr::from_bits(bits))
+                            {
+                                let peer_tid = u32::try_from(dst_idx).unwrap_or(NO_TARGET);
+                                events.push(V6Event {
+                                    pos: bits,
+                                    is_enter: true,
+                                    plen: 128,
+                                    vrf_idx: vrf_u32,
+                                    target_id: peer_tid,
+                                });
+                                if bits < u128::MAX {
+                                    events.push(V6Event {
+                                        pos: bits + 1,
+                                        is_enter: false,
+                                        plen: 128,
+                                        vrf_idx: vrf_u32,
+                                        target_id: peer_tid,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    FibAction::NextVrf(target_vrf) => {
+                        if let Some(&dst_idx) = vrf_indices.get(&(node, target_vrf.as_str()))
+                            && !targets_buf.contains(&dst_idx)
+                        {
+                            targets_buf.push(dst_idx);
+                        }
+                    }
+                    FibAction::Accept | FibAction::DropNullRoute => {}
+                }
+            }
+            targets_buf.sort_unstable();
+            let target_id = match targets_buf.as_slice() {
+                [] => NO_TARGET,
+                [single] => u32::try_from(*single).unwrap_or(NO_TARGET),
+                _ => {
+                    if let Some(&id) = multi_intern.get(&targets_buf) {
+                        id
+                    } else {
+                        let id = num_vrfs_u32 + u32::try_from(multi_targets.len()).unwrap_or(0);
+                        let owned = targets_buf.clone();
+                        multi_targets.push(owned.clone());
+                        multi_intern.insert(owned, id);
+                        id
+                    }
+                }
+            };
+
+            let plen = prefix.prefix_len();
+            let lo = prefix.network().to_bits();
+            let hi = if plen == 0 {
+                u128::MAX
+            } else if plen >= 128 {
+                lo
+            } else {
+                lo | (u128::MAX >> plen)
+            };
+            events.push(V6Event {
+                pos: lo,
+                is_enter: true,
+                plen,
+                vrf_idx: vrf_u32,
+                target_id,
+            });
+            if hi < u128::MAX {
+                events.push(V6Event {
+                    pos: hi + 1,
+                    is_enter: false,
+                    plen,
+                    vrf_idx: vrf_u32,
+                    target_id,
+                });
+            }
+        }
+    }
+
+    if events.is_empty() {
+        return;
+    }
+
+    events.sort_unstable_by_key(|e| (e.pos, e.is_enter));
+
+    let mut stacks: Vec<Vec<(u8, u32)>> = vec![Vec::new(); num_vrfs];
+    let mut active_target: Vec<u32> = vec![NO_TARGET; num_vrfs];
+    let mut active_vrfs: Vec<usize> = Vec::new();
+    let mut in_active: Vec<bool> = vec![false; num_vrfs];
+    let mut state: Vec<u8> = vec![0; num_vrfs];
+    let mut depth_memo: Vec<usize> = vec![0; num_vrfs];
+
+    let mut idx = 0usize;
+    while idx < events.len() {
+        let pos = events[idx].pos;
+        while idx < events.len() && events[idx].pos == pos {
+            let ev = events[idx];
+            idx += 1;
+            let v = ev.vrf_idx as usize;
+            let stack = &mut stacks[v];
+            if ev.is_enter {
+                let ins = stack.partition_point(|&(p, _)| p <= ev.plen);
+                stack.insert(ins, (ev.plen, ev.target_id));
+            } else if let Some(p) = stack
+                .iter()
+                .rposition(|&(pl, tid)| pl == ev.plen && tid == ev.target_id)
+            {
+                stack.remove(p);
+            }
+            let new_target = stack.last().map_or(NO_TARGET, |&(_, tid)| tid);
+            active_target[v] = new_target;
+            if new_target != NO_TARGET && !in_active[v] {
+                in_active[v] = true;
+                active_vrfs.push(v);
+            }
+        }
+
+        // Compact `active_vrfs` lazily if any became NO_TARGET.
+        active_vrfs.retain(|&v| {
+            let keep = active_target[v] != NO_TARGET;
+            if !keep {
+                in_active[v] = false;
+            }
+            keep
+        });
+
+        let hi = if idx < events.len() {
+            events[idx].pos - 1
+        } else {
+            u128::MAX
+        };
+        if active_vrfs.is_empty() {
+            continue;
+        }
+
+        // Fast check: a loop or path > max_hops (max_hops >= 2) requires at least one 2-hop edge.
+        let mut has_two_hop = max_hops < 2;
+        if !has_two_hop {
+            'outer: for &u in &active_vrfs {
+                let tid = active_target[u];
+                if tid < num_vrfs_u32 {
+                    if active_target[tid as usize] != NO_TARGET {
+                        has_two_hop = true;
+                        break;
+                    }
+                } else {
+                    for &dst in &multi_targets[(tid - num_vrfs_u32) as usize] {
+                        if active_target[dst] != NO_TARGET {
+                            has_two_hop = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if !has_two_hop {
+            continue;
+        }
+
+        // Exact 3-color DFS over `active_vrfs` to detect cycles or depth > max_hops.
+        let mut suspect = false;
+        for &u in &active_vrfs {
+            state[u] = 0;
+            depth_memo[u] = 0;
+        }
+        for &start_v in &active_vrfs {
+            if state[start_v] != 0 {
+                continue;
+            }
+            if v6_dfs_has_loop_or_deep(
+                start_v,
+                &active_target,
+                num_vrfs_u32,
+                &multi_targets,
+                max_hops,
+                &mut state,
+                &mut depth_memo,
+            ) {
+                suspect = true;
+                break;
+            }
+        }
+        if suspect {
+            push_v6_interval_as_cidrs(pos, hi, suspect_v6_set);
+        }
+    }
+}
+
+fn v6_dfs_has_loop_or_deep(
+    u: usize,
+    active_target: &[u32],
+    num_vrfs_u32: u32,
+    multi_targets: &[Vec<usize>],
+    max_hops: usize,
+    state: &mut [u8],
+    depth_memo: &mut [usize],
+) -> bool {
+    state[u] = 1;
+    let tid = active_target[u];
+    let mut best_depth = 0usize;
+    let mut check_edge = |dst: usize, best: &mut usize| -> bool {
+        if active_target[dst] == u32::MAX {
+            *best = (*best).max(1);
+            return *best > max_hops;
+        }
+        let dst_state = state[dst];
+        match dst_state {
+            1 => return true,
+            0 if v6_dfs_has_loop_or_deep(
+                dst,
+                active_target,
+                num_vrfs_u32,
+                multi_targets,
+                max_hops,
+                state,
+                depth_memo,
+            ) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        *best = (*best).max(1 + depth_memo[dst]);
+        *best > max_hops
+    };
+
+    if tid < num_vrfs_u32 {
+        if check_edge(tid as usize, &mut best_depth) {
+            return true;
+        }
+    } else if tid != u32::MAX {
+        for &dst in &multi_targets[(tid - num_vrfs_u32) as usize] {
+            if check_edge(dst, &mut best_depth) {
+                return true;
+            }
+        }
+    }
+    depth_memo[u] = best_depth;
+    state[u] = 2;
+    false
+}
+
+fn push_v6_interval_as_cidrs(mut lo: u128, hi: u128, out: &mut BTreeSet<HsIpv6Prefix>) {
+    loop {
+        let trailing = lo.trailing_zeros();
+        let rem = hi - lo;
+        let max_len = if rem == u128::MAX {
+            128
+        } else {
+            (rem + 1).ilog2()
+        };
+        let host_bits = trailing.min(max_len);
+        #[allow(clippy::cast_possible_truncation)]
+        let plen = (128 - host_bits) as u8;
+        if let Ok(pfx) = HsIpv6Prefix::new(std::net::Ipv6Addr::from_bits(lo), plen) {
+            out.insert(pfx);
+        }
+        if host_bits == 128 {
+            break;
+        }
+        let step = 1u128 << host_bits;
+        if lo > hi - (step - 1) || lo + (step - 1) == hi {
+            break;
+        }
+        lo += step;
+    }
 }
 
 fn forwarding_graph_has_loop_or_exceeds_hops(
@@ -1460,16 +1845,17 @@ fn is_symmetric_ecmp_entry(
         };
         let ep = hier_config_topology::NodeInterface::new(node, egress_iface);
         let mut peer_candidates = l3.neighbors(&ep).into_iter().filter(|edge| {
-            arp_ip.is_none_or(|nh| {
-                dataplane
-                    .snapshot()
-                    .device(&edge.node2.node)
-                    .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-                    .is_some_and(|i| match nh {
-                        IpAddr::V4(v4) => i.ipv4_addresses.iter().any(|a| a.addr() == v4),
-                        IpAddr::V6(v6) => i.ipv6_addresses.iter().any(|a| a.addr() == v6),
-                    })
-            })
+            edge.ip2.is_ipv6() == dst_ip.is_ipv6()
+                && arp_ip.is_none_or(|nh| {
+                    dataplane
+                        .snapshot()
+                        .device(&edge.node2.node)
+                        .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                        .is_some_and(|i| match nh {
+                            IpAddr::V4(v4) => i.ipv4_addresses.iter().any(|a| a.addr() == v4),
+                            IpAddr::V6(v6) => i.ipv6_addresses.iter().any(|a| a.addr() == v6),
+                        })
+                })
         });
         let Some(first_edge) = peer_candidates.next() else {
             return false;
@@ -1520,16 +1906,17 @@ fn is_symmetric_ecmp_entry(
             };
             let next_ep = hier_config_topology::NodeInterface::new(&cur_node, next_if);
             let mut peers = l3.neighbors(&next_ep).into_iter().filter(|edge| {
-                next_nh.is_none_or(|nh| {
-                    dataplane
-                        .snapshot()
-                        .device(&edge.node2.node)
-                        .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-                        .is_some_and(|i| match nh {
-                            IpAddr::V4(v4) => i.ipv4_addresses.iter().any(|a| a.addr() == v4),
-                            IpAddr::V6(v6) => i.ipv6_addresses.iter().any(|a| a.addr() == v6),
-                        })
-                })
+                edge.ip2.is_ipv6() == dst_ip.is_ipv6()
+                    && next_nh.is_none_or(|nh| {
+                        dataplane
+                            .snapshot()
+                            .device(&edge.node2.node)
+                            .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                            .is_some_and(|i| match nh {
+                                IpAddr::V4(v4) => i.ipv4_addresses.iter().any(|a| a.addr() == v4),
+                                IpAddr::V6(v6) => i.ipv6_addresses.iter().any(|a| a.addr() == v6),
+                            })
+                    })
             });
             let Some(edge) = peers.next() else {
                 break;
@@ -3303,7 +3690,7 @@ mod tests {
         }
 
         let plan = prune_loop_free_ipv4_intervals(&dp, MAX_TRACEROUTE_HOPS).expect("prune plan");
-        assert!(!plan.has_ipv6);
+        assert!(plan.suspect_v6_prefixes.is_empty());
         let contains_ip = |ip: Ipv4Addr| {
             plan.suspect_v4_prefixes.iter().any(|p| {
                 let net = p.addr().to_bits();
@@ -3378,7 +3765,7 @@ mod tests {
         let dp = Dataplane::from_snapshot(&snap);
         let plan = prune_loop_free_ipv4_intervals(&dp, MAX_TRACEROUTE_HOPS).expect("prune plan");
         assert_eq!(plan.suspect_v4_prefixes, Vec::<HsIpv4Prefix>::new());
-        assert!(!plan.has_ipv6);
+        assert!(plan.suspect_v6_prefixes.is_empty());
         let table = DetectLoopsQuestion::new()
             .execute(&dp)
             .expect("detect loops");

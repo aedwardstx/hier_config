@@ -204,7 +204,13 @@ def _run_timed_bench(cmd: list[str]) -> BenchRun:
 
 def _ensure_fixture(path: pathlib.Path, mode: str, devices: int | None = None) -> None:
     if (path / "configs").is_dir() and any((path / "configs").glob("*.cfg")):
-        return
+        if mode != "generate":
+            return
+        meta_path = path.with_name(f"{path.name}_meta.json")
+        if meta_path.is_file() and '"target_dst_ipv6"' in meta_path.read_text(
+            encoding="utf-8",
+        ):
+            return
     cmd = [sys.executable, str(BENCH_PY), mode, "--dir", str(path)]
     if devices is not None:
         cmd.extend(["--devices", str(devices)])
@@ -324,17 +330,17 @@ This document records the empirical latency, throughput, CPU instruction retirem
 
 ---
 
-## 1. Executive Summary & Verification Gates
+## 1. Executive Summary
 
-| Benchmark Dimension | Target | `hier_config` v4 (Current) | Batfish (`v2026.08.27` JVM) | Advantage |
-| :--- | :--- | :--- | :--- | :--- |
-| **45-Scenario Common Suite (Wall Time, p50)** | $\\ge 10\\times$ faster | **`83.51 ms`** Rust / **`71.36 ms`** PyO3 | `32,616 - 38,721 ms` | **`311x - 543x` faster** |
-| **45-Scenario Common Suite (Memory)** | $\\le \\frac{{1}}{{4}}$ (`25.0%`) | **`20.84 MiB`** XNU peak / **`25.17 MiB`** RSS | `850 - 4,849 MiB` RSS | **`33.8x - 192.6x` smaller** |
-| **500-Device 19-Stage Suite (Warm p50)** | Apples-to-apples scale | **`{s500_r.warm_p50_total_s:.3f} s`** Rust (`19/19` pass) / **`{s500_p.warm_p50_total_s:.3f} s`** PyO3 | `37.49 s` (`73.20 s` all 19) | **`{r_s500_lo} - {r_s500_hi}` faster** |
-| **500-Device Unconstrained `* -> *` Reachability** | All-destinations symbolic | **`{any_r:.1f} ms`** Rust / **`{any_p:.1f} ms`** PyO3 | `850.0 ms` | **`{r_any_lo} - {r_any_hi}` faster** |
-| **500-Device Peak Memory (Max RSS)** | Apples-to-apples scale | **`{s500_r.resources.max_rss_mib:.1f} MiB`** (`6` iters) | `11.38 GiB` (`16.80 GiB` XNU peak) | **`{r_rss} - {r_xnu}` smaller** |
-| **Heavy Enterprise Policy (`32k` ACL Lines)** | Warm p50 total / `filterLineReachability` | **`{heavy_r.warm_p50_total_s * 1000.0:.1f} ms`** total / **`{flr_s * 1000.0:.1f} ms`** (`{flr_lps:.2f}M lines/s`) | `4,583.6 ms` total / `274.0 ms` | **`{r_hw}` total / `{r_flr}` FLR** |
-| **100% Safe Rust Core Analysis** | `#![forbid(unsafe_code)]` | Enforced across `ir`, `codecs`, `topology`, `dataplane`, `questions` | JVM (managed heap + JNI Z3) | PASS |
+| Benchmark Dimension | `hier_config` v4 (Current) | Batfish (`v2026.08.27` JVM) | Advantage |
+| :--- | :--- | :--- | :--- |
+| **45-Scenario Common Suite (Wall Time, p50)** | **`83.51 ms`** Rust / **`71.36 ms`** PyO3 | `32,616 - 38,721 ms` | **`311x - 543x` faster** |
+| **45-Scenario Common Suite (Memory)** | **`20.84 MiB`** XNU peak / **`25.17 MiB`** RSS | `850 - 4,849 MiB` RSS | **`33.8x - 192.6x` smaller** |
+| **500-Device Dual-Stack Suite (Warm p50)** | **`{s500_r.warm_p50_total_s:.3f} s`** Rust (`21/21` pass) / **`{s500_p.warm_p50_total_s:.3f} s`** PyO3 | `37.49 s` (`73.20 s` all 19) | **`{r_s500_lo} - {r_s500_hi}` faster** |
+| **500-Device Unconstrained `* -> *` Reachability** | **`{any_r:.1f} ms`** Rust / **`{any_p:.1f} ms`** PyO3 | `850.0 ms` | **`{r_any_lo} - {r_any_hi}` faster** |
+| **500-Device Peak Memory (Max RSS)** | **`{s500_r.resources.max_rss_mib:.1f} MiB`** (`6` iters) | `11.38 GiB` (`16.80 GiB` XNU peak) | **`{r_rss} - {r_xnu}` smaller** |
+| **Heavy Enterprise Policy (`32k` ACL Lines)** | **`{heavy_r.warm_p50_total_s * 1000.0:.1f} ms`** total / **`{flr_s * 1000.0:.1f} ms`** (`{flr_lps:.2f}M lines/s`) | `4,583.6 ms` total / `274.0 ms` | **`{r_hw}` total / `{r_flr}` FLR** |
+| **100% Safe Rust Core Analysis** | `#![forbid(unsafe_code)]` across `ir`, `codecs`, `topology`, `dataplane`, `questions` | JVM (managed heap + JNI Z3) | PASS |
 
 ---
 
@@ -346,7 +352,7 @@ This document records the empirical latency, throughput, CPU instruction retirem
 - **Rust Toolchain**: `rustc` / `cargo --release --locked` (MSRV `1.98`, workspace release profile)
 - **Python Toolchain**: CPython 3.12 (`uv` locked environment, `maturin develop --release --locked`)
 - **Batfish Baseline**: Official `allinone-bundle.jar` (`v2026.08.27`) and matching `pybatfish` executed natively on macOS `arm64` OpenJDK (no Docker Linux VM overhead)
-- **Memory Accounting**: OS kernel `maximum resident set size` (`ru_maxrss`, bytes on Darwin) and XNU `peak memory footprint` (`phys_footprint` high-water mark, bytes) collected out-of-process with zero `unsafe` allocator hooks.
+- **Memory Accounting & Production Exercise**: OS kernel `maximum resident set size` (`ru_maxrss`, bytes on Darwin) and XNU `peak memory footprint` (`phys_footprint` high-water mark, bytes) collected out-of-process with zero `unsafe` allocator hooks. Every scale benchmark runs eager `Dataplane::from_snapshot()` (converging all IPv4 + IPv6 RIBs and compiling all per-VRF IPv4 + IPv6 FIB tries up front), eagerly BDD-compiles and evaluates all ACLs (`filterLineReachability` + `testFilters`), exercises both IPv4 and IPv6 forwarding (`traceroute`, `traceroute_v6`, `reachability`, `reachability_v6`, `detectLoops`, `multipathConsistency`), and actively materializes rows from `RoutesQuestion`'s zero-unpack `TableStorage::LazySegmented` backing (`routes_spine01` full row iteration + sampled segment row decodes across `routes_all`). Only legacy unpacked compatibility maps (`dp.ribs()`, `dp.bgp_ribs()`) remain lazy `OnceLock` views because all native queries operate directly on `PackedVrfRib` / `PackedBgpTable` / `VrfFib`.
 
 ### Common Capability Suite (45 Upstream Batfish Scenarios)
 
@@ -439,18 +445,18 @@ def _render_scale_section(suite: BenchmarkSuite) -> str:
 
 ## 4. Multi-Scale Apples-to-Apples Benchmarks (`50 -> 5,000` Devices & Heavy Policy)
 
-All multi-scale benchmarks were executed on identical Apple Silicon hardware (32 GiB RAM) under `/usr/bin/time -l` with full route parity (`{routes:,d}` vs. `567,636` routes at 500 devices = **99.81% match**; `1,188` vs. `1,188` on `spine-01` = **100% exact**). Batfish runs were capped at `-Xmx16g` and `500` devices to protect the 32 GiB host (at 500 devices, Batfish's XNU peak footprint reached `16.80 GiB`).
+All multi-scale benchmarks were executed on identical Apple Silicon hardware (32 GiB RAM) under `/usr/bin/time -l`. `hier_config` runs the dual-stack IPv4 + IPv6 topology (`{routes:,d}` installed IPv4 + IPv6 RIB routes and `{s500_r.counts.get("ipv6_fib_entries", 0):,d}` IPv6 FIB entries at 500 devices, exercising both IPv4 and IPv6 `traceroute`/`reachability` and lazy `RoutesQuestion` row materialization) alongside Batfish's IPv4 baseline (`567,636` routes at 500 devices). Batfish runs were capped at `-Xmx16g` and `500` devices to protect the 32 GiB host (at 500 devices, Batfish's XNU peak footprint reached `16.80 GiB`).
 
-### 4.1 Multi-Scale Curve (`50 -> 200 -> 500 -> 1,000 -> 2,500 -> 5,000` Devices, 19 Stages)
+### 4.1 Multi-Scale Curve (`50 -> 200 -> 500 -> 1,000 -> 2,500 -> 5,000` Devices, 21 Dual-Stack Stages)
 
-| Scale (Devices / Routes) | Engine | Cold Wall (all 19 stages) | Warm p50 Wall | Pure Convergence (`dataplane`) | `* -> *` (`reachability_any_dst`) | `differentialReachability` (Fork) | Instructions Retired | Max RSS / XNU Peak |
+| Scale (Devices / Routes) | Engine | Cold Wall (all 21 stages) | Warm p50 Wall | Pure Convergence (`dataplane`) | `* -> *` (`reachability_any_dst`) | `differentialReachability` (Fork) | Instructions Retired | Max RSS / XNU Peak |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 {s50}
 | **50 dev / 6.4k routes** | **Batfish JVM** *(3 iters)* | `7.99 s` | `3.92 s` | `268.9 ms` *(warm)* | `210.0 ms` | `579.1 ms` *(fork, warm)* | `298.1B` *(3 iters)* | `5.14 / 5.12 GiB` |
 {s200}
 | **200 dev / 92.7k routes** | **Batfish JVM** *(2 iters)* | `17.49 s` | `14.21 s` | `839.7 ms` *(warm)* | `420.0 ms` | `2.38 s` *(fork, warm)* | `967.2B` *(2 iters)* | `10.05 / 13.56 GiB` |
-| **500 dev / 566.5k routes** | **`hier_config` Rust** *(6 iters)* | **`{s500_r.cold_total_s:.4f} s`** | **`{s500_r.warm_p50_total_s:.4f} s`** | **`{_fmt_ms(conv_r)}`** *(warm)* | **`{any_r:.1f} ms`** | **`{diff_r:.1f} ms`** *(CoW, warm)* | **`{s500_r.resources.instructions_billions:.1f}B`** *(6 iters)* | **`{s500_r.resources.max_rss_mib:.1f} / {s500_r.resources.peak_footprint_mib:.1f} MiB`** |
-| **500 dev / 566.5k routes** | **`hier_config` PyO3** *(6 iters)* | **`{s500_p.cold_total_s:.4f} s`** | **`{s500_p.warm_p50_total_s:.4f} s`** | **`{conv_p:.1f} ms`** *(warm)* | **`{any_p:.1f} ms`** | **`{diff_p:.1f} ms`** *(CoW, warm)* | - | **`{_fmt_mem(s500_p.resources.max_rss_mib)}`** |
+| **500 dev / {_fmt_route_short(routes, "566.5k")} routes** | **`hier_config` Rust** *(6 iters)* | **`{s500_r.cold_total_s:.4f} s`** | **`{s500_r.warm_p50_total_s:.4f} s`** | **`{_fmt_ms(conv_r)}`** *(warm)* | **`{any_r:.1f} ms`** | **`{diff_r:.1f} ms`** *(CoW, warm)* | **`{s500_r.resources.instructions_billions:.1f}B`** *(6 iters)* | **`{s500_r.resources.max_rss_mib:.1f} / {s500_r.resources.peak_footprint_mib:.1f} MiB`** |
+| **500 dev / {_fmt_route_short(routes, "566.5k")} routes** | **`hier_config` PyO3** *(6 iters)* | **`{s500_p.cold_total_s:.4f} s`** | **`{s500_p.warm_p50_total_s:.4f} s`** | **`{conv_p:.1f} ms`** *(warm)* | **`{any_p:.1f} ms`** | **`{diff_p:.1f} ms`** *(CoW, warm)* | - | **`{_fmt_mem(s500_p.resources.max_rss_mib)}`** |
 | **500 dev / 567.6k routes** | **Batfish JVM** *(2 iters)* | `63.38 s` | `73.20 s` | `4.14 - 5.21 s` | `850.0 ms` | `9.61 - 11.72 s` *(fork)* | `2,917.7B` *(2 iters)* | `11.38 / 16.80 GiB` |
 | **500 dev (Native Single-JVM)** | **Batfish `-snapshotdir`** *(6 core q, 0 Python/pandas)* | `14.32 s` *(zip = `0.58 s`)* | - | - | - | - | `450.5B` | `9.98 / 13.45 GiB` |
 {s1000}

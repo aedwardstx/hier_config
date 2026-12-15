@@ -23,8 +23,8 @@ use hier_config_questions::{
     FilterLineReachabilityQuestion, FindMatchingFilterLinesQuestion, FleetUnknownsSummaryQuestion,
     IpOwnersQuestion, IpsecEdgesQuestion, IsisEdgesQuestion, IsisSessionCompatibilityQuestion,
     LinuxTcQosQuestion, LpmRoutesQuestion, MlagPropertiesQuestion, MultipathConsistencyQuestion,
-    NfvChainsQuestion, NodePropertiesQuestion, OspfSessionCompatibilityQuestion, OutliersQuestion,
-    PrefixTracerQuestion, ReachabilityQuestion, ReferencedStructuresQuestion,
+    NatRulesQuestion, NfvChainsQuestion, NodePropertiesQuestion, OspfSessionCompatibilityQuestion,
+    OutliersQuestion, PrefixTracerQuestion, ReachabilityQuestion, ReferencedStructuresQuestion,
     ResolveInterfaceSpecifierQuestion, ResolveNodeSpecifierQuestion, RoutesQuestion,
     SdWanPathsQuestion, SearchRoutePoliciesQuestion, StpTopologyQuestion, TestFiltersQuestion,
     TracerouteQuestion, UndefinedReferencesQuestion, UnknownsLedger, UnknownsLedgerQuestion,
@@ -1136,6 +1136,44 @@ impl PyNetworkSnapshot {
         }
         if let Some(f) = filters {
             question = question.with_filters(f);
+        }
+        let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns topology-wide NAT rules (IPv4, IPv6, NAT64, NAT66, L4 port-forwarding)
+    /// and optionally load-balancer destination-translation VIPs (`virtual_servers`).
+    #[pyo3(signature = (*, nodes = None, direction = None, include_virtual_servers = true))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn nat_rules(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] direction: Option<String>,
+        include_virtual_servers: bool,
+    ) -> PyResult<PyAnswerTable> {
+        let parsed_dir = match direction.as_deref() {
+            None => None,
+            Some(d) => match d.to_ascii_lowercase().as_str() {
+                "source" | "snat" => Some(hier_config_ir::NatDirection::Source),
+                "destination" | "dnat" => Some(hier_config_ir::NatDirection::Destination),
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "invalid NAT direction {other:?}; expected 'source'/'snat' or 'destination'/'dnat'"
+                    )));
+                }
+            },
+        };
+        let snapshot = self.snapshot_clone()?;
+        let mut question =
+            NatRulesQuestion::new().with_include_virtual_servers(include_virtual_servers);
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        if let Some(dir) = parsed_dir {
+            question = question.with_direction(dir);
         }
         let table = py.detach(move || question.execute(&snapshot));
         Ok(PyAnswerTable::from_table(table))

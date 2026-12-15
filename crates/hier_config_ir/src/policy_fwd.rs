@@ -2,7 +2,7 @@
 //! object-groups, static & dynamic NAT rules/pools, and Policy-Based Routing
 //! (PBR) policies.
 
-use crate::primitives::{IpProtocol, Ipv4Prefix, PortRange};
+use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -125,7 +125,7 @@ pub struct NatPool {
     pub prefix_len: u8,
 }
 
-/// Vendor-neutral IPv4 NAT translation rule.
+/// Vendor-neutral IPv4/IPv6/NAT64/NAT66 NAT and L4 port-forwarding rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NatRule {
     /// Logical rule identifier (explicit or synthesized).
@@ -134,15 +134,24 @@ pub struct NatRule {
     pub direction: NatDirection,
     /// Static or dynamic pool/overload translation.
     pub kind: NatKind,
-    /// Optional IPv4 ACL name matching packets eligible for this rule.
+    /// Optional ACL name matching packets eligible for this rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_acl: Option<String>,
-    /// Optional original IPv4 prefix matched by this rule.
+    /// Optional original IPv4 or IPv6 prefix matched by this rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub match_prefix: Option<Ipv4Prefix>,
-    /// Optional translated IPv4 prefix (for static 1:1 / prefix NAT).
+    pub match_prefix: Option<IpPrefix>,
+    /// Optional translated IPv4 or IPv6 prefix (for static 1:1 / prefix NAT, NAT64, NAT66).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub translated_prefix: Option<Ipv4Prefix>,
+    pub translated_prefix: Option<IpPrefix>,
+    /// Optional IP protocol number matched for L4 port-forwarding (e.g. `6` = TCP, `17` = UDP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_protocol: Option<u8>,
+    /// Optional original L4 port matched by this rule (destination port for DNAT, source port for SNAT).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_port: Option<u16>,
+    /// Optional translated L4 port emitted by this rule (port-forwarding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translated_port: Option<u16>,
     /// Optional NAT pool name (for [`NatKind::DynamicPool`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_name: Option<String>,
@@ -155,6 +164,69 @@ pub struct NatRule {
     /// Whether PAT/overload (`overload`) is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overload: bool,
+}
+
+impl NatRule {
+    /// Returns the matched IPv4 prefix, if `match_prefix` is IPv4.
+    #[must_use]
+    pub const fn match_ipv4_prefix(&self) -> Option<Ipv4Prefix> {
+        match self.match_prefix {
+            Some(IpPrefix::V4(pfx)) => Some(pfx),
+            _ => None,
+        }
+    }
+
+    /// Returns the translated IPv4 prefix, if `translated_prefix` is IPv4.
+    #[must_use]
+    pub const fn translated_ipv4_prefix(&self) -> Option<Ipv4Prefix> {
+        match self.translated_prefix {
+            Some(IpPrefix::V4(pfx)) => Some(pfx),
+            _ => None,
+        }
+    }
+
+    /// Returns the matched IPv6 prefix, if `match_prefix` is IPv6.
+    #[must_use]
+    pub const fn match_ipv6_prefix(&self) -> Option<Ipv6Prefix> {
+        match self.match_prefix {
+            Some(IpPrefix::V6(pfx)) => Some(pfx),
+            _ => None,
+        }
+    }
+
+    /// Returns the translated IPv6 prefix, if `translated_prefix` is IPv6.
+    #[must_use]
+    pub const fn translated_ipv6_prefix(&self) -> Option<Ipv6Prefix> {
+        match self.translated_prefix {
+            Some(IpPrefix::V6(pfx)) => Some(pfx),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this rule translates across IPv6 and IPv4 (NAT64 / NAT46).
+    #[must_use]
+    pub const fn is_nat64(&self) -> bool {
+        matches!(
+            (self.match_prefix, self.translated_prefix),
+            (Some(IpPrefix::V6(_)), Some(IpPrefix::V4(_)))
+                | (Some(IpPrefix::V4(_)), Some(IpPrefix::V6(_)))
+        )
+    }
+
+    /// Returns `true` when this rule translates IPv6 to IPv6 (NAT66 / `NPTv6`).
+    #[must_use]
+    pub const fn is_nat66(&self) -> bool {
+        matches!(
+            (self.match_prefix, self.translated_prefix),
+            (Some(IpPrefix::V6(_)), Some(IpPrefix::V6(_)))
+        )
+    }
+
+    /// Returns `true` when this rule performs L4 port translation.
+    #[must_use]
+    pub const fn has_port_translation(&self) -> bool {
+        self.match_port.is_some() || self.translated_port.is_some()
+    }
 }
 
 /// Single ordered rule inside a [`PbrPolicy`].

@@ -159,6 +159,90 @@ def _write_heavy_edges(configs_dir: pathlib.Path) -> int:
     return total_lines
 
 
+def _leaf_p2p(leaf_idx: int) -> tuple[int, int]:
+    return 100 + (leaf_idx // 64), (leaf_idx % 64) * 4
+
+
+def generate_dc_leaves(
+    configs_dir: pathlib.Path,
+    n_leaves: int,
+) -> tuple[int, int, int]:
+    """Write Cisco NX-OS DC leaf configs (VRFs, eBGP, OSPF, IPv6, shadowed ACLs)."""
+    total_lines = 0
+    total_acls = 0
+    total_routes = 0
+    for leaf_idx in range(1, n_leaves + 1):
+        octet_b, octet_c = _leaf_p2p(leaf_idx)
+        lan_base = f"172.{16 + (leaf_idx // 250)}.{leaf_idx % 250 + 1}"
+        lines = [
+            "!Command: show running-config",
+            f"hostname dc-leaf-{leaf_idx:04d}",
+            "feature ospf",
+            "feature bgp",
+            "vrf context CORP",
+            "vrf context DMZ",
+            "ip access-list LEAF_IN",
+            "  10 permit tcp 10.0.0.0/8 any eq 443",
+            "  20 permit tcp 10.0.0.0/8 any eq 80",
+            "  30 permit tcp 10.0.0.0/8 any eq 22",
+        ]
+        lines.extend(
+            f"  {rule_i * 10} permit tcp 172.16.{rule_i}.0/24 any eq {8000 + rule_i}"
+            for rule_i in range(4, 19)
+        )
+        lines.extend(
+            [
+                "  190 deny tcp 10.1.0.0/16 any eq 443",
+                "  200 permit ip any any",
+                "interface loopback0",
+                f"  ip address 10.254.{leaf_idx // 250}.{leaf_idx % 250 + 1}/32",
+                f"  ipv6 address 2001:db8:fe:{leaf_idx:x}::1/128",
+                "  ip router ospf 1 area 0.0.0.0",
+                "interface Ethernet1/1",
+                "  no switchport",
+                f"  ip address 10.{octet_b}.{octet_c}.2/30",
+                f"  ipv6 address 2001:db8:{octet_b:x}:{octet_c:x}::2/64",
+                "  ip router ospf 1 area 0.0.0.0",
+                "  ip access-group LEAF_IN in",
+                "  no shutdown",
+                "interface Ethernet1/2",
+                "  no switchport",
+                f"  ip address {lan_base}.1/24",
+                f"  ipv6 address 2001:db8:a:{leaf_idx:x}::1/64",
+                "  ip router ospf 1 area 0.0.0.0",
+                "  no shutdown",
+            ],
+        )
+        total_acls += 20
+        for route_i in range(1, 11):
+            lines.append(
+                f"ip route 192.{168 + (leaf_idx // 250)}.{leaf_idx % 250 + 1}.{route_i * 16}/28 {lan_base}.254",
+            )
+            total_routes += 1
+        for v6_i in range(1, 5):
+            lines.append(
+                f"ipv6 route 2001:db8:1{v6_i:02x}:{leaf_idx:x}::/64 2001:db8:a:{leaf_idx:x}::fe",
+            )
+            total_routes += 1
+        lines.extend(
+            [
+                "router ospf 1",
+                f"  router-id 10.254.{leaf_idx // 250}.{leaf_idx % 250 + 1}",
+                f"router bgp {65100 + (leaf_idx % 400)}",
+                f"  router-id 10.254.{leaf_idx // 250}.{leaf_idx % 250 + 1}",
+                f"  neighbor 10.{octet_b}.{octet_c}.1",
+                "    remote-as 65000",
+                "    address-family ipv4 unicast",
+                "  address-family ipv4 unicast",
+                f"    network {lan_base}.0/24",
+            ],
+        )
+        text = "\n".join((*lines, ""))
+        (configs_dir / f"dc-leaf-{leaf_idx:04d}.cfg").write_text(text, encoding="utf-8")
+        total_lines += text.count("\n")
+    return total_lines, total_acls, total_routes
+
+
 def _branch_p2p(branch_idx: int) -> tuple[int, int]:
     return 120 + (branch_idx // 64), (branch_idx % 64) * 4
 
@@ -195,6 +279,7 @@ def generate_branches(
         lan_base = branch_lan_prefix(branch_idx)
         lines = [
             f"hostname branch-{branch_idx:04d}",
+            "ipv6 unicast-routing",
             "ip access-list extended BRANCH_EDGE_IN",
             " permit tcp 10.0.0.0 0.255.255.255 any eq 443",
             " permit tcp 10.0.0.0 0.255.255.255 any eq 80",
@@ -210,23 +295,40 @@ def generate_branches(
                 " deny ip any any",
                 "interface Loopback0",
                 f" ip address 10.253.{branch_idx // 250}.{branch_idx % 250 + 1} 255.255.255.255",
+                f" ipv6 address 2001:db8:fd:{branch_idx:x}::1/128",
                 "interface GigabitEthernet0/0",
                 f" ip address 10.{octet_b}.{octet_c}.2 255.255.255.252",
+                f" ipv6 address 2001:db8:{octet_b:x}:{octet_c:x}::2/64",
+                *([" ipv6 ospf 1 area 0"] if branch_idx == n_branches else []),
                 " ip access-group BRANCH_EDGE_IN in",
                 " ip nat outside",
                 " no shutdown",
                 "interface GigabitEthernet0/1",
                 f" ip address {lan_base}.1 255.255.255.0",
+                f" ipv6 address 2001:db8:b:{branch_idx:x}::1/64",
+                *([" ipv6 ospf 1 area 0"] if branch_idx == n_branches else []),
                 " ip nat inside",
                 " no shutdown",
                 f"ip nat inside source static {lan_base}.10 198.51.{100 + (branch_idx // 250)}.{branch_idx % 250 + 1}",
                 f"ip route 100.{64 + (branch_idx // 250)}.{branch_idx % 250 + 1}.0 255.255.255.0 Null0",
             ],
         )
+        if branch_idx == n_branches:
+            lines.extend(
+                [
+                    "ipv6 router ospf 1",
+                    f" router-id 10.253.{branch_idx // 250}.{branch_idx % 250 + 1}",
+                ],
+            )
         total_acls += 24
         for route_i in range(1, 11):
             lines.append(
                 f"ip route 100.{80 + (branch_idx // 250)}.{branch_idx % 250 + 1}.{route_i * 16} 255.255.255.240 {lan_base}.254",
+            )
+            total_routes += 1
+        for v6_i in range(1, 5):
+            lines.append(
+                f"ipv6 route 2001:db8:2{v6_i:02x}:{branch_idx:x}::/64 2001:db8:b:{branch_idx:x}::fe",
             )
             total_routes += 1
         lines.extend(
@@ -266,9 +368,13 @@ def generate_wan_edges(
         lines = [
             f"set system host-name edge-{edge_idx:04d}",
             f"set interfaces lo0 unit 0 family inet address 10.252.{edge_idx // 250}.{edge_idx % 250 + 1}/32",
+            f"set interfaces lo0 unit 0 family inet6 address 2001:db8:fc:{edge_idx:x}::1/128",
             f"set interfaces ge-0/0/0 unit 0 family inet address 10.{octet_b}.{octet_c}.2/30",
+            f"set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:{octet_b:x}:{octet_c:x}::2/64",
             "set interfaces ge-0/0/0 unit 0 family inet filter input EDGE_FILTER",
             f"set interfaces ge-0/0/1 unit 0 family inet address {lan_base}.1/24",
+            f"set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:e:{edge_idx:x}::1/64",
+            f"set routing-options rib inet6.0 static route ::/0 next-hop 2001:db8:{octet_b:x}:{octet_c:x}::1",
             f"set routing-options router-id 10.252.{edge_idx // 250}.{edge_idx % 250 + 1}",
             f"set routing-options autonomous-system {65900 + (edge_idx % 400)}",
             "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
@@ -291,6 +397,12 @@ def generate_wan_edges(
             lines.append(
                 f"set routing-options static route 100.{100 + (edge_idx // 250)}.{edge_idx % 250 + 1}.{route_i * 16}/28 "
                 f"next-hop {lan_base}.254",
+            )
+            total_routes += 1
+        for v6_i in range(1, 5):
+            lines.append(
+                f"set routing-options rib inet6.0 static route 2001:db8:3{v6_i:02x}:{edge_idx:x}::/64 "
+                f"next-hop 2001:db8:e:{edge_idx:x}::fe",
             )
             total_routes += 1
         text = "\n".join((*lines, ""))

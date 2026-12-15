@@ -452,6 +452,7 @@ fn lower_nat_pool(
     true
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_nat_rule<F>(
     text: &str,
     node_id: NodeId,
@@ -475,17 +476,50 @@ where
 
     let rule_idx = model.nat_rules.len() + 1;
     if tokens[4] == "static" {
-        let (Ok(ip1), Ok(ip2)) = (tokens[5].parse::<Ipv4Addr>(), tokens[6].parse::<Ipv4Addr>())
-        else {
+        let (ip_protocol, ip1_str, port1, ip2_str, port2, tail) =
+            if tokens.len() >= 10 && matches!(tokens[5], "tcp" | "udp") {
+                let proto = if tokens[5] == "tcp" { 6u8 } else { 17u8 };
+                let (Ok(p1), Ok(p2)) = (tokens[7].parse::<u16>(), tokens[9].parse::<u16>()) else {
+                    return false;
+                };
+                (
+                    Some(proto),
+                    tokens[6],
+                    Some(p1),
+                    tokens[8],
+                    Some(p2),
+                    &tokens[10..],
+                )
+            } else if tokens.len() >= 7 {
+                (None, tokens[5], None, tokens[6], None, &tokens[7..])
+            } else {
+                return false;
+            };
+        let (Ok(ip1), Ok(ip2)) = (ip1_str.parse::<Ipv4Addr>(), ip2_str.parse::<Ipv4Addr>()) else {
             return false;
         };
-        let (vrf, _) = parse_nat_tail(&tokens[7..]);
-        let (direction, match_ip, trans_ip, prefix_name) = if is_inside {
-            (NatDirection::Source, ip1, ip2, "nat_inside_static")
+        let (vrf, _) = parse_nat_tail(tail);
+        let (direction, match_ip, match_port, trans_ip, translated_port, prefix_name) = if is_inside
+        {
+            (
+                NatDirection::Source,
+                ip1,
+                port1,
+                ip2,
+                port2,
+                "nat_inside_static",
+            )
         } else {
-            // ip nat outside source static <outside-global> <outside-local>
+            // ip nat outside source static [tcp|udp] <outside-global> [gport] <outside-local> [lport]
             // Inside-to-outside packets destined to <outside-local> are DNAT'd to <outside-global>.
-            (NatDirection::Destination, ip2, ip1, "nat_outside_static")
+            (
+                NatDirection::Destination,
+                ip2,
+                port2,
+                ip1,
+                port1,
+                "nat_outside_static",
+            )
         };
         let (Ok(match_prefix), Ok(translated_prefix)) =
             (Ipv4Prefix::new(match_ip, 32), Ipv4Prefix::new(trans_ip, 32))
@@ -497,12 +531,15 @@ where
             direction,
             kind: NatKind::Static,
             match_acl: None,
-            match_prefix: Some(match_prefix),
-            translated_prefix: Some(translated_prefix),
+            match_prefix: Some(hier_config_ir::IpPrefix::V4(match_prefix)),
+            translated_prefix: Some(hier_config_ir::IpPrefix::V4(translated_prefix)),
+            ip_protocol,
+            match_port,
+            translated_port,
             pool_name: None,
             interface: None,
             vrf,
-            overload: false,
+            overload: ip_protocol.is_some(),
         });
         consumed.mark(node_id);
         return true;
@@ -534,6 +571,9 @@ where
             match_acl: Some(acl_name.to_string()),
             match_prefix: None,
             translated_prefix: None,
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
             pool_name,
             interface,
             vrf,
@@ -667,16 +707,40 @@ fn emit_nat_rules(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
     for rule in &model.nat_rules {
         let mut line = match (rule.direction, rule.kind) {
             (NatDirection::Source, NatKind::Static) => {
-                let (Some(m), Some(t)) = (rule.match_prefix, rule.translated_prefix) else {
+                let (Some(m), Some(t)) = (rule.match_ipv4_prefix(), rule.translated_ipv4_prefix())
+                else {
                     continue;
                 };
-                format!("ip nat inside source static {} {}", m.addr(), t.addr())
+                if let (Some(proto), Some(mp), Some(tp)) =
+                    (rule.ip_protocol, rule.match_port, rule.translated_port)
+                {
+                    let p = if proto == 17 { "udp" } else { "tcp" };
+                    format!(
+                        "ip nat inside source static {p} {} {mp} {} {tp}",
+                        m.addr(),
+                        t.addr()
+                    )
+                } else {
+                    format!("ip nat inside source static {} {}", m.addr(), t.addr())
+                }
             }
             (NatDirection::Destination, NatKind::Static) => {
-                let (Some(m), Some(t)) = (rule.match_prefix, rule.translated_prefix) else {
+                let (Some(m), Some(t)) = (rule.match_ipv4_prefix(), rule.translated_ipv4_prefix())
+                else {
                     continue;
                 };
-                format!("ip nat outside source static {} {}", t.addr(), m.addr())
+                if let (Some(proto), Some(mp), Some(tp)) =
+                    (rule.ip_protocol, rule.match_port, rule.translated_port)
+                {
+                    let p = if proto == 17 { "udp" } else { "tcp" };
+                    format!(
+                        "ip nat outside source static {p} {} {tp} {} {mp}",
+                        t.addr(),
+                        m.addr()
+                    )
+                } else {
+                    format!("ip nat outside source static {} {}", t.addr(), m.addr())
+                }
             }
             (NatDirection::Source, NatKind::DynamicPool) => {
                 let Some(acl) = &rule.match_acl else {

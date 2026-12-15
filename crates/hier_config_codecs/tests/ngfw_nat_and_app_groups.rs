@@ -63,22 +63,22 @@ fn asa_twice_nat_respects_three_section_ordering() {
     assert_eq!(model.nat_rules[0].direction, NatDirection::Source);
     assert_eq!(model.nat_rules[0].kind, NatKind::Static);
     assert_eq!(
-        model.nat_rules[0].match_prefix,
+        model.nat_rules[0].match_ipv4_prefix(),
         Some("10.10.0.0/24".parse::<Ipv4Prefix>().expect("pfx"))
     );
     assert_eq!(
-        model.nat_rules[0].translated_prefix,
+        model.nat_rules[0].translated_ipv4_prefix(),
         Some("203.0.113.10/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
 
     assert!(model.nat_rules[1].name.ends_with("-dst"));
     assert_eq!(model.nat_rules[1].direction, NatDirection::Destination);
     assert_eq!(
-        model.nat_rules[1].match_prefix,
+        model.nat_rules[1].match_ipv4_prefix(),
         Some("198.51.100.50/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
     assert_eq!(
-        model.nat_rules[1].translated_prefix,
+        model.nat_rules[1].translated_ipv4_prefix(),
         Some("172.16.50.50/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
 
@@ -86,11 +86,11 @@ fn asa_twice_nat_respects_three_section_ordering() {
     assert_eq!(model.nat_rules[2].direction, NatDirection::Source);
     assert_eq!(model.nat_rules[2].kind, NatKind::Static);
     assert_eq!(
-        model.nat_rules[2].match_prefix,
+        model.nat_rules[2].match_ipv4_prefix(),
         Some("10.10.0.20/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
     assert_eq!(
-        model.nat_rules[2].translated_prefix,
+        model.nat_rules[2].translated_ipv4_prefix(),
         Some("203.0.113.20/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
 
@@ -99,7 +99,7 @@ fn asa_twice_nat_respects_three_section_ordering() {
     assert_eq!(model.nat_rules[3].kind, NatKind::DynamicPool);
     assert_eq!(model.nat_rules[3].pool_name.as_deref(), Some("MAPPED_S3"));
     assert_eq!(
-        model.nat_rules[3].translated_prefix,
+        model.nat_rules[3].translated_ipv4_prefix(),
         Some("203.0.113.30/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
 }
@@ -138,11 +138,11 @@ fn junos_srx_multi_pool_source_and_destination_nat() {
     assert_eq!(r0.kind, NatKind::DynamicPool);
     assert_eq!(r0.pool_name.as_deref(), Some("CORP_POOL"));
     assert_eq!(
-        r0.match_prefix,
+        r0.match_ipv4_prefix(),
         Some("10.1.0.0/16".parse::<Ipv4Prefix>().expect("pfx"))
     );
     assert_eq!(
-        r0.translated_prefix,
+        r0.translated_ipv4_prefix(),
         Some("203.0.113.0/28".parse::<Ipv4Prefix>().expect("pfx"))
     );
 
@@ -151,7 +151,7 @@ fn junos_srx_multi_pool_source_and_destination_nat() {
     assert_eq!(r1.direction, NatDirection::Source);
     assert_eq!(r1.pool_name.as_deref(), Some("GUEST_POOL"));
     assert_eq!(
-        r1.translated_prefix,
+        r1.translated_ipv4_prefix(),
         Some("198.51.100.0/29".parse::<Ipv4Prefix>().expect("pfx"))
     );
 
@@ -161,11 +161,11 @@ fn junos_srx_multi_pool_source_and_destination_nat() {
     assert_eq!(r2.kind, NatKind::Static);
     assert_eq!(r2.pool_name.as_deref(), Some("WEB_POOL"));
     assert_eq!(
-        r2.match_prefix,
+        r2.match_ipv4_prefix(),
         Some("203.0.113.50/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
     assert_eq!(
-        r2.translated_prefix,
+        r2.translated_ipv4_prefix(),
         Some("10.10.10.10/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
     assert!(r2.overload);
@@ -242,13 +242,16 @@ fn fortios_vip_portforward_dnat_ippool_snat_and_service_groups() {
     assert_eq!(vip_rule.direction, NatDirection::Destination);
     assert_eq!(vip_rule.kind, NatKind::Static);
     assert_eq!(
-        vip_rule.match_prefix,
+        vip_rule.match_ipv4_prefix(),
         Some("203.0.113.44/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
     assert_eq!(
-        vip_rule.translated_prefix,
+        vip_rule.translated_ipv4_prefix(),
         Some("10.20.0.10/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
+    assert_eq!(vip_rule.ip_protocol, Some(6));
+    assert_eq!(vip_rule.match_port, Some(443));
+    assert_eq!(vip_rule.translated_port, Some(8443));
     assert!(vip_rule.overload);
 
     let vs = model
@@ -276,7 +279,7 @@ fn fortios_vip_portforward_dnat_ippool_snat_and_service_groups() {
     assert_eq!(snat_rule.kind, NatKind::DynamicPool);
     assert_eq!(snat_rule.pool_name.as_deref(), Some("OUTBOUND_SNAT"));
     assert_eq!(
-        snat_rule.translated_prefix,
+        snat_rule.translated_ipv4_prefix(),
         Some("203.0.113.100/30".parse::<Ipv4Prefix>().expect("pfx"))
     );
     assert!(model.nat_pools.contains_key("OUTBOUND_SNAT"));

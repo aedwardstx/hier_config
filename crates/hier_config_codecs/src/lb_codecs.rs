@@ -995,10 +995,15 @@ fn build_lb_snat_nat_rule(
         kind: NatKind::DynamicPool,
         match_acl,
         match_prefix: match vip {
-            IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).ok(),
-            IpAddr::V6(_) => None,
+            IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).ok().map(IpPrefix::V4),
+            IpAddr::V6(v6) => hier_config_ir::Ipv6Prefix::new(v6, 128)
+                .ok()
+                .map(IpPrefix::V6),
         },
         translated_prefix: None,
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
         pool_name: Some(pool_name),
         interface: None,
         vrf: if vrf == DEFAULT_VRF {

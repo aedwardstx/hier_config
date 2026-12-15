@@ -317,6 +317,10 @@ impl DecTableRef<'_> {
         }
     }
 
+    const fn is_ipv6(self) -> bool {
+        matches!(self, Self::V6(_))
+    }
+
     fn peer_matches_nh(self, iface: &NeutralInterface, nh: IpAddr) -> bool {
         match (self, nh) {
             (Self::V4(_), IpAddr::V4(v4)) => iface.ipv4_addresses.iter().any(|a| a.addr() == v4),
@@ -1023,13 +1027,14 @@ impl<'a> FactoredReachabilityEngine<'a> {
                         .neighbors(&ep)
                         .into_iter()
                         .filter(|edge| {
-                            arp_ip.is_none_or(|nh| {
-                                self.dataplane
-                                    .snapshot()
-                                    .device(&edge.node2.node)
-                                    .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-                                    .is_some_and(|i| dec_table.peer_matches_nh(i, nh))
-                            })
+                            edge.ip2.is_ipv6() == dec_table.is_ipv6()
+                                && arp_ip.is_none_or(|nh| {
+                                    self.dataplane
+                                        .snapshot()
+                                        .device(&edge.node2.node)
+                                        .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                                        .is_some_and(|i| dec_table.peer_matches_nh(i, nh))
+                                })
                         })
                         .collect();
                     if peers.is_empty() {

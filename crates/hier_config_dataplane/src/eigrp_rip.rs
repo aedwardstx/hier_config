@@ -271,7 +271,7 @@ pub fn compute_eigrp_adjacencies(
     let mut seen: BTreeSet<(String, String, u32, String, String)> = BTreeSet::new();
 
     for edge in topology.layer3.edges() {
-        if edge.node1.node == edge.node2.node {
+        if edge.node1.node == edge.node2.node || !edge.ip1.is_ipv4() || !edge.ip2.is_ipv4() {
             continue;
         }
         let (Some(dev1), Some(dev2)) = (
@@ -681,7 +681,7 @@ pub(crate) fn compute_rip_peerings(
 ) -> Vec<RipPeering> {
     let mut peerings = Vec::new();
     for edge in topology.layer3.edges() {
-        if edge.node1.node == edge.node2.node {
+        if edge.node1.node == edge.node2.node || !edge.ip1.is_ipv4() || !edge.ip2.is_ipv4() {
             continue;
         }
         let (Some(dev1), Some(dev2)) = (

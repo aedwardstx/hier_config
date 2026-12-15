@@ -271,6 +271,84 @@ impl SymbolicCaches {
         }
     }
 
+    /// Encodes only snapshot-owned destination IPs that fall within `(node, iface)`'s
+    /// connected prefixes (avoiding encoding all 15,000+ `/128` IPv6 addresses in a
+    /// large fleet when `DeliverToSubnet` can only match destinations on `iface`).
+    #[allow(clippy::cognitive_complexity)]
+    fn owned_dst_bdd_for_iface(
+        &mut self,
+        arena: &mut BddArena,
+        dataplane: &Dataplane,
+        node: &str,
+        iface_name: &str,
+        is_v6: bool,
+    ) -> Result<BddId, BddLimitError> {
+        let snapshot = dataplane.snapshot();
+        let Some(egress_if) = snapshot
+            .device(node)
+            .and_then(|d| d.model.interfaces.get(iface_name))
+        else {
+            return self.all_owned_dst_bdd(arena, dataplane, is_v6);
+        };
+        if is_v6 {
+            if egress_if.ipv6_addresses.is_empty() {
+                return self.all_owned_dst_bdd(arena, dataplane, true);
+            }
+            let subnets = &egress_if.ipv6_addresses;
+            let mut owned = BddId::FALSE;
+            for dev in snapshot.devices().values() {
+                for iface in dev.model.interfaces.values() {
+                    if !iface.enabled {
+                        continue;
+                    }
+                    for p in &iface.ipv6_addresses {
+                        if subnets.iter().any(|s| s.contains(p.addr())) {
+                            let host = self.dst_host(arena, IpAddr::V6(p.addr()))?;
+                            owned = arena.or(owned, host)?;
+                        }
+                    }
+                }
+            }
+            for host in snapshot.hosts().values() {
+                for p in &host.ipv6_addresses {
+                    if subnets.iter().any(|s| s.contains(p.addr())) {
+                        let h = self.dst_host(arena, IpAddr::V6(p.addr()))?;
+                        owned = arena.or(owned, h)?;
+                    }
+                }
+            }
+            Ok(owned)
+        } else {
+            if egress_if.ipv4_addresses.is_empty() {
+                return self.all_owned_dst_bdd(arena, dataplane, false);
+            }
+            let subnets = &egress_if.ipv4_addresses;
+            let mut owned = BddId::FALSE;
+            for dev in snapshot.devices().values() {
+                for iface in dev.model.interfaces.values() {
+                    if !iface.enabled {
+                        continue;
+                    }
+                    for p in &iface.ipv4_addresses {
+                        if subnets.iter().any(|s| s.contains(p.addr())) {
+                            let host = self.dst_host(arena, IpAddr::V4(p.addr()))?;
+                            owned = arena.or(owned, host)?;
+                        }
+                    }
+                }
+            }
+            for host in snapshot.hosts().values() {
+                for p in &host.ipv4_addresses {
+                    if subnets.iter().any(|s| s.contains(p.addr())) {
+                        let h = self.dst_host(arena, IpAddr::V4(p.addr()))?;
+                        owned = arena.or(owned, h)?;
+                    }
+                }
+            }
+            Ok(owned)
+        }
+    }
+
     fn all_owned_dst_bdd(
         &mut self,
         arena: &mut BddArena,
@@ -1694,7 +1772,8 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         if arp_failed.is_false() {
             return Ok(());
         }
-        let owned_dst = caches.all_owned_dst_bdd(arena, self.dataplane, is_v6)?;
+        let owned_dst =
+            caches.owned_dst_bdd_for_iface(arena, self.dataplane, node, iface, is_v6)?;
         let neighbor_unreachable = arena.and(arp_failed, owned_dst)?;
         let delivered = arena.diff(arp_failed, owned_dst)?;
         result.record(

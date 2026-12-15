@@ -1174,6 +1174,17 @@ class NetworkSnapshot:
         r"""
         Evaluates matching IPv4/IPv6 ACLs across this snapshot against a concrete `Flow`.
         """
+    def nat_rules(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        direction: str | None = None,
+        include_virtual_servers: builtins.bool = True,
+    ) -> AnswerTable:
+        r"""
+        Returns topology-wide NAT rules (IPv4, IPv6, NAT64, NAT66, L4 port-forwarding)
+        and optionally load-balancer destination-translation VIPs (`virtual_servers`).
+        """
     def filter_line_reachability(
         self,
         *,

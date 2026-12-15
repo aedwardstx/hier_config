@@ -263,17 +263,32 @@ fn emit_iptables_nat(out: &mut String, model: &NeutralConfig) {
         if let Some(iface) = &nat.interface {
             let _ = write!(line, " {iface_flag} {iface}");
         }
-        if let Some(prefix) = nat.match_prefix {
+        if let Some(prefix) = nat.match_ipv4_prefix() {
             let _ = write!(line, " {prefix_flag} {prefix}");
+        }
+        if let Some(proto) = nat.ip_protocol {
+            let pname = if proto == 17 { "udp" } else { "tcp" };
+            let _ = write!(line, " -p {pname}");
+        }
+        if let Some(mp) = nat.match_port {
+            let pflag = match nat.direction {
+                NatDirection::Destination => "--dport",
+                NatDirection::Source => "--sport",
+            };
+            let _ = write!(line, " {pflag} {mp}");
         }
         if nat.overload && nat.translated_prefix.is_none() {
             line.push_str(" -j MASQUERADE");
-        } else if let Some(tr) = nat.translated_prefix {
+        } else if let Some(tr) = nat.translated_ipv4_prefix() {
             let target = match nat.direction {
                 NatDirection::Destination => "DNAT --to-destination",
                 NatDirection::Source => "SNAT --to-source",
             };
-            let _ = write!(line, " -j {target} {}", tr.addr());
+            if let Some(tp) = nat.translated_port {
+                let _ = write!(line, " -j {target} {}:{tp}", tr.addr());
+            } else {
+                let _ = write!(line, " -j {target} {}", tr.addr());
+            }
         }
         let _ = writeln!(out, "{line}");
     }
@@ -1882,8 +1897,11 @@ fn push_static_nat(
         direction,
         kind: NatKind::Static,
         match_acl: None,
-        match_prefix,
-        translated_prefix: Ipv4Prefix::new(translated_ip, 32).ok(),
+        match_prefix: match_prefix.map(IpPrefix::V4),
+        translated_prefix: Ipv4Prefix::new(translated_ip, 32).ok().map(IpPrefix::V4),
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
         pool_name: None,
         interface,
         vrf: None,
@@ -1902,8 +1920,11 @@ fn push_masquerade_nat(
         direction: NatDirection::Source,
         kind: NatKind::DynamicPool,
         match_acl: None,
-        match_prefix,
+        match_prefix: match_prefix.map(IpPrefix::V4),
         translated_prefix: None,
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
         pool_name: None,
         interface,
         vrf: None,

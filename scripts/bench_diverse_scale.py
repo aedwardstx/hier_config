@@ -79,6 +79,7 @@ def _generate_spines(
             "!RANCID-CONTENT-TYPE: arista",
             f"hostname spine-{spine_idx:02d}",
             "ip routing",
+            "ipv6 unicast-routing",
             f"ip prefix-list PL_DC seq 10 permit 10.{spine_idx}.0.0/16 le 24",
             "ip prefix-list PL_DC seq 20 permit 172.16.0.0/12 le 24",
             "route-map RM_TO_LEAF permit 10",
@@ -91,6 +92,8 @@ def _generate_spines(
             "route-map RM_TO_LEAF_ALT permit 20",
             "interface Loopback0",
             f"  ip address 10.255.0.{spine_idx}/32",
+            f"  ipv6 address 2001:db8:ff::{spine_idx:x}/128",
+            "  ipv6 ospf 1 area 0.0.0.0",
         ]
         bgp_nbrs: list[tuple[str, int]] = []
         ospf_nets: list[str] = [f"10.255.0.{spine_idx}/32"]
@@ -103,6 +106,7 @@ def _generate_spines(
                     f"interface Ethernet{eth_idx}",
                     "  no switchport",
                     f"  ip address 10.{octet_b}.{octet_c}.1/30",
+                    f"  ipv6 address 2001:db8:{octet_b:x}:{octet_c:x}::1/64",
                     "  no shutdown",
                 ],
             )
@@ -112,14 +116,16 @@ def _generate_spines(
 
         for branch_idx in range(spine_idx, n_branches + 1, n_spines):
             octet_b, octet_c = _branch_p2p(branch_idx)
-            lines.extend(
-                [
-                    f"interface Ethernet{eth_idx}",
-                    "  no switchport",
-                    f"  ip address 10.{octet_b}.{octet_c}.1/30",
-                    "  no shutdown",
-                ],
-            )
+            branch_lines = [
+                f"interface Ethernet{eth_idx}",
+                "  no switchport",
+                f"  ip address 10.{octet_b}.{octet_c}.1/30",
+                f"  ipv6 address 2001:db8:{octet_b:x}:{octet_c:x}::1/64",
+                "  no shutdown",
+            ]
+            if branch_idx == n_branches:
+                branch_lines.insert(4, "  ipv6 ospf 1 area 0.0.0.0")
+            lines.extend(branch_lines)
             ospf_nets.append(f"10.{octet_b}.{octet_c}.0/30")
             bgp_nbrs.append((f"10.{octet_b}.{octet_c}.2", 65500 + (branch_idx % 400)))
             eth_idx += 1
@@ -131,6 +137,7 @@ def _generate_spines(
                     f"interface Ethernet{eth_idx}",
                     "  no switchport",
                     f"  ip address 10.{octet_b}.{octet_c}.1/30",
+                    f"  ipv6 address 2001:db8:{octet_b:x}:{octet_c:x}::1/64",
                     "  no shutdown",
                 ],
             )
@@ -144,10 +151,14 @@ def _generate_spines(
                 f"interface Ethernet{eth_idx}",
                 "  no switchport",
                 f"  ip address 10.250.{spine_idx}.1/30",
+                f"  ipv6 address 2001:db8:fa:{spine_idx:x}::1/64",
+                "  ipv6 ospf 1 area 0.0.0.0",
                 "  no shutdown",
                 f"interface Ethernet{eth_idx + 1}",
                 "  no switchport",
                 f"  ip address 10.250.{prev_spine}.2/30",
+                f"  ipv6 address 2001:db8:fa:{prev_spine:x}::2/64",
+                "  ipv6 ospf 1 area 0.0.0.0",
                 "  no shutdown",
             ],
         )
@@ -155,6 +166,7 @@ def _generate_spines(
 
         lines.extend(["router ospf 1", f"  router-id 10.255.0.{spine_idx}"])
         lines.extend(f"  network {net} area 0.0.0.0" for net in ospf_nets)
+        lines.extend(["ipv6 router ospf 1", f"  router-id 10.255.0.{spine_idx}"])
         lines.extend(
             [
                 "router bgp 65000",
@@ -181,72 +193,11 @@ def _generate_dc_leaves(
     configs_dir: pathlib.Path,
     n_leaves: int,
 ) -> tuple[int, int, int]:
-    """Write Cisco NX-OS DC leaf configs (VRFs, eBGP, OSPF, shadowed ACLs)."""
-    total_lines = 0
-    total_acls = 0
-    total_routes = 0
-    for leaf_idx in range(1, n_leaves + 1):
-        octet_b, octet_c = _leaf_p2p(leaf_idx)
-        lan_base = f"172.{16 + (leaf_idx // 250)}.{leaf_idx % 250 + 1}"
-        lines = [
-            "!Command: show running-config",
-            f"hostname dc-leaf-{leaf_idx:04d}",
-            "feature ospf",
-            "feature bgp",
-            "vrf context CORP",
-            "vrf context DMZ",
-            "ip access-list LEAF_IN",
-            "  10 permit tcp 10.0.0.0/8 any eq 443",
-            "  20 permit tcp 10.0.0.0/8 any eq 80",
-            "  30 permit tcp 10.0.0.0/8 any eq 22",
-        ]
-        lines.extend(
-            f"  {rule_i * 10} permit tcp 172.16.{rule_i}.0/24 any eq {8000 + rule_i}"
-            for rule_i in range(4, 19)
-        )
-        lines.extend(
-            [
-                "  190 deny tcp 10.1.0.0/16 any eq 443",
-                "  200 permit ip any any",
-                "interface loopback0",
-                f"  ip address 10.254.{leaf_idx // 250}.{leaf_idx % 250 + 1}/32",
-                "  ip router ospf 1 area 0.0.0.0",
-                "interface Ethernet1/1",
-                "  no switchport",
-                f"  ip address 10.{octet_b}.{octet_c}.2/30",
-                "  ip router ospf 1 area 0.0.0.0",
-                "  ip access-group LEAF_IN in",
-                "  no shutdown",
-                "interface Ethernet1/2",
-                "  no switchport",
-                f"  ip address {lan_base}.1/24",
-                "  ip router ospf 1 area 0.0.0.0",
-                "  no shutdown",
-            ],
-        )
-        total_acls += 20
-        for route_i in range(1, 11):
-            lines.append(
-                f"ip route 192.{168 + (leaf_idx // 250)}.{leaf_idx % 250 + 1}.{route_i * 16}/28 {lan_base}.254",
-            )
-            total_routes += 1
-        lines.extend(
-            [
-                "router ospf 1",
-                f"  router-id 10.254.{leaf_idx // 250}.{leaf_idx % 250 + 1}",
-                f"router bgp {65100 + (leaf_idx % 400)}",
-                f"  router-id 10.254.{leaf_idx // 250}.{leaf_idx % 250 + 1}",
-                f"  neighbor 10.{octet_b}.{octet_c}.1",
-                "    remote-as 65000",
-                "    address-family ipv4 unicast",
-                "  address-family ipv4 unicast",
-                f"    network {lan_base}.0/24",
-            ],
-        )
-        text = "\n".join((*lines, ""))
-        (configs_dir / f"dc-leaf-{leaf_idx:04d}.cfg").write_text(text, encoding="utf-8")
-        total_lines += text.count("\n")
-    return total_lines, total_acls, total_routes
+    from scripts.bench_heavy_policy_gen import (  # ruff: ignore[import-outside-top-level]
+        generate_dc_leaves,
+    )
+
+    return generate_dc_leaves(configs_dir, n_leaves)
 
 
 def _generate_branches(
@@ -313,9 +264,13 @@ def generate_diverse_snapshot(
         "target_branch": last_branch_name,
         "target_dst_prefix": f"{_branch_lan_prefix(n_branches)}.0/24",
         "target_dst_ip": f"{_branch_lan_prefix(n_branches)}.10",
+        "target_dst_ipv6_prefix": f"2001:db8:b:{n_branches:x}::/64",
+        "target_dst_ipv6": f"2001:db8:b:{n_branches:x}::10",
         "start_edge": "edge-0001",
         "start_src_ip": "10.252.0.2",
         "start_src_prefix": "10.252.0.0/16",
+        "start_src_ipv6": "2001:db8:fc:1::1",
+        "start_src_ipv6_prefix": "2001:db8:fc:1::/64",
         "delta_dir": str(delta_dir),
         "vendors": {
             "arista_eos": n_spines,

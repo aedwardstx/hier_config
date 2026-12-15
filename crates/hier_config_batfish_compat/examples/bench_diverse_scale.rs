@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -23,8 +23,8 @@ use std::time::Instant;
 use hier_config_batfish_compat::{BatfishSnapshotLoader, SnapshotLoadConfig};
 use hier_config_dataplane::{
     BgpPathAttrs, BgpRouteConstraints, BmpFeedIngestor, BmpStoreConfig, Dataplane, FddArena, Flow,
-    FlowDisposition, Ipv4Prefix as HsIpv4Prefix, PortRange, PrefixSpaceConstraint, StartLocation,
-    TcpFlags,
+    FlowDisposition, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, PortRange,
+    PrefixSpaceConstraint, StartLocation, TcpFlags,
 };
 use hier_config_ir::{
     AclAction, AclLine, AclStore, BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol,
@@ -47,9 +47,17 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 struct SnapshotMeta {
     target_dst_prefix: String,
     target_dst_ip: String,
+    #[serde(default)]
+    target_dst_ipv6_prefix: Option<String>,
+    #[serde(default)]
+    target_dst_ipv6: Option<String>,
     start_edge: String,
     start_src_ip: String,
     start_src_prefix: String,
+    #[serde(default)]
+    start_src_ipv6: Option<String>,
+    #[serde(default)]
+    start_src_ipv6_prefix: Option<String>,
     #[serde(default)]
     delta_dir: String,
     #[serde(default)]
@@ -118,9 +126,13 @@ fn load_meta(dir: &Path) -> SnapshotMeta {
     SnapshotMeta {
         target_dst_prefix: "172.24.241.0/24".to_owned(),
         target_dst_ip: "172.24.241.10".to_owned(),
+        target_dst_ipv6_prefix: None,
+        target_dst_ipv6: None,
         start_edge: "edge-0001".to_owned(),
         start_src_ip: "10.252.0.2".to_owned(),
         start_src_prefix: "10.252.0.0/16".to_owned(),
+        start_src_ipv6: None,
+        start_src_ipv6_prefix: None,
         delta_dir: dir
             .with_file_name(format!("{stem}_delta"))
             .to_string_lossy()
@@ -479,10 +491,16 @@ fn run_scale_once(
     }
 
     let spine_routes_start = Instant::now();
-    let routes_spine01 = RoutesQuestion::new()
+    let spine_routes_tbl = RoutesQuestion::new()
         .with_nodes(vec!["spine-01".to_owned()])
-        .execute(&dp)
-        .len();
+        .execute(&dp);
+    let routes_spine01 = spine_routes_tbl.len();
+    let mut exercised_rows = 0usize;
+    for row in spine_routes_tbl.iter() {
+        if row.get("network").is_some() {
+            exercised_rows += 1;
+        }
+    }
     stages.insert(
         "routes_spine01".to_owned(),
         round4(spine_routes_start.elapsed().as_secs_f64()),
@@ -490,12 +508,39 @@ fn run_scale_once(
     counts.insert("routes_spine01".to_owned(), routes_spine01.into());
 
     let routes_start = Instant::now();
-    let routes_n = RoutesQuestion::new().execute(&dp).len();
+    let routes_tbl = RoutesQuestion::new().execute(&dp);
+    let routes_n = routes_tbl.len();
+    // Exercise lazy segmented row materialization across the full table (up to 2,048 evenly
+    // spaced row decodes across VRF segments) so segment decoding is reflected in wall/RSS.
+    if routes_n > 0 {
+        let samples = routes_n.min(256);
+        let stride = (routes_n / samples).max(1);
+        let mut idx = 0usize;
+        while idx < routes_n {
+            if routes_tbl.row_at(idx).is_some() {
+                exercised_rows += 1;
+            }
+            idx += stride;
+        }
+    }
     stages.insert(
         "routes_all".to_owned(),
         round4(routes_start.elapsed().as_secs_f64()),
     );
     counts.insert("routes".to_owned(), routes_n.into());
+    counts.insert("exercised_route_rows".to_owned(), exercised_rows.into());
+    let mut ipv4_fib_entries = 0usize;
+    let mut ipv6_fib_entries = 0usize;
+    for vrf_map in dp.fibs().values() {
+        for fib in vrf_map.values() {
+            ipv4_fib_entries +=
+                fib.relative_fib().v4_entry_count() + fib.local_v4_overlay_entries().count();
+            ipv6_fib_entries +=
+                fib.relative_fib().v6_entry_count() + fib.local_v6_overlay_entries().count();
+        }
+    }
+    counts.insert("ipv4_fib_entries".to_owned(), ipv4_fib_entries.into());
+    counts.insert("ipv6_fib_entries".to_owned(), ipv6_fib_entries.into());
     if stop_after == Some("routes_all") {
         return Ok((round4(t0.elapsed().as_secs_f64()), stages, counts));
     }
@@ -603,7 +648,7 @@ fn run_scale_once(
         .with_headers(single_headers.clone())
         .with_actions(success_actions.clone())
         .execute(&dp)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("reachability_all_sources: {e}"))?
         .len();
     stages.insert(
         "reachability_single_src".to_owned(),
@@ -622,7 +667,7 @@ fn run_scale_once(
         )
         .with_actions(success_actions.clone())
         .execute(&dp)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("reachability_all_sources: {e}"))?
         .len();
     stages.insert(
         "reachability_all_sources".to_owned(),
@@ -654,6 +699,77 @@ fn run_scale_once(
             "reachability_any_dst_rows".to_owned(),
             serde_json::Value::String("bdd_limit_8M".to_owned()),
         );
+    }
+
+    if let (Some(src_v6_s), Some(dst_v6_s), Some(src_v6_pfx_s), Some(dst_v6_pfx_s)) = (
+        meta.start_src_ipv6.as_deref(),
+        meta.target_dst_ipv6.as_deref(),
+        meta.start_src_ipv6_prefix.as_deref(),
+        meta.target_dst_ipv6_prefix.as_deref(),
+    ) {
+        let src_v6: Ipv6Addr = src_v6_s.parse().map_err(|e| format!("{e}"))?;
+        let dst_v6: Ipv6Addr = dst_v6_s.parse().map_err(|e| format!("{e}"))?;
+        let flow_v6 = Flow {
+            src_ip: IpAddr::V6(src_v6),
+            dst_ip: IpAddr::V6(dst_v6),
+            ip_protocol: 6,
+            src_port: 50_000,
+            dst_port: 443,
+            icmp_type: 0,
+            icmp_code: 0,
+            tcp_flags: TcpFlags::NONE,
+        };
+        let tv6_start = Instant::now();
+        let traces_v6 = dp.traceroute(&start, flow_v6);
+        let _ = TracerouteQuestion::new(start.clone(), flow_v6)
+            .execute(&dp)
+            .len();
+        stages.insert(
+            "traceroute_v6".to_owned(),
+            round4(tv6_start.elapsed().as_secs_f64()),
+        );
+        counts.insert(
+            "traceroute_v6_disp".to_owned(),
+            traces_v6
+                .first()
+                .map_or_else(|| "none".to_owned(), |t| format!("{:?}", t.disposition))
+                .into(),
+        );
+        counts.insert(
+            "traceroute_v6_hops".to_owned(),
+            traces_v6.first().map_or(0, |t| t.hops.len()).into(),
+        );
+
+        let src_v6_ir: hier_config_ir::Ipv6Prefix =
+            src_v6_pfx_s.parse().map_err(|e| format!("{e}"))?;
+        let dst_v6_ir: hier_config_ir::Ipv6Prefix =
+            dst_v6_pfx_s.parse().map_err(|e| format!("{e}"))?;
+        let src_v6_hs = HsIpv6Prefix::new(src_v6_ir.addr(), src_v6_ir.prefix_len())
+            .map_err(|e| e.to_string())?;
+        let dst_v6_hs = HsIpv6Prefix::new(dst_v6_ir.addr(), dst_v6_ir.prefix_len())
+            .map_err(|e| e.to_string())?;
+        let rv6_start = Instant::now();
+        let rv6_rows = ReachabilityQuestion::new()
+            .with_start_location(start.clone())
+            .with_headers(
+                HeaderConstraint::any()
+                    .with_src_ipv6(src_v6_hs)
+                    .with_dst_ipv6(dst_v6_hs)
+                    .with_ip_protocol(6)
+                    .with_dst_port(port_443),
+            )
+            .with_actions(vec![
+                FlowDisposition::DeliveredToSubnet,
+                FlowDisposition::Accepted,
+            ])
+            .execute(&dp)
+            .map_err(|e| format!("reachability_v6: {e}"))?
+            .len();
+        stages.insert(
+            "reachability_v6".to_owned(),
+            round4(rv6_start.elapsed().as_secs_f64()),
+        );
+        counts.insert("reachability_v6_rows".to_owned(), rv6_rows.into());
     }
 
     let mp_start = Instant::now();
@@ -698,7 +814,7 @@ fn run_scale_once(
     let loops_start = Instant::now();
     let loops = DetectLoopsQuestion::new()
         .execute(&dp)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("detectLoops: {e}"))?
         .len();
     stages.insert(
         "detectLoops".to_owned(),
@@ -719,7 +835,7 @@ fn run_scale_once(
             .with_start_location(start)
             .with_headers(single_headers)
             .execute(&dp, &cand_dp)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("differentialReachability_fork: {e}"))?
             .len();
         stages.insert(
             "differentialReachability_fork".to_owned(),

@@ -4,11 +4,12 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hier_config_ir::{
-    AclAction, AclLine, IpAccessList, Ipv4Prefix as IrIpv4Prefix, NatDirection, NatKind, NatRule,
-    NeutralConfig, PbrEntry, ServiceObjectEntry,
+    AclAction, AclLine, IpAccessList, IpPrefix as IrIpPrefix, Ipv4Prefix as IrIpv4Prefix,
+    Ipv6Prefix as IrIpv6Prefix, NatDirection, NatKind, NatRule, NeutralConfig, PbrEntry,
+    ServiceObjectEntry,
 };
 use hier_config_topology::NodeInterface;
 
@@ -195,8 +196,9 @@ pub struct NatTransformResult {
 
 /// Evaluates ordered NAT rules for `direction` on `(vrf, iface)` against `flow`.
 ///
-/// Returns `Some(NatTransformResult)` for the first matching rule, or `None` if
-/// no rule matches (or if `flow` is not IPv4).
+/// Supports IPv4-to-IPv4, IPv6-to-IPv6 (NAT66), IPv6-to-IPv4 / IPv4-to-IPv6 (NAT64/NAT46),
+/// and L4 port-forwarding (`ip_protocol`, `match_port` -> `translated_port`).
+/// Returns `Some(NatTransformResult)` for the first matching rule, or `None` if no rule matches.
 #[must_use]
 pub fn apply_concrete_nat(
     config: &NeutralConfig,
@@ -205,37 +207,43 @@ pub fn apply_concrete_nat(
     direction: NatDirection,
     flow: Flow,
 ) -> Option<NatTransformResult> {
-    let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
-        return None;
-    };
-
     for rule in &config.nat_rules {
         if !rule_in_scope(rule, vrf, iface, direction) {
             continue;
         }
-        if !nat_rule_matches_concrete(config, rule, src_ip, dst_ip, flow) {
+        if !nat_rule_matches_concrete(config, rule, flow) {
             continue;
         }
-        let Some(target_prefix) = resolve_nat_target_prefix(config, rule) else {
+        let Some(target_prefix) = resolve_nat_target_ip_prefix(config, rule) else {
             continue;
         };
 
-        let orig_v4 = match direction {
-            NatDirection::Source => src_ip,
-            NatDirection::Destination => dst_ip,
+        let orig_ip = match direction {
+            NatDirection::Source => flow.src_ip,
+            NatDirection::Destination => flow.dst_ip,
         };
-        let translated_v4 = translate_ipv4(orig_v4, target_prefix, rule.kind);
+        let translated_ip = translate_ip(orig_ip, target_prefix, rule.kind);
         let mut rewritten = flow;
         match direction {
-            NatDirection::Source => rewritten.src_ip = IpAddr::V4(translated_v4),
-            NatDirection::Destination => rewritten.dst_ip = IpAddr::V4(translated_v4),
+            NatDirection::Source => {
+                rewritten.src_ip = translated_ip;
+                if let Some(tp) = rule.translated_port {
+                    rewritten.src_port = tp;
+                }
+            }
+            NatDirection::Destination => {
+                rewritten.dst_ip = translated_ip;
+                if let Some(tp) = rule.translated_port {
+                    rewritten.dst_port = tp;
+                }
+            }
         }
 
         return Some(NatTransformResult {
             rule_name: rule.name.clone(),
             direction,
-            original_ip: IpAddr::V4(orig_v4),
-            translated_ip: IpAddr::V4(translated_v4),
+            original_ip: orig_ip,
+            translated_ip,
             flow: rewritten,
         });
     }
@@ -578,22 +586,35 @@ fn rule_in_scope(rule: &NatRule, vrf: &str, iface: Option<&str>, direction: NatD
     true
 }
 
-fn nat_rule_matches_concrete(
-    config: &NeutralConfig,
-    rule: &NatRule,
-    src_ip: Ipv4Addr,
-    dst_ip: Ipv4Addr,
-    flow: Flow,
-) -> bool {
+fn nat_rule_matches_concrete(config: &NeutralConfig, rule: &NatRule, flow: Flow) -> bool {
     if rule.match_acl.is_none() && rule.match_prefix.is_none() {
         return false;
     }
+    if let Some(proto) = rule.ip_protocol
+        && flow.ip_protocol != proto
+    {
+        return false;
+    }
+    if let Some(mp) = rule.match_port {
+        let port = match rule.direction {
+            NatDirection::Source => flow.src_port,
+            NatDirection::Destination => flow.dst_port,
+        };
+        if port != mp {
+            return false;
+        }
+    }
     if let Some(prefix) = rule.match_prefix {
         let ip = match rule.direction {
-            NatDirection::Source => src_ip,
-            NatDirection::Destination => dst_ip,
+            NatDirection::Source => flow.src_ip,
+            NatDirection::Destination => flow.dst_ip,
         };
-        if !prefix.contains(ip) {
+        let matched = match (prefix, ip) {
+            (IrIpPrefix::V4(p4), IpAddr::V4(v4)) => p4.contains(v4),
+            (IrIpPrefix::V6(p6), IpAddr::V6(v6)) => p6.contains(v6),
+            _ => false,
+        };
+        if !matched {
             return false;
         }
     }
@@ -619,6 +640,9 @@ fn compile_nat_rule_match(
     }
     let mut acc = HeaderSpace::encode_ipv4_only(arena)?;
     if let Some(prefix) = rule.match_prefix {
+        let IrIpPrefix::V4(prefix) = prefix else {
+            return Ok(BddId::FALSE);
+        };
         let Ok(hs) = HsIpv4Prefix::new(prefix.addr(), prefix.prefix_len()) else {
             return Ok(BddId::FALSE);
         };
@@ -627,6 +651,18 @@ fn compile_nat_rule_match(
             NatDirection::Destination => HeaderSpace::encode_dst_ipv4_prefix(arena, hs)?,
         };
         acc = arena.and(acc, p_bdd)?;
+    }
+    if let Some(proto) = rule.ip_protocol {
+        let proto_bdd = HeaderSpace::encode_ip_protocol(arena, proto)?;
+        acc = arena.and(acc, proto_bdd)?;
+    }
+    if let Some(mp) = rule.match_port {
+        let pr = crate::header_space::PortRange::single(mp);
+        let port_bdd = match rule.direction {
+            NatDirection::Source => HeaderSpace::encode_src_port_range(arena, pr)?,
+            NatDirection::Destination => HeaderSpace::encode_dst_port_range(arena, pr)?,
+        };
+        acc = arena.and(acc, port_bdd)?;
     }
     if let Some(acl_name) = &rule.match_acl {
         let Some(acl) = config.ipv4_acls.get(acl_name) else {
@@ -639,22 +675,88 @@ fn compile_nat_rule_match(
     Ok(acc)
 }
 
-fn resolve_nat_target_prefix(config: &NeutralConfig, rule: &NatRule) -> Option<IrIpv4Prefix> {
+fn resolve_nat_target_ip_prefix(config: &NeutralConfig, rule: &NatRule) -> Option<IrIpPrefix> {
     if let Some(prefix) = rule.translated_prefix {
         return Some(prefix);
     }
     if let Some(pool_name) = &rule.pool_name
         && let Some(pool) = config.nat_pools.get(pool_name)
     {
-        return IrIpv4Prefix::new(pool.start_ip, 32).ok();
+        return IrIpv4Prefix::new(pool.start_ip, 32)
+            .ok()
+            .map(IrIpPrefix::V4);
     }
     if let Some(iface_name) = &rule.interface
         && let Some(iface) = config.interfaces.get(iface_name)
-        && let Some(first_addr) = iface.ipv4_addresses.first()
     {
-        return IrIpv4Prefix::new(first_addr.addr(), 32).ok();
+        if let Some(first_addr) = iface.ipv4_addresses.first() {
+            return IrIpv4Prefix::new(first_addr.addr(), 32)
+                .ok()
+                .map(IrIpPrefix::V4);
+        }
+        if let Some(first_v6) = iface.ipv6_addresses.first() {
+            return IrIpv6Prefix::new(first_v6.addr(), 128)
+                .ok()
+                .map(IrIpPrefix::V6);
+        }
     }
     None
+}
+
+fn resolve_nat_target_prefix(config: &NeutralConfig, rule: &NatRule) -> Option<IrIpv4Prefix> {
+    match resolve_nat_target_ip_prefix(config, rule) {
+        Some(IrIpPrefix::V4(p4)) => Some(p4),
+        _ => None,
+    }
+}
+
+const fn translate_ipv6(orig: Ipv6Addr, target: IrIpv6Prefix, kind: NatKind) -> Ipv6Addr {
+    match kind {
+        NatKind::DynamicPool => target.addr(),
+        NatKind::Static => {
+            let len = target.prefix_len();
+            if len >= 128 {
+                target.addr()
+            } else if len == 0 {
+                orig
+            } else {
+                let mask = u128::MAX << (128 - len);
+                let bits = (target.addr().to_bits() & mask) | (orig.to_bits() & !mask);
+                Ipv6Addr::from_bits(bits)
+            }
+        }
+    }
+}
+
+fn translate_ip(orig: IpAddr, target: IrIpPrefix, kind: NatKind) -> IpAddr {
+    match (orig, target) {
+        (IpAddr::V4(v4), IrIpPrefix::V4(t4)) => IpAddr::V4(translate_ipv4(v4, t4, kind)),
+        (IpAddr::V6(v6), IrIpPrefix::V6(t6)) => IpAddr::V6(translate_ipv6(v6, t6, kind)),
+        // NAT64: IPv6 -> IPv4 (extract embedded low 32 bits for RFC 6052 prefix NAT, or static host).
+        (IpAddr::V6(v6), IrIpPrefix::V4(t4)) => {
+            if matches!(kind, NatKind::Static) && t4.prefix_len() < 32 {
+                #[allow(clippy::cast_possible_truncation)]
+                let low32 = v6.to_bits() as u32;
+                IpAddr::V4(translate_ipv4(Ipv4Addr::from_bits(low32), t4, kind))
+            } else {
+                IpAddr::V4(t4.addr())
+            }
+        }
+        // NAT46: IPv4 -> IPv6 (embed IPv4 into low 32 bits for `/96` prefix NAT, or static host).
+        (IpAddr::V4(v4), IrIpPrefix::V6(t6)) => {
+            if matches!(kind, NatKind::Static) && t6.prefix_len() <= 96 {
+                let mask = if t6.prefix_len() == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - t6.prefix_len())
+                };
+                let bits = (t6.addr().to_bits() & mask) | u128::from(v4.to_bits());
+                IpAddr::V6(Ipv6Addr::from_bits(bits))
+            } else {
+                IpAddr::V6(t6.addr())
+            }
+        }
+    }
 }
 
 const fn translate_ipv4(orig: Ipv4Addr, target: IrIpv4Prefix, kind: NatKind) -> Ipv4Addr {

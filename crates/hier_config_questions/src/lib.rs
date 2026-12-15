@@ -17,6 +17,7 @@ pub mod isis;
 pub mod linux_tc;
 pub mod load_balancer;
 pub mod minesweeper;
+pub mod nat;
 pub mod nfv_sdwan;
 pub mod questions;
 pub mod routing_sessions;
@@ -69,6 +70,7 @@ pub use minesweeper::{
     ComparePeerGroupPoliciesQuestion, CompareRoutePoliciesQuestion, SearchRoutePoliciesQuestion,
     assert_route_policies_equivalent, assert_route_policy_never_permits,
 };
+pub use nat::NatRulesQuestion;
 pub use nfv_sdwan::{NfvChainsQuestion, SdWanPathsQuestion, assert_traffic_traverses_nfv};
 pub use questions::{
     BidirectionalTrace, BidirectionalTracerouteQuestion, DifferentialReachabilityQuestion,

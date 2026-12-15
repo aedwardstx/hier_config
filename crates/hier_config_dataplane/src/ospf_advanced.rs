@@ -1469,6 +1469,9 @@ fn populate_ospf_adjacencies(
     nodes: &mut [OspfNodeMeta],
 ) {
     for edge in topology.layer3.edges() {
+        if !edge.ip1.is_ipv4() || !edge.ip2.is_ipv4() {
+            continue;
+        }
         let (Some(src_dev), Some(dst_dev)) = (
             snapshot.devices().get(&edge.node1.node),
             snapshot.devices().get(&edge.node2.node),
