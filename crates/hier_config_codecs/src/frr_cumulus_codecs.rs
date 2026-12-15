@@ -11,8 +11,10 @@
 //!    `LOOPBACK_INTERFACE`, `VLAN`, `VLAN_INTERFACE`, `BGP_NEIGHBOR`,
 //!    `STATIC_ROUTE`).
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
+use hier_config_ir::evpn::VxlanVniConfig;
 use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix};
 use hier_config_ir::routing::{BgpNeighbor, BgpProcess, OspfArea, OspfNetwork, OspfProcess};
 use hier_config_ir::schema::{
@@ -39,9 +41,43 @@ pub fn parse_frr_cumulus_sonic_config(input: &str) -> NeutralConfig {
     parse_frr_conf(trimmed)
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[derive(Default)]
+struct NcluVxlanInfo {
+    vni: Option<u32>,
+    vlan: Option<u16>,
+    vtep_ip: Option<IpAddr>,
+}
+
+/// Expands Cumulus NCLU comma-separated interface lists like `"vni10,4001"`
+/// into `["vni10", "vni4001"]`.
+fn expand_nclu_vxlan_names(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut prefix = "";
+    for (idx, part) in raw.split(',').enumerate() {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            let alpha_len = trimmed
+                .find(|c: char| c.is_ascii_digit())
+                .unwrap_or(trimmed.len());
+            prefix = &trimmed[..alpha_len];
+            out.push(trimmed.to_string());
+        } else if !prefix.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            out.push(format!("{prefix}{trimmed}"));
+        } else {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
     let mut model = NeutralConfig::new();
+    let mut vxlan_ifaces: BTreeMap<String, NcluVxlanInfo> = BTreeMap::new();
+    let mut l3_vrf_vnis: BTreeMap<u32, String> = BTreeMap::new();
 
     for raw in input.lines() {
         let line = raw.trim();
@@ -94,6 +130,73 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
                     iface.ipv4_addresses.push(pfx);
                 }
             }
+            "vlan" if toks.len() >= 2 => {
+                if let Ok(vid) = toks[1].parse::<u16>() {
+                    model
+                        .vlans
+                        .entry(vid)
+                        .or_insert_with(|| NeutralVlan::new(vid));
+                    let svi_name = format!("vlan{vid}");
+                    if toks.len() >= 5 && toks[2] == "ip" && toks[3] == "address" {
+                        let iface = model
+                            .interfaces
+                            .entry(svi_name.clone())
+                            .or_insert_with(|| NeutralInterface::new(svi_name));
+                        if let Ok(pfx) = toks[4].parse::<Ipv4Prefix>()
+                            && !iface.ipv4_addresses.contains(&pfx)
+                        {
+                            iface.ipv4_addresses.push(pfx);
+                        }
+                    } else if toks.len() >= 4 && toks[2] == "vrf" {
+                        let vrf = toks[3].to_string();
+                        model.vrfs.entry(vrf.clone()).or_insert_with(|| NeutralVrf {
+                            name: vrf.clone(),
+                            ..NeutralVrf::default()
+                        });
+                        let iface = model
+                            .interfaces
+                            .entry(svi_name.clone())
+                            .or_insert_with(|| NeutralInterface::new(svi_name));
+                        iface.vrf = Some(vrf);
+                    }
+                }
+            }
+            "vrf" if toks.len() >= 2 => {
+                let vrf = toks[1].to_string();
+                model.vrfs.entry(vrf.clone()).or_insert_with(|| NeutralVrf {
+                    name: vrf.clone(),
+                    ..NeutralVrf::default()
+                });
+                if toks.len() >= 4
+                    && toks[2] == "vni"
+                    && let Ok(vni) = toks[3].parse::<u32>()
+                {
+                    l3_vrf_vnis.insert(vni, vrf);
+                }
+            }
+            "vxlan" if toks.len() >= 5 => {
+                let names = expand_nclu_vxlan_names(toks[1]);
+                if toks[2] == "vxlan" && toks[3] == "id" {
+                    if let Ok(vni) = toks[4].parse::<u32>() {
+                        for name in names {
+                            vxlan_ifaces.entry(name).or_default().vni = Some(vni);
+                        }
+                    }
+                } else if toks[2] == "vxlan" && toks[3] == "local-tunnelip" {
+                    if let Ok(ip) = toks[4].parse::<IpAddr>() {
+                        for name in names {
+                            vxlan_ifaces.entry(name).or_default().vtep_ip = Some(ip);
+                        }
+                    }
+                } else if toks[2] == "bridge"
+                    && toks[3] == "access"
+                    && let Ok(vid) = toks[4].parse::<u16>()
+                {
+                    for name in names {
+                        vxlan_ifaces.entry(name).or_default().vlan = Some(vid);
+                    }
+                }
+            }
             "bond" if toks.len() >= 5 && toks[2] == "bond" && toks[3] == "slaves" => {
                 let lag = toks[1].to_string();
                 model
@@ -129,6 +232,45 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
             }
             "bgp" => parse_nclu_bgp(&toks[1..], &mut model),
             _ => {}
+        }
+    }
+
+    // Materialize L3 VRF VNIs first.
+    for (vni, vrf) in &l3_vrf_vnis {
+        model
+            .vxlan_vnis
+            .entry(*vni)
+            .or_insert_with(|| VxlanVniConfig::l3(*vni, vrf.clone()));
+    }
+    // Merge VXLAN interface attributes (id, bridge access VLAN, local-tunnelip).
+    for info in vxlan_ifaces.values() {
+        let Some(vni) = info.vni else {
+            continue;
+        };
+        let cfg = model.vxlan_vnis.entry(vni).or_insert_with(|| {
+            if let Some(vrf) = l3_vrf_vnis.get(&vni) {
+                VxlanVniConfig::l3(vni, vrf.clone())
+            } else {
+                let mut c = VxlanVniConfig::l2(vni, info.vlan.unwrap_or(0));
+                if info.vlan.is_none() {
+                    c.vlan = None;
+                }
+                c
+            }
+        });
+        if let Some(vid) = info.vlan {
+            cfg.vlan = Some(vid);
+            if cfg.vrf.is_none()
+                && let Some(svi_vrf) = model
+                    .interfaces
+                    .get(&format!("vlan{vid}"))
+                    .and_then(|i| i.vrf.clone())
+            {
+                cfg.vrf = Some(svi_vrf);
+            }
+        }
+        if let Some(ip) = info.vtep_ip {
+            cfg.vtep_ip = Some(ip);
         }
     }
 
@@ -199,6 +341,18 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
                 if !proc.networks.contains(&ip_pfx) {
                     proc.networks.push(ip_pfx);
                 }
+            }
+        }
+        "l2vpn" if rest.len() >= 2 && rest[1] == "evpn" => {
+            let proc = ensure_bgp_vrf(model, vrf, 0);
+            if rest.len() >= 5
+                && rest[2] == "neighbor"
+                && rest[4] == "activate"
+                && let Ok(peer_ip) = rest[3].parse::<IpAddr>()
+            {
+                proc.neighbors
+                    .entry(peer_ip)
+                    .or_insert_with(|| BgpNeighbor::new(peer_ip));
             }
         }
         _ => {}
@@ -494,5 +648,41 @@ mod tests {
         assert!(sonic_model.vlans.contains_key(&100));
         assert_eq!(sonic_model.bgp_processes[0].neighbors.len(), 1);
         assert_eq!(sonic_model.static_routes.len(), 1);
+    }
+
+    #[test]
+    fn parses_cumulus_nclu_vxlan_l2_and_l3_evpn() {
+        let cfg = concat!(
+            "net add hostname Leaf1\n",
+            "net add bgp autonomous-system 65000\n",
+            "net add bgp router-id 1.1.1.3\n",
+            "net add bgp l2vpn evpn neighbor swp1 activate\n",
+            "net add bgp l2vpn evpn advertise-all-vni\n",
+            "net add bgp vrf vrf1 autonomous-system 65000\n",
+            "net add bgp vrf vrf1 l2vpn evpn advertise ipv4 unicast\n",
+            "net add vrf vrf1 vni 1004001\n",
+            "net add vxlan vni10 vxlan id 10010\n",
+            "net add vxlan vni4001 vxlan id 1004001\n",
+            "net add vlan 10 ip address 192.168.10.101/24\n",
+            "net add vlan 10 vlan-id 10\n",
+            "net add vlan 10 vrf vrf1\n",
+            "net add vxlan vni10 bridge access 10\n",
+            "net add vxlan vni4001 bridge access 4001\n",
+            "net add vxlan vni10,4001 vxlan local-tunnelip 1.1.1.3\n",
+        );
+        let model = parse_frr_cumulus_sonic_config(cfg);
+        assert_eq!(model.hostname.as_deref(), Some("Leaf1"));
+        assert_eq!(model.bgp_processes.len(), 2);
+        let l2 = model.vxlan_vnis.get(&10010).expect("L2 VNI 10010");
+        assert!(!l2.is_l3);
+        assert_eq!(l2.vlan, Some(10));
+        assert_eq!(l2.vrf.as_deref(), Some("vrf1"));
+        assert_eq!(l2.vtep_ip, Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 3))));
+
+        let l3 = model.vxlan_vnis.get(&1004001).expect("L3 VNI 1004001");
+        assert!(l3.is_l3);
+        assert_eq!(l3.vrf.as_deref(), Some("vrf1"));
+        assert_eq!(l3.vlan, Some(4001));
+        assert_eq!(l3.vtep_ip, Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 3))));
     }
 }

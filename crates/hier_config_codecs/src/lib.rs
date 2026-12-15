@@ -193,4 +193,187 @@ ip route 0.0.0.0 0.0.0.0 10.0.0.254
         assert_eq!(by_ref, full);
         assert_eq!(by_owned, full);
     }
+
+    #[test]
+    fn nxos_route_map_set_ip_next_hop_and_hmm_track_roundtrip() {
+        let cfg = "\
+hostname r2
+route-map IBGP_IN permit 10
+  set ip next-hop 5.5.5.5
+  set local-preference 300
+track 10 ip route 192.0.2.2/32 reachability hmm
+track 20 ip route 10.2.0.0/24 reachability
+ip route 10.0.1.0/24 192.0.2.10 track 10
+router bgp 65001
+  address-family ipv4 unicast
+    redistribute rip
+";
+        let tree = Tree::from_str(Platform::CiscoNxos, cfg).expect("parse nxos");
+        let lowered = lower_tree(&tree).expect("lower nxos");
+        let policy = lowered
+            .model
+            .route_policies
+            .get("IBGP_IN")
+            .expect("IBGP_IN");
+        assert_eq!(
+            policy.statements[0].set_next_hop,
+            Some("5.5.5.5".parse().expect("ip"))
+        );
+        assert_eq!(policy.statements[0].set_local_preference, Some(300));
+        assert!(lowered.model.track_objects.contains_key(&10));
+        assert!(lowered.model.track_objects.contains_key(&20));
+        assert_eq!(lowered.model.static_routes[0].track_id, Some(10));
+        assert!(lowered.model.bgp_processes[0].redistribute_rip);
+
+        let rendered =
+            render_tree(&lowered, Platform::CiscoNxos, RenderMode::Strict).expect("render nxos");
+        let re = lower_tree(&rendered.tree).expect("re-lower nxos");
+        assert_eq!(re.model.route_policies, lowered.model.route_policies);
+        assert_eq!(re.model.track_objects, lowered.model.track_objects);
+        assert_eq!(re.model.static_routes, lowered.model.static_routes);
+        assert_eq!(
+            re.model.bgp_processes[0].redistribute_rip,
+            lowered.model.bgp_processes[0].redistribute_rip
+        );
+    }
+
+    #[test]
+    fn ios_dynamic_bgp_listen_range_remote_as_and_redistribute_rip() {
+        let cfg = "\
+hostname r2
+interface FastEthernet0/0
+ ip address 2.0.0.1 /30
+router bgp 2
+ router-id 2.2.2.2
+ neighbor r3r4group peer-group
+ bgp listen range 2.0.0.0/26 peer-group r3r4group remote-as 3
+ redistribute rip
+";
+        let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse ios");
+        let lowered = lower_tree(&tree).expect("lower ios");
+        let bgp = &lowered.model.bgp_processes[0];
+        assert_eq!(bgp.dynamic_peer_ranges.len(), 1);
+        assert_eq!(
+            bgp.dynamic_peer_ranges[0].listen_range,
+            "2.0.0.0/26".parse().expect("pfx")
+        );
+        assert_eq!(bgp.dynamic_peer_ranges[0].peer_group, "r3r4group");
+        assert_eq!(bgp.peer_groups["r3r4group"].remote_as, Some(3));
+        assert!(bgp.redistribute_rip);
+        assert_eq!(
+            lowered.model.interfaces["FastEthernet0/0"].ipv4_addresses,
+            vec!["2.0.0.1/30".parse().expect("pfx")]
+        );
+
+        let rendered =
+            render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render ios");
+        let re = lower_tree(&rendered.tree).expect("re-lower ios");
+        assert_eq!(re.model.bgp_processes, lowered.model.bgp_processes);
+    }
+
+    #[test]
+    fn junos_evpn_type5_l3_vni_and_vtep_source_roundtrip() {
+        let cfg = "\
+set interfaces lo0 unit 0 family inet address 172.16.0.1/32
+set vlans VLAN100 vlan-id 100
+set vlans VLAN100 vxlan vni 10100
+set routing-instances TENANT-A instance-type vrf
+set routing-instances TENANT-A route-distinguisher 172.16.0.1:10000
+set routing-instances TENANT-A vrf-target target:65000:10000
+set routing-instances TENANT-A protocols evpn ip-prefix-routes vni 50000
+set switch-options vtep-source-interface lo0.0
+";
+        let tree = Tree::from_str(Platform::JuniperJunos, cfg).expect("parse junos");
+        let lowered = lower_tree(&tree).expect("lower junos");
+
+        let l2 = lowered.model.vxlan_vnis.get(&10100).expect("L2 VNI 10100");
+        assert!(!l2.is_l3);
+        assert_eq!(l2.vlan, Some(100));
+        assert_eq!(l2.source_interface.as_deref(), Some("lo0.0"));
+        assert_eq!(l2.vtep_ip, Some("172.16.0.1".parse().expect("vtep")));
+
+        let l3 = lowered.model.vxlan_vnis.get(&50000).expect("L3 VNI 50000");
+        assert!(l3.is_l3);
+        assert_eq!(l3.vrf.as_deref(), Some("TENANT-A"));
+        assert_eq!(l3.source_interface.as_deref(), Some("lo0.0"));
+        assert_eq!(l3.vtep_ip, Some("172.16.0.1".parse().expect("vtep")));
+        assert_eq!(l3.route_distinguisher.as_deref(), Some("172.16.0.1:10000"));
+        assert!(
+            l3.import_rts.contains("65000:10000") || l3.import_rts.contains("target:65000:10000")
+        );
+
+        let rendered = render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict)
+            .expect("render junos");
+        let re = lower_tree(&rendered.tree).expect("re-lower junos");
+        assert_eq!(re.model.vxlan_vnis, lowered.model.vxlan_vnis);
+    }
+
+    #[test]
+    fn nxos_evpn_l3_vni_one_sided_vrf_rts_and_bgp_vrf_redistribute() {
+        let r1_cfg = "\
+hostname r1
+vrf context tenant
+  vni 10001
+  rd auto
+  address-family ipv4 unicast
+    route-target import auto
+    route-target import auto evpn
+router bgp 65000
+  router-id 10.0.3.1
+  vrf tenant
+    address-family ipv4 unicast
+";
+        let r2_cfg = "\
+hostname r2
+route-map all permit 100
+vrf context tenant
+  vni 10001
+  rd auto
+  address-family ipv4 unicast
+    route-target both auto
+    route-target both auto evpn
+router bgp 65000
+  router-id 10.0.3.2
+  vrf tenant
+    address-family ipv4 unicast
+      redistribute direct route-map all
+";
+        let r1 = lower_tree(&Tree::from_str(Platform::CiscoNxos, r1_cfg).expect("r1"))
+            .expect("lower r1");
+        let r2 = lower_tree(&Tree::from_str(Platform::CiscoNxos, r2_cfg).expect("r2"))
+            .expect("lower r2");
+
+        let r1_vrf = &r1.model.vrfs["tenant"];
+        assert!(r1_vrf.import_route_targets.contains("auto"));
+        assert!(r1_vrf.export_route_targets.is_empty());
+
+        let r2_vrf = &r2.model.vrfs["tenant"];
+        assert!(r2_vrf.import_route_targets.contains("auto"));
+        assert!(r2_vrf.export_route_targets.contains("auto"));
+
+        let r1_vrf_bgp = r1
+            .model
+            .bgp_processes
+            .iter()
+            .find(|p| p.vrf == "tenant")
+            .expect("r1 vrf bgp");
+        assert!(!r1_vrf_bgp.redistribute_connected);
+
+        let r2_vrf_bgp = r2
+            .model
+            .bgp_processes
+            .iter()
+            .find(|p| p.vrf == "tenant")
+            .expect("r2 vrf bgp");
+        assert!(r2_vrf_bgp.redistribute_connected);
+        assert_eq!(
+            r2_vrf_bgp.redistribute_connected_policy.as_deref(),
+            Some("all")
+        );
+
+        let rendered = render_tree(&r2, Platform::CiscoNxos, RenderMode::Strict).expect("render");
+        let re = lower_tree(&rendered.tree).expect("re-lower");
+        assert_eq!(re.model.vrfs, r2.model.vrfs);
+        assert_eq!(re.model.bgp_processes, r2.model.bgp_processes);
+    }
 }

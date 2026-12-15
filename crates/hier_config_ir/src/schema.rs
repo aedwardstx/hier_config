@@ -1337,6 +1337,7 @@ impl NeutralConfig {
                 &proc.redistribute_connected_policy,
                 &proc.redistribute_static_policy,
                 &proc.redistribute_ospf_policy,
+                &proc.redistribute_rip_policy,
             ]
             .into_iter()
             .flatten()

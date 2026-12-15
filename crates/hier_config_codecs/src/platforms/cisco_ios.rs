@@ -408,8 +408,12 @@ fn parse_ipv4_interface_addr(text: &str) -> Option<(Ipv4Prefix, bool)> {
         [cidr, "secondary"] => Some((cidr.parse::<Ipv4Prefix>().ok()?, true)),
         [ip_s, mask_s] => {
             let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-            let mask = mask_s.parse::<Ipv4Addr>().ok()?;
-            let len = mask_to_prefix_len(mask)?;
+            let len = if let Some(len_s) = mask_s.strip_prefix('/') {
+                len_s.parse::<u8>().ok()?
+            } else {
+                let mask = mask_s.parse::<Ipv4Addr>().ok()?;
+                mask_to_prefix_len(mask)?
+            };
             Some((Ipv4Prefix::new(ip, len).ok()?, false))
         }
         [ip_s, mask_s, "secondary"] => {
@@ -3053,14 +3057,32 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
     }
     if let Some(rest) = child.strip_prefix("bgp listen range ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
-        if let [prefix_s, "peer-group", pg_name] = tokens.as_slice()
-            && let Ok(listen_range) = prefix_s.parse::<IpPrefix>()
-        {
-            proc.dynamic_peer_ranges.push(BgpDynamicPeerRange {
-                listen_range,
-                peer_group: (*pg_name).to_string(),
-            });
-            return true;
+        match tokens.as_slice() {
+            [prefix_s, "peer-group", pg_name] => {
+                if let Ok(listen_range) = prefix_s.parse::<IpPrefix>() {
+                    proc.dynamic_peer_ranges.push(BgpDynamicPeerRange {
+                        listen_range,
+                        peer_group: (*pg_name).to_string(),
+                    });
+                    return true;
+                }
+            }
+            [prefix_s, "peer-group", pg_name, "remote-as", asn_s] => {
+                if let (Ok(listen_range), Ok(asn)) =
+                    (prefix_s.parse::<IpPrefix>(), asn_s.parse::<u32>())
+                {
+                    proc.peer_groups
+                        .entry((*pg_name).to_string())
+                        .or_insert_with(|| BgpPeerGroup::new(*pg_name))
+                        .remote_as = Some(asn);
+                    proc.dynamic_peer_ranges.push(BgpDynamicPeerRange {
+                        listen_range,
+                        peer_group: (*pg_name).to_string(),
+                    });
+                    return true;
+                }
+            }
+            _ => {}
         }
     }
     if child == "bgp bestpath as-path multipath-relax" {
@@ -3252,6 +3274,21 @@ fn lower_bgp_redistribute(rest: &str, proc: &mut BgpProcess, refs: &mut Vec<Stru
                     target: StructureId::new(StructureKind::RoutePolicy, rm),
                     context: format!("router bgp {} redistribute ospf", proc.local_as),
                     line_text: Some(format!("redistribute ospf {id} route-map {rm}")),
+                });
+            }
+            true
+        }
+        ["rip", tail @ ..] => {
+            let Ok(rm) = extract_route_map_from_tail(tail) else {
+                return false;
+            };
+            proc.redistribute_rip = true;
+            if let Some(rm) = rm {
+                proc.redistribute_rip_policy = Some(rm.to_string());
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, rm),
+                    context: format!("router bgp {} redistribute rip", proc.local_as),
+                    line_text: Some(format!("redistribute rip route-map {rm}")),
                 });
             }
             true
@@ -4271,6 +4308,13 @@ fn emit_bgp_redistributions(
         );
         tree.add_child(parent_id, &line, true, true)?;
     }
+    if proc.redistribute_rip {
+        let line = proc.redistribute_rip_policy.as_ref().map_or_else(
+            || "redistribute rip".to_string(),
+            |rm| format!("redistribute rip route-map {rm}"),
+        );
+        tree.add_child(parent_id, &line, true, true)?;
+    }
     Ok(())
 }
 
@@ -4683,7 +4727,9 @@ fn lower_track_line(text: &str, model: &mut NeutralConfig) -> bool {
         Some(["interface", iface, "line-protocol"]) => TrackKind::InterfaceLineProtocol {
             interface: canonicalize_interface_name(iface),
         },
-        Some(["ip", "route", cidr, "reachability"]) => {
+        Some(
+            ["ip", "route", cidr, "reachability"] | ["ip", "route", cidr, "reachability", "hmm"],
+        ) => {
             let Ok(prefix) = cidr.parse::<IpPrefix>() else {
                 return false;
             };
