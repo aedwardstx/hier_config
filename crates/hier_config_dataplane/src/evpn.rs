@@ -370,20 +370,24 @@ fn originate_evpn_routes(
             let export_rts = effective_export_rts(model, cfg);
 
             if !cfg.is_l3 {
-                originate_l2_vni_routes(
-                    device_name,
-                    model,
-                    vni,
-                    vtep_ip,
-                    &rd,
-                    &export_rts,
-                    &mut out,
-                );
+                if !export_rts.is_empty() {
+                    originate_l2_vni_routes(
+                        device_name,
+                        model,
+                        vni,
+                        vtep_ip,
+                        &rd,
+                        &export_rts,
+                        &mut out,
+                    );
+                }
             } else if let Some(vrf_name) = &cfg.vrf
+                && !export_rts.is_empty()
                 && let Some(packed_rib) = packed_ribs.get(device_name).and_then(|m| m.get(vrf_name))
             {
                 originate_l3_vni_routes(
                     device_name,
+                    model,
                     vni,
                     vrf_name,
                     vtep_ip,
@@ -446,9 +450,35 @@ fn originate_l2_vni_routes(
     }
 }
 
+fn is_route_exported_by_vrf_bgp(
+    bgp: &hier_config_ir::BgpProcess,
+    protocol: RouteProtocol,
+    prefix: IpPrefix,
+) -> bool {
+    if bgp.networks.contains(&prefix) {
+        return true;
+    }
+    match protocol {
+        RouteProtocol::Ebgp | RouteProtocol::Ibgp => true,
+        RouteProtocol::Connected => bgp.redistribute_connected,
+        RouteProtocol::Static => bgp.redistribute_static,
+        RouteProtocol::Ospf
+        | RouteProtocol::OspfInterArea
+        | RouteProtocol::OspfE1
+        | RouteProtocol::OspfE2 => bgp.redistribute_ospf,
+        RouteProtocol::IsisL1
+        | RouteProtocol::IsisL2
+        | RouteProtocol::EigrpInternal
+        | RouteProtocol::EigrpExternal
+        | RouteProtocol::Rip
+        | RouteProtocol::EvpnType5 => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn originate_l3_vni_routes(
     device_name: &str,
+    model: &NeutralConfig,
     vni: u32,
     vrf_name: &str,
     vtep_ip: IpAddr,
@@ -458,9 +488,11 @@ fn originate_l3_vni_routes(
     route_arena: &RouteArena,
     out: &mut OriginatedEvpnPools,
 ) {
+    let vrf_bgp = model.bgp_processes.iter().find(|p| p.vrf == vrf_name);
     let mut candidates: Vec<(IpPrefix, u32)> = Vec::new();
     for entry in packed_rib.iter() {
-        if entry.protocol() == RouteProtocol::EvpnType5 {
+        let protocol = entry.protocol();
+        if protocol == RouteProtocol::EvpnType5 {
             continue;
         }
         let Some(nhs) = route_arena.next_hop_groups.get(entry.nh_group) else {
@@ -472,6 +504,11 @@ fn originate_l3_vni_routes(
         let Some(prefix) = route_arena.prefixes.get(entry.prefix) else {
             continue;
         };
+        if let Some(bgp) = vrf_bgp
+            && !is_route_exported_by_vrf_bgp(bgp, protocol, prefix)
+        {
+            continue;
+        }
         let (metric, _tag) = packed_rib.decode_metric_tag(*entry);
         candidates.push((prefix, metric));
     }
@@ -779,11 +816,18 @@ fn effective_export_rts(model: &NeutralConfig, cfg: &VxlanVniConfig) -> BTreeSet
     if !cfg.export_rts.is_empty() {
         return cfg.export_rts.clone();
     }
+    if !cfg.import_rts.is_empty() {
+        return BTreeSet::new();
+    }
     if let Some(vrf_name) = &cfg.vrf
         && let Some(vrf) = model.vrfs.get(vrf_name)
-        && !vrf.export_route_targets.is_empty()
     {
-        return vrf.export_route_targets.clone();
+        if !vrf.export_route_targets.is_empty() {
+            return vrf.export_route_targets.clone();
+        }
+        if !vrf.import_route_targets.is_empty() {
+            return BTreeSet::new();
+        }
     }
     BTreeSet::from([format!("auto:{}", cfg.vni)])
 }
@@ -792,11 +836,147 @@ fn effective_import_rts(model: &NeutralConfig, cfg: &VxlanVniConfig) -> BTreeSet
     if !cfg.import_rts.is_empty() {
         return cfg.import_rts.clone();
     }
+    if !cfg.export_rts.is_empty() {
+        return BTreeSet::new();
+    }
     if let Some(vrf_name) = &cfg.vrf
         && let Some(vrf) = model.vrfs.get(vrf_name)
-        && !vrf.import_route_targets.is_empty()
     {
-        return vrf.import_route_targets.clone();
+        if !vrf.import_route_targets.is_empty() {
+            return vrf.import_route_targets.clone();
+        }
+        if !vrf.export_route_targets.is_empty() {
+            return BTreeSet::new();
+        }
     }
     BTreeSet::from([format!("auto:{}", cfg.vni)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hier_config_ir::{
+        BgpProcess, NeutralDeviceConfig, NeutralInterface, NeutralVrf, StaticRoute,
+        StaticRouteNextHop,
+    };
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn effective_rts_respect_one_sided_import_only_and_export_only() {
+        let mut model = NeutralConfig::new();
+        let mut vrf = NeutralVrf {
+            name: "tenant".to_string(),
+            ..NeutralVrf::default()
+        };
+        vrf.import_route_targets.insert("auto".to_string());
+        model.vrfs.insert("tenant".to_string(), vrf);
+
+        let vni_cfg = VxlanVniConfig::l3(10001, "tenant");
+        assert_eq!(
+            effective_import_rts(&model, &vni_cfg),
+            BTreeSet::from(["auto".to_string()])
+        );
+        assert!(
+            effective_export_rts(&model, &vni_cfg).is_empty(),
+            "import-only VRF must not synthesize auto export RT"
+        );
+    }
+
+    #[test]
+    fn evpn_one_sided_does_not_leak_without_bgp_redistribute_or_export_rt() {
+        let build_node = |vtep: &str,
+                          underlay_ip: &str,
+                          remote_vtep: &str,
+                          underlay_peer: Ipv4Addr,
+                          tenant_ip: &str,
+                          export_rt: bool,
+                          redistribute_connected: bool| {
+            let mut cfg = NeutralConfig::new();
+            let mut vrf = NeutralVrf {
+                name: "tenant".to_string(),
+                ..NeutralVrf::default()
+            };
+            vrf.import_route_targets.insert("auto".to_string());
+            if export_rt {
+                vrf.export_route_targets.insert("auto".to_string());
+            }
+            cfg.vrfs.insert("tenant".to_string(), vrf);
+
+            let mut lo0 = NeutralInterface::new("Loopback0");
+            lo0.ipv4_addresses.push(vtep.parse().expect("vtep"));
+            cfg.interfaces.insert("Loopback0".into(), lo0);
+
+            let mut eth1 = NeutralInterface::new("Ethernet1/1");
+            eth1.ipv4_addresses
+                .push(underlay_ip.parse().expect("underlay"));
+            cfg.interfaces.insert("Ethernet1/1".into(), eth1);
+
+            let mut eth2 = NeutralInterface::new("Ethernet1/2");
+            eth2.vrf = Some("tenant".into());
+            eth2.ipv4_addresses.push(tenant_ip.parse().expect("tenant"));
+            cfg.interfaces.insert("Ethernet1/2".into(), eth2);
+
+            cfg.static_routes.push(StaticRoute {
+                vrf: hier_config_ir::DEFAULT_VRF.into(),
+                prefix: remote_vtep.parse().expect("remote vtep"),
+                next_hop: StaticRouteNextHop::Ip {
+                    address: IpAddr::V4(underlay_peer),
+                },
+                admin_distance: None,
+                tag: None,
+                track_id: None,
+            });
+
+            let mut l3_vni = VxlanVniConfig::l3(10001, "tenant");
+            l3_vni.source_interface = Some("Loopback0".into());
+            cfg.vxlan_vnis.insert(10001, l3_vni);
+
+            let mut bgp = BgpProcess::new(65000);
+            bgp.vrf = "tenant".into();
+            bgp.redistribute_connected = redistribute_connected;
+            cfg.bgp_processes.push(bgp);
+
+            cfg
+        };
+
+        let r1 = build_node(
+            "10.0.4.1/32",
+            "10.0.3.1/24",
+            "10.0.4.2/32",
+            Ipv4Addr::new(10, 0, 3, 2),
+            "10.0.1.1/24",
+            false,
+            false,
+        );
+        let r2 = build_node(
+            "10.0.4.2/32",
+            "10.0.3.2/24",
+            "10.0.4.1/32",
+            Ipv4Addr::new(10, 0, 3, 1),
+            "10.0.2.1/24",
+            true,
+            true,
+        );
+
+        let snapshot = NetworkSnapshot::new()
+            .with_device("r1", NeutralDeviceConfig::from_model(r1))
+            .with_device("r2", NeutralDeviceConfig::from_model(r2));
+        let dp = crate::Dataplane::from_snapshot(&snapshot);
+        assert!(dp.report().converged);
+
+        let pfx_r2: IpPrefix = "10.0.2.0/24".parse().expect("pfx");
+        let pfx_r1: IpPrefix = "10.0.1.0/24".parse().expect("pfx");
+        assert!(
+            dp.vrf_rib("r1", "tenant")
+                .and_then(|rib| rib.routes_for_prefix(pfx_r2))
+                .is_some_and(|rs| rs.iter().any(|r| r.protocol == RouteProtocol::EvpnType5)),
+            "r1 must import 10.0.2.0/24 from r2"
+        );
+        assert!(
+            dp.vrf_rib("r2", "tenant")
+                .and_then(|rib| rib.routes_for_prefix(pfx_r1))
+                .is_none(),
+            "r2 must NOT learn 10.0.1.0/24 from r1"
+        );
+    }
 }
