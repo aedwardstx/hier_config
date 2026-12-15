@@ -14,14 +14,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
 use hier_config_core::regex_cache::MatchRegex;
 use hier_config_dataplane::{
     BddArena, BddId, BddLimitError, BgpRoute, DEFAULT_MAX_BDD_NODES, Dataplane, FibAction, Flow,
     FlowDisposition, HeaderSpace, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
     Ipv6Prefix as HsIpv6Prefix, MAX_TRACEROUTE_HOPS, RibNextHop, RouteProtocol, StartLocation,
-    SymbolicReachabilityEngine, Trace, TracerouteEngine, canonical_prefix, compile_acl_to_bdds,
-    compile_ipv6_acl_to_bdds, expand_object_groups_cow,
+    SymbolicReachabilityEngine, Trace, TracerouteEngine, VrfFib, canonical_prefix,
+    compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups_cow,
 };
 use hier_config_ir::{
     AclAction, AclLine, BgpNeighbor, BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix as IrIpPrefix,
@@ -420,17 +421,19 @@ struct LoopPrunePlan {
 struct SweepEvent {
     /// Packed `(pos << 9) | (plen << 1) | is_enter`.
     key: u64,
-    vrf_idx: u32,
+    /// `0..num_vrfs` for per-VRF local overlay, `num_vrfs..num_vrfs + num_groups`
+    /// for shared [`hier_config_dataplane::RelativeVrfFib`] group, or `u32::MAX` for peer sentinel.
+    slot_idx: u32,
     action_id: u32,
 }
 
 impl SweepEvent {
     #[inline]
-    const fn new(pos: u64, is_enter: bool, plen: u8, vrf_idx: u32, action_id: u32) -> Self {
+    const fn new(pos: u64, is_enter: bool, plen: u8, slot_idx: u32, action_id: u32) -> Self {
         let key = (pos << 9) | ((plen as u64) << 1) | (is_enter as u64);
         Self {
             key,
-            vrf_idx,
+            slot_idx,
             action_id,
         }
     }
@@ -455,124 +458,157 @@ impl SweepEvent {
 struct FibInterval {
     net: u32,
     plen: u8,
-    vrf_idx: u32,
+    slot_idx: u32,
     action_id: u32,
+}
+
+struct SharedGroupSpec<'a> {
+    fib: &'a VrfFib,
+    resolved_action_ids: Vec<u32>,
 }
 
 struct WorkerCollectResult {
     entries: Vec<FibInterval>,
     samples: Vec<u32>,
-    multi_targets: Vec<Vec<usize>>,
-    deliver_peers: Vec<(u32, usize, usize)>,
-    has_ipv6: bool,
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn collect_vrf_fib_chunk(
-    vrf_chunk: &[(&str, &str)],
-    vrf_base_idx: usize,
-    dataplane: &Dataplane,
-    vrf_indices: &HashMap<(&str, &str), usize>,
-    l3_ipv4_by_node: &HashMap<&str, Vec<(&str, u32, usize)>>,
-    num_vrfs_u32: u32,
-    sample_stride: usize,
-) -> WorkerCollectResult {
-    let mut est_entries = 0usize;
-    for &(node, vrf) in vrf_chunk {
-        if let Some(fib) = dataplane.vrf_fib(node, vrf) {
-            est_entries += fib.ipv4_entries_most_specific_first().len();
-        }
+#[derive(Clone, Copy)]
+struct SweepGraph<'a> {
+    vrf_to_group: &'a [u32],
+    local_cur_plen: &'a [i8],
+    local_cur_action: &'a [u32],
+    group_cur_plen: &'a [i8],
+    group_cur_action: &'a [u32],
+    multi_targets: &'a [Vec<usize>],
+}
+
+impl SweepGraph<'_> {
+    #[inline]
+    const fn num_vrfs(self) -> usize {
+        self.vrf_to_group.len()
     }
 
-    let mut entries = Vec::with_capacity(est_entries);
-    let mut samples = Vec::with_capacity(est_entries / sample_stride.max(1) + 1);
-    let mut multi_targets: Vec<Vec<usize>> = Vec::new();
-    let mut multi_target_intern: HashMap<Vec<usize>, u32> = HashMap::new();
-    let mut deliver_peers: Vec<(u32, usize, usize)> = Vec::new();
-    let mut has_ipv6 = false;
-    let mut targets: Vec<usize> = Vec::new();
-    let mut seen_count = 0usize;
-
-    for (local_i, &(node, vrf)) in vrf_chunk.iter().enumerate() {
-        let vrf_idx = vrf_base_idx + local_i;
-        let Some(fib) = dataplane.vrf_fib(node, vrf) else {
-            continue;
-        };
-        if !fib.ipv6_entries_most_specific_first().is_empty() {
-            has_ipv6 = true;
+    #[inline]
+    const fn action(self, v: usize) -> u32 {
+        let g = self.vrf_to_group[v];
+        if g == u32::MAX {
+            self.local_cur_action[v]
+        } else {
+            let g_idx = g as usize;
+            if self.local_cur_plen[v] >= self.group_cur_plen[g_idx] {
+                self.local_cur_action[v]
+            } else {
+                self.group_cur_action[g_idx]
+            }
         }
-        let vrf_idx_u32 = u32::try_from(vrf_idx).unwrap_or(u32::MAX);
-        let node_nbrs = l3_ipv4_by_node.get(node).map_or(&[][..], Vec::as_slice);
+    }
+}
 
-        for (prefix, actions) in fib.ipv4_entries_most_specific_first() {
-            targets.clear();
-            for action in actions {
-                match action {
-                    FibAction::Accept | FibAction::DropNullRoute => {}
-                    FibAction::NextVrf(next_vrf) => {
-                        if let Some(&dst_idx) = vrf_indices.get(&(node, next_vrf.as_str())) {
-                            targets.push(dst_idx);
+#[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
+fn resolve_action_set_id(
+    actions: &[FibAction],
+    node: &str,
+    vrf_idx: usize,
+    vrf_indices: &HashMap<(&str, &str), usize>,
+    node_nbrs: &[(&str, u32, usize)],
+    num_vrfs_u32: u32,
+    targets: &mut Vec<usize>,
+    multi_targets: &mut Vec<Vec<usize>>,
+    multi_target_intern: &mut HashMap<Vec<usize>, u32>,
+    deliver_peer_targets: &mut HashMap<u32, Vec<(usize, usize)>>,
+) -> u32 {
+    targets.clear();
+    for action in actions {
+        match action {
+            FibAction::Accept | FibAction::DropNullRoute => {}
+            FibAction::NextVrf(next_vrf) => {
+                if let Some(&dst_idx) = vrf_indices.get(&(node, next_vrf.as_str())) {
+                    targets.push(dst_idx);
+                }
+            }
+            FibAction::DeliverToSubnet { iface } => {
+                let iface_str = iface.as_str();
+                for &(nbr_iface, peer_bits, dst_idx) in node_nbrs {
+                    if nbr_iface == iface_str {
+                        let entry = deliver_peer_targets.entry(peer_bits).or_default();
+                        if !entry.contains(&(vrf_idx, dst_idx)) {
+                            entry.push((vrf_idx, dst_idx));
                         }
                     }
-                    FibAction::DeliverToSubnet { iface } => {
-                        let iface_str = iface.as_str();
-                        for &(nbr_iface, peer_bits, dst_idx) in node_nbrs {
+                }
+            }
+            FibAction::Forward {
+                egress_iface,
+                arp_ip,
+            } => {
+                let iface_str = egress_iface.as_str();
+                match arp_ip {
+                    Some(IpAddr::V4(want_v4)) => {
+                        let want_bits = want_v4.to_bits();
+                        let start = node_nbrs.partition_point(|x| x.1 < want_bits);
+                        for &(nbr_iface, peer_bits, dst_idx) in &node_nbrs[start..] {
+                            if peer_bits != want_bits {
+                                break;
+                            }
                             if nbr_iface == iface_str {
-                                deliver_peers.push((peer_bits, vrf_idx, dst_idx));
+                                targets.push(dst_idx);
                             }
                         }
                     }
-                    FibAction::Forward {
-                        egress_iface,
-                        arp_ip,
-                    } => {
-                        let iface_str = egress_iface.as_str();
-                        match arp_ip {
-                            Some(IpAddr::V4(want_v4)) => {
-                                let want_bits = want_v4.to_bits();
-                                let start = node_nbrs.partition_point(|x| x.1 < want_bits);
-                                for &(nbr_iface, peer_bits, dst_idx) in &node_nbrs[start..] {
-                                    if peer_bits != want_bits {
-                                        break;
-                                    }
-                                    if nbr_iface == iface_str {
-                                        targets.push(dst_idx);
-                                    }
-                                }
-                            }
-                            Some(IpAddr::V6(_)) => {}
-                            None => {
-                                for &(nbr_iface, _, dst_idx) in node_nbrs {
-                                    if nbr_iface == iface_str {
-                                        targets.push(dst_idx);
-                                    }
-                                }
+                    Some(IpAddr::V6(_)) => {}
+                    None => {
+                        for &(nbr_iface, _, dst_idx) in node_nbrs {
+                            if nbr_iface == iface_str {
+                                targets.push(dst_idx);
                             }
                         }
                     }
                 }
             }
+        }
+    }
 
-            let action_id = if targets.is_empty() {
-                0
-            } else if targets.len() == 1 {
-                u32::try_from(targets[0]).unwrap_or(u32::MAX - 1) + 1
-            } else {
-                targets.sort_unstable();
-                targets.dedup();
-                if targets.len() == 1 {
-                    u32::try_from(targets[0]).unwrap_or(u32::MAX - 1) + 1
-                } else if let Some(&local_id) = multi_target_intern.get(targets.as_slice()) {
-                    num_vrfs_u32 + 1 + local_id
-                } else {
-                    let local_id = u32::try_from(multi_targets.len()).unwrap_or(u32::MAX);
-                    let owned = targets.clone();
-                    multi_targets.push(owned.clone());
-                    multi_target_intern.insert(owned, local_id);
-                    num_vrfs_u32 + 1 + local_id
-                }
-            };
+    if targets.is_empty() {
+        0
+    } else if targets.len() == 1 {
+        u32::try_from(targets[0]).unwrap_or(u32::MAX - 1) + 1
+    } else {
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.len() == 1 {
+            u32::try_from(targets[0]).unwrap_or(u32::MAX - 1) + 1
+        } else if let Some(&local_id) = multi_target_intern.get(targets.as_slice()) {
+            num_vrfs_u32 + 1 + local_id
+        } else {
+            let local_id = u32::try_from(multi_targets.len()).unwrap_or(u32::MAX);
+            let owned = targets.clone();
+            multi_targets.push(owned.clone());
+            multi_target_intern.insert(owned, local_id);
+            num_vrfs_u32 + 1 + local_id
+        }
+    }
+}
 
+fn collect_shared_group_chunk(
+    group_chunk: &[SharedGroupSpec<'_>],
+    group_base_idx: usize,
+    num_vrfs_u32: u32,
+    sample_stride: usize,
+) -> WorkerCollectResult {
+    let est_entries: usize = group_chunk
+        .iter()
+        .map(|g| g.fib.relative_fib().v4_entry_count())
+        .sum();
+    let mut entries = Vec::with_capacity(est_entries);
+    let mut samples = Vec::with_capacity(est_entries / sample_stride.max(1) + 1);
+    let mut seen_count = 0usize;
+
+    for (local_i, group) in group_chunk.iter().enumerate() {
+        let g_idx = u32::try_from(group_base_idx + local_i).unwrap_or(u32::MAX);
+        let slot_idx = num_vrfs_u32 + g_idx;
+        let resolved_ids = &group.resolved_action_ids;
+        group.fib.for_each_shared_v4_entry(|prefix, rel_act_id| {
+            let action_id = resolved_ids[rel_act_id as usize];
             let net = prefix.network().to_bits();
             if sample_stride > 0 && seen_count.is_multiple_of(sample_stride) {
                 samples.push(net);
@@ -581,19 +617,13 @@ fn collect_vrf_fib_chunk(
             entries.push(FibInterval {
                 net,
                 plen: prefix.prefix_len(),
-                vrf_idx: vrf_idx_u32,
+                slot_idx,
                 action_id,
             });
-        }
+        });
     }
 
-    WorkerCollectResult {
-        entries,
-        samples,
-        multi_targets,
-        deliver_peers,
-        has_ipv6,
-    }
+    WorkerCollectResult { entries, samples }
 }
 
 #[allow(
@@ -604,20 +634,29 @@ fn collect_vrf_fib_chunk(
 fn sweep_bucket_events(
     mut events: Vec<SweepEvent>,
     bucket_end: u64,
-    num_vrfs: usize,
+    vrf_to_group: &[u32],
+    num_groups: usize,
     multi_targets: &[Vec<usize>],
     deliver_peer_targets: &HashMap<u32, Vec<(usize, usize)>>,
     max_hops: usize,
 ) -> Vec<(u64, u64)> {
     events.sort_unstable_by_key(|e| e.key);
 
-    let mut active_stacks: Vec<Vec<(u8, u32)>> = vec![Vec::new(); num_vrfs];
-    let mut cur_action: Vec<u32> = vec![0; num_vrfs];
+    let num_vrfs = vrf_to_group.len();
+    let mut local_stacks: Vec<Vec<(u8, u32)>> = vec![Vec::new(); num_vrfs];
+    let mut local_cur_plen: Vec<i8> = vec![-1; num_vrfs];
+    let mut local_cur_action: Vec<u32> = vec![0; num_vrfs];
+
+    let mut group_stacks: Vec<Vec<(u8, u32)>> = vec![Vec::new(); num_groups];
+    let mut group_cur_plen: Vec<i8> = vec![-1; num_groups];
+    let mut group_cur_action: Vec<u32> = vec![0; num_groups];
+
     let mut dfs_state: Vec<u32> = vec![0; num_vrfs];
     let mut dfs_depth: Vec<usize> = vec![0; num_vrfs];
     let mut dfs_epoch: u32 = 0;
 
-    let mut non_empty_vrfs: usize = 0;
+    let mut non_empty_local: usize = 0;
+    let mut non_empty_groups: usize = 0;
     let mut prev_has_loop = false;
     let mut prev_had_peer_extra = false;
     let mut loop_intervals: Vec<(u64, u64)> = Vec::new();
@@ -630,33 +669,88 @@ fn sweep_bucket_events(
 
         while idx < events.len() && events[idx].pos() == pos {
             let ev = events[idx];
-            if ev.vrf_idx != u32::MAX {
-                let vrf_idx = ev.vrf_idx as usize;
+            if ev.slot_idx != u32::MAX {
+                let slot = ev.slot_idx as usize;
                 let plen = ev.plen();
                 let action_id = ev.action_id;
-                let stack = &mut active_stacks[vrf_idx];
-                if ev.is_enter() {
-                    stack.push((plen, action_id));
-                } else if let Some(pos_in_stack) =
-                    stack.iter().rposition(|&item| item == (plen, action_id))
-                {
-                    stack.swap_remove(pos_in_stack);
-                }
-                let new_act = stack
-                    .iter()
-                    .max_by_key(|&&(l, _)| l)
-                    .map_or(0, |&(_, id)| id);
-                let old_act = cur_action[vrf_idx];
-                if new_act != old_act {
-                    cur_action[vrf_idx] = new_act;
-                    if old_act == 0 {
-                        non_empty_vrfs += 1;
-                    } else if new_act == 0 {
-                        non_empty_vrfs -= 1;
+                if slot < num_vrfs {
+                    let vrf_idx = slot;
+                    let g = vrf_to_group[vrf_idx];
+                    let old_eff = if g == u32::MAX {
+                        local_cur_action[vrf_idx]
+                    } else {
+                        let g_idx = g as usize;
+                        if local_cur_plen[vrf_idx] >= group_cur_plen[g_idx] {
+                            local_cur_action[vrf_idx]
+                        } else {
+                            group_cur_action[g_idx]
+                        }
+                    };
+                    let stack = &mut local_stacks[vrf_idx];
+                    if ev.is_enter() {
+                        stack.push((plen, action_id));
+                    } else if let Some(pos_in_stack) =
+                        stack.iter().rposition(|&item| item == (plen, action_id))
+                    {
+                        stack.swap_remove(pos_in_stack);
                     }
-                    graph_changed = true;
-                    if new_act != 0 {
-                        edge_added_or_modified = true;
+                    let (new_plen, new_act) = stack
+                        .iter()
+                        .max_by_key(|&&(l, _)| l)
+                        .map_or((-1i8, 0u32), |&(l, id)| (i8::try_from(l).unwrap_or(32), id));
+                    let old_local_act = local_cur_action[vrf_idx];
+                    if old_local_act == 0 && new_act != 0 {
+                        non_empty_local += 1;
+                    } else if old_local_act != 0 && new_act == 0 {
+                        non_empty_local -= 1;
+                    }
+                    local_cur_plen[vrf_idx] = new_plen;
+                    local_cur_action[vrf_idx] = new_act;
+
+                    let new_eff = if g == u32::MAX {
+                        new_act
+                    } else {
+                        let g_idx = g as usize;
+                        if new_plen >= group_cur_plen[g_idx] {
+                            new_act
+                        } else {
+                            group_cur_action[g_idx]
+                        }
+                    };
+                    if new_eff != old_eff {
+                        graph_changed = true;
+                        if new_eff != 0 {
+                            edge_added_or_modified = true;
+                        }
+                    }
+                } else {
+                    let g_idx = slot - num_vrfs;
+                    let stack = &mut group_stacks[g_idx];
+                    if ev.is_enter() {
+                        stack.push((plen, action_id));
+                    } else if let Some(pos_in_stack) =
+                        stack.iter().rposition(|&item| item == (plen, action_id))
+                    {
+                        stack.swap_remove(pos_in_stack);
+                    }
+                    let (new_plen, new_act) = stack
+                        .iter()
+                        .max_by_key(|&&(l, _)| l)
+                        .map_or((-1i8, 0u32), |&(l, id)| (i8::try_from(l).unwrap_or(32), id));
+                    let old_plen = group_cur_plen[g_idx];
+                    let old_act = group_cur_action[g_idx];
+                    if new_plen != old_plen || new_act != old_act {
+                        if old_act == 0 && new_act != 0 {
+                            non_empty_groups += 1;
+                        } else if old_act != 0 && new_act == 0 {
+                            non_empty_groups -= 1;
+                        }
+                        group_cur_plen[g_idx] = new_plen;
+                        group_cur_action[g_idx] = new_act;
+                        graph_changed = true;
+                        if new_act != 0 || new_plen < old_plen {
+                            edge_added_or_modified = true;
+                        }
                     }
                 }
             }
@@ -679,8 +773,17 @@ fn sweep_bucket_events(
             None
         };
 
+        let graph = SweepGraph {
+            vrf_to_group,
+            local_cur_plen: &local_cur_plen,
+            local_cur_action: &local_cur_action,
+            group_cur_plen: &group_cur_plen,
+            group_cur_action: &group_cur_action,
+            multi_targets,
+        };
+
         let has_loop = if peer_extra.is_none() {
-            if non_empty_vrfs == 0 {
+            if non_empty_local == 0 && non_empty_groups == 0 {
                 false
             } else if !graph_changed && !prev_had_peer_extra {
                 prev_has_loop
@@ -689,8 +792,7 @@ fn sweep_bucket_events(
                 false
             } else {
                 forwarding_graph_has_loop_or_exceeds_hops(
-                    &cur_action,
-                    multi_targets,
+                    graph,
                     None,
                     max_hops,
                     &mut dfs_state,
@@ -700,8 +802,7 @@ fn sweep_bucket_events(
             }
         } else {
             forwarding_graph_has_loop_or_exceeds_hops(
-                &cur_action,
-                multi_targets,
+                graph,
                 peer_extra.map(Vec::as_slice),
                 max_hops,
                 &mut dfs_state,
@@ -729,6 +830,8 @@ fn sweep_bucket_events(
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Option<LoopPrunePlan> {
+    const MAX_SWEEP_WAVE: usize = 4;
+
     let snapshot = dataplane.snapshot();
     let mut suspect_set: BTreeSet<HsIpv4Prefix> = BTreeSet::new();
 
@@ -794,40 +897,124 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         nbrs.sort_unstable_by_key(|x| x.1);
     }
 
-    let mut est_fib_entries = 0usize;
-    for &(node, vrf) in &vrf_list {
-        if let Some(fib) = dataplane.vrf_fib(node, vrf) {
-            est_fib_entries += fib.ipv4_entries_most_specific_first().len();
+    // Group VRFs by `(Arc::as_ptr(relative_fib), resolved_shared_action_ids)` so each
+    // equivalence class of shared `RelativeVrfFib` tries is walked and swept ONCE, while
+    // per-VRF local overlays (`local_connected_v4` + `/32` `Accept` entries) update
+    // only their individual VRF's local slot.
+    let mut has_ipv6 = false;
+    let mut vrf_to_group: Vec<u32> = vec![u32::MAX; num_vrfs];
+    let mut groups: Vec<SharedGroupSpec<'_>> = Vec::new();
+    let mut group_intern: HashMap<(usize, Vec<u32>), u32> = HashMap::new();
+    let mut multi_targets: Vec<Vec<usize>> = Vec::new();
+    let mut multi_target_intern: HashMap<Vec<usize>, u32> = HashMap::new();
+    let mut deliver_peer_targets: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+    let mut local_intervals: Vec<FibInterval> = Vec::new();
+    let mut targets_buf: Vec<usize> = Vec::new();
+
+    for (vrf_idx, &(node, vrf)) in vrf_list.iter().enumerate() {
+        let Some(fib) = dataplane.vrf_fib(node, vrf) else {
+            continue;
+        };
+        if fib.has_ipv6_entries() {
+            has_ipv6 = true;
+        }
+        let vrf_idx_u32 = u32::try_from(vrf_idx).unwrap_or(u32::MAX);
+        let node_nbrs = l3_ipv4_by_node.get(node).map_or(&[][..], Vec::as_slice);
+
+        if fib.relative_fib().v4_entry_count() > 0 {
+            let resolved_sets = fib.resolved_action_sets();
+            let mut resolved_ids = Vec::with_capacity(resolved_sets.len());
+            for actions in resolved_sets {
+                let id = resolve_action_set_id(
+                    actions,
+                    node,
+                    vrf_idx,
+                    &vrf_indices,
+                    node_nbrs,
+                    num_vrfs_u32,
+                    &mut targets_buf,
+                    &mut multi_targets,
+                    &mut multi_target_intern,
+                    &mut deliver_peer_targets,
+                );
+                resolved_ids.push(id);
+            }
+            let rel_ptr = Arc::as_ptr(fib.relative_fib()) as usize;
+            let key = (rel_ptr, resolved_ids);
+            let group_id = if let Some(&existing) = group_intern.get(&key) {
+                existing
+            } else {
+                let g_id = u32::try_from(groups.len()).ok()?;
+                groups.push(SharedGroupSpec {
+                    fib,
+                    resolved_action_ids: key.1.clone(),
+                });
+                group_intern.insert(key, g_id);
+                g_id
+            };
+            vrf_to_group[vrf_idx] = group_id;
+        }
+
+        for (prefix, actions) in fib.local_v4_overlay_entries() {
+            let action_id = resolve_action_set_id(
+                actions,
+                node,
+                vrf_idx,
+                &vrf_indices,
+                node_nbrs,
+                num_vrfs_u32,
+                &mut targets_buf,
+                &mut multi_targets,
+                &mut multi_target_intern,
+                &mut deliver_peer_targets,
+            );
+            local_intervals.push(FibInterval {
+                net: prefix.network().to_bits(),
+                plen: prefix.prefix_len(),
+                slot_idx: vrf_idx_u32,
+                action_id,
+            });
         }
     }
+    drop(group_intern);
+    drop(multi_target_intern);
+
+    let num_groups = groups.len();
+    if num_vrfs
+        .checked_add(num_groups)
+        .is_none_or(|sum| sum >= u32::MAX as usize)
+    {
+        return None;
+    }
+
+    let shared_entries_count: usize = groups
+        .iter()
+        .map(|g| g.fib.relative_fib().v4_entry_count())
+        .sum();
+    let est_fib_entries = shared_entries_count + local_intervals.len();
 
     let max_workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
 
     if max_workers <= 1 || est_fib_entries < 4_096 {
-        let collected = collect_vrf_fib_chunk(
-            &vrf_list,
-            0,
-            dataplane,
-            &vrf_indices,
-            &l3_ipv4_by_node,
-            num_vrfs_u32,
-            0,
-        );
-        let mut deliver_peer_targets: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
-        for (peer_bits, src_vrf, dst_vrf) in collected.deliver_peers {
-            deliver_peer_targets
-                .entry(peer_bits)
-                .or_default()
-                .push((src_vrf, dst_vrf));
-        }
-        let mut events = Vec::with_capacity(
-            collected.entries.len().saturating_mul(2) + deliver_peer_targets.len() * 2,
-        );
-        for e in collected.entries {
+        let mut events =
+            Vec::with_capacity(est_fib_entries.saturating_mul(2) + deliver_peer_targets.len() * 2);
+        for e in local_intervals {
             let net = u64::from(e.net);
             let end = net + (1u64 << u32::from(32 - e.plen));
-            events.push(SweepEvent::new(net, true, e.plen, e.vrf_idx, e.action_id));
-            events.push(SweepEvent::new(end, false, e.plen, e.vrf_idx, e.action_id));
+            events.push(SweepEvent::new(net, true, e.plen, e.slot_idx, e.action_id));
+            events.push(SweepEvent::new(end, false, e.plen, e.slot_idx, e.action_id));
+        }
+        for (g_idx, group) in groups.iter().enumerate() {
+            let slot_idx = num_vrfs_u32 + u32::try_from(g_idx).unwrap_or(u32::MAX);
+            let resolved_ids = &group.resolved_action_ids;
+            group.fib.for_each_shared_v4_entry(|prefix, rel_act_id| {
+                let action_id = resolved_ids[rel_act_id as usize];
+                let net = u64::from(prefix.network().to_bits());
+                let plen = prefix.prefix_len();
+                let end = net + (1u64 << u32::from(32 - plen));
+                events.push(SweepEvent::new(net, true, plen, slot_idx, action_id));
+                events.push(SweepEvent::new(end, false, plen, slot_idx, action_id));
+            });
         }
         for &peer_bits in deliver_peer_targets.keys() {
             let p = u64::from(peer_bits);
@@ -837,8 +1024,9 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         let intervals = sweep_bucket_events(
             events,
             1u64 << 32,
-            num_vrfs,
-            &collected.multi_targets,
+            &vrf_to_group,
+            num_groups,
+            &multi_targets,
             &deliver_peer_targets,
             max_hops,
         );
@@ -847,53 +1035,41 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         }
         return Some(LoopPrunePlan {
             suspect_v4_prefixes: suspect_set.into_iter().collect(),
-            has_ipv6: collected.has_ipv6,
+            has_ipv6,
         });
     }
 
-    // Parallel Phase 1: Collect FIB intervals per VRF chunk.
-    let num_workers = max_workers.min(num_vrfs);
-    let vrfs_per_worker = num_vrfs.div_ceil(num_workers);
-    let worker_results: Vec<WorkerCollectResult> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(num_workers);
-        for (chunk_idx, vrf_chunk) in vrf_list.chunks(vrfs_per_worker).enumerate() {
-            let vrf_base_idx = chunk_idx * vrfs_per_worker;
-            let vrf_indices_ref = &vrf_indices;
-            let l3_ref = &l3_ipv4_by_node;
-            handles.push(s.spawn(move || {
-                collect_vrf_fib_chunk(
-                    vrf_chunk,
-                    vrf_base_idx,
-                    dataplane,
-                    vrf_indices_ref,
-                    l3_ref,
-                    num_vrfs_u32,
-                    64,
-                )
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("detect_loops collect worker panicked"))
-            .collect()
-    });
+    // Parallel Phase 1: Collect FIB intervals per shared-group chunk (plus local overlays).
+    let mut worker_results: Vec<WorkerCollectResult> = if groups.is_empty() {
+        Vec::new()
+    } else {
+        let num_workers = max_workers.min(groups.len());
+        let groups_per_worker = groups.len().div_ceil(num_workers);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_workers);
+            for (chunk_idx, group_chunk) in groups.chunks(groups_per_worker).enumerate() {
+                let group_base_idx = chunk_idx * groups_per_worker;
+                handles.push(s.spawn(move || {
+                    collect_shared_group_chunk(group_chunk, group_base_idx, num_vrfs_u32, 64)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("detect_loops collect worker panicked"))
+                .collect()
+        })
+    };
+    if !local_intervals.is_empty() {
+        let samples: Vec<u32> = local_intervals.iter().step_by(64).map(|e| e.net).collect();
+        worker_results.push(WorkerCollectResult {
+            entries: local_intervals,
+            samples,
+        });
+    }
 
-    let has_ipv6 = worker_results.iter().any(|r| r.has_ipv6);
-    let mut deliver_peer_targets: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
-    let mut multi_offsets: Vec<u32> = Vec::with_capacity(worker_results.len());
-    let mut multi_targets: Vec<Vec<usize>> = Vec::new();
     let mut all_samples: Vec<u32> = Vec::new();
-
-    for res in &worker_results {
-        multi_offsets.push(u32::try_from(multi_targets.len()).unwrap_or(u32::MAX));
-        multi_targets.extend(res.multi_targets.iter().cloned());
-        all_samples.extend_from_slice(&res.samples);
-        for &(peer_bits, src_vrf, dst_vrf) in &res.deliver_peers {
-            deliver_peer_targets
-                .entry(peer_bits)
-                .or_default()
-                .push((src_vrf, dst_vrf));
-        }
+    for res in &mut worker_results {
+        all_samples.append(&mut res.samples);
     }
 
     // Build balanced disjoint IPv4 address-space partition bounds from sampled starts.
@@ -910,34 +1086,41 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
             }
         }
     }
+    drop(all_samples);
     bounds.push(1u64 << 32);
     let actual_buckets = bounds.len() - 1;
 
-    // Parallel Phase 2: Scatter each worker's intervals into disjoint address-space buckets.
-    let scattered: Vec<Vec<Vec<SweepEvent>>> = std::thread::scope(|s| {
+    // Parallel Phase 2: Consume `worker_results` by value and scatter into disjoint
+    // address-space buckets, dropping each worker's `entries` immediately after scatter.
+    let mut scattered: Vec<Vec<Vec<SweepEvent>>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(worker_results.len());
         let bounds_ref = &bounds;
-        for (res, &multi_off) in worker_results.iter().zip(multi_offsets.iter()) {
-            let entries = &res.entries;
+        for res in worker_results {
             handles.push(s.spawn(move || {
+                let entries = res.entries;
                 let mut local_buckets: Vec<Vec<SweepEvent>> = (0..actual_buckets)
                     .map(|_| Vec::with_capacity((entries.len() * 2) / actual_buckets + 16))
                     .collect();
-                for &e in entries {
-                    let action_id = if e.action_id > num_vrfs_u32 {
-                        e.action_id + multi_off
-                    } else {
-                        e.action_id
-                    };
+                for e in entries {
                     let net = u64::from(e.net);
                     let end = net + (1u64 << u32::from(32 - e.plen));
                     let b_start = bounds_ref.partition_point(|&b| b <= net) - 1;
                     let b_end = bounds_ref.partition_point(|&b| b < end) - 1;
                     if b_start == b_end {
-                        local_buckets[b_start]
-                            .push(SweepEvent::new(net, true, e.plen, e.vrf_idx, action_id));
-                        local_buckets[b_start]
-                            .push(SweepEvent::new(end, false, e.plen, e.vrf_idx, action_id));
+                        local_buckets[b_start].push(SweepEvent::new(
+                            net,
+                            true,
+                            e.plen,
+                            e.slot_idx,
+                            e.action_id,
+                        ));
+                        local_buckets[b_start].push(SweepEvent::new(
+                            end,
+                            false,
+                            e.plen,
+                            e.slot_idx,
+                            e.action_id,
+                        ));
                     } else {
                         for (b, bucket) in local_buckets
                             .iter_mut()
@@ -947,8 +1130,14 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
                         {
                             let lo = net.max(bounds_ref[b]);
                             let hi = end.min(bounds_ref[b + 1]);
-                            bucket.push(SweepEvent::new(lo, true, e.plen, e.vrf_idx, action_id));
-                            bucket.push(SweepEvent::new(hi, false, e.plen, e.vrf_idx, action_id));
+                            bucket.push(SweepEvent::new(lo, true, e.plen, e.slot_idx, e.action_id));
+                            bucket.push(SweepEvent::new(
+                                hi,
+                                false,
+                                e.plen,
+                                e.slot_idx,
+                                e.action_id,
+                            ));
                         }
                     }
                 }
@@ -969,41 +1158,60 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         peer_sentinels_by_bucket[b].push(p);
     }
 
-    // Parallel Phase 3: Sort & sweep each disjoint address-space bucket independently.
-    let bucket_intervals: Vec<Vec<(u64, u64)>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(actual_buckets);
-        let scattered_ref = &scattered;
-        let multi_ref = &multi_targets;
-        let deliver_ref = &deliver_peer_targets;
-        let sentinels_ref = &peer_sentinels_by_bucket;
-        for b in 0..actual_buckets {
-            let bucket_end = bounds[b + 1];
-            handles.push(s.spawn(move || {
-                let total_len: usize = scattered_ref.iter().map(|w| w[b].len()).sum::<usize>()
-                    + sentinels_ref[b].len() * 2;
-                let mut events = Vec::with_capacity(total_len);
-                for w in scattered_ref {
-                    events.extend_from_slice(&w[b]);
-                }
-                for &p in &sentinels_ref[b] {
-                    events.push(SweepEvent::new(p, false, 255, u32::MAX, u32::MAX));
-                    events.push(SweepEvent::new(p + 1, false, 255, u32::MAX, u32::MAX));
-                }
-                sweep_bucket_events(
-                    events,
-                    bucket_end,
-                    num_vrfs,
-                    multi_ref,
-                    deliver_ref,
-                    max_hops,
-                )
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("detect_loops sweep worker panicked"))
-            .collect()
-    });
+    // Parallel Phase 3: Sort & sweep disjoint buckets in bounded waves, draining and
+    // freeing each bucket's scattered chunks via `std::mem::take` before sweeping.
+    let wave_size = max_workers.clamp(1, MAX_SWEEP_WAVE);
+    let mut bucket_intervals: Vec<Vec<(u64, u64)>> = Vec::with_capacity(actual_buckets);
+
+    for wave_start in (0..actual_buckets).step_by(wave_size) {
+        let wave_end = (wave_start + wave_size).min(actual_buckets);
+        let wave_cols: Vec<(usize, Vec<Vec<SweepEvent>>)> = (wave_start..wave_end)
+            .map(|b| {
+                let chunks: Vec<Vec<SweepEvent>> = scattered
+                    .iter_mut()
+                    .map(|w| std::mem::take(&mut w[b]))
+                    .collect();
+                (b, chunks)
+            })
+            .collect();
+
+        let wave_res: Vec<Vec<(u64, u64)>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(wave_cols.len());
+            let vrf_to_group_ref = &vrf_to_group;
+            let multi_ref = &multi_targets;
+            let deliver_ref = &deliver_peer_targets;
+            let sentinels_ref = &peer_sentinels_by_bucket;
+            for (b, chunks) in wave_cols {
+                let bucket_end = bounds[b + 1];
+                handles.push(s.spawn(move || {
+                    let total_len: usize =
+                        chunks.iter().map(Vec::len).sum::<usize>() + sentinels_ref[b].len() * 2;
+                    let mut events = Vec::with_capacity(total_len);
+                    for chunk in chunks {
+                        events.extend(chunk);
+                    }
+                    for &p in &sentinels_ref[b] {
+                        events.push(SweepEvent::new(p, false, 255, u32::MAX, u32::MAX));
+                        events.push(SweepEvent::new(p + 1, false, 255, u32::MAX, u32::MAX));
+                    }
+                    sweep_bucket_events(
+                        events,
+                        bucket_end,
+                        vrf_to_group_ref,
+                        num_groups,
+                        multi_ref,
+                        deliver_ref,
+                        max_hops,
+                    )
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("detect_loops sweep worker panicked"))
+                .collect()
+        });
+        bucket_intervals.extend(wave_res);
+    }
 
     let mut merged: Vec<(u64, u64)> = Vec::new();
     for intervals in bucket_intervals {
@@ -1028,8 +1236,7 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
 }
 
 fn forwarding_graph_has_loop_or_exceeds_hops(
-    cur_action: &[u32],
-    multi_targets: &[Vec<usize>],
+    graph: SweepGraph<'_>,
     peer_extra: Option<&[(usize, usize)]>,
     max_hops: usize,
     state: &mut [u32],
@@ -1044,23 +1251,15 @@ fn forwarding_graph_has_loop_or_exceeds_hops(
     let visiting = *epoch - 1;
     let done = *epoch;
 
-    for start in 0..cur_action.len() {
+    for start in 0..graph.num_vrfs() {
         if state[start] == done {
             continue;
         }
-        if cur_action[start] == 0 && peer_extra.is_none() {
+        if graph.action(start) == 0 && peer_extra.is_none() {
             continue;
         }
         if dfs_check_node(
-            start,
-            cur_action,
-            multi_targets,
-            peer_extra,
-            max_hops,
-            state,
-            depth,
-            visiting,
-            done,
+            start, graph, peer_extra, max_hops, state, depth, visiting, done,
         ) {
             return true;
         }
@@ -1071,8 +1270,7 @@ fn forwarding_graph_has_loop_or_exceeds_hops(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn dfs_check_node(
     u: usize,
-    cur_action: &[u32],
-    multi_targets: &[Vec<usize>],
+    graph: SweepGraph<'_>,
     peer_extra: Option<&[(usize, usize)]>,
     max_hops: usize,
     state: &mut [u32],
@@ -1082,14 +1280,14 @@ fn dfs_check_node(
 ) -> bool {
     state[u] = visiting;
     let mut max_child_depth = 0usize;
-    let num_vrfs = cur_action.len();
+    let num_vrfs = graph.num_vrfs();
 
-    let act_id = cur_action[u];
+    let act_id = graph.action(u);
     if act_id != 0 {
         let act_usize = act_id as usize;
         if act_usize <= num_vrfs {
             let v = act_usize - 1;
-            if cur_action[v] == 0 && peer_extra.is_none() {
+            if graph.action(v) == 0 && peer_extra.is_none() {
                 max_child_depth = max_child_depth.max(1);
             } else {
                 let st = state[v];
@@ -1097,17 +1295,7 @@ fn dfs_check_node(
                     return true;
                 }
                 if st != done
-                    && dfs_check_node(
-                        v,
-                        cur_action,
-                        multi_targets,
-                        peer_extra,
-                        max_hops,
-                        state,
-                        depth,
-                        visiting,
-                        done,
-                    )
+                    && dfs_check_node(v, graph, peer_extra, max_hops, state, depth, visiting, done)
                 {
                     return true;
                 }
@@ -1117,8 +1305,8 @@ fn dfs_check_node(
                 return true;
             }
         } else {
-            for &v in &multi_targets[act_usize - 1 - num_vrfs] {
-                if cur_action[v] == 0 && peer_extra.is_none() {
+            for &v in &graph.multi_targets[act_usize - 1 - num_vrfs] {
+                if graph.action(v) == 0 && peer_extra.is_none() {
                     max_child_depth = max_child_depth.max(1);
                     if max_child_depth >= max_hops {
                         return true;
@@ -1130,17 +1318,7 @@ fn dfs_check_node(
                     return true;
                 }
                 if st != done
-                    && dfs_check_node(
-                        v,
-                        cur_action,
-                        multi_targets,
-                        peer_extra,
-                        max_hops,
-                        state,
-                        depth,
-                        visiting,
-                        done,
-                    )
+                    && dfs_check_node(v, graph, peer_extra, max_hops, state, depth, visiting, done)
                 {
                     return true;
                 }
@@ -1162,17 +1340,7 @@ fn dfs_check_node(
                 return true;
             }
             if st != done
-                && dfs_check_node(
-                    v,
-                    cur_action,
-                    multi_targets,
-                    peer_extra,
-                    max_hops,
-                    state,
-                    depth,
-                    visiting,
-                    done,
-                )
+                && dfs_check_node(v, graph, peer_extra, max_hops, state, depth, visiting, done)
             {
                 return true;
             }
@@ -1411,6 +1579,9 @@ fn run_multipath_consistency(
     });
     for (node_name, vrf_fibs) in dataplane.fibs() {
         for fib in vrf_fibs.values() {
+            if !fib.has_ecmp() {
+                continue;
+            }
             for (pfx, actions) in fib.ipv4_entries_most_specific_first() {
                 if actions.len() > 1
                     && !is_symmetric_ecmp_entry(
@@ -1429,21 +1600,23 @@ fn run_multipath_consistency(
                     }
                 }
             }
-            for (pfx, actions) in fib.ipv6_entries_most_specific_first() {
-                if actions.len() > 1
-                    && !is_symmetric_ecmp_entry(
-                        dataplane,
-                        node_name,
-                        IpAddr::V6(pfx.addr()),
-                        actions,
-                    )
-                {
-                    has_ecmp_or_lb = true;
-                    if !has_dnat_or_vip
-                        && headers.dst_prefixes.is_empty()
-                        && let Ok(hs_pfx) = HsIpv6Prefix::new(pfx.addr(), pfx.prefix_len())
+            if fib.has_ipv6_entries() {
+                for (pfx, actions) in fib.ipv6_entries_most_specific_first() {
+                    if actions.len() > 1
+                        && !is_symmetric_ecmp_entry(
+                            dataplane,
+                            node_name,
+                            IpAddr::V6(pfx.addr()),
+                            actions,
+                        )
                     {
-                        ecmp_dst_prefixes.push(HsIpPrefix::V6(hs_pfx));
+                        has_ecmp_or_lb = true;
+                        if !has_dnat_or_vip
+                            && headers.dst_prefixes.is_empty()
+                            && let Ok(hs_pfx) = HsIpv6Prefix::new(pfx.addr(), pfx.prefix_len())
+                        {
+                            ecmp_dst_prefixes.push(HsIpPrefix::V6(hs_pfx));
+                        }
                     }
                 }
             }
@@ -2999,5 +3172,402 @@ impl FilterTableQuestion {
         }
 
         Ok(AnswerTable::new(table.question(), projected_columns).with_rows(rows))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hier_config_ir::{
+        AclAction, AclLine, IpAccessList, IpPrefix as IrIpPrefix, IpProtocol,
+        Ipv4Prefix as IrIpv4Prefix, NeutralDeviceConfig, NeutralInterface, StaticRoute,
+    };
+
+    fn make_v4_iface(name: &str, ip: Ipv4Addr, plen: u8) -> NeutralInterface {
+        let mut iface = NeutralInterface::new(name);
+        iface
+            .ipv4_addresses
+            .push(IrIpv4Prefix::new(ip, plen).expect("valid v4 prefix"));
+        iface
+    }
+
+    fn push_v4_static(
+        cfg: &mut NeutralConfig,
+        net: Ipv4Addr,
+        plen: u8,
+        egress_iface: &str,
+        next_hop: Ipv4Addr,
+    ) {
+        cfg.static_routes.push(StaticRoute {
+            vrf: DEFAULT_VRF.to_string(),
+            prefix: IrIpPrefix::V4(IrIpv4Prefix::new(net, plen).expect("valid v4 prefix")),
+            next_hop: StaticRouteNextHop::InterfaceAndIp {
+                interface: egress_iface.to_string(),
+                address: IpAddr::V4(next_hop),
+            },
+            admin_distance: None,
+            tag: None,
+            track_id: None,
+        });
+    }
+
+    #[test]
+    fn detect_loops_shared_leaf_spine_default_route_accept_override_and_loop() {
+        // 4 symmetric leaves under a single spine, sharing one Arc<RelativeVrfFib>.
+        // - All leaves have a shared 0.0.0.0/0 -> spine route.
+        // - Spine has 10.254.0.0/24 -> leaf-1 (creates a loop for unowned 10.254.0.x,
+        //   EXCEPT 10.254.0.1/32 which leaf-1 owns locally as Accept!).
+        // - Spine has 172.16.0.0/16 -> Null0 (loop-free).
+        let mut snap = NetworkSnapshot::new();
+
+        let mut spine = NeutralConfig::new();
+        for i in 1u8..=4 {
+            spine.interfaces.insert(
+                format!("eth{i}"),
+                make_v4_iface(&format!("eth{i}"), Ipv4Addr::new(10, 100, i, 1), 30),
+            );
+        }
+        // Spine loops 10.254.0.0/24 back to leaf-1 (10.100.1.2).
+        push_v4_static(
+            &mut spine,
+            Ipv4Addr::new(10, 254, 0, 0),
+            24,
+            "eth1",
+            Ipv4Addr::new(10, 100, 1, 2),
+        );
+        // Spine blackholes 172.16.0.0/16 so that prefix is provably loop-free.
+        spine.static_routes.push(StaticRoute {
+            vrf: DEFAULT_VRF.to_string(),
+            prefix: IrIpPrefix::V4(
+                IrIpv4Prefix::new(Ipv4Addr::new(172, 16, 0, 0), 16).expect("v4"),
+            ),
+            next_hop: StaticRouteNextHop::Discard,
+            admin_distance: None,
+            tag: None,
+            track_id: None,
+        });
+        snap = snap.with_device("spine", NeutralDeviceConfig::from_model(spine));
+
+        for i in 1u8..=4 {
+            let mut leaf = NeutralConfig::new();
+            leaf.interfaces.insert(
+                "eth0".to_string(),
+                make_v4_iface("eth0", Ipv4Addr::new(10, 100, i, 2), 30),
+            );
+            leaf.interfaces.insert(
+                "Loopback0".to_string(),
+                make_v4_iface("Loopback0", Ipv4Addr::new(10, 254, 0, i), 32),
+            );
+            // Shared /0 default route -> spine
+            push_v4_static(
+                &mut leaf,
+                Ipv4Addr::UNSPECIFIED,
+                0,
+                "eth0",
+                Ipv4Addr::new(10, 100, i, 1),
+            );
+            // Shared /16 route -> spine
+            push_v4_static(
+                &mut leaf,
+                Ipv4Addr::new(172, 16, 0, 0),
+                16,
+                "eth0",
+                Ipv4Addr::new(10, 100, i, 1),
+            );
+            snap = snap.with_device(format!("leaf-{i}"), NeutralDeviceConfig::from_model(leaf));
+        }
+
+        let dp = Dataplane::from_snapshot(&snap);
+        let leaf1_fib = dp.vrf_fib("leaf-1", DEFAULT_VRF).expect("leaf-1 fib");
+        for i in 2u8..=4 {
+            let fib = dp
+                .vrf_fib(&format!("leaf-{i}"), DEFAULT_VRF)
+                .expect("leaf fib");
+            assert!(Arc::ptr_eq(leaf1_fib.relative_fib(), fib.relative_fib()));
+        }
+
+        let plan = prune_loop_free_ipv4_intervals(&dp, MAX_TRACEROUTE_HOPS).expect("prune plan");
+        assert!(!plan.has_ipv6);
+        let contains_ip = |ip: Ipv4Addr| {
+            plan.suspect_v4_prefixes.iter().any(|p| {
+                let net = p.addr().to_bits();
+                let prefix_len = p.prefix_len();
+                let mask = if prefix_len == 0 {
+                    0
+                } else {
+                    !0u32 << (32 - prefix_len)
+                };
+                (ip.to_bits() & mask) == (net & mask)
+            })
+        };
+        // 10.254.0.1 is locally Accepted on leaf-1 (overrides shared /0!) -> MUST NOT be suspect!
+        assert!(
+            !contains_ip(Ipv4Addr::new(10, 254, 0, 1)),
+            "leaf-1 local /32 Accept must override shared /0 and avoid false loop"
+        );
+        // 10.254.0.99 bounces spine <-> leaf-1 -> MUST be suspect!
+        assert!(
+            contains_ip(Ipv4Addr::new(10, 254, 0, 99)),
+            "10.254.0.99 must be detected as a loop"
+        );
+        // 172.16.1.1 is NullRouted on spine -> MUST NOT be suspect!
+        assert!(!contains_ip(Ipv4Addr::new(172, 16, 1, 1)));
+
+        let table = DetectLoopsQuestion::new()
+            .with_start_location(StartLocation::node_vrf("spine", DEFAULT_VRF))
+            .execute(&dp)
+            .expect("detect loops");
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn detect_loops_deliver_to_subnet_peer_hop_and_loop_free_fabric() {
+        let mut snap = NetworkSnapshot::new();
+        let mut spine = NeutralConfig::new();
+        for i in 1u8..=3 {
+            spine.interfaces.insert(
+                format!("eth{i}"),
+                make_v4_iface(&format!("eth{i}"), Ipv4Addr::new(10, 10, i, 1), 30),
+            );
+            push_v4_static(
+                &mut spine,
+                Ipv4Addr::new(10, 200, i, 0),
+                24,
+                &format!("eth{i}"),
+                Ipv4Addr::new(10, 10, i, 2),
+            );
+        }
+        snap = snap.with_device("spine", NeutralDeviceConfig::from_model(spine));
+
+        for i in 1u8..=3 {
+            let mut leaf = NeutralConfig::new();
+            leaf.interfaces.insert(
+                "eth0".to_string(),
+                make_v4_iface("eth0", Ipv4Addr::new(10, 10, i, 2), 30),
+            );
+            leaf.interfaces.insert(
+                "eth1".to_string(),
+                make_v4_iface("eth1", Ipv4Addr::new(10, 200, i, 1), 24),
+            );
+            push_v4_static(
+                &mut leaf,
+                Ipv4Addr::UNSPECIFIED,
+                0,
+                "eth0",
+                Ipv4Addr::new(10, 10, i, 1),
+            );
+            snap = snap.with_device(format!("leaf-{i}"), NeutralDeviceConfig::from_model(leaf));
+        }
+
+        let dp = Dataplane::from_snapshot(&snap);
+        let plan = prune_loop_free_ipv4_intervals(&dp, MAX_TRACEROUTE_HOPS).expect("prune plan");
+        assert_eq!(plan.suspect_v4_prefixes, Vec::<HsIpv4Prefix>::new());
+        assert!(!plan.has_ipv6);
+        let table = DetectLoopsQuestion::new()
+            .execute(&dp)
+            .expect("detect loops");
+        assert!(table.is_empty());
+
+        // With max_hops = 2, dst 10.10.1.2 takes leaf-2 -> spine (Forward) -> leaf-1
+        // (DeliverToSubnet peer hop) = 2 hops >= max_hops, so it MUST be flagged suspect,
+        // while unowned 10.10.1.3 stops at spine (1 hop) and MUST NOT be suspect.
+        let tight_plan = prune_loop_free_ipv4_intervals(&dp, 2).expect("tight prune plan");
+        let tight_contains = |ip: Ipv4Addr| {
+            tight_plan.suspect_v4_prefixes.iter().any(|p| {
+                let net = p.addr().to_bits();
+                let prefix_len = p.prefix_len();
+                let mask = if prefix_len == 0 {
+                    0
+                } else {
+                    !0u32 << (32 - prefix_len)
+                };
+                (ip.to_bits() & mask) == (net & mask)
+            })
+        };
+        assert!(
+            tight_contains(Ipv4Addr::new(10, 10, 1, 2)),
+            "DeliverToSubnet peer hop must contribute to hop-depth check"
+        );
+        assert!(
+            !tight_contains(Ipv4Addr::new(10, 10, 1, 3)),
+            "non-peer address in connected subnet must not trigger peer hop"
+        );
+    }
+
+    #[test]
+    fn detect_loops_parallel_bounded_wave_path_matches_exact_loop_prefix() {
+        // Build > 4,096 shared prefixes so the parallel Phase 1-3 bounded-wave path executes.
+        let mut snap = NetworkSnapshot::new();
+        let mut spine = NeutralConfig::new();
+        spine.interfaces.insert(
+            "eth1".to_string(),
+            make_v4_iface("eth1", Ipv4Addr::new(10, 0, 1, 1), 30),
+        );
+        spine.interfaces.insert(
+            "eth2".to_string(),
+            make_v4_iface("eth2", Ipv4Addr::new(10, 0, 2, 1), 30),
+        );
+        // Spine loops 198.18.0.0/24 back to leaf-1.
+        push_v4_static(
+            &mut spine,
+            Ipv4Addr::new(198, 18, 0, 0),
+            24,
+            "eth1",
+            Ipv4Addr::new(10, 0, 1, 2),
+        );
+        snap = snap.with_device("spine", NeutralDeviceConfig::from_model(spine));
+
+        for i in 1u8..=2 {
+            let mut leaf = NeutralConfig::new();
+            leaf.interfaces.insert(
+                "eth0".to_string(),
+                make_v4_iface("eth0", Ipv4Addr::new(10, 0, i, 2), 30),
+            );
+            // Insert 4,200 /24 prefixes pointing to spine so est_fib_entries >= 4,096.
+            for idx in 0u16..4_200 {
+                let b1 = 198u8 + u8::try_from(idx / 256).expect("fits u8") % 2;
+                let b2 = 18u8 + u8::try_from((idx / 256) / 2).expect("fits u8");
+                let b3 = u8::try_from(idx % 256).expect("fits u8");
+                push_v4_static(
+                    &mut leaf,
+                    Ipv4Addr::new(b1, b2, b3, 0),
+                    24,
+                    "eth0",
+                    Ipv4Addr::new(10, 0, i, 1),
+                );
+            }
+            snap = snap.with_device(format!("leaf-{i}"), NeutralDeviceConfig::from_model(leaf));
+        }
+
+        let dp = Dataplane::from_snapshot(&snap);
+        let plan = prune_loop_free_ipv4_intervals(&dp, MAX_TRACEROUTE_HOPS).expect("prune plan");
+        assert_eq!(
+            plan.suspect_v4_prefixes,
+            vec![HsIpv4Prefix::new(Ipv4Addr::new(198, 18, 0, 0), 24).expect("v4")]
+        );
+    }
+
+    #[test]
+    fn multipath_consistency_fast_skips_non_ecmp() {
+        let mut clean_snap = NetworkSnapshot::new();
+        let mut r1 = NeutralConfig::new();
+        r1.interfaces.insert(
+            "eth0".to_string(),
+            make_v4_iface("eth0", Ipv4Addr::new(10, 0, 0, 1), 30),
+        );
+        push_v4_static(
+            &mut r1,
+            Ipv4Addr::new(10, 99, 0, 0),
+            24,
+            "eth0",
+            Ipv4Addr::new(10, 0, 0, 2),
+        );
+        let mut r2 = NeutralConfig::new();
+        r2.interfaces.insert(
+            "eth0".to_string(),
+            make_v4_iface("eth0", Ipv4Addr::new(10, 0, 0, 2), 30),
+        );
+        clean_snap = clean_snap
+            .with_device("r1", NeutralDeviceConfig::from_model(r1))
+            .with_device("r2", NeutralDeviceConfig::from_model(r2));
+        let clean_dp = Dataplane::from_snapshot(&clean_snap);
+        assert!(
+            !clean_dp
+                .vrf_fib("r1", DEFAULT_VRF)
+                .expect("r1 fib")
+                .has_ecmp()
+        );
+        let clean_table = MultipathConsistencyQuestion::new()
+            .execute(&clean_dp)
+            .expect("multipath clean");
+        assert!(clean_table.is_empty());
+    }
+
+    #[test]
+    fn multipath_consistency_detects_asymmetric_ecmp() {
+        // Asymmetric ECMP topology: src has 2 ECMP paths to 10.99.0.1 (via p1 and p2),
+        // and p2 has an ingress deny-all ACL.
+        let mut ecmp_snap = NetworkSnapshot::new();
+        let mut src = NeutralConfig::new();
+        src.interfaces.insert(
+            "eth1".to_string(),
+            make_v4_iface("eth1", Ipv4Addr::new(10, 1, 0, 1), 30),
+        );
+        src.interfaces.insert(
+            "eth2".to_string(),
+            make_v4_iface("eth2", Ipv4Addr::new(10, 2, 0, 1), 30),
+        );
+        push_v4_static(
+            &mut src,
+            Ipv4Addr::new(10, 99, 0, 0),
+            24,
+            "eth1",
+            Ipv4Addr::new(10, 1, 0, 2),
+        );
+        push_v4_static(
+            &mut src,
+            Ipv4Addr::new(10, 99, 0, 0),
+            24,
+            "eth2",
+            Ipv4Addr::new(10, 2, 0, 2),
+        );
+        ecmp_snap = ecmp_snap.with_device("src", NeutralDeviceConfig::from_model(src));
+
+        let mut p1 = NeutralConfig::new();
+        p1.interfaces.insert(
+            "eth0".to_string(),
+            make_v4_iface("eth0", Ipv4Addr::new(10, 1, 0, 2), 30),
+        );
+        p1.interfaces.insert(
+            "Loopback0".to_string(),
+            make_v4_iface("Loopback0", Ipv4Addr::new(10, 99, 0, 1), 32),
+        );
+        ecmp_snap = ecmp_snap.with_device("p1", NeutralDeviceConfig::from_model(p1));
+
+        let mut p2 = NeutralConfig::new();
+        let mut p2_eth0 = make_v4_iface("eth0", Ipv4Addr::new(10, 2, 0, 2), 30);
+        p2_eth0.ingress_ipv4_acl = Some("BLOCK".to_string());
+        p2.interfaces.insert("eth0".to_string(), p2_eth0);
+        p2.interfaces.insert(
+            "Loopback0".to_string(),
+            make_v4_iface("Loopback0", Ipv4Addr::new(10, 99, 0, 1), 32),
+        );
+        p2.ipv4_acls.insert(
+            "BLOCK".to_string(),
+            IpAccessList {
+                name: "BLOCK".to_string(),
+                lines: vec![AclLine {
+                    sequence: Some(10),
+                    name: None,
+                    action: AclAction::Deny,
+                    protocol: IpProtocol::Any,
+                    src_prefix: None,
+                    src_object_group: None,
+                    dst_prefix: None,
+                    dst_object_group: None,
+                    src_ports: Vec::new(),
+                    dst_ports: Vec::new(),
+                    service_object_group: None,
+                    tcp_flags: None,
+                    icmp_type: None,
+                    icmp_code: None,
+                    log: false,
+                }],
+            },
+        );
+        ecmp_snap = ecmp_snap.with_device("p2", NeutralDeviceConfig::from_model(p2));
+
+        let ecmp_dp = Dataplane::from_snapshot(&ecmp_snap);
+        assert!(
+            ecmp_dp
+                .vrf_fib("src", DEFAULT_VRF)
+                .expect("src fib")
+                .has_ecmp()
+        );
+        let ecmp_table = MultipathConsistencyQuestion::new()
+            .with_start_location(StartLocation::node_vrf("src", DEFAULT_VRF))
+            .execute(&ecmp_dp)
+            .expect("multipath asym");
+        assert_eq!(ecmp_table.len(), 1);
     }
 }

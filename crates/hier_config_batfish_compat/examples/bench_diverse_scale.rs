@@ -50,7 +50,16 @@ struct SnapshotMeta {
     start_edge: String,
     start_src_ip: String,
     start_src_prefix: String,
+    #[serde(default)]
     delta_dir: String,
+    #[serde(default)]
+    policy_node: Option<String>,
+    #[serde(default)]
+    policy_name: Option<String>,
+    #[serde(default)]
+    policy_alt: Option<String>,
+    #[serde(default)]
+    policy_prefix: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -116,6 +125,10 @@ fn load_meta(dir: &Path) -> SnapshotMeta {
             .with_file_name(format!("{stem}_delta"))
             .to_string_lossy()
             .into_owned(),
+        policy_node: None,
+        policy_name: None,
+        policy_alt: None,
+        policy_prefix: None,
     }
 }
 
@@ -125,6 +138,164 @@ const fn make_loader() -> BatfishSnapshotLoader {
             .with_max_files(20_000)
             .with_max_total_bytes(512 * 1024 * 1024),
     )
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
+    let mut stages = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    let meta = load_meta(dir);
+    let snap_loader = make_loader();
+
+    let t0 = Instant::now();
+    let loaded = snap_loader.load(dir).map_err(|e| e.to_string())?;
+    let snapshot = loaded.snapshot;
+    stages.insert(
+        "load_and_lower".to_owned(),
+        round4(t0.elapsed().as_secs_f64()),
+    );
+    counts.insert("devices".to_owned(), snapshot.devices().len().into());
+
+    let dp_start = Instant::now();
+    let dp = Dataplane::from_snapshot(&snapshot);
+    stages.insert(
+        "dataplane_converge".to_owned(),
+        round4(dp_start.elapsed().as_secs_f64()),
+    );
+    let mem = dp.memory_stats();
+    counts.insert(
+        "steady_route_bytes".to_owned(),
+        (mem.packed_route_bytes + mem.arena_bytes).into(),
+    );
+
+    let routes_start = Instant::now();
+    let routes_n = RoutesQuestion::new().execute(&dp).len();
+    stages.insert(
+        "routes".to_owned(),
+        round4(routes_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("routes".to_owned(), routes_n.into());
+
+    let bgp_start = Instant::now();
+    let bgp_compat = BgpSessionCompatibilityQuestion::new().execute(&dp).len();
+    stages.insert(
+        "bgpSessionCompatibility".to_owned(),
+        round4(bgp_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("bgp_compat".to_owned(), bgp_compat.into());
+
+    let flr_start = Instant::now();
+    let shadowed = FilterLineReachabilityQuestion::new()
+        .with_max_bdd_nodes(8_000_000)
+        .execute(&snapshot)
+        .map_err(|e| format!("archetype filterLineReachability: {e}"))?
+        .len();
+    stages.insert(
+        "filterLineReachability".to_owned(),
+        round4(flr_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("shadowed_acl_lines".to_owned(), shadowed.into());
+
+    let src_ip: Ipv4Addr = meta.start_src_ip.parse().map_err(|e| format!("{e}"))?;
+    let dst_ip: Ipv4Addr = meta.target_dst_ip.parse().map_err(|e| format!("{e}"))?;
+    let flow = Flow {
+        src_ip: IpAddr::V4(src_ip),
+        dst_ip: IpAddr::V4(dst_ip),
+        ip_protocol: 6,
+        src_port: 50_000,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    };
+    let tf_start = Instant::now();
+    let tf_rows = TestFiltersQuestion::new(flow).execute(&snapshot).len();
+    stages.insert(
+        "testFilters".to_owned(),
+        round4(tf_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("test_filters_rows".to_owned(), tf_rows.into());
+
+    let reach_start = Instant::now();
+    let headers = HeaderConstraint::any()
+        .with_src_ipv4(parse_hs_v4_prefix(&meta.start_src_prefix)?)
+        .with_dst_ipv4(parse_hs_v4_prefix(&meta.target_dst_prefix)?)
+        .with_ip_protocol(6)
+        .with_dst_port(PortRange::single(443));
+    let reach_rows = ReachabilityQuestion::new()
+        .with_start_location(StartLocation::node_vrf(&meta.start_edge, DEFAULT_VRF))
+        .with_headers(headers)
+        .with_actions(vec![
+            FlowDisposition::DeliveredToSubnet,
+            FlowDisposition::Accepted,
+        ])
+        .execute(&dp)
+        .map_err(|e| e.to_string())?
+        .len();
+    stages.insert(
+        "reachability".to_owned(),
+        round4(reach_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("reachability_rows".to_owned(), reach_rows.into());
+
+    if let (Some(p_node), Some(p_name), Some(p_alt), Some(p_pfx)) = (
+        meta.policy_node.as_deref(),
+        meta.policy_name.as_deref(),
+        meta.policy_alt.as_deref(),
+        meta.policy_prefix.as_deref(),
+    ) {
+        let srp_start = Instant::now();
+        let pfx: IpPrefix = p_pfx.parse().map_err(|e| format!("{e}"))?;
+        let srp_rows = SearchRoutePoliciesQuestion::new(
+            BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::subtree(pfx)),
+            RoutePolicyAction::Permit,
+        )
+        .with_nodes(vec![p_node.to_owned()])
+        .with_policies(vec![p_name.to_owned()])
+        .execute(&snapshot)
+        .len();
+        stages.insert(
+            "searchRoutePolicies".to_owned(),
+            round4(srp_start.elapsed().as_secs_f64()),
+        );
+        counts.insert("search_rp_rows".to_owned(), srp_rows.into());
+
+        let crp_start = Instant::now();
+        let crp_rows = CompareRoutePoliciesQuestion::new(p_name, p_alt)
+            .with_nodes(vec![p_node.to_owned()])
+            .execute(&snapshot)
+            .len();
+        stages.insert(
+            "compareRoutePolicies".to_owned(),
+            round4(crp_start.elapsed().as_secs_f64()),
+        );
+        counts.insert("compare_rp_rows".to_owned(), crp_rows.into());
+    }
+
+    let mp_start = Instant::now();
+    let mp_rows = MultipathConsistencyQuestion::new()
+        .with_max_bdd_nodes(8_000_000)
+        .execute(&dp)
+        .map_err(|e| format!("archetype multipathConsistency: {e}"))?
+        .len();
+    stages.insert(
+        "multipathConsistency".to_owned(),
+        round4(mp_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("multipath_rows".to_owned(), mp_rows.into());
+
+    let loops_start = Instant::now();
+    let loops = DetectLoopsQuestion::new()
+        .execute(&dp)
+        .map_err(|e| e.to_string())?
+        .len();
+    stages.insert(
+        "detectLoops".to_owned(),
+        round4(loops_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("loops".to_owned(), loops.into());
+
+    Ok((round4(t0.elapsed().as_secs_f64()), stages, counts))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -787,6 +958,7 @@ fn main() -> ExitCode {
     let mut dir = PathBuf::from("/tmp/diverse_scale_500");
     let mut iterations: usize = 1;
     let mut heavy = false;
+    let mut archetype = false;
     let mut bmp_scale = false;
     let mut acl_scale = false;
     let mut bmp_peers: usize = 50;
@@ -805,6 +977,7 @@ fn main() -> ExitCode {
                 }
             }
             "--heavy" => heavy = true,
+            "--archetype" => archetype = true,
             "--bmp-scale" => bmp_scale = true,
             "--acl-scale" => acl_scale = true,
             "--lazy-fibs" => lazy_fibs = true,
@@ -837,6 +1010,8 @@ fn main() -> ExitCode {
             run_acl_scale_once()
         } else if heavy {
             run_heavy_once(&dir)
+        } else if archetype {
+            run_archetype_once(&dir)
         } else {
             run_scale_once(&dir, stop_after.as_deref(), lazy_fibs)
         };

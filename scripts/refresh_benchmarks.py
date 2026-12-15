@@ -104,6 +104,14 @@ class BenchRun:
 
 
 @dataclass(frozen=True)
+class ArchetypeRuns:
+    """Large-scale Enterprise and Service Provider archetype benchmark runs."""
+
+    enterprise: BenchRun
+    service_provider: BenchRun
+
+
+@dataclass(frozen=True)
 class BenchmarkSuite:
     """Aggregated results from a procedural benchmark refresh."""
 
@@ -111,8 +119,8 @@ class BenchmarkSuite:
     scale_500_py: BenchRun
     heavy_rust: BenchRun
     heavy_py: BenchRun
-    bmp_scale: BenchRun
-    acl_scale: BenchRun
+    archetypes: ArchetypeRuns
+    extreme: tuple[BenchRun, BenchRun]
     extra_scales: dict[int, BenchRun]
 
 
@@ -485,6 +493,48 @@ def _render_heavy_section(suite: BenchmarkSuite) -> str:
 """
 
 
+def _render_archetypes_section(suite: BenchmarkSuite) -> str:
+    ent = suite.archetypes.enterprise
+    sp = suite.archetypes.service_provider
+    hyp = suite.extra_scales.get(5000)
+
+    ent_routes = ent.counts.get("routes", 0)
+    ent_conv = ent.cold_stages_s.get("dataplane_converge", 0.0)
+    ent_flr = ent.cold_stages_s.get("filterLineReachability", 0.0)
+    ent_steady = _fmt_steady_route_ram(ent.counts, ent_routes)
+
+    sp_routes = sp.counts.get("routes", 0)
+    sp_conv = sp.cold_stages_s.get("dataplane_converge", 0.0)
+    sp_steady = _fmt_steady_route_ram(sp.counts, sp_routes)
+
+    hyp_row = (
+        f"| **Hyperscaler Clos** (`5,000` dev: `32` EOS spines, `1,232` NX-OS leaves, `2,463` IOS branches, `1,273` Junos edges) "
+        f"| `{hyp.counts.get('routes', 0):,d}` | `88,844` ACL lines | **`{hyp.cold_total_s:.2f} s`** "
+        f"| **`{hyp.cold_stages_s.get('dataplane_converge', 0.0):.2f} s`** "
+        f"| **`{_fmt_ms(hyp.cold_stages_s.get('filterLineReachability', 0.0))}`** "
+        f"| {_fmt_steady_route_ram(hyp.counts, hyp.counts.get('routes', 0))} "
+        f"| **`{hyp.resources.max_rss_mib:.1f} / {hyp.resources.peak_footprint_mib:.1f} MiB`** |"
+        if hyp is not None
+        else (
+            f"| **Hyperscaler Clos** (`500` dev: `16` EOS spines, `120` NX-OS leaves, `240` IOS branches, `124` Junos edges) "
+            f"| `{suite.scale_500_rust.counts.get('routes', 0):,d}` | `8,712` ACL lines | **`{suite.scale_500_rust.cold_total_s:.3f} s`** "
+            f"| **`{_fmt_ms(suite.scale_500_rust.warm_stages_s.get('dataplane_converge', 0.0))}`** "
+            f"| **`{_fmt_ms(suite.scale_500_rust.warm_stages_s.get('filterLineReachability', 0.0))}`** "
+            f"| {_fmt_steady_route_ram(suite.scale_500_rust.counts, suite.scale_500_rust.counts.get('routes', 0))} "
+            f"| **`{suite.scale_500_rust.resources.max_rss_mib:.1f} / {suite.scale_500_rust.resources.peak_footprint_mib:.1f} MiB`** |"
+        )
+    )
+
+    return f"""### 4.3 Large-Scale Network Archetypes (`hier_config` v4 Rust)
+
+| Network Archetype | Installed RIB Routes | Security / Policy Scale | Cold Total | Convergence (`dataplane`) | `filterLineReachability` | Steady Route RAM | Max RSS / XNU Peak |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| **Enterprise WAN + Firewalls** (`500` dev: `8` EOS cores, `240` FortiOS stateful FWs, `252` IOS-XE branches; OSPF + eBGP) | `{ent_routes:,d}` | `100,800` ACL lines + `9,600` stateful FW rules | **`{ent.cold_total_s:.3f} s`** | **`{ent_conv:.3f} s`** | **`{_fmt_ms(ent_flr)}`** | {ent_steady} | **`{ent.resources.max_rss_mib:.1f} / {ent.resources.peak_footprint_mib:.1f} MiB`** |
+| **Service Provider Backbone** (`200` dev: `8` EOS iBGP RRs, `32` IOS-XR P cores, `160` EOS EVPN PEs; `640` VRFs; IS-IS + iBGP + EVPN) | `{sp_routes:,d}` | `640` EVPN L3VNIs + multi-clause BGP route-maps | **`{sp.cold_total_s:.3f} s`** | **`{sp_conv:.3f} s`** | **`{_fmt_ms(sp.cold_stages_s.get("filterLineReachability", 0.0))}`** | {sp_steady} | **`{sp.resources.max_rss_mib:.1f} / {sp.resources.peak_footprint_mib:.1f} MiB`** |
+{hyp_row}
+"""
+
+
 def _render_memory_section(suite: BenchmarkSuite) -> str:
     s500_r = suite.scale_500_rust
     hr = suite.heavy_rust
@@ -584,8 +634,7 @@ def _render_memory_section(suite: BenchmarkSuite) -> str:
 
 
 def _render_extreme_section(suite: BenchmarkSuite) -> str:
-    bmp = suite.bmp_scale
-    acl = suite.acl_scale
+    bmp, acl = suite.extreme
     bmp_routes = bmp.counts.get("bmp_routes", 10_000_000)
     bmp_rps = (bmp_routes / bmp.cold_total_s / 1e6) if bmp.cold_total_s > 0 else 0.0
     bmp_bpr = bmp.resources.max_rss_bytes / max(1, bmp_routes)
@@ -636,6 +685,7 @@ def _render_markdown(suite: BenchmarkSuite) -> str:
             _render_summary_section(suite),
             _render_scale_section(suite),
             _render_heavy_section(suite),
+            _render_archetypes_section(suite),
             _render_memory_section(suite),
             _render_extreme_section(suite),
         ]
@@ -680,8 +730,12 @@ def main() -> int:
     tmp_root = pathlib.Path(tempfile.gettempdir())
     s500_dir = tmp_root / "scale_500"
     heavy_dir = tmp_root / "heavy_policy"
+    ent_dir = tmp_root / "archetype_enterprise_500"
+    sp_dir = tmp_root / "archetype_sp_200"
     _ensure_fixture(s500_dir, "generate", devices=500)
     _ensure_fixture(heavy_dir, "generate-heavy")
+    _ensure_fixture(ent_dir, "generate-enterprise", devices=500)
+    _ensure_fixture(sp_dir, "generate-sp", devices=200)
 
     iters = str(args.iterations)
     extra_scales: dict[int, BenchRun] = {}
@@ -709,30 +763,41 @@ def main() -> int:
             ]
         ),
         heavy_rust=_run_timed_bench(
-            [str(BENCH_BIN), str(heavy_dir), "--iterations", iters]
+            [str(BENCH_BIN), "--heavy", str(heavy_dir), "--iterations", iters]
         ),
         heavy_py=_run_timed_bench(
             [
                 sys.executable,
                 str(BENCH_PY),
                 "hier",
+                "--heavy",
                 "--dir",
                 str(heavy_dir),
                 "--iterations",
                 iters,
             ]
         ),
-        bmp_scale=_run_timed_bench(
-            [
-                str(BENCH_BIN),
-                "--bmp-scale",
-                "--bmp-peers",
-                "50",
-                "--bmp-prefixes",
-                "200000",
-            ]
+        archetypes=ArchetypeRuns(
+            enterprise=_run_timed_bench(
+                [str(BENCH_BIN), "--archetype", str(ent_dir), "--iterations", "1"]
+            ),
+            service_provider=_run_timed_bench(
+                [str(BENCH_BIN), "--archetype", str(sp_dir), "--iterations", "1"]
+            ),
         ),
-        acl_scale=_run_timed_bench([str(BENCH_BIN), "--acl-scale"]),
+        extreme=(
+            _run_timed_bench(
+                [
+                    str(BENCH_BIN),
+                    "--bmp-scale",
+                    "--bmp-peers",
+                    "50",
+                    "--bmp-prefixes",
+                    "200000",
+                ]
+            ),
+            _run_timed_bench([str(BENCH_BIN), "--acl-scale"]),
+        ),
         extra_scales=extra_scales,
     )
     args.output.write_text(_render_markdown(suite), encoding="utf-8")

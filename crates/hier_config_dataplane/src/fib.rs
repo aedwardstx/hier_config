@@ -183,6 +183,16 @@ impl RelativeVrfFib {
         self.v6.collect_v6_entries()
     }
 
+    /// Visits every IPv4 `(Ipv4Prefix, action_set_id)` entry via iterative DFS without allocating.
+    pub fn for_each_v4_entry(&self, f: impl FnMut(Ipv4Prefix, u32)) {
+        self.v4.for_each_v4(f);
+    }
+
+    /// Visits every IPv6 `(Ipv6Prefix, action_set_id)` entry via iterative DFS without allocating.
+    pub fn for_each_v6_entry(&self, f: impl FnMut(Ipv6Prefix, u32)) {
+        self.v6.for_each_v6(f);
+    }
+
     /// Returns the relative action sets indexed by trie node values.
     #[must_use]
     pub fn relative_action_sets(&self) -> &[Vec<RelativeFibAction>] {
@@ -794,7 +804,7 @@ impl<'a> PackedRibIndex<'a> {
         let mut v4_len_mask = 0u64;
         let mut v6_len_mask = [0u64; 3];
         let (remote, local) = packed.entries_slices();
-        for slice in [remote, local] {
+        for (is_remote, slice) in [(true, remote), (false, local)] {
             let mut i = 0;
             while i < slice.len() {
                 let pid = slice[i].prefix;
@@ -802,6 +812,9 @@ impl<'a> PackedRibIndex<'a> {
                 i += 1;
                 while i < slice.len() && slice[i].prefix == pid {
                     i += 1;
+                }
+                if is_remote && packed.is_remote_shadowed(pid) {
+                    continue;
                 }
                 if let Some(prefix) = arena.prefixes.get(pid) {
                     match prefix {
@@ -1426,6 +1439,69 @@ impl VrfFib {
     #[must_use]
     pub const fn device_binding(&self) -> &FibDeviceBinding {
         &self.binding
+    }
+
+    /// Returns `true` if any resolved shared or local action set in this FIB
+    /// contains more than one forwarding action (ECMP).
+    #[must_use]
+    pub fn has_ecmp(&self) -> bool {
+        self.resolved_action_sets.iter().any(|s| s.len() > 1)
+            || self.local_action_sets.iter().any(|s| s.len() > 1)
+    }
+
+    /// Returns the concrete action sets resolved from the shared [`RelativeVrfFib`],
+    /// indexed by shared trie action-set ID.
+    #[must_use]
+    pub fn resolved_action_sets(&self) -> &[Vec<FibAction>] {
+        &self.resolved_action_sets
+    }
+
+    /// Iterates over per-device IPv4 overlay entries (`local_connected_v4` plus
+    /// `/32` [`FibAction::Accept`] entries from `binding.local_v4`) without allocating.
+    pub fn local_v4_overlay_entries(
+        &self,
+    ) -> impl Iterator<Item = (Ipv4Prefix, &[FibAction])> + '_ {
+        self.local_connected_v4
+            .iter()
+            .map(|&(prefix, id)| (prefix, self.local_action_sets[id as usize].as_slice()))
+            .chain(self.binding.local_v4.iter().map(|&ip| {
+                let prefix = Ipv4Prefix::new(ip, 32).unwrap_or_else(|_| unreachable!());
+                (prefix, ACCEPT_ACTIONS.as_slice())
+            }))
+    }
+
+    /// Visits every `(Ipv4Prefix, action_set_id)` entry in the shared [`RelativeVrfFib`]
+    /// IPv4 trie without allocating a `Vec`.
+    pub fn for_each_shared_v4_entry(&self, f: impl FnMut(Ipv4Prefix, u32)) {
+        self.relative.v4.for_each_v4(f);
+    }
+
+    /// Iterates over per-device IPv6 overlay entries (`local_connected_v6` plus
+    /// `/128` [`FibAction::Accept`] entries from `binding.local_v6`) without allocating.
+    pub fn local_v6_overlay_entries(
+        &self,
+    ) -> impl Iterator<Item = (Ipv6Prefix, &[FibAction])> + '_ {
+        self.local_connected_v6
+            .iter()
+            .map(|&(prefix, id)| (prefix, self.local_action_sets[id as usize].as_slice()))
+            .chain(self.binding.local_v6.iter().map(|&ip| {
+                let prefix = Ipv6Prefix::new(ip, 128).unwrap_or_else(|_| unreachable!());
+                (prefix, ACCEPT_ACTIONS.as_slice())
+            }))
+    }
+
+    /// Visits every `(Ipv6Prefix, action_set_id)` entry in the shared [`RelativeVrfFib`]
+    /// IPv6 trie without allocating a `Vec`.
+    pub fn for_each_shared_v6_entry(&self, f: impl FnMut(Ipv6Prefix, u32)) {
+        self.relative.v6.for_each_v6(f);
+    }
+
+    /// Returns `true` if this FIB contains any IPv6 entries (shared or local overlay).
+    #[must_use]
+    pub fn has_ipv6_entries(&self) -> bool {
+        self.relative.v6.len > 0
+            || !self.local_connected_v6.is_empty()
+            || !self.binding.local_v6.is_empty()
     }
 
     /// Replaces the internal [`SharedFibTrie`] handle with a deduplicated canonical [`Arc`]
@@ -3275,7 +3351,7 @@ mod tests {
             let branch_local_ips = BTreeSet::from([IpAddr::V4(Ipv4Addr::new(10, 253, 0, 1))]);
             let branch_rib = VrfRib::from_routes_map(DEFAULT_VRF, branch_routes);
             let branch_packed = branch_rib.to_packed(&mut arena);
-            let branch_fib = VrfFib::from_packed_rib_shared(
+            let branch_vrf_fib = VrfFib::from_packed_rib_shared(
                 &branch_packed,
                 &arena,
                 &branch_local_ips,
@@ -3283,10 +3359,10 @@ mod tests {
             );
             assert!(Arc::ptr_eq(
                 fibs_from_rib[0].relative_fib(),
-                branch_fib.relative_fib()
+                branch_vrf_fib.relative_fib()
             ));
             assert_eq!(
-                branch_fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 253, 0, 1))),
+                branch_vrf_fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 253, 0, 1))),
                 Some(&[FibAction::Accept][..])
             );
         }
@@ -3437,5 +3513,131 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn vrf_fib_zero_alloc_helpers_and_ecmp_ipv6_predicates() {
+        let mut cache = SharedFibCache::new();
+        let mut routes = BTreeMap::new();
+        let conn_v4 = v4_pfx(10, 0, 1, 0, 24);
+        let remote_v4 = v4_pfx(192, 168, 0, 0, 16);
+        let ecmp_v4 = v4_pfx(172, 16, 0, 0, 16);
+        let v6_remote = IpPrefix::V6(
+            Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0), 48).expect("v6"),
+        );
+
+        routes.insert(
+            conn_v4,
+            vec![make_route(
+                conn_v4,
+                RouteProtocol::Connected,
+                0,
+                0,
+                RibNextHop::Connected {
+                    interface: "eth0".to_string(),
+                },
+                None,
+            )],
+        );
+        routes.insert(
+            remote_v4,
+            vec![make_route(
+                remote_v4,
+                RouteProtocol::Ospf,
+                110,
+                10,
+                RibNextHop::InterfaceAndIp {
+                    interface: "eth0".to_string(),
+                    address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
+                },
+                None,
+            )],
+        );
+
+        let local_v4_only = BTreeSet::from([IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1))]);
+        let rib_single = VrfRib::from_routes_map(DEFAULT_VRF, routes.clone());
+        let fib_single = VrfFib::from_rib_shared(&rib_single, &local_v4_only, &mut cache);
+
+        assert!(!fib_single.has_ecmp());
+        assert!(!fib_single.has_ipv6_entries());
+
+        let mut shared_v4 = Vec::new();
+        fib_single.for_each_shared_v4_entry(|pfx, id| {
+            shared_v4.push((pfx, fib_single.resolved_action_sets()[id as usize].clone()));
+        });
+        assert!(shared_v4.iter().any(|(p, _)| IpPrefix::V4(*p) == remote_v4));
+
+        let local_v4: Vec<(Ipv4Prefix, Vec<FibAction>)> = fib_single
+            .local_v4_overlay_entries()
+            .map(|(p, acts)| (p, acts.to_vec()))
+            .collect();
+        assert_eq!(local_v4.len(), 2);
+        assert!(local_v4.iter().any(|(p, acts)| {
+            *p == Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 1), 32).expect("v4")
+                && acts == &[FibAction::Accept]
+        }));
+
+        // Add ECMP route and IPv6 route + local IPv6 address
+        routes.insert(
+            ecmp_v4,
+            vec![
+                make_route(
+                    ecmp_v4,
+                    RouteProtocol::Ospf,
+                    110,
+                    10,
+                    RibNextHop::InterfaceAndIp {
+                        interface: "eth0".to_string(),
+                        address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
+                    },
+                    None,
+                ),
+                make_route(
+                    ecmp_v4,
+                    RouteProtocol::Ospf,
+                    110,
+                    10,
+                    RibNextHop::InterfaceAndIp {
+                        interface: "eth0".to_string(),
+                        address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 3)),
+                    },
+                    None,
+                ),
+            ],
+        );
+        routes.insert(
+            v6_remote,
+            vec![make_route(
+                v6_remote,
+                RouteProtocol::Static,
+                1,
+                0,
+                RibNextHop::Interface {
+                    interface: "eth0".to_string(),
+                },
+                None,
+            )],
+        );
+        let local_dual = BTreeSet::from([
+            IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+        ]);
+        let rib_ecmp = VrfRib::from_routes_map(DEFAULT_VRF, routes);
+        let fib_ecmp = VrfFib::from_rib_shared(&rib_ecmp, &local_dual, &mut cache);
+
+        assert!(fib_ecmp.has_ecmp());
+        assert!(fib_ecmp.has_ipv6_entries());
+
+        let mut shared_v6 = Vec::new();
+        fib_ecmp.for_each_shared_v6_entry(|pfx, _| shared_v6.push(pfx));
+        assert_eq!(shared_v6.len(), 1);
+        assert_eq!(IpPrefix::V6(shared_v6[0]), v6_remote);
+
+        let local_v6: Vec<(Ipv6Prefix, Vec<FibAction>)> = fib_ecmp
+            .local_v6_overlay_entries()
+            .map(|(p, acts)| (p, acts.to_vec()))
+            .collect();
+        assert_eq!(local_v6.len(), 1);
+        assert_eq!(local_v6[0].1, vec![FibAction::Accept]);
     }
 }

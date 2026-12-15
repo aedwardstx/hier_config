@@ -1,17 +1,8 @@
 """Diverse multi-vendor, multi-protocol scale & heavy-policy benchmark harness.
 
-Implements Tier 1 & Tier 2 apples-to-apples benchmarks between ``hier_config`` v4
-(``hier_config.experimental``) and a live Batfish JVM (``pybatfish`` or single-JVM
-native ``-cmdfile``):
-
-- Parameterized scaling curve: ``--devices 50|200|500|1000|2500|5000``
-- Heavy Enterprise Policy workload: 2,000-line ACLs with nested object-groups,
-  stateful security zones, and deep multi-clause BGP route-maps (``generate-heavy``)
-- Cold Pass 1 + Warm C2-JIT p50 iterations (``--iterations N``)
-- Incremental ``fork_snapshot`` (Batfish) vs ``O(1)`` CoW ``snap.fork()`` (``hier_config``)
-- Unconstrained destination reachability (``* -> *``), ``multipathConsistency``,
-  and Minesweeper symbolic route-policy analysis (``searchRoutePolicies`` /
-  ``compareRoutePolicies``).
+Supports parameterized scaling (``--devices 50..5000``), heavy enterprise policy,
+network archetypes (Enterprise / Service Provider), cold + warm p50 runs, CoW
+``fork()``, ``* -> *`` reachability, and Minesweeper route-policy verification.
 """
 
 from __future__ import annotations
@@ -962,37 +953,41 @@ def main() -> None:
     """CLI entrypoint for Tier 1 & Tier 2 apples-to-apples benchmarks."""
     default_dir = pathlib.Path(tempfile.gettempdir()) / "diverse_scale_500"
     parser = argparse.ArgumentParser(
-        description="Tier 1 & Tier 2 scale + heavy-policy benchmark for hier_config v4 vs Batfish.",
+        description="Scale benchmark for hier_config v4 vs Batfish."
     )
-    parser.add_argument(
-        "mode",
-        choices=("generate", "generate-heavy", "hier", "batfish"),
+    choices = (
+        "generate",
+        "generate-heavy",
+        "generate-enterprise",
+        "generate-sp",
+        "hier",
+        "batfish",
     )
+    parser.add_argument("mode", choices=choices)
     parser.add_argument("--dir", type=pathlib.Path, default=default_dir)
     parser.add_argument("--devices", type=int, default=500)
     parser.add_argument("--iterations", type=int, default=1)
     parser.add_argument("--heavy", action="store_true")
     parser.add_argument("--host", default="localhost")
     args = parser.parse_args()
-
     if args.mode == "generate":
         result = generate_diverse_snapshot(args.dir, devices=args.devices)
     elif args.mode == "generate-heavy":
         result = generate_heavy_policy_snapshot(args.dir)
-    elif args.mode == "hier":
-        result = run_hier_config(
-            args.dir,
-            iterations=args.iterations,
-            heavy=args.heavy,
+    elif args.mode in {"generate-enterprise", "generate-sp"}:
+        from scripts import bench_archetype_gen as gen  # ruff: ignore[import-outside-top-level]
+
+        result = (
+            gen.generate_enterprise_snapshot(args.dir, devices=args.devices)
+            if args.mode == "generate-enterprise"
+            else gen.generate_sp_snapshot(args.dir, devices=args.devices)
         )
+    elif args.mode == "hier":
+        result = run_hier_config(args.dir, iterations=args.iterations, heavy=args.heavy)
     else:
         result = run_batfish(
-            args.dir,
-            host=args.host,
-            iterations=args.iterations,
-            heavy=args.heavy,
+            args.dir, host=args.host, iterations=args.iterations, heavy=args.heavy
         )
-
     sys.stdout.write(f"{json.dumps(result, indent=2)}\n")
 
 

@@ -25,7 +25,7 @@ use hier_config_ir::{
     NatDirection, NeutralInterface,
 };
 use hier_config_topology::NodeInterface;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Dataplane;
 use crate::bitset::HybridBitSet;
@@ -71,30 +71,41 @@ pub type DecTable = DecTableV4;
 
 impl DecTableV4 {
     /// Builds the coarsest elementary IPv4 destination interval partition across all
-    /// FIBs in `dataplane`.
+    /// FIBs in `dataplane`, walking each unique shared [`crate::fib::RelativeVrfFib`]
+    /// trie at most once.
     pub fn from_dataplane(dataplane: &Dataplane) -> Self {
-        let mut cuts: Vec<u64> = Vec::with_capacity(1024);
-        cuts.push(0);
-        cuts.push(u64::from(u32::MAX) + 1);
+        let mut seen_rel: FxHashSet<usize> = FxHashSet::default();
+        let mut cut_set: FxHashSet<u64> = FxHashSet::default();
+        cut_set.insert(0);
+        cut_set.insert(u64::from(u32::MAX) + 1);
 
         for vrf_fibs in dataplane.fibs().values() {
             for fib in vrf_fibs.values() {
-                for (pfx, _) in fib.ipv4_entries_most_specific_first() {
+                let rel_ptr = Arc::as_ptr(fib.relative_fib()) as usize;
+                if seen_rel.insert(rel_ptr) {
+                    fib.for_each_shared_v4_entry(|pfx, _| {
+                        let (lo, hi) = ipv4_bounds(pfx);
+                        cut_set.insert(u64::from(lo));
+                        cut_set.insert(u64::from(hi) + 1);
+                    });
+                }
+                for (pfx, _) in fib.local_v4_overlay_entries() {
                     let (lo, hi) = ipv4_bounds(pfx);
-                    cuts.push(u64::from(lo));
-                    cuts.push(u64::from(hi) + 1);
+                    cut_set.insert(u64::from(lo));
+                    cut_set.insert(u64::from(hi) + 1);
                 }
             }
         }
         for host in dataplane.snapshot().hosts().values() {
             for pfx in &host.ipv4_addresses {
                 let bits = u64::from(pfx.addr().to_bits());
-                cuts.push(bits);
-                cuts.push(bits + 1);
+                cut_set.insert(bits);
+                cut_set.insert(bits + 1);
             }
         }
+
+        let mut cuts: Vec<u64> = cut_set.into_iter().collect();
         cuts.sort_unstable();
-        cuts.dedup();
 
         let mut intervals = Vec::with_capacity(cuts.len().saturating_sub(1));
         for pair in cuts.windows(2) {
@@ -145,24 +156,59 @@ pub struct DecTableV6 {
 
 impl DecTableV6 {
     /// Builds the coarsest elementary IPv6 destination interval partition across all
-    /// FIBs in `dataplane` without overflowing at `u128::MAX` (`ffff:.../128`).
+    /// FIBs in `dataplane` without overflowing at `u128::MAX` (`ffff:.../128`),
+    /// walking each unique shared [`crate::fib::RelativeVrfFib`] trie at most once.
     pub fn from_dataplane(dataplane: &Dataplane) -> Self {
-        let mut prefixes = Vec::new();
+        let mut seen_rel: FxHashSet<usize> = FxHashSet::default();
+        let mut start_set: FxHashSet<u128> = FxHashSet::default();
+        start_set.insert(0);
+
+        let mut push_pfx = |pfx: IrIpv6Prefix| {
+            let (lo, hi) = ipv6_bounds(pfx);
+            start_set.insert(lo);
+            if let Some(after) = hi.checked_add(1) {
+                start_set.insert(after);
+            }
+        };
+
         for vrf_fibs in dataplane.fibs().values() {
             for fib in vrf_fibs.values() {
-                for (pfx, _) in fib.ipv6_entries_most_specific_first() {
-                    prefixes.push(pfx);
+                if !fib.has_ipv6_entries() {
+                    continue;
+                }
+                let rel_ptr = Arc::as_ptr(fib.relative_fib()) as usize;
+                if seen_rel.insert(rel_ptr) {
+                    fib.for_each_shared_v6_entry(|pfx, _| {
+                        push_pfx(pfx);
+                    });
+                }
+                for (pfx, _) in fib.local_v6_overlay_entries() {
+                    push_pfx(pfx);
                 }
             }
         }
         for host in dataplane.snapshot().hosts().values() {
             for pfx in &host.ipv6_addresses {
                 if let Ok(host_pfx) = IrIpv6Prefix::new(pfx.addr(), 128) {
-                    prefixes.push(host_pfx);
+                    push_pfx(host_pfx);
                 }
             }
         }
-        Self::from_prefixes(prefixes)
+
+        let mut starts: Vec<u128> = start_set.into_iter().collect();
+        starts.sort_unstable();
+
+        let mut intervals = Vec::with_capacity(starts.len());
+        for i in 0..starts.len() {
+            let lo = starts[i];
+            let hi = if i + 1 < starts.len() {
+                starts[i + 1] - 1
+            } else {
+                u128::MAX
+            };
+            intervals.push(DecIntervalV6 { lo, hi });
+        }
+        Self { intervals }
     }
 
     /// Builds the coarsest elementary IPv6 destination interval partition from an
@@ -1131,5 +1177,190 @@ const fn ipv6_bounds(prefix: IrIpv6Prefix) -> (u128, u128) {
     } else {
         let host_mask = (1u128 << (128 - len)) - 1;
         (base, base | host_mask)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hier_config_ir::{
+        IpPrefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, StaticRoute,
+        StaticRouteNextHop,
+    };
+    use hier_config_topology::{HostEndpoint, NetworkSnapshot};
+
+    fn naive_dec_v4(dataplane: &Dataplane) -> Vec<DecIntervalV4> {
+        let mut cuts: Vec<u64> = vec![0, u64::from(u32::MAX) + 1];
+        for vrf_fibs in dataplane.fibs().values() {
+            for fib in vrf_fibs.values() {
+                for (pfx, _) in fib.ipv4_entries_most_specific_first() {
+                    let (lo, hi) = ipv4_bounds(pfx);
+                    cuts.push(u64::from(lo));
+                    cuts.push(u64::from(hi) + 1);
+                }
+            }
+        }
+        for host in dataplane.snapshot().hosts().values() {
+            for pfx in &host.ipv4_addresses {
+                let bits = u64::from(pfx.addr().to_bits());
+                cuts.push(bits);
+                cuts.push(bits + 1);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts.windows(2)
+            .map(|pair| {
+                #[allow(clippy::cast_possible_truncation)]
+                DecIntervalV4 {
+                    lo: pair[0] as u32,
+                    hi: (pair[1] - 1) as u32,
+                }
+            })
+            .collect()
+    }
+
+    fn naive_dec_v6(dataplane: &Dataplane) -> Vec<DecIntervalV6> {
+        let mut prefixes = Vec::new();
+        for vrf_fibs in dataplane.fibs().values() {
+            for fib in vrf_fibs.values() {
+                for (pfx, _) in fib.ipv6_entries_most_specific_first() {
+                    prefixes.push(pfx);
+                }
+            }
+        }
+        for host in dataplane.snapshot().hosts().values() {
+            for pfx in &host.ipv6_addresses {
+                if let Ok(host_pfx) = IrIpv6Prefix::new(pfx.addr(), 128) {
+                    prefixes.push(host_pfx);
+                }
+            }
+        }
+        let table = DecTableV6::from_prefixes(prefixes);
+        (0..table.len()).map(|i| table.interval(i)).collect()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dec_table_v4_and_v6_shared_fib_dedup_matches_naive_bit_for_bit() {
+        let mut snap = NetworkSnapshot::new();
+
+        // Spine with links to 4 symmetric leaves
+        let mut spine = NeutralConfig::new();
+        for i in 1u8..=4 {
+            let mut eth = NeutralInterface::new(format!("eth{i}"));
+            eth.ipv4_addresses
+                .push(IrIpv4Prefix::new(Ipv4Addr::new(10, 100, i, 1), 30).expect("v4"));
+            eth.ipv6_addresses.push(
+                IrIpv6Prefix::new(
+                    Ipv6Addr::new(0x2001, 0xdb8, u16::from(i), 0, 0, 0, 0, 1),
+                    64,
+                )
+                .expect("v6"),
+            );
+            spine.interfaces.insert(format!("eth{i}"), eth);
+        }
+        snap = snap.with_device("spine", NeutralDeviceConfig::from_model(spine));
+
+        // 4 symmetric leaves sharing RelativeVrfFib tries plus distinct local overlays
+        for i in 1u8..=4 {
+            let mut leaf = NeutralConfig::new();
+            let mut eth0 = NeutralInterface::new("eth0");
+            eth0.ipv4_addresses
+                .push(IrIpv4Prefix::new(Ipv4Addr::new(10, 100, i, 2), 30).expect("v4"));
+            eth0.ipv6_addresses.push(
+                IrIpv6Prefix::new(
+                    Ipv6Addr::new(0x2001, 0xdb8, u16::from(i), 0, 0, 0, 0, 2),
+                    64,
+                )
+                .expect("v6"),
+            );
+            leaf.interfaces.insert("eth0".to_string(), eth0);
+
+            let mut lo0 = NeutralInterface::new("Loopback0");
+            lo0.ipv4_addresses
+                .push(IrIpv4Prefix::new(Ipv4Addr::new(10, 254, 0, i), 32).expect("v4"));
+            lo0.ipv6_addresses.push(
+                IrIpv6Prefix::new(
+                    Ipv6Addr::new(0x2001, 0xdb8, 0xff, 0, 0, 0, 0, u16::from(i)),
+                    128,
+                )
+                .expect("v6"),
+            );
+            leaf.interfaces.insert("Loopback0".to_string(), lo0);
+
+            // Identical default + remote static routes via each leaf's spine uplink IP
+            for pfx in [
+                IpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0).expect("v4")),
+                IpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(172, 16, 0, 0), 16).expect("v4")),
+                IpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24).expect("v4")),
+                IpPrefix::V6(
+                    IrIpv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0x100, 0, 0, 0, 0, 0), 48)
+                        .expect("v6"),
+                ),
+                IpPrefix::V6(IrIpv6Prefix::new(Ipv6Addr::from_bits(u128::MAX), 128).expect("v6")),
+            ] {
+                let nh = match pfx {
+                    IpPrefix::V4(_) => StaticRouteNextHop::InterfaceAndIp {
+                        interface: "eth0".to_string(),
+                        address: IpAddr::V4(Ipv4Addr::new(10, 100, i, 1)),
+                    },
+                    IpPrefix::V6(_) => StaticRouteNextHop::InterfaceAndIp {
+                        interface: "eth0".to_string(),
+                        address: IpAddr::V6(Ipv6Addr::new(
+                            0x2001,
+                            0xdb8,
+                            u16::from(i),
+                            0,
+                            0,
+                            0,
+                            0,
+                            1,
+                        )),
+                    },
+                };
+                leaf.static_routes.push(StaticRoute {
+                    vrf: DEFAULT_VRF.to_string(),
+                    prefix: pfx,
+                    next_hop: nh,
+                    admin_distance: None,
+                    tag: None,
+                    track_id: None,
+                });
+            }
+            snap = snap.with_device(format!("leaf-{i}"), NeutralDeviceConfig::from_model(leaf));
+        }
+
+        // Also add a host endpoint with both IPv4 and IPv6 addresses
+        let mut host = HostEndpoint::new("host-1", "eth0");
+        host.ipv4_addresses
+            .push(IrIpv4Prefix::new(Ipv4Addr::new(192, 0, 2, 10), 24).expect("v4"));
+        host.ipv6_addresses.push(
+            IrIpv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0x200, 0, 0, 0, 0, 10), 64).expect("v6"),
+        );
+        snap = snap.with_host(host);
+
+        let dp = Dataplane::from_snapshot(&snap);
+
+        // Confirm leaves actually share a single Arc<RelativeVrfFib>.
+        let leaf1_fib = dp.vrf_fib("leaf-1", DEFAULT_VRF).expect("leaf-1 fib");
+        for i in 2u8..=4 {
+            let fib = dp
+                .vrf_fib(&format!("leaf-{i}"), DEFAULT_VRF)
+                .expect("leaf fib");
+            assert!(Arc::ptr_eq(leaf1_fib.relative_fib(), fib.relative_fib()));
+        }
+
+        let got_v4 = DecTableV4::from_dataplane(&dp);
+        let expected_v4 = naive_dec_v4(&dp);
+        let got_v4_vec: Vec<DecIntervalV4> =
+            (0..got_v4.len()).map(|i| got_v4.interval(i)).collect();
+        assert_eq!(got_v4_vec, expected_v4);
+
+        let got_v6 = DecTableV6::from_dataplane(&dp);
+        let expected_v6 = naive_dec_v6(&dp);
+        let got_v6_vec: Vec<DecIntervalV6> =
+            (0..got_v6.len()).map(|i| got_v6.interval(i)).collect();
+        assert_eq!(got_v6_vec, expected_v6);
     }
 }

@@ -2716,7 +2716,7 @@ fn collect_peer_bgp_routes(
         if let Some(peer_loc) = prev_bgp.get(&peer.node, &peer.vrf) {
             let peer_all = prev_bgp_all_overrides.get(&peer.node, &peer.vrf);
             ingest_peer_advertisements(
-                peer_loc.entries().iter().flat_map(|entry| {
+                peer_loc.iter().flat_map(|entry| {
                     let (tbl, slice) = peer_all
                         .and_then(|t| {
                             let s = t.lookup_prefix_id(entry.prefix);
@@ -2743,7 +2743,7 @@ fn collect_peer_bgp_routes(
         if let Some(peer_loc) = prev_bgp.get(&peer.node, &peer.vrf) {
             let peer_all = prev_bgp_all_overrides.get(&peer.node, &peer.vrf);
             ingest_peer_advertisements(
-                peer_loc.entries().iter().flat_map(|&entry| {
+                peer_loc.iter().flat_map(|&entry| {
                     let extra_ebgp = route_arena
                         .path_attrs
                         .get(entry.attr)
@@ -2780,7 +2780,7 @@ fn collect_peer_bgp_routes(
         }
     } else if let Some(peer_map) = prev_bgp.get(&peer.node, &peer.vrf) {
         ingest_peer_advertisements(
-            peer_map.entries().iter().map(|&e| (peer_map, e)),
+            peer_map.iter().map(|&e| (peer_map, e)),
             &peer,
             local_ip,
             local_router_id,
@@ -2956,7 +2956,7 @@ fn default_originate_condition_met(
         }
     }
     if let Some(bgp_table) = peer_bgp_routes {
-        for &entry in bgp_table.entries().iter() {
+        for &entry in bgp_table.iter() {
             let Some(prefix) = route_arena.prefixes.get(entry.prefix) else {
                 continue;
             };
@@ -4203,7 +4203,7 @@ fn collect_dynamic_rib_routes(
     {
         let vrf_mp_overrides = bgp_mp_overrides.get(&(device_name.to_string(), vrf.clone()));
         let bucket = dynamic_by_vrf.entry(vrf.clone()).or_default();
-        for entry in loc_table.entries().iter() {
+        for entry in loc_table.iter() {
             let (src_table, slice) = vrf_mp_overrides
                 .and_then(|t| {
                     let s = t.lookup_prefix_id(entry.prefix);
@@ -4296,11 +4296,17 @@ impl CompactBucket {
         }
     }
 
-    fn is_local(&self) -> bool {
+    fn is_connected(&self) -> bool {
         self.as_slice().iter().any(|r| {
             r.protocol == RouteProtocol::Connected
                 || matches!(r.next_hop, CompactNextHop::Connected { .. })
         })
+    }
+
+    fn is_static(&self) -> bool {
+        self.as_slice()
+            .iter()
+            .any(|r| r.protocol == RouteProtocol::Static)
     }
 }
 
@@ -5044,7 +5050,7 @@ fn populate_direct_bgp(
             .collect();
 
         rib.recursive_candidates.reserve(loc_table.len());
-        for entry in loc_table.entries().iter() {
+        for entry in loc_table.iter() {
             let (use_mp, slice) = vrf_mp_overrides
                 .and_then(|t| {
                     let s = t.lookup_prefix_id(entry.prefix);
@@ -5571,18 +5577,26 @@ fn pack_direct_vrf_rib(
     let mut remote_entries = Vec::with_capacity(sorted_entries.len());
     let mut local_entries = Vec::new();
 
-    // Pass 1: remote (non-Connected) prefixes in sorted IpPrefix order, preserving
+    let static_prefix_count = sorted_entries
+        .iter()
+        .filter(|&&(_, b)| !b.is_connected() && b.is_static())
+        .count();
+    let statics_are_local = static_prefix_count <= crate::route_arena::MAX_LOCAL_STATIC_ENTRIES;
+    let is_local =
+        |bucket: &CompactBucket| bucket.is_connected() || (statics_are_local && bucket.is_static());
+
+    // Pass 1: remote prefixes in sorted IpPrefix order, preserving
     // identical ordinal assignment for SharedRibCache structural sharing.
     for &(prefix, bucket) in &sorted_entries {
-        if bucket.is_local() {
+        if is_local(bucket) {
             continue;
         }
         state.pack_bucket(prefix, bucket, route_arena, &mut remote_entries);
     }
 
-    // Pass 2: local (Connected) prefixes in sorted IpPrefix order.
+    // Pass 2: local (Connected and device-local Static) prefixes in sorted IpPrefix order.
     for &(prefix, bucket) in &sorted_entries {
-        if !bucket.is_local() {
+        if !is_local(bucket) {
             continue;
         }
         state.pack_bucket(prefix, bucket, route_arena, &mut local_entries);

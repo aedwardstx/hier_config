@@ -16,14 +16,17 @@ use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+#[cfg(test)]
+use hier_config_dataplane::RibNextHop;
 use hier_config_dataplane::{
-    BddArena, BddId, BddLimitError, DEFAULT_MAX_BDD_NODES, Dataplane, FactoredReachabilityEngine,
-    FddArena, FddField, FddId, Flow, FlowDisposition, HeaderError, HeaderSpace,
-    IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
-    MAX_TRACEROUTE_HOPS, PackedVrfRib, PortRange as HsPortRange, PrefixId, RibNextHop, RouteArena,
-    RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch, Trace,
-    TracerouteEngine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups_cow,
-    filter_line_reachability, ipv6_filter_line_reachability, test_filter, test_ipv6_filter,
+    BddArena, BddId, BddLimitError, CompactNextHop, DEFAULT_MAX_BDD_NODES, Dataplane,
+    FactoredReachabilityEngine, FddArena, FddField, FddId, Flow, FlowDisposition, HeaderError,
+    HeaderSpace, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
+    MAX_TRACEROUTE_HOPS, PackedRibEntry, PackedVrfRib, PortRange as HsPortRange, PrefixId,
+    RouteArena, RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch,
+    Trace, TracerouteEngine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds,
+    expand_object_groups_cow, filter_line_reachability, ipv6_filter_line_reachability, test_filter,
+    test_ipv6_filter,
 };
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpPrefix as IrIpPrefix, StructureId, StructureKind, SwitchportMode,
@@ -33,7 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::answer::{
     AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue, ColumnIndices,
-    ColumnarColumn, ColumnarTable, RowSchema,
+    ColumnarColumn, ColumnarTable, LazyTableSegmentProvider, RowSchema,
 };
 
 /// Error returned when executing a symbolic or parameterized question fails.
@@ -1637,10 +1640,14 @@ impl RoutesQuestion {
     /// unpacked [`VrfRib`](hier_config_dataplane::VrfRib) caches and returns a
     /// canonically sorted columnar [`AnswerTable`].
     ///
-    /// # Panics
-    /// Panics if a parallel worker thread panics while building route chunks.
+    /// For large route tables (`> 2,048` rows), returns a lazily segmented
+    /// [`AnswerTable`] backed directly by the [`Dataplane`]'s packed RIBs so
+    /// chunk columnar buffers are only built on demand.
     #[allow(clippy::too_many_lines)]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
+        const LAZY_THRESHOLD_ROWS: usize = 2_048;
+        const LAZY_CHUNK_TARGET_ROWS: usize = 200_000;
+        const LAZY_CHUNK_MAX_VRFS: usize = 32;
         const ROUTES_SCHEMA_COLS: &[&str] = &[
             "admin_distance",
             "metric",
@@ -1685,45 +1692,37 @@ impl RoutesQuestion {
 
         let schema = RowSchema::from_sorted_static(ROUTES_SCHEMA_COLS);
 
-        let mut devices: Vec<PackedDeviceRibEntry<'_>> = Vec::new();
-        let mut est_total_routes = 0usize;
-        for (node_name, vrf_ribs) in dataplane.packed_ribs() {
+        let mut vrf_entries: Vec<PackedVrfChunkEntry<'_>> = Vec::new();
+        let mut total_rows = 0usize;
+        'collect: for (node_name, vrf_ribs) in dataplane.packed_ribs() {
             if !matches_filter_list(&self.nodes, node_name) {
                 continue;
             }
-            let mut dev_entries = 0usize;
             for (vrf_name, packed_rib) in vrf_ribs {
                 if !matches_filter_list(&self.vrfs, vrf_name) {
                     continue;
                 }
-                let count = match target_prefix_id {
-                    Some(pid) => packed_rib.lookup_prefix_id(pid).len(),
-                    None => packed_rib.len(),
-                };
-                dev_entries += count;
-            }
-            if dev_entries > 0 {
-                devices.push((node_name.as_str(), vrf_ribs, dev_entries));
-                est_total_routes += dev_entries;
+                let count =
+                    count_packed_rib_rows(packed_rib, arena, target_prefix_id, &self.protocols);
+                if count > 0 {
+                    vrf_entries.push((node_name.as_str(), vrf_name.as_str(), packed_rib, count));
+                    total_rows += count;
+                    if self.limit.is_some_and(|lim| total_rows >= lim) {
+                        break 'collect;
+                    }
+                }
             }
         }
 
-        if devices.is_empty() {
+        if vrf_entries.is_empty() {
             return AnswerTable::from_sorted_rows("routes", columns, Vec::new());
         }
 
-        let max_workers =
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-
-        if max_workers <= 1
-            || devices.len() <= 1
-            || est_total_routes < 2_048
-            || self.limit.is_some()
-        {
+        let effective_rows = self.limit.map_or(total_rows, |lim| total_rows.min(lim));
+        if effective_rows <= LAZY_THRESHOLD_ROWS {
             let table = build_routes_columnar_chunk(
-                &devices,
+                &vrf_entries,
                 arena,
-                &self.vrfs,
                 self.prefix,
                 target_prefix_id,
                 &self.protocols,
@@ -1733,59 +1732,47 @@ impl RoutesQuestion {
             return AnswerTable::from_columnar("routes", columns, table);
         }
 
-        // Partition devices into contiguous chunks balanced by entry count so exact
-        // deterministic `(node, vrf, ...)` order is preserved by concatenation.
-        let target_workers = max_workers.min(devices.len());
-        let target_per_chunk = est_total_routes.div_ceil(target_workers);
-        let mut chunks: Vec<&[PackedDeviceRibEntry<'_>]> = Vec::with_capacity(target_workers);
-        let mut start = 0usize;
-        while start < devices.len() {
-            let remaining_chunks = target_workers.saturating_sub(chunks.len());
-            if remaining_chunks <= 1 {
-                chunks.push(&devices[start..]);
-                break;
+        // Partition filtered (node, vrf) entries into contiguous chunks so exact
+        // deterministic `(node, vrf, ...)` order is preserved and each lazy chunk
+        // stays bounded in RAM (~200K rows / <=32 VRFs).
+        let target_rows = LAZY_CHUNK_TARGET_ROWS.min(effective_rows.div_ceil(4).max(1));
+        let mut chunks: Vec<Vec<(String, String)>> = Vec::new();
+        let mut chunk_ends: Vec<usize> = Vec::new();
+        let mut cur_chunk: Vec<(String, String)> = Vec::new();
+        let mut cur_rows = 0usize;
+        let mut cumulative_rows = 0usize;
+
+        for &(node_name, vrf_name, _, vrf_rows) in &vrf_entries {
+            if !cur_chunk.is_empty()
+                && (cur_rows + vrf_rows > target_rows || cur_chunk.len() >= LAZY_CHUNK_MAX_VRFS)
+            {
+                cumulative_rows += cur_rows;
+                chunks.push(std::mem::take(&mut cur_chunk));
+                chunk_ends.push(cumulative_rows.min(effective_rows));
+                cur_rows = 0;
             }
-            let mut acc = 0usize;
-            let mut end = start;
-            while end < devices.len() {
-                acc += devices[end].2;
-                end += 1;
-                if acc >= target_per_chunk {
-                    break;
-                }
-            }
-            chunks.push(&devices[start..end]);
-            start = end;
+            cur_chunk.push((node_name.to_owned(), vrf_name.to_owned()));
+            cur_rows += vrf_rows;
+        }
+        if !cur_chunk.is_empty() {
+            cumulative_rows += cur_rows;
+            chunks.push(cur_chunk);
+            chunk_ends.push(cumulative_rows.min(effective_rows));
         }
 
-        let chunk_tables: Vec<Arc<ColumnarTable>> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(chunks.len());
-            for chunk in chunks {
-                let vrfs = &self.vrfs;
-                let prefix = self.prefix;
-                let protocols = &self.protocols;
-                let arena_ref: &RouteArena = arena;
-                let schema_ref = Arc::clone(&schema);
-                handles.push(s.spawn(move || {
-                    build_routes_columnar_chunk(
-                        chunk,
-                        arena_ref,
-                        vrfs,
-                        prefix,
-                        target_prefix_id,
-                        protocols,
-                        None,
-                        schema_ref,
-                    )
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("routes worker panicked"))
-                .collect()
+        let provider = Arc::new(PackedRoutesSegmentProvider {
+            dataplane: dataplane.clone(),
+            chunks,
+            prefix_filter: self.prefix,
+            target_prefix_id,
+            protocols: self.protocols.clone(),
+            schema,
         });
-
-        AnswerTable::from_columnar_chunks("routes", columns, chunk_tables)
+        AnswerTable::new("routes", columns).with_lazy_segmented_columnar(
+            provider,
+            chunk_ends,
+            effective_rows,
+        )
     }
 }
 
@@ -1848,7 +1835,97 @@ const fn route_protocol_index(protocol: RouteProtocol) -> usize {
     }
 }
 
-type PackedDeviceRibEntry<'a> = (&'a str, &'a BTreeMap<String, PackedVrfRib>, usize);
+type PackedVrfChunkEntry<'a> = (&'a str, &'a str, &'a PackedVrfRib, usize);
+
+fn count_packed_rib_rows(
+    packed_rib: &PackedVrfRib,
+    arena: &RouteArena,
+    target_prefix_id: Option<PrefixId>,
+    protocols: &[RouteProtocol],
+) -> usize {
+    let neighbors_len = packed_rib.neighbors().len();
+    let count_entry = |entry: &PackedRibEntry| -> usize {
+        if !protocols.is_empty() && !protocols.contains(&entry.protocol()) {
+            return 0;
+        }
+        if arena.prefixes.get(entry.prefix).is_none() {
+            return 0;
+        }
+        let Some(nhs) = arena.next_hop_groups.get(entry.nh_group) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for &nh in nhs {
+            if let CompactNextHop::Ip { neighbor } = nh
+                && usize::from(neighbor.0) >= neighbors_len
+            {
+                continue;
+            }
+            count += 1;
+        }
+        count
+    };
+
+    if let Some(pid) = target_prefix_id {
+        packed_rib
+            .lookup_prefix_id(pid)
+            .iter()
+            .map(count_entry)
+            .sum()
+    } else {
+        packed_rib.iter().map(count_entry).sum()
+    }
+}
+
+struct PackedRoutesSegmentProvider {
+    dataplane: Dataplane,
+    chunks: Vec<Vec<(String, String)>>,
+    prefix_filter: Option<IrIpPrefix>,
+    target_prefix_id: Option<PrefixId>,
+    protocols: Vec<RouteProtocol>,
+    schema: Arc<RowSchema>,
+}
+
+impl fmt::Debug for PackedRoutesSegmentProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PackedRoutesSegmentProvider")
+            .field("chunk_count", &self.chunks.len())
+            .field("prefix_filter", &self.prefix_filter)
+            .field("protocols", &self.protocols)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LazyTableSegmentProvider for PackedRoutesSegmentProvider {
+    fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    fn build_chunk(&self, chunk_idx: usize) -> Arc<ColumnarTable> {
+        let arena = self.dataplane.route_arena();
+        let packed_ribs = self.dataplane.packed_ribs();
+        let entries: Vec<PackedVrfChunkEntry<'_>> = self.chunks[chunk_idx]
+            .iter()
+            .filter_map(|(node, vrf)| {
+                let rib = packed_ribs.get(node)?.get(vrf)?;
+                let est = match self.target_prefix_id {
+                    Some(pid) => rib.lookup_prefix_id(pid).len(),
+                    None => rib.len(),
+                };
+                Some((node.as_str(), vrf.as_str(), rib, est))
+            })
+            .collect();
+        build_routes_columnar_chunk(
+            &entries,
+            arena,
+            self.prefix_filter,
+            self.target_prefix_id,
+            &self.protocols,
+            None,
+            Arc::clone(&self.schema),
+        )
+    }
+}
 
 const ROUTE_ADAPTIVE_COL_COUNT: usize = 9;
 
@@ -1968,9 +2045,8 @@ fn intern_ip_col(
     clippy::too_many_arguments
 )]
 fn build_routes_columnar_chunk(
-    chunk: &[PackedDeviceRibEntry<'_>],
+    chunk: &[PackedVrfChunkEntry<'_>],
     arena: &RouteArena,
-    vrfs: &[String],
     prefix_filter: Option<IrIpPrefix>,
     target_prefix_id: Option<PrefixId>,
     protocols: &[RouteProtocol],
@@ -1992,8 +2068,8 @@ fn build_routes_columnar_chunk(
     const NH_NEXT_VRF_ID: u32 = 5;
 
     let est_rows: usize = match limit {
-        Some(cap) => cap.min(chunk.iter().map(|&(_, _, c)| c).sum()),
-        None => chunk.iter().map(|&(_, _, c)| c).sum(),
+        Some(cap) => cap.min(chunk.iter().map(|&(_, _, _, c)| c).sum()),
+        None => chunk.iter().map(|&(_, _, _, c)| c).sum(),
     };
 
     let mut pools: [Vec<AnswerValue>; ROUTE_ADAPTIVE_COL_COUNT] = [
@@ -2051,101 +2127,107 @@ fn build_routes_columnar_chunk(
     let mut batch: Vec<[u32; ROUTE_ADAPTIVE_COL_COUNT]> = Vec::with_capacity(1_024);
     let mut row_count = 0usize;
 
-    'devices: for &(node_name, vrf_ribs, _) in chunk {
-        let node_start_row = row_count;
-        let mut hit_limit = false;
+    for &(node_name, vrf_name, packed_rib, _) in chunk {
+        batch.clear();
+        let ifaces = packed_rib.ifaces();
+        let neighbors = packed_rib.neighbors();
+        let next_vrfs = packed_rib.next_vrfs();
 
-        for (vrf_name, packed_rib) in vrf_ribs {
-            if !matches_filter_list(vrfs, vrf_name) {
-                continue;
+        let mut decode_entry = |entry: &PackedRibEntry| {
+            let protocol = entry.protocol();
+            if !protocols.is_empty() && !protocols.contains(&protocol) {
+                return;
             }
-            if let Some(pid) = target_prefix_id
-                && packed_rib.lookup_prefix_id(pid).is_empty()
+            let Some(prefix) = arena.prefixes.get(entry.prefix) else {
+                return;
+            };
+            if let Some(target_prefix) = prefix_filter
+                && prefix != target_prefix
             {
-                continue;
+                return;
             }
+            let Some(nhs) = arena.next_hop_groups.get(entry.nh_group) else {
+                return;
+            };
 
-            // Stream one VRF at a time from packed storage and drop the temporary
-            // `VrfRib` at the end of this iteration so `dp.has_unpacked_ribs()` stays `false`.
-            let rib = packed_rib.to_vrf_rib(arena);
-            batch.clear();
+            let admin_distance = entry.admin_distance();
+            let (metric, tag) = packed_rib.decode_metric_tag(*entry);
 
-            for route in rib.routes().values().flat_map(|v| v.iter()) {
-                if let Some(target_prefix) = prefix_filter
-                    && route.prefix != target_prefix
-                {
-                    continue;
-                }
-                if !protocols.is_empty() && !protocols.contains(&route.protocol) {
-                    continue;
-                }
+            let ad_slot = &mut admin_dist_ids[usize::from(admin_distance)];
+            let ad_id = if *ad_slot == u32::MAX {
+                let id = u32::try_from(pools[0].len()).unwrap_or(u32::MAX);
+                pools[0].push(AnswerValue::from(admin_distance));
+                *ad_slot = id;
+                id
+            } else {
+                *ad_slot
+            };
 
-                let ad_slot = &mut admin_dist_ids[usize::from(route.admin_distance)];
-                let ad_id = if *ad_slot == u32::MAX {
-                    let id = u32::try_from(pools[0].len()).unwrap_or(u32::MAX);
-                    pools[0].push(AnswerValue::from(route.admin_distance));
-                    *ad_slot = id;
+            let metric_id = *metric_ids.entry(metric).or_insert_with(|| {
+                let id = u32::try_from(pools[1].len()).unwrap_or(u32::MAX);
+                pools[1].push(AnswerValue::from(metric));
+                id
+            });
+
+            let net_id = *prefix_ids.entry(prefix).or_insert_with(|| {
+                let id = u32::try_from(pools[2].len()).unwrap_or(u32::MAX);
+                pools[2].push(AnswerValue::String(format_ip_prefix_fast(prefix)));
+                id
+            });
+
+            let proto_slot = &mut protocol_ids[route_protocol_index(protocol)];
+            let proto_id = if *proto_slot == u32::MAX {
+                let id = u32::try_from(pools[7].len()).unwrap_or(u32::MAX);
+                pools[7].push(AnswerValue::String(
+                    route_protocol_name(protocol).to_owned(),
+                ));
+                *proto_slot = id;
+                id
+            } else {
+                *proto_slot
+            };
+
+            let tag_id = match tag {
+                None => NULL_ID,
+                Some(t) => *tag_ids.entry(t).or_insert_with(|| {
+                    let id = u32::try_from(pools[8].len()).unwrap_or(u32::MAX);
+                    pools[8].push(AnswerValue::from(t));
                     id
-                } else {
-                    *ad_slot
-                };
+                }),
+            };
 
-                let metric_id = *metric_ids.entry(route.metric).or_insert_with(|| {
-                    let id = u32::try_from(pools[1].len()).unwrap_or(u32::MAX);
-                    pools[1].push(AnswerValue::from(route.metric));
-                    id
-                });
-
-                let net_id = *prefix_ids.entry(route.prefix).or_insert_with(|| {
-                    let id = u32::try_from(pools[2].len()).unwrap_or(u32::MAX);
-                    pools[2].push(AnswerValue::String(format_ip_prefix_fast(route.prefix)));
-                    id
-                });
-
-                let (nh_type_id, nh_ip_id, nh_iface_id, next_vrf_id) = match &route.next_hop {
-                    RibNextHop::Connected { interface } => {
-                        let iface_id = intern_str_col(interface, &mut pools[3], &mut iface_ids);
+            for &nh in nhs {
+                let (nh_type_id, nh_ip_id, nh_iface_id, next_vrf_id) = match nh {
+                    CompactNextHop::Connected { iface } => {
+                        let iface_str = ifaces.get(usize::from(iface.0)).map_or("", String::as_str);
+                        let iface_id = intern_str_col(iface_str, &mut pools[3], &mut iface_ids);
                         (NH_CONNECTED_ID, NULL_ID, iface_id, NULL_ID)
                     }
-                    RibNextHop::Ip { address } => {
-                        let ip_id = intern_ip_col(*address, &mut pools[4], &mut ip_ids);
+                    CompactNextHop::Forward { iface, neighbor } => {
+                        let iface_str = ifaces.get(usize::from(iface.0)).map_or("", String::as_str);
+                        let iface_id = intern_str_col(iface_str, &mut pools[3], &mut iface_ids);
+                        if neighbor.is_none() {
+                            (NH_INTERFACE_ID, NULL_ID, iface_id, NULL_ID)
+                        } else if let Some(&address) = neighbors.get(usize::from(neighbor.0)) {
+                            let ip_id = intern_ip_col(address, &mut pools[4], &mut ip_ids);
+                            (NH_INTERFACE_AND_IP_ID, ip_id, iface_id, NULL_ID)
+                        } else {
+                            (NH_INTERFACE_ID, NULL_ID, iface_id, NULL_ID)
+                        }
+                    }
+                    CompactNextHop::Ip { neighbor } => {
+                        let Some(&address) = neighbors.get(usize::from(neighbor.0)) else {
+                            continue;
+                        };
+                        let ip_id = intern_ip_col(address, &mut pools[4], &mut ip_ids);
                         (NH_IP_ID, ip_id, NULL_ID, NULL_ID)
                     }
-                    RibNextHop::Interface { interface } => {
-                        let iface_id = intern_str_col(interface, &mut pools[3], &mut iface_ids);
-                        (NH_INTERFACE_ID, NULL_ID, iface_id, NULL_ID)
-                    }
-                    RibNextHop::InterfaceAndIp { interface, address } => {
-                        let ip_id = intern_ip_col(*address, &mut pools[4], &mut ip_ids);
-                        let iface_id = intern_str_col(interface, &mut pools[3], &mut iface_ids);
-                        (NH_INTERFACE_AND_IP_ID, ip_id, iface_id, NULL_ID)
-                    }
-                    RibNextHop::Discard => (NH_DISCARD_ID, NULL_ID, NULL_ID, NULL_ID),
-                    RibNextHop::NextVrf { vrf } => {
-                        let nv_id = intern_str_col(vrf, &mut pools[6], &mut next_vrf_ids);
+                    CompactNextHop::Discard => (NH_DISCARD_ID, NULL_ID, NULL_ID, NULL_ID),
+                    CompactNextHop::NextVrf { vrf } => {
+                        let vrf_str = next_vrfs.get(usize::from(vrf.0)).map_or("", String::as_str);
+                        let nv_id = intern_str_col(vrf_str, &mut pools[6], &mut next_vrf_ids);
                         (NH_NEXT_VRF_ID, NULL_ID, NULL_ID, nv_id)
                     }
-                };
-
-                let proto_slot = &mut protocol_ids[route_protocol_index(route.protocol)];
-                let proto_id = if *proto_slot == u32::MAX {
-                    let id = u32::try_from(pools[7].len()).unwrap_or(u32::MAX);
-                    pools[7].push(AnswerValue::String(
-                        route_protocol_name(route.protocol).to_owned(),
-                    ));
-                    *proto_slot = id;
-                    id
-                } else {
-                    *proto_slot
-                };
-
-                let tag_id = match route.tag {
-                    None => NULL_ID,
-                    Some(t) => *tag_ids.entry(t).or_insert_with(|| {
-                        let id = u32::try_from(pools[8].len()).unwrap_or(u32::MAX);
-                        pools[8].push(AnswerValue::from(t));
-                        id
-                    }),
                 };
 
                 batch.push([
@@ -2160,53 +2242,62 @@ fn build_routes_columnar_chunk(
                     tag_id,
                 ]);
             }
+        };
 
-            batch.sort_unstable_by(|a, b| {
-                for idx in ROUTES_SORT_INDICES {
-                    let ia = a[idx];
-                    let ib = b[idx];
-                    if ia != ib {
-                        let ord = pools[idx][ia as usize].cmp(&pools[idx][ib as usize]);
-                        if ord != Ordering::Equal {
-                            return ord;
-                        }
-                    }
-                }
-                Ordering::Equal
-            });
-
-            let take_count = match limit {
-                Some(cap) => batch.len().min(cap.saturating_sub(row_count)),
-                None => batch.len(),
-            };
-            if take_count > 0 {
-                for row in &batch[..take_count] {
-                    for (col_idx, &val_id) in row.iter().enumerate() {
-                        adaptive[col_idx].push(val_id, est_rows);
-                    }
-                }
-                row_count += take_count;
-                if vrf_rle_values.last().and_then(AnswerValue::as_str) == Some(vrf_name.as_str()) {
-                    if let Some(last_end) = vrf_rle_ends.last_mut() {
-                        *last_end = row_count;
-                    }
-                } else {
-                    vrf_rle_ends.push(row_count);
-                    vrf_rle_values.push(AnswerValue::String(vrf_name.clone()));
-                }
+        if let Some(pid) = target_prefix_id {
+            for entry in packed_rib.lookup_prefix_id(pid) {
+                decode_entry(entry);
             }
-            if limit.is_some_and(|cap| row_count >= cap) {
-                hit_limit = true;
-                break;
+        } else {
+            for entry in packed_rib.iter() {
+                decode_entry(entry);
             }
         }
 
-        if row_count > node_start_row {
-            node_rle_ends.push(row_count);
-            node_rle_values.push(AnswerValue::String(node_name.to_owned()));
+        batch.sort_unstable_by(|a, b| {
+            for idx in ROUTES_SORT_INDICES {
+                let ia = a[idx];
+                let ib = b[idx];
+                if ia != ib {
+                    let ord = pools[idx][ia as usize].cmp(&pools[idx][ib as usize]);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+            }
+            Ordering::Equal
+        });
+
+        let take_count = match limit {
+            Some(cap) => batch.len().min(cap.saturating_sub(row_count)),
+            None => batch.len(),
+        };
+        if take_count > 0 {
+            for row in &batch[..take_count] {
+                for (col_idx, &val_id) in row.iter().enumerate() {
+                    adaptive[col_idx].push(val_id, est_rows);
+                }
+            }
+            row_count += take_count;
+            if node_rle_values.last().and_then(AnswerValue::as_str) == Some(node_name) {
+                if let Some(last_end) = node_rle_ends.last_mut() {
+                    *last_end = row_count;
+                }
+            } else {
+                node_rle_ends.push(row_count);
+                node_rle_values.push(AnswerValue::String(node_name.to_owned()));
+            }
+            if vrf_rle_values.last().and_then(AnswerValue::as_str) == Some(vrf_name) {
+                if let Some(last_end) = vrf_rle_ends.last_mut() {
+                    *last_end = row_count;
+                }
+            } else {
+                vrf_rle_ends.push(row_count);
+                vrf_rle_values.push(AnswerValue::String(vrf_name.to_owned()));
+            }
         }
-        if hit_limit {
-            break 'devices;
+        if limit.is_some_and(|cap| row_count >= cap) {
+            break;
         }
     }
 
@@ -3163,12 +3254,171 @@ mod tests {
 
         // Also check `with_limit` across device boundary.
         let limited = RoutesQuestion::new().with_limit(700).execute(&dp);
-        let mut expected_limited = row_table;
+        let mut expected_limited = row_table.clone();
         expected_limited.truncate_rows(700);
         assert_eq!(limited, expected_limited);
         assert_eq!(
             limited.to_json_value().expect("limited json"),
             expected_limited.to_json_value().expect("exp limited json")
         );
+
+        // Verify `truncate_rows()` and `to_json_value()` on the LazySegmented table.
+        let mut trunc_lazy = seg_table;
+        trunc_lazy.truncate_rows(1_500);
+        let mut expected_trunc = row_table;
+        expected_trunc.truncate_rows(1_500);
+        assert!(!trunc_lazy.is_materialized());
+        assert_eq!(trunc_lazy.len(), 1_500);
+        assert_eq!(trunc_lazy, expected_trunc);
+        assert_eq!(
+            trunc_lazy.to_json_value().expect("trunc lazy json"),
+            expected_trunc.to_json_value().expect("exp trunc json")
+        );
+        assert!(!dp.has_unpacked_ribs());
+    }
+
+    #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+    fn routes_question_lazy_segmented_filters_limit_and_json_parity() {
+        use hier_config_ir::{
+            Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, StaticRoute,
+            StaticRouteNextHop,
+        };
+
+        // 5 devices × (1 connected + 550 static routes) = 2,755 routes (> 2,048 lazy threshold).
+        let mut snapshot = NetworkSnapshot::new();
+        for dev_idx in 0u8..5 {
+            let mut cfg = NeutralConfig::new();
+            let mut iface = NeutralInterface::new("Eth0");
+            iface.ipv4_addresses.push(
+                format!("10.10.{dev_idx}.1/24")
+                    .parse::<Ipv4Prefix>()
+                    .expect("iface prefix"),
+            );
+            cfg.interfaces.insert("Eth0".to_owned(), iface);
+            for r in 0u16..550 {
+                let b2 = u8::try_from(r / 256).expect("octet");
+                let b3 = u8::try_from(r % 256).expect("octet");
+                let pfx: IrIpPrefix = format!("198.51.{b2}.{b3}/32")
+                    .parse()
+                    .expect("static prefix");
+                let next_hop = if r % 10 == 0 {
+                    StaticRouteNextHop::Discard
+                } else {
+                    StaticRouteNextHop::Ip {
+                        address: IpAddr::V4(Ipv4Addr::new(10, 10, dev_idx, 254)),
+                    }
+                };
+                cfg.static_routes.push(StaticRoute {
+                    vrf: DEFAULT_VRF.to_owned(),
+                    prefix: pfx,
+                    next_hop,
+                    admin_distance: Some(if r % 2 == 0 { 1 } else { 5 }),
+                    tag: (r % 5 == 0).then_some(u32::from(r) + 100),
+                    track_id: None,
+                });
+            }
+            snapshot =
+                snapshot.with_device(format!("r{dev_idx}"), NeutralDeviceConfig::from_model(cfg));
+        }
+
+        let dp = Dataplane::from_snapshot(&snapshot);
+        let arena = dp.route_arena();
+
+        let build_expected = |prefix_filter: Option<IrIpPrefix>,
+                              protocols: &[RouteProtocol],
+                              limit: Option<usize>| {
+            let full_cols = RoutesQuestion::new().execute(&dp).columns().to_vec();
+            let mut rows = Vec::new();
+            for (node_name, vrf_ribs) in dp.packed_ribs() {
+                for (vrf_name, packed_rib) in vrf_ribs {
+                    let rib = packed_rib.to_vrf_rib(arena);
+                    for route in rib.routes().values().flat_map(|v| v.iter()) {
+                        if let Some(target) = prefix_filter
+                            && route.prefix != target
+                        {
+                            continue;
+                        }
+                        if !protocols.is_empty() && !protocols.contains(&route.protocol) {
+                            continue;
+                        }
+                        let (nh_type, nh_ip, nh_iface, next_vrf) = unpack_next_hop(&route.next_hop);
+                        rows.push(
+                            AnswerRow::new()
+                                .with_value("node", node_name.clone())
+                                .with_value("vrf", vrf_name.clone())
+                                .with_value("network", format_ip_prefix_fast(route.prefix))
+                                .with_value("protocol", route_protocol_name(route.protocol))
+                                .with_value("admin_distance", route.admin_distance)
+                                .with_value("metric", route.metric)
+                                .with_value("next_hop_type", nh_type)
+                                .with_value("next_hop_ip", nh_ip)
+                                .with_value("next_hop_interface", nh_iface)
+                                .with_value("next_vrf", next_vrf)
+                                .with_value("tag", route.tag),
+                        );
+                    }
+                }
+            }
+            let mut tbl = AnswerTable::new("routes", full_cols).with_rows(rows);
+            if let Some(cap) = limit {
+                tbl.truncate_rows(cap);
+            }
+            tbl
+        };
+
+        // 1. LazySegmented with `limit` above threshold (2,200 > 2,048).
+        let lazy_limited = RoutesQuestion::new().with_limit(2_200).execute(&dp);
+        let exp_limited = build_expected(None, &[], Some(2_200));
+        assert_eq!(lazy_limited.len(), 2_200);
+        assert!(!lazy_limited.is_materialized());
+        assert_eq!(lazy_limited, exp_limited);
+        assert_eq!(
+            lazy_limited.to_json_value().expect("lazy limited json"),
+            exp_limited.to_json_value().expect("exp limited json")
+        );
+        assert!(!lazy_limited.is_materialized());
+
+        // 2. LazySegmented with `protocol` filter (2,750 Static routes > 2,048).
+        let lazy_proto = RoutesQuestion::new()
+            .with_protocols(vec![RouteProtocol::Static])
+            .execute(&dp);
+        let exp_proto = build_expected(None, &[RouteProtocol::Static], None);
+        assert_eq!(lazy_proto.len(), 2_750);
+        assert!(!lazy_proto.is_materialized());
+        assert_eq!(lazy_proto, exp_proto);
+        assert_eq!(
+            lazy_proto.to_json_value().expect("lazy proto json"),
+            exp_proto.to_json_value().expect("exp proto json")
+        );
+        assert!(!lazy_proto.is_materialized());
+
+        // 3. `prefix` filter (5 matching rows across 5 devices) + JSON parity.
+        let target_pfx: IrIpPrefix = "198.51.0.10/32".parse().expect("target prefix");
+        let pfx_table = RoutesQuestion::new().with_prefix(target_pfx).execute(&dp);
+        let exp_pfx = build_expected(Some(target_pfx), &[], None);
+        assert_eq!(pfx_table.len(), 5);
+        assert!(!pfx_table.is_materialized());
+        assert_eq!(pfx_table, exp_pfx);
+        assert_eq!(
+            pfx_table.to_json_value().expect("pfx json"),
+            exp_pfx.to_json_value().expect("exp pfx json")
+        );
+
+        // 4. `protocol` + `prefix` + `limit` combined.
+        let combo = RoutesQuestion::new()
+            .with_prefix(target_pfx)
+            .with_protocols(vec![RouteProtocol::Static])
+            .with_limit(3)
+            .execute(&dp);
+        let exp_combo = build_expected(Some(target_pfx), &[RouteProtocol::Static], Some(3));
+        assert_eq!(combo.len(), 3);
+        assert_eq!(combo, exp_combo);
+        assert_eq!(
+            combo.to_json_value().expect("combo json"),
+            exp_combo.to_json_value().expect("exp combo json")
+        );
+
+        assert!(!dp.has_unpacked_ribs());
     }
 }
