@@ -23,6 +23,7 @@ pub mod routing_sessions;
 pub mod specifiers;
 pub mod stp;
 pub mod unknowns;
+pub mod vrrp_and_compat_questions;
 
 pub use analysis_questions::{
     BidirectionalReachabilityQuestion, CompareFiltersQuestion, DetectLoopsQuestion,
@@ -91,4 +92,8 @@ pub use unknowns::{
     EpistemicVerdict, FleetUnknownsSummaryQuestion, RankedUnknown, ResidualCategory,
     ResidualImpact, UnknownEntry, UnknownsLedger, UnknownsLedgerQuestion,
     classify_residual_lineage,
+};
+pub use vrrp_and_compat_questions::{
+    BgpEdgesQuestion, Layer3EdgesQuestion, OspfEdgesQuestion, TransferBddValidationQuestion,
+    ViModelQuestion, VrrpPropertiesQuestion,
 };
