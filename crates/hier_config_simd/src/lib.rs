@@ -16,13 +16,18 @@ pub mod swisstable;
 pub mod text;
 
 pub use acl_match::{
-    first_matching_ipv4_rule_simd, first_matching_ipv4_rule_simd_at, ipv6_prefix_matches_simd,
-    ipv6_prefix_matches_simd_at,
+    first_matching_ipv4_prefix_rule_simd, first_matching_ipv4_prefix_rule_simd_at,
+    first_matching_ipv4_route_acl_simd, first_matching_ipv4_route_acl_simd_at,
+    first_matching_ipv4_rule_simd, first_matching_ipv4_rule_simd_at, first_matching_ipv6_rule_simd,
+    first_matching_ipv6_rule_simd_at, ipv6_prefix_matches_simd, ipv6_prefix_matches_simd_at,
 };
 pub use bitset_ops::{
-    BITMAP_WORDS, array_intersect_u16_simd, array_intersect_u16_simd_with_level, bitmap_and_simd,
-    bitmap_and_simd_with_level, bitmap_diff_simd, bitmap_diff_simd_with_level, bitmap_or_simd,
-    bitmap_or_simd_with_level, bitmap_union_with_simd, bitmap_union_with_simd_with_level,
+    BITMAP_WORDS, array_diff_u16_simd, array_diff_u16_simd_with_level, array_intersect_u16_simd,
+    array_intersect_u16_simd_with_level, array_union_u16_simd, array_union_u16_simd_with_level,
+    bitmap_and_simd, bitmap_and_simd_with_level, bitmap_diff_simd, bitmap_diff_simd_with_level,
+    bitmap_first_nonzero_simd, bitmap_first_nonzero_simd_with_level, bitmap_or_simd,
+    bitmap_or_simd_with_level, bitmap_popcnt_simd, bitmap_popcnt_simd_with_level,
+    bitmap_union_with_simd, bitmap_union_with_simd_with_level,
 };
 pub use fearless_simd::Level;
 pub use search::{
@@ -32,14 +37,20 @@ pub use search::{
     partition_point_u32_key_simd, partition_point_u32_key_simd_at, partition_point_u32_simd,
     partition_point_u32_simd_at,
 };
-pub use soa::{count_eq_u32_simd, filter_eq_u32_indices_simd, hash_u32_slice_simd};
+pub use soa::{
+    count_eq_u32_simd, filter_eq_u32_indices_simd, for_each_eq_u16_key_simd,
+    for_each_eq_u16_key_with_level, for_each_ne_u16_key_simd, for_each_ne_u16_key_with_level,
+    hash_and_minhash_entries_simd, hash_and_minhash_entries_with_level, hash_u32_slice_simd,
+};
 pub use swisstable::{
     CTRL_EMPTY, SWISSTABLE_GROUP_WIDTH, probe_empty_group16_simd,
     probe_empty_group16_simd_with_level, probe_h2_group16_simd, probe_h2_group16_simd_with_level,
 };
 pub use text::{
-    count_unescaped_quotes_simd, is_already_normalized_simd, quote_parity_is_odd_simd,
-    toggle_double_quote_state_simd,
+    count_lf_lines_ascii_fast_simd, count_lf_lines_ascii_fast_with_level,
+    count_unescaped_quotes_simd, find_line_boundary_candidate_simd,
+    find_line_boundary_candidate_with_level, is_already_normalized_simd, leading_ascii_spaces_simd,
+    leading_ascii_spaces_with_level, quote_parity_is_odd_simd, toggle_double_quote_state_simd,
 };
 
 static SIMD_LEVEL: OnceLock<Level> = OnceLock::new();

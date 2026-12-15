@@ -245,11 +245,48 @@ pub fn test_filter_with_config(
 /// Returns the first matching line's action and index, or an implicit [`AclAction::Deny`]
 /// with `matched_line: None` if no line matches (or if `flow` is not IPv6).
 pub fn test_ipv6_filter(acl: &Ipv6AccessList, flow: Flow) -> FilterResult {
-    for (idx, line) in acl.lines.iter().enumerate() {
+    let (IpAddr::V6(src_ip), IpAddr::V6(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
+        return FilterResult {
+            action: AclAction::Deny,
+            matched_line: None,
+            matched_line_name: None,
+        };
+    };
+
+    let src_bits = src_ip.to_bits();
+    let dst_bits = dst_ip.to_bits();
+    let (pairs, remainder) = acl.lines.as_chunks::<2>();
+    for (pair_idx, pair) in pairs.iter().enumerate() {
+        let base = pair_idx * 2;
+        if pair.iter().all(is_pure_five_tuple_v6_line) {
+            if let Some(hit) = match_ipv6_pair_simd(pair, src_bits, dst_bits, flow) {
+                let idx = base + hit;
+                let line = &acl.lines[idx];
+                return FilterResult {
+                    action: line.action,
+                    matched_line: Some(idx),
+                    matched_line_name: line.name.clone(),
+                };
+            }
+            continue;
+        }
+        for (offset, line) in pair.iter().enumerate() {
+            if ipv6_line_matches(line, flow) {
+                return FilterResult {
+                    action: line.action,
+                    matched_line: Some(base + offset),
+                    matched_line_name: line.name.clone(),
+                };
+            }
+        }
+    }
+
+    let rem_base = pairs.len() * 2;
+    for (offset, line) in remainder.iter().enumerate() {
         if ipv6_line_matches(line, flow) {
             return FilterResult {
                 action: line.action,
-                matched_line: Some(idx),
+                matched_line: Some(rem_base + offset),
                 matched_line_name: line.name.clone(),
             };
         }
@@ -259,6 +296,69 @@ pub fn test_ipv6_filter(acl: &Ipv6AccessList, flow: Flow) -> FilterResult {
         matched_line: None,
         matched_line_name: None,
     }
+}
+
+fn is_pure_five_tuple_v6_line(line: &Ipv6AclLine) -> bool {
+    line.tcp_flags.is_none()
+        && line.icmp_type.is_none()
+        && line.icmp_code.is_none()
+        && line.src_ports.len() <= 1
+        && line.dst_ports.len() <= 1
+        && line.protocol.to_number() != Some(0)
+}
+
+fn match_ipv6_pair_simd(
+    pair: &[Ipv6AclLine; 2],
+    src_bits: u128,
+    dst_bits: u128,
+    flow: Flow,
+) -> Option<usize> {
+    let mut src_nets = [0u128; 2];
+    let mut src_masks = [0u128; 2];
+    let mut dst_nets = [0u128; 2];
+    let mut dst_masks = [0u128; 2];
+    let mut protos = [0u8; 2];
+    let mut src_port_lo = [0u16; 2];
+    let mut src_port_hi = [u16::MAX; 2];
+    let mut dst_port_lo = [0u16; 2];
+    let mut dst_port_hi = [u16::MAX; 2];
+
+    for (i, line) in pair.iter().enumerate() {
+        if let Some(p) = line.src_prefix {
+            src_nets[i] = p.network().to_bits();
+            src_masks[i] = p.mask_bits();
+        }
+        if let Some(p) = line.dst_prefix {
+            dst_nets[i] = p.network().to_bits();
+            dst_masks[i] = p.mask_bits();
+        }
+        protos[i] = line.protocol.to_number().unwrap_or(0);
+        if let Some(r) = line.src_ports.first() {
+            src_port_lo[i] = r.start();
+            src_port_hi[i] = r.end();
+        }
+        if let Some(r) = line.dst_ports.first() {
+            dst_port_lo[i] = r.start();
+            dst_port_hi[i] = r.end();
+        }
+    }
+
+    hier_config_simd::first_matching_ipv6_rule_simd(
+        &src_nets,
+        &src_masks,
+        &dst_nets,
+        &dst_masks,
+        &protos,
+        &src_port_lo,
+        &src_port_hi,
+        &dst_port_lo,
+        &dst_port_hi,
+        src_bits,
+        dst_bits,
+        flow.ip_protocol,
+        flow.src_port,
+        flow.dst_port,
+    )
 }
 
 /// Compiles an IPv4 [`IpAccessList`] into header-space BDDs in a single top-down pass.

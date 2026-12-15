@@ -213,7 +213,7 @@ pub fn evaluate_zone_transition(
     ingress_iface: Option<&str>,
     egress_iface: &str,
     flow: Flow,
-    mut sessions: Option<&mut FirewallSessionTable>,
+    sessions: Option<&mut FirewallSessionTable>,
 ) -> Option<ZonePolicyDecision> {
     if config.security_zones.is_empty() && config.zone_policies.is_empty() {
         return None;
@@ -237,32 +237,35 @@ pub fn evaluate_zone_transition(
         });
     }
 
-    // 2. Evaluate explicit zone policy rules top-down.
-    for rule in &config.zone_policies {
-        if rule.matches_zones(&src_zone.name, &dst_zone.name)
-            && zone_rule_matches_flow_with_groups(rule, flow, &config.application_groups)
+    // 2. Evaluate explicit zone policy rules top-down (8-wide SIMD fast path for
+    //    pure single-prefix/port IPv4 rules).
+    if let Some(matched_rule) = find_first_matching_zone_rule(
+        &config.zone_policies,
+        &src_zone.name,
+        &dst_zone.name,
+        flow,
+        &config.application_groups,
+    ) {
+        if matched_rule.action == AclAction::Permit
+            && matched_rule.stateful
+            && config.firewall_sessions.enabled
+            && let Some(table) = sessions
         {
-            if rule.action == AclAction::Permit
-                && rule.stateful
-                && config.firewall_sessions.enabled
-                && let Some(table) = sessions.as_deref_mut()
-            {
-                table.insert_forward_session(
-                    node,
-                    flow,
-                    &src_zone.name,
-                    &dst_zone.name,
-                    &rule.name,
-                );
-            }
-            return Some(ZonePolicyDecision {
-                src_zone: src_zone.name.clone(),
-                dst_zone: dst_zone.name.clone(),
-                action: rule.action,
-                rule_name: Some(rule.name.clone()),
-                matched_session: false,
-            });
+            table.insert_forward_session(
+                node,
+                flow,
+                &src_zone.name,
+                &dst_zone.name,
+                &matched_rule.name,
+            );
         }
+        return Some(ZonePolicyDecision {
+            src_zone: src_zone.name.clone(),
+            dst_zone: dst_zone.name.clone(),
+            action: matched_rule.action,
+            rule_name: Some(matched_rule.name.clone()),
+            matched_session: false,
+        });
     }
 
     // 3. Default action: intra-zone uses SecurityZone.intra_zone_action; inter-zone denies.
@@ -284,6 +287,135 @@ pub fn evaluate_zone_transition(
 /// Evaluates whether a single [`ZonePolicyRule`]'s header selectors match `flow`.
 pub fn zone_rule_matches_flow(rule: &ZonePolicyRule, flow: Flow) -> bool {
     zone_rule_matches_flow_with_groups(rule, flow, &BTreeMap::new())
+}
+
+fn is_simd_ipv4_zone_rule(rule: &ZonePolicyRule, flow_is_tcp_or_udp: bool) -> bool {
+    rule.applications.is_empty()
+        && rule.src_prefixes.len() <= 1
+        && rule
+            .src_prefixes
+            .first()
+            .is_none_or(|p| matches!(p, IpPrefix::V4(_)))
+        && rule.dst_prefixes.len() <= 1
+        && rule
+            .dst_prefixes
+            .first()
+            .is_none_or(|p| matches!(p, IpPrefix::V4(_)))
+        && rule.ip_protocols.len() <= 1
+        && rule
+            .ip_protocols
+            .first()
+            .is_none_or(|p| p.to_number() != Some(0))
+        && (rule.dst_ports.is_empty() || (rule.dst_ports.len() == 1 && flow_is_tcp_or_udp))
+}
+
+fn match_zone_batch_simd(
+    batch: &[&ZonePolicyRule; 8],
+    src_ip: u32,
+    dst_ip: u32,
+    flow: Flow,
+) -> Option<usize> {
+    let mut src_nets = [0u32; 8];
+    let mut src_masks = [0u32; 8];
+    let mut dst_nets = [0u32; 8];
+    let mut dst_masks = [0u32; 8];
+    let mut protos = [0u8; 8];
+    let src_port_lo = [0u16; 8];
+    let src_port_hi = [u16::MAX; 8];
+    let mut dst_port_lo = [0u16; 8];
+    let mut dst_port_hi = [u16::MAX; 8];
+
+    for (i, rule) in batch.iter().enumerate() {
+        if let Some(IpPrefix::V4(p)) = rule.src_prefixes.first() {
+            src_nets[i] = p.network().to_bits();
+            src_masks[i] = p.mask_bits();
+        }
+        if let Some(IpPrefix::V4(p)) = rule.dst_prefixes.first() {
+            dst_nets[i] = p.network().to_bits();
+            dst_masks[i] = p.mask_bits();
+        }
+        if let Some(proto) = rule.ip_protocols.first() {
+            protos[i] = proto.to_number().unwrap_or(0);
+        }
+        if let Some(r) = rule.dst_ports.first() {
+            dst_port_lo[i] = r.start();
+            dst_port_hi[i] = r.end();
+        }
+    }
+
+    hier_config_simd::first_matching_ipv4_rule_simd(
+        &src_nets,
+        &src_masks,
+        &dst_nets,
+        &dst_masks,
+        &protos,
+        &src_port_lo,
+        &src_port_hi,
+        &dst_port_lo,
+        &dst_port_hi,
+        src_ip,
+        dst_ip,
+        flow.ip_protocol,
+        flow.src_port,
+        flow.dst_port,
+    )
+}
+
+fn find_first_matching_zone_rule<'a>(
+    policies: &'a [std::sync::Arc<ZonePolicyRule>],
+    src_zone: &str,
+    dst_zone: &str,
+    flow: Flow,
+    application_groups: &BTreeMap<String, ApplicationGroup>,
+) -> Option<&'a ZonePolicyRule> {
+    if let (IpAddr::V4(src_v4), IpAddr::V4(dst_v4)) = (flow.src_ip, flow.dst_ip)
+        && policies.len() >= 8
+    {
+        let src_bits = src_v4.to_bits();
+        let dst_bits = dst_v4.to_bits();
+        let is_tcp_udp = matches!(flow.ip_protocol, 6 | 17);
+        let mut batch: [Option<&'a ZonePolicyRule>; 8] = [None; 8];
+        let mut batch_len = 0usize;
+
+        for rule_arc in policies {
+            let rule = rule_arc.as_ref();
+            if !rule.matches_zones(src_zone, dst_zone) {
+                continue;
+            }
+            if is_simd_ipv4_zone_rule(rule, is_tcp_udp) {
+                batch[batch_len] = Some(rule);
+                batch_len += 1;
+                if batch_len == 8 {
+                    let full = batch.map(|r| r.unwrap_or_else(|| unreachable!()));
+                    if let Some(hit) = match_zone_batch_simd(&full, src_bits, dst_bits, flow) {
+                        return Some(full[hit]);
+                    }
+                    batch_len = 0;
+                }
+            } else {
+                for pending in batch.iter().take(batch_len).flatten() {
+                    if zone_rule_matches_flow_with_groups(pending, flow, application_groups) {
+                        return Some(pending);
+                    }
+                }
+                batch_len = 0;
+                if zone_rule_matches_flow_with_groups(rule, flow, application_groups) {
+                    return Some(rule);
+                }
+            }
+        }
+        for pending in batch.iter().take(batch_len).flatten() {
+            if zone_rule_matches_flow_with_groups(pending, flow, application_groups) {
+                return Some(pending);
+            }
+        }
+        return None;
+    }
+
+    policies.iter().map(std::sync::Arc::as_ref).find(|rule| {
+        rule.matches_zones(src_zone, dst_zone)
+            && zone_rule_matches_flow_with_groups(rule, flow, application_groups)
+    })
 }
 
 /// Evaluates whether a single [`ZonePolicyRule`]'s header selectors match `flow`,

@@ -1030,6 +1030,9 @@ impl OspfTable {
     }
 
     fn sort_and_dedup(&mut self) {
+        if self.overflow.is_empty() {
+            return;
+        }
         let (storage, overflow) = (&mut self.storage, &mut self.overflow);
         let mut dedup_slot = |slot: &mut CompactOspfEntry| {
             if !slot.is_overflow() {
@@ -1054,8 +1057,15 @@ impl OspfTable {
         };
         match storage {
             OspfTableStorage::Dense { entries, .. } => {
-                for slot in entries {
-                    dedup_slot(slot);
+                let mut overflow_indices = Vec::new();
+                hier_config_simd::for_each_eq_u16_key_simd(
+                    entries,
+                    MODE_OVERFLOW,
+                    |e| e.meta & MODE_MASK,
+                    |idx| overflow_indices.push(idx),
+                );
+                for idx in overflow_indices {
+                    dedup_slot(&mut entries[idx]);
                 }
             }
             OspfTableStorage::Sparse(map) => {
@@ -1070,11 +1080,14 @@ impl OspfTable {
     fn for_each_occupied(&self, mut f: impl FnMut(u32, CompactOspfEntry)) {
         match &self.storage {
             OspfTableStorage::Dense { entries, .. } => {
-                for (idx, &entry) in entries.iter().enumerate() {
-                    if !entry.is_empty() {
-                        f(u32::try_from(idx).unwrap_or(u32::MAX), entry);
-                    }
-                }
+                hier_config_simd::for_each_ne_u16_key_simd(
+                    entries,
+                    MODE_EMPTY,
+                    |e| e.meta & MODE_MASK,
+                    |idx| {
+                        f(u32::try_from(idx).unwrap_or(u32::MAX), entries[idx]);
+                    },
+                );
             }
             OspfTableStorage::Sparse(map) => {
                 for (&prefix_id, &entry) in map {

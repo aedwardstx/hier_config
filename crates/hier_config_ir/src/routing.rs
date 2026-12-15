@@ -869,6 +869,70 @@ fn translate_as_path_regex(pattern: &str) -> String {
 #[must_use]
 pub fn prefix_list_matches(prefix_list: &PrefixList, prefix: IpPrefix) -> bool {
     let candidate_len = prefix.prefix_len();
+    if let IpPrefix::V4(cand_v4) = prefix
+        && prefix_list.entries.len() >= 8
+    {
+        let cand_net = cand_v4.canonical().addr().to_bits();
+        let (chunks, remainder) = prefix_list.entries.as_chunks::<8>();
+        for chunk in chunks {
+            if chunk.iter().all(|e| matches!(e.prefix, IpPrefix::V4(_))) {
+                let mut nets = [0u32; 8];
+                let mut masks = [0u32; 8];
+                let mut min_lens = [0u8; 8];
+                let mut max_lens = [0u8; 8];
+                for (i, entry) in chunk.iter().enumerate() {
+                    if let IpPrefix::V4(b) = entry.prefix {
+                        let base_len = b.prefix_len();
+                        nets[i] = b.canonical().addr().to_bits();
+                        masks[i] = b.mask_bits();
+                        let (lo, hi) = match (entry.min_prefix_len, entry.max_prefix_len) {
+                            (None, None) => (base_len, base_len),
+                            (Some(ge), None) => (ge.max(base_len), 32),
+                            (None, Some(le)) => (base_len, le),
+                            (Some(ge), Some(le)) => (ge.max(base_len), le),
+                        };
+                        min_lens[i] = lo;
+                        max_lens[i] = hi;
+                    }
+                }
+                if let Some(hit) = hier_config_simd::first_matching_ipv4_prefix_rule_simd(
+                    &nets,
+                    &masks,
+                    &min_lens,
+                    &max_lens,
+                    cand_net,
+                    candidate_len,
+                ) {
+                    return chunk[hit].action == AclAction::Permit;
+                }
+                continue;
+            }
+            for entry in chunk {
+                if prefix_matches_entry(
+                    prefix,
+                    candidate_len,
+                    entry.prefix,
+                    entry.min_prefix_len,
+                    entry.max_prefix_len,
+                ) {
+                    return entry.action == AclAction::Permit;
+                }
+            }
+        }
+        for entry in remainder {
+            if prefix_matches_entry(
+                prefix,
+                candidate_len,
+                entry.prefix,
+                entry.min_prefix_len,
+                entry.max_prefix_len,
+            ) {
+                return entry.action == AclAction::Permit;
+            }
+        }
+        return false;
+    }
+
     for entry in &prefix_list.entries {
         if prefix_matches_entry(
             prefix,
@@ -966,6 +1030,44 @@ pub fn acl_matches_route_prefix(acl: &IpAccessList, prefix: IpPrefix) -> bool {
     };
     let net = v4.canonical().addr();
     let mask = v4.mask();
+    if acl.lines.len() >= 8 {
+        let route_net = net.to_bits();
+        let route_mask = mask.to_bits();
+        let (chunks, remainder) = acl.lines.as_chunks::<8>();
+        for chunk in chunks {
+            let mut src_nets = [0u32; 8];
+            let mut src_masks = [0u32; 8];
+            let mut dst_nets = [0u32; 8];
+            let mut dst_masks = [0u32; 8];
+            for (i, line) in chunk.iter().enumerate() {
+                if let Some(sp) = line.src_prefix {
+                    src_nets[i] = sp.canonical().addr().to_bits();
+                    src_masks[i] = sp.mask_bits();
+                }
+                if let Some(dp) = line.dst_prefix {
+                    dst_nets[i] = dp.canonical().addr().to_bits();
+                    dst_masks[i] = dp.mask_bits();
+                }
+            }
+            if let Some(hit) = hier_config_simd::first_matching_ipv4_route_acl_simd(
+                &src_nets, &src_masks, &dst_nets, &dst_masks, route_net, route_mask,
+            ) {
+                return chunk[hit].action == AclAction::Permit;
+            }
+        }
+        for line in remainder {
+            let src_ok = line
+                .src_prefix
+                .is_none_or(|sp| sp.canonical().contains(net));
+            let dst_ok = line
+                .dst_prefix
+                .is_none_or(|dp| dp.canonical().contains(mask));
+            if src_ok && dst_ok {
+                return line.action == AclAction::Permit;
+            }
+        }
+        return false;
+    }
     for line in &acl.lines {
         let src_ok = line
             .src_prefix

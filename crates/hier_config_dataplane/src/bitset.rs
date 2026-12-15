@@ -140,7 +140,7 @@ impl Chunk {
         match self {
             Self::Array(arr) => arr.len(),
             Self::Runs(runs) => runs.iter().map(|&(lo, hi)| usize::from(hi - lo) + 1).sum(),
-            Self::Bitmap(bits) => bits.iter().map(|w| w.count_ones() as usize).sum(),
+            Self::Bitmap(bits) => hier_config_simd::bitmap_popcnt_simd(bits),
         }
     }
 
@@ -148,16 +148,11 @@ impl Chunk {
         match self {
             Self::Array(arr) => arr.first().copied(),
             Self::Runs(runs) => runs.first().map(|&(lo, _)| lo),
-            Self::Bitmap(bits) => {
-                for (wi, &w) in bits.iter().enumerate() {
-                    if w != 0 {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let bit = (wi * 64 + w.trailing_zeros() as usize) as u16;
-                        return Some(bit);
-                    }
-                }
-                None
-            }
+            Self::Bitmap(bits) => hier_config_simd::bitmap_first_nonzero_simd(bits).map(|wi| {
+                #[allow(clippy::cast_possible_truncation)]
+                let bit = (wi * 64 + bits[wi].trailing_zeros() as usize) as u16;
+                bit
+            }),
         }
     }
 
@@ -598,7 +593,7 @@ fn bitmap_to_runs(bits: &[u64; BITMAP_WORDS]) -> Vec<(u16, u16)> {
 }
 
 fn finalize_bitmap(bits: Box<[u64; BITMAP_WORDS]>) -> Option<Chunk> {
-    let ones: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+    let ones = hier_config_simd::bitmap_popcnt_simd(&bits);
     if ones == 0 {
         return None;
     }
@@ -700,11 +695,12 @@ fn chunk_and(lhs: &Chunk, rhs: &Chunk) -> Option<Chunk> {
             finalize_bitmap(bits)
         }
         (Chunk::Runs(runs), Chunk::Bitmap(bitmap)) | (Chunk::Bitmap(bitmap), Chunk::Runs(runs)) => {
-            let mut bits = runs_to_bitmap(runs);
-            for wi in 0..BITMAP_WORDS {
-                bits[wi] &= bitmap[wi];
+            let runs_bits = runs_to_bitmap(runs);
+            let mut out = zero_bitmap();
+            if !hier_config_simd::bitmap_and_simd(&runs_bits, bitmap, &mut out) {
+                return None;
             }
-            finalize_bitmap(bits)
+            finalize_bitmap(out)
         }
     }
 }
@@ -713,27 +709,7 @@ fn chunk_or(lhs: &Chunk, rhs: &Chunk) -> Chunk {
     match (lhs, rhs) {
         (Chunk::Array(arr_a), Chunk::Array(arr_b)) => {
             let mut out = Vec::with_capacity(arr_a.len() + arr_b.len());
-            let mut idx_a = 0usize;
-            let mut idx_b = 0usize;
-            while idx_a < arr_a.len() && idx_b < arr_b.len() {
-                match arr_a[idx_a].cmp(&arr_b[idx_b]) {
-                    Ordering::Less => {
-                        out.push(arr_a[idx_a]);
-                        idx_a += 1;
-                    }
-                    Ordering::Greater => {
-                        out.push(arr_b[idx_b]);
-                        idx_b += 1;
-                    }
-                    Ordering::Equal => {
-                        out.push(arr_a[idx_a]);
-                        idx_a += 1;
-                        idx_b += 1;
-                    }
-                }
-            }
-            out.extend_from_slice(&arr_a[idx_a..]);
-            out.extend_from_slice(&arr_b[idx_b..]);
+            hier_config_simd::array_union_u16_simd(arr_a, arr_b, &mut out);
             if out.len() > ARRAY_MAX_LEN {
                 Chunk::Bitmap(array_to_bitmap(&out))
             } else {
@@ -884,6 +860,11 @@ fn diff_runs_by_array(runs: &[(u16, u16)], arr: &[u16]) -> Option<Chunk> {
 
 fn chunk_diff(lhs: &Chunk, rhs: &Chunk) -> Option<Chunk> {
     match (lhs, rhs) {
+        (Chunk::Array(arr_a), Chunk::Array(arr_b)) => {
+            let mut out = Vec::with_capacity(arr_a.len());
+            hier_config_simd::array_diff_u16_simd(arr_a, arr_b, &mut out);
+            (!out.is_empty()).then_some(Chunk::Array(out))
+        }
         (Chunk::Array(arr), other) => {
             let out: Vec<u16> = arr
                 .iter()
@@ -916,11 +897,12 @@ fn chunk_diff(lhs: &Chunk, rhs: &Chunk) -> Option<Chunk> {
             finalize_bitmap(bits)
         }
         (Chunk::Runs(runs), Chunk::Bitmap(bitmap)) => {
-            let mut bits = runs_to_bitmap(runs);
-            for wi in 0..BITMAP_WORDS {
-                bits[wi] &= !bitmap[wi];
+            let runs_bits = runs_to_bitmap(runs);
+            let mut out = zero_bitmap();
+            if !hier_config_simd::bitmap_diff_simd(&runs_bits, bitmap, &mut out) {
+                return None;
             }
-            finalize_bitmap(bits)
+            finalize_bitmap(out)
         }
     }
 }

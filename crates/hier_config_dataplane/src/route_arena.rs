@@ -905,33 +905,6 @@ impl RouteArena {
 // PackedVrfRib, PackedBgpTable, and SharedRibCache
 // ---------------------------------------------------------------------------
 
-/// Deterministic 128-bit FNV-1a-based structural hash (two independent 64-bit lanes).
-#[derive(Debug, Clone, Copy)]
-struct Hasher128 {
-    lo: u64,
-    hi: u64,
-}
-
-impl Hasher128 {
-    const fn new() -> Self {
-        Self {
-            lo: 0xcbf2_9ce4_8422_2325,
-            hi: 0x8422_2325_cbf2_9ce4,
-        }
-    }
-
-    const fn write_u64(&mut self, v: u64) {
-        self.lo ^= v;
-        self.lo = self.lo.wrapping_mul(0x0000_0100_0000_01b3);
-        self.hi ^= v.rotate_left(31) ^ 0x9e37_79b9_7f4a_7c15;
-        self.hi = self.hi.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-
-    const fn finish(self) -> u128 {
-        ((self.hi as u128) << 64) | (self.lo as u128)
-    }
-}
-
 /// Maximum number of non-Connected Static prefixes per VRF classified as device-local
 /// so sibling routers with device-unique LAN static routes can still share their remote RIB.
 pub(crate) const MAX_LOCAL_STATIC_ENTRIES: usize = 64;
@@ -955,60 +928,44 @@ const SAMPLE_SALTS: [u64; SAMPLE_SLOTS] = [
     0x517c_c1b7_2722_0a95,
 ];
 
-#[inline]
-const fn mix_prefix_u32(prefix_id: u32, salt: u64) -> u64 {
-    let mut x = (prefix_id as u64).wrapping_add(salt);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
 fn hash_and_sample_rib_entries(
     entries: &[PackedRibEntry],
 ) -> (u128, [Option<PackedRibEntry>; SAMPLE_SLOTS]) {
-    let mut h = Hasher128::new();
-    h.write_u64(entries.len() as u64);
-    let mut min_hashes = [u64::MAX; SAMPLE_SLOTS];
-    let mut samples: [Option<PackedRibEntry>; SAMPLE_SLOTS] = [None; SAMPLE_SLOTS];
     let collect_samples = entries.len() >= MIN_MASKED_SHARE_LEN;
-    for &e in entries {
-        h.write_u64((u64::from(e.prefix.0) << 32) | u64::from(e.nh_group.0));
-        h.write_u64((u64::from(e.proto_ad) << 16) | u64::from(e.metric_slot));
-        if collect_samples {
-            for slot in 0..SAMPLE_SLOTS {
-                let score = mix_prefix_u32(e.prefix.0, SAMPLE_SALTS[slot]);
-                if score < min_hashes[slot] {
-                    min_hashes[slot] = score;
-                    samples[slot] = Some(e);
-                }
-            }
-        }
-    }
-    (h.finish(), samples)
+    let (hash, sample_indices) = hier_config_simd::hash_and_minhash_entries_simd(
+        entries,
+        collect_samples,
+        SAMPLE_SALTS,
+        |e| {
+            (
+                e.prefix.0,
+                (u64::from(e.prefix.0) << 32) | u64::from(e.nh_group.0),
+                (u64::from(e.proto_ad) << 16) | u64::from(e.metric_slot),
+            )
+        },
+    );
+    let samples = sample_indices.map(|idx| idx.map(|i| entries[i]));
+    (hash, samples)
 }
 
 fn hash_and_sample_bgp_entries(
     entries: &[PackedBgpEntry],
 ) -> (u128, [Option<PackedBgpEntry>; SAMPLE_SLOTS]) {
-    let mut h = Hasher128::new();
-    h.write_u64(entries.len() as u64);
-    let mut min_hashes = [u64::MAX; SAMPLE_SLOTS];
-    let mut samples: [Option<PackedBgpEntry>; SAMPLE_SLOTS] = [None; SAMPLE_SLOTS];
     let collect_samples = entries.len() >= MIN_MASKED_SHARE_LEN;
-    for &e in entries {
-        h.write_u64((u64::from(e.prefix.0) << 32) | u64::from(e.attr.0));
-        h.write_u64(u64::from(e.peer_nh));
-        if collect_samples {
-            for slot in 0..SAMPLE_SLOTS {
-                let score = mix_prefix_u32(e.prefix.0, SAMPLE_SALTS[slot]);
-                if score < min_hashes[slot] {
-                    min_hashes[slot] = score;
-                    samples[slot] = Some(e);
-                }
-            }
-        }
-    }
-    (h.finish(), samples)
+    let (hash, sample_indices) = hier_config_simd::hash_and_minhash_entries_simd(
+        entries,
+        collect_samples,
+        SAMPLE_SALTS,
+        |e| {
+            (
+                e.prefix.0,
+                (u64::from(e.prefix.0) << 32) | u64::from(e.attr.0),
+                u64::from(e.peer_nh),
+            )
+        },
+    );
+    let samples = sample_indices.map(|idx| idx.map(|i| entries[i]));
+    (hash, samples)
 }
 
 #[inline]

@@ -178,6 +178,175 @@ pub fn quote_parity_is_odd_with_level(level: Level, bytes: &[u8]) -> bool {
     toggle_double_quote_state_with_level(level, bytes, false)
 }
 
+#[inline]
+fn find_line_boundary_candidate_kernel<S: Simd>(simd: S, bytes: &[u8]) -> Option<usize> {
+    let max_ctrl_32 = u8x32::splat(simd, 0x1E);
+    let non_ascii_32 = u8x32::splat(simd, 0x80);
+    let (chunks32, rem32) = bytes.as_chunks::<32>();
+    let mut base = 0usize;
+    for &chunk in chunks32 {
+        let v = u8x32::simd_from(simd, chunk);
+        let cand = v.simd_le(max_ctrl_32) | v.simd_ge(non_ascii_32);
+        let mask = cand.to_bitmask();
+        if mask != 0 {
+            return Some(base + mask.trailing_zeros() as usize);
+        }
+        base += 32;
+    }
+
+    let max_ctrl_16 = u8x16::splat(simd, 0x1E);
+    let non_ascii_16 = u8x16::splat(simd, 0x80);
+    let (chunks16, rem16) = rem32.as_chunks::<16>();
+    for &chunk in chunks16 {
+        let v = u8x16::simd_from(simd, chunk);
+        let cand = v.simd_le(max_ctrl_16) | v.simd_ge(non_ascii_16);
+        let mask = cand.to_bitmask();
+        if mask != 0 {
+            return Some(base + mask.trailing_zeros() as usize);
+        }
+        base += 16;
+    }
+
+    for (offset, &b) in rem16.iter().enumerate() {
+        if b <= 0x1E || b >= 0x80 {
+            return Some(base + offset);
+        }
+    }
+    None
+}
+
+/// Returns the byte offset of the first byte in `bytes` that could begin a Python
+/// `str.splitlines()` boundary (`b <= 0x1E || b >= 0x80`) using the specified SIMD [`Level`].
+///
+/// Pure printable ASCII slices (`0x1F..0x80`) are skipped 32 bytes per iteration without
+/// UTF-8 decoding.
+#[inline]
+pub fn find_line_boundary_candidate_with_level(level: Level, bytes: &[u8]) -> Option<usize> {
+    dispatch!(level, simd => find_line_boundary_candidate_kernel(simd, bytes))
+}
+
+/// Returns the byte offset of the first byte in `bytes` that could begin a Python
+/// `str.splitlines()` boundary (`b <= 0x1E || b >= 0x80`) using runtime-dispatched SIMD.
+#[inline]
+pub fn find_line_boundary_candidate_simd(bytes: &[u8]) -> Option<usize> {
+    find_line_boundary_candidate_with_level(simd_level(), bytes)
+}
+
+#[inline]
+fn count_lf_lines_ascii_fast_kernel<S: Simd>(simd: S, bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let max_ctrl_32 = u8x32::splat(simd, 0x1E);
+    let non_ascii_32 = u8x32::splat(simd, 0x80);
+    let lf_32 = u8x32::splat(simd, b'\n');
+    let tab_32 = u8x32::splat(simd, b'\t');
+
+    let mut lf_count = 0usize;
+    let (chunks32, rem32) = bytes.as_chunks::<32>();
+    for &chunk in chunks32 {
+        let v = u8x32::simd_from(simd, chunk);
+        let is_lf = v.simd_eq(lf_32);
+        let exotic =
+            (v.simd_le(max_ctrl_32) & !is_lf & !v.simd_eq(tab_32)) | v.simd_ge(non_ascii_32);
+        if exotic.any_true() {
+            return None;
+        }
+        lf_count += is_lf.to_bitmask().count_ones() as usize;
+    }
+
+    let max_ctrl_16 = u8x16::splat(simd, 0x1E);
+    let non_ascii_16 = u8x16::splat(simd, 0x80);
+    let lf_16 = u8x16::splat(simd, b'\n');
+    let tab_16 = u8x16::splat(simd, b'\t');
+    let (chunks16, rem16) = rem32.as_chunks::<16>();
+    for &chunk in chunks16 {
+        let v = u8x16::simd_from(simd, chunk);
+        let is_lf = v.simd_eq(lf_16);
+        let exotic =
+            (v.simd_le(max_ctrl_16) & !is_lf & !v.simd_eq(tab_16)) | v.simd_ge(non_ascii_16);
+        if exotic.any_true() {
+            return None;
+        }
+        lf_count += is_lf.to_bitmask().count_ones() as usize;
+    }
+
+    for &b in rem16 {
+        if b == b'\n' {
+            lf_count += 1;
+        } else if (b <= 0x1E && b != b'\t') || b >= 0x80 {
+            return None;
+        }
+    }
+
+    let trailing_non_lf = usize::from(bytes[bytes.len() - 1] != b'\n');
+    Some(lf_count + trailing_non_lf)
+}
+
+/// Counts lines in `bytes` matching Python's `str.splitlines()` when `bytes` is pure
+/// ASCII with `\n`-only line endings (allowing `\t`), returning `None` if any `\r`,
+/// exotic control byte, or non-ASCII UTF-8 byte is encountered.
+#[inline]
+pub fn count_lf_lines_ascii_fast_with_level(level: Level, bytes: &[u8]) -> Option<usize> {
+    dispatch!(level, simd => count_lf_lines_ascii_fast_kernel(simd, bytes))
+}
+
+/// Counts lines in `bytes` using runtime-dispatched 32-byte SIMD fast path, returning
+/// `None` if a scalar `splitlines()` fallback is needed.
+#[inline]
+pub fn count_lf_lines_ascii_fast_simd(bytes: &[u8]) -> Option<usize> {
+    count_lf_lines_ascii_fast_with_level(simd_level(), bytes)
+}
+
+#[inline]
+fn leading_ascii_spaces_kernel<S: Simd>(simd: S, bytes: &[u8]) -> Option<usize> {
+    let space_16 = u8x16::splat(simd, b' ');
+    let (chunks16, rem16) = bytes.as_chunks::<16>();
+    let mut base = 0usize;
+    for &chunk in chunks16 {
+        let v = u8x16::simd_from(simd, chunk);
+        let non_space = v.simd_ne(space_16).to_bitmask();
+        if non_space != 0 {
+            let idx = base + non_space.trailing_zeros() as usize;
+            let b = bytes[idx];
+            return if (0x21..0x80).contains(&b) {
+                Some(idx)
+            } else {
+                None
+            };
+        }
+        base += 16;
+    }
+
+    for (offset, &b) in rem16.iter().enumerate() {
+        if b != b' ' {
+            return if (0x21..0x80).contains(&b) {
+                Some(base + offset)
+            } else {
+                None
+            };
+        }
+    }
+    Some(bytes.len())
+}
+
+/// Counts leading ASCII space (`b' '`) bytes using the specified SIMD [`Level`].
+///
+/// Returns `None` if the first non-space byte is a control character (`<= 0x20`, e.g. `\t`)
+/// or non-ASCII UTF-8 byte (`>= 0x80`), signaling the caller to fall back to Unicode-aware
+/// `trim_start()`.
+#[inline]
+pub fn leading_ascii_spaces_with_level(level: Level, bytes: &[u8]) -> Option<usize> {
+    dispatch!(level, simd => leading_ascii_spaces_kernel(simd, bytes))
+}
+
+/// Counts leading ASCII space (`b' '`) bytes using runtime-dispatched SIMD, returning
+/// `None` when Unicode/tab fallback is required.
+#[inline]
+pub fn leading_ascii_spaces_simd(bytes: &[u8]) -> Option<usize> {
+    leading_ascii_spaces_with_level(simd_level(), bytes)
+}
+
 /// Returns `true` iff `bytes` contains an odd number of unescaped double quotes
 /// (i.e. leaves the scanner inside a double-quoted string) using runtime-dispatched SIMD.
 #[inline]

@@ -275,7 +275,8 @@ fn is_already_normalized(rest: &str) -> bool {
 /// bytes (not characters) keeps the result usable as a slice index and matches the
 /// number of spaces `normalize_whitespace` re-emits.
 pub(crate) fn leading_whitespace_len(line: &str) -> usize {
-    line.len() - line.trim_start().len()
+    hier_config_simd::text::leading_ascii_spaces_simd(line.as_bytes())
+        .unwrap_or_else(|| line.len() - line.trim_start().len())
 }
 
 /// Returns `true` for the characters Python's `str.splitlines()` treats as line
@@ -306,18 +307,49 @@ impl<'a> Iterator for SplitLines<'a> {
 
     fn next(&mut self) -> Option<&'a str> {
         let rest = self.rest?;
-        let Some((index, character)) = rest.char_indices().find(|(_, c)| is_line_boundary(*c))
-        else {
-            self.rest = None;
-            return (!rest.is_empty()).then_some(rest);
-        };
-        let line = &rest[..index];
-        let mut next_start = index + character.len_utf8();
-        if character == '\r' && rest[next_start..].starts_with('\n') {
-            next_start += 1;
+        let bytes = rest.as_bytes();
+        let mut scan = 0usize;
+        while let Some(rel) =
+            hier_config_simd::text::find_line_boundary_candidate_simd(&bytes[scan..])
+        {
+            let index = scan + rel;
+            let b = bytes[index];
+            if b == b'\n' {
+                let line = &rest[..index];
+                self.rest = Some(&rest[index + 1..]);
+                return Some(line);
+            }
+            if b == b'\r' {
+                let line = &rest[..index];
+                let mut next_start = index + 1;
+                if bytes.get(next_start) == Some(&b'\n') {
+                    next_start += 1;
+                }
+                self.rest = Some(&rest[next_start..]);
+                return Some(line);
+            }
+            if b < 0x80 {
+                if matches!(b, 0x0B | 0x0C | 0x1C | 0x1D | 0x1E) {
+                    let line = &rest[..index];
+                    self.rest = Some(&rest[index + 1..]);
+                    return Some(line);
+                }
+                scan = index + 1;
+                continue;
+            }
+            let Some(character) = rest[index..].chars().next() else {
+                break;
+            };
+            let char_len = character.len_utf8();
+            if is_line_boundary(character) {
+                let line = &rest[..index];
+                self.rest = Some(&rest[index + char_len..]);
+                return Some(line);
+            }
+            scan = index + char_len;
         }
-        self.rest = Some(&rest[next_start..]);
-        Some(line)
+        self.rest = None;
+        (!rest.is_empty()).then_some(rest)
     }
 }
 
@@ -525,7 +557,10 @@ pub fn parse_into_tree(tree: &mut Tree, config_raw: &str) -> Result<(), TreeErro
 
     // Most lines become a node, so sizing the arena up front avoids repeatedly
     // reallocating and copying the node table while parsing a large configuration.
-    tree.arena.reserve(splitlines(&config_text).count());
+    let estimated_lines =
+        hier_config_simd::text::count_lf_lines_ascii_fast_simd(config_text.as_bytes())
+            .unwrap_or_else(|| splitlines(&config_text).count());
+    tree.arena.reserve(estimated_lines);
 
     for raw_line in splitlines(&config_text) {
         if state.banner.in_banner {
