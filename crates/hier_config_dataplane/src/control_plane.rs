@@ -2300,7 +2300,9 @@ fn collect_effective_neighbors_with_dynamic(
                 if !local_ips.contains(&peer_nbr.peer_ip) {
                     continue;
                 }
-                let peer_ips = collect_device_vrf_ips(&peer_dev.model, &peer_bgp.vrf);
+                let effective_peer_nbr = peer_bgp.effective_neighbor(peer_nbr);
+                let peer_ips =
+                    collect_peer_source_ips(&peer_dev.model, &peer_bgp.vrf, &effective_peer_nbr);
                 for peer_ip in peer_ips {
                     if out.contains_key(&peer_ip) {
                         continue;
@@ -2324,6 +2326,31 @@ fn collect_effective_neighbors_with_dynamic(
     }
 
     out.into_values().collect()
+}
+
+fn collect_peer_source_ips(
+    config: &NeutralConfig,
+    vrf: &str,
+    peer_nbr: &BgpNeighbor,
+) -> BTreeSet<IpAddr> {
+    if let Some(ip) = peer_nbr.local_address {
+        return BTreeSet::from([ip]);
+    }
+    if let Some(src_iface) = &peer_nbr.update_source {
+        let mut ips = BTreeSet::new();
+        if let Some(iface) = config.interfaces.get(src_iface)
+            && iface.enabled
+        {
+            for p in &iface.ipv4_addresses {
+                ips.insert(IpAddr::V4(p.addr()));
+            }
+            for p in &iface.ipv6_addresses {
+                ips.insert(IpAddr::V6(p.addr()));
+            }
+        }
+        return ips;
+    }
+    collect_device_vrf_ips(config, vrf)
 }
 
 fn collect_device_vrf_ips(config: &NeutralConfig, vrf: &str) -> BTreeSet<IpAddr> {

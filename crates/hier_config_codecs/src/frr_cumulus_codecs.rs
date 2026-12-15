@@ -345,15 +345,24 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
         }
         "l2vpn" if rest.len() >= 2 && rest[1] == "evpn" => {
             let proc = ensure_bgp_vrf(model, vrf, 0);
-            if rest.len() >= 5
-                && rest[2] == "neighbor"
-                && rest[4] == "activate"
-                && let Ok(peer_ip) = rest[3].parse::<IpAddr>()
-            {
+            parse_nclu_bgp_evpn(&rest[2..], proc);
+        }
+        _ => {}
+    }
+}
+
+fn parse_nclu_bgp_evpn(rest: &[&str], proc: &mut BgpProcess) {
+    match rest {
+        ["neighbor", peer_s, "activate", ..] => {
+            if let Ok(peer_ip) = peer_s.parse::<IpAddr>() {
                 proc.neighbors
                     .entry(peer_ip)
                     .or_insert_with(|| BgpNeighbor::new(peer_ip));
             }
+        }
+        ["advertise", "ipv4", "unicast", ..] => {
+            proc.redistribute_connected = true;
+            proc.redistribute_static = true;
         }
         _ => {}
     }
@@ -679,7 +688,7 @@ mod tests {
         assert_eq!(l2.vrf.as_deref(), Some("vrf1"));
         assert_eq!(l2.vtep_ip, Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 3))));
 
-        let l3 = model.vxlan_vnis.get(&1004001).expect("L3 VNI 1004001");
+        let l3 = model.vxlan_vnis.get(&1_004_001).expect("L3 VNI 1004001");
         assert!(l3.is_l3);
         assert_eq!(l3.vrf.as_deref(), Some("vrf1"));
         assert_eq!(l3.vlan, Some(4001));

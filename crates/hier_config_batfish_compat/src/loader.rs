@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 use std::thread;
 
-use hier_config_codecs::lower_tree_model_only;
+use hier_config_codecs::{lower_tree_model_only, parse_frr_cumulus_sonic_config};
 use hier_config_core::{Driver, Platform, parse_tree, reject_structured_format};
 use hier_config_ir::{
     AclAction, AclLine, BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
@@ -831,7 +831,16 @@ fn is_nxos_line(trimmed: &str) -> bool {
         || trimmed == "feature isis"
         || trimmed == "feature vpc"
         || trimmed == "feature nv overlay"
+        || trimmed == "feature fabric forwarding"
         || trimmed == "nv overlay evpn"
+        || trimmed.starts_with("boot nxos ")
+        || trimmed.starts_with("fabric forwarding ")
+}
+
+fn is_cumulus_nclu_config(config_text: &str) -> bool {
+    config_text
+        .lines()
+        .any(|line| line.trim_start().starts_with("net add "))
 }
 
 fn is_arista_line(trimmed: &str) -> bool {
@@ -1005,6 +1014,30 @@ fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, Sn
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
+    let fallback_name = task
+        .entry_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(file_name)
+        .to_string();
+
+    if is_cumulus_nclu_config(&raw_text) {
+        let model = parse_frr_cumulus_sonic_config(&raw_text);
+        let device = NeutralDeviceConfig::from_model(model);
+        let device_name = device
+            .model
+            .hostname
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map_or(fallback_name, str::to_ascii_lowercase);
+        return Ok(LoadedConfigItem {
+            device_name,
+            platform: Platform::Generic,
+            device,
+            actual_len,
+        });
+    }
+
     let platform = detect_platform(&raw_text, Some(file_name));
     let cleaned_text = preprocess_batfish_config(platform, &raw_text);
     reject_structured_format(&cleaned_text).map_err(|err| SnapshotLoadError::ConfigParse {
@@ -1037,12 +1070,6 @@ fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, Sn
         message: err.to_string(),
     })?;
     let device = NeutralDeviceConfig::from_model(model);
-    let fallback_name = task
-        .entry_path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or(file_name)
-        .to_string();
     let device_name = device
         .model
         .hostname
