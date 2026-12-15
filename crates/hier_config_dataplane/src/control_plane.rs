@@ -3543,7 +3543,11 @@ fn collect_local_bgp_originations(
         }
     }
 
-    if !bgp.redistribute_connected && !bgp.redistribute_static && !bgp.redistribute_ospf {
+    if !bgp.redistribute_connected
+        && !bgp.redistribute_static
+        && !bgp.redistribute_ospf
+        && !bgp.redistribute_rip
+    {
         return;
     }
 
@@ -3564,11 +3568,11 @@ fn collect_local_bgp_originations(
                 bgp.redistribute_ospf,
                 bgp.redistribute_ospf_policy.as_deref(),
             ),
+            RouteProtocol::Rip => (bgp.redistribute_rip, bgp.redistribute_rip_policy.as_deref()),
             RouteProtocol::IsisL1
             | RouteProtocol::IsisL2
             | RouteProtocol::EigrpInternal
             | RouteProtocol::EigrpExternal
-            | RouteProtocol::Rip
             | RouteProtocol::Ebgp
             | RouteProtocol::Ibgp
             | RouteProtocol::EvpnType5 => (false, None),
