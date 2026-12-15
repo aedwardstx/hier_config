@@ -2121,6 +2121,21 @@ impl PyNetworkSnapshot {
         self.invalidate_cache()
     }
 
+    /// Lowers a GCP cloud JSON snapshot (VPC Networks, Subnetworks, Firewalls, Routes,
+    /// VPC Peerings, Cloud Routers/BGP/Cloud NAT, VPN Tunnels, Forwarding Rules, Instances)
+    /// into this snapshot.
+    #[pyo3(signature = (json_str))]
+    fn load_gcp_json(
+        &self,
+        #[gen_stub(override_type(type_repr="str", imports=()))] json_str: &str,
+    ) -> PyResult<()> {
+        let mut guard = self.inner.write_py()?;
+        hier_config_cloud::load_gcp_json_into_snapshot(Arc::make_mut(&mut *guard), json_str)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        drop(guard);
+        self.invalidate_cache()
+    }
+
     /// Applies a canonical vendor-neutral `OperationalFactBundle` JSON document
     /// (LLDP L1 links, live interface oper-status overrides, and ARP/MAC endpoint
     /// bindings) to this snapshot and returns summary counters.

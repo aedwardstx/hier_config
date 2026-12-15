@@ -61,7 +61,7 @@ This document provides an objective technical comparison between **`hier_config`
 | Area | `hier_config` v4 | Batfish |
 |---|---|---|
 | **Built-In Network OS Codecs** | 14 platforms (7 deep: Cisco IOS/IOS-XE, NX-OS, IOS-XR, Arista EOS, Juniper Junos, FortiOS, VyOS; 7 baseline: Aruba AOS-CX, HP Comware5, HP ProCurve, Huawei VRP, Nokia SR Linux, Ruckus FastIron, Generic) + Linux/F5/A10/HAProxy helpers | ~25+ deep ANTLR4 vendor grammars, additionally including **Palo Alto PAN-OS/Panorama**, **Cisco ASA**, **Check Point**, **Cumulus/FRR/SONiC**, **Nokia SR OS**, **Broadcom FASTPATH**, and **MRV** |
-| **Public Cloud Models** | Not yet implemented (planned `hier_config_cloud` crate) | **AWS** (67 classes: VPC, TGW, SG, NACL, ALB/NLB, etc.) and **Azure** (21 classes: VNet, NSG, UDR, etc.); neither models GCP |
+| **Public Cloud Models** | `hier_config_cloud` crate: **AWS** (VPC, Subnets, Route Tables, IGW, NAT, TGW, Peering, NACLs, Security Groups, ALB/NLB, EC2), **Azure** (VNet, Subnets, NSG, UDR, VMs), and **GCP** (VPC Networks, Subnetworks, Priority/Tag Firewalls, Custom Routes, VPC Peering, Cloud Router BGP & Cloud NAT, Cloud VPN, Forwarding Rules, Instances) | **AWS** (67 classes: VPC, TGW, SG, NACL, ALB/NLB, etc.) and **Azure** (21 classes: VNet, NSG, UDR, etc.); neither models GCP natively in Batfish |
 | **Lossless Bidirectional Config Round-Trip** | **Yes:** preserves every unmodeled command in `ResidualConfig` for exact same-vendor round-tripping and `WorkflowRemediation` CLI generation | No (one-way parse into Vendor-Independent model) |
 
 ---

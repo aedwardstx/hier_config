@@ -1457,6 +1457,12 @@ class NetworkSnapshot:
         r"""
         Lowers an Azure cloud JSON snapshot (`VNets`, Subnets, NSGs, UDRs, VMs) into this snapshot.
         """
+    def load_gcp_json(self, json_str: str) -> None:
+        r"""
+        Lowers a GCP cloud JSON snapshot (VPC Networks, Subnetworks, Firewalls, Routes,
+        VPC Peerings, Cloud Routers/BGP/Cloud NAT, VPN Tunnels, Forwarding Rules, Instances)
+        into this snapshot.
+        """
     def apply_fact_bundle_json(
         self, json_str: str, *, apply_oper_status: bool = True
     ) -> dict[str, int]:

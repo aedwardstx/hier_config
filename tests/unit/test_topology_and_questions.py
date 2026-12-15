@@ -471,3 +471,54 @@ def test_fork_bind_and_hydrate_promotes_dormant_acl_without_mutating_parent(
     # Parent snapshot remains isolated and unmodified.
     assert parent.memory_stats()["dormant_structures_count"] >= 1
     assert parent.traceroute("client", http_flow)[0].disposition == "accepted"
+
+
+def test_load_gcp_json_firewalls_and_invalid_json() -> None:
+    """NetworkSnapshot.load_gcp_json lowers GCP VPCs, firewalls, and VMs."""
+    gcp_json = """{
+        "networks": [{"name": "vpc-prod"}],
+        "subnetworks": [
+            {"name": "sub-app", "network": "vpc-prod", "ipCidrRange": "10.10.0.0/24"},
+            {"name": "sub-db", "network": "vpc-prod", "ipCidrRange": "10.20.0.0/24"}
+        ],
+        "firewalls": [{
+            "name": "allow-web-to-db",
+            "network": "vpc-prod",
+            "priority": 1000,
+            "direction": "INGRESS",
+            "sourceTags": ["web"],
+            "targetTags": ["db"],
+            "allowed": [{"ipProtocol": "tcp", "ports": ["5432"]}]
+        }],
+        "instances": [
+            {
+                "name": "vm-web",
+                "subnetwork": "sub-app",
+                "networkIp": "10.10.0.10",
+                "tags": ["web"]
+            },
+            {
+                "name": "vm-db",
+                "subnetwork": "sub-db",
+                "networkIp": "10.20.0.10",
+                "tags": ["db"]
+            }
+        ]
+    }"""
+
+    snap = NetworkSnapshot()
+    snap.load_gcp_json(gcp_json)
+    assert "vpc-prod" in snap.device_names()
+
+    pg_flow = Flow(
+        "10.10.0.10", "10.20.0.10", ip_protocol=6, src_port=50000, dst_port=5432
+    )
+    assert snap.traceroute("vm-web", pg_flow)[0].disposition == "accepted"
+
+    ssh_flow = Flow(
+        "10.10.0.10", "10.20.0.10", ip_protocol=6, src_port=50000, dst_port=22
+    )
+    assert snap.traceroute("vm-web", ssh_flow)[0].disposition == "denied_out"
+
+    with pytest.raises(ValueError, match="key must be a string"):
+        snap.load_gcp_json("{invalid-json")
