@@ -43,13 +43,19 @@ plugins:
         ideation/priority-one-roadmap.md: roadmap/priority-one-roadmap.md
         ideation/roadmap-and-landscape.md: roadmap/roadmap-and-landscape.md
         ideation/batfish-remaining-parity-backlog.md: roadmap/batfish-remaining-parity-backlog.md
-        ideation/sub-2gb-fleet-memory.md: architecture/sub-2gb-fleet-memory.md
-        ideation/million-device-scale.md: architecture/million-device-scale.md
+        ideation/sub-2gb-fleet-memory.md: roadmap/sub-2gb-fleet-memory.md
+        ideation/million-device-scale.md: roadmap/million-device-scale.md
         ideation/symbolic-engine-architecture.md: architecture/symbolic-engine-architecture.md
-        ideation/query-engine-and-symmetry.md: architecture/query-engine-and-symmetry.md
-        ideation/branching-and-storage.md: architecture/branching-and-storage.md
-        ideation/service-exposure.md: architecture/service-exposure.md
-        ideation/compiler-optimizer-and-ecosystem.md: architecture/compiler-optimizer-and-ecosystem.md
+        ideation/query-engine-and-symmetry.md: roadmap/query-engine-and-symmetry.md
+        ideation/branching-and-storage.md: roadmap/branching-and-storage.md
+        ideation/service-exposure.md: roadmap/service-exposure.md
+        ideation/compiler-optimizer-and-ecosystem.md: roadmap/compiler-optimizer-and-ecosystem.md
+        architecture/sub-2gb-fleet-memory.md: roadmap/sub-2gb-fleet-memory.md
+        architecture/million-device-scale.md: roadmap/million-device-scale.md
+        architecture/query-engine-and-symmetry.md: roadmap/query-engine-and-symmetry.md
+        architecture/branching-and-storage.md: roadmap/branching-and-storage.md
+        architecture/service-exposure.md: roadmap/service-exposure.md
+        architecture/compiler-optimizer-and-ecosystem.md: roadmap/compiler-optimizer-and-ecosystem.md
         ideation/dev-loop-facts-secrets-and-gitops.md: verification/dev-loop-facts-secrets-and-gitops.md
         ideation/fidelity-and-oracles.md: verification/fidelity-and-oracles.md
         ideation/identity-policy-and-security.md: verification/identity-policy-and-security.md
@@ -91,20 +97,22 @@ nav:
       - API Reference: dev/api-reference.md
       - Performance & Benchmarks: dev/benchmarks.md
       - Performance Roadmap: dev/performance-roadmap.md
-  - Roadmap & Backlogs:
+  - System Architecture:
+      - Overview: architecture/index.md
+      - Memory & Data Structures: architecture/memory-and-data-structures.md
+      - 3-Layer Symbolic Engine: architecture/symbolic-engine-architecture.md
+  - Roadmap & Future Designs:
       - Overview: roadmap/index.md
       - Master Prioritized Backlog: roadmap/prioritized-master-backlog.md
       - Priority 1 Implementation Roadmap: roadmap/priority-one-roadmap.md
+      - Sub-2 GiB Fleet Memory: roadmap/sub-2gb-fleet-memory.md
+      - Scaling to 1,000,000 Devices: roadmap/million-device-scale.md
+      - Query Engine & Fleet Symmetry: roadmap/query-engine-and-symmetry.md
+      - Topology Branching & Storage: roadmap/branching-and-storage.md
+      - Programmatic Service Exposure: roadmap/service-exposure.md
+      - Compiler, Optimizer & Ecosystem: roadmap/compiler-optimizer-and-ecosystem.md
       - Roadmap & Landscape: roadmap/roadmap-and-landscape.md
       - Remaining Batfish Parity Backlog: roadmap/batfish-remaining-parity-backlog.md
-  - System Architecture:
-      - Sub-2 GiB Fleet Memory: architecture/sub-2gb-fleet-memory.md
-      - Scaling to 1,000,000 Devices: architecture/million-device-scale.md
-      - Multi-Branch Symbolic Engine: architecture/symbolic-engine-architecture.md
-      - Query Engine & Fleet Symmetry: architecture/query-engine-and-symmetry.md
-      - Topology Branching & Storage: architecture/branching-and-storage.md
-      - Programmatic Service Exposure: architecture/service-exposure.md
-      - Compiler, Optimizer & Ecosystem: architecture/compiler-optimizer-and-ecosystem.md
   - Verification & Operations:
       - Dev Loop, Secrets, Facts & GitOps: verification/dev-loop-facts-secrets-and-gitops.md
       - Trust, Fidelity & Oracles: verification/fidelity-and-oracles.md

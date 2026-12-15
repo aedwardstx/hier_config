@@ -89,7 +89,7 @@ An honest attribution separates **three distinct factors**:
 3. **Real Extra Work Batfish Performs Today:**
    - **Full ANTLR4 ASTs:** Batfish parses nearly every vendor CLI clause into complete ASTs with exhaustive line-level `ParseWarning`s; `hier_config` parses lightweight indentation trees and preserves unmodeled lines verbatim in `ResidualConfig` (surfaced through `UnknownsLedger`).
    - **Eager All-Interface `ForwardingAnalysis`:** Batfish precomputes exact `deliveredToSubnet` / `exitsNetwork` / `neighborUnreachable` / `arpReplies` BDDs for every interface upfront; `hier_config` evaluates forwarding dispositions lazily along traversed hops and compiles destination-constrained / `RelativeVrfFib` BDDs on demand.
-   - **On-Disk Snapshot Persistence:** Batfish persists compiled snapshots to disk for multi-user serving; `hier_config` currently operates in-memory (see [Topology Branching & Storage](../architecture/branching-and-storage.md) for the planned `BLAKE3` Merkle store).
+   - **On-Disk Snapshot Persistence:** Batfish persists compiled snapshots to disk for multi-user serving; `hier_config` currently operates in-memory (see [Topology Branching & Storage](../roadmap/branching-and-storage.md) for the planned `BLAKE3` Merkle store).
 
 ---
 
