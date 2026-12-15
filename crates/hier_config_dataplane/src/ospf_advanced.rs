@@ -11,10 +11,12 @@
 //! - Per-interface `OspfNetworkType` (`/32` loopback advertisement unless `PointToPoint`)
 //! - Redistribution of connected, static, and BGP routes with route-policy filtering
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+use hier_config_ir::vrf_leak::OspfAreaRange;
 use hier_config_ir::{
     DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralConfig, OspfAdvancedConfig, OspfAreaType,
     OspfExternalMetricType, OspfNetworkType, OspfProcess, OspfRedistributePolicy,
@@ -1174,16 +1176,44 @@ struct OspfIncomingAdjacency {
 struct OspfNodeMeta {
     device_name: String,
     vrf: String,
+    /// Effective OSPF router ID for this `(device, vrf)` node.
+    router_id: Option<Ipv4Addr>,
     /// Indices into `device.model.ospf_processes` for this `(device, vrf)`.
     process_indices: Vec<usize>,
     /// Active areas per process index (parallel to `process_indices`).
     active_areas_per_proc: Vec<BTreeSet<u32>>,
+    /// ABR Type-3 summary ranges configured on this node (sorted by descending prefix length).
+    area_ranges: Vec<OspfAreaRange>,
+    /// NSSA area IDs for which this node is elected the active Type-7 -> Type-5 translator.
+    nssa_translator_areas: BTreeSet<u32>,
     /// `true` if any process in this node has redistribution or default-information-originate.
     has_dynamic_originations: bool,
     /// Static connected & ABR default routes originated on this node.
     static_routes: Vec<PrefixedOspfRoute>,
     /// Precomputed incoming directed OSPF adjacencies into this node (for pull-based parallel SPF).
     incoming_edges: Vec<OspfIncomingAdjacency>,
+}
+
+/// Pre-resolved ABR Type-3 summary range with interned `prefix_id` for fast relaxation.
+#[derive(Debug, Clone, Copy)]
+struct ResolvedAreaRange {
+    area_id: u32,
+    prefix: Ipv4Prefix,
+    prefix_id: u32,
+    not_advertise: bool,
+    cost: Option<u32>,
+}
+
+const fn ipv4_range_covers(range: Ipv4Prefix, candidate: Ipv4Prefix) -> bool {
+    if candidate.prefix_len() < range.prefix_len() {
+        return false;
+    }
+    let len = range.prefix_len();
+    if len == 0 {
+        return true;
+    }
+    let mask = u32::MAX << (32 - len);
+    (range.addr().to_bits() & mask) == (candidate.addr().to_bits() & mask)
 }
 
 /// Precomputed static OSPF topology and node metadata reused across all convergence iterations.
@@ -1287,6 +1317,8 @@ impl OspfContext {
         }
 
         populate_ospf_adjacencies(snapshot, topology, &node_index, &is_abr_node, &mut nodes);
+        synthesize_virtual_link_adjacencies(snapshot, &mut is_abr_node, &mut nodes);
+        elect_nssa_translators(snapshot, &is_abr_node, &mut nodes);
 
         let any_dynamic_originations = nodes.iter().any(|n| n.has_dynamic_originations);
         Self {
@@ -1318,8 +1350,11 @@ fn register_ospf_node(
     nodes.push(OspfNodeMeta {
         device_name: device_name.to_string(),
         vrf: vrf.to_string(),
+        router_id: None,
         process_indices: Vec::new(),
         active_areas_per_proc: Vec::new(),
+        area_ranges: Vec::new(),
+        nssa_translator_areas: BTreeSet::new(),
         has_dynamic_originations: false,
         static_routes: Vec::new(),
         incoming_edges: Vec::new(),
@@ -1390,9 +1425,42 @@ fn populate_ospf_node_process(
         node.has_dynamic_originations = true;
     }
 
+    if let Some(rid) = effective_ospf_router_id(model, ospf) {
+        node.router_id = Some(node.router_id.map_or(rid, |cur| cur.max(rid)));
+    }
+    if let Some(a) = adv
+        && !a.area_ranges.is_empty()
+    {
+        node.area_ranges.extend(a.area_ranges.iter().copied());
+        node.area_ranges
+            .sort_by_key(|x| Reverse(x.prefix.prefix_len()));
+    }
+
     node.process_indices.push(proc_idx);
     node.active_areas_per_proc.push(active_areas);
     is_abr
+}
+
+fn effective_ospf_router_id(model: &NeutralConfig, ospf: &OspfProcess) -> Option<Ipv4Addr> {
+    if let Some(rid) = ospf.router_id {
+        return Some(rid);
+    }
+    let mut best_loopback: Option<Ipv4Addr> = None;
+    let mut best_any: Option<Ipv4Addr> = None;
+    for iface in model.interfaces.values() {
+        if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != ospf.vrf {
+            continue;
+        }
+        let is_lo = is_loopback_interface_name(&iface.name);
+        for addr in &iface.ipv4_addresses {
+            let ip = addr.addr();
+            if is_lo {
+                best_loopback = Some(best_loopback.map_or(ip, |cur| cur.max(ip)));
+            }
+            best_any = Some(best_any.map_or(ip, |cur| cur.max(ip)));
+        }
+    }
+    best_loopback.or(best_any)
 }
 
 fn populate_ospf_adjacencies(
@@ -1457,6 +1525,292 @@ fn populate_ospf_adjacencies(
             egress_iface: Arc::from(edge.node2.interface.as_str()),
             peer_ip: edge.ip1,
         });
+    }
+}
+
+fn node_has_virtual_link_to(
+    snapshot: &NetworkSnapshot,
+    node: &OspfNodeMeta,
+    transit_area: u32,
+    peer_rid: Ipv4Addr,
+) -> bool {
+    let Some(dev) = snapshot.devices().get(&node.device_name) else {
+        return false;
+    };
+    node.process_indices.iter().any(|&proc_idx| {
+        let ospf = &dev.model.ospf_processes[proc_idx];
+        let adv = process_advanced(&dev.model, ospf);
+        effective_area_type(ospf, adv, transit_area) == OspfAreaType::Normal
+            && adv.is_some_and(|a| {
+                a.virtual_links
+                    .iter()
+                    .any(|vl| vl.transit_area.id == transit_area && vl.peer_router_id == peer_rid)
+            })
+    })
+}
+
+fn node_has_max_metric(snapshot: &NetworkSnapshot, node: &OspfNodeMeta) -> bool {
+    let Some(dev) = snapshot.devices().get(&node.device_name) else {
+        return false;
+    };
+    node.process_indices.iter().any(|&proc_idx| {
+        let ospf = &dev.model.ospf_processes[proc_idx];
+        process_advanced(&dev.model, ospf).is_some_and(|a| a.max_metric_router_lsa)
+    })
+}
+
+type TransitFirstHop = (Arc<str>, IpAddr);
+
+fn transit_area_shortest_paths(
+    nodes: &[OspfNodeMeta],
+    dst_idx: usize,
+    src_idx: usize,
+    transit_area: u32,
+) -> Option<(u32, Vec<TransitFirstHop>)> {
+    let n = nodes.len();
+    let mut dist = vec![u32::MAX; n];
+    let mut first_hops: Vec<Vec<TransitFirstHop>> = vec![Vec::new(); n];
+    let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
+
+    dist[dst_idx] = 0;
+    heap.push(Reverse((0, dst_idx)));
+
+    while let Some(Reverse((cost_u, u))) = heap.pop() {
+        if cost_u > dist[u] {
+            continue;
+        }
+        if cost_u > dist[src_idx] {
+            break;
+        }
+        for edge in &nodes[u].incoming_edges {
+            if edge.dst_area != transit_area {
+                continue;
+            }
+            let v = edge.src_idx;
+            let step_cost = if edge.src_max_metric && v != src_idx {
+                OSPF_MAX_METRIC_COST
+            } else {
+                edge.dst_cost
+            };
+            let cand = cost_u.saturating_add(step_cost);
+            if cand > dist[v] {
+                continue;
+            }
+            let incoming_hops: Vec<TransitFirstHop> = if u == dst_idx {
+                vec![(Arc::clone(&edge.egress_iface), edge.peer_ip)]
+            } else {
+                first_hops[u].clone()
+            };
+            if cand < dist[v] {
+                dist[v] = cand;
+                first_hops[v] = incoming_hops;
+                heap.push(Reverse((cand, v)));
+            } else {
+                for hop in incoming_hops {
+                    if !first_hops[v].contains(&hop) {
+                        first_hops[v].push(hop);
+                    }
+                }
+            }
+        }
+    }
+
+    if dist[src_idx] == u32::MAX || first_hops[src_idx].is_empty() {
+        None
+    } else {
+        Some((dist[src_idx], std::mem::take(&mut first_hops[src_idx])))
+    }
+}
+
+fn collect_virtual_link_edges_for_node(
+    snapshot: &NetworkSnapshot,
+    nodes: &[OspfNodeMeta],
+    rid_index: &FxHashMap<(String, Ipv4Addr), usize>,
+    dst_idx: usize,
+    pending_edges: &mut Vec<(usize, OspfIncomingAdjacency)>,
+    backbone_by_vl: &mut [bool],
+) {
+    let Some(dst_rid) = nodes[dst_idx].router_id else {
+        return;
+    };
+    let Some(dst_dev) = snapshot.devices().get(&nodes[dst_idx].device_name) else {
+        return;
+    };
+    let mut seen_peers: FxHashSet<(u32, usize)> = FxHashSet::default();
+    for &proc_idx in &nodes[dst_idx].process_indices {
+        let ospf = &dst_dev.model.ospf_processes[proc_idx];
+        let Some(adv) = process_advanced(&dst_dev.model, ospf) else {
+            continue;
+        };
+        for vl in &adv.virtual_links {
+            let transit_area = vl.transit_area.id;
+            if transit_area == 0
+                || effective_area_type(ospf, Some(adv), transit_area) != OspfAreaType::Normal
+            {
+                continue;
+            }
+            let Some(&src_idx) = rid_index.get(&(nodes[dst_idx].vrf.clone(), vl.peer_router_id))
+            else {
+                continue;
+            };
+            if src_idx == dst_idx
+                || !seen_peers.insert((transit_area, src_idx))
+                || !node_has_virtual_link_to(snapshot, &nodes[src_idx], transit_area, dst_rid)
+            {
+                continue;
+            }
+            let Some((vl_cost, first_hops)) =
+                transit_area_shortest_paths(nodes, dst_idx, src_idx, transit_area)
+            else {
+                continue;
+            };
+            backbone_by_vl[dst_idx] = true;
+            backbone_by_vl[src_idx] = true;
+            let src_max_metric = node_has_max_metric(snapshot, &nodes[src_idx]);
+            for (egress_iface, peer_ip) in first_hops {
+                pending_edges.push((
+                    dst_idx,
+                    OspfIncomingAdjacency {
+                        src_idx,
+                        dst_area: 0,
+                        effective_link_area_type: OspfAreaType::Normal,
+                        src_is_abr: false,
+                        src_max_metric,
+                        dst_cost: vl_cost,
+                        egress_iface,
+                        peer_ip,
+                    },
+                ));
+            }
+        }
+    }
+}
+
+fn promote_virtual_link_abrs(
+    snapshot: &NetworkSnapshot,
+    backbone_by_vl: &[bool],
+    is_abr_node: &mut [bool],
+    nodes: &mut [OspfNodeMeta],
+) {
+    for (idx, &attached) in backbone_by_vl.iter().enumerate() {
+        if !attached {
+            continue;
+        }
+        let was_abr = is_abr_node[idx];
+        let mut became_abr = false;
+        let Some(dev) = snapshot.devices().get(&nodes[idx].device_name) else {
+            continue;
+        };
+        let proc_indices = nodes[idx].process_indices.clone();
+        for (slot, &proc_idx) in proc_indices.iter().enumerate() {
+            nodes[idx].active_areas_per_proc[slot].insert(0);
+            if nodes[idx].active_areas_per_proc[slot].len() > 1 {
+                became_abr = true;
+                if !was_abr {
+                    let ospf = &dev.model.ospf_processes[proc_idx];
+                    let adv = process_advanced(&dev.model, ospf);
+                    let areas_clone = nodes[idx].active_areas_per_proc[slot].clone();
+                    seed_abr_default_routes(ospf, adv, &areas_clone, &mut nodes[idx].static_routes);
+                }
+            }
+        }
+        if became_abr {
+            is_abr_node[idx] = true;
+        }
+    }
+}
+
+fn synthesize_virtual_link_adjacencies(
+    snapshot: &NetworkSnapshot,
+    is_abr_node: &mut [bool],
+    nodes: &mut [OspfNodeMeta],
+) {
+    let mut rid_index: FxHashMap<(String, Ipv4Addr), usize> = FxHashMap::default();
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(rid) = node.router_id {
+            rid_index.insert((node.vrf.clone(), rid), idx);
+        }
+    }
+
+    let mut pending_edges: Vec<(usize, OspfIncomingAdjacency)> = Vec::new();
+    let mut backbone_by_vl = vec![false; nodes.len()];
+
+    for dst_idx in 0..nodes.len() {
+        collect_virtual_link_edges_for_node(
+            snapshot,
+            nodes,
+            &rid_index,
+            dst_idx,
+            &mut pending_edges,
+            &mut backbone_by_vl,
+        );
+    }
+
+    if pending_edges.is_empty() {
+        return;
+    }
+
+    promote_virtual_link_abrs(snapshot, &backbone_by_vl, is_abr_node, nodes);
+
+    for (dst_idx, adj) in pending_edges {
+        nodes[dst_idx].incoming_edges.push(adj);
+    }
+
+    for node in nodes.iter_mut() {
+        for edge in &mut node.incoming_edges {
+            edge.src_is_abr = is_abr_node[edge.src_idx];
+        }
+    }
+}
+
+fn elect_nssa_translators(
+    snapshot: &NetworkSnapshot,
+    is_abr_node: &[bool],
+    nodes: &mut [OspfNodeMeta],
+) {
+    let mut best_by_vrf_area: FxHashMap<(String, u32), (Option<Ipv4Addr>, usize)> =
+        FxHashMap::default();
+
+    for (idx, node) in nodes.iter().enumerate() {
+        if !is_abr_node[idx] {
+            continue;
+        }
+        let Some(dev) = snapshot.devices().get(&node.device_name) else {
+            continue;
+        };
+        for (&proc_idx, active_areas) in node
+            .process_indices
+            .iter()
+            .zip(node.active_areas_per_proc.iter())
+        {
+            let ospf = &dev.model.ospf_processes[proc_idx];
+            let adv = process_advanced(&dev.model, ospf);
+            for &area_id in active_areas {
+                if area_id == 0 {
+                    continue;
+                }
+                if !effective_area_type(ospf, adv, area_id).is_nssa_family() {
+                    continue;
+                }
+                let key = (node.vrf.clone(), area_id);
+                let cand = (node.router_id, idx);
+                best_by_vrf_area
+                    .entry(key)
+                    .and_modify(|cur| {
+                        if cand.0 > cur.0
+                            || (cand.0 == cur.0
+                                && nodes[cand.1].device_name > nodes[cur.1].device_name)
+                        {
+                            *cur = cand;
+                        }
+                    })
+                    .or_insert(cand);
+            }
+        }
+    }
+
+    for ((_, area_id), (_, elected_idx)) in best_by_vrf_area {
+        nodes[elected_idx].nssa_translator_areas.insert(area_id);
     }
 }
 
@@ -1712,6 +2066,11 @@ pub(crate) fn step_ospf_state_in_place(
         for (prefix, _) in &node.static_routes {
             let _ = state.intern_prefix(*prefix);
         }
+        for range in &node.area_ranges {
+            if !range.not_advertise {
+                let _ = state.intern_prefix(IpPrefix::V4(range.prefix));
+            }
+        }
     }
     if let Some(dyn_map) = &dyn_orig {
         for routes in dyn_map.values() {
@@ -1720,6 +2079,27 @@ pub(crate) fn step_ospf_state_in_place(
             }
         }
     }
+
+    let resolved_ranges: Vec<Vec<ResolvedAreaRange>> = ctx
+        .nodes
+        .iter()
+        .map(|node| {
+            node.area_ranges
+                .iter()
+                .map(|r| ResolvedAreaRange {
+                    area_id: r.area_id,
+                    prefix: r.prefix,
+                    prefix_id: if r.not_advertise {
+                        0
+                    } else {
+                        state.prefix_to_id[&IpPrefix::V4(r.prefix)]
+                    },
+                    not_advertise: r.not_advertise,
+                    cost: r.cost,
+                })
+                .collect()
+        })
+        .collect();
 
     let num_prefixes = state.prefixes.len();
     for table in &mut state.tables {
@@ -1744,6 +2124,8 @@ pub(crate) fn step_ospf_state_in_place(
         max_steps,
         num_prefixes,
         default_prefix_id,
+        &state.prefixes,
+        &resolved_ranges,
         &mut state.tables,
         deltas,
     );
@@ -1874,10 +2256,13 @@ fn seed_ospf_frontier(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relax_ospf_node_chunk(
     base_idx: usize,
     nodes: &[OspfNodeMeta],
     default_prefix_id: u32,
+    prefixes: &[IpPrefix],
+    resolved_ranges: &[Vec<ResolvedAreaRange>],
     deltas: &OspfDeltaCsr,
     table_chunk: &mut [OspfTable],
     next_dirty_chunk: &mut [DirtyPrefixBitset],
@@ -1897,19 +2282,42 @@ fn relax_ospf_node_chunk(
             if src_delta.is_empty() {
                 continue;
             }
+            let src_ranges = &resolved_ranges[adj.src_idx];
+            let src_nssa_areas = &nodes[adj.src_idx].nssa_translator_areas;
             let adj_idx_u32 = u32::try_from(adj_idx).unwrap_or(u32::MAX);
             for r in src_delta {
+                let mut target_prefix_id = r.prefix_id;
+                let mut eff_route = *r;
+                if adj.src_is_abr
+                    && r.kind == OspfRouteKind::IntraArea
+                    && r.area != adj.dst_area
+                    && !src_ranges.is_empty()
+                    && let IpPrefix::V4(cand_v4) = prefixes[r.prefix_id as usize]
+                    && let Some(matched) = src_ranges
+                        .iter()
+                        .find(|rg| rg.area_id == r.area && ipv4_range_covers(rg.prefix, cand_v4))
+                {
+                    if matched.not_advertise {
+                        continue;
+                    }
+                    target_prefix_id = matched.prefix_id;
+                    if let Some(explicit_cost) = matched.cost {
+                        eff_route.cost = explicit_cost;
+                    }
+                }
                 let hop_cost = if adj.src_max_metric && !r.locally_originated {
                     OSPF_MAX_METRIC_COST
                 } else {
                     adj.dst_cost
                 };
+                let src_can_translate_nssa = r.nssa_type7 && src_nssa_areas.contains(&r.area);
                 let Some((new_kind, new_nssa_type7, new_cost, new_forwarder_cost)) =
                     evaluate_propagated_route(
-                        r,
+                        &eff_route,
                         adj.dst_area,
                         adj.effective_link_area_type,
                         adj.src_is_abr,
+                        src_can_translate_nssa,
                         hop_cost,
                         default_prefix_id,
                     )
@@ -1918,7 +2326,7 @@ fn relax_ospf_node_chunk(
                 };
                 if dst_table.insert_propagated_candidate(
                     in_edges,
-                    r.prefix_id,
+                    target_prefix_id,
                     adj.dst_area,
                     new_kind,
                     new_cost,
@@ -1926,7 +2334,7 @@ fn relax_ospf_node_chunk(
                     new_nssa_type7,
                     adj_idx_u32,
                 ) {
-                    dst_dirty.insert(r.prefix_id);
+                    dst_dirty.insert(target_prefix_id);
                     any_active = true;
                 }
             }
@@ -1935,11 +2343,14 @@ fn relax_ospf_node_chunk(
     any_active
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_ospf_frontier_propagation(
     ctx: &OspfContext,
     max_steps: usize,
     num_prefixes: usize,
     default_prefix_id: u32,
+    prefixes: &[IpPrefix],
+    resolved_ranges: &[Vec<ResolvedAreaRange>],
     tables: &mut [OspfTable],
     mut deltas: OspfDeltaCsr,
 ) {
@@ -1961,6 +2372,8 @@ fn run_ospf_frontier_propagation(
                 0,
                 &ctx.nodes,
                 default_prefix_id,
+                prefixes,
+                resolved_ranges,
                 &deltas,
                 tables,
                 &mut next_dirty,
@@ -1981,6 +2394,8 @@ fn run_ospf_frontier_propagation(
                                 base_idx,
                                 nodes_ref,
                                 default_prefix_id,
+                                prefixes,
+                                resolved_ranges,
                                 deltas_ref,
                                 t_chunk,
                                 d_chunk,
@@ -2460,6 +2875,7 @@ const fn evaluate_propagated_route(
     dst_area: u32,
     dst_area_type: OspfAreaType,
     src_is_abr: bool,
+    src_can_translate_nssa: bool,
     hop_cost: u32,
     default_prefix_id: u32,
 ) -> Option<(OspfRouteKind, bool, u32, u32)> {
@@ -2467,9 +2883,7 @@ const fn evaluate_propagated_route(
         OspfRouteKind::IntraArea => {
             if r.area == dst_area {
                 (OspfRouteKind::IntraArea, false)
-            } else if src_is_abr
-                && ((dst_area == 0 && r.area != 0) || (dst_area != 0 && r.area == 0))
-            {
+            } else if src_is_abr {
                 if dst_area_type.blocks_inter_area_summary() {
                     return None;
                 }
@@ -2498,11 +2912,13 @@ const fn evaluate_propagated_route(
                 if r.area == dst_area && dst_area_type.is_nssa_family() {
                     (r.kind, true)
                 } else if src_is_abr
+                    && src_can_translate_nssa
                     && dst_area == 0
                     && r.area != 0
                     && r.prefix_id != default_prefix_id
                 {
-                    // ABR translates non-default NSSA Type-7 LSAs into Type-5 LSAs in Area 0 (RFC 3101 §2.5).
+                    // Elected NSSA ABR (highest router-ID per RFC 3101 §3.1) translates
+                    // non-default Type-7 LSAs into Type-5 LSAs in Area 0.
                     (r.kind, false)
                 } else {
                     return None;
@@ -2956,8 +3372,11 @@ mod tests {
             OspfNodeMeta {
                 device_name: name.to_string(),
                 vrf: DEFAULT_VRF.to_string(),
+                router_id: None,
                 process_indices: Vec::new(),
                 active_areas_per_proc: Vec::new(),
+                area_ranges: Vec::new(),
+                nssa_translator_areas: BTreeSet::new(),
                 has_dynamic_originations: false,
                 static_routes,
                 incoming_edges,
@@ -3027,11 +3446,16 @@ mod tests {
             .map(|_| DirtyPrefixBitset::new(num_prefixes))
             .collect();
 
+        let prefixes = vec![default_prefix, target_prefix];
+        let resolved_ranges: Vec<Vec<ResolvedAreaRange>> = vec![Vec::new(); ctx.nodes.len()];
+
         // Step 1: r0 -> {r1, r2, r3} (cost 11).
         assert!(relax_ospf_node_chunk(
             0,
             &ctx.nodes,
             0,
+            &prefixes,
+            &resolved_ranges,
             &deltas,
             &mut tables,
             &mut next_dirty
@@ -3048,6 +3472,8 @@ mod tests {
             0,
             &ctx.nodes,
             0,
+            &prefixes,
+            &resolved_ranges,
             &deltas,
             &mut tables,
             &mut next_dirty
@@ -3059,7 +3485,16 @@ mod tests {
 
         // Full convergence via run_ospf_frontier_propagation propagates r4 -> r5 (cost 26)
         // and converges cleanly.
-        run_ospf_frontier_propagation(&ctx, 16, num_prefixes, 0, &mut tables, deltas);
+        run_ospf_frontier_propagation(
+            &ctx,
+            16,
+            num_prefixes,
+            0,
+            &prefixes,
+            &resolved_ranges,
+            &mut tables,
+            deltas,
+        );
 
         let r4_slot = tables[4].get(1).expect("r4 has route to 10.0.10.0/24");
         assert!(!r4_slot.is_overflow());

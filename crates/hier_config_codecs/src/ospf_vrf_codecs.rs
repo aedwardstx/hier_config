@@ -4,14 +4,182 @@
 //! (BGP Route-Targets, VRF import/export route-maps, and Junos `rib-groups`).
 
 use std::fmt::Write as _;
+use std::net::Ipv4Addr;
 
 use hier_config_core::{NodeId, Tree};
+use hier_config_ir::vrf_leak::{OspfAreaRange, OspfVirtualLink};
 use hier_config_ir::{
-    ConsumedNodes, DEFAULT_VRF, NeutralConfig, NeutralVrf, OspfAdvancedConfig, OspfArea,
-    OspfAreaType, OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType, OspfProcess,
-    OspfRedistributePolicy, OspfRedistributeSource, RenderError, RibGroup, StructureId,
-    StructureKind, StructureRef, VrfLeakConfig, ospf_advanced_key, parse_ospf_area,
+    ConsumedNodes, DEFAULT_VRF, Ipv4Prefix, NeutralConfig, NeutralVrf, OspfAdvancedConfig,
+    OspfArea, OspfAreaType, OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType,
+    OspfProcess, OspfRedistributePolicy, OspfRedistributeSource, RenderError, RibGroup,
+    StructureId, StructureKind, StructureRef, VrfLeakConfig, ospf_advanced_key, parse_ospf_area,
 };
+
+fn subnet_mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
+    let bits = u32::from(mask);
+    let ones = bits.leading_ones();
+    let expected = if ones == 0 {
+        0u32
+    } else {
+        u32::MAX << (32 - ones)
+    };
+    if bits == expected {
+        u8::try_from(ones).ok()
+    } else {
+        None
+    }
+}
+
+fn prefix_len_to_subnet_mask(prefix_len: u8) -> Ipv4Addr {
+    let bits = if prefix_len == 0 {
+        0u32
+    } else {
+        u32::MAX << (32 - u32::from(prefix_len))
+    };
+    Ipv4Addr::from(bits)
+}
+
+fn upsert_virtual_link(adv: &mut OspfAdvancedConfig, vl: OspfVirtualLink) {
+    if !adv.virtual_links.iter().any(|existing| {
+        existing.transit_area.id == vl.transit_area.id
+            && existing.peer_router_id == vl.peer_router_id
+    }) {
+        adv.virtual_links.push(vl);
+    }
+}
+
+fn upsert_area_range(adv: &mut OspfAdvancedConfig, range: OspfAreaRange) {
+    if let Some(existing) = adv
+        .area_ranges
+        .iter_mut()
+        .find(|r| r.area_id == range.area_id && r.prefix == range.prefix)
+    {
+        *existing = range;
+    } else {
+        adv.area_ranges.push(range);
+    }
+}
+
+fn record_virtual_link(
+    transit_id: u32,
+    peer_s: &str,
+    proc: &mut OspfProcess,
+    model: &mut NeutralConfig,
+) -> bool {
+    let Ok(peer_router_id) = peer_s.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let transit_area = *proc.areas.entry(transit_id).or_insert(OspfArea {
+        id: transit_id,
+        stub: false,
+        nssa: false,
+    });
+    upsert_virtual_link(
+        ensure_ospf_advanced(model, proc),
+        OspfVirtualLink {
+            transit_area,
+            peer_router_id,
+        },
+    );
+    true
+}
+
+fn lower_ios_eos_area_range(
+    area_id: u32,
+    tokens: &[&str],
+    proc: &mut OspfProcess,
+    model: &mut NeutralConfig,
+) -> bool {
+    let (prefix, mut idx) = if let Some(tok) = tokens.get(2)
+        && tok.contains('/')
+    {
+        let Ok(pfx) = tok.parse::<Ipv4Prefix>() else {
+            return false;
+        };
+        (pfx.canonical(), 3usize)
+    } else {
+        let (Some(&addr_s), Some(&mask_s)) = (tokens.get(2), tokens.get(3)) else {
+            return false;
+        };
+        let (Ok(addr), Ok(mask)) = (addr_s.parse::<Ipv4Addr>(), mask_s.parse::<Ipv4Addr>()) else {
+            return false;
+        };
+        let Some(plen) = subnet_mask_to_prefix_len(mask) else {
+            return false;
+        };
+        let Ok(pfx) = Ipv4Prefix::new(addr, plen) else {
+            return false;
+        };
+        (pfx.canonical(), 4usize)
+    };
+    let mut not_advertise = false;
+    let mut cost = None;
+    while idx < tokens.len() {
+        match tokens[idx] {
+            "not-advertise" => {
+                not_advertise = true;
+                idx += 1;
+            }
+            "advertise" => {
+                not_advertise = false;
+                idx += 1;
+            }
+            "cost" => {
+                let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u32>().ok()) else {
+                    return false;
+                };
+                cost = Some(val);
+                idx += 2;
+            }
+            _ => return false,
+        }
+    }
+    proc.areas.entry(area_id).or_insert(OspfArea {
+        id: area_id,
+        stub: false,
+        nssa: false,
+    });
+    upsert_area_range(
+        ensure_ospf_advanced(model, proc),
+        OspfAreaRange {
+            area_id,
+            prefix,
+            not_advertise,
+            cost,
+        },
+    );
+    true
+}
+
+fn record_junos_area_range(
+    area_s: &str,
+    pfx_s: &str,
+    not_advertise: bool,
+    proc: &mut OspfProcess,
+    model: &mut NeutralConfig,
+) -> bool {
+    let Some(area_id) = parse_ospf_area(area_s) else {
+        return false;
+    };
+    let Ok(pfx) = pfx_s.parse::<Ipv4Prefix>() else {
+        return false;
+    };
+    proc.areas.entry(area_id).or_insert(OspfArea {
+        id: area_id,
+        stub: false,
+        nssa: false,
+    });
+    upsert_area_range(
+        ensure_ospf_advanced(model, proc),
+        OspfAreaRange {
+            area_id,
+            prefix: pfx.canonical(),
+            not_advertise,
+            cost: None,
+        },
+    );
+    true
+}
 
 fn ensure_ospf_advanced<'a>(
     model: &'a mut NeutralConfig,
@@ -160,6 +328,8 @@ fn lower_ios_eos_area_line(rest: &str, proc: &mut OspfProcess, model: &mut Neutr
             }
             true
         }
+        "virtual-link" => tokens.len() == 3 && record_virtual_link(area_id, tokens[2], proc, model),
+        "range" => lower_ios_eos_area_range(area_id, &tokens, proc, model),
         _ => false,
     }
 }
@@ -497,6 +667,34 @@ fn emit_ios_eos_ospf_area_lines(
                 }
                 tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
             }
+        }
+    }
+    if let Some(a) = adv {
+        for vl in &a.virtual_links {
+            tree.add_child(
+                ospf_id,
+                &format!(
+                    "area {} virtual-link {}",
+                    vl.transit_area.id, vl.peer_router_id
+                ),
+                check_idempotency,
+                check_idempotency,
+            )?;
+        }
+        for range in &a.area_ranges {
+            let mask = prefix_len_to_subnet_mask(range.prefix.prefix_len());
+            let mut line = format!(
+                "area {} range {} {mask}",
+                range.area_id,
+                range.prefix.addr()
+            );
+            if range.not_advertise {
+                line.push_str(" not-advertise");
+            }
+            if let Some(c) = range.cost {
+                let _ = write!(line, " cost {c}");
+            }
+            tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
         }
     }
     Ok(())
@@ -919,6 +1117,24 @@ pub fn lower_junos_ospf_advanced_tokens(
                 .insert((*iface).to_string(), nt);
             true
         }
+        ["area", area_s, "virtual-link", "neighbor-id", peer_s] => parse_ospf_area(area_s)
+            .is_some_and(|transit_id| record_virtual_link(transit_id, peer_s, proc, model)),
+        [
+            "area",
+            _backbone_s,
+            "virtual-link",
+            "neighbor-id",
+            peer_s,
+            "transit-area",
+            transit_s,
+        ] => parse_ospf_area(transit_s)
+            .is_some_and(|transit_id| record_virtual_link(transit_id, peer_s, proc, model)),
+        ["area", area_s, "area-range", pfx_s] => {
+            record_junos_area_range(area_s, pfx_s, false, proc, model)
+        }
+        ["area", area_s, "area-range", pfx_s, "restrict"] => {
+            record_junos_area_range(area_s, pfx_s, true, proc, model)
+        }
         ["overload"] => {
             ensure_ospf_advanced(model, proc).max_metric_router_lsa = true;
             true
@@ -1168,6 +1384,29 @@ pub fn emit_junos_ospf_advanced(
                 false,
             )?;
         }
+    }
+    for vl in &adv.virtual_links {
+        let dotted = hier_config_ir::format_ospf_area_dotted(vl.transit_area.id);
+        tree.add_child(
+            tree.root,
+            &format!(
+                "set protocols ospf area {dotted} virtual-link neighbor-id {}",
+                vl.peer_router_id
+            ),
+            false,
+            false,
+        )?;
+    }
+    for range in &adv.area_ranges {
+        let dotted = hier_config_ir::format_ospf_area_dotted(range.area_id);
+        let mut line = format!(
+            "set protocols ospf area {dotted} area-range {}",
+            range.prefix
+        );
+        if range.not_advertise {
+            line.push_str(" restrict");
+        }
+        tree.add_child(tree.root, &line, false, false)?;
     }
     if adv.max_metric_router_lsa {
         tree.add_child(tree.root, "set protocols ospf overload", false, false)?;
