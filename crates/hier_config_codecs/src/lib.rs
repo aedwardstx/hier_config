@@ -13,6 +13,7 @@ pub mod eigrp_rip_codecs;
 pub mod evpn_topo_codecs;
 pub mod f5_tmsh_codecs;
 pub mod firewall_codecs;
+pub mod firewall_manager;
 pub mod frr_cumulus_codecs;
 pub mod ipv6_routing_codecs;
 pub mod lb_codecs;
@@ -37,6 +38,14 @@ use hier_config_ir::{
 pub use checkpoint_codecs::parse_checkpoint_config;
 pub use cisco_asa_codecs::parse_cisco_asa_config;
 pub use f5_tmsh_codecs::parse_f5_tmsh_config;
+pub use firewall_manager::{
+    FortiManagerAddress, FortiManagerAdom, FortiManagerDevice, FortiManagerPolicy,
+    FortiManagerPolicyPackage, ManagerStaticRoute, PanoramaAddressGroup, PanoramaAddressObject,
+    PanoramaDeviceGroup, PanoramaExport, PanoramaManagedDevice, PanoramaSecurityRule,
+    PanoramaServiceObject, flatten_fortimanager_all, flatten_fortimanager_device,
+    flatten_fortimanager_device_with_base, flatten_panorama_all, flatten_panorama_device,
+    flatten_panorama_device_with_base, parse_fortimanager_adom_json, parse_panorama_export_json,
+};
 pub use frr_cumulus_codecs::parse_frr_cumulus_sonic_config;
 pub use lb_codecs::{
     LbVendor, emit_a10_slb, emit_f5_bigip_lb, emit_haproxy_lb, emit_lb_config, parse_a10_slb,
