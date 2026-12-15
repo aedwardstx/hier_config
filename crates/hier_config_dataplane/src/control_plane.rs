@@ -2982,7 +2982,13 @@ fn evaluate_default_originate(
     }
 
     let final_nh = ctx.next_hop.unwrap_or(advertised_nh);
-    cached_igp_cost(local_rib, route_arena, final_nh, igp_cost_cache)?;
+    resolve_bgp_next_hop_cost_for_prefix(
+        local_rib,
+        route_arena,
+        default_prefix,
+        final_nh,
+        igp_cost_cache,
+    )?;
 
     let attrs = attr_cache.intern_owned(ctx.as_path, Vec::new(), ctx.communities);
     Some(ConvBgpRoute {
@@ -3226,7 +3232,7 @@ fn evaluate_bgp_advertisement_no_policy(
         return None;
     }
 
-    cached_igp_cost(local_rib, route_arena, final_nh, igp_cost_cache)?;
+    resolve_bgp_next_hop_cost_for_prefix(local_rib, route_arena, prefix, final_nh, igp_cost_cache)?;
 
     Some(ConvBgpRoute {
         prefix,
@@ -3404,7 +3410,7 @@ fn evaluate_bgp_advertisement(
     }
 
     let final_nh = ctx.next_hop.unwrap_or(advertised_nh);
-    cached_igp_cost(local_rib, route_arena, final_nh, igp_cost_cache)?;
+    resolve_bgp_next_hop_cost_for_prefix(local_rib, route_arena, prefix, final_nh, igp_cost_cache)?;
 
     let attrs = attr_cache.intern_owned(ctx.as_path, confed_as_path, ctx.communities);
 
@@ -3796,6 +3802,38 @@ fn cached_igp_cost(
     });
     cache.insert(ip, cost);
     cost
+}
+
+/// Resolves IGP reachability and metric to `ip` for a BGP candidate route
+/// advertising `route_prefix`, rejecting self-recursive resolution (where `ip`
+/// resolves through `route_prefix` itself) or mutual recursion loops involving
+/// `route_prefix`.
+fn resolve_bgp_next_hop_cost_for_prefix(
+    rib: Option<&PackedVrfRib>,
+    route_arena: &RouteArena,
+    route_prefix: IpPrefix,
+    ip: IpAddr,
+    cache: &mut FxHashMap<IpAddr, Option<u32>>,
+) -> Option<u32> {
+    let packed_rib = rib?;
+    let (matched_prefix, entries) = longest_prefix_match_packed(packed_rib, route_arena, ip)?;
+    if matched_prefix == route_prefix {
+        return None;
+    }
+    let all_direct = entries.iter().all(|entry| {
+        route_arena
+            .next_hop_groups
+            .get(entry.nh_group)
+            .is_some_and(|nhs| {
+                nhs.iter()
+                    .all(|nh| !matches!(nh, CompactNextHop::Ip { .. }))
+            })
+    });
+    if all_direct {
+        return cached_igp_cost(Some(packed_rib), route_arena, ip, cache);
+    }
+    let mut visited = [route_prefix; MAX_RECURSION_DEPTH + 2];
+    resolve_igp_next_hop_cost_packed(packed_rib, route_arena, ip, 0, &mut visited, 1)
 }
 
 fn is_ip_reachable_in_rib(
@@ -6027,5 +6065,111 @@ mod direct_rib_parity_tests {
         for (vrf, expected_rib) in &ref_vrf_ribs {
             assert_eq!(direct_packed[vrf].to_vrf_rib(&direct_arena), *expected_rib);
         }
+    }
+
+    #[test]
+    fn bgp_resolution_loop_rejects_self_recursive_ibgp_and_falls_back_to_ebgp() {
+        use hier_config_ir::{
+            BgpNeighbor, BgpProcess, NeutralDeviceConfig, RoutePolicy, RoutePolicyAction,
+            RoutePolicyStatement,
+        };
+        use hier_config_topology::NetworkSnapshot;
+
+        let make_iface = |name: &str, ip: &str| {
+            let mut iface = NeutralInterface::new(name);
+            iface.ipv4_addresses.push(ip.parse().expect("valid ipv4"));
+            iface
+        };
+
+        // r1 (AS 65001): iBGP default-originate -> r2 (12.12.12.1)
+        let mut r1 = NeutralConfig::new();
+        r1.interfaces.insert(
+            "Ethernet1/2".into(),
+            make_iface("Ethernet1/2", "12.12.12.2/30"),
+        );
+        r1.interfaces
+            .insert("Loopback0".into(), make_iface("Loopback0", "1.1.1.1/32"));
+        let mut r1_bgp = BgpProcess::new(65001);
+        r1_bgp.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
+        let mut r1_nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(12, 12, 12, 1)));
+        r1_nbr.remote_as = Some(65001);
+        r1_nbr.default_originate = true;
+        r1_bgp.neighbors.insert(r1_nbr.peer_ip, r1_nbr);
+        r1.bgp_processes.push(r1_bgp);
+
+        // r2 (AS 65001): iBGP from r1 with IBGP_IN (set ip next-hop 5.5.5.5, local-pref 300),
+        // eBGP from r3 (10.10.10.2).
+        let mut r2 = NeutralConfig::new();
+        r2.interfaces.insert(
+            "Ethernet1/1".into(),
+            make_iface("Ethernet1/1", "10.10.10.1/30"),
+        );
+        r2.interfaces.insert(
+            "Ethernet1/2".into(),
+            make_iface("Ethernet1/2", "12.12.12.1/30"),
+        );
+        r2.interfaces
+            .insert("Loopback0".into(), make_iface("Loopback0", "2.2.2.2/32"));
+        let mut ibgp_in_stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
+        ibgp_in_stmt.set_next_hop = Some(IpAddr::V4(Ipv4Addr::new(5, 5, 5, 5)));
+        ibgp_in_stmt.set_local_preference = Some(300);
+        r2.route_policies.insert(
+            "IBGP_IN".into(),
+            RoutePolicy {
+                name: "IBGP_IN".into(),
+                statements: vec![ibgp_in_stmt],
+            },
+        );
+        let mut r2_bgp = BgpProcess::new(65001);
+        r2_bgp.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
+        let mut r2_to_r1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(12, 12, 12, 2)));
+        r2_to_r1.remote_as = Some(65001);
+        r2_to_r1.import_policy = Some("IBGP_IN".into());
+        r2_bgp.neighbors.insert(r2_to_r1.peer_ip, r2_to_r1);
+        let mut r2_to_r3 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 10, 10, 2)));
+        r2_to_r3.remote_as = Some(65002);
+        r2_bgp.neighbors.insert(r2_to_r3.peer_ip, r2_to_r3);
+        r2.bgp_processes.push(r2_bgp);
+
+        // r3 (AS 65002): eBGP default-originate -> r2 (10.10.10.1)
+        let mut r3 = NeutralConfig::new();
+        r3.interfaces.insert(
+            "Ethernet1/1".into(),
+            make_iface("Ethernet1/1", "10.10.10.2/30"),
+        );
+        r3.interfaces
+            .insert("Loopback0".into(), make_iface("Loopback0", "3.3.3.3/32"));
+        let mut r3_bgp = BgpProcess::new(65002);
+        r3_bgp.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
+        let mut r3_nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 10, 10, 1)));
+        r3_nbr.remote_as = Some(65001);
+        r3_nbr.default_originate = true;
+        r3_bgp.neighbors.insert(r3_nbr.peer_ip, r3_nbr);
+        r3.bgp_processes.push(r3_bgp);
+
+        let snapshot = NetworkSnapshot::new()
+            .with_device("r1", NeutralDeviceConfig::from_model(r1))
+            .with_device("r2", NeutralDeviceConfig::from_model(r2))
+            .with_device("r3", NeutralDeviceConfig::from_model(r3));
+
+        let dp = crate::Dataplane::from_snapshot(&snapshot);
+        assert!(
+            dp.report().converged,
+            "bgp-resolution-loop must converge without oscillating: {:?}",
+            dp.report()
+        );
+        let default_pfx: IpPrefix = "0.0.0.0/0".parse().expect("valid default prefix");
+        let r2_default = dp
+            .vrf_rib("r2", DEFAULT_VRF)
+            .and_then(|rib| rib.routes_for_prefix(default_pfx))
+            .expect("r2 must install fallback eBGP default route");
+        assert!(
+            r2_default.iter().any(|r| r.protocol == RouteProtocol::Ebgp),
+            "r2 must install eBGP 0.0.0.0/0 from r3 after rejecting self-recursive iBGP route, got: {r2_default:?}"
+        );
+        assert!(
+            !r2_default.iter().any(|r| r.protocol == RouteProtocol::Ibgp),
+            "r2 must NOT install self-recursive iBGP 0.0.0.0/0 via 5.5.5.5, got: {r2_default:?}"
+        );
     }
 }
