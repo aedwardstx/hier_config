@@ -84,7 +84,7 @@ pub use fib::{
 pub use firewall::{
     CompiledZonePolicy, FirewallSessionEntry, FirewallSessionTable, ZonePolicyDecision,
     build_return_flow, compile_zone_policy_to_bdds, evaluate_zone_transition,
-    interface_security_zone, zone_rule_matches_flow,
+    interface_security_zone, zone_policy_line_reachability, zone_rule_matches_flow,
 };
 pub use header_space::{
     Flow, HeaderError, HeaderSpace, IpPrefix, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,

@@ -7,15 +7,17 @@ use std::net::IpAddr;
 use hier_config_ir::firewall::ApplicationGroup;
 use hier_config_ir::{
     AclAction, IpPrefix, IpProtocol, NeutralConfig, PortRange as IrPortRange, SecurityZone,
-    ZonePolicyRule, resolve_firewall_application,
+    ServiceObjectEntry, ZonePolicyRule, resolve_firewall_application,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::acl::ShadowedLine;
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::header_space::{
     Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
     PortRange as HsPortRange, TcpFlags,
 };
+use crate::nat_pbr::{resolve_network_object_group, resolve_service_object_group};
 
 /// A single stateful firewall session installed when a forward packet matches
 /// a stateful permit [`ZonePolicyRule`].
@@ -445,10 +447,10 @@ pub fn compile_zone_policy_to_bdds(
     let mut deny_bdd = BddId::FALSE;
 
     for rule in &config.zone_policies {
-        if !rule.matches_zones(src_zone, dst_zone) {
+        if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
             continue;
         }
-        let rule_bdd = encode_zone_rule_bdd(arena, rule, &config.application_groups)?;
+        let rule_bdd = encode_zone_rule_bdd(arena, rule, config)?;
         let effective = arena.diff(rule_bdd, matched)?;
         match rule.action {
             AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
@@ -478,28 +480,90 @@ pub fn compile_zone_policy_to_bdds(
     })
 }
 
+/// Identifies shadowed or independently unmatchable [`ZonePolicyRule`] entries
+/// applicable to `(src_zone, dst_zone)` on `config`.
+///
+/// Uses the same header-space BDD encoding as [`compile_zone_policy_to_bdds`].
+/// Disabled rules (`!rule.enabled`) are skipped. Returned [`ShadowedLine`]
+/// `line_index` and `blocking_lines` values are zero-based indices into
+/// `config.zone_policies`.
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn zone_policy_line_reachability(
+    arena: &mut BddArena,
+    config: &NeutralConfig,
+    src_zone: &str,
+    dst_zone: &str,
+) -> Result<Vec<ShadowedLine>, BddLimitError> {
+    let mut covered = BddId::FALSE;
+    let mut prior_effective_bdds: Vec<(usize, BddId)> = Vec::new();
+    let mut shadowed = Vec::new();
+
+    for (idx, rule) in config.zone_policies.iter().enumerate() {
+        if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
+            continue;
+        }
+        let rule_bdd = encode_zone_rule_bdd(arena, rule, config)?;
+        if !arena.is_sat(rule_bdd) {
+            shadowed.push(ShadowedLine {
+                line_index: idx,
+                line_name: Some(rule.name.clone()),
+                blocking_lines: Vec::new(),
+                independently_unmatchable: true,
+            });
+            continue;
+        }
+        let uncovered = arena.diff(rule_bdd, covered)?;
+        if arena.is_sat(uncovered) {
+            prior_effective_bdds.push((idx, uncovered));
+            covered = arena.or(covered, rule_bdd)?;
+        } else {
+            let mut blocking_lines = Vec::new();
+            for &(prev_idx, prev_eff) in &prior_effective_bdds {
+                let overlap = arena.and(prev_eff, rule_bdd)?;
+                if arena.is_sat(overlap) {
+                    blocking_lines.push(prev_idx);
+                }
+            }
+            shadowed.push(ShadowedLine {
+                line_index: idx,
+                line_name: Some(rule.name.clone()),
+                blocking_lines,
+                independently_unmatchable: false,
+            });
+        }
+    }
+
+    Ok(shadowed)
+}
+
 fn encode_zone_rule_bdd(
     arena: &mut BddArena,
     rule: &ZonePolicyRule,
-    application_groups: &BTreeMap<String, ApplicationGroup>,
+    config: &NeutralConfig,
 ) -> Result<BddId, BddLimitError> {
     let mut acc = BddId::TRUE;
 
-    if !rule.src_prefixes.is_empty() {
-        let mut disj = BddId::FALSE;
-        for &pfx in &rule.src_prefixes {
-            let bdd = encode_src_ir_prefix(arena, pfx)?;
-            disj = arena.or(disj, bdd)?;
-        }
+    if !rule.src_prefixes.is_empty() || !rule.src_object_groups.is_empty() {
+        let disj = encode_zone_prefix_set(
+            arena,
+            &rule.src_prefixes,
+            &rule.src_object_groups,
+            config,
+            true,
+        )?;
         acc = arena.and(acc, disj)?;
     }
 
-    if !rule.dst_prefixes.is_empty() {
-        let mut disj = BddId::FALSE;
-        for &pfx in &rule.dst_prefixes {
-            let bdd = encode_dst_ir_prefix(arena, pfx)?;
-            disj = arena.or(disj, bdd)?;
-        }
+    if !rule.dst_prefixes.is_empty() || !rule.dst_object_groups.is_empty() {
+        let disj = encode_zone_prefix_set(
+            arena,
+            &rule.dst_prefixes,
+            &rule.dst_object_groups,
+            config,
+            false,
+        )?;
         acc = arena.and(acc, disj)?;
     }
 
@@ -513,11 +577,8 @@ fn encode_zone_rule_bdd(
     }
 
     if !rule.dst_ports.is_empty() {
-        let tcp = HeaderSpace::encode_ip_protocol(arena, 6)?;
-        let udp = HeaderSpace::encode_ip_protocol(arena, 17)?;
-        let l4 = arena.or(tcp, udp)?;
+        let l4 = encode_tcp_or_udp(arena)?;
         acc = arena.and(acc, l4)?;
-
         let mut disj = BddId::FALSE;
         for &range in &rule.dst_ports {
             let bdd = encode_dst_ir_port_range(arena, range)?;
@@ -527,29 +588,133 @@ fn encode_zone_rule_bdd(
     }
 
     if !rule.applications.is_empty() {
-        let mut disj = BddId::FALSE;
-        for app in &rule.applications {
-            for leaf in expand_application_name(app, application_groups) {
-                if leaf.trim().eq_ignore_ascii_case("dns") {
-                    let tcp = encode_ip_protocol(arena, IpProtocol::Tcp)?;
-                    let udp = encode_ip_protocol(arena, IpProtocol::Udp)?;
-                    let l4 = arena.or(tcp, udp)?;
-                    let port_bdd = encode_dst_ir_port_range(arena, IrPortRange::single(53))?;
-                    let app_bdd = arena.and(l4, port_bdd)?;
-                    disj = arena.or(disj, app_bdd)?;
-                } else if let Some((proto, port)) = resolve_firewall_application(&leaf) {
-                    let mut app_bdd = encode_ip_protocol(arena, proto)?;
-                    if let Some(range) = port {
-                        let port_bdd = encode_dst_ir_port_range(arena, range)?;
-                        app_bdd = arena.and(app_bdd, port_bdd)?;
-                    }
-                    disj = arena.or(disj, app_bdd)?;
-                }
-            }
-        }
+        let disj = encode_zone_applications(arena, &rule.applications, config)?;
         acc = arena.and(acc, disj)?;
     }
 
+    Ok(acc)
+}
+
+fn encode_zone_prefix_set(
+    arena: &mut BddArena,
+    prefixes: &[IpPrefix],
+    object_groups: &hier_config_ir::SharedStrSet,
+    config: &NeutralConfig,
+    is_src: bool,
+) -> Result<BddId, BddLimitError> {
+    let mut disj = BddId::FALSE;
+    for &pfx in prefixes {
+        let bdd = if is_src {
+            encode_src_ir_prefix(arena, pfx)?
+        } else {
+            encode_dst_ir_prefix(arena, pfx)?
+        };
+        disj = arena.or(disj, bdd)?;
+    }
+    for group in object_groups {
+        for pfx in resolve_network_object_group(config, group) {
+            let ip_pfx = IpPrefix::V4(pfx);
+            let bdd = if is_src {
+                encode_src_ir_prefix(arena, ip_pfx)?
+            } else {
+                encode_dst_ir_prefix(arena, ip_pfx)?
+            };
+            disj = arena.or(disj, bdd)?;
+        }
+    }
+    Ok(disj)
+}
+
+fn encode_zone_applications(
+    arena: &mut BddArena,
+    applications: &hier_config_ir::SharedStrSet,
+    config: &NeutralConfig,
+) -> Result<BddId, BddLimitError> {
+    let mut disj = BddId::FALSE;
+    for app in applications {
+        for leaf in expand_application_name(app, &config.application_groups) {
+            let leaf_bdd = encode_zone_application_leaf(arena, &leaf, config)?;
+            disj = arena.or(disj, leaf_bdd)?;
+        }
+    }
+    Ok(disj)
+}
+
+fn encode_zone_application_leaf(
+    arena: &mut BddArena,
+    leaf: &str,
+    config: &NeutralConfig,
+) -> Result<BddId, BddLimitError> {
+    if leaf.trim().eq_ignore_ascii_case("dns") {
+        let l4 = encode_tcp_or_udp(arena)?;
+        let port_bdd = encode_dst_ir_port_range(arena, IrPortRange::single(53))?;
+        return arena.and(l4, port_bdd);
+    }
+    if let Some((proto, port)) = resolve_firewall_application(leaf) {
+        let mut app_bdd = encode_ip_protocol(arena, proto)?;
+        if let Some(range) = port {
+            let port_bdd = encode_dst_ir_port_range(arena, range)?;
+            app_bdd = arena.and(app_bdd, port_bdd)?;
+        }
+        return Ok(app_bdd);
+    }
+    if config.service_object_groups.contains_key(leaf) {
+        let mut disj = BddId::FALSE;
+        for entry in resolve_service_object_group(config, leaf) {
+            let entry_bdd = encode_service_object_entry(arena, &entry)?;
+            disj = arena.or(disj, entry_bdd)?;
+        }
+        return Ok(disj);
+    }
+    Ok(BddId::FALSE)
+}
+
+fn encode_tcp_or_udp(arena: &mut BddArena) -> Result<BddId, BddLimitError> {
+    let tcp = HeaderSpace::encode_ip_protocol(arena, 6)?;
+    let udp = HeaderSpace::encode_ip_protocol(arena, 17)?;
+    arena.or(tcp, udp)
+}
+
+fn encode_service_object_entry(
+    arena: &mut BddArena,
+    entry: &ServiceObjectEntry,
+) -> Result<BddId, BddLimitError> {
+    let mut acc = encode_ip_protocol(arena, entry.protocol)?;
+    if !entry.src_ports.is_empty() {
+        let tcp = HeaderSpace::encode_ip_protocol(arena, 6)?;
+        let udp = HeaderSpace::encode_ip_protocol(arena, 17)?;
+        let l4 = arena.or(tcp, udp)?;
+        acc = arena.and(acc, l4)?;
+        let mut disj = BddId::FALSE;
+        for &range in &entry.src_ports {
+            let Ok(hs) = HsPortRange::new(range.start(), range.end()) else {
+                continue;
+            };
+            let bdd = HeaderSpace::encode_src_port_range(arena, hs)?;
+            disj = arena.or(disj, bdd)?;
+        }
+        acc = arena.and(acc, disj)?;
+    }
+    if !entry.dst_ports.is_empty() {
+        let tcp = HeaderSpace::encode_ip_protocol(arena, 6)?;
+        let udp = HeaderSpace::encode_ip_protocol(arena, 17)?;
+        let l4 = arena.or(tcp, udp)?;
+        acc = arena.and(acc, l4)?;
+        let mut disj = BddId::FALSE;
+        for &range in &entry.dst_ports {
+            let bdd = encode_dst_ir_port_range(arena, range)?;
+            disj = arena.or(disj, bdd)?;
+        }
+        acc = arena.and(acc, disj)?;
+    }
+    if let Some(icmp_type) = entry.icmp_type {
+        let t = HeaderSpace::encode_icmp_type(arena, icmp_type)?;
+        acc = arena.and(acc, t)?;
+    }
+    if let Some(icmp_code) = entry.icmp_code {
+        let c = HeaderSpace::encode_icmp_code(arena, icmp_code)?;
+        acc = arena.and(acc, c)?;
+    }
     Ok(acc)
 }
 
@@ -801,5 +966,125 @@ mod tests {
             tcp_flow(22),
             &groups
         ));
+    }
+
+    #[test]
+    fn zone_policy_line_reachability_detects_single_rule_shadowing_and_skips_disabled() {
+        let mut cfg = NeutralConfig::new();
+        cfg.network_object_groups.insert(
+            "CORP_NET".to_string(),
+            Arc::new(hier_config_ir::NetworkObjectGroup {
+                name: "CORP_NET".to_string(),
+                prefixes: vec!["10.0.0.0/16".parse().expect("prefix")],
+                nested_groups: Vec::new(),
+            }),
+        );
+        // Rule 0: disabled permit-any (must NOT shadow later rules)
+        cfg.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("disabled-any", AclAction::Permit)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_enabled(false),
+        ));
+        // Rule 1: permit CORP_NET -> any https
+        cfg.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("allow-corp-https", AclAction::Permit)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_src_object_group("CORP_NET")
+                .with_application("https"),
+        ));
+        // Rule 2: shadowed subset 10.0.1.0/24 -> any tcp/443
+        cfg.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("deny-branch-https", AclAction::Deny)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_src_prefix("10.0.1.0/24".parse().expect("prefix"))
+                .with_ip_protocol(IpProtocol::Tcp)
+                .with_dst_port(IrPortRange::single(443)),
+        ));
+        // Rule 3: independently unmatchable (unknown application)
+        cfg.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("unknown-app", AclAction::Permit)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_application("nonexistent-app-xyz"),
+        ));
+
+        let mut arena = BddArena::new();
+        let shadowed =
+            zone_policy_line_reachability(&mut arena, &cfg, "TRUST", "UNTRUST").expect("reach");
+        assert_eq!(shadowed.len(), 2);
+        assert_eq!(shadowed[0].line_index, 2);
+        assert_eq!(shadowed[0].line_name.as_deref(), Some("deny-branch-https"));
+        assert_eq!(shadowed[0].blocking_lines, vec![1]);
+        assert!(!shadowed[0].independently_unmatchable);
+
+        assert_eq!(shadowed[1].line_index, 3);
+        assert_eq!(shadowed[1].line_name.as_deref(), Some("unknown-app"));
+        assert!(shadowed[1].blocking_lines.is_empty());
+        assert!(shadowed[1].independently_unmatchable);
+    }
+
+    #[test]
+    fn zone_policy_line_reachability_detects_multi_rule_union_shadowing() {
+        let mut cfg = NeutralConfig::new();
+        // Rule 0 + Rule 1 together cover 10.0.0.0/24 completely
+        cfg.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("allow-low-half", AclAction::Permit)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_src_prefix("10.0.0.0/25".parse().expect("prefix")),
+        ));
+        cfg.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("allow-high-half", AclAction::Permit)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_src_prefix("10.0.0.128/25".parse().expect("prefix")),
+        ));
+        // Rule 2: shadowed by the union of Rule 0 and Rule 1
+        cfg.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("deny-full-24", AclAction::Deny)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_src_prefix("10.0.0.0/24".parse().expect("prefix")),
+        ));
+
+        let mut arena = BddArena::new();
+        let shadowed =
+            zone_policy_line_reachability(&mut arena, &cfg, "TRUST", "UNTRUST").expect("reach");
+        assert_eq!(shadowed.len(), 1);
+        assert_eq!(shadowed[0].line_index, 2);
+        assert_eq!(shadowed[0].line_name.as_deref(), Some("deny-full-24"));
+        assert_eq!(shadowed[0].blocking_lines, vec![0, 1]);
+        assert!(!shadowed[0].independently_unmatchable);
+    }
+
+    #[test]
+    fn zone_policy_line_reachability_isolates_distinct_zone_pairs() {
+        let mut cfg = NeutralConfig::new();
+        cfg.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("trust-to-untrust-all", AclAction::Permit)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST"),
+        ));
+        cfg.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("dmz-to-untrust-https", AclAction::Permit)
+                .with_src_zone("DMZ")
+                .with_dst_zone("UNTRUST")
+                .with_application("https"),
+        ));
+
+        let mut arena = BddArena::new();
+        assert!(
+            zone_policy_line_reachability(&mut arena, &cfg, "TRUST", "UNTRUST")
+                .expect("trust")
+                .is_empty()
+        );
+        assert!(
+            zone_policy_line_reachability(&mut arena, &cfg, "DMZ", "UNTRUST")
+                .expect("dmz")
+                .is_empty()
+        );
     }
 }

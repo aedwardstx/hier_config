@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use hier_config_dataplane::RibNextHop;
+use hier_config_dataplane::firewall::expand_application_name;
 use hier_config_dataplane::{
     BddArena, BddId, BddLimitError, CompactNextHop, DEFAULT_MAX_BDD_NODES, Dataplane,
     FactoredReachabilityEngine, FddArena, FddField, FddId, Flow, FlowDisposition, HeaderError,
@@ -25,8 +26,9 @@ use hier_config_dataplane::{
     MAX_TRACEROUTE_HOPS, PackedRibEntry, PackedVrfRib, PortRange as HsPortRange, PrefixId,
     RouteArena, RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch,
     Trace, TracerouteEngine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds,
-    expand_object_groups_cow, filter_line_reachability, ipv6_filter_line_reachability, test_filter,
-    test_ipv6_filter,
+    expand_object_groups_cow, filter_line_reachability, ipv6_filter_line_reachability,
+    resolve_network_object_group, resolve_service_object_group, test_filter, test_ipv6_filter,
+    zone_policy_line_reachability,
 };
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpPrefix as IrIpPrefix, StructureId, StructureKind, SwitchportMode,
@@ -1351,9 +1353,6 @@ impl FilterLineReachabilityQuestion {
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
-        type ShadowedCache<L> =
-            BTreeMap<usize, Vec<(Vec<L>, Vec<hier_config_dataplane::ShadowedLine>)>>;
-
         let max_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
         let columns = vec![
             AnswerColumn::new("node", AnswerColumnType::String),
@@ -1367,6 +1366,7 @@ impl FilterLineReachabilityQuestion {
 
         let mut v4_cache: ShadowedCache<hier_config_ir::AclLine> = BTreeMap::new();
         let mut v6_cache: ShadowedCache<hier_config_ir::Ipv6AclLine> = BTreeMap::new();
+        let mut zone_cache: ShadowedCache<ResolvedZoneRuleKey> = BTreeMap::new();
         let mut rows = Vec::new();
         for (node_name, device) in snapshot.devices() {
             if !matches_filter_list(&self.nodes, node_name) {
@@ -1411,10 +1411,177 @@ impl FilterLineReachabilityQuestion {
                     rows.push(shadowed_line_row(node_name, acl_name, "ipv6", shadowed));
                 }
             }
+            if !device.model.zone_policies.is_empty() {
+                self.append_zone_policy_shadowed_rows(
+                    node_name,
+                    &device.model,
+                    max_nodes,
+                    &mut zone_cache,
+                    &mut rows,
+                )?;
+            }
         }
 
         Ok(AnswerTable::new("filter_line_reachability", columns).with_rows(rows))
     }
+
+    fn append_zone_policy_shadowed_rows(
+        &self,
+        node_name: &str,
+        model: &hier_config_ir::NeutralConfig,
+        max_nodes: usize,
+        zone_cache: &mut ShadowedCache<ResolvedZoneRuleKey>,
+        rows: &mut Vec<AnswerRow>,
+    ) -> Result<(), QuestionError> {
+        for (src_zone, dst_zone) in collect_zone_policy_pairs(model) {
+            let policy_name = format!("{src_zone}->{dst_zone}");
+            if !matches_filter_list(&self.filters, &policy_name) {
+                continue;
+            }
+            let key = resolve_zone_policy_key(model, src_zone, dst_zone);
+            if key.is_empty() {
+                continue;
+            }
+            let bucket = zone_cache.entry(key.len()).or_default();
+            let shadowed_lines = if let Some((_, cached)) =
+                bucket.iter().find(|(cached_key, _)| cached_key == &key)
+            {
+                cached.clone()
+            } else {
+                let mut bdd = BddArena::with_max_nodes(max_nodes);
+                let computed = zone_policy_line_reachability(&mut bdd, model, src_zone, dst_zone)?;
+                bucket.push((key, computed.clone()));
+                computed
+            };
+            for shadowed in &shadowed_lines {
+                rows.push(shadowed_line_row(
+                    node_name,
+                    &policy_name,
+                    "zone_policy",
+                    shadowed,
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+type ShadowedCache<L> = BTreeMap<usize, Vec<(Vec<L>, Vec<hier_config_dataplane::ShadowedLine>)>>;
+
+#[derive(PartialEq, Eq)]
+struct ResolvedZoneRuleKey {
+    rule_index: usize,
+    name: String,
+    has_src_constraint: bool,
+    src_prefixes: Vec<IrIpPrefix>,
+    has_dst_constraint: bool,
+    dst_prefixes: Vec<IrIpPrefix>,
+    ip_protocols: Vec<hier_config_ir::IpProtocol>,
+    dst_ports: Vec<hier_config_ir::PortRange>,
+    has_app_constraint: bool,
+    expanded_apps: Vec<String>,
+    resolved_services: Vec<hier_config_ir::ServiceObjectEntry>,
+}
+
+fn collect_zone_policy_pairs(config: &hier_config_ir::NeutralConfig) -> BTreeSet<(&str, &str)> {
+    let mut pairs = BTreeSet::new();
+    for rule in &config.zone_policies {
+        if !rule.enabled {
+            continue;
+        }
+        let srcs: Vec<&str> = if rule.src_zones.is_empty() {
+            vec!["any"]
+        } else {
+            rule.src_zones
+                .iter()
+                .map(|z| {
+                    if z.eq_ignore_ascii_case("any") {
+                        "any"
+                    } else {
+                        z
+                    }
+                })
+                .collect()
+        };
+        let dsts: Vec<&str> = if rule.dst_zones.is_empty() {
+            vec!["any"]
+        } else {
+            rule.dst_zones
+                .iter()
+                .map(|z| {
+                    if z.eq_ignore_ascii_case("any") {
+                        "any"
+                    } else {
+                        z
+                    }
+                })
+                .collect()
+        };
+        for &s in &srcs {
+            for &d in &dsts {
+                pairs.insert((s, d));
+            }
+        }
+    }
+    pairs
+}
+
+fn resolve_zone_policy_key(
+    config: &hier_config_ir::NeutralConfig,
+    src_zone: &str,
+    dst_zone: &str,
+) -> Vec<ResolvedZoneRuleKey> {
+    let mut key = Vec::new();
+    for (idx, rule) in config.zone_policies.iter().enumerate() {
+        if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
+            continue;
+        }
+        let has_src_constraint =
+            !rule.src_prefixes.is_empty() || !rule.src_object_groups.is_empty();
+        let mut src_prefixes = rule.src_prefixes.clone();
+        for group in &rule.src_object_groups {
+            for pfx in resolve_network_object_group(config, group) {
+                src_prefixes.push(IrIpPrefix::V4(pfx));
+            }
+        }
+
+        let has_dst_constraint =
+            !rule.dst_prefixes.is_empty() || !rule.dst_object_groups.is_empty();
+        let mut dst_prefixes = rule.dst_prefixes.clone();
+        for group in &rule.dst_object_groups {
+            for pfx in resolve_network_object_group(config, group) {
+                dst_prefixes.push(IrIpPrefix::V4(pfx));
+            }
+        }
+
+        let has_app_constraint = !rule.applications.is_empty();
+        let mut expanded_apps = Vec::new();
+        let mut resolved_services = Vec::new();
+        for app in &rule.applications {
+            for leaf in expand_application_name(app, &config.application_groups) {
+                if config.service_object_groups.contains_key(&leaf) {
+                    resolved_services.extend(resolve_service_object_group(config, &leaf));
+                } else {
+                    expanded_apps.push(leaf);
+                }
+            }
+        }
+
+        key.push(ResolvedZoneRuleKey {
+            rule_index: idx,
+            name: rule.name.clone(),
+            has_src_constraint,
+            src_prefixes,
+            has_dst_constraint,
+            dst_prefixes,
+            ip_protocols: rule.ip_protocols.clone(),
+            dst_ports: rule.dst_ports.clone(),
+            has_app_constraint,
+            expanded_apps,
+            resolved_services,
+        });
+    }
+    key
 }
 
 fn shadowed_line_row(
@@ -3420,5 +3587,236 @@ mod tests {
         );
 
         assert!(!dp.has_unpacked_ribs());
+    }
+
+    #[test]
+    fn filter_line_reachability_detects_zone_policy_shadowing_and_filters_by_policy_name() {
+        use hier_config_ir::{
+            IpProtocol, NeutralDeviceConfig, PortRange, SecurityZone, ZonePolicyRule,
+        };
+
+        let mut model = hier_config_ir::NeutralConfig::new();
+        model.security_zones.insert(
+            "TRUST".to_string(),
+            SecurityZone::new("TRUST").with_interface("port1"),
+        );
+        model.security_zones.insert(
+            "DMZ".to_string(),
+            SecurityZone::new("DMZ").with_interface("port2"),
+        );
+        model.security_zones.insert(
+            "UNTRUST".to_string(),
+            SecurityZone::new("UNTRUST").with_interface("port3"),
+        );
+
+        // TRUST->UNTRUST: rule 0 + rule 1 jointly shadow rule 2
+        model.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("trust-low-half", AclAction::Permit)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_src_prefix("10.0.0.0/25".parse().expect("prefix")),
+        ));
+        model.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("trust-high-half", AclAction::Permit)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_src_prefix("10.0.0.128/25".parse().expect("prefix")),
+        ));
+        model.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("trust-shadowed-24", AclAction::Deny)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_src_prefix("10.0.0.0/24".parse().expect("prefix")),
+        ));
+
+        // DMZ->UNTRUST: independent zone pair with single-rule shadowing (rule 3 shadows rule 4)
+        model.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("dmz-allow-all", AclAction::Permit)
+                .with_src_zone("DMZ")
+                .with_dst_zone("UNTRUST"),
+        ));
+        model.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("dmz-shadowed-https", AclAction::Deny)
+                .with_src_zone("DMZ")
+                .with_dst_zone("UNTRUST")
+                .with_ip_protocol(IpProtocol::Tcp)
+                .with_dst_port(PortRange::single(443)),
+        ));
+
+        // TRUST->DMZ: non-shadowed distinct zone pair
+        model.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("trust-to-dmz-ssh", AclAction::Permit)
+                .with_src_zone("TRUST")
+                .with_dst_zone("DMZ")
+                .with_application("ssh"),
+        ));
+
+        let snapshot =
+            NetworkSnapshot::new().with_device("fw1", NeutralDeviceConfig::from_model(model));
+
+        // Unfiltered query returns both shadowed zone policy rules (and 0 for TRUST->DMZ)
+        let all = FilterLineReachabilityQuestion::new()
+            .execute(&snapshot)
+            .expect("flr");
+        assert_eq!(all.len(), 2);
+
+        let dmz_row = &all.rows()[0];
+        assert_eq!(dmz_row.get("node"), Some(&AnswerValue::from("fw1")));
+        assert_eq!(
+            dmz_row.get("filter_name"),
+            Some(&AnswerValue::from("DMZ->UNTRUST"))
+        );
+        assert_eq!(
+            dmz_row.get("address_family"),
+            Some(&AnswerValue::from("zone_policy"))
+        );
+        assert_eq!(
+            dmz_row.get("unreachable_line_index"),
+            Some(&AnswerValue::from(4usize))
+        );
+        assert_eq!(
+            dmz_row.get("unreachable_line_name"),
+            Some(&AnswerValue::from("dmz-shadowed-https"))
+        );
+        assert_eq!(
+            dmz_row.get("blocking_lines"),
+            Some(&AnswerValue::List(vec![AnswerValue::from(3usize)]))
+        );
+        assert_eq!(
+            dmz_row.get("independently_unmatchable"),
+            Some(&AnswerValue::Bool(false))
+        );
+
+        let trust_row = &all.rows()[1];
+        assert_eq!(
+            trust_row.get("filter_name"),
+            Some(&AnswerValue::from("TRUST->UNTRUST"))
+        );
+        assert_eq!(
+            trust_row.get("unreachable_line_index"),
+            Some(&AnswerValue::from(2usize))
+        );
+        assert_eq!(
+            trust_row.get("unreachable_line_name"),
+            Some(&AnswerValue::from("trust-shadowed-24"))
+        );
+        assert_eq!(
+            trust_row.get("blocking_lines"),
+            Some(&AnswerValue::List(vec![
+                AnswerValue::from(0usize),
+                AnswerValue::from(1usize),
+            ]))
+        );
+
+        // Filter by zone policy name using with_filters(...)
+        let filtered = FilterLineReachabilityQuestion::new()
+            .with_filters(vec!["TRUST->UNTRUST".to_string()])
+            .execute(&snapshot)
+            .expect("filtered flr");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(
+            filtered.rows()[0].get("filter_name"),
+            Some(&AnswerValue::from("TRUST->UNTRUST"))
+        );
+        assert_eq!(
+            filtered.rows()[0].get("unreachable_line_name"),
+            Some(&AnswerValue::from("trust-shadowed-24"))
+        );
+    }
+
+    #[test]
+    fn filter_line_reachability_deduplicates_identical_fortios_zone_policies_across_firewalls() {
+        use hier_config_ir::{
+            NetworkObjectGroup, NeutralDeviceConfig, SecurityZone, ZonePolicyRule,
+        };
+
+        let shared_rules = vec![
+            Arc::new(
+                ZonePolicyRule::new("allow-corp-web", AclAction::Permit)
+                    .with_src_zone("LAN")
+                    .with_dst_zone("WAN")
+                    .with_src_object_group("CORP_SUBNETS")
+                    .with_application("https"),
+            ),
+            Arc::new(
+                ZonePolicyRule::new("shadowed-branch-web", AclAction::Deny)
+                    .with_src_zone("LAN")
+                    .with_dst_zone("WAN")
+                    .with_src_prefix("10.10.1.0/24".parse().expect("prefix"))
+                    .with_application("https"),
+            ),
+        ];
+
+        let mut snapshot = NetworkSnapshot::new();
+        // 20 identical FortiOS firewalls sharing the same zone policy template (all shadowed)
+        for i in 0..20 {
+            let mut model = hier_config_ir::NeutralConfig::new();
+            model
+                .security_zones
+                .insert("LAN".to_string(), SecurityZone::new("LAN"));
+            model
+                .security_zones
+                .insert("WAN".to_string(), SecurityZone::new("WAN"));
+            model.network_object_groups.insert(
+                "CORP_SUBNETS".to_string(),
+                Arc::new(NetworkObjectGroup {
+                    name: "CORP_SUBNETS".to_string(),
+                    prefixes: vec!["10.10.0.0/16".parse().expect("prefix")],
+                    nested_groups: Vec::new(),
+                }),
+            );
+            model.zone_policies.clone_from(&shared_rules);
+            snapshot = snapshot.with_device(
+                format!("fgt-{i:02}"),
+                NeutralDeviceConfig::from_model(model),
+            );
+        }
+
+        // 1 firewall with the same rule Arcs but a different CORP_SUBNETS prefix (NOT shadowed)
+        let mut distinct_model = hier_config_ir::NeutralConfig::new();
+        distinct_model
+            .security_zones
+            .insert("LAN".to_string(), SecurityZone::new("LAN"));
+        distinct_model
+            .security_zones
+            .insert("WAN".to_string(), SecurityZone::new("WAN"));
+        distinct_model.network_object_groups.insert(
+            "CORP_SUBNETS".to_string(),
+            Arc::new(NetworkObjectGroup {
+                name: "CORP_SUBNETS".to_string(),
+                prefixes: vec!["10.20.0.0/16".parse().expect("prefix")],
+                nested_groups: Vec::new(),
+            }),
+        );
+        distinct_model.zone_policies = shared_rules;
+        snapshot = snapshot.with_device(
+            "fgt-distinct",
+            NeutralDeviceConfig::from_model(distinct_model),
+        );
+
+        let table = FilterLineReachabilityQuestion::new()
+            .execute(&snapshot)
+            .expect("fleet flr");
+        assert_eq!(table.len(), 20);
+        for row in table.rows() {
+            assert_ne!(
+                row.get("node"),
+                Some(&AnswerValue::from("fgt-distinct")),
+                "distinct object-group resolution must not collide with cached template"
+            );
+            assert_eq!(row.get("filter_name"), Some(&AnswerValue::from("LAN->WAN")));
+            assert_eq!(
+                row.get("address_family"),
+                Some(&AnswerValue::from("zone_policy"))
+            );
+            assert_eq!(
+                row.get("unreachable_line_index"),
+                Some(&AnswerValue::from(1usize))
+            );
+            assert_eq!(
+                row.get("blocking_lines"),
+                Some(&AnswerValue::List(vec![AnswerValue::from(0usize)]))
+            );
+        }
     }
 }
