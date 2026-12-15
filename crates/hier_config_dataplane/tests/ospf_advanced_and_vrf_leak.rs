@@ -8,6 +8,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
+use hier_config_codecs::ospf_vrf_codecs::{junos_rib_name_to_vrf, vrf_to_junos_rib_name};
 use hier_config_codecs::{lower_tree, render_tree};
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
@@ -17,7 +18,7 @@ use hier_config_dataplane::{
 use hier_config_ir::{
     DEFAULT_VRF, IpPrefix, NeutralDeviceConfig, OspfAdvancedConfig, OspfArea, OspfAreaType,
     OspfNetworkType, OspfRedistributeSource, RenderMode, RibGroup, VrfLeakMechanism,
-    junos_rib_name_to_vrf, ospf_advanced_key, vrf_to_junos_rib_name,
+    ospf_advanced_key,
 };
 use hier_config_topology::NetworkSnapshot;
 
@@ -661,7 +662,7 @@ set routing-options rib-groups LEAK_A_TO_B import-policy ONLY_192
             && p.target_vrf == "VRF_B"
             && p.prefix == p_192
             && p.mechanism
-                == VrfLeakMechanism::JunosRibGroup {
+                == VrfLeakMechanism::RibGroup {
                     rib_group: "LEAK_A_TO_B".to_string(),
                 }
     }));

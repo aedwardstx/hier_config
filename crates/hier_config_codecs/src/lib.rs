@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aaa_snmp_codecs;
 pub mod checkpoint_codecs;
 pub mod cisco_asa_codecs;
 pub mod eigrp_rip_codecs;
@@ -174,9 +175,82 @@ pub fn render_tree(
     render_tree_with_codec(config, codec, mode)
 }
 
+/// Redacts secret-bearing tokens from `line` using the registered codec for `platform`
+/// (falling back to [`hier_config_ir::redact_secret_line`] when no codec is registered).
+#[must_use]
+pub fn redact_line_for_platform(platform: Platform, line: &str) -> String {
+    codec_for_platform(platform).map_or_else(
+        || hier_config_ir::redact_secret_line(line),
+        |codec| codec.redact_secret_line(line),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aaa_snmp_roundtrip_and_platform_secret_redaction() {
+        let ios = "\
+hostname edge-1
+aaa authentication login default group tacacs+ local
+snmp-server community corp-ro RO 10
+";
+        let ios_tree = Tree::from_str(Platform::CiscoIos, ios).expect("parse ios");
+        let lowered_ios = lower_tree(&ios_tree).expect("lower ios");
+        assert_eq!(lowered_ios.model.aaa_login_lists.len(), 1);
+        assert_eq!(lowered_ios.model.aaa_login_lists[0].list_name, "default");
+        assert_eq!(lowered_ios.model.snmp_communities.len(), 1);
+        assert_eq!(lowered_ios.model.snmp_communities[0].access_mode, "ro");
+        assert_eq!(
+            lowered_ios.model.snmp_communities[0]
+                .client_filter
+                .as_deref(),
+            Some("10")
+        );
+        let rendered_ios =
+            render_tree(&lowered_ios, Platform::CiscoIos, RenderMode::Strict).expect("render ios");
+        let re_ios = lower_tree(&rendered_ios.tree).expect("re-lower ios");
+        assert_eq!(
+            re_ios.model.aaa_login_lists,
+            lowered_ios.model.aaa_login_lists
+        );
+        assert_eq!(
+            re_ios.model.snmp_communities,
+            lowered_ios.model.snmp_communities
+        );
+
+        let junos = "\
+set system host-name fw-1
+set system authentication-order tacplus
+set system authentication-order password
+set snmp community corp-rw authorization read-write
+set snmp community corp-rw clients 192.0.2.0/24
+";
+        let junos_tree = Tree::from_str(Platform::JuniperJunos, junos).expect("parse junos");
+        let lowered_junos = lower_tree(&junos_tree).expect("lower junos");
+        assert_eq!(lowered_junos.model.aaa_login_lists.len(), 1);
+        assert_eq!(
+            lowered_junos.model.aaa_login_lists[0].methods,
+            vec!["tacplus", "password"]
+        );
+        assert_eq!(lowered_junos.model.snmp_communities.len(), 1);
+        assert_eq!(lowered_junos.model.snmp_communities[0].access_mode, "rw");
+        assert_eq!(
+            lowered_junos.model.snmp_communities[0]
+                .client_filter
+                .as_deref(),
+            Some("192.0.2.0/24")
+        );
+
+        assert_eq!(
+            redact_line_for_platform(
+                Platform::FortinetFortios,
+                "set psksecret ENC AAAA1111BBBB2222=="
+            ),
+            "set psksecret ENC <REDACTED>"
+        );
+    }
 
     #[test]
     fn lower_tree_model_only_ref_matches_owned_and_full() {

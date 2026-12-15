@@ -108,6 +108,7 @@ impl PlatformCodec for AristaEosCodec {
             canonicalize_eos_interface_name,
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
+        crate::aaa_snmp_codecs::lower_cisco_aaa_snmp(canonical_tree, &mut model, consumed);
 
         for (node_id, vrf_name) in ip_routing_vrf_nodes {
             model
@@ -159,6 +160,8 @@ impl PlatformCodec for AristaEosCodec {
         if let Some(hostname) = &model.hostname {
             tree.add_child(tree.root, &format!("hostname {hostname}"), false, false)?;
         }
+
+        crate::aaa_snmp_codecs::emit_cisco_aaa_snmp(&mut tree, model)?;
 
         emit_vlans(&mut tree, &model.vlans)?;
         emit_stp_global(&mut tree, model, true)?;

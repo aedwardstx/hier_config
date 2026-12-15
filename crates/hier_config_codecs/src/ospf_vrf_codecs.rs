@@ -927,6 +927,33 @@ pub fn lower_junos_ospf_advanced_tokens(
     }
 }
 
+/// Maps a Junos RIB table name (`inet.0`, `inet6.0`, `VRF_A.inet.0`) to its canonical VRF name.
+#[must_use]
+pub fn junos_rib_name_to_vrf(rib_name: &str) -> &str {
+    let trimmed = rib_name.trim();
+    if trimmed == "inet.0" || trimmed == "inet6.0" {
+        return DEFAULT_VRF;
+    }
+    if let Some(vrf) = trimmed
+        .strip_suffix(".inet.0")
+        .or_else(|| trimmed.strip_suffix(".inet6.0"))
+        && !vrf.is_empty()
+    {
+        return vrf;
+    }
+    trimmed
+}
+
+/// Maps a canonical VRF name to its Junos IPv4 RIB table name (`inet.0` or `<vrf>.inet.0`).
+#[must_use]
+pub fn vrf_to_junos_rib_name(vrf: &str) -> String {
+    if vrf == DEFAULT_VRF {
+        "inet.0".to_string()
+    } else {
+        format!("{vrf}.inet.0")
+    }
+}
+
 /// Lowers Junos `set routing-options rib-groups ...` and `interface-routes rib-group ...` tokens.
 pub fn lower_junos_rib_group_tokens(
     rest: &[&str],
@@ -942,7 +969,7 @@ pub fn lower_junos_rib_group_tokens(
                     name: (*name).to_string(),
                     ..RibGroup::default()
                 });
-            rg.export_rib = Some((*rib).to_string());
+            rg.source_vrf = Some(junos_rib_name_to_vrf(rib).to_string());
             true
         }
         ["rib-groups", name, "import-rib", ribs @ ..] if !ribs.is_empty() => {
@@ -955,8 +982,16 @@ pub fn lower_junos_rib_group_tokens(
                 });
             for &tok in ribs {
                 let cleaned = tok.trim_matches(|c| c == '[' || c == ']');
-                if !cleaned.is_empty() && !rg.import_ribs.iter().any(|r| r == cleaned) {
-                    rg.import_ribs.push(cleaned.to_string());
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let vrf = junos_rib_name_to_vrf(cleaned).to_string();
+                if rg.source_vrf.is_none() && rg.target_vrfs.is_empty() {
+                    rg.source_vrf = Some(vrf);
+                } else if rg.source_vrf.as_deref() != Some(vrf.as_str())
+                    && !rg.target_vrfs.iter().any(|r| r == &vrf)
+                {
+                    rg.target_vrfs.push(vrf);
                 }
             }
             true
@@ -1032,22 +1067,33 @@ pub fn lower_junos_vrf_target_tokens(
 /// Propagates tree construction errors as [`RenderError`].
 pub fn emit_junos_rib_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for rg in model.rib_groups.values() {
-        if let Some(exp) = &rg.export_rib {
+        if let Some(src) = &rg.source_vrf {
+            let exp_rib = vrf_to_junos_rib_name(src);
             tree.add_child(
                 tree.root,
                 &format!(
-                    "set routing-options rib-groups {} export-rib {exp}",
+                    "set routing-options rib-groups {} export-rib {exp_rib}",
+                    rg.name
+                ),
+                false,
+                false,
+            )?;
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set routing-options rib-groups {} import-rib {exp_rib}",
                     rg.name
                 ),
                 false,
                 false,
             )?;
         }
-        for imp in &rg.import_ribs {
+        for target in &rg.target_vrfs {
+            let imp_rib = vrf_to_junos_rib_name(target);
             tree.add_child(
                 tree.root,
                 &format!(
-                    "set routing-options rib-groups {} import-rib {imp}",
+                    "set routing-options rib-groups {} import-rib {imp_rib}",
                     rg.name
                 ),
                 false,

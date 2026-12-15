@@ -1,12 +1,11 @@
-//! Advanced OSPF configuration models and cross-VRF route leaking / Junos
-//! `rib-groups` IR types.
+//! Advanced OSPF configuration models and cross-VRF route leaking / RIB-group
+//! IR types.
 //!
 //! Kept in a dedicated module so [`crate::schema::NeutralConfig`] stays
 //! modular and conflict-free across concurrent protocol work.
 
 use crate::primitives::IpPrefix;
 use crate::routing::OspfArea;
-use crate::schema::DEFAULT_VRF;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -250,74 +249,45 @@ pub struct VrfLeakConfig {
     pub export_route_map: Option<String>,
 }
 
-/// Junos `routing-options rib-groups` definition for cross-VRF route installation.
+/// Vendor-neutral RIB-group definition for cross-VRF route installation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RibGroup {
     /// Rib-group name.
     pub name: String,
-    /// Optional explicit source RIB (`export-rib`). When `None`, the first entry
-    /// in [`Self::import_ribs`] acts as the primary source RIB per Junos semantics.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub export_rib: Option<String>,
-    /// Ordered list of RIBs receiving routes (`import-rib`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub import_ribs: Vec<String>,
-    /// Optional Junos `import-policy` filtering leaked routes.
+    /// Canonical source VRF name from which routes are leaked.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "export_rib")]
+    pub source_vrf: Option<String>,
+    /// Canonical target VRF names receiving leaked routes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "import_ribs")]
+    pub target_vrfs: Vec<String>,
+    /// Optional import route-policy filtering leaked routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_policy: Option<String>,
 }
 
 impl RibGroup {
-    /// Returns the source VRF name for this rib-group, if determinable.
+    /// Returns the canonical source VRF name for this rib-group, if determinable.
     #[must_use]
     pub fn source_vrf(&self) -> Option<&str> {
-        self.export_rib
+        self.source_vrf
             .as_deref()
-            .or_else(|| self.import_ribs.first().map(String::as_str))
-            .map(junos_rib_name_to_vrf)
+            .or_else(|| self.target_vrfs.first().map(String::as_str))
     }
 
-    /// Returns all target VRF names (excluding the source VRF).
+    /// Returns all canonical target VRF names (excluding the source VRF).
     #[must_use]
     pub fn target_vrfs(&self) -> Vec<&str> {
         let Some(src) = self.source_vrf() else {
             return Vec::new();
         };
         let mut targets = Vec::new();
-        for rib in &self.import_ribs {
-            let vrf = junos_rib_name_to_vrf(rib);
-            if vrf != src && !targets.contains(&vrf) {
-                targets.push(vrf);
+        for vrf in &self.target_vrfs {
+            let name = vrf.as_str();
+            if name != src && !targets.contains(&name) {
+                targets.push(name);
             }
         }
         targets
-    }
-}
-
-/// Maps a Junos RIB table name (`inet.0`, `inet6.0`, `VRF_A.inet.0`) to its canonical VRF name.
-#[must_use]
-pub fn junos_rib_name_to_vrf(rib_name: &str) -> &str {
-    let trimmed = rib_name.trim();
-    if trimmed == "inet.0" || trimmed == "inet6.0" {
-        return DEFAULT_VRF;
-    }
-    if let Some(vrf) = trimmed
-        .strip_suffix(".inet.0")
-        .or_else(|| trimmed.strip_suffix(".inet6.0"))
-        && !vrf.is_empty()
-    {
-        return vrf;
-    }
-    trimmed
-}
-
-/// Maps a canonical VRF name to its Junos IPv4 RIB table name (`inet.0` or `<vrf>.inet.0`).
-#[must_use]
-pub fn vrf_to_junos_rib_name(vrf: &str) -> String {
-    if vrf == DEFAULT_VRF {
-        "inet.0".to_string()
-    } else {
-        format!("{vrf}.inet.0")
     }
 }
 
@@ -330,9 +300,10 @@ pub enum VrfLeakMechanism {
         /// Matching route target community (e.g. `65001:100`).
         route_target: String,
     },
-    /// Junos `routing-options rib-groups` cross-VRF installation.
-    JunosRibGroup {
-        /// Name of the Junos `rib-group`.
+    /// Named RIB-group cross-VRF route installation.
+    #[serde(alias = "junos_rib_group")]
+    RibGroup {
+        /// Name of the RIB-group.
         rib_group: String,
     },
 }

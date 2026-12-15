@@ -227,6 +227,22 @@ pub trait PlatformCodec: Send + Sync {
         true
     }
 
+    /// Redacts platform-specific secret-bearing tokens from a single raw
+    /// configuration line.
+    ///
+    /// Defaults to the vendor-neutral fallback [`crate::secret::redact_secret_line`].
+    fn redact_secret_line(&self, line: &str) -> String {
+        crate::secret::redact_secret_line(line)
+    }
+
+    /// Redacts every line in a configuration lineage using [`Self::redact_secret_line`].
+    fn redact_lineage(&self, lineage: &[String]) -> Vec<String> {
+        lineage
+            .iter()
+            .map(|line| self.redact_secret_line(line))
+            .collect()
+    }
+
     /// Normalizes abbreviated vendor section headers and tokens on a cloned
     /// [`Tree`] before lowering so [`Self::emit`] and [`ResidualConfig::tree`]
     /// share identical canonical parent headers.

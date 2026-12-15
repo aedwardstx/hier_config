@@ -11,13 +11,13 @@ use std::net::{IpAddr, Ipv4Addr};
 use hier_config_core::{Driver, Platform, Tree};
 use hier_config_dataplane::Dataplane;
 use hier_config_ir::{
-    AclAction, AclLine, BgpDynamicPeerRange, BgpNeighbor, BgpProcess, DeviceRole, IpAccessList,
-    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, LbAlgorithm,
-    LoadBalancerPool, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan,
-    NeutralVrf, OspfArea, OspfNetwork, OspfProcess, PoolMember, PrefixList, PrefixListEntry,
-    ResidualConfig, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SecretValue, SnatMode,
-    StpConfig, StpMode, StructureId, StructureKind, StructureRef, SwitchportMode, TunnelConfig,
-    VirtualServer, VxlanVniConfig,
+    AaaLoginMethodList, AclAction, AclLine, BgpDynamicPeerRange, BgpNeighbor, BgpProcess,
+    DeviceRole, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AccessList, Ipv6AclLine,
+    Ipv6Prefix, LbAlgorithm, LoadBalancerPool, NeutralConfig, NeutralDeviceConfig,
+    NeutralInterface, NeutralVlan, NeutralVrf, OspfArea, OspfNetwork, OspfProcess, PoolMember,
+    PrefixList, PrefixListEntry, ResidualConfig, RoutePolicy, RoutePolicyAction,
+    RoutePolicyStatement, SecretValue, SnatMode, SnmpCommunity, StpConfig, StpMode, StructureId,
+    StructureKind, StructureRef, SwitchportMode, TunnelConfig, VirtualServer, VxlanVniConfig,
 };
 use hier_config_questions::{
     A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion, AnswerValue,
@@ -271,6 +271,30 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     vs.snat = SnatMode::Automap;
     r1.virtual_servers.insert("web-vip".to_string(), vs);
 
+    r1.aaa_login_lists.push(AaaLoginMethodList {
+        list_name: "default".to_string(),
+        methods: vec![
+            "group".to_string(),
+            "tacacs+".to_string(),
+            "local".to_string(),
+        ],
+        source_line: Some("aaa authentication login default group tacacs+ local".to_string()),
+    });
+    r1.aaa_login_lists.push(AaaLoginMethodList {
+        list_name: "CONSOLE".to_string(),
+        methods: vec!["none".to_string()],
+        source_line: Some("aaa authentication login CONSOLE none".to_string()),
+    });
+    r1.snmp_communities.push(SnmpCommunity {
+        community: SecretValue::new("public"),
+        access_mode: "ro".to_string(),
+        client_filter: Some("10".to_string()),
+    });
+    r1.snmp_communities.push(SnmpCommunity {
+        community: SecretValue::new("private"),
+        access_mode: "rw".to_string(),
+        client_filter: None,
+    });
     let r1_residual = residual_from_lines(
         Platform::CiscoIos,
         &[
@@ -346,6 +370,16 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     fw_eth0.ipv4_addresses.push(v4(203, 0, 113, 10, 24));
     fw1.interfaces.insert("ge-0/0/0".to_string(), fw_eth0);
 
+    fw1.aaa_login_lists.push(AaaLoginMethodList {
+        list_name: "default".to_string(),
+        methods: vec!["tacplus".to_string(), "password".to_string()],
+        source_line: Some("system authentication-order [ tacplus password ]".to_string()),
+    });
+    fw1.snmp_communities.push(SnmpCommunity {
+        community: SecretValue::new("corp-ro"),
+        access_mode: "ro".to_string(),
+        client_filter: Some("192.0.2.0/24".to_string()),
+    });
     let fw1_residual = residual_from_lines(
         Platform::JuniperJunos,
         &[
@@ -1265,6 +1299,11 @@ fn introspection_builder_filters_and_edge_branches() {
     vs_any.protocol = None;
     extra.virtual_servers.insert("any-vip".to_string(), vs_any);
 
+    extra.snmp_communities.push(SnmpCommunity {
+        community: SecretValue::new("rw-comm"),
+        access_mode: "rw".to_string(),
+        client_filter: Some("198.51.100.0/24".to_string()),
+    });
     let extra_res = residual_from_lines(
         Platform::JuniperJunos,
         &["snmp community rw-comm authorization read-write clients 198.51.100.0/24"],

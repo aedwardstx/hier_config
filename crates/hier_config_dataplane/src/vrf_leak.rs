@@ -1,5 +1,5 @@
 //! Cross-VRF route leaking engine: automatic BGP Route-Target import/export
-//! leaking and Junos `routing-options rib-groups` cross-VRF installation.
+//! leaking and named RIB-group cross-VRF installation.
 //!
 //! Leaked routes are installed in the target VRF's [`VrfRib`] with
 //! [`RibNextHop::NextVrf`] pointing at the source VRF so FIB compilation
@@ -15,7 +15,7 @@ use hier_config_ir::{
 
 use crate::rib::{EBGP_ADMIN_DISTANCE, RibNextHop, RibRoute, VrfRib};
 
-/// Returns `true` if `config` defines any VRF Route-Target leaking or Junos `rib-groups`.
+/// Returns `true` if `config` defines any VRF Route-Target leaking or RIB-groups.
 #[must_use]
 pub fn has_vrf_leaking(config: &NeutralConfig) -> bool {
     if !config.rib_groups.is_empty() || !config.vrf_leak_configs.is_empty() {
@@ -42,7 +42,7 @@ pub(crate) fn compute_device_vrf_leaks(
     let mut provenance = BTreeSet::new();
 
     leak_via_bgp_route_targets(config, device_ribs, dynamic_by_vrf, &mut provenance);
-    leak_via_junos_rib_groups(config, device_ribs, dynamic_by_vrf, &mut provenance);
+    leak_via_rib_groups(config, device_ribs, dynamic_by_vrf, &mut provenance);
 
     provenance.into_iter().collect()
 }
@@ -168,7 +168,7 @@ fn leak_via_bgp_route_targets(
     }
 }
 
-fn leak_via_junos_rib_groups(
+fn leak_via_rib_groups(
     config: &NeutralConfig,
     device_ribs: &BTreeMap<String, VrfRib>,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
@@ -210,7 +210,7 @@ fn leak_via_junos_rib_groups(
                     source_vrf: src_vrf.to_string(),
                     target_vrf: dst_vrf.to_string(),
                     prefix: route.prefix,
-                    mechanism: VrfLeakMechanism::JunosRibGroup {
+                    mechanism: VrfLeakMechanism::RibGroup {
                         rib_group: rg.name.clone(),
                     },
                 });

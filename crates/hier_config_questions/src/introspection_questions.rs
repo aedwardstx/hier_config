@@ -2400,56 +2400,33 @@ impl AaaAuthenticationLoginQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for lineage in device.residual.leaf_lineages() {
-                let joined = lineage.join(" ");
-                let tokens: Vec<&str> = joined.split_whitespace().collect();
-                if let Some((list_name, methods)) = parse_aaa_login_tokens(&tokens) {
-                    let allows_none = methods.iter().any(|m| m.eq_ignore_ascii_case("none"));
-                    let method_vals =
-                        AnswerValue::List(methods.into_iter().map(AnswerValue::String).collect());
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("node", node.as_str())
-                            .with_value("list_name", list_name)
-                            .with_value("methods", method_vals)
-                            .with_value("allows_none", allows_none)
-                            .with_value("line_text", joined),
-                    );
-                }
+            for entry in &device.model.aaa_login_lists {
+                let allows_none = entry.methods.iter().any(|m| m.eq_ignore_ascii_case("none"));
+                let method_vals = AnswerValue::List(
+                    entry
+                        .methods
+                        .iter()
+                        .cloned()
+                        .map(AnswerValue::String)
+                        .collect(),
+                );
+                let line_text = entry
+                    .source_line
+                    .clone()
+                    .unwrap_or_else(|| format!("{} {}", entry.list_name, entry.methods.join(" ")));
+                rows.push(
+                    AnswerRow::new()
+                        .with_value("node", node.as_str())
+                        .with_value("list_name", entry.list_name.clone())
+                        .with_value("methods", method_vals)
+                        .with_value("allows_none", allows_none)
+                        .with_value("line_text", line_text),
+                );
             }
         }
 
         AnswerTable::new("aaa_authentication_login", columns).with_rows(rows)
     }
-}
-
-fn parse_aaa_login_tokens(tokens: &[&str]) -> Option<(String, Vec<String>)> {
-    // Cisco IOS / NX-OS / Arista EOS: `aaa authentication login <list> <method1> [method2...]`
-    if tokens.len() >= 5
-        && tokens[0].eq_ignore_ascii_case("aaa")
-        && tokens[1].eq_ignore_ascii_case("authentication")
-        && tokens[2].eq_ignore_ascii_case("login")
-    {
-        let list_name = tokens[3].to_string();
-        let methods = tokens[4..].iter().map(|t| (*t).to_string()).collect();
-        return Some((list_name, methods));
-    }
-    // Junos: `system authentication-order [ tacplus password ]`
-    if tokens.len() >= 3
-        && tokens[0].eq_ignore_ascii_case("system")
-        && tokens[1].eq_ignore_ascii_case("authentication-order")
-    {
-        let methods: Vec<String> = tokens[2..]
-            .iter()
-            .map(|t| t.trim_matches(|c| c == '[' || c == ']' || c == ';'))
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .collect();
-        if !methods.is_empty() {
-            return Some(("default".to_string(), methods));
-        }
-    }
-    None
 }
 
 /// Batfish-analogous `snmpCommunityClients` question inspecting SNMP community
@@ -2499,75 +2476,25 @@ impl SnmpCommunityClientsQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for lineage in device.residual.leaf_lineages() {
-                let joined = lineage.join(" ");
-                let tokens: Vec<&str> = joined.split_whitespace().collect();
-                if let Some((community, mode, filter)) = parse_snmp_community_tokens(&tokens) {
-                    if !matches_filter(&self.communities, &community) {
-                        continue;
-                    }
-                    let unrestricted = filter.is_none();
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("node", node.as_str())
-                            .with_value("community", community)
-                            .with_value("access_mode", mode)
-                            .with_value("client_filter", filter)
-                            .with_value("unrestricted", unrestricted),
-                    );
+            for entry in &device.model.snmp_communities {
+                let community = entry.community.reveal();
+                if !matches_filter(&self.communities, community) {
+                    continue;
                 }
+                let unrestricted = entry.client_filter.is_none();
+                rows.push(
+                    AnswerRow::new()
+                        .with_value("node", node.as_str())
+                        .with_value("community", community.to_string())
+                        .with_value("access_mode", entry.access_mode.clone())
+                        .with_value("client_filter", entry.client_filter.clone())
+                        .with_value("unrestricted", unrestricted),
+                );
             }
         }
 
         AnswerTable::new("snmp_community_clients", columns).with_rows(rows)
     }
-}
-
-fn parse_snmp_community_tokens(tokens: &[&str]) -> Option<(String, String, Option<String>)> {
-    // Cisco IOS / EOS: `snmp-server community <name> [RO|RW] [acl]`
-    if tokens.len() >= 3
-        && tokens[0].eq_ignore_ascii_case("snmp-server")
-        && tokens[1].eq_ignore_ascii_case("community")
-    {
-        let community = tokens[2].to_string();
-        let mut mode = "ro".to_string();
-        let mut filter = None;
-        for &tok in &tokens[3..] {
-            if tok.eq_ignore_ascii_case("ro") || tok.eq_ignore_ascii_case("rw") {
-                mode = tok.to_ascii_lowercase();
-            } else if !tok.eq_ignore_ascii_case("ipv4") && !tok.eq_ignore_ascii_case("ipv6") {
-                filter = Some(tok.to_string());
-            }
-        }
-        return Some((community, mode, filter));
-    }
-    // Junos: `snmp community <name> authorization <read-only|read-write> clients <prefix>`
-    if tokens.len() >= 3
-        && tokens[0].eq_ignore_ascii_case("snmp")
-        && tokens[1].eq_ignore_ascii_case("community")
-    {
-        let community = tokens[2].to_string();
-        let mut mode = "ro".to_string();
-        let mut filter = None;
-        let mut idx = 3;
-        while idx < tokens.len() {
-            if tokens[idx].eq_ignore_ascii_case("authorization") && idx + 1 < tokens.len() {
-                mode = if tokens[idx + 1].eq_ignore_ascii_case("read-write") {
-                    "rw".to_string()
-                } else {
-                    "ro".to_string()
-                };
-                idx += 2;
-            } else if tokens[idx].eq_ignore_ascii_case("clients") && idx + 1 < tokens.len() {
-                filter = Some(tokens[idx + 1].to_string());
-                idx += 2;
-            } else {
-                idx += 1;
-            }
-        }
-        return Some((community, mode, filter));
-    }
-    None
 }
 
 // ===========================================================================
@@ -2912,17 +2839,9 @@ fn extract_outlier_properties(device: &NeutralDeviceConfig) -> Vec<(String, Stri
         let joined: Vec<String> = mtus.into_iter().map(|m| m.to_string()).collect();
         props.push(("configured_mtus".to_string(), joined.join(",")));
     }
-    let has_aaa = device.residual.leaf_lineages().iter().any(|lin| {
-        let joined = lin.join(" ");
-        let toks: Vec<&str> = joined.split_whitespace().collect();
-        parse_aaa_login_tokens(&toks).is_some()
-    });
+    let has_aaa = !model.aaa_login_lists.is_empty();
     props.push(("has_aaa_login".to_string(), has_aaa.to_string()));
-    let has_snmp = device.residual.leaf_lineages().iter().any(|lin| {
-        let joined = lin.join(" ");
-        let toks: Vec<&str> = joined.split_whitespace().collect();
-        parse_snmp_community_tokens(&toks).is_some()
-    });
+    let has_snmp = !model.snmp_communities.is_empty();
     props.push(("has_snmp".to_string(), has_snmp.to_string()));
     props
 }

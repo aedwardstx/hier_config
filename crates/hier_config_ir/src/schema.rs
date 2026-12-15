@@ -754,6 +754,37 @@ pub struct NeutralConfig {
     /// Named AAA authorization user roles keyed by role name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nac_user_roles: BTreeMap<String, NacUserRole>,
+    /// Modeled AAA login authentication method lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aaa_login_lists: Vec<AaaLoginMethodList>,
+    /// Modeled SNMP v1/v2c community entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snmp_communities: Vec<SnmpCommunity>,
+}
+
+/// Vendor-neutral AAA login authentication method list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AaaLoginMethodList {
+    /// Method list name (e.g. `"default"`, `"CONSOLE"`).
+    pub list_name: String,
+    /// Ordered authentication methods (e.g. `["group", "tacacs+", "local"]` or `["none"]`).
+    #[serde(default)]
+    pub methods: Vec<String>,
+    /// Optional raw source line text for reporting provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<String>,
+}
+
+/// Vendor-neutral SNMP community access entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnmpCommunity {
+    /// Community string (stored in [`SecretValue`] for safe redaction).
+    pub community: SecretValue,
+    /// Canonical access mode (`"ro"` or `"rw"`).
+    pub access_mode: String,
+    /// Optional client ACL name or prefix restriction (`None` = unrestricted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_filter: Option<String>,
 }
 
 impl NeutralConfig {
@@ -852,7 +883,7 @@ impl NeutralConfig {
         }
         self.ospfv3_processes.shrink_to_fit();
         for rg in self.rib_groups.values_mut() {
-            rg.import_ribs.shrink_to_fit();
+            rg.target_vrfs.shrink_to_fit();
         }
         self.isis_processes.shrink_to_fit();
         self.eigrp_processes.shrink_to_fit();
@@ -916,6 +947,11 @@ impl NeutralConfig {
         for filter in &mut self.linux_tc.filters {
             filter.actions.shrink_to_fit();
         }
+        self.aaa_login_lists.shrink_to_fit();
+        for entry in &mut self.aaa_login_lists {
+            entry.methods.shrink_to_fit();
+        }
+        self.snmp_communities.shrink_to_fit();
     }
 
     /// Serializes this model to JSON, redacting [`SecretValue`] fields unless

@@ -91,10 +91,10 @@ pub use routing::{
     matches_as_path_regex, parse_ospf_area, prefix_list_matches,
 };
 pub use schema::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
-    NeutralDeviceConfig, NeutralInterface, NeutralVlan, NeutralVrf, PrefixList, PrefixListEntry,
-    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
-    StructureId, StructureKind, StructureRef, SwitchportMode,
+    AaaLoginMethodList, AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine,
+    NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan, NeutralVrf, PrefixList,
+    PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SnmpCommunity,
+    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode,
 };
 pub use secret::{
     REDACTION_PLACEHOLDER, SecretValue, redact_lineage, redact_secret_line, serialize_with_secrets,
@@ -106,6 +106,5 @@ pub use stp::{
 pub use vrf_leak::{
     CrossVrfRouteProvenance, OspfAdvancedConfig, OspfAreaType, OspfDefaultOriginate,
     OspfExternalMetricType, OspfNetworkType, OspfRedistributePolicy, OspfRedistributeSource,
-    RibGroup, VrfLeakConfig, VrfLeakMechanism, is_loopback_interface_name, junos_rib_name_to_vrf,
-    ospf_advanced_key, vrf_to_junos_rib_name,
+    RibGroup, VrfLeakConfig, VrfLeakMechanism, is_loopback_interface_name, ospf_advanced_key,
 };

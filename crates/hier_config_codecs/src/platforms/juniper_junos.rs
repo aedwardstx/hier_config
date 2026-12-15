@@ -489,6 +489,9 @@ fn lower_set_tokens(
             model.hostname = Some((*host).to_string());
             true
         }
+        ["system", "authentication-order", ..] | ["snmp", "community", ..] => {
+            crate::aaa_snmp_codecs::lower_junos_aaa_snmp_tokens(tokens, line_text, model)
+        }
         ["interfaces", iface, rest @ ..] => {
             lower_interface_tokens(iface, rest, line_text, node_id, model, state)
         }
@@ -2820,6 +2823,7 @@ fn emit_routing_options_globals(tree: &mut Tree, model: &NeutralConfig) -> Resul
         }
     }
     crate::ospf_vrf_codecs::emit_junos_rib_groups(tree, model)?;
+    crate::aaa_snmp_codecs::emit_junos_aaa_snmp(tree, model)?;
     Ok(())
 }
 

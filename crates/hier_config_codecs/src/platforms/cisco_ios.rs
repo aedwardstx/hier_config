@@ -270,6 +270,7 @@ impl PlatformCodec for CiscoIosCodec {
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
         crate::firewall_codecs::lower_ios_zbfw(canonical_tree, &mut model, consumed);
+        crate::aaa_snmp_codecs::lower_cisco_aaa_snmp(canonical_tree, &mut model, consumed);
 
         model.structure_references.sort_by(|a, b| {
             a.context
@@ -290,6 +291,7 @@ impl PlatformCodec for CiscoIosCodec {
         }
 
         emit_secrets(&mut tree, model)?;
+        crate::aaa_snmp_codecs::emit_cisco_aaa_snmp(&mut tree, model)?;
         emit_vrfs(&mut tree, model)?;
         emit_vlans(&mut tree, model)?;
         emit_stp_global(&mut tree, model, false)?;

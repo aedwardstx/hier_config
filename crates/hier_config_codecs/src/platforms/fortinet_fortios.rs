@@ -33,6 +33,14 @@ impl PlatformCodec for FortinetFortiosCodec {
         Platform::FortinetFortios
     }
 
+    fn redact_secret_line(&self, line: &str) -> String {
+        let base = hier_config_ir::redact_secret_line(line);
+        if let Some((prefix, _)) = base.split_once(" ENC ") {
+            return format!("{prefix} ENC <REDACTED>");
+        }
+        base
+    }
+
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
         let mut out = Tree::new(tree.driver.clone());
         let root_children: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();

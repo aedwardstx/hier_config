@@ -141,23 +141,15 @@ struct RedactionRule {
 
 static SECRET_REDACTION_RULES: LazyLock<Vec<RedactionRule>> = LazyLock::new(|| {
     let specs: &[(&str, &str)] = &[
-        // Junos / quoted secret fields first so quoted strings containing spaces
-        // are redacted as a single unit before unquoted token matching runs.
+        // Quoted secret values first so quoted strings containing spaces are
+        // redacted as a single unit before unquoted token matching runs.
         (
             r#"(?i)(\b(?:secret|password|encrypted-password|authentication-key|pre-shared-key|community)\s+)"[^"]+""#,
             r#"${1}"<REDACTED>""#,
         ),
-        // Cisco/Arista/NX-OS/XR: `enable secret [level N] [0|5|7|8|9] <hash>`,
-        // `username <user> secret [0|5|7|8|9] <hash>`, `password [0|5|7|8|9] <val>`,
-        // `key-string [0|7] <val>`, `pre-shared-key [0|6|7] <val>`, `key [0|7] <val>`.
+        // Generic keyword + optional numeric type prefix + unquoted secret token.
         (
-            r#"(?i)(\b(?:enable\s+secret|secret|password|encrypted-password|key-string|pre-shared-key|authentication-key|md5|tacacs-server\s+key|radius-server\s+key|key)\s+(?:(?:level\s+\d+\s+)?[0-9]\s+)?)([^"\s]\S*)"#,
-            "${1}<REDACTED>",
-        ),
-        // SNMP community strings: `snmp-server community <community> [RO|RW ...]`
-        // and Junos `snmp community <community> ...`.
-        (
-            r#"(?i)(\bsnmp(?:-server)?\s+community\s+)([^"\s]\S*)"#,
+            r#"(?i)(\b(?:secret|password|encrypted-password|key-string|pre-shared-key|authentication-key|md5|community|key)\s+(?:(?:level\s+\d+\s+)?[0-9]\s+)?)([^"\s]\S*)"#,
             "${1}<REDACTED>",
         ),
     ];
@@ -171,10 +163,11 @@ static SECRET_REDACTION_RULES: LazyLock<Vec<RedactionRule>> = LazyLock::new(|| {
         .collect()
 });
 
-/// Redacts known vendor secret-bearing tokens from a single configuration line.
+/// Vendor-neutral fallback that redacts common secret-bearing tokens from a
+/// single configuration line.
 ///
-/// Used when formatting unmodeled residual summaries in error payloads so
-/// password hashes, SNMP communities, and BGP/VPN keys are never echoed in logs.
+/// Platform codecs may override [`crate::codec::PlatformCodec::redact_secret_line`]
+/// to handle vendor-specific credential encodings or key directives.
 pub fn redact_secret_line(line: &str) -> String {
     let mut current = line.to_string();
     for rule in SECRET_REDACTION_RULES.iter() {
