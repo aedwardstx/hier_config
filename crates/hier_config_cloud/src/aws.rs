@@ -56,6 +56,9 @@ pub struct AwsSnapshot {
     /// AWS Direct Connect Gateways.
     #[serde(default)]
     pub direct_connect_gateways: Vec<AwsDirectConnectGateway>,
+    /// AWS Client VPN Endpoints.
+    #[serde(default)]
+    pub client_vpn_endpoints: Vec<AwsClientVpnEndpoint>,
     /// AWS stateless Network ACLs.
     #[serde(default)]
     pub network_acls: Vec<AwsNetworkAcl>,
@@ -307,6 +310,53 @@ pub struct AwsDirectConnectGateway {
     /// On-prem BGP peer sessions.
     #[serde(default)]
     pub bgp_peers: Vec<AwsDirectConnectBgpPeer>,
+}
+
+/// Single authorization rule inside an [`AwsClientVpnEndpoint`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AwsClientVpnAuthRule {
+    /// Target network IPv4 CIDR block authorized for VPN clients.
+    pub target_network_cidr: String,
+    /// When `true`, authorizes all connected VPN client groups.
+    #[serde(default)]
+    pub authorize_all_groups: bool,
+}
+
+/// Single route entry inside an [`AwsClientVpnEndpoint`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AwsClientVpnRoute {
+    /// Destination IPv4 CIDR block routed through the Client VPN endpoint.
+    pub destination_cidr_block: String,
+    /// Target associated subnet ID.
+    #[serde(default)]
+    pub target_subnet_id: String,
+}
+
+/// AWS Client VPN Endpoint terminating remote-access VPN clients into a VPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AwsClientVpnEndpoint {
+    /// Client VPN Endpoint ID (e.g. `cvpn-endpoint-1234`).
+    pub client_vpn_endpoint_id: String,
+    /// Owning VPC ID.
+    pub vpc_id: String,
+    /// Client IPv4 address pool CIDR block.
+    pub client_cidr_block: String,
+    /// Associated VPC Subnet IDs.
+    #[serde(default)]
+    pub associated_subnet_ids: Vec<String>,
+    /// Authorization rules controlling which target CIDRs VPN clients may access.
+    #[serde(default)]
+    pub authorization_rules: Vec<AwsClientVpnAuthRule>,
+    /// Additional explicit routes installed on the Client VPN endpoint.
+    #[serde(default)]
+    pub routes: Vec<AwsClientVpnRoute>,
+    /// When `true`, only VPC/explicit routes traverse the VPN (split-tunnel);
+    /// when `false`, a default `0.0.0.0/0` route is also installed toward the VPC.
+    #[serde(default)]
+    pub split_tunnel: bool,
 }
 
 /// AWS VPC Peering Connection.
@@ -814,6 +864,16 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, aws: &AwsSnapshot
 
     // 6d. Direct Connect Gateways -> BGP-speaking DXGW nodes linked to attached VPCs + on-prem.
     lower_aws_direct_connect_gateways(
+        snapshot,
+        aws,
+        &mut vpc_models,
+        &mut p2p_idx,
+        &mut gw_next_hop,
+        &mut extra_l1,
+    );
+
+    // 6e. Client VPN Endpoints -> VPN gateway nodes with client pool, VPC P2P link, and auth ACLs.
+    lower_aws_client_vpn_endpoints(
         snapshot,
         aws,
         &mut vpc_models,
@@ -1430,6 +1490,196 @@ fn lower_aws_direct_connect_gateways(
         snapshot.devices_mut().insert(
             dxgw.direct_connect_gateway_id.clone(),
             NeutralDeviceConfig::from_model(dxgw_m),
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn lower_aws_client_vpn_endpoints(
+    snapshot: &mut NetworkSnapshot,
+    aws: &AwsSnapshot,
+    vpc_models: &mut BTreeMap<String, NeutralConfig>,
+    p2p_idx: &mut u8,
+    gw_next_hop: &mut BTreeMap<(String, String), Ipv4Addr>,
+    extra_l1: &mut Vec<Layer1Edge>,
+) {
+    for cvpn in &aws.client_vpn_endpoints {
+        if !vpc_models.contains_key(&cvpn.vpc_id) {
+            continue;
+        }
+        let Ok(client_pfx) = cvpn.client_cidr_block.parse::<Ipv4Prefix>() else {
+            continue;
+        };
+
+        let mut cvpn_m = NeutralConfig::new();
+        cvpn_m.hostname = Some(cvpn.client_vpn_endpoint_id.clone());
+
+        // Build authorization ACLs enforcing AuthorizationRules:
+        // - outbound (client -> VPC): permit authorized TargetNetworkCidrs as dst_prefix, deny rest
+        // - return (VPC -> client): permit authorized TargetNetworkCidrs as src_prefix to ClientCidrBlock, deny rest
+        let out_acl_name = format!("{}-auth-out", cvpn.client_vpn_endpoint_id);
+        let ret_acl_name = format!("{}-auth-ret", cvpn.client_vpn_endpoint_id);
+        let mut out_lines: Vec<AclLine> = Vec::new();
+        let mut ret_lines: Vec<AclLine> = Vec::new();
+        let mut seq = 10_u32;
+
+        for rule in &cvpn.authorization_rules {
+            if !rule.authorize_all_groups {
+                continue;
+            }
+            let Ok(target_pfx) = rule.target_network_cidr.parse::<Ipv4Prefix>() else {
+                continue;
+            };
+            out_lines.push(AclLine {
+                name: None,
+                sequence: Some(seq),
+                action: AclAction::Permit,
+                protocol: IpProtocol::Any,
+                src_prefix: None,
+                dst_prefix: Some(target_pfx),
+                src_ports: Vec::new(),
+                dst_ports: Vec::new(),
+                tcp_flags: None,
+                icmp_type: None,
+                icmp_code: None,
+                log: false,
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
+            });
+            ret_lines.push(AclLine {
+                name: None,
+                sequence: Some(seq),
+                action: AclAction::Permit,
+                protocol: IpProtocol::Any,
+                src_prefix: Some(target_pfx),
+                dst_prefix: Some(client_pfx),
+                src_ports: Vec::new(),
+                dst_ports: Vec::new(),
+                tcp_flags: None,
+                icmp_type: None,
+                icmp_code: None,
+                log: false,
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
+            });
+            seq = seq.saturating_add(10);
+        }
+
+        let deny_any = AclLine {
+            name: None,
+            sequence: Some(seq),
+            action: AclAction::Deny,
+            protocol: IpProtocol::Any,
+            src_prefix: None,
+            dst_prefix: None,
+            src_ports: Vec::new(),
+            dst_ports: Vec::new(),
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            log: false,
+            src_object_group: None,
+            dst_object_group: None,
+            service_object_group: None,
+        };
+        out_lines.push(deny_any.clone());
+        ret_lines.push(deny_any);
+
+        cvpn_m.ipv4_acls.insert(
+            out_acl_name.clone(),
+            IpAccessList {
+                name: out_acl_name.clone(),
+                lines: out_lines,
+            },
+        );
+        cvpn_m.ipv4_acls.insert(
+            ret_acl_name.clone(),
+            IpAccessList {
+                name: ret_acl_name.clone(),
+                lines: ret_lines,
+            },
+        );
+
+        // Client-pool interface for VPN client addresses.
+        let pool_ip = if client_pfx.prefix_len() >= 31 {
+            client_pfx.network()
+        } else {
+            Ipv4Addr::from(u32::from(client_pfx.network()) + 1)
+        };
+        if let Ok(pool_iface_pfx) = Ipv4Prefix::new(pool_ip, client_pfx.prefix_len()) {
+            let mut pool_iface = NeutralInterface::new("client-pool");
+            pool_iface.ipv4_addresses.push(pool_iface_pfx);
+            pool_iface.ingress_ipv4_acl = Some(out_acl_name.clone());
+            cvpn_m
+                .interfaces
+                .insert(pool_iface.name.clone(), pool_iface);
+        }
+
+        // /31 P2P link between Client VPN endpoint and owning VPC.
+        let (vpc_ip, cvpn_ip) = alloc_p2p(p2p_idx);
+        add_p2p_iface(&mut cvpn_m, &cvpn.vpc_id, cvpn_ip);
+        if let Some(p2p_iface) = cvpn_m.interfaces.get_mut(&cvpn.vpc_id) {
+            p2p_iface.egress_ipv4_acl = Some(out_acl_name);
+            p2p_iface.ingress_ipv4_acl = Some(ret_acl_name);
+        }
+
+        if let Some(vpc) = vpc_models.get_mut(&cvpn.vpc_id) {
+            add_p2p_iface(vpc, &cvpn.client_vpn_endpoint_id, vpc_ip);
+            gw_next_hop.insert(
+                (cvpn.vpc_id.clone(), cvpn.client_vpn_endpoint_id.clone()),
+                cvpn_ip,
+            );
+            vpc.static_routes.push(StaticRoute {
+                vrf: DEFAULT_VRF.to_string(),
+                prefix: IpPrefix::V4(client_pfx),
+                next_hop: StaticRouteNextHop::Ip {
+                    address: IpAddr::V4(cvpn_ip),
+                },
+                admin_distance: None,
+                tag: None,
+                track_id: None,
+            });
+        }
+
+        // Forward routes on Client VPN endpoint toward the owning VPC.
+        let mut routed_prefixes: BTreeSet<Ipv4Prefix> = BTreeSet::new();
+        if let Some(vpc_def) = aws.vpcs.iter().find(|v| v.vpc_id == cvpn.vpc_id)
+            && let Ok(vpc_pfx) = vpc_def.cidr_block.parse::<Ipv4Prefix>()
+        {
+            routed_prefixes.insert(vpc_pfx);
+        }
+        for r in &cvpn.routes {
+            if let Ok(dst_pfx) = r.destination_cidr_block.parse::<Ipv4Prefix>() {
+                routed_prefixes.insert(dst_pfx);
+            }
+        }
+        if !cvpn.split_tunnel
+            && let Ok(default_pfx) = "0.0.0.0/0".parse::<Ipv4Prefix>()
+        {
+            routed_prefixes.insert(default_pfx);
+        }
+        for pfx in routed_prefixes {
+            cvpn_m.static_routes.push(StaticRoute {
+                vrf: DEFAULT_VRF.to_string(),
+                prefix: IpPrefix::V4(pfx),
+                next_hop: StaticRouteNextHop::Ip {
+                    address: IpAddr::V4(vpc_ip),
+                },
+                admin_distance: None,
+                tag: None,
+                track_id: None,
+            });
+        }
+
+        extra_l1.push(Layer1Edge::new(
+            NodeInterface::new(cvpn.vpc_id.clone(), cvpn.client_vpn_endpoint_id.clone()),
+            NodeInterface::new(cvpn.client_vpn_endpoint_id.clone(), cvpn.vpc_id.clone()),
+        ));
+        snapshot.devices_mut().insert(
+            cvpn.client_vpn_endpoint_id.clone(),
+            NeutralDeviceConfig::from_model(cvpn_m),
         );
     }
 }

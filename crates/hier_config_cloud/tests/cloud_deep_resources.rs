@@ -1,9 +1,9 @@
 //! End-to-end integration tests for deeper AWS and Azure cloud resource coverage:
 //! - AWS Transit Gateway per-attachment route tables & blackholes
 //! - AWS Network Firewall inline UDR inspection
-//! - AWS VPC Endpoints (Interface / `PrivateLink` & Gateway) & Direct Connect Gateway eBGP
+//! - AWS VPC Endpoints (Interface / `PrivateLink` & Gateway), Direct Connect Gateway eBGP, & Client VPN
 //! - Azure `VNet` Peering (direct reachability, reciprocal deduplication, non-transitivity)
-//! - Azure Firewall hub-and-spoke UDR inspection & Azure Application Gateway VIP/pool lowering
+//! - Azure Firewall hub-and-spoke UDR inspection, Application Gateway VIP/pool lowering, & `ExpressRoute` eBGP
 
 #![forbid(unsafe_code)]
 
@@ -690,4 +690,247 @@ fn azure_firewall_hub_and_spoke_udr_and_application_gateway() {
         tcp(Ipv4Addr::new(10, 1, 0, 10), Ipv4Addr::new(10, 2, 0, 10), 22),
     );
     assert_eq!(ssh[0].disposition, FlowDisposition::DeniedIn);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn aws_client_vpn_endpoint_authorization_and_return_reachability() {
+    let aws_json = r#"{
+        "Vpcs": [
+            { "VpcId": "vpc-corp", "CidrBlock": "10.30.0.0/16" }
+        ],
+        "Subnets": [
+            { "SubnetId": "sub-app",    "VpcId": "vpc-corp", "CidrBlock": "10.30.1.0/24" },
+            { "SubnetId": "sub-secret", "VpcId": "vpc-corp", "CidrBlock": "10.30.2.0/24" }
+        ],
+        "ClientVpnEndpoints": [
+            {
+                "ClientVpnEndpointId": "cvpn-endpoint-corp",
+                "VpcId": "vpc-corp",
+                "ClientCidrBlock": "172.16.0.0/22",
+                "AssociatedSubnetIds": ["sub-app"],
+                "AuthorizationRules": [
+                    { "TargetNetworkCidr": "10.30.1.0/24", "AuthorizeAllGroups": true },
+                    { "TargetNetworkCidr": "10.30.2.0/24", "AuthorizeAllGroups": false }
+                ],
+                "Routes": [
+                    { "DestinationCidrBlock": "10.30.0.0/16", "TargetSubnetId": "sub-app" }
+                ],
+                "SplitTunnel": true
+            }
+        ],
+        "Instances": [
+            { "InstanceId": "i-app",    "SubnetId": "sub-app",    "PrivateIp": "10.30.1.10" },
+            { "InstanceId": "i-secret", "SubnetId": "sub-secret", "PrivateIp": "10.30.2.10" }
+        ]
+    }"#;
+
+    let mut vpn_laptop = HostEndpoint::new("vpn-laptop", "eth0")
+        .with_ipv4("172.16.0.10/22".parse().expect("client"));
+    vpn_laptop.gateway_ipv4 = Some(Ipv4Addr::new(172, 16, 0, 1));
+
+    let mut l1 = Layer1Topology::new();
+    l1.add_edge(Layer1Edge::new(
+        NodeInterface::new("vpn-laptop", "eth0"),
+        NodeInterface::new("cvpn-endpoint-corp", "client-pool"),
+    ));
+
+    let mut snap = NetworkSnapshot::new().with_host(vpn_laptop).with_layer1(l1);
+    load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
+
+    let dp = Dataplane::from_snapshot(&snap);
+    let engine = TracerouteEngine::new(&dp);
+
+    // 1. Tracing from Client VPN gateway node directly: authorized subnet is Accepted.
+    let gw_to_app = engine.trace(
+        &StartLocation::node_vrf("cvpn-endpoint-corp", "default"),
+        tcp(
+            Ipv4Addr::new(172, 16, 0, 10),
+            Ipv4Addr::new(10, 30, 1, 10),
+            443,
+        ),
+    );
+    assert_eq!(gw_to_app[0].disposition, FlowDisposition::Accepted);
+
+    // 2. Tracing from Client VPN gateway node directly: unauthorized subnet is DeniedOut.
+    let gw_to_secret = engine.trace(
+        &StartLocation::node_vrf("cvpn-endpoint-corp", "default"),
+        tcp(
+            Ipv4Addr::new(172, 16, 0, 10),
+            Ipv4Addr::new(10, 30, 2, 10),
+            443,
+        ),
+    );
+    assert_eq!(gw_to_secret[0].disposition, FlowDisposition::DeniedOut);
+
+    // 3. Connected VPN client laptop -> authorized subnet (sub-app) is Accepted.
+    let laptop_to_app = engine.trace(
+        &StartLocation::node_vrf("vpn-laptop", "default"),
+        tcp(
+            Ipv4Addr::new(172, 16, 0, 10),
+            Ipv4Addr::new(10, 30, 1, 10),
+            443,
+        ),
+    );
+    assert_eq!(laptop_to_app[0].disposition, FlowDisposition::Accepted);
+    assert!(
+        laptop_to_app[0]
+            .hops
+            .iter()
+            .any(|h| h.node == "cvpn-endpoint-corp")
+    );
+
+    // 4. Connected VPN client laptop -> unauthorized subnet (sub-secret) is DeniedIn.
+    let laptop_to_secret = engine.trace(
+        &StartLocation::node_vrf("vpn-laptop", "default"),
+        tcp(
+            Ipv4Addr::new(172, 16, 0, 10),
+            Ipv4Addr::new(10, 30, 2, 10),
+            443,
+        ),
+    );
+    assert_eq!(laptop_to_secret[0].disposition, FlowDisposition::DeniedIn);
+
+    // 5. Return traffic from authorized subnet -> VPN client laptop is Accepted.
+    let app_to_laptop = engine.trace(
+        &StartLocation::node_vrf("i-app", "default"),
+        tcp(
+            Ipv4Addr::new(10, 30, 1, 10),
+            Ipv4Addr::new(172, 16, 0, 10),
+            50_000,
+        ),
+    );
+    assert_eq!(app_to_laptop[0].disposition, FlowDisposition::Accepted);
+    assert!(
+        app_to_laptop[0]
+            .hops
+            .iter()
+            .any(|h| h.node == "cvpn-endpoint-corp")
+    );
+
+    // 6. Unauthorized subnet -> VPN client laptop is DeniedIn at the Client VPN gateway.
+    let secret_to_laptop = engine.trace(
+        &StartLocation::node_vrf("i-secret", "default"),
+        tcp(
+            Ipv4Addr::new(10, 30, 2, 10),
+            Ipv4Addr::new(172, 16, 0, 10),
+            50_000,
+        ),
+    );
+    assert_eq!(secret_to_laptop[0].disposition, FlowDisposition::DeniedIn);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn azure_express_route_circuit_ebgp_hybrid_reachability() {
+    let az_json = r#"{
+        "vnets": [
+            {
+                "name": "vnet-er",
+                "addressPrefixes": ["10.40.0.0/16"],
+                "subnets": [
+                    { "name": "sub-app", "addressPrefix": "10.40.1.0/24" }
+                ]
+            }
+        ],
+        "expressRouteCircuits": [
+            {
+                "name": "prod-er",
+                "vnetName": "vnet-er",
+                "localIp": "169.254.40.1",
+                "peerIp": "169.254.40.2",
+                "peerAsn": 65010,
+                "remoteDevice": "onprem-er-edge",
+                "remoteInterface": "GigabitEthernet0/0"
+            }
+        ],
+        "vms": [
+            { "name": "vm-app", "vnetName": "vnet-er", "subnetName": "sub-app", "privateIp": "10.40.1.10" }
+        ]
+    }"#;
+
+    // On-prem border router peering via eBGP with Azure ExpressRoute Gateway (default ASN 65515).
+    let mut onprem = NeutralConfig::new();
+    onprem.hostname = Some("onprem-er-edge".to_string());
+    let mut gi0 = NeutralInterface::new("GigabitEthernet0/0");
+    gi0.ipv4_addresses
+        .push("169.254.40.2/30".parse().expect("p2p"));
+    onprem
+        .interfaces
+        .insert("GigabitEthernet0/0".to_string(), gi0);
+    let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
+    gi1.ipv4_addresses
+        .push("172.30.0.1/24".parse().expect("lan"));
+    onprem
+        .interfaces
+        .insert("GigabitEthernet0/1".to_string(), gi1);
+
+    let mut onprem_bgp = BgpProcess::new(65_010);
+    onprem_bgp.router_id = Some(Ipv4Addr::new(169, 254, 40, 2));
+    onprem_bgp
+        .networks
+        .push(IpPrefix::V4("172.30.0.0/24".parse().expect("net")));
+    let mut er_nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(169, 254, 40, 1)));
+    er_nbr.remote_as = Some(65_515);
+    onprem_bgp
+        .neighbors
+        .insert(IpAddr::V4(Ipv4Addr::new(169, 254, 40, 1)), er_nbr);
+    onprem.bgp_processes.push(onprem_bgp);
+
+    let mut onprem_host =
+        HostEndpoint::new("onprem-erp", "eth0").with_ipv4("172.30.0.10/24".parse().expect("host"));
+    onprem_host.gateway_ipv4 = Some(Ipv4Addr::new(172, 30, 0, 1));
+
+    let mut l1 = Layer1Topology::new();
+    l1.add_edge(Layer1Edge::new(
+        NodeInterface::new("onprem-erp", "eth0"),
+        NodeInterface::new("onprem-er-edge", "GigabitEthernet0/1"),
+    ));
+
+    let mut snap = NetworkSnapshot::new()
+        .with_device("onprem-er-edge", NeutralDeviceConfig::from_model(onprem))
+        .with_host(onprem_host)
+        .with_layer1(l1);
+    load_azure_json_into_snapshot(&mut snap, az_json).expect("load azure");
+
+    // Verify ExpressRoute Virtual Network Gateway lowered with default ASN 65515.
+    let er_gw = snap.devices().get("er-gw-prod-er").expect("er-gw-prod-er");
+    assert_eq!(er_gw.model.bgp_processes[0].local_as, 65_515);
+
+    let dp = Dataplane::from_snapshot(&snap);
+    let engine = TracerouteEngine::new(&dp);
+
+    // 1. Azure VM -> ExpressRoute Gateway -> On-prem host via dynamically learned eBGP route.
+    let azure_to_onprem = engine.trace(
+        &StartLocation::node_vrf("vm-app", "default"),
+        tcp(
+            Ipv4Addr::new(10, 40, 1, 10),
+            Ipv4Addr::new(172, 30, 0, 10),
+            5432,
+        ),
+    );
+    assert_eq!(azure_to_onprem[0].disposition, FlowDisposition::Accepted);
+    assert!(
+        azure_to_onprem[0]
+            .hops
+            .iter()
+            .any(|h| h.node == "er-gw-prod-er")
+    );
+
+    // 2. On-prem host -> ExpressRoute Gateway -> Azure VM.
+    let onprem_to_azure = engine.trace(
+        &StartLocation::node_vrf("onprem-erp", "default"),
+        tcp(
+            Ipv4Addr::new(172, 30, 0, 10),
+            Ipv4Addr::new(10, 40, 1, 10),
+            443,
+        ),
+    );
+    assert_eq!(onprem_to_azure[0].disposition, FlowDisposition::Accepted);
+    assert!(
+        onprem_to_azure[0]
+            .hops
+            .iter()
+            .any(|h| h.node == "er-gw-prod-er")
+    );
 }

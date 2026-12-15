@@ -9,6 +9,7 @@ use hier_config_ir::load_balancer::{
 };
 use hier_config_ir::policy_fwd::{PbrEntry, PbrPolicy};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
+use hier_config_ir::routing::{BgpNeighbor, BgpProcess};
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralDeviceConfig,
     NeutralInterface, StaticRoute, StaticRouteNextHop,
@@ -40,6 +41,9 @@ pub struct AzureSnapshot {
     /// Azure Application Gateways (L7/L4 load balancers).
     #[serde(default)]
     pub application_gateways: Vec<AzureApplicationGateway>,
+    /// Azure `ExpressRoute` circuits / Virtual Network Gateways.
+    #[serde(default)]
+    pub express_route_circuits: Vec<AzureExpressRouteCircuit>,
     /// Virtual Machine endpoints.
     #[serde(default)]
     pub vms: Vec<AzureVm>,
@@ -234,6 +238,42 @@ pub struct AzureApplicationGateway {
     pub backend_ips: Vec<String>,
     /// Backend target port.
     pub backend_port: u16,
+}
+
+const fn default_azure_gateway_asn() -> u32 {
+    65_515
+}
+
+const fn default_azure_er_prefix_len() -> u8 {
+    30
+}
+
+/// Azure `ExpressRoute` Circuit and associated Virtual Network Gateway eBGP peering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AzureExpressRouteCircuit {
+    /// `ExpressRoute` circuit name (lowered gateway node is `er-gw-<name>`).
+    pub name: String,
+    /// Owning Azure `VNet` name.
+    pub vnet_name: String,
+    /// Azure Virtual Network Gateway BGP ASN (defaults to `65515`).
+    #[serde(default = "default_azure_gateway_asn")]
+    pub gateway_asn: u32,
+    /// Local `ExpressRoute` gateway BGP interface IPv4 address.
+    pub local_ip: String,
+    /// Remote on-prem router BGP IPv4 address.
+    pub peer_ip: String,
+    /// Remote on-prem peer BGP ASN.
+    pub peer_asn: u32,
+    /// BGP interface IPv4 prefix length (defaults to `30`).
+    #[serde(default = "default_azure_er_prefix_len")]
+    pub prefix_len: u8,
+    /// Optional remote on-prem device name for automatic L1 wiring.
+    #[serde(default)]
+    pub remote_device: Option<String>,
+    /// Optional remote on-prem interface name for automatic L1 wiring.
+    #[serde(default)]
+    pub remote_interface: Option<String>,
 }
 
 /// Parses an Azure JSON document into an [`AzureSnapshot`].
@@ -583,6 +623,16 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
         );
     }
 
+    // 6. Azure ExpressRoute Circuits -> BGP-speaking Virtual Network Gateway nodes (er-gw-<name>).
+    lower_azure_express_route_circuits(
+        snapshot,
+        az,
+        &mut vnet_models,
+        &vnet_prefixes,
+        &mut p2p_idx,
+        &mut extra_l1,
+    );
+
     for (name, model) in vnet_models {
         snapshot
             .devices_mut()
@@ -631,11 +681,116 @@ const fn alloc_azure_p2p(counter: &mut u8) -> (Ipv4Addr, Ipv4Addr) {
 }
 
 fn add_azure_p2p_iface(model: &mut NeutralConfig, name: &str, ip: Ipv4Addr) {
+    add_azure_p2p_iface_with_plen(model, name, ip, 31);
+}
+
+fn add_azure_p2p_iface_with_plen(model: &mut NeutralConfig, name: &str, ip: Ipv4Addr, plen: u8) {
     let mut iface = NeutralInterface::new(name);
-    if let Ok(pfx) = Ipv4Prefix::new(ip, 31) {
+    if let Ok(pfx) = Ipv4Prefix::new(ip, plen) {
         iface.ipv4_addresses.push(pfx);
     }
     model.interfaces.insert(name.to_string(), iface);
+}
+
+fn lower_azure_express_route_circuits(
+    snapshot: &mut NetworkSnapshot,
+    az: &AzureSnapshot,
+    vnet_models: &mut BTreeMap<String, NeutralConfig>,
+    vnet_prefixes: &BTreeMap<String, Vec<Ipv4Prefix>>,
+    p2p_idx: &mut u8,
+    extra_l1: &mut Vec<Layer1Edge>,
+) {
+    for circuit in &az.express_route_circuits {
+        if !vnet_models.contains_key(&circuit.vnet_name) {
+            continue;
+        }
+        let Ok(local_ip) = circuit.local_ip.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let Ok(peer_ip) = circuit.peer_ip.parse::<Ipv4Addr>() else {
+            continue;
+        };
+
+        let gw_name = format!("er-gw-{}", circuit.name);
+        let mut gw_m = NeutralConfig::new();
+        gw_m.hostname = Some(gw_name.clone());
+
+        let mut bgp = BgpProcess::new(circuit.gateway_asn);
+        let default_vnet_asn = if circuit.gateway_asn == 65_534 {
+            65_533
+        } else {
+            65_534
+        };
+
+        let (vnet_ip, gw_ip) = alloc_azure_p2p(p2p_idx);
+        add_azure_p2p_iface(&mut gw_m, &circuit.vnet_name, gw_ip);
+        bgp.router_id = Some(gw_ip);
+
+        if let Some(vnet) = vnet_models.get_mut(&circuit.vnet_name) {
+            add_azure_p2p_iface(vnet, &gw_name, vnet_ip);
+
+            let effective_vnet_asn = vnet
+                .bgp_processes
+                .iter()
+                .find(|p| p.vrf == DEFAULT_VRF)
+                .map_or(default_vnet_asn, |p| p.local_as);
+
+            if let Some(prefixes) = vnet_prefixes.get(&circuit.vnet_name) {
+                for &v_pfx in prefixes {
+                    push_unique_azure_route(
+                        &mut gw_m,
+                        v_pfx,
+                        StaticRouteNextHop::Ip {
+                            address: IpAddr::V4(vnet_ip),
+                        },
+                    );
+                    bgp.networks.push(IpPrefix::V4(v_pfx));
+                }
+            }
+
+            // Internal eBGP handoff so dynamically learned on-prem BGP routes populate the VNet RIB.
+            let mut to_vnet_nbr = BgpNeighbor::new(IpAddr::V4(vnet_ip));
+            to_vnet_nbr.remote_as = Some(effective_vnet_asn);
+            to_vnet_nbr.next_hop_self = true;
+            bgp.neighbors.insert(IpAddr::V4(vnet_ip), to_vnet_nbr);
+
+            let mut to_gw_nbr = BgpNeighbor::new(IpAddr::V4(gw_ip));
+            to_gw_nbr.remote_as = Some(circuit.gateway_asn);
+            if let Some(existing) = vnet.bgp_processes.iter_mut().find(|p| p.vrf == DEFAULT_VRF) {
+                existing.neighbors.insert(IpAddr::V4(gw_ip), to_gw_nbr);
+            } else {
+                let mut vnet_bgp = BgpProcess::new(effective_vnet_asn);
+                vnet_bgp.router_id = Some(vnet_ip);
+                vnet_bgp.neighbors.insert(IpAddr::V4(gw_ip), to_gw_nbr);
+                vnet.bgp_processes.push(vnet_bgp);
+            }
+
+            extra_l1.push(Layer1Edge::new(
+                NodeInterface::new(circuit.vnet_name.clone(), gw_name.clone()),
+                NodeInterface::new(gw_name.clone(), circuit.vnet_name.clone()),
+            ));
+        }
+
+        // On-prem ExpressRoute eBGP peering interface & neighbor.
+        let peer_iface = "er-peer".to_string();
+        add_azure_p2p_iface_with_plen(&mut gw_m, &peer_iface, local_ip, circuit.prefix_len);
+
+        let mut onprem_nbr = BgpNeighbor::new(IpAddr::V4(peer_ip));
+        onprem_nbr.remote_as = Some(circuit.peer_asn);
+        bgp.neighbors.insert(IpAddr::V4(peer_ip), onprem_nbr);
+
+        if let (Some(rem_dev), Some(rem_if)) = (&circuit.remote_device, &circuit.remote_interface) {
+            extra_l1.push(Layer1Edge::new(
+                NodeInterface::new(gw_name.clone(), peer_iface),
+                NodeInterface::new(rem_dev.clone(), rem_if.clone()),
+            ));
+        }
+
+        gw_m.bgp_processes.push(bgp);
+        snapshot
+            .devices_mut()
+            .insert(gw_name, NeutralDeviceConfig::from_model(gw_m));
+    }
 }
 
 fn push_unique_azure_route(
