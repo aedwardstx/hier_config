@@ -649,3 +649,65 @@ fn first_matching_ipv6_rule_kernel<S: Simd>(
     }
     None
 }
+
+/// Precomputed IPv4 CIDR bitmasks for every prefix length `0..=32`.
+const IPV4_PREFIX_MASKS: [u32; 33] = {
+    let mut table = [0u32; 33];
+    let mut len = 1usize;
+    while len <= 32 {
+        table[len] = !0u32 << (32 - len);
+        len += 1;
+    }
+    table
+};
+
+#[inline]
+fn mask_ipv4_prefix_lengths_kernel<S: Simd>(simd: S, ip_bits: u32, lens: [u8; 8]) -> [u32; 8] {
+    let masks = [
+        IPV4_PREFIX_MASKS[usize::from(lens[0].min(32))],
+        IPV4_PREFIX_MASKS[usize::from(lens[1].min(32))],
+        IPV4_PREFIX_MASKS[usize::from(lens[2].min(32))],
+        IPV4_PREFIX_MASKS[usize::from(lens[3].min(32))],
+        IPV4_PREFIX_MASKS[usize::from(lens[4].min(32))],
+        IPV4_PREFIX_MASKS[usize::from(lens[5].min(32))],
+        IPV4_PREFIX_MASKS[usize::from(lens[6].min(32))],
+        IPV4_PREFIX_MASKS[usize::from(lens[7].min(32))],
+    ];
+    let masked = u32x8::splat(simd, ip_bits) & u32x8::from_slice(simd, &masks);
+    *masked
+}
+
+/// Computes 8 masked IPv4 network addresses `(ip_bits & mask(lens[i]))` in a single
+/// `u32x8` SIMD instruction at an explicit [`Level`].
+#[inline]
+pub fn mask_ipv4_prefix_lengths_simd_at(level: Level, ip_bits: u32, lens: [u8; 8]) -> [u32; 8] {
+    dispatch!(level, simd => mask_ipv4_prefix_lengths_kernel(simd, ip_bits, lens))
+}
+
+/// Computes 8 masked IPv4 network addresses `(ip_bits & mask(lens[i]))` using
+/// runtime-dispatched `u32x8` SIMD.
+#[inline]
+pub fn mask_ipv4_prefix_lengths_simd(ip_bits: u32, lens: [u8; 8]) -> [u32; 8] {
+    mask_ipv4_prefix_lengths_simd_at(simd_level(), ip_bits, lens)
+}
+
+#[inline]
+fn extract_bit_u32x8_kernel<S: Simd>(simd: S, ips: [u32; 8], shift: u32) -> [u32; 8] {
+    let v = u32x8::from_slice(simd, &ips);
+    let one = u32x8::splat(simd, 1);
+    *((v >> shift) & one)
+}
+
+/// Extracts bit `shift` (`(ips[i] >> shift) & 1`) across 8 IPv4 addresses in parallel
+/// using `u32x8` SIMD at an explicit [`Level`].
+#[inline]
+pub fn extract_bit_u32x8_simd_at(level: Level, ips: [u32; 8], shift: u32) -> [u32; 8] {
+    dispatch!(level, simd => extract_bit_u32x8_kernel(simd, ips, shift))
+}
+
+/// Extracts bit `shift` (`(ips[i] >> shift) & 1`) across 8 IPv4 addresses in parallel
+/// using runtime-dispatched `u32x8` SIMD.
+#[inline]
+pub fn extract_bit_u32x8_simd(ips: [u32; 8], shift: u32) -> [u32; 8] {
+    extract_bit_u32x8_simd_at(simd_level(), ips, shift)
+}

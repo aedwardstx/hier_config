@@ -136,7 +136,7 @@ impl DecTableV4 {
     /// Returns a bitset of all DECs overlapping `[lo..=hi]`.
     pub fn bitset_for_bounds(&self, lo: u32, hi: u32) -> AtomBitSet {
         let mut bits = AtomBitSet::empty(self.intervals.len());
-        let start = self.intervals.partition_point(|d| d.hi < lo);
+        let start = hier_config_simd::partition_point_u32_key_simd(&self.intervals, lo, |d| d.hi);
         for (idx, dec) in self.intervals.iter().enumerate().skip(start) {
             if dec.lo > hi {
                 break;
@@ -258,7 +258,7 @@ impl DecTableV6 {
     /// Returns a bitset of all IPv6 DECs overlapping `[lo..=hi]`.
     pub fn bitset_for_bounds(&self, lo: u128, hi: u128) -> AtomBitSet {
         let mut bits = AtomBitSet::empty(self.intervals.len());
-        let start = self.intervals.partition_point(|d| d.hi < lo);
+        let start = hier_config_simd::find_interval_u128_key_simd(&self.intervals, lo, |d| d.hi);
         for (idx, dec) in self.intervals.iter().enumerate().skip(start) {
             if dec.lo > hi {
                 break;
@@ -329,7 +329,8 @@ impl DecTableRef<'_> {
         match (self, ip) {
             (Self::V4(t), IpAddr::V4(v4)) => {
                 let bits = v4.to_bits();
-                let idx = t.intervals.partition_point(|d| d.hi < bits);
+                let idx =
+                    hier_config_simd::partition_point_u32_key_simd(&t.intervals, bits, |d| d.hi);
                 t.intervals
                     .get(idx)
                     .filter(|d| d.lo <= bits && bits <= d.hi)
@@ -337,7 +338,8 @@ impl DecTableRef<'_> {
             }
             (Self::V6(t), IpAddr::V6(v6)) => {
                 let bits = v6.to_bits();
-                let idx = t.intervals.partition_point(|d| d.hi < bits);
+                let idx =
+                    hier_config_simd::find_interval_u128_key_simd(&t.intervals, bits, |d| d.hi);
                 t.intervals
                     .get(idx)
                     .filter(|d| d.lo <= bits && bits <= d.hi)
@@ -1136,8 +1138,64 @@ fn partition_active_decs(
     let Some(fib) = dataplane.fibs().get(node).and_then(|m| m.get(vrf)) else {
         return (Vec::new(), active_decs.clone());
     };
-    let mut grouped: BTreeMap<FibAction, AtomBitSet> = BTreeMap::new();
     let mut unmatched = AtomBitSet::empty(dec_table.len());
+
+    if let DecTableRef::V4(v4_table) = dec_table {
+        let mut by_tag: FxHashMap<u32, AtomBitSet> = FxHashMap::default();
+        let mut batch_ids = [0usize; 8];
+        let mut probe_addrs = [0u32; 8];
+        let mut batch_len = 0usize;
+
+        for dec_id in active_decs.iter_ones() {
+            batch_ids[batch_len] = dec_id;
+            probe_addrs[batch_len] = v4_table.interval(dec_id).lo;
+            batch_len += 1;
+            if batch_len == 8 {
+                let tags = fib.lookup_v4_tags_batch8(probe_addrs);
+                for lane in 0..8 {
+                    let tag = tags[lane];
+                    if tag == u32::MAX {
+                        unmatched.set(batch_ids[lane]);
+                    } else {
+                        by_tag
+                            .entry(tag)
+                            .or_insert_with(|| AtomBitSet::empty(v4_table.len()))
+                            .set(batch_ids[lane]);
+                    }
+                }
+                batch_len = 0;
+            }
+        }
+        if batch_len > 0 {
+            let tags = fib.lookup_v4_tags_batch8(probe_addrs);
+            for lane in 0..batch_len {
+                let tag = tags[lane];
+                if tag == u32::MAX {
+                    unmatched.set(batch_ids[lane]);
+                } else {
+                    by_tag
+                        .entry(tag)
+                        .or_insert_with(|| AtomBitSet::empty(v4_table.len()))
+                        .set(batch_ids[lane]);
+                }
+            }
+        }
+
+        let mut grouped: BTreeMap<FibAction, AtomBitSet> = BTreeMap::new();
+        for (tag, tag_decs) in by_tag {
+            if let Some(actions) = fib.resolve_v4_action_tag(tag) {
+                for action in actions {
+                    grouped
+                        .entry(action.clone())
+                        .and_modify(|existing| existing.union_with(&tag_decs))
+                        .or_insert_with(|| tag_decs.clone());
+                }
+            }
+        }
+        return (grouped.into_iter().collect(), unmatched);
+    }
+
+    let mut grouped: BTreeMap<FibAction, AtomBitSet> = BTreeMap::new();
     for dec_id in active_decs.iter_ones() {
         let probe = dec_table.probe_addr(dec_id);
         if let Some(actions) = fib.lookup(probe) {

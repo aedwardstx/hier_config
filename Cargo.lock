@@ -345,6 +345,7 @@ dependencies = [
  "hier_config_core",
  "hier_config_dataplane",
  "hier_config_ir",
+ "hier_config_simd",
  "hier_config_topology",
  "serde",
  "serde_json",

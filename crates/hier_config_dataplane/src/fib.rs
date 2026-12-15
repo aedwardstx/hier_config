@@ -432,6 +432,50 @@ impl PrefixTrie {
         (best_len, best_val)
     }
 
+    fn lookup_v4_batch8(&self, ips: [u32; 8]) -> [(i16, u32); 8] {
+        let root_val = self.nodes[0].value;
+        let root_len: i16 = if root_val == NO_VALUE { -1 } else { 0 };
+        let mut idx = [0usize; 8];
+        let mut best_val = [root_val; 8];
+        let mut best_len = [root_len; 8];
+        let mut active_mask: u8 = 0xFF;
+
+        for bit_pos in 0..32u8 {
+            if active_mask == 0 {
+                break;
+            }
+            let shift = u32::from(31 - bit_pos);
+            let bits = hier_config_simd::extract_bit_u32x8_simd(ips, shift);
+            let mut m = active_mask;
+            while m != 0 {
+                let lane = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let next = self.nodes[idx[lane]].children[bits[lane] as usize];
+                if next == NO_CHILD {
+                    active_mask &= !(1u8 << lane);
+                } else {
+                    let next_idx = next as usize;
+                    idx[lane] = next_idx;
+                    let val = self.nodes[next_idx].value;
+                    if val != NO_VALUE {
+                        best_val[lane] = val;
+                        best_len[lane] = i16::from(bit_pos) + 1;
+                    }
+                }
+            }
+        }
+        [
+            (best_len[0], best_val[0]),
+            (best_len[1], best_val[1]),
+            (best_len[2], best_val[2]),
+            (best_len[3], best_val[3]),
+            (best_len[4], best_val[4]),
+            (best_len[5], best_val[5]),
+            (best_len[6], best_val[6]),
+            (best_len[7], best_val[7]),
+        ]
+    }
+
     fn lookup_v6_with_len(&self, bits: u128) -> (i16, u32) {
         let mut idx = 0usize;
         let root_val = self.nodes[0].value;
@@ -1585,6 +1629,69 @@ impl VrfFib {
             local_action_sets: built.local_action_sets,
             local_connected_v4: built.local_connected_v4,
             local_connected_v6: built.local_connected_v6,
+        }
+    }
+
+    /// Looks up 8 IPv4 addresses simultaneously using 8-lane SIMD trie bit extraction,
+    /// returning compact action-set tags resolved via [`Self::resolve_v4_action_tag`].
+    ///
+    /// Tag encoding:
+    /// - `u32::MAX`: no route
+    /// - `0`: local `/32` `Accept`
+    /// - `1..=resolved_action_sets.len()`: shared action set (`tag - 1`)
+    /// - `1 + resolved_action_sets.len()..`: local connected action set
+    #[must_use]
+    pub(crate) fn lookup_v4_tags_batch8(&self, ips: [u32; 8]) -> [u32; 8] {
+        let shared = self.relative.v4.lookup_v4_batch8(ips);
+        let shared_count = u32::try_from(self.resolved_action_sets.len()).unwrap_or(u32::MAX - 2);
+        let mut out = [u32::MAX; 8];
+        for lane in 0..8 {
+            let v4 = Ipv4Addr::from_bits(ips[lane]);
+            if self.binding.local_v4.binary_search(&v4).is_ok() {
+                out[lane] = 0;
+                continue;
+            }
+            let (shared_len, shared_id) = shared[lane];
+            let mut local_best_len: i16 = -1;
+            let mut local_best_id = NO_VALUE;
+            for &(prefix, id) in &self.local_connected_v4 {
+                if prefix.contains(v4) {
+                    let plen = i16::from(prefix.prefix_len());
+                    if plen > local_best_len {
+                        local_best_len = plen;
+                        local_best_id = id;
+                    }
+                }
+            }
+            if local_best_len >= shared_len && local_best_id != NO_VALUE {
+                out[lane] = 1 + shared_count + local_best_id;
+            } else if shared_id != NO_VALUE {
+                out[lane] = 1 + shared_id;
+            }
+        }
+        out
+    }
+
+    /// Resolves a tag returned by [`Self::lookup_v4_tags_batch8`] back to its concrete
+    /// [`FibAction`] slice.
+    #[must_use]
+    pub(crate) fn resolve_v4_action_tag(&self, tag: u32) -> Option<&[FibAction]> {
+        if tag == u32::MAX {
+            return None;
+        }
+        if tag == 0 {
+            return Some(&ACCEPT_ACTIONS);
+        }
+        let shared_count = u32::try_from(self.resolved_action_sets.len()).unwrap_or(u32::MAX - 2);
+        let idx = tag - 1;
+        if idx < shared_count {
+            self.resolved_action_sets
+                .get(idx as usize)
+                .map(Vec::as_slice)
+        } else {
+            self.local_action_sets
+                .get((idx - shared_count) as usize)
+                .map(Vec::as_slice)
         }
     }
 

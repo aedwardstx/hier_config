@@ -2,7 +2,7 @@
 //! kernels powered by [`fearless_simd`].
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, Simd, dispatch, u8x16, u8x32};
+use fearless_simd::{Level, Simd, dispatch, u8x16, u8x32, u32x4};
 
 use crate::simd_level;
 
@@ -345,6 +345,205 @@ pub fn leading_ascii_spaces_with_level(level: Level, bytes: &[u8]) -> Option<usi
 #[inline]
 pub fn leading_ascii_spaces_simd(bytes: &[u8]) -> Option<usize> {
     leading_ascii_spaces_with_level(simd_level(), bytes)
+}
+
+#[inline]
+fn parse_octet(bytes: &[u8]) -> Option<u32> {
+    match bytes.len() {
+        1 => Some(u32::from(bytes[0] - b'0')),
+        2 => {
+            if bytes[0] == b'0' {
+                return None;
+            }
+            Some(u32::from(bytes[0] - b'0') * 10 + u32::from(bytes[1] - b'0'))
+        }
+        3 => {
+            if bytes[0] == b'0' {
+                return None;
+            }
+            let val = u32::from(bytes[0] - b'0') * 100
+                + u32::from(bytes[1] - b'0') * 10
+                + u32::from(bytes[2] - b'0');
+            (val <= 255).then_some(val)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_ipv4_kernel<S: Simd>(simd: S, bytes: &[u8]) -> Option<u32> {
+    let len = bytes.len();
+    if !(7..=15).contains(&len) {
+        return None;
+    }
+    let mut padded = [b'0'; 16];
+    padded[..len].copy_from_slice(bytes);
+    let v = u8x16::simd_from(simd, padded);
+    let is_dot = v.simd_eq(u8x16::splat(simd, b'.'));
+    let is_digit = v.simd_ge(u8x16::splat(simd, b'0')) & v.simd_le(u8x16::splat(simd, b'9'));
+    let valid_mask = (is_dot | is_digit).to_bitmask();
+    let len_mask = (1u64 << len) - 1;
+    if (valid_mask & len_mask) != len_mask {
+        return None;
+    }
+    let mut dot_mask = is_dot.to_bitmask() & len_mask;
+    if dot_mask.count_ones() != 3 {
+        return None;
+    }
+    let d0 = dot_mask.trailing_zeros() as usize;
+    dot_mask &= dot_mask - 1;
+    let d1 = dot_mask.trailing_zeros() as usize;
+    dot_mask &= dot_mask - 1;
+    let d2 = dot_mask.trailing_zeros() as usize;
+
+    let o0 = parse_octet(&bytes[..d0])?;
+    let o1 = parse_octet(&bytes[d0 + 1..d1])?;
+    let o2 = parse_octet(&bytes[d1 + 1..d2])?;
+    let o3 = parse_octet(&bytes[d2 + 1..])?;
+    Some((o0 << 24) | (o1 << 16) | (o2 << 8) | o3)
+}
+
+/// Parses an IPv4 dotted-quad ASCII string into big-endian `u32` bits using `u8x16` SIMD
+/// validation and dot-mask extraction at an explicit [`Level`].
+///
+/// Matches `std::net::Ipv4Addr::from_str` semantics strictly (rejects leading zeros,
+/// values `> 255`, and non-ASCII bytes).
+#[inline]
+pub fn parse_ipv4_with_level(level: Level, bytes: &[u8]) -> Option<u32> {
+    dispatch!(level, simd => parse_ipv4_kernel(simd, bytes))
+}
+
+/// Parses an IPv4 dotted-quad ASCII string into big-endian `u32` bits using
+/// runtime-dispatched `u8x16` SIMD.
+#[inline]
+pub fn parse_ipv4_simd(bytes: &[u8]) -> Option<u32> {
+    parse_ipv4_with_level(simd_level(), bytes)
+}
+
+#[inline]
+fn tokenize_ascii_words_kernel<S: Simd>(simd: S, bytes: &[u8], out: &mut Vec<(usize, usize)>) {
+    let sp_32 = u8x32::splat(simd, b' ');
+    let tab_32 = u8x32::splat(simd, b'\t');
+    let mut in_word = false;
+    let mut word_start = 0usize;
+
+    let (chunks32, rem32) = bytes.as_chunks::<32>();
+    let mut base = 0usize;
+    for &chunk in chunks32 {
+        let v = u8x32::simd_from(simd, chunk);
+        let ws_mask = (v.simd_eq(sp_32) | v.simd_eq(tab_32)).to_bitmask() & 0xFFFF_FFFF;
+        let non_ws = (!ws_mask) & 0xFFFF_FFFF;
+        let prev_non_ws = ((non_ws << 1) | u64::from(in_word)) & 0xFFFF_FFFF;
+        let mut starts = non_ws & !prev_non_ws;
+        let mut ends = ws_mask & prev_non_ws;
+
+        if in_word && ends != 0 {
+            let e = ends.trailing_zeros() as usize;
+            ends &= ends - 1;
+            out.push((word_start, base + e));
+            in_word = false;
+        }
+        while starts != 0 {
+            let s = starts.trailing_zeros() as usize;
+            starts &= starts - 1;
+            if ends != 0 {
+                let e = ends.trailing_zeros() as usize;
+                ends &= ends - 1;
+                out.push((base + s, base + e));
+            } else {
+                word_start = base + s;
+                in_word = true;
+            }
+        }
+        base += 32;
+    }
+
+    for (offset, &b) in rem32.iter().enumerate() {
+        let is_ws = b == b' ' || b == b'\t';
+        if !in_word && !is_ws {
+            word_start = base + offset;
+            in_word = true;
+        } else if in_word && is_ws {
+            out.push((word_start, base + offset));
+            in_word = false;
+        }
+    }
+    if in_word {
+        out.push((word_start, bytes.len()));
+    }
+}
+
+/// Appends `(start, end)` byte ranges of ASCII space/tab-separated words in `bytes`
+/// into `out` using 32-byte `u8x32` transition-bitmask SIMD at an explicit [`Level`].
+#[inline]
+pub fn tokenize_ascii_words_with_level(level: Level, bytes: &[u8], out: &mut Vec<(usize, usize)>) {
+    dispatch!(level, simd => tokenize_ascii_words_kernel(simd, bytes, out));
+}
+
+/// Appends `(start, end)` byte ranges of ASCII space/tab-separated words in `bytes`
+/// into `out` using runtime-dispatched 32-byte `u8x32` SIMD.
+#[inline]
+pub fn tokenize_ascii_words_simd(bytes: &[u8], out: &mut Vec<(usize, usize)>) {
+    tokenize_ascii_words_with_level(simd_level(), bytes, out);
+}
+
+#[inline]
+fn format_ipv4_u32_kernel<S: Simd>(simd: S, ip_bits: u32, buf: &mut [u8; 15]) -> usize {
+    let octets = [
+        (ip_bits >> 24) & 0xFF,
+        (ip_bits >> 16) & 0xFF,
+        (ip_bits >> 8) & 0xFF,
+        ip_bits & 0xFF,
+    ];
+    let v = u32x4::from_slice(simd, &octets);
+    // Exact reciprocal division for 0..=255:
+    //   q100 = (v * 5243) >> 19
+    //   q10  = (rem * 6554) >> 16
+    let q100 = (v * u32x4::splat(simd, 5243)) >> 19;
+    let rem100 = v - q100 * u32x4::splat(simd, 100);
+    let q10 = (rem100 * u32x4::splat(simd, 6554)) >> 16;
+    let rem10 = rem100 - q10 * u32x4::splat(simd, 10);
+
+    let h: [u32; 4] = *q100;
+    let t: [u32; 4] = *q10;
+    let o: [u32; 4] = *rem10;
+
+    let mut pos = 0usize;
+    for i in 0..4 {
+        if i > 0 {
+            buf[pos] = b'.';
+            pos += 1;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        if h[i] != 0 {
+            buf[pos] = b'0' + h[i] as u8;
+            buf[pos + 1] = b'0' + t[i] as u8;
+            buf[pos + 2] = b'0' + o[i] as u8;
+            pos += 3;
+        } else if t[i] != 0 {
+            buf[pos] = b'0' + t[i] as u8;
+            buf[pos + 1] = b'0' + o[i] as u8;
+            pos += 2;
+        } else {
+            buf[pos] = b'0' + o[i] as u8;
+            pos += 1;
+        }
+    }
+    pos
+}
+
+/// Formats a big-endian IPv4 `u32` address into `buf` using 4-octet `u32x4` SIMD
+/// reciprocal division at an explicit [`Level`], returning the written ASCII byte length.
+#[inline]
+pub fn format_ipv4_u32_with_level(level: Level, ip_bits: u32, buf: &mut [u8; 15]) -> usize {
+    dispatch!(level, simd => format_ipv4_u32_kernel(simd, ip_bits, buf))
+}
+
+/// Formats a big-endian IPv4 `u32` address into `buf` using runtime-dispatched `u32x4` SIMD,
+/// returning the written ASCII byte length.
+#[inline]
+pub fn format_ipv4_u32_simd(ip_bits: u32, buf: &mut [u8; 15]) -> usize {
+    format_ipv4_u32_with_level(simd_level(), ip_bits, buf)
 }
 
 /// Returns `true` iff `bytes` contains an odd number of unescaped double quotes

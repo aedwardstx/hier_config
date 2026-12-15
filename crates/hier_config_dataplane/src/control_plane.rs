@@ -2551,6 +2551,58 @@ fn step_bgp_tables_dirty(
     changed_vrfs
 }
 
+#[inline]
+fn bgp_primary_rank_key(r: &ConvBgpRoute) -> u64 {
+    let not_local = u64::from(!r.locally_originated);
+    let inv_weight = u64::from(0xFFFFu32.saturating_sub(r.weight.min(0xFFFF)));
+    let inv_lp = u64::from(0xFFFFu32.saturating_sub(r.local_preference.min(0xFFFF)));
+    let as_len = u64::from(u8::try_from(r.as_path().len()).unwrap_or(u8::MAX));
+    let origin = match r.origin {
+        BgpOrigin::Igp => 0u64,
+        BgpOrigin::Egp => 1u64,
+        BgpOrigin::Incomplete => 2u64,
+    };
+    let med = u64::from(r.med.min(0xFFFFF));
+    let not_ebgp = u64::from(!r.is_ebgp);
+    (not_local << 63)
+        | (inv_weight << 47)
+        | (inv_lp << 31)
+        | (as_len << 23)
+        | (origin << 21)
+        | (med << 1)
+        | not_ebgp
+}
+
+fn select_single_best_bgp_simd(
+    routes: &mut Vec<ConvBgpRoute>,
+    rank_keys: &mut Vec<u64>,
+    local_rib: Option<&PackedVrfRib>,
+    route_arena: &RouteArena,
+    igp_cost_cache: &mut FxHashMap<IpAddr, Option<u32>>,
+) -> Option<ConvBgpRoute> {
+    rank_keys.clear();
+    rank_keys.extend(routes.iter().map(bgp_primary_rank_key));
+    let first_best = hier_config_simd::argmin_u64_simd(rank_keys)?;
+    let min_key = rank_keys[first_best];
+    let mut best_idx = first_best;
+    if rank_keys[first_best + 1..].contains(&min_key) {
+        for (idx, r) in routes.iter().enumerate() {
+            if rank_keys[idx] == min_key {
+                cached_igp_cost(local_rib, route_arena, r.next_hop, igp_cost_cache);
+            }
+        }
+        for idx in (first_best + 1)..routes.len() {
+            if rank_keys[idx] == min_key
+                && compare_bgp_best_path_cached(&routes[idx], &routes[best_idx], igp_cost_cache)
+                    == std::cmp::Ordering::Less
+            {
+                best_idx = idx;
+            }
+        }
+    }
+    Some(routes.swap_remove(best_idx))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rank_bgp_candidates(
     bgp: &BgpProcess,
@@ -2563,7 +2615,23 @@ fn rank_bgp_candidates(
     mp_overrides: &mut BTreeMap<IpPrefix, Vec<ConvBgpRoute>>,
     all_overrides: &mut BTreeMap<IpPrefix, Vec<ConvBgpRoute>>,
 ) {
+    let single_best_only =
+        !needs_all_overrides && bgp.maximum_paths_eibgp.or(bgp.maximum_paths).unwrap_or(1) <= 1;
+    let mut rank_keys: Vec<u64> = Vec::new();
     for (prefix, mut routes) in candidates {
+        if single_best_only
+            && routes.len() >= 4
+            && let Some(best) = select_single_best_bgp_simd(
+                &mut routes,
+                &mut rank_keys,
+                local_rib,
+                route_arena,
+                igp_cost_cache,
+            )
+        {
+            best_table.insert(prefix, best);
+            continue;
+        }
         if routes.len() > 1 {
             for r in &routes {
                 cached_igp_cost(local_rib, route_arena, r.next_hop, igp_cost_cache);
@@ -4606,7 +4674,9 @@ pub(crate) fn decode_packed_rib_next_hop(
     }
 }
 
-/// Zero-unpack longest-prefix match over a [`PackedVrfRib`] backed by [`RouteArena`].
+/// Zero-unpack longest-prefix match over a [`PackedVrfRib`] backed by [`RouteArena`],
+/// using [`PrefixArena::v4_len_mask`] / `v6_len_mask` and 8-lane SIMD prefix masking
+/// to probe only active prefix lengths.
 pub(crate) fn longest_prefix_match_packed<'a>(
     packed: &'a PackedVrfRib,
     route_arena: &RouteArena,
@@ -4617,38 +4687,59 @@ pub(crate) fn longest_prefix_match_packed<'a>(
     }
     match ip {
         IpAddr::V4(v4) => {
+            let mut mask = route_arena.prefixes.v4_len_mask();
+            if mask == 0 {
+                return None;
+            }
             let ip_bits = v4.to_bits();
-            for len in (0..=32u8).rev() {
-                let net_bits = if len == 0 {
-                    0
-                } else {
-                    ip_bits & (!0u32 << (32 - len))
-                };
-                let prefix = IpPrefix::V4(
-                    Ipv4Prefix::new(Ipv4Addr::from_bits(net_bits), len)
-                        .unwrap_or_else(|_| unreachable!()),
-                );
-                let hits = packed.lookup_prefix(prefix, route_arena);
-                if !hits.is_empty() {
-                    return Some((prefix, hits));
+            while mask != 0 {
+                let mut lens = [0u8; 8];
+                let mut count = 0usize;
+                while mask != 0 && count < 8 {
+                    let len = u8::try_from(mask.ilog2()).unwrap_or_else(|_| unreachable!());
+                    mask &= !(1u64 << len);
+                    lens[count] = len;
+                    count += 1;
+                }
+                let masked = hier_config_simd::mask_ipv4_prefix_lengths_simd(ip_bits, lens);
+                for idx in 0..count {
+                    let prefix = IpPrefix::V4(
+                        Ipv4Prefix::new(Ipv4Addr::from_bits(masked[idx]), lens[idx])
+                            .unwrap_or_else(|_| unreachable!()),
+                    );
+                    let hits = packed.lookup_prefix(prefix, route_arena);
+                    if !hits.is_empty() {
+                        return Some((prefix, hits));
+                    }
                 }
             }
         }
         IpAddr::V6(v6) => {
+            let v6_masks = route_arena.prefixes.v6_len_mask();
+            if v6_masks == [0; 3] {
+                return None;
+            }
             let ip_bits = v6.to_bits();
-            for len in (0..=128u8).rev() {
-                let net_bits = if len == 0 {
-                    0
-                } else {
-                    ip_bits & (!0u128 << (128 - len))
-                };
-                let prefix = IpPrefix::V6(
-                    Ipv6Prefix::new(Ipv6Addr::from_bits(net_bits), len)
-                        .unwrap_or_else(|_| unreachable!()),
-                );
-                let hits = packed.lookup_prefix(prefix, route_arena);
-                if !hits.is_empty() {
-                    return Some((prefix, hits));
+            for word_idx in (0..3).rev() {
+                let mut mask = v6_masks[word_idx];
+                while mask != 0 {
+                    let bit = mask.ilog2();
+                    mask &= !(1u64 << bit);
+                    let len = u8::try_from(word_idx * 64 + bit as usize)
+                        .unwrap_or_else(|_| unreachable!());
+                    let net_bits = if len == 0 {
+                        0
+                    } else {
+                        ip_bits & (!0u128 << (128 - len))
+                    };
+                    let prefix = IpPrefix::V6(
+                        Ipv6Prefix::new(Ipv6Addr::from_bits(net_bits), len)
+                            .unwrap_or_else(|_| unreachable!()),
+                    );
+                    let hits = packed.lookup_prefix(prefix, route_arena);
+                    if !hits.is_empty() {
+                        return Some((prefix, hits));
+                    }
                 }
             }
         }
@@ -6410,7 +6501,29 @@ fn pack_direct_vrf_rib(
 ) -> PackedVrfRib {
     let mut sorted_entries: Vec<(IpPrefix, &CompactBucket)> =
         direct.routes.iter().map(|(&p, b)| (p, b)).collect();
-    sorted_entries.sort_unstable_by_key(|(p, _)| *p);
+    if sorted_entries.len() >= 256 && direct.v6_len_mask == [0; 3] {
+        let mut keyed: Vec<(u64, u32)> = sorted_entries
+            .iter()
+            .enumerate()
+            .map(|(idx, &(p, _))| {
+                let key = match p {
+                    IpPrefix::V4(v4) => {
+                        (u64::from(v4.addr().to_bits()) << 8) | u64::from(v4.prefix_len())
+                    }
+                    IpPrefix::V6(_) => u64::MAX,
+                };
+                #[allow(clippy::cast_possible_truncation)]
+                (key, idx as u32)
+            })
+            .collect();
+        hier_config_simd::radix_sort_u64_with_u32_simd(&mut keyed);
+        sorted_entries = keyed
+            .into_iter()
+            .map(|(_, idx)| sorted_entries[idx as usize])
+            .collect();
+    } else {
+        sorted_entries.sort_unstable_by_key(|(p, _)| *p);
+    }
 
     let mut state = DirectPackState::new(&direct);
     let mut remote_entries = Vec::with_capacity(sorted_entries.len());

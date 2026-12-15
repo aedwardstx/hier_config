@@ -16,10 +16,12 @@ pub mod swisstable;
 pub mod text;
 
 pub use acl_match::{
-    first_matching_ipv4_prefix_rule_simd, first_matching_ipv4_prefix_rule_simd_at,
-    first_matching_ipv4_route_acl_simd, first_matching_ipv4_route_acl_simd_at,
-    first_matching_ipv4_rule_simd, first_matching_ipv4_rule_simd_at, first_matching_ipv6_rule_simd,
+    extract_bit_u32x8_simd, extract_bit_u32x8_simd_at, first_matching_ipv4_prefix_rule_simd,
+    first_matching_ipv4_prefix_rule_simd_at, first_matching_ipv4_route_acl_simd,
+    first_matching_ipv4_route_acl_simd_at, first_matching_ipv4_rule_simd,
+    first_matching_ipv4_rule_simd_at, first_matching_ipv6_rule_simd,
     first_matching_ipv6_rule_simd_at, ipv6_prefix_matches_simd, ipv6_prefix_matches_simd_at,
+    mask_ipv4_prefix_lengths_simd, mask_ipv4_prefix_lengths_simd_at,
 };
 pub use bitset_ops::{
     BITMAP_WORDS, array_diff_u16_simd, array_diff_u16_simd_with_level, array_intersect_u16_simd,
@@ -38,9 +40,13 @@ pub use search::{
     partition_point_u32_simd_at,
 };
 pub use soa::{
-    count_eq_u32_simd, filter_eq_u32_indices_simd, for_each_eq_u16_key_simd,
+    argmin_u64_simd, argmin_u64_with_level, count_eq_u32_simd, count_lt_u32_key_simd,
+    count_lt_u32_key_with_level, filter_eq_u32_indices_simd, first_mismatch_u32_triples_simd,
+    first_mismatch_u32_triples_with_level, for_each_eq_u16_key_simd,
     for_each_eq_u16_key_with_level, for_each_ne_u16_key_simd, for_each_ne_u16_key_with_level,
     hash_and_minhash_entries_simd, hash_and_minhash_entries_with_level, hash_u32_slice_simd,
+    is_all_equal_u32_simd, is_all_equal_u32_with_level, radix_sort_u64_with_u32_simd,
+    rle_run_end_u32_simd, rle_run_end_u32_with_level,
 };
 pub use swisstable::{
     CTRL_EMPTY, SWISSTABLE_GROUP_WIDTH, probe_empty_group16_simd,
@@ -49,8 +55,10 @@ pub use swisstable::{
 pub use text::{
     count_lf_lines_ascii_fast_simd, count_lf_lines_ascii_fast_with_level,
     count_unescaped_quotes_simd, find_line_boundary_candidate_simd,
-    find_line_boundary_candidate_with_level, is_already_normalized_simd, leading_ascii_spaces_simd,
-    leading_ascii_spaces_with_level, quote_parity_is_odd_simd, toggle_double_quote_state_simd,
+    find_line_boundary_candidate_with_level, format_ipv4_u32_simd, format_ipv4_u32_with_level,
+    is_already_normalized_simd, leading_ascii_spaces_simd, leading_ascii_spaces_with_level,
+    parse_ipv4_simd, parse_ipv4_with_level, quote_parity_is_odd_simd,
+    toggle_double_quote_state_simd, tokenize_ascii_words_simd, tokenize_ascii_words_with_level,
 };
 
 static SIMD_LEVEL: OnceLock<Level> = OnceLock::new();

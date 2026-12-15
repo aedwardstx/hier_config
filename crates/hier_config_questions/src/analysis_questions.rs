@@ -640,7 +640,23 @@ fn sweep_bucket_events(
     deliver_peer_targets: &HashMap<u32, Vec<(usize, usize)>>,
     max_hops: usize,
 ) -> Vec<(u64, u64)> {
-    events.sort_unstable_by_key(|e| e.key);
+    if events.len() >= 256 {
+        let mut keyed: Vec<(u64, u32)> = events
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| {
+                #[allow(clippy::cast_possible_truncation)]
+                (e.key, idx as u32)
+            })
+            .collect();
+        hier_config_simd::radix_sort_u64_with_u32_simd(&mut keyed);
+        events = keyed
+            .into_iter()
+            .map(|(_, idx)| events[idx as usize])
+            .collect();
+    } else {
+        events.sort_unstable_by_key(|e| e.key);
+    }
 
     let num_vrfs = vrf_to_group.len();
     let mut local_stacks: Vec<Vec<(u8, u32)>> = vec![Vec::new(); num_vrfs];

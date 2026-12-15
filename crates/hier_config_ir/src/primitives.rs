@@ -131,7 +131,10 @@ impl Ipv4Prefix {
 
 impl fmt::Display for Ipv4Prefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.addr, self.prefix_len)
+        let mut buf = [0u8; 15];
+        let len = hier_config_simd::format_ipv4_u32_simd(self.addr.to_bits(), &mut buf);
+        let addr_str = std::str::from_utf8(&buf[..len]).unwrap_or_else(|_| unreachable!());
+        write!(f, "{addr_str}/{}", self.prefix_len)
     }
 }
 
@@ -143,9 +146,9 @@ impl FromStr for Ipv4Prefix {
             .trim()
             .split_once('/')
             .ok_or(PrefixError::MissingPrefixLength)?;
-        let addr = addr_str
-            .parse::<Ipv4Addr>()
-            .map_err(|_| PrefixError::InvalidAddress)?;
+        let addr_bits = hier_config_simd::parse_ipv4_simd(addr_str.as_bytes())
+            .ok_or(PrefixError::InvalidAddress)?;
+        let addr = Ipv4Addr::from_bits(addr_bits);
         let prefix_len = len_str
             .parse::<u8>()
             .map_err(|_| PrefixError::InvalidPrefixLength)?;

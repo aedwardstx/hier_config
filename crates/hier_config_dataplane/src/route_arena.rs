@@ -347,6 +347,8 @@ pub struct PrefixArena {
     base_id: u32,
     entries: Vec<IpPrefix>,
     index: FxHashMap<IpPrefix, PrefixId>,
+    v4_len_mask: u64,
+    v6_len_mask: [u64; 3],
 }
 
 impl PrefixArena {
@@ -358,11 +360,15 @@ impl PrefixArena {
 
     fn with_parent(parent: Arc<Self>) -> Self {
         let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
+        let v4_len_mask = parent.v4_len_mask;
+        let v6_len_mask = parent.v6_len_mask;
         Self {
             parent: Some(parent),
             base_id,
             entries: Vec::new(),
             index: FxHashMap::default(),
+            v4_len_mask,
+            v6_len_mask,
         }
     }
 
@@ -413,9 +419,34 @@ impl PrefixArena {
             return id;
         }
         let id = PrefixId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
+        match canon {
+            IpPrefix::V4(v4) => {
+                self.v4_len_mask |= 1u64 << v4.prefix_len();
+            }
+            IpPrefix::V6(v6) => {
+                let len = usize::from(v6.prefix_len());
+                self.v6_len_mask[len / 64] |= 1u64 << (len % 64);
+            }
+        }
         self.entries.push(canon);
         self.index.insert(canon, id);
         id
+    }
+
+    /// Returns the bitmask of all IPv4 prefix lengths (`0..=32`) interned in this arena
+    /// (including inherited parent layers).
+    #[inline]
+    #[must_use]
+    pub const fn v4_len_mask(&self) -> u64 {
+        self.v4_len_mask
+    }
+
+    /// Returns the 129-bit mask of all IPv6 prefix lengths (`0..=128`) interned in this
+    /// arena (including inherited parent layers).
+    #[inline]
+    #[must_use]
+    pub const fn v6_len_mask(&self) -> [u64; 3] {
+        self.v6_len_mask
     }
 
     /// Resolves `id` back to its canonical [`IpPrefix`].
@@ -982,6 +1013,7 @@ fn diff_packed_against_base<T: Copy + Eq>(
     base: &[T],
     current: &[T],
     prefix_of: impl Fn(&T) -> PrefixId,
+    unpack_triple: impl Fn(&T) -> [u32; 3],
 ) -> Option<(Vec<PrefixId>, usize, Vec<T>)> {
     let mut i = 0usize;
     let mut j = 0usize;
@@ -990,6 +1022,36 @@ fn diff_packed_against_base<T: Copy + Eq>(
     let mut extra_entries: Vec<T> = Vec::new();
 
     while i < base.len() && j < current.len() {
+        // SIMD 96-byte (8-entry) block-skip across identical runs of packed entries.
+        let mut matched = hier_config_simd::first_mismatch_u32_triples_simd(
+            &base[i..],
+            &current[j..],
+            &unpack_triple,
+        );
+        if matched > 0 {
+            // If the run stopped inside a multi-entry ECMP prefix group on either side,
+            // step back to the start of that prefix group so the entire group is diffed.
+            let boundary_prefix = if i + matched < base.len() {
+                Some(prefix_of(&base[i + matched]))
+            } else if j + matched < current.len() {
+                Some(prefix_of(&current[j + matched]))
+            } else {
+                None
+            };
+            if let Some(bp) = boundary_prefix {
+                while matched > 0 && prefix_of(&base[i + matched - 1]) == bp {
+                    matched -= 1;
+                }
+            }
+            if matched > 0 {
+                i += matched;
+                j += matched;
+                if i >= base.len() || j >= current.len() {
+                    break;
+                }
+            }
+        }
+
         let p_base = prefix_of(&base[i]);
         let p_cur = prefix_of(&current[j]);
         match p_base.cmp(&p_cur) {
@@ -1155,7 +1217,18 @@ impl SharedRibCache {
             );
             for base in candidates {
                 if let Some((shadowed_prefixes, shadowed_entry_count, extra_entries)) =
-                    diff_packed_against_base(&base, &rib.shared_remote, |e| e.prefix)
+                    diff_packed_against_base(
+                        &base,
+                        &rib.shared_remote,
+                        |e| e.prefix,
+                        |e| {
+                            [
+                                e.prefix.0,
+                                e.nh_group.0,
+                                (u32::from(e.proto_ad) << 16) | u32::from(e.metric_slot),
+                            ]
+                        },
+                    )
                 {
                     rib.shared_remote = base;
                     rib.shadowed_remote = shadowed_prefixes.into_boxed_slice();
@@ -1200,7 +1273,12 @@ impl SharedRibCache {
                 collect_masked_candidates(&mut self.bgp_sample_index, samples, table.entries.len());
             for base in candidates {
                 if let Some((shadowed_prefixes, shadowed_entry_count, mut override_entries)) =
-                    diff_packed_against_base(&base, &table.entries, |e| e.prefix)
+                    diff_packed_against_base(
+                        &base,
+                        &table.entries,
+                        |e| e.prefix,
+                        |e| [e.prefix.0, e.attr.0, e.peer_nh],
+                    )
                 {
                     override_entries.sort_by_key(|e| e.prefix);
                     table.entries = base;
@@ -1359,6 +1437,7 @@ struct MergedRibIter<'a> {
     shadowed: &'a [PrefixId],
     local: &'a [PackedRibEntry],
     ri: usize,
+    si: usize,
     li: usize,
 }
 
@@ -1366,14 +1445,16 @@ impl Iterator for MergedRibIter<'_> {
     type Item = PackedRibEntry;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.ri < self.remote.len()
-            && !self.shadowed.is_empty()
-            && self
-                .shadowed
-                .binary_search(&self.remote[self.ri].prefix)
-                .is_ok()
-        {
-            self.ri += 1;
+        while self.ri < self.remote.len() && self.si < self.shadowed.len() {
+            let rp = self.remote[self.ri].prefix;
+            while self.si < self.shadowed.len() && self.shadowed[self.si] < rp {
+                self.si += 1;
+            }
+            if self.si < self.shadowed.len() && self.shadowed[self.si] == rp {
+                self.ri += 1;
+            } else {
+                break;
+            }
         }
         match (self.remote.get(self.ri), self.local.get(self.li)) {
             (Some(&r), Some(&l)) => {
@@ -1405,6 +1486,7 @@ impl PackedVrfRib {
             shadowed: &self.shadowed_remote,
             local: &self.local_entries,
             ri: 0,
+            si: 0,
             li: 0,
         }
     }
@@ -1683,9 +1765,15 @@ impl PackedVrfRib {
     /// Iterates over all active packed entries (unshadowed remote followed by local).
     pub fn iter(&self) -> impl Iterator<Item = &PackedRibEntry> {
         let shadowed = &self.shadowed_remote;
+        let mut si = 0usize;
         self.shared_remote
             .iter()
-            .filter(move |e| shadowed.is_empty() || shadowed.binary_search(&e.prefix).is_err())
+            .filter(move |e| {
+                while si < shadowed.len() && shadowed[si] < e.prefix {
+                    si += 1;
+                }
+                !(si < shadowed.len() && shadowed[si] == e.prefix)
+            })
             .chain(self.local_entries.iter())
     }
 
@@ -1875,6 +1963,7 @@ struct MergedBgpIter<'a> {
     shadowed: &'a [PrefixId],
     overrides: &'a [PackedBgpEntry],
     bi: usize,
+    si: usize,
     oi: usize,
 }
 
@@ -1882,14 +1971,16 @@ impl Iterator for MergedBgpIter<'_> {
     type Item = PackedBgpEntry;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.bi < self.base.len()
-            && !self.shadowed.is_empty()
-            && self
-                .shadowed
-                .binary_search(&self.base[self.bi].prefix)
-                .is_ok()
-        {
-            self.bi += 1;
+        while self.bi < self.base.len() && self.si < self.shadowed.len() {
+            let bp = self.base[self.bi].prefix;
+            while self.si < self.shadowed.len() && self.shadowed[self.si] < bp {
+                self.si += 1;
+            }
+            if self.si < self.shadowed.len() && self.shadowed[self.si] == bp {
+                self.bi += 1;
+            } else {
+                break;
+            }
         }
         match (self.base.get(self.bi), self.overrides.get(self.oi)) {
             (Some(&b), Some(&o)) => {
@@ -1947,6 +2038,7 @@ impl PackedBgpTable {
             shadowed: &self.shadowed_entries,
             overrides: &self.local_overrides,
             bi: 0,
+            si: 0,
             oi: 0,
         }
     }
@@ -2289,9 +2381,15 @@ impl PackedBgpTable {
     /// Iterates over all active packed BGP entries (unshadowed base followed by local overrides).
     pub fn iter(&self) -> impl Iterator<Item = &PackedBgpEntry> {
         let shadowed = &self.shadowed_entries;
+        let mut si = 0usize;
         self.entries
             .iter()
-            .filter(move |e| shadowed.is_empty() || shadowed.binary_search(&e.prefix).is_err())
+            .filter(move |e| {
+                while si < shadowed.len() && shadowed[si] < e.prefix {
+                    si += 1;
+                }
+                !(si < shadowed.len() && shadowed[si] == e.prefix)
+            })
             .chain(self.local_overrides.iter())
     }
 

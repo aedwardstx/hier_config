@@ -397,7 +397,33 @@ fn rle_run_index(ends: &[usize], row_idx: usize) -> usize {
 }
 
 impl ColumnarColumn {
-    pub(crate) const fn new(pool: Vec<AnswerValue>, indices: ColumnIndices) -> Self {
+    pub(crate) fn new(mut pool: Vec<AnswerValue>, indices: ColumnIndices) -> Self {
+        if let ColumnIndices::U32(ref raw) = indices
+            && raw.len() >= 16
+        {
+            if hier_config_simd::is_all_equal_u32_simd(raw) {
+                let first = raw[0] as usize;
+                let value = pool.swap_remove(first);
+                return Self::constant(value, raw.len());
+            }
+            let max_runs = raw.len() / 8;
+            let mut ends = Vec::new();
+            let mut run_ids = Vec::new();
+            let mut pos = 0usize;
+            while pos < raw.len() && ends.len() <= max_runs {
+                let end = hier_config_simd::rle_run_end_u32_simd(raw, pos);
+                run_ids.push(raw[pos]);
+                ends.push(end);
+                pos = end;
+            }
+            if pos == raw.len() && ends.len() <= max_runs {
+                let values = run_ids
+                    .into_iter()
+                    .map(|id| pool[id as usize].clone())
+                    .collect();
+                return Self::rle(ends, values);
+            }
+        }
         Self {
             data: ColumnData::Dictionary { pool, indices },
         }
