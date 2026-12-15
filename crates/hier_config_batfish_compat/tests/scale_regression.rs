@@ -11,14 +11,14 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hier_config_batfish_compat::{BatfishSnapshotLoader, SnapshotLoadConfig};
 use hier_config_dataplane::{
-    BgpRouteConstraints, Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, PortRange,
-    PrefixSpaceConstraint, StartLocation, TcpFlags,
+    BgpRouteConstraints, Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix,
+    Ipv6Prefix as HsIpv6Prefix, PortRange, PrefixSpaceConstraint, StartLocation, TcpFlags,
 };
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, RoutePolicyAction};
 use hier_config_questions::{
@@ -693,4 +693,226 @@ fn enterprise_bgp_stateful_firewalls_scale_invariants() {
     );
 
     assert_enterprise_questions(&snapshot, &dp);
+}
+
+fn build_dual_stack_clos_100_snapshot(configs_dir: &Path) {
+    let n_spines = 4usize;
+    let n_leaves = 96usize;
+
+    for spine_idx in 1..=n_spines {
+        let mut cfg = String::with_capacity(4096);
+        let _ = writeln!(cfg, "!RANCID-CONTENT-TYPE: arista");
+        let _ = writeln!(cfg, "hostname spine-{spine_idx:02}");
+        let _ = writeln!(cfg, "ip routing");
+        let _ = writeln!(cfg, "ipv6 unicast-routing");
+        let _ = writeln!(cfg, "interface Loopback0");
+        let _ = writeln!(cfg, "  ip address 10.255.0.{spine_idx}/32");
+        let _ = writeln!(cfg, "  ipv6 address 2001:db8:ff::{spine_idx:x}/128");
+        let _ = writeln!(cfg, "  ipv6 ospf 1 area 0.0.0.0");
+
+        let mut ospf_nets = vec![format!("10.255.0.{spine_idx}/32")];
+        let mut bgp_nbrs: Vec<(String, usize)> = Vec::new();
+        let mut eth_idx = 1usize;
+
+        for leaf_idx in (spine_idx..=n_leaves).step_by(n_spines) {
+            let (oct_b, oct_c) = p2p_octets(100, leaf_idx);
+            let _ = writeln!(cfg, "interface Ethernet{eth_idx}");
+            let _ = writeln!(cfg, "  no switchport");
+            let _ = writeln!(cfg, "  ip address 10.{oct_b}.{oct_c}.1/30");
+            let _ = writeln!(cfg, "  ipv6 address 2001:db8:{oct_b:x}:{oct_c:x}::1/64");
+            if leaf_idx == n_leaves {
+                let _ = writeln!(cfg, "  ipv6 ospf 1 area 0.0.0.0");
+            }
+            let _ = writeln!(cfg, "  no shutdown");
+            ospf_nets.push(format!("10.{oct_b}.{oct_c}.0/30"));
+            bgp_nbrs.push((format!("10.{oct_b}.{oct_c}.2"), 65_100 + leaf_idx));
+            eth_idx += 1;
+        }
+
+        let prev_spine = if spine_idx == 1 {
+            n_spines
+        } else {
+            spine_idx - 1
+        };
+        let _ = writeln!(cfg, "interface Ethernet{eth_idx}");
+        let _ = writeln!(cfg, "  no switchport");
+        let _ = writeln!(cfg, "  ip address 10.250.{spine_idx}.1/30");
+        let _ = writeln!(cfg, "  ipv6 address 2001:db8:fa:{spine_idx:x}::1/64");
+        let _ = writeln!(cfg, "  ipv6 ospf 1 area 0.0.0.0");
+        let _ = writeln!(cfg, "  no shutdown");
+        let _ = writeln!(cfg, "interface Ethernet{}", eth_idx + 1);
+        let _ = writeln!(cfg, "  no switchport");
+        let _ = writeln!(cfg, "  ip address 10.250.{prev_spine}.2/30");
+        let _ = writeln!(cfg, "  ipv6 address 2001:db8:fa:{prev_spine:x}::2/64");
+        let _ = writeln!(cfg, "  ipv6 ospf 1 area 0.0.0.0");
+        let _ = writeln!(cfg, "  no shutdown");
+        ospf_nets.push(format!("10.250.{spine_idx}.0/30"));
+        ospf_nets.push(format!("10.250.{prev_spine}.0/30"));
+
+        let _ = writeln!(cfg, "router ospf 1");
+        let _ = writeln!(cfg, "  router-id 10.255.0.{spine_idx}");
+        for net in &ospf_nets {
+            let _ = writeln!(cfg, "  network {net} area 0.0.0.0");
+        }
+        let _ = writeln!(cfg, "ipv6 router ospf 1");
+        let _ = writeln!(cfg, "  router-id 10.255.0.{spine_idx}");
+        let _ = writeln!(cfg, "router bgp 65000");
+        let _ = writeln!(cfg, "  router-id 10.255.0.{spine_idx}");
+        let _ = writeln!(cfg, "  maximum-paths 4");
+        let _ = writeln!(cfg, "  network 10.255.0.{spine_idx}/32");
+        for (peer_ip, remote_as) in &bgp_nbrs {
+            let _ = writeln!(cfg, "  neighbor {peer_ip} remote-as {remote_as}");
+        }
+        let _ = writeln!(cfg, "end");
+        write_cfg(configs_dir, &format!("spine-{spine_idx:02}.cfg"), &cfg);
+    }
+
+    for leaf_idx in 1..=n_leaves {
+        let (oct_b, oct_c) = p2p_octets(100, leaf_idx);
+        let mut cfg = String::with_capacity(2048);
+        let _ = writeln!(cfg, "hostname ds-leaf-{leaf_idx:03}");
+        let _ = writeln!(cfg, "ipv6 unicast-routing");
+        let _ = writeln!(cfg, "interface Loopback0");
+        let _ = writeln!(cfg, " ip address 10.254.0.{leaf_idx} 255.255.255.255");
+        let _ = writeln!(cfg, " ipv6 address 2001:db8:fe:{leaf_idx:x}::1/128");
+        let _ = writeln!(cfg, "interface GigabitEthernet0/0");
+        let _ = writeln!(cfg, " ip address 10.{oct_b}.{oct_c}.2 255.255.255.252");
+        let _ = writeln!(cfg, " ipv6 address 2001:db8:{oct_b:x}:{oct_c:x}::2/64");
+        if leaf_idx == n_leaves {
+            let _ = writeln!(cfg, " ipv6 ospf 1 area 0");
+        }
+        let _ = writeln!(cfg, " no shutdown");
+        let _ = writeln!(cfg, "interface GigabitEthernet0/1");
+        let _ = writeln!(cfg, " ip address 172.16.{leaf_idx}.1 255.255.255.0");
+        let _ = writeln!(cfg, " ipv6 address 2001:db8:b:{leaf_idx:x}::1/64");
+        if leaf_idx == n_leaves {
+            let _ = writeln!(cfg, " ipv6 ospf 1 area 0");
+        }
+        let _ = writeln!(cfg, " no shutdown");
+        if leaf_idx == 1 {
+            let _ = writeln!(cfg, "ipv6 route ::/0 2001:db8:{oct_b:x}:{oct_c:x}::1");
+        }
+        for v6_i in 1..=4 {
+            let _ = writeln!(
+                cfg,
+                "ipv6 route 2001:db8:2{v6_i:02x}:{leaf_idx:x}::/64 2001:db8:b:{leaf_idx:x}::fe"
+            );
+        }
+        if leaf_idx == n_leaves {
+            let _ = writeln!(cfg, "ipv6 router ospf 1");
+            let _ = writeln!(cfg, " router-id 10.254.0.{leaf_idx}");
+        }
+        let _ = writeln!(cfg, "router ospf 1");
+        let _ = writeln!(cfg, " router-id 10.254.0.{leaf_idx}");
+        let _ = writeln!(cfg, " network 10.254.0.{leaf_idx} 0.0.0.0 area 0");
+        let _ = writeln!(cfg, " network 10.{oct_b}.{oct_c}.0 0.0.0.3 area 0");
+        let _ = writeln!(cfg, " network 172.16.{leaf_idx}.0 0.0.0.255 area 0");
+        let _ = writeln!(cfg, "router bgp {}", 65_100 + leaf_idx);
+        let _ = writeln!(cfg, " bgp router-id 10.254.0.{leaf_idx}");
+        let _ = writeln!(cfg, " network 172.16.{leaf_idx}.0 mask 255.255.255.0");
+        let _ = writeln!(cfg, " neighbor 10.{oct_b}.{oct_c}.1 remote-as 65000");
+        let _ = writeln!(cfg, "end");
+        write_cfg(configs_dir, &format!("ds-leaf-{leaf_idx:03}.cfg"), &cfg);
+    }
+}
+
+#[test]
+fn dual_stack_clos_100_fib_sharing_loop_pruning_and_v6_reachability_invariants() {
+    let tmp = TempSnapshotDir::new("ds_clos100");
+    build_dual_stack_clos_100_snapshot(&tmp.configs_dir());
+
+    let snapshot = load_snapshot(tmp.path());
+    assert_eq!(snapshot.devices().len(), 100);
+
+    let dp = Dataplane::from_snapshot(&snapshot);
+    assert!(
+        dp.report().converged,
+        "100-device dual-stack Clos dataplane did not converge: {:?}",
+        dp.report()
+    );
+
+    // Guard 1: Per-device static-only IPv6 routes MUST NOT defeat SharedFibCache deduplication
+    // of the shared IPv4 PrefixTrie across homogeneous leaves (would jump to ~100 if regressed).
+    let unique_fibs = dp.unique_shared_fib_count();
+    assert!(
+        unique_fibs <= 16,
+        "Dual-stack SharedFibCache regression: expected <= 16 unique shared FIB tries across \
+         100 dual-stack devices, got {unique_fibs}"
+    );
+
+    // Guard 2: Steady-state route RAM remains <= 12.0 B/route at 100 dual-stack devices
+    // (16-byte IPv6 prefixes in RouteArena amortize further at 200+ devices; unpacked RIB is >200 B/route).
+    let mem = dp.memory_stats();
+    #[allow(clippy::cast_precision_loss)]
+    let bytes_per_route =
+        (mem.packed_route_bytes + mem.arena_bytes) as f64 / mem.total_rib_routes as f64;
+    assert!(
+        bytes_per_route <= 12.0,
+        "Dual-stack steady route memory regression: {bytes_per_route:.2} B/route > 12.0 B/route"
+    );
+
+    // Guard 3: Dual-stack OSPFv2/IGP edge filtering & ECMP symmetry — 0 bogus multipath rows.
+    let mp = MultipathConsistencyQuestion::new()
+        .with_max_bdd_nodes(500_000)
+        .execute(&dp)
+        .expect("dual-stack multipathConsistency should succeed");
+    assert_eq!(
+        mp.len(),
+        0,
+        "Dual-stack multipathConsistency regression: expected 0 rows, got {}",
+        mp.len()
+    );
+
+    // Guard 4: IPv6 atomic-interval loop pruning keeps DetectLoopsQuestion well under 50k BDD nodes.
+    let loops = DetectLoopsQuestion::new()
+        .with_max_bdd_nodes(50_000)
+        .execute(&dp)
+        .expect("dual-stack detectLoops should stay under 50k BDD nodes via IPv6 pruning");
+    assert_eq!(loops.len(), 0, "expected 0 loops in dual-stack Clos fabric");
+
+    // Guard 5: End-to-end IPv6 traceroute + egress-subnet-scoped symbolic reachability_v6
+    // stays well under 50k BDD nodes (would exceed budget if all fleet /128 IPs were encoded).
+    let start = StartLocation::node_vrf("ds-leaf-001", DEFAULT_VRF);
+    let flow_v6 = Flow {
+        src_ip: IpAddr::V6("2001:db8:b:1::1".parse::<Ipv6Addr>().expect("src v6")),
+        dst_ip: IpAddr::V6("2001:db8:b:60::10".parse::<Ipv6Addr>().expect("dst v6")),
+        ip_protocol: 6,
+        src_port: 50_000,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    };
+    let traces_v6 = dp.traceroute(&start, flow_v6);
+    assert!(
+        traces_v6
+            .iter()
+            .any(|t| t.disposition == FlowDisposition::DeliveredToSubnet),
+        "expected IPv6 traceroute ds-leaf-001 -> ds-leaf-096 LAN to succeed, got {traces_v6:?}"
+    );
+
+    let src_v6 = HsIpv6Prefix::new("2001:db8:b:1::".parse::<Ipv6Addr>().expect("v6"), 64)
+        .expect("src v6 pfx");
+    let dst_v6 = HsIpv6Prefix::new("2001:db8:b:60::".parse::<Ipv6Addr>().expect("v6"), 64)
+        .expect("dst v6 pfx");
+    let reach_v6 = ReachabilityQuestion::new()
+        .with_start_location(start)
+        .with_headers(
+            HeaderConstraint::any()
+                .with_src_ipv6(src_v6)
+                .with_dst_ipv6(dst_v6)
+                .with_ip_protocol(6)
+                .with_dst_port(PortRange::single(443)),
+        )
+        .with_actions(vec![
+            FlowDisposition::DeliveredToSubnet,
+            FlowDisposition::Accepted,
+        ])
+        .with_max_bdd_nodes(50_000)
+        .execute(&dp)
+        .expect("dual-stack reachability_v6 should stay under 50k BDD nodes");
+    assert!(
+        !reach_v6.is_empty(),
+        "expected symbolic IPv6 reachability ds-leaf-001 -> ds-leaf-096 LAN"
+    );
 }

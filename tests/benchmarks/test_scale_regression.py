@@ -40,6 +40,7 @@ _LINUX_RSS_RE = re.compile(
 
 class _BenchReport(TypedDict):
     cold_total_s: float
+    cold_stages_s: dict[str, float]
     counts: dict[str, object]
 
 
@@ -62,19 +63,28 @@ def _parse_json_report(stdout: str) -> _BenchReport:
         pytest.fail(f"expected JSON object report, got {type(raw).__name__}")
     raw_map = cast("dict[str, object]", raw)
     cold_total = raw_map.get("cold_total_s")
+    cold_stages = raw_map.get("cold_stages_s")
     counts = raw_map.get("counts")
     if (
         isinstance(cold_total, bool)
         or not isinstance(cold_total, (int, float))
+        or not isinstance(cold_stages, dict)
         or not isinstance(counts, dict)
     ):
         pytest.fail(f"malformed benchmark report: {raw!r}")
+    stages_map = cast("dict[object, object]", cold_stages)
+    typed_stages: dict[str, float] = {
+        str(key): float(value)
+        for key, value in stages_map.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
     counts_map = cast("dict[str, object]", counts)
     typed_counts: dict[str, object] = {
         str(key): value for key, value in counts_map.items()
     }
     return {
         "cold_total_s": float(cold_total),
+        "cold_stages_s": typed_stages,
         "counts": typed_counts,
     }
 
@@ -83,6 +93,20 @@ def _int_count(counts: dict[str, object], key: str) -> int:
     value = counts.get(key)
     if isinstance(value, bool) or not isinstance(value, int):
         pytest.fail(f"expected integer count for {key!r}, got {value!r}")
+    return value
+
+
+def _str_count(counts: dict[str, object], key: str) -> str:
+    value = counts.get(key)
+    if not isinstance(value, str):
+        pytest.fail(f"expected string count for {key!r}, got {value!r}")
+    return value
+
+
+def _stage_s(stages: dict[str, float], key: str) -> float:
+    value = stages.get(key)
+    if value is None:
+        pytest.fail(f"missing stage timing for {key!r} in {sorted(stages)}")
     return value
 
 
@@ -131,26 +155,81 @@ def _run_bench_with_rss(args: list[str]) -> tuple[_BenchReport, float]:
 
 
 def test_clos_200_rss_and_route_memory_ceiling(tmp_path: Path) -> None:
-    """Enforce route count, B/route, cold latency, and RSS ceilings on 200-device Clos."""
+    """Enforce dual-stack route count, B/route, cold latency, and RSS ceilings on 200-dev Clos."""
     snap_dir = tmp_path / "s200"
     generate_diverse_snapshot(snap_dir, devices=200)
 
-    report, max_rss_mib = _run_bench_with_rss([str(snap_dir)])
+    report, max_rss_mib = _run_bench_with_rss([str(snap_dir), "--iterations", "1"])
     counts = report["counts"]
+    stages = report["cold_stages_s"]
     routes = _int_count(counts, "routes")
     steady_route_bytes = _int_count(counts, "steady_route_bytes")
+    ipv6_fib_entries = _int_count(counts, "ipv6_fib_entries")
+    exercised_route_rows = _int_count(counts, "exercised_route_rows")
     cold_total_s = report["cold_total_s"]
+    any_dst_s = _stage_s(stages, "reachability_any_dst")
     bytes_per_route = steady_route_bytes / routes
 
-    assert routes >= 90_000, f"expected >= 90,000 routes, got {routes}"
+    assert routes >= 90_000, f"expected >= 90,000 dual-stack routes, got {routes}"
+    assert ipv6_fib_entries >= 2_000, (
+        f"expected >= 2,000 IPv6 FIB entries, got {ipv6_fib_entries}"
+    )
+    assert exercised_route_rows >= 250, (
+        f"expected >= 250 exercised RoutesQuestion rows, got {exercised_route_rows}"
+    )
+    assert _str_count(counts, "traceroute_v6_disp") == "DeliveredToSubnet"
+    assert _int_count(counts, "reachability_v6_rows") >= 1
+    assert _int_count(counts, "multipath_rows") == 0
+    assert _int_count(counts, "loops") == 0
     assert bytes_per_route <= 8.0, (
         f"steady route memory {bytes_per_route:.2f} B/route exceeds 8.0 B/route ceiling"
     )
-    assert cold_total_s <= 1.0, (
-        f"200-device Clos cold_total_s {cold_total_s:.4f}s exceeds 1.0s ceiling"
+    assert any_dst_s <= 0.025, (
+        f"200-device Clos reachability_any_dst {any_dst_s:.4f}s exceeds 0.025s ceiling"
     )
-    assert max_rss_mib <= 128.0, (
-        f"200-device Clos Max RSS {max_rss_mib:.1f} MiB exceeds 128.0 MiB ceiling"
+    assert cold_total_s <= 0.50, (
+        f"200-device Clos cold_total_s {cold_total_s:.4f}s exceeds 0.50s ceiling"
+    )
+    assert max_rss_mib <= 80.0, (
+        f"200-device Clos Max RSS {max_rss_mib:.1f} MiB exceeds 80.0 MiB ceiling"
+    )
+
+
+def test_clos_500_dual_stack_rss_and_latency_ceiling(tmp_path: Path) -> None:
+    """Guard 500-device dual-stack Clos against SharedFibCache dedup and latency regressions."""
+    snap_dir = tmp_path / "s500"
+    generate_diverse_snapshot(snap_dir, devices=500)
+
+    report, max_rss_mib = _run_bench_with_rss([str(snap_dir), "--iterations", "1"])
+    counts = report["counts"]
+    stages = report["cold_stages_s"]
+    routes = _int_count(counts, "routes")
+    steady_route_bytes = _int_count(counts, "steady_route_bytes")
+    ipv6_fib_entries = _int_count(counts, "ipv6_fib_entries")
+    cold_total_s = report["cold_total_s"]
+    any_dst_s = _stage_s(stages, "reachability_any_dst")
+    bytes_per_route = steady_route_bytes / routes
+
+    assert routes >= 560_000, f"expected >= 560,000 dual-stack routes, got {routes}"
+    assert ipv6_fib_entries >= 5_000, (
+        f"expected >= 5,000 IPv6 FIB entries, got {ipv6_fib_entries}"
+    )
+    assert _str_count(counts, "traceroute_v6_disp") == "DeliveredToSubnet"
+    assert _int_count(counts, "reachability_v6_rows") >= 1
+    assert _int_count(counts, "multipath_rows") == 0
+    assert _int_count(counts, "loops") == 0
+    assert bytes_per_route <= 5.0, (
+        f"500-device steady route memory {bytes_per_route:.2f} B/route exceeds 5.0 B/route ceiling"
+    )
+    assert any_dst_s <= 0.025, (
+        f"500-device Clos reachability_any_dst {any_dst_s:.4f}s exceeds 0.025s ceiling"
+    )
+    assert cold_total_s <= 1.0, (
+        f"500-device Clos cold_total_s {cold_total_s:.4f}s exceeds 1.0s ceiling"
+    )
+    assert max_rss_mib <= 160.0, (
+        f"500-device Dual-Stack Clos Max RSS {max_rss_mib:.1f} MiB exceeds 160.0 MiB ceiling "
+        "(checks SharedFibCache deduplication)"
     )
 
 
