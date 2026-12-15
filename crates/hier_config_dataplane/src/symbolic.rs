@@ -93,6 +93,8 @@ struct SymbolicCaches {
     zones: FxHashMap<ZoneCacheKey, CompiledZonePolicy>,
     dst_v4_prefixes: FxHashMap<HsIpv4Prefix, BddId>,
     dst_v6_prefixes: FxHashMap<HsIpv6Prefix, BddId>,
+    all_owned_dst_v4: Option<BddId>,
+    all_owned_dst_v6: Option<BddId>,
     fib_v4: FxHashMap<VrfKey, FibPartition>,
     fib_v6: FxHashMap<VrfKey, FibPartition>,
     constrained_fib_v4: FxHashMap<(VrfKey, HsIpv4Prefix), ConstrainedFibPlan>,
@@ -117,6 +119,8 @@ impl SymbolicCaches {
             zones: FxHashMap::default(),
             dst_v4_prefixes: FxHashMap::default(),
             dst_v6_prefixes: FxHashMap::default(),
+            all_owned_dst_v4: None,
+            all_owned_dst_v6: None,
             fib_v4: FxHashMap::default(),
             fib_v6: FxHashMap::default(),
             constrained_fib_v4: FxHashMap::default(),
@@ -265,6 +269,62 @@ impl SymbolicCaches {
                 self.dst_v6_prefix(arena, prefix)
             }
         }
+    }
+
+    fn all_owned_dst_bdd(
+        &mut self,
+        arena: &mut BddArena,
+        dataplane: &Dataplane,
+        is_v6: bool,
+    ) -> Result<BddId, BddLimitError> {
+        if let Some(cached) = if is_v6 {
+            self.all_owned_dst_v6
+        } else {
+            self.all_owned_dst_v4
+        } {
+            return Ok(cached);
+        }
+
+        let snapshot = dataplane.snapshot();
+        let mut owned = BddId::FALSE;
+        for dev in snapshot.devices().values() {
+            for iface in dev.model.interfaces.values() {
+                if !iface.enabled {
+                    continue;
+                }
+                if is_v6 {
+                    for p in &iface.ipv6_addresses {
+                        let host = self.dst_host(arena, IpAddr::V6(p.addr()))?;
+                        owned = arena.or(owned, host)?;
+                    }
+                } else {
+                    for p in &iface.ipv4_addresses {
+                        let host = self.dst_host(arena, IpAddr::V4(p.addr()))?;
+                        owned = arena.or(owned, host)?;
+                    }
+                }
+            }
+        }
+        for host in snapshot.hosts().values() {
+            if is_v6 {
+                for p in &host.ipv6_addresses {
+                    let h = self.dst_host(arena, IpAddr::V6(p.addr()))?;
+                    owned = arena.or(owned, h)?;
+                }
+            } else {
+                for p in &host.ipv4_addresses {
+                    let h = self.dst_host(arena, IpAddr::V4(p.addr()))?;
+                    owned = arena.or(owned, h)?;
+                }
+            }
+        }
+
+        if is_v6 {
+            self.all_owned_dst_v6 = Some(owned);
+        } else {
+            self.all_owned_dst_v4 = Some(owned);
+        }
+        Ok(owned)
     }
 }
 
@@ -1630,7 +1690,18 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             }
         }
 
-        let delivered = arena.diff(egress_ok, any_peer_dst)?;
+        let arp_failed = arena.diff(egress_ok, any_peer_dst)?;
+        if arp_failed.is_false() {
+            return Ok(());
+        }
+        let owned_dst = caches.all_owned_dst_bdd(arena, self.dataplane, is_v6)?;
+        let neighbor_unreachable = arena.and(arp_failed, owned_dst)?;
+        let delivered = arena.diff(arp_failed, owned_dst)?;
+        result.record(
+            arena,
+            FlowDisposition::NeighborUnreachable,
+            neighbor_unreachable,
+        )?;
         result.record(arena, FlowDisposition::DeliveredToSubnet, delivered)
     }
 

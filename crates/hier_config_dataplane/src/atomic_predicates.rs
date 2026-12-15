@@ -86,6 +86,13 @@ impl DecTableV4 {
                 }
             }
         }
+        for host in dataplane.snapshot().hosts().values() {
+            for pfx in &host.ipv4_addresses {
+                let bits = u64::from(pfx.addr().to_bits());
+                cuts.push(bits);
+                cuts.push(bits + 1);
+            }
+        }
         cuts.sort_unstable();
         cuts.dedup();
 
@@ -145,6 +152,13 @@ impl DecTableV6 {
             for fib in vrf_fibs.values() {
                 for (pfx, _) in fib.ipv6_entries_most_specific_first() {
                     prefixes.push(pfx);
+                }
+            }
+        }
+        for host in dataplane.snapshot().hosts().values() {
+            for pfx in &host.ipv6_addresses {
+                if let Ok(host_pfx) = IrIpv6Prefix::new(pfx.addr(), 128) {
+                    prefixes.push(host_pfx);
                 }
             }
         }
@@ -263,6 +277,75 @@ impl DecTableRef<'_> {
             (Self::V6(_), IpAddr::V6(v6)) => iface.ipv6_addresses.iter().any(|a| a.addr() == v6),
             _ => false,
         }
+    }
+
+    fn dec_for_ip(self, ip: IpAddr) -> Option<usize> {
+        match (self, ip) {
+            (Self::V4(t), IpAddr::V4(v4)) => {
+                let bits = v4.to_bits();
+                let idx = t.intervals.partition_point(|d| d.hi < bits);
+                t.intervals
+                    .get(idx)
+                    .filter(|d| d.lo <= bits && bits <= d.hi)
+                    .map(|_| idx)
+            }
+            (Self::V6(t), IpAddr::V6(v6)) => {
+                let bits = v6.to_bits();
+                let idx = t.intervals.partition_point(|d| d.hi < bits);
+                t.intervals
+                    .get(idx)
+                    .filter(|d| d.lo <= bits && bits <= d.hi)
+                    .map(|_| idx)
+            }
+            _ => None,
+        }
+    }
+
+    fn all_owned_decs(self, dataplane: &Dataplane) -> AtomBitSet {
+        let mut owned = AtomBitSet::empty(self.len());
+        let snapshot = dataplane.snapshot();
+        for dev in snapshot.devices().values() {
+            for iface in dev.model.interfaces.values() {
+                if !iface.enabled {
+                    continue;
+                }
+                match self {
+                    Self::V4(_) => {
+                        for p in &iface.ipv4_addresses {
+                            if let Some(idx) = self.dec_for_ip(IpAddr::V4(p.addr())) {
+                                owned.set(idx);
+                            }
+                        }
+                    }
+                    Self::V6(_) => {
+                        for p in &iface.ipv6_addresses {
+                            if let Some(idx) = self.dec_for_ip(IpAddr::V6(p.addr())) {
+                                owned.set(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for host in snapshot.hosts().values() {
+            match self {
+                Self::V4(_) => {
+                    for p in &host.ipv4_addresses {
+                        if let Some(idx) = self.dec_for_ip(IpAddr::V4(p.addr())) {
+                            owned.set(idx);
+                        }
+                    }
+                }
+                Self::V6(_) => {
+                    for p in &host.ipv6_addresses {
+                        if let Some(idx) = self.dec_for_ip(IpAddr::V6(p.addr())) {
+                            owned.set(idx);
+                        }
+                    }
+                }
+            }
+        }
+        owned
     }
 }
 
@@ -636,6 +719,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
         let basis = PolicyApBasis::build(fdd_arena, header_fdd, acl_pred_ids);
         let all_atoms = AtomBitSet::all(basis.atoms().len());
         let all_decs = AtomBitSet::all(dec_table.len());
+        let all_owned_decs = dec_table.all_owned_decs(self.dataplane);
 
         // Propagate `(DecBitSet, AtomBitSet)` across the L3 forwarding graph.
         let mut disp_pairs: BTreeMap<FlowDisposition, Vec<(AtomBitSet, AtomBitSet)>> =
@@ -654,6 +738,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
             &mut visited,
             &mut seen_decs,
             dec_table,
+            &all_owned_decs,
             &basis,
             device_acl_pred_idx,
             &mut disp_pairs,
@@ -696,6 +781,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
         visited: &mut BTreeSet<(String, String)>,
         seen_decs: &mut FxHashMap<(String, String, Option<String>, AtomBitSet), AtomBitSet>,
         dec_table: DecTableRef<'_>,
+        all_owned_decs: &AtomBitSet,
         basis: &PolicyApBasis,
         device_acl_pred_idx: &FxHashMap<(String, String), usize>,
         disp_pairs: &mut BTreeMap<FlowDisposition, Vec<(AtomBitSet, AtomBitSet)>>,
@@ -797,10 +883,54 @@ impl<'a> FactoredReachabilityEngine<'a> {
                         disp_pairs,
                     );
                     if !egress_ok.is_empty() {
-                        disp_pairs
-                            .entry(FlowDisposition::DeliveredToSubnet)
-                            .or_default()
-                            .push((sub_decs, egress_ok));
+                        let ep = NodeInterface::new(node, &iface);
+                        let mut matched_peer_decs = AtomBitSet::empty(dec_table.len());
+                        for edge in self.dataplane.topology().layer3.neighbors(&ep) {
+                            if let Some(peer_dec) = dec_table.dec_for_ip(edge.ip2)
+                                && sub_decs.contains(peer_dec)
+                            {
+                                matched_peer_decs.set(peer_dec);
+                                let mut single = AtomBitSet::empty(dec_table.len());
+                                single.set(peer_dec);
+                                let peer_vrf = self
+                                    .dataplane
+                                    .snapshot()
+                                    .device(&edge.node2.node)
+                                    .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                                    .and_then(|i| i.vrf.clone())
+                                    .unwrap_or_else(|| DEFAULT_VRF.to_owned());
+                                self.propagate(
+                                    &edge.node2.node,
+                                    &peer_vrf,
+                                    Some(&edge.node2.interface),
+                                    &single,
+                                    &egress_ok,
+                                    depth + 1,
+                                    visited,
+                                    seen_decs,
+                                    dec_table,
+                                    all_owned_decs,
+                                    basis,
+                                    device_acl_pred_idx,
+                                    disp_pairs,
+                                );
+                            }
+                        }
+                        let arp_failed = sub_decs.diff(&matched_peer_decs);
+                        let owned_failed = arp_failed.and(all_owned_decs);
+                        let unowned_failed = arp_failed.diff(all_owned_decs);
+                        if !owned_failed.is_empty() {
+                            disp_pairs
+                                .entry(FlowDisposition::NeighborUnreachable)
+                                .or_default()
+                                .push((owned_failed, egress_ok.clone()));
+                        }
+                        if !unowned_failed.is_empty() {
+                            disp_pairs
+                                .entry(FlowDisposition::DeliveredToSubnet)
+                                .or_default()
+                                .push((unowned_failed, egress_ok));
+                        }
                     }
                 }
                 FibAction::NextVrf(target_vrf) => {
@@ -814,6 +944,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                         visited,
                         seen_decs,
                         dec_table,
+                        all_owned_decs,
                         basis,
                         device_acl_pred_idx,
                         disp_pairs,
@@ -877,6 +1008,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                                 visited,
                                 seen_decs,
                                 dec_table,
+                                all_owned_decs,
                                 basis,
                                 device_acl_pred_idx,
                                 disp_pairs,

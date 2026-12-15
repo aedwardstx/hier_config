@@ -515,7 +515,6 @@ fn test_02_bgp_withdrawal_with_add_path() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "KNOWN GAP: Junos cross-VRF BGP session forwarding-context (SessionVrfScope) is not yet modeled in BgpNeighbor/control_plane"]
 fn test_03_bgp_forwarding_context_cross_vrf_session() {
     // Two routers each have BGP configured in non-default VRF `MY-VRF`, but
     // the local loopback IPs (10.0.0.1/32, 10.0.0.2/32) live in `default` VRF.
@@ -542,6 +541,7 @@ fn test_03_bgp_forwarding_context_cross_vrf_session() {
     add_bgp_neighbor(&mut bgp1, "10.0.0.2", 65002, |n| {
         n.local_address = Some(ip4("10.0.0.1"));
         n.ebgp_multihop = Some(2);
+        n.session_vrf = Some(DEFAULT_VRF.to_string());
     });
     r1.bgp_processes.push(bgp1);
 
@@ -568,6 +568,7 @@ fn test_03_bgp_forwarding_context_cross_vrf_session() {
     add_bgp_neighbor(&mut bgp2, "10.0.0.1", 65001, |n| {
         n.local_address = Some(ip4("10.0.0.2"));
         n.ebgp_multihop = Some(2);
+        n.session_vrf = Some(DEFAULT_VRF.to_string());
     });
     r2.bgp_processes.push(bgp2);
 
@@ -581,7 +582,7 @@ fn test_03_bgp_forwarding_context_cross_vrf_session() {
     assert_eq!(status.rows().len(), 2);
     for row in status.rows() {
         assert_eq!(
-            row.get("Established_Status")
+            row.get("established_status")
                 .and_then(|v| v.as_str())
                 .unwrap_or(""),
             "ESTABLISHED"
@@ -2171,7 +2172,6 @@ fn test_21_traceroute_dnat_and_acl_interaction() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "KNOWN GAP: EVPN Type-5 import in evpn.rs indexes strictly by VNI ID (by_vni_type5.get(&vni)) rather than Route-Target matching across distinct VRFs/VNIs on the same device"]
 fn test_22_evpn_type5_arista_vrf_export_and_import() {
     // Single Arista node with vrf1 (originates 12.12.12.0/24, exports RT 15004:15004)
     // and vrf2 (imports RT 15004:15004) via L3 VNI 15004.
@@ -2401,7 +2401,6 @@ fn test_23_evpn_type5_nxos_two_vtep_control_plane() {
 }
 
 #[test]
-#[ignore = "KNOWN GAP: TracerouteEngine does not yet encapsulate EVPN Type-5 VTEP next-hops across VXLAN underlay (ARPs directly for remote VTEP loopback 10.0.4.2 on Ethernet1/1 -> NeighborUnreachable instead of Accepted)"]
 fn test_25_gap_evpn_nxos_vtep_data_plane_forwarding() {
     let snap = build_evpn_nxos_two_vtep_snapshot();
     let dp = converge(&snap);
@@ -2425,7 +2424,6 @@ fn test_25_gap_evpn_nxos_vtep_data_plane_forwarding() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "KNOWN GAP: BGP advertise-external (advertising best eBGP path to iBGP peer when an iBGP path is overall best) is not yet modeled in BgpNeighbor/control_plane"]
 fn test_24_bgp_advertise_external_demoted_best_ebgp_path() {
     // Mirrors BgpAdvertiseExternalTest#testADemotedBestEbgpPathStaysAdvertised:
     // r2 (AS 65000) learns 192.0.2.0/24 via eBGP from r1 (AS 65001, LP 100),
@@ -2484,6 +2482,7 @@ fn test_24_bgp_advertise_external_demoted_best_ebgp_path() {
     add_bgp_neighbor(&mut b2, "10.0.23.1", 65000, |_| {});
     add_bgp_neighbor(&mut b2, "10.0.24.1", 65000, |n| {
         n.next_hop_self = true;
+        n.advertise_external = true;
     });
     r2.bgp_processes.push(b2);
 
