@@ -161,7 +161,7 @@ Synthesizing neutral policy is only half the story: enterprise teams need **math
 
 ### Step 1: Ephemeral Branch Mutation Preserving `ResidualConfig`
 
-1. Fork an O(1) ephemeral branch `synth/edge-fw-01-q4` from `intended/composite` (see [Topology Branching & Storage](branching-and-storage.md)).
+1. Fork an O(1) ephemeral branch `synth/edge-fw-01-q4` from `intended/composite` (see [Topology Branching & Storage](../architecture/branching-and-storage.md)).
 2. Load `edge-fw-01`'s `NeutralDeviceConfig { model, residual }` via `lower_tree`.
 3. Mutate **only** `device.model.zone_policies` (or `device.model.ipv4_acls.get_mut("EDGE_IN")`) with the synthesized `ZonePolicyRule` / `AclLine` entries. Every unmodeled vendor command on `edge-fw-01` (SNMP traps, HA heartbeat timers, logging host `203.0.113.50`, vendor-specific IPS profiles) remains completely untouched inside `device.residual` (`ResidualConfig`).
 

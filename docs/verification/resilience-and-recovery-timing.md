@@ -108,9 +108,9 @@ For every failure scenario $f \in F$:
 1. Re-converge OSPF/IS-IS/BGP/SD-WAN and split each demand $D$ across active ECMP/LAG next-hops.
 2. Allocate link capacity per egress interface strictly according to its **modeled QoS scheduler** (servicing `EF` strict-priority up to its policer cap first, then `AF` minimum-bandwidth guarantees, then work-conserving excess sharing).
 3. **Surface QoS & Capacity Hazards Automatically:**
-   - *Priority-Queue Policer Clipping:* After failover, two voice/payment streams merge onto one WAN link and exceed the `LLQ` `police 20%` cap—dropping critical packets even while `70%` of link bandwidth sits idle!
+   - *Priority-Queue Policer Clipping:* After failover, two voice/transaction streams merge onto one WAN link and exceed the `LLQ` `police 20%` cap—dropping critical packets even while `70%` of link bandwidth sits idle!
    - *Starvation / Missing Classification:* Unmarked or mis-remarked DSCP (`bleaching` across an MPLS/ISP handoff) drops critical traffic into `Best Effort`, where bulk backup traffic starves it during failover.
-   - *LAG Member Asymmetry:* A 4×10G Port-Channel down to 2×10G oversubscribes `AF21` during peak store/branch sync windows.
+   - *LAG Member Asymmetry:* A 4×10G Port-Channel down to 2×10G oversubscribes `AF21` during peak branch/site sync windows.
 
 ---
 

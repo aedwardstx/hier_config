@@ -38,6 +38,24 @@ plugins:
         user/migration-v3-to-v4.md: user/rust-core-changes.md
         user/glossary.md: glossary.md
         dev/extending.md: dev/creating-drivers.md
+        ideation/index.md: roadmap/index.md
+        ideation/prioritized-master-backlog.md: roadmap/prioritized-master-backlog.md
+        ideation/priority-one-roadmap.md: roadmap/priority-one-roadmap.md
+        ideation/roadmap-and-landscape.md: roadmap/roadmap-and-landscape.md
+        ideation/batfish-remaining-parity-backlog.md: roadmap/batfish-remaining-parity-backlog.md
+        ideation/sub-2gb-fleet-memory.md: architecture/sub-2gb-fleet-memory.md
+        ideation/million-device-scale.md: architecture/million-device-scale.md
+        ideation/symbolic-engine-architecture.md: architecture/symbolic-engine-architecture.md
+        ideation/query-engine-and-symmetry.md: architecture/query-engine-and-symmetry.md
+        ideation/branching-and-storage.md: architecture/branching-and-storage.md
+        ideation/service-exposure.md: architecture/service-exposure.md
+        ideation/compiler-optimizer-and-ecosystem.md: architecture/compiler-optimizer-and-ecosystem.md
+        ideation/dev-loop-facts-secrets-and-gitops.md: verification/dev-loop-facts-secrets-and-gitops.md
+        ideation/fidelity-and-oracles.md: verification/fidelity-and-oracles.md
+        ideation/identity-policy-and-security.md: verification/identity-policy-and-security.md
+        ideation/excess-reachability-and-policy-synthesis.md: verification/excess-reachability-and-policy-synthesis.md
+        ideation/resilience-and-recovery-timing.md: verification/resilience-and-recovery-timing.md
+        ideation/safe-changes-and-agent-gating.md: verification/safe-changes-and-agent-gating.md
 
 nav:
   - Home: index.md
@@ -73,25 +91,27 @@ nav:
       - API Reference: dev/api-reference.md
       - Performance & Benchmarks: dev/benchmarks.md
       - Performance Roadmap: dev/performance-roadmap.md
-  - Architecture Ideation:
-      - Overview: ideation/index.md
-      - Master Prioritized Backlog: ideation/prioritized-master-backlog.md
-      - Sub-2 GiB Fleet Memory: ideation/sub-2gb-fleet-memory.md
-      - Priority 1 Implementation Roadmap: ideation/priority-one-roadmap.md
-      - Dev Loop, Secrets, Facts & GitOps: ideation/dev-loop-facts-secrets-and-gitops.md
-      - Trust, Fidelity & Oracles: ideation/fidelity-and-oracles.md
-      - Scaling to 1,000,000 Devices: ideation/million-device-scale.md
-      - Multi-Branch Symbolic Engine: ideation/symbolic-engine-architecture.md
-      - Query Engine & Fleet Symmetry: ideation/query-engine-and-symmetry.md
-      - Topology Branching & Storage: ideation/branching-and-storage.md
-      - Programmatic Service Exposure: ideation/service-exposure.md
-      - Identity, Policy & Compliance: ideation/identity-policy-and-security.md
-      - Least-Privilege Policy Synthesis: ideation/excess-reachability-and-policy-synthesis.md
-      - Resilience & Recovery Timing: ideation/resilience-and-recovery-timing.md
-      - Safe Changes & Agent Gating: ideation/safe-changes-and-agent-gating.md
-      - Compiler, Optimizer & Ecosystem: ideation/compiler-optimizer-and-ecosystem.md
-      - Roadmap & Landscape: ideation/roadmap-and-landscape.md
-      - Remaining Batfish Parity Backlog: ideation/batfish-remaining-parity-backlog.md
+  - Roadmap & Backlogs:
+      - Overview: roadmap/index.md
+      - Master Prioritized Backlog: roadmap/prioritized-master-backlog.md
+      - Priority 1 Implementation Roadmap: roadmap/priority-one-roadmap.md
+      - Roadmap & Landscape: roadmap/roadmap-and-landscape.md
+      - Remaining Batfish Parity Backlog: roadmap/batfish-remaining-parity-backlog.md
+  - System Architecture:
+      - Sub-2 GiB Fleet Memory: architecture/sub-2gb-fleet-memory.md
+      - Scaling to 1,000,000 Devices: architecture/million-device-scale.md
+      - Multi-Branch Symbolic Engine: architecture/symbolic-engine-architecture.md
+      - Query Engine & Fleet Symmetry: architecture/query-engine-and-symmetry.md
+      - Topology Branching & Storage: architecture/branching-and-storage.md
+      - Programmatic Service Exposure: architecture/service-exposure.md
+      - Compiler, Optimizer & Ecosystem: architecture/compiler-optimizer-and-ecosystem.md
+  - Verification & Operations:
+      - Dev Loop, Secrets, Facts & GitOps: verification/dev-loop-facts-secrets-and-gitops.md
+      - Trust, Fidelity & Oracles: verification/fidelity-and-oracles.md
+      - Identity, Policy & Compliance: verification/identity-policy-and-security.md
+      - Least-Privilege Policy Synthesis: verification/excess-reachability-and-policy-synthesis.md
+      - Resilience & Recovery Timing: verification/resilience-and-recovery-timing.md
+      - Safe Changes & Agent Gating: verification/safe-changes-and-agent-gating.md
   - Maintainer Guide:
       - Releases: admin/releases.md
       - CI & Infrastructure: admin/infrastructure.md

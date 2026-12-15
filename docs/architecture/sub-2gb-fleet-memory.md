@@ -2,29 +2,29 @@
 
 While [Scaling to 1,000,000 Devices](million-device-scale.md) designs an out-of-core hot/cold storage engine for hyperscale deployments, most enterprise networks (`2,000–10,000` routers, campus/branch switches, and templated next-generation firewalls) benefit enormously from fitting **100% in RAM inside a single `< 2.0 GiB` process**—small enough for a developer laptop, a standard CI runner, or a lightweight container without standing up an external database.
 
-This document records the memory profile of `hier_config` after shipping **Demand-Driven Policy Lowering (`LoweringMode::ActiveOnly`)**, **`RouteArena`**, **`AclStore`**, **`CompactEvpnTables`**, and **Per-Entry `FleetPolicyStore` `Arc` Interning**, and details six concrete, ranked optimizations to drive a ~5,000-device multi-vendor fleet (including `1,000+` policy-heavy firewalls and `3,500+` high-port-density switches) from **`~3.0 GiB` post-ingest / `~4.6 GiB` full-pipeline peak down to `< 1.5 GiB` post-ingest and `< 2.0 GiB` peak RSS**.
+This document analyzes the memory profile of `hier_config` after shipping **Demand-Driven Policy Lowering (`LoweringMode::ActiveOnly`)**, **`RouteArena`**, **`AclStore`**, **`CompactEvpnTables`**, and **Per-Entry `FleetPolicyStore` `Arc` Interning**, and details six ranked optimizations to keep multi-thousand-device, policy-heavy enterprise topologies well below **`2.0 GiB` peak RSS**.
 
 ---
 
-## 1. Current Memory Baseline & Bottleneck Anatomy
+## 1. Memory Bottleneck Anatomy
 
-On a representative ~5,000-device enterprise fleet (`~3,500` access/distribution/core switches and routers + `~1,000` centrally templated firewalls carrying `~7M` address-object bindings, `~750K` active zone-policy rules, `~1M` dormant objects, and `~700K` Layer-2 switchport/VLAN edges):
+On large multi-thousand-device enterprise topologies (combining high-port-density access/distribution/core switches, routers, and centrally templated next-generation firewalls with millions of address-object bindings, hundreds of thousands of active zone-policy rules, and dense Layer-2 switchport/VLAN graphs):
 
 - **Shipped wins already realized:**
-  - `LoweringMode::ActiveOnly` prunes `1,000,000+` unreferenced/disabled firewall objects and ACLs out of `NeutralConfig` into `dormant_structures` (hydrating lazily from `ResidualConfig` or cold `DeviceSource` paths on targeted queries).
-  - `FleetPolicyStore` deduplicates `~7M` `NetworkObjectGroup` values (`~60x` compression) and shared `ZonePolicyRule` structs via `Arc`, holding all unique policy payloads in **`~153 MB`**.
-  - `RouteArena` + `CompactEvpnTables` converge `220,000+` RIB routes and EVPN tables in **`< 35 MiB`** of additional RSS.
+  - `LoweringMode::ActiveOnly` prunes unreferenced/disabled firewall objects and ACLs out of `NeutralConfig` into `dormant_structures` (hydrating lazily from `ResidualConfig` or cold `DeviceSource` paths on targeted queries).
+  - `FleetPolicyStore` deduplicates identical `NetworkObjectGroup` values and shared `ZonePolicyRule` structs via `Arc`, achieving order-of-magnitude compression on templated policy payloads.
+  - `RouteArena` + `CompactEvpnTables` keep converged RIB routes and EVPN tables compact via packed integer indices and `Arc`-shared slices.
 
-Yet process RSS still reaches **`~3.0 GiB` post-ingest** and **`~4.6 GiB` after full L1/L2/L3 topology synthesis**. Empirical heap profiling isolates six specific remaining memory consumers:
+Heap profiling on heavy policy-and-switching topologies isolates six remaining memory consumers:
 
-| Rank | Subsystem | Root Cause of Remaining Footprint | Typical Share (`~4.6 GiB` Peak) |
-|---:|---|---|---:|
-| **1** | **Parallel Ingest Thread Arenas & In-Flight Batch Buffers** | Spawning fresh OS worker threads per chunk abandons thread-local allocator (`mimalloc`) segments (`~400+ MiB`), while holding `128` un-interned multi-megabyte firewall ASTs/models in flight simultaneously spikes arena high-water marks by another `~500–700 MiB`. | **`~900–1,100 MiB`** |
-| **2** | **Materialized `Layer2Topology` String Graphs** | `SynthesizedTopology` materializes `700K+` symmetrized `Layer2Edge` structs (`1.4M` entries × 4 heap `String`s) plus `broadcast_domains` (`BTreeSet<NodeInterface>`) and stores `StpTopology` twice (`layer2.stp` and `SynthesizedTopology.stp`). | **`~1,200–1,350 MiB`** |
-| **3** | **Per-Device `BTreeMap<String, Arc<...>>` Key & Node Duplication** | Even when `Arc<NetworkObjectGroup>` *values* share a single allocation across `1,000` firewalls, every firewall still owns its own 7,000-entry `BTreeMap<String, Arc<...>>` (`7M` owned `String` keys + B-tree node allocations) and `dormant_structures: BTreeSet<StructureId>`. | **`~650–800 MiB`** |
-| **4** | **Unshared `BTreeSet<String>` Sets Inside Partially Distinct `ZonePolicyRule`s** | Firewall rules that differ only by numeric rule ID (`edit 1042`) or one local branch subnet fail whole-rule equality and each own separate `BTreeSet<String>` copies of 20–50 shared global address/service names (`250K` unique rules). | **`~250–350 MiB`** |
-| **5** | **Wide Inline `NeutralInterface` Structs + `BTreeSet<u16>` Trunk VLANs + Empty `Driver` Copies** | `~750,000` switchports inline-allocate rare L3/overlay/NAC/STP sub-fields, store allowed trunk VLANs in pointer-heavy `BTreeSet<u16>` trees, and deserialize a fresh `28.5 KiB` `Driver` inside every `ResidualConfig::empty_for_platform()`. | **`~250–350 MiB`** |
-| **6** | **Always-Resident Hygiene Provenance (`structure_references`)** | Every device retains `Vec<StructureRef>` (with raw `context` and `line_text` `String`s) in hot RAM even though hygiene questions (`undefined_references`, `unused_structures`) are cold audit queries. | **`~100–200 MiB`** |
+| Rank | Subsystem | Root Cause of Remaining Footprint | Typical Share |
+|---:|---|---|---|
+| **1** | **Parallel Ingest Thread Arenas & In-Flight Batch Buffers** | Spawning fresh OS worker threads per chunk abandons thread-local allocator (`mimalloc`) segments, while holding large batches of un-interned multi-megabyte ASTs/models in flight simultaneously spikes arena high-water marks. | **High** |
+| **2** | **Materialized `Layer2Topology` String Graphs** | `SynthesizedTopology` eagerly materializes symmetrized `Layer2Edge` structs (4 heap `String`s each) plus `broadcast_domains` (`BTreeSet<NodeInterface>`) and stores `StpTopology` twice (`layer2.stp` and `SynthesizedTopology.stp`). | **High** |
+| **3** | **Per-Device `BTreeMap<String, Arc<...>>` Key & Node Duplication** | Even when `Arc<NetworkObjectGroup>` *values* share a single allocation across templated firewalls, each device still owns its own per-device `BTreeMap<String, Arc<...>>` (duplicate `String` keys + B-tree node allocations) and `dormant_structures: BTreeSet<StructureId>`. | **Medium-High** |
+| **4** | **Unshared `BTreeSet<String>` Sets Inside Partially Distinct `ZonePolicyRule`s** | Firewall rules that differ only by a local rule ID or one local branch subnet fail whole-rule equality and each own separate `BTreeSet<String>` copies of shared global address/service names. | **Medium** |
+| **5** | **Wide Inline `NeutralInterface` Structs + `BTreeSet<u16>` Trunk VLANs + Empty `Driver` Copies** | High-density switchports inline-allocate rare L3/overlay/NAC/STP sub-fields, store allowed trunk VLANs in pointer-heavy `BTreeSet<u16>` trees, and deserialize a fresh `~28.5 KiB` `Driver` inside every `ResidualConfig::empty_for_platform()`. | **Medium** |
+| **6** | **Always-Resident Hygiene Provenance (`structure_references`)** | Every device retains `Vec<StructureRef>` (with raw `context` and `line_text` `String`s) in hot RAM even though hygiene questions (`undefined_references`, `unused_structures`) are cold audit queries. | **Low-Medium** |
 
 ---
 
@@ -55,7 +55,7 @@ Yet process RSS still reaches **`~3.0 GiB` post-ingest** and **`~4.6 GiB` after 
 - **Target Crates:** `crates/hier_config_ir`, `crates/hier_config_topology`
 - **Design:**
   1. **Identifier Interning (`Symbol` / `Arc<str>`):** Replace owned `String` keys in `network_object_groups`, `service_object_groups`, `StructureId.name`, and interface ACL references with an interned `Arc<str>` (transparent `Serialize`/`Deserialize` via `serde(rc)`), eliminating `8M+` duplicate heap string allocations across templated devices.
-  2. **Bonsai-Style Base + Overlay Map (`CatalogMap<K, V>`):** Centrally managed firewalls (FortiManager, Panorama, Meraki) share 90–99% of their object dictionary keys. In `FleetPolicyStore`, elect the largest/canonical cohort map as `base: Arc<BTreeMap<Arc<str>, Arc<NetworkObjectGroup>>>` and store per-device `CatalogMap::Overlay { base, added, removed }` whenever Jaccard overlap exceeds `70%`. Lookups remain $O(\log N)$ with zero behavioral change, `Arc::make_mut`-style mutation materializes or updates only `added`/`removed`, and `7,000,000` B-tree entries collapse to `< 250,000`.
+  2. **Bonsai-Style Base + Overlay Map (`CatalogMap<K, V>`):** Centrally managed firewalls share 90–99% of their object dictionary keys. In `FleetPolicyStore`, elect the largest/canonical cohort map as `base: Arc<BTreeMap<Arc<str>, Arc<NetworkObjectGroup>>>` and store per-device `CatalogMap::Overlay { base, added, removed }` whenever Jaccard overlap exceeds `70%`. Lookups remain $O(\log N)$ with zero behavioral change, `Arc::make_mut`-style mutation materializes or updates only `added`/`removed`, and millions of redundant B-tree entries collapse to a tiny per-device delta.
 
 ### R4 — Interned Name-Set Slices Inside `ZonePolicyRule`
 - **Confidence:** **90% (High)**
@@ -83,20 +83,20 @@ Yet process RSS still reaches **`~3.0 GiB` post-ingest** and **`~4.6 GiB` after 
 
 ---
 
-## 3. Cumulative Memory Projection (`~5,000`-Device Enterprise Fleet)
+## 3. Target Memory Profile (Multi-Thousand-Device Enterprise Fleet)
 
-| Stage | Current RSS | Projected After R1–R6 | Notes |
-|---|---:|---:|---|
-| **Post-Ingest (`load_files_parallel`, `retain_residual=False`, `active_only=True`)** | `~3.03 GiB` | **`~1.05 – 1.40 GiB`** | Streaming bounded channel + `CatalogMap` + interned `ZonePolicyRule` slices + slim `NeutralInterface` + lazy empty `ResidualConfig` |
-| **After `OperationalFactBundle` + `SynthesizedTopology` (`L1/L2/L3`)** | `~4.55 GiB` | **`~1.25 – 1.65 GiB`** | CSR `CompactEndpoint` `Layer2Topology` + lazy L2 edge emission + single `StpTopology` |
-| **After `Dataplane` Convergence (`OSPF/IS-IS/BGP/EVPN` + `RouteArena`)** | `~4.58 GiB` | **`~1.30 – 1.75 GiB`** | Fits comfortably inside a **2 GiB** memory budget with room for `O(1)` `fork()` branches |
+| Stage | Target After R1–R6 | Key Drivers |
+|---|---|---|
+| **Post-Ingest (`load_files_parallel`, `retain_residual=False`, `active_only=True`)** | **`< 1.4 GiB`** | Streaming bounded channel + `CatalogMap` + interned `ZonePolicyRule` slices + slim `NeutralInterface` + lazy empty `ResidualConfig` |
+| **After `OperationalFactBundle` + `SynthesizedTopology` (`L1/L2/L3`)** | **`< 1.65 GiB`** | CSR `CompactEndpoint` `Layer2Topology` + lazy L2 edge emission + single `StpTopology` |
+| **After `Dataplane` Convergence (`OSPF/IS-IS/BGP/EVPN` + `RouteArena`)** | **`< 1.8 GiB`** | Fits comfortably inside a **2 GiB** memory budget with room for `O(1)` `fork()` branches |
 
 ---
 
 ## 4. Recommended Implementation Sequence
 
-1. **Wave 1 (Fastest ROI, Zero Public IR Breakage — R1 + R2 + R5a):** Streaming bounded-channel ingest + allocator purge (**R1**), lazy `Option<Tree>` in `ResidualConfig::empty_for_platform` (**R5a**), and CSR `CompactEndpoint` `Layer2Topology` (**R2**). Together these cut peak RSS from `~4.6 GiB` right down to **`~2.3–2.5 GiB`** without touching `NeutralConfig` field types.
-2. **Wave 2 (Crosses `< 2.0 GiB` Comfortably — R3 + R4 + R5b/c + R6):** `Arc<str>` symbol interning + `CatalogMap` cohort sharing for `network_object_groups` (**R3**), `Arc<[Arc<str>]>` slices in `ZonePolicyRule` (**R4**), compact `VlanSet` + boxed cold `NeutralInterface` extras (**R5b/c**), and compact `StructureRef` (**R6**), bringing full-pipeline peak RSS down to **`~1.3–1.75 GiB`**.
+1. **Wave 1 (Fastest ROI, Zero Public IR Breakage — R1 + R2 + R5a):** Streaming bounded-channel ingest + allocator purge (**R1**), lazy `Option<Tree>` in `ResidualConfig::empty_for_platform` (**R5a**), and CSR `CompactEndpoint` `Layer2Topology` (**R2**). Together these eliminate the largest transient arena and L2 string-graph spikes without touching `NeutralConfig` field types.
+2. **Wave 2 (Crosses `< 2.0 GiB` Comfortably — R3 + R4 + R5b/c + R6):** `Arc<str>` symbol interning + `CatalogMap` cohort sharing for `network_object_groups` (**R3**), `Arc<[Arc<str>]>` slices in `ZonePolicyRule` (**R4**), compact `VlanSet` + boxed cold `NeutralInterface` extras (**R5b/c**), and compact `StructureRef` (**R6**).
 
 ---
 

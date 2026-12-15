@@ -10,7 +10,7 @@ Extend `HeaderSpace` in `hier_config_dataplane` with an extensible set of **symb
 
 | Dimension | Example Values | Source |
 |---|---|---|
-| **Security Group Tag (SGT)** | `10` (Corporate), `20` (POS/Payment), `40` (IoT/Facilities), `99` (Quarantine) | Cisco TrustSec / VXLAN GBP / Campus Fabric |
+| **Security Group Tag (SGT)** | `10` (Corporate), `20` (Restricted/Transaction), `40` (IoT/Facilities), `99` (Quarantine) | Cisco TrustSec / VXLAN GBP / Campus Fabric |
 | **User / Directory Identity** | `role=dba`, `role=contractor`, `group=pci-admins` | Palo Alto User-ID, FortiGate FSSO, Identity Provider |
 | **Device Role & Posture** | `compliant=true`, `managed=false`, `os=linux` | NAC (ISE / ClearPass / PacketFence), MDM |
 | **NAC Auth Outcome** | `auth_ok`, `mab_fallback`, `critical_auth_vlan`, `guest_vlan` | Switch 802.1X / MAB / Critical-Auth policy |

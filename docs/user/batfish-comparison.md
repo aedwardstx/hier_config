@@ -29,7 +29,7 @@ This document provides an objective technical comparison between **`hier_config`
 | **IS-IS** | Yes (L1/L2 adjacencies, NETs, metrics, redistribution) | Yes | Core parity |
 | **EVPN / VXLAN / MLAG / FHRP** | Yes (L2/L3 VNI, EVPN Type-2/3/5, vPC/MLAG, VRRP/HSRP, GRE/IPsec) | Yes | Core parity |
 | **EIGRP & RIP** | Yes (EIGRP AS/K-values, DUAL composite metric, AD `90`/`170`, `eigrpEdges`; RIP hop-count `1..=15`, `16`=infinity, split horizon, AD `120`) | Yes | Gated behind `ActiveProtocolFlags` in `hier_config` (zero cost when unused) |
-| **Dynamic IPv6 (BGPv6 / OSPFv3) & RFC 5549 BGP Unnumbered** | Static IPv6 FIB/ACL/BDD only; dynamic IPv6 exchange deferred | Yes | Tracked in [Remaining Batfish Parity Backlog](../ideation/batfish-remaining-parity-backlog.md) |
+| **Dynamic IPv6 (BGPv6 / OSPFv3) & RFC 5549 BGP Unnumbered** | Static IPv6 FIB/ACL/BDD only; dynamic IPv6 exchange deferred | Yes | Tracked in [Remaining Batfish Parity Backlog](../roadmap/batfish-remaining-parity-backlog.md) |
 | **Dataplane-Coupled `TrackReachability` & `GeneratedRouteHelper`** | Static `TrackEvaluator`; dynamic outer convergence loop & conditional contributor policies deferred | Yes | Tracked in backlog |
 | **ISP Auto-Modeling (`isp_configuration.json`)** | Deferred | Yes | Tracked in backlog |
 
@@ -122,7 +122,7 @@ With NX-OS interface-level `ip router ospf <tag> area <area>` parity fixed (`566
 | **Heavy Policy (32k ACLs, 6 iters)** | **`hier_config` Rust** | **`0.2607 s`** (`FLR`: **`8.6 ms`**) | **`0.2662 s`** | **`2.2 ms`** | — | `135.3B` *(6 iters)* | **`80.1 / 72.0 MiB`** |
 | **Heavy Policy (32k ACLs, 6 iters)** | **Batfish JVM** | `8.407 s` | `4.584 s` | `115.2 ms` | — | — | *(client `90.1 MiB` + JVM)* |
 
-*Symbolic Engine Milestone (`reachability_any_dst`, `* → *` with no `dst_ips` filter):* With the 3-layer symbolic engine (packed 16-byte complement-edge ROBDD with mark-and-sweep GC, factored `DEC × Policy-AP` bitwise propagation with ECMP reconvergence memoization and `BranchPredicateOverlay`, and 7-level interval `FddArena`), `hier_config` completes unconstrained `* → *` in **`0.8 ms`** (50 devices), **`4.2 ms`** (200), **`17.1 ms`** (500 — **50× faster** than Batfish's `0.85 s`), **`67.0 ms`** (1,000), and **`371.3 ms`** (2,500 devices, `14.06M` routes), while cutting 500-device 6-iteration peak RSS from `1.89 GiB` to **`727 MiB`**. See [Multi-Branch Symbolic Engine](../ideation/symbolic-engine-architecture.md).
+*Symbolic Engine Milestone (`reachability_any_dst`, `* → *` with no `dst_ips` filter):* With the 3-layer symbolic engine (packed 16-byte complement-edge ROBDD with mark-and-sweep GC, factored `DEC × Policy-AP` bitwise propagation with ECMP reconvergence memoization and `BranchPredicateOverlay`, and 7-level interval `FddArena`), `hier_config` completes unconstrained `* → *` in **`0.8 ms`** (50 devices), **`4.2 ms`** (200), **`17.1 ms`** (500 — **50× faster** than Batfish's `0.85 s`), **`67.0 ms`** (1,000), and **`371.3 ms`** (2,500 devices, `14.06M` routes), while cutting 500-device 6-iteration peak RSS from `1.89 GiB` to **`727 MiB`**. See [Multi-Branch Symbolic Engine](../architecture/symbolic-engine-architecture.md).
 
 ---
 
@@ -137,7 +137,7 @@ An honest attribution separates **three distinct factors**:
 3. **Real Extra Work Batfish Performs Today:**
    - **Full ANTLR4 ASTs:** Batfish parses nearly every vendor CLI clause into complete ASTs with exhaustive `ParseWarning`s across ~25+ vendors; `hier_config` parses lightweight indentation trees and preserves unmodeled lines verbatim in `ResidualConfig`.
    - **Eager All-Interface `ForwardingAnalysis`:** Batfish precomputes exact `deliveredToSubnet` / `exitsNetwork` / `neighborUnreachable` / `arpReplies` BDDs for every interface on every device upfront; `hier_config` evaluates forwarding dispositions lazily along traversed hops (narrowing the gap on unconstrained `* -> *` all-pairs queries).
-   - **On-Disk Snapshot Persistence:** Batfish persists compiled snapshots to disk for multi-user serving; `hier_config` currently operates in-memory (see [Topology Branching & Storage](../ideation/branching-and-storage.md) for the planned `BLAKE3` Merkle store).
+   - **On-Disk Snapshot Persistence:** Batfish persists compiled snapshots to disk for multi-user serving; `hier_config` currently operates in-memory (see [Topology Branching & Storage](../architecture/branching-and-storage.md) for the planned `BLAKE3` Merkle store).
 
 ---
 

@@ -119,7 +119,7 @@ network-facts-repo/
 
 ### Key Design Rules for Git-Backed Facts
 - **Canonical, Noise-Free Serialization:** Sort keys, strip uptime/timestamp banner lines (`! Last configuration change at ...`, NTP clock drift comments), and quantize or exclude rapidly ticking packet counters from Git commits so `git diff` only shows **meaningful topological, config, or endpoint changes**.
-- **Tiered Git + Database Offload:** Store canonical configs, L1/endpoint checkpoints, and audit suites in Git while offloading high-frequency telemetry (continuous BMP churn, 1-minute loss/utilization time series, and pre-compiled Parquet FIBs/hot-cold snapshot blobs; see [Million-Device Scale](million-device-scale.md) and [Branching & Storage](branching-and-storage.md)) to SQLite/PostgreSQL + object storage keyed by the Git commit SHA. A developer running `facts pull --cone site-042` hydrates only the relevant slice into RAM in milliseconds.
+- **Tiered Git + Database Offload:** Store canonical configs, L1/endpoint checkpoints, and audit suites in Git while offloading high-frequency telemetry (continuous BMP churn, 1-minute loss/utilization time series, and pre-compiled Parquet FIBs/hot-cold snapshot blobs; see [Million-Device Scale](../architecture/million-device-scale.md) and [Branching & Storage](../architecture/branching-and-storage.md)) to SQLite/PostgreSQL + object storage keyed by the Git commit SHA. A developer running `facts pull --cone site-042` hydrates only the relevant slice into RAM in milliseconds.
 - **Hard Pre-Push Secret Gate:** `facts push` runs the secret scanner + `$HC_HMAC$` verifier over every staged file and aborts if any raw credential or private key is detected.
 
 ---

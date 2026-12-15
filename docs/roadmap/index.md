@@ -1,0 +1,87 @@
+# Roadmap, Architecture & Verification Overview
+
+This section documents the engineering roadmap, system architecture, and verification designs layered on top of `hier_config`'s pure-Rust workspace. Every design in this collection treats `hier_config_core` (the arena-backed configuration tree, parser, driver rule evaluator, and remediation engine) as an **immutable, zero-dependency foundation** and composes higher-order capabilities strictly through downstream workspace crates (`hier_config_ir`, `hier_config_codecs`, `hier_config_topology`, `hier_config_dataplane`, `hier_config_questions`, `hier_config_cloud`, and proposed service/storage crates).
+
+---
+
+## Architectural Layering Principle
+
+`hier_config` v4 already separates configuration syntax manipulation from semantic network modeling across clean crate boundaries:
+
+```text
++-----------------------------------------------------------------------------------+
+|                        Enterprise Control & Service Plane                         |
+|  - Snapshot DAG & Federated IaC Compositor      (branching-and-storage.md)        |
+|  - Sharded Control/Dataplane Workers & CoI      (million-device-scale.md)         |
+|  - gRPC / Arrow Flight / REST / Dual SDK / MCP  (service-exposure.md)             |
+|  - Telemetry-Driven Policy Synthesis Loop       (excess-reachability-*.md)        |
++-----------------------------------------------------------------------------------+
+                                         |
+                                         v
++-----------------------------------------------------------------------------------+
+|                     Semantic Verification & Modeling Workspace                    |
+|  hier_config_questions  | AnswerTable, Assertions, NetworkAuditSuite, Unknowns    |
+|  hier_config_dataplane  | RouteArena, CompactEvpn, Dual-Stack ROBDD / DECxAP / FDD|
+|  hier_config_topology   | L1/L2/L3, VXLAN/EVPN, MLAG, FactBundle, FleetPolicyStore|
+|  hier_config_cloud      | AWS (VPC/SG/TGW), Azure (VNet/NSG/UDR) & GCP (VPC/BGP)  |
+|  hier_config_codecs     | 14+ vendor codecs, ActiveOnly closure, strict rendering |
+|  hier_config_ir         | NeutralDeviceConfig = NeutralConfig + ResidualConfig    |
++-----------------------------------------------------------------------------------+
+                                         |
+                                         v
++-----------------------------------------------------------------------------------+
+|                      Immutable Syntax & Remediation Foundation                    |
+|  hier_config_core       | Arena Tree, Driver MatchRules, future(), remediation()  |
++-----------------------------------------------------------------------------------+
+```
+
+By preserving `hier_config_core` untouched:
+
+1. **Single-device CLI and library users pay zero overhead**: `pip install hier-config` stays fast, compact, and dependency-minimal (`pydantic` only).
+2. **Lossless vendor fidelity is guaranteed at the boundary**: `NeutralDeviceConfig` pairs typed neutral structures (`NeutralConfig`) with an unmodeled `ResidualConfig` (`hier_config_core::Tree`), allowing semantic transformations to round-trip back through `hier_config_core`'s battle-tested `remediation()` and `future()` passes.
+3. **Mathematical verification gates syntax generation**: proposed changes are proven safe in symbolic ROBDD header space before emitting a single line of vendor CLI remediation.
+
+---
+
+## Capability Pillars & Deep-Dive Documents
+
+| Document | Focus Area | Key Architectural Primitives |
+|----------|------------|------------------------------|
+| [Master Prioritized Backlog](prioritized-master-backlog.md) | **Single prioritized view of all roadmap items** calibrated against what is already shipped today | Shipped v4 baseline summary + **Tier 0 → Tier 4** ranked execution matrix with confidence, effort, and impact |
+| [Sub-2 GiB Fleet Memory Architecture](../architecture/sub-2gb-fleet-memory.md) | Driving single-process `~5,000`-device enterprise snapshots below `2.0 GiB` RSS without an external DB | Streaming bounded-channel ingest (**R1**), CSR `CompactEndpoint` `Layer2Topology` (**R2**), `CatalogMap` cohort sharing (**R3**), interned `ZonePolicyRule` slices (**R4**), slim `NeutralInterface` + lazy `ResidualConfig` (**R5–R6**) |
+| [Priority 1 Implementation Roadmap](priority-one-roadmap.md) | Canonical P1 execution tracker for the initial `hier_config.experimental` v4 foundation | **P1.1–P1.6** (`$HC_HMAC$` secret redaction, Git fact bundles & round-trip verifier, BMP oracle diff, resiliency scanner / timers / `min_bandwidth_bps`, control-plane security & route-leak injection, multi-step MOP / drain verifier) plus explicit Phase 2+ deferrals |
+| [Trust, Fidelity & Real-Device Oracles](../verification/fidelity-and-oracles.md) | Model truthfulness, real-NOS verification, explainability, and ingestion adapters | **Unknowns Ledger** (`Proven` / `Conditional` / `Unverifiable`), symbolic-vs.-concrete witness replay, BMP `Adj-RIB-In` / `Loc-RIB` oracle & Routing Time Machine, state-rich backups, incident replay bank, Containerlab automated vendor learning, human-verifiable explainability, metamorphic tests & fuzzing, Palo Alto SCM Terraform Plan JSON |
+| [Dev Loop, Secret Redaction, Facts, GitOps & Cloud](../verification/dev-loop-facts-secrets-and-gitops.md) | Engineering workflow loop, credential scrubbing, operational fact sync, and hybrid cloud IR | **Development-loop-as-product**, equality-preserving **`$HC_HMAC$` secret redaction**, pluggable inventory & backup-pipeline integration, `LLDP`/`ARP`/`MAC`/`BMP`/health fact bundles, **Git push/pull fact sync**, and **`CloudFabric`** hybrid cloud abstractions |
+| [Scaling to 1,000,000 Devices](../architecture/million-device-scale.md) | Memory layout, on-demand hydration, and distributed fixed-point convergence | Compact ID interning (`NodeId: u32`), hot/cold split (~4–8 KB/device hot RAM), FIB Equivalence Classes (FECs), two-phase **Cone-of-Influence (CoI)** hydration, border `Adj-RIB-Out` sharding, and **Atomic Predicates** |
+| [Multi-Branch Symbolic Engine](../architecture/symbolic-engine-architecture.md) | 3-layer symbolic packet-space architecture for sub-second `* -> *` reachability and multi-branch services | Packed 16-byte Complement-Edge ROBDD + mark-and-sweep GC (`BddArena`), Factored `DEC × Policy-AP` + `BranchPredicateOverlay` (`FactoredReachabilityEngine`), and 7-Level Interval FDD (`FddArena`) |
+| [Query Engine, Atomic Predicates & Fleet Symmetry](../architecture/query-engine-and-symmetry.md) | Incremental memoization, columnar FIB analytics, and site template compression | **Salsa**-style hash-keyed memoized queries, **Arrow/Parquet + DataFusion** SQL FIBs, **APKeep**-style Roaring Bitmap Atomic Predicates, **DNA**-style incremental RIB recompute, **Bonsai**-style site symmetry & snowflake detection, **Lightyear** domain contracts |
+| [Topology Branching, Federated IaC & Database Selection](../architecture/branching-and-storage.md) | Git-like multi-source configuration state, partial IaC overlays, and storage engine trade-offs | Content-addressed `BLAKE3` snapshot DAG, Explicit Ownership Manifests composed via `HConfig.future()`, `routing_inputs_hash` incremental invalidation, and **Dolt vs. PostgreSQL / SQLite** storage analysis |
+| [Programmatic Service Exposure](../architecture/service-exposure.md) | Multi-persona network digital-twin APIs for data science, CI/CD, Python automation, and AI agents | `hier_config_server` fronting the snapshot DAG via **gRPC + Apache Arrow Flight**, **REST / OpenAPI 3.1 (Axum)** with SARIF output, a **Dual-Mode Python SDK**, and an **MCP Server (`hier-config-mcp`)** |
+| [Identity-Aware Policy, NAC & Compliance Proofs](../verification/identity-policy-and-security.md) | Multi-layer identity policy, NAC failure modes, adversarial routing, and audit evidence | SGT/User-ID/role/NAC BDD variables, reverse identity queries, multi-layer effective policy & disagreement surfacing, lateral-movement blast radius, RPKI ROV hijack/leak modeling, snapshot-bound compliance proofs & ZK attestations |
+| [Least-Privilege Policy Synthesis (`excess = actual - utilized`)](../verification/excess-reachability-and-policy-synthesis.md) | Combining modeled ROBDD reachability with observed flow telemetry to synthesize verified vendor CLI tightening | Exact `BddArena::diff` algebra, vantage-aware observability partitioning (`actual_observed_cone(M)` vs. `actual_blind_cone(M)`), NAT/VIP symbolic pullback, header coarsening, prime-implicant cube extraction, differential non-detriment proof, and `WorkflowRemediation` rendering |
+| [Resilience, Min-Cuts & Recovery-Time Chains](../verification/resilience-and-recovery-timing.md) | Fault tolerance, hidden shared fate, failover timing SLOs, and availability economics | **ARC**-style min-cut (`failures-to-outage`), SRLG shared-fate graphs, post-failure asymmetric firewall & untracked static-route hazards, BGP wedgies (RFC 4264), Detection + Propagation + FIB Recovery-Time SLOs, predictive optics & live redundancy budgets |
+| [Safe Changes, Receipts & Agent Gating](../verification/safe-changes-and-agent-gating.md) | Cryptographic change gating, safe transition ordering, and bounded AI autonomy | Signed Verification Receipts, **Snowcap**-style multi-step ordering, MOP impact contracts, model-predicted post-checks with auto-rollback, MCP + hooks enforcement, counterexample-guided synthesis loop, earned autonomy, and **Network Bisect** |
+| [Network Compiler, Optimizer & Ecosystem](../architecture/compiler-optimizer-and-ecosystem.md) | Active intent compilation, migrations, optimization, and developer ergonomics | Intent-to-config compiler with BDD translation validation, equivalence-proven vendor migration & firewall consolidation, failure-robust TE & generative site design, verifiable RL gym, full-stack business impact, WASM build, LSP & open IR |
+| [Phased Adoption Roadmap & Comparable Systems](roadmap-and-landscape.md) | Gated enterprise rollout, KPIs, risk register, and competitive landscape | 5-phase gated roadmap (*Trust → Gate → Resilience → Segmentation → Autonomy*), operational KPIs, risk mitigations, and comparison against commercial, open-source, and hyperscaler twins |
+| [Remaining Batfish Parity Backlog](batfish-remaining-parity-backlog.md) | Shipped parity status vs. deep long-tail grammar & cloud extensions | Status of shipped `hier_config_cloud` (AWS/Azure/GCP), PAN-OS/SCM/ASA/Check Point/FRR/SONiC/SR OS codecs, BGPv6/OSPFv3/RFC 5549, plus remaining deep edge-case stanzas |
+
+---
+
+## End-to-End Enterprise Workflow
+
+The architecture and verification pillars reinforce one another as a single closed-loop platform:
+
+1. **Ingest & Compose ([Branching & Storage](../architecture/branching-and-storage.md))**: Live device configurations land on the `production` branch while partial Ansible, Terraform, and controller snippets land on domain branches. Explicit Ownership Manifests project those snippets onto `production` via `HConfig.future()` to form `intended/composite`, backed by a 4-table `BLAKE3` Merkle store on SQLite (local/CI) or PostgreSQL + S3 (enterprise).
+2. **Scale & Converge ([Million-Device Scale](../architecture/million-device-scale.md))**: Routing-domain shards converge 1,000,000 devices in seconds by holding only interned integer graphs and `Arc`-shared FIB Equivalence Classes in hot RAM (~4–8 GB cluster-wide), offloading cold ASTs and `ResidualConfig` blobs, and hydrating 50–500 Cone-of-Influence transit devices on demand.
+3. **Query, Gate CI, & Empower Agents ([Service Exposure](../architecture/service-exposure.md))**: CI pipelines open O(1) ephemeral branches (`pr/<repo>#<id>`) over REST/gRPC to emit SARIF blast-radius reports; analytics notebooks stream `BgpRib` and `Reachability` tables at multi-GB/s via Apache Arrow Flight; AI copilots test hypotheses safely inside disposable branches via `hier-config-mcp`.
+4. **Synthesize Least-Privilege Policy ([Excess Reachability & Policy Synthesis](../verification/excess-reachability-and-policy-synthesis.md))**: External telemetry pipelines feed observed flow aggregates into `hier_config`'s symbolic ROBDD engine, which subtracts `utilized` from `actual` within metered vantage cones, synthesizes tightened `NeutralConfig` ACLs or `ZonePolicyRule`s on an ephemeral branch, proves zero regression against observed and critical audit flows, and renders minimal, idempotent vendor CLI + rollback scripts via `WorkflowRemediation`.
+
+---
+
+## Relationship to Shipped Capabilities
+
+For documentation on features already shipped in this repository today, see:
+
+- [Vendor-Neutral Configs](../user/vendor-neutral-configs.md) — `NeutralConfig`, `ResidualConfig`, lossless same-vendor round-tripping, and strict/audit cross-vendor rendering across all 14 `Platform` variants.
+- [Network Analysis](../user/network-analysis.md) — `NetworkSnapshot`, L1/L2/L3/VXLAN/EVPN topology synthesis, OSPF/IS-IS/BGP control-plane convergence, concrete `traceroute()`, symbolic ROBDD `reachability()`, `NetworkAuditSuite`, and `WorkflowRemediation.differential_reachability()`.
+- [Architecture](../dev/architecture.md) — Internal design of `hier_config_core`, driver rules, PyO3 bindings, and `.pyi` stub generation.
