@@ -9,6 +9,7 @@ use hier_config_ir::evpn::VxlanVniConfig;
 use hier_config_ir::isis::{
     IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess,
 };
+use hier_config_ir::policy_fwd::{NatDirection, NatKind, NatPool, NatRule};
 use hier_config_ir::primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
 };
@@ -157,6 +158,7 @@ impl PlatformCodec for JuniperJunosCodec {
         emit_ipv4_filters(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_filters(&mut tree, &model.ipv6_acls)?;
         crate::firewall_codecs::emit_junos_srx_firewall(&mut tree, model)?;
+        emit_junos_srx_nat(&mut tree, model)?;
 
         Ok(tree)
     }
@@ -195,6 +197,8 @@ struct JunosLowerState {
     bgp_multipath_relax: bool,
     /// Accumulated Junos SRX security zone/policy state.
     firewall: crate::firewall_codecs::JunosFirewallLowerState,
+    /// Accumulated Junos SRX source/destination NAT pools and rule-sets.
+    nat: JunosNatLowerState,
     /// Pending VLAN-to-VNI mappings (`vlan_name`, `vni`).
     pending_vlan_vnis: Vec<(String, u32)>,
     /// Global or instance VTEP source interface (`switch-options vtep-source-interface <iface>`).
@@ -541,6 +545,7 @@ fn lower_set_tokens(
             term_name,
             rest @ ..,
         ] => lower_firewall_tokens(family, filter_name, term_name, rest, node_id, state),
+        ["security", "nat", rest @ ..] => lower_junos_security_nat_tokens(rest, &mut state.nat),
         ["security", rest @ ..] => {
             crate::firewall_codecs::lower_junos_security_tokens(rest, model, &mut state.firewall)
         }
@@ -1162,6 +1167,358 @@ fn finalize_junos_state(
         model,
     );
     crate::firewall_codecs::finalize_junos_firewall(state.firewall, model);
+    finalize_junos_nat(&state.nat, model);
+}
+
+#[derive(Default)]
+struct JunosNatPoolBuilder {
+    prefix: Option<Ipv4Prefix>,
+    start_ip: Option<Ipv4Addr>,
+    end_ip: Option<Ipv4Addr>,
+    port: Option<u16>,
+}
+
+#[derive(Default)]
+struct JunosNatRuleBuilder {
+    match_src: Option<Ipv4Prefix>,
+    match_dst: Option<Ipv4Prefix>,
+    pool_name: Option<String>,
+    interface_overload: bool,
+}
+
+#[derive(Default)]
+struct JunosNatRuleSetBuilder {
+    from_scope: Option<String>,
+    to_scope: Option<String>,
+    rule_order: Vec<String>,
+    rules: BTreeMap<String, JunosNatRuleBuilder>,
+}
+
+#[derive(Default)]
+struct JunosNatLowerState {
+    source_pools: BTreeMap<String, JunosNatPoolBuilder>,
+    dest_pools: BTreeMap<String, JunosNatPoolBuilder>,
+    source_rule_set_order: Vec<String>,
+    source_rule_sets: BTreeMap<String, JunosNatRuleSetBuilder>,
+    dest_rule_set_order: Vec<String>,
+    dest_rule_sets: BTreeMap<String, JunosNatRuleSetBuilder>,
+}
+
+fn parse_junos_nat_prefix(tok: &str) -> Option<Ipv4Prefix> {
+    if let Ok(pfx) = tok.parse::<Ipv4Prefix>() {
+        return Some(pfx);
+    }
+    let ip = tok.parse::<Ipv4Addr>().ok()?;
+    Ipv4Prefix::new(ip, 32).ok()
+}
+
+fn lower_junos_security_nat_tokens(tokens: &[&str], nat: &mut JunosNatLowerState) -> bool {
+    match tokens {
+        ["source", "pool", pool_name, "address", addr_tok] => {
+            let Some(pfx) = parse_junos_nat_prefix(addr_tok) else {
+                return false;
+            };
+            let pool = nat
+                .source_pools
+                .entry((*pool_name).to_string())
+                .or_default();
+            pool.prefix = Some(pfx);
+            pool.start_ip = Some(pfx.network());
+            pool.end_ip = Some(pfx.broadcast());
+            true
+        }
+        ["source", "pool", pool_name, "address", start_s, "to", end_s] => {
+            let (Ok(start), Ok(end)) = (start_s.parse::<Ipv4Addr>(), end_s.parse::<Ipv4Addr>())
+            else {
+                return false;
+            };
+            let pool = nat
+                .source_pools
+                .entry((*pool_name).to_string())
+                .or_default();
+            pool.start_ip = Some(start);
+            pool.end_ip = Some(end);
+            if pool.prefix.is_none() {
+                pool.prefix = Ipv4Prefix::new(start, 32).ok();
+            }
+            true
+        }
+        ["destination", "pool", pool_name, "address", addr_tok] => {
+            let Some(pfx) = parse_junos_nat_prefix(addr_tok) else {
+                return false;
+            };
+            let pool = nat.dest_pools.entry((*pool_name).to_string()).or_default();
+            pool.prefix = Some(pfx);
+            pool.start_ip = Some(pfx.network());
+            pool.end_ip = Some(pfx.broadcast());
+            true
+        }
+        [
+            "destination",
+            "pool",
+            pool_name,
+            "address",
+            addr_tok,
+            "port",
+            port_s,
+        ] => {
+            let (Some(pfx), Ok(port)) = (parse_junos_nat_prefix(addr_tok), port_s.parse::<u16>())
+            else {
+                return false;
+            };
+            let pool = nat.dest_pools.entry((*pool_name).to_string()).or_default();
+            pool.prefix = Some(pfx);
+            pool.start_ip = Some(pfx.network());
+            pool.end_ip = Some(pfx.broadcast());
+            pool.port = Some(port);
+            true
+        }
+        ["destination", "pool", pool_name, "address", "port", port_s] => {
+            let Ok(port) = port_s.parse::<u16>() else {
+                return false;
+            };
+            let pool = nat.dest_pools.entry((*pool_name).to_string()).or_default();
+            pool.port = Some(port);
+            true
+        }
+        [
+            dir @ ("source" | "destination"),
+            "rule-set",
+            rs_name,
+            rest @ ..,
+        ] => {
+            let (order, map) = if *dir == "source" {
+                (&mut nat.source_rule_set_order, &mut nat.source_rule_sets)
+            } else {
+                (&mut nat.dest_rule_set_order, &mut nat.dest_rule_sets)
+            };
+            if !map.contains_key(*rs_name) {
+                order.push((*rs_name).to_string());
+            }
+            let rs = map.entry((*rs_name).to_string()).or_default();
+            lower_junos_nat_ruleset_tokens(dir, rest, rs)
+        }
+        _ => false,
+    }
+}
+
+fn lower_junos_nat_ruleset_tokens(
+    dir: &str,
+    tokens: &[&str],
+    rs: &mut JunosNatRuleSetBuilder,
+) -> bool {
+    match tokens {
+        ["from", "zone" | "interface", scope] => {
+            rs.from_scope = Some((*scope).to_string());
+            true
+        }
+        ["to", "zone" | "interface", scope] => {
+            rs.to_scope = Some((*scope).to_string());
+            true
+        }
+        ["rule", rule_name, rule_rest @ ..] => {
+            if !rs.rules.contains_key(*rule_name) {
+                rs.rule_order.push((*rule_name).to_string());
+            }
+            let rule = rs.rules.entry((*rule_name).to_string()).or_default();
+            match rule_rest {
+                ["match", "source-address", addr_tok] => {
+                    if let Some(pfx) = parse_junos_nat_prefix(addr_tok) {
+                        rule.match_src = Some(pfx);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ["match", "destination-address", addr_tok] => {
+                    if let Some(pfx) = parse_junos_nat_prefix(addr_tok) {
+                        rule.match_dst = Some(pfx);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ["match", "destination-port", _] => true,
+                ["then", "source-nat", "pool", pool_name] if dir == "source" => {
+                    rule.pool_name = Some((*pool_name).to_string());
+                    true
+                }
+                ["then", "source-nat", "interface"] if dir == "source" => {
+                    rule.interface_overload = true;
+                    true
+                }
+                ["then", "destination-nat", "pool", pool_name] if dir == "destination" => {
+                    rule.pool_name = Some((*pool_name).to_string());
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn finalize_junos_nat(nat: &JunosNatLowerState, model: &mut NeutralConfig) {
+    for (name, pool) in nat.source_pools.iter().chain(nat.dest_pools.iter()) {
+        if let (Some(start_ip), Some(end_ip)) = (pool.start_ip, pool.end_ip) {
+            let prefix_len = pool.prefix.map_or(32, Ipv4Prefix::prefix_len);
+            model.nat_pools.insert(
+                name.clone(),
+                NatPool {
+                    name: name.clone(),
+                    start_ip,
+                    end_ip,
+                    prefix_len,
+                },
+            );
+            model
+                .defined_structures
+                .insert(StructureId::new(StructureKind::NatPool, name));
+        }
+    }
+
+    for rs_name in &nat.source_rule_set_order {
+        let Some(rs) = nat.source_rule_sets.get(rs_name) else {
+            continue;
+        };
+        for rule_name in &rs.rule_order {
+            let Some(rule) = rs.rules.get(rule_name) else {
+                continue;
+            };
+            if rule.pool_name.is_none() && !rule.interface_overload {
+                continue;
+            }
+            let translated_prefix = rule
+                .pool_name
+                .as_ref()
+                .and_then(|p| nat.source_pools.get(p))
+                .and_then(|p| p.prefix);
+            model.nat_rules.push(NatRule {
+                name: format!("{rs_name}/{rule_name}"),
+                direction: NatDirection::Source,
+                kind: NatKind::DynamicPool,
+                match_acl: None,
+                match_prefix: rule.match_src.or(rule.match_dst),
+                translated_prefix,
+                pool_name: rule.pool_name.clone(),
+                interface: rs.to_scope.clone().or_else(|| rs.from_scope.clone()),
+                vrf: None,
+                overload: true,
+            });
+        }
+    }
+
+    for rs_name in &nat.dest_rule_set_order {
+        let Some(rs) = nat.dest_rule_sets.get(rs_name) else {
+            continue;
+        };
+        for rule_name in &rs.rule_order {
+            let Some(rule) = rs.rules.get(rule_name) else {
+                continue;
+            };
+            let Some(pool_name) = &rule.pool_name else {
+                continue;
+            };
+            let pool = nat.dest_pools.get(pool_name);
+            let translated_prefix = pool.and_then(|p| p.prefix);
+            let kind = if translated_prefix.is_some_and(|p| p.prefix_len() == 32) {
+                NatKind::Static
+            } else {
+                NatKind::DynamicPool
+            };
+            model.nat_rules.push(NatRule {
+                name: format!("{rs_name}/{rule_name}"),
+                direction: NatDirection::Destination,
+                kind,
+                match_acl: None,
+                match_prefix: rule.match_dst.or(rule.match_src),
+                translated_prefix,
+                pool_name: Some(pool_name.clone()),
+                interface: rs.from_scope.clone().or_else(|| rs.to_scope.clone()),
+                vrf: None,
+                overload: pool.is_some_and(|p| p.port.is_some()),
+            });
+        }
+    }
+}
+
+fn emit_junos_srx_nat(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for pool in model.nat_pools.values() {
+        let is_dst = model.nat_rules.iter().any(|r| {
+            r.direction == NatDirection::Destination
+                && r.pool_name.as_deref() == Some(pool.name.as_str())
+        });
+        let dir = if is_dst { "destination" } else { "source" };
+        if let Ok(pfx) = Ipv4Prefix::new(pool.start_ip, pool.prefix_len) {
+            tree.add_child(
+                tree.root,
+                &format!("set security nat {dir} pool {} address {pfx}", pool.name),
+                false,
+                false,
+            )?;
+        }
+    }
+    for rule in &model.nat_rules {
+        let (rs, rname) = rule
+            .name
+            .split_once('/')
+            .unwrap_or(("default", rule.name.as_str()));
+        let dir = match rule.direction {
+            NatDirection::Source => "source",
+            NatDirection::Destination => "destination",
+        };
+        if let Some(iface) = &rule.interface {
+            let scope_dir = if rule.direction == NatDirection::Source {
+                "to"
+            } else {
+                "from"
+            };
+            tree.add_child(
+                tree.root,
+                &format!("set security nat {dir} rule-set {rs} {scope_dir} zone {iface}"),
+                false,
+                false,
+            )?;
+        }
+        if let Some(mpfx) = rule.match_prefix {
+            let match_kw = if rule.direction == NatDirection::Source {
+                "source-address"
+            } else {
+                "destination-address"
+            };
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set security nat {dir} rule-set {rs} rule {rname} match {match_kw} {mpfx}"
+                ),
+                false,
+                false,
+            )?;
+        }
+        if let Some(pool_name) = &rule.pool_name {
+            let then_kw = if rule.direction == NatDirection::Source {
+                "source-nat"
+            } else {
+                "destination-nat"
+            };
+            tree.add_child(
+                tree.root,
+                &format!("set security nat {dir} rule-set {rs} rule {rname} then {then_kw} pool {pool_name}"),
+                false,
+                false,
+            )?;
+        } else if rule.direction == NatDirection::Source && rule.overload {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set security nat source rule-set {rs} rule {rname} then source-nat interface"
+                ),
+                false,
+                false,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn finalize_junos_evpn_vnis(

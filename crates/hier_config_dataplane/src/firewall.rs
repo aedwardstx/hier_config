@@ -1,8 +1,10 @@
 //! Security-zone policy evaluation, stateful firewall session tracking, and
 //! symbolic BDD compilation for zone-to-zone firewall policies.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use hier_config_ir::firewall::ApplicationGroup;
 use hier_config_ir::{
     AclAction, IpPrefix, IpProtocol, NeutralConfig, PortRange as IrPortRange, SecurityZone,
     ZonePolicyRule, resolve_firewall_application,
@@ -235,7 +237,8 @@ pub fn evaluate_zone_transition(
 
     // 2. Evaluate explicit zone policy rules top-down.
     for rule in &config.zone_policies {
-        if rule.matches_zones(&src_zone.name, &dst_zone.name) && zone_rule_matches_flow(rule, flow)
+        if rule.matches_zones(&src_zone.name, &dst_zone.name)
+            && zone_rule_matches_flow_with_groups(rule, flow, &config.application_groups)
         {
             if rule.action == AclAction::Permit
                 && rule.stateful
@@ -278,6 +281,16 @@ pub fn evaluate_zone_transition(
 
 /// Evaluates whether a single [`ZonePolicyRule`]'s header selectors match `flow`.
 pub fn zone_rule_matches_flow(rule: &ZonePolicyRule, flow: Flow) -> bool {
+    zone_rule_matches_flow_with_groups(rule, flow, &BTreeMap::new())
+}
+
+/// Evaluates whether a single [`ZonePolicyRule`]'s header selectors match `flow`,
+/// recursively expanding any referenced [`ApplicationGroup`]s with cycle protection.
+pub fn zone_rule_matches_flow_with_groups(
+    rule: &ZonePolicyRule,
+    flow: Flow,
+    application_groups: &BTreeMap<String, ApplicationGroup>,
+) -> bool {
     if !rule.src_prefixes.is_empty()
         && !rule
             .src_prefixes
@@ -314,11 +327,63 @@ pub fn zone_rule_matches_flow(rule: &ZonePolicyRule, flow: Flow) -> bool {
         }
     }
 
-    rule.applications.is_empty()
-        || rule
-            .applications
+    if rule.applications.is_empty() {
+        return true;
+    }
+
+    rule.applications.iter().any(|app| {
+        let mut visited = BTreeSet::new();
+        application_or_group_matches_flow(app, flow, application_groups, &mut visited)
+    })
+}
+
+/// Recursively expands `name` against `application_groups` into leaf application
+/// identifiers, guarding against reference cycles.
+#[must_use]
+pub fn expand_application_name(
+    name: &str,
+    application_groups: &BTreeMap<String, ApplicationGroup>,
+) -> Vec<String> {
+    let mut visited = BTreeSet::new();
+    let mut leaves = Vec::new();
+    collect_expanded_applications(name, application_groups, &mut visited, &mut leaves);
+    leaves
+}
+
+fn collect_expanded_applications<'a>(
+    name: &'a str,
+    application_groups: &'a BTreeMap<String, ApplicationGroup>,
+    visited: &mut BTreeSet<&'a str>,
+    leaves: &mut Vec<String>,
+) {
+    if let Some(group) = application_groups.get(name) {
+        if !visited.insert(group.name.as_str()) {
+            return;
+        }
+        for member in &group.members {
+            collect_expanded_applications(member, application_groups, visited, leaves);
+        }
+    } else {
+        leaves.push(name.to_string());
+    }
+}
+
+fn application_or_group_matches_flow<'a>(
+    app: &'a str,
+    flow: Flow,
+    application_groups: &'a BTreeMap<String, ApplicationGroup>,
+    visited: &mut BTreeSet<&'a str>,
+) -> bool {
+    if let Some(group) = application_groups.get(app) {
+        if !visited.insert(group.name.as_str()) {
+            return false;
+        }
+        return group
+            .members
             .iter()
-            .any(|app| application_matches_flow(app, flow))
+            .any(|m| application_or_group_matches_flow(m, flow, application_groups, visited));
+    }
+    application_matches_flow(app, flow)
 }
 
 const fn ip_prefix_contains(prefix: IpPrefix, ip: IpAddr) -> bool {
@@ -346,6 +411,9 @@ const fn protocol_matches(proto: IpProtocol, flow_proto: u8) -> bool {
 }
 
 fn application_matches_flow(app: &str, flow: Flow) -> bool {
+    if app.trim().eq_ignore_ascii_case("dns") {
+        return matches!(flow.ip_protocol, 6 | 17) && flow.dst_port == 53;
+    }
     let Some((proto, port)) = resolve_firewall_application(app) else {
         return false;
     };
@@ -380,7 +448,7 @@ pub fn compile_zone_policy_to_bdds(
         if !rule.matches_zones(src_zone, dst_zone) {
             continue;
         }
-        let rule_bdd = encode_zone_rule_bdd(arena, rule)?;
+        let rule_bdd = encode_zone_rule_bdd(arena, rule, &config.application_groups)?;
         let effective = arena.diff(rule_bdd, matched)?;
         match rule.action {
             AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
@@ -413,6 +481,7 @@ pub fn compile_zone_policy_to_bdds(
 fn encode_zone_rule_bdd(
     arena: &mut BddArena,
     rule: &ZonePolicyRule,
+    application_groups: &BTreeMap<String, ApplicationGroup>,
 ) -> Result<BddId, BddLimitError> {
     let mut acc = BddId::TRUE;
 
@@ -460,13 +529,22 @@ fn encode_zone_rule_bdd(
     if !rule.applications.is_empty() {
         let mut disj = BddId::FALSE;
         for app in &rule.applications {
-            if let Some((proto, port)) = resolve_firewall_application(app) {
-                let mut app_bdd = encode_ip_protocol(arena, proto)?;
-                if let Some(range) = port {
-                    let port_bdd = encode_dst_ir_port_range(arena, range)?;
-                    app_bdd = arena.and(app_bdd, port_bdd)?;
+            for leaf in expand_application_name(app, application_groups) {
+                if leaf.trim().eq_ignore_ascii_case("dns") {
+                    let tcp = encode_ip_protocol(arena, IpProtocol::Tcp)?;
+                    let udp = encode_ip_protocol(arena, IpProtocol::Udp)?;
+                    let l4 = arena.or(tcp, udp)?;
+                    let port_bdd = encode_dst_ir_port_range(arena, IrPortRange::single(53))?;
+                    let app_bdd = arena.and(l4, port_bdd)?;
+                    disj = arena.or(disj, app_bdd)?;
+                } else if let Some((proto, port)) = resolve_firewall_application(&leaf) {
+                    let mut app_bdd = encode_ip_protocol(arena, proto)?;
+                    if let Some(range) = port {
+                        let port_bdd = encode_dst_ir_port_range(arena, range)?;
+                        app_bdd = arena.and(app_bdd, port_bdd)?;
+                    }
+                    disj = arena.or(disj, app_bdd)?;
                 }
-                disj = arena.or(disj, app_bdd)?;
             }
         }
         acc = arena.and(acc, disj)?;
@@ -533,4 +611,195 @@ fn encode_dst_ir_port_range(
         return Ok(BddId::FALSE);
     };
     HeaderSpace::encode_dst_port_range(arena, hs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    fn tcp_flow(dst_port: u16) -> Flow {
+        Flow {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)),
+            ip_protocol: 6,
+            src_port: 49152,
+            dst_port,
+            icmp_type: 0,
+            icmp_code: 0,
+            tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
+        }
+    }
+
+    fn udp_flow(dst_port: u16) -> Flow {
+        Flow {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)),
+            ip_protocol: 17,
+            src_port: 53000,
+            dst_port,
+            icmp_type: 0,
+            icmp_code: 0,
+            tcp_flags: TcpFlags::from_bits(0),
+        }
+    }
+
+    #[test]
+    fn application_group_recursive_expansion_flow_matching_and_bdd() {
+        let mut cfg = NeutralConfig::new();
+        cfg.security_zones.insert(
+            "TRUST".to_string(),
+            SecurityZone::new("TRUST").with_interface("ethernet1/1"),
+        );
+        cfg.security_zones.insert(
+            "UNTRUST".to_string(),
+            SecurityZone::new("UNTRUST").with_interface("ethernet1/2"),
+        );
+        cfg.application_groups.insert(
+            "WEB_LEAF".to_string(),
+            ApplicationGroup {
+                name: "WEB_LEAF".to_string(),
+                members: vec!["web-browsing".to_string(), "ssl".to_string()],
+            },
+        );
+        cfg.application_groups.insert(
+            "CORP_APPS".to_string(),
+            ApplicationGroup {
+                name: "CORP_APPS".to_string(),
+                members: vec![
+                    "WEB_LEAF".to_string(),
+                    "dns".to_string(),
+                    "tcp/8443".to_string(),
+                ],
+            },
+        );
+        cfg.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("allow-corp", AclAction::Permit)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_application("CORP_APPS"),
+        ));
+
+        assert_eq!(
+            expand_application_name("CORP_APPS", &cfg.application_groups),
+            vec!["web-browsing", "ssl", "dns", "tcp/8443"]
+        );
+
+        // ssl -> tcp/443 permitted
+        let d_https = evaluate_zone_transition(
+            "fw1",
+            &cfg,
+            Some("ethernet1/1"),
+            "ethernet1/2",
+            tcp_flow(443),
+            None,
+        )
+        .expect("https");
+        assert_eq!(d_https.action, AclAction::Permit);
+
+        // web-browsing -> tcp/80 permitted
+        let d_http = evaluate_zone_transition(
+            "fw1",
+            &cfg,
+            Some("ethernet1/1"),
+            "ethernet1/2",
+            tcp_flow(80),
+            None,
+        )
+        .expect("http");
+        assert_eq!(d_http.action, AclAction::Permit);
+
+        // dns -> udp/53 and tcp/53 both permitted
+        assert_eq!(
+            evaluate_zone_transition(
+                "fw1",
+                &cfg,
+                Some("ethernet1/1"),
+                "ethernet1/2",
+                udp_flow(53),
+                None,
+            )
+            .expect("dns udp")
+            .action,
+            AclAction::Permit
+        );
+        assert_eq!(
+            evaluate_zone_transition(
+                "fw1",
+                &cfg,
+                Some("ethernet1/1"),
+                "ethernet1/2",
+                tcp_flow(53),
+                None,
+            )
+            .expect("dns tcp")
+            .action,
+            AclAction::Permit
+        );
+
+        // tcp/8443 permitted
+        assert_eq!(
+            evaluate_zone_transition(
+                "fw1",
+                &cfg,
+                Some("ethernet1/1"),
+                "ethernet1/2",
+                tcp_flow(8443),
+                None,
+            )
+            .expect("custom tcp")
+            .action,
+            AclAction::Permit
+        );
+
+        // ssh -> tcp/22 denied
+        let d_ssh = evaluate_zone_transition(
+            "fw1",
+            &cfg,
+            Some("ethernet1/1"),
+            "ethernet1/2",
+            tcp_flow(22),
+            None,
+        )
+        .expect("ssh");
+        assert_eq!(d_ssh.action, AclAction::Deny);
+
+        // BDD compilation also expands ApplicationGroup
+        let mut arena = BddArena::new();
+        let compiled =
+            compile_zone_policy_to_bdds(&mut arena, &cfg, "TRUST", "UNTRUST").expect("bdd");
+        assert_ne!(compiled.permit_bdd, BddId::FALSE);
+    }
+
+    #[test]
+    fn application_group_cycle_guard_terminates_cleanly() {
+        let mut groups = BTreeMap::new();
+        groups.insert(
+            "GRP_A".to_string(),
+            ApplicationGroup {
+                name: "GRP_A".to_string(),
+                members: vec!["GRP_B".to_string()],
+            },
+        );
+        groups.insert(
+            "GRP_B".to_string(),
+            ApplicationGroup {
+                name: "GRP_B".to_string(),
+                members: vec!["GRP_A".to_string(), "ssl".to_string()],
+            },
+        );
+
+        let rule = ZonePolicyRule::new("cyclic", AclAction::Permit).with_application("GRP_A");
+        assert!(zone_rule_matches_flow_with_groups(
+            &rule,
+            tcp_flow(443),
+            &groups
+        ));
+        assert!(!zone_rule_matches_flow_with_groups(
+            &rule,
+            tcp_flow(22),
+            &groups
+        ));
+    }
 }

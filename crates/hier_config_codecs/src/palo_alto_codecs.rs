@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
-use hier_config_ir::firewall::{SecurityZone, ZonePolicyRule};
+use hier_config_ir::firewall::{ApplicationGroup, SecurityZone, ZonePolicyRule};
 use hier_config_ir::policy_fwd::{NatDirection, NatKind, NatRule, NetworkObjectGroup};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
 use hier_config_ir::schema::{
@@ -85,6 +85,15 @@ pub fn emit_palo_alto_set(model: &NeutralConfig) -> String {
                     "set network virtual-router default routing-table ip static-route {rname} nexthop ip-address {address}"
                 ));
             }
+        }
+    }
+    for group in model.application_groups.values() {
+        if !group.members.is_empty() {
+            lines.push(format!(
+                "set vsys vsys1 application-group {} members [ {} ]",
+                group.name,
+                group.members.join(" ")
+            ));
         }
     }
     for rule in &model.zone_policies {
@@ -219,6 +228,25 @@ fn parse_flat_set_lines(lines: &[String]) -> NeutralConfig {
             && pos + 1 < tokens.len()
         {
             model.hostname = Some(unquote(tokens[pos + 1]));
+            continue;
+        }
+
+        // Application groups: `... application-group <name> members [ <m1> <m2> ... ]`
+        if let Some(pos) = tokens.iter().position(|&t| t == "application-group")
+            && pos + 3 < tokens.len()
+            && tokens[pos + 2] == "members"
+        {
+            let gname = unquote(tokens[pos + 1]);
+            let members = parse_bracket_list(&tokens[pos + 3..]);
+            let grp = model
+                .application_groups
+                .entry(gname.clone())
+                .or_insert_with(|| ApplicationGroup::new(gname));
+            for member in members {
+                if !grp.members.contains(&member) {
+                    grp.members.push(member);
+                }
+            }
             continue;
         }
 

@@ -7,7 +7,9 @@
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::evpn::TunnelConfig;
-use hier_config_ir::policy_fwd::NetworkObjectGroup;
+use hier_config_ir::firewall::ApplicationGroup;
+use hier_config_ir::load_balancer::{LoadBalancerPool, PoolMember, VirtualServer};
+use hier_config_ir::policy_fwd::{NatDirection, NatKind, NatPool, NatRule, NetworkObjectGroup};
 use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
@@ -71,8 +73,14 @@ impl PlatformCodec for FortinetFortiosCodec {
                 "config firewall address" => {
                     canonicalize_firewall_address(tree, child_id, &mut out, new_parent)?;
                 }
-                "config firewall addrgrp" => {
+                "config firewall addrgrp" | "config firewall service group" => {
                     canonicalize_firewall_addrgrp(tree, child_id, &mut out, new_parent)?;
+                }
+                "config firewall vip" => {
+                    canonicalize_firewall_vip(tree, child_id, &mut out, new_parent)?;
+                }
+                "config firewall ippool" => {
+                    canonicalize_firewall_ippool(tree, child_id, &mut out, new_parent)?;
                 }
                 "config router bgp" => {
                     canonicalize_router_bgp(tree, child_id, &mut out, new_parent)?;
@@ -133,6 +141,18 @@ impl PlatformCodec for FortinetFortiosCodec {
                 "config firewall addrgrp" => {
                     lower_firewall_addrgrp(canonical_tree, child_id, &mut model, consumed);
                 }
+                "config firewall service group" => {
+                    lower_firewall_service_group(canonical_tree, child_id, &mut model, consumed);
+                }
+                "config application list" => {
+                    lower_application_list(canonical_tree, child_id, &mut model, consumed);
+                }
+                "config firewall vip" => {
+                    lower_firewall_vip(canonical_tree, child_id, &mut model, consumed);
+                }
+                "config firewall ippool" => {
+                    lower_firewall_ippool(canonical_tree, child_id, &mut model, consumed);
+                }
                 "config router bgp" => {
                     lower_router_bgp(canonical_tree, child_id, &mut model, consumed);
                 }
@@ -144,6 +164,7 @@ impl PlatformCodec for FortinetFortiosCodec {
         }
 
         crate::firewall_codecs::lower_fortios_firewall(canonical_tree, &mut model, consumed);
+        bind_fortios_policy_application_lists(canonical_tree, &mut model, consumed);
 
         model.structure_references.sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
@@ -167,6 +188,8 @@ impl PlatformCodec for FortinetFortiosCodec {
 
         emit_interfaces(&mut tree, &model.interfaces)?;
         emit_firewall_object_groups(&mut tree, &model.network_object_groups)?;
+        emit_firewall_service_groups(&mut tree, &model.application_groups)?;
+        emit_firewall_nat(&mut tree, model)?;
         emit_router_bgp(&mut tree, &model.bgp_processes)?;
         emit_router_ospf(&mut tree, &model.ospf_processes)?;
         emit_static_routes(&mut tree, &model.static_routes)?;
@@ -456,6 +479,80 @@ fn canonicalize_firewall_addrgrp(
                 };
                 dest.add_child(edit_node, &canonical, false, false)?;
             }
+        } else {
+            let new_id = dest.add_child(dst_parent, text, false, false)?;
+            if node.is_branch() {
+                copy_children_strip_delimiters(source, child_id, dest, new_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_firewall_vip(
+    source: &Tree,
+    src_parent: NodeId,
+    dest: &mut Tree,
+    dst_parent: NodeId,
+) -> Result<(), LowerError> {
+    for child_id in source.arena[src_parent].children.iter() {
+        let Some(node) = source.get(child_id) else {
+            continue;
+        };
+        let text = node.text.trim();
+        if text.is_empty() || text == "next" || text == "end" {
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("edit ") {
+            let name = strip_quotes(rest);
+            let edit_node =
+                dest.add_child(dst_parent, &format!("edit \"{name}\""), false, false)?;
+            for sub_id in source.arena[child_id].children.iter() {
+                let Some(sub) = source.get(sub_id) else {
+                    continue;
+                };
+                let sub_text = sub.text.trim();
+                if sub_text.is_empty() || sub_text == "next" || sub_text == "end" {
+                    continue;
+                }
+                let canonical = if let Some(val) = sub_text.strip_prefix("set mappedip ") {
+                    format!("set mappedip \"{}\"", strip_quotes(val))
+                } else if let Some(val) = sub_text.strip_prefix("set extintf ") {
+                    format!("set extintf \"{}\"", strip_quotes(val))
+                } else {
+                    sub_text.to_string()
+                };
+                dest.add_child(edit_node, &canonical, false, false)?;
+            }
+        } else {
+            let new_id = dest.add_child(dst_parent, text, false, false)?;
+            if node.is_branch() {
+                copy_children_strip_delimiters(source, child_id, dest, new_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_firewall_ippool(
+    source: &Tree,
+    src_parent: NodeId,
+    dest: &mut Tree,
+    dst_parent: NodeId,
+) -> Result<(), LowerError> {
+    for child_id in source.arena[src_parent].children.iter() {
+        let Some(node) = source.get(child_id) else {
+            continue;
+        };
+        let text = node.text.trim();
+        if text.is_empty() || text == "next" || text == "end" {
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("edit ") {
+            let name = strip_quotes(rest);
+            let edit_node =
+                dest.add_child(dst_parent, &format!("edit \"{name}\""), false, false)?;
+            copy_children_strip_delimiters(source, child_id, dest, edit_node)?;
         } else {
             let new_id = dest.add_child(dst_parent, text, false, false)?;
             if node.is_branch() {
@@ -1168,6 +1265,495 @@ fn lower_firewall_addrgrp(
             }
         }
     }
+}
+
+fn lower_firewall_service_group(
+    tree: &Tree,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for edit_id in tree.arena[node_id].children.iter() {
+        let Some(edit_node) = tree.get(edit_id) else {
+            continue;
+        };
+        let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
+            continue;
+        };
+        let name = strip_quotes(rest).to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let group = model
+            .application_groups
+            .entry(name.clone())
+            .or_insert_with(|| ApplicationGroup::new(&name));
+        let children: Vec<NodeId> = tree.arena[edit_id].children.iter().collect();
+        if children.is_empty() {
+            consumed.mark(edit_id);
+            continue;
+        }
+        for child_id in children {
+            let Some(child) = tree.get(child_id) else {
+                continue;
+            };
+            if !child.is_leaf() {
+                continue;
+            }
+            if let Some(m_rest) = child.text.trim().strip_prefix("set member ") {
+                let members = split_quoted_tokens(m_rest);
+                for member in members {
+                    if !group.members.contains(&member) {
+                        group.members.push(member);
+                    }
+                }
+                consumed.mark(child_id);
+            }
+        }
+    }
+}
+
+fn lower_application_list(
+    tree: &Tree,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for edit_id in tree.arena[node_id].children.iter() {
+        let Some(edit_node) = tree.get(edit_id) else {
+            continue;
+        };
+        let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
+            continue;
+        };
+        let name = strip_quotes(rest).to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let mut members: Vec<String> = Vec::new();
+        let mut matched_ids: Vec<NodeId> = Vec::new();
+        collect_fortios_app_list_members(tree, edit_id, &mut members, &mut matched_ids);
+        if !members.is_empty() {
+            let group = model
+                .application_groups
+                .entry(name.clone())
+                .or_insert_with(|| ApplicationGroup::new(&name));
+            for member in members {
+                if !group.members.contains(&member) {
+                    group.members.push(member);
+                }
+            }
+            for id in matched_ids {
+                consumed.mark(id);
+            }
+        }
+    }
+}
+
+fn collect_fortios_app_list_members(
+    tree: &Tree,
+    parent_id: NodeId,
+    members: &mut Vec<String>,
+    matched_ids: &mut Vec<NodeId>,
+) {
+    for child_id in tree.arena[parent_id].children.iter() {
+        let Some(child) = tree.get(child_id) else {
+            continue;
+        };
+        let text = child.text.trim();
+        if child.is_leaf() {
+            if let Some(rest) = text
+                .strip_prefix("set application ")
+                .or_else(|| text.strip_prefix("set member "))
+            {
+                members.extend(split_quoted_tokens(rest));
+                matched_ids.push(child_id);
+            }
+        } else {
+            collect_fortios_app_list_members(tree, child_id, members, matched_ids);
+        }
+    }
+}
+
+fn bind_fortios_policy_application_lists(
+    tree: &Tree,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for root_child in tree.arena[tree.root].children.iter() {
+        let Some(node) = tree.get(root_child) else {
+            continue;
+        };
+        if node.text.trim() != "config firewall policy" {
+            continue;
+        }
+        for edit_id in tree.arena[root_child].children.iter() {
+            let Some(edit_node) = tree.get(edit_id) else {
+                continue;
+            };
+            let Some(id_rest) = edit_node.text.trim().strip_prefix("edit ") else {
+                continue;
+            };
+            let mut policy_name = format!("policy-{}", strip_quotes(id_rest));
+            let mut app_lists: Vec<(String, NodeId)> = Vec::new();
+            for leaf_id in tree.arena[edit_id].children.iter() {
+                let Some(leaf) = tree.get(leaf_id) else {
+                    continue;
+                };
+                if !leaf.is_leaf() {
+                    continue;
+                }
+                let text = leaf.text.trim();
+                if let Some(rest) = text.strip_prefix("set name ") {
+                    let n = strip_quotes(rest);
+                    if !n.is_empty() {
+                        policy_name = n.to_string();
+                    }
+                } else if let Some(rest) = text.strip_prefix("set application-list ") {
+                    let list_name = strip_quotes(rest);
+                    if !list_name.is_empty() {
+                        app_lists.push((list_name.to_string(), leaf_id));
+                    }
+                }
+            }
+            if !app_lists.is_empty()
+                && let Some(rule_arc) = model
+                    .zone_policies
+                    .iter_mut()
+                    .find(|r| r.name == policy_name)
+            {
+                let rule = std::sync::Arc::make_mut(rule_arc);
+                for (list_name, leaf_id) in app_lists {
+                    rule.applications.insert(list_name);
+                    consumed.mark(leaf_id);
+                }
+            }
+        }
+    }
+}
+
+fn parse_fortios_first_ipv4(raw: &str) -> Option<Ipv4Addr> {
+    let cleaned = strip_quotes(raw);
+    let first = cleaned.split('-').next()?.trim();
+    first.parse::<Ipv4Addr>().ok()
+}
+
+fn parse_fortios_first_port(raw: &str) -> Option<u16> {
+    let cleaned = strip_quotes(raw);
+    let first = cleaned.split('-').next()?.trim();
+    first.parse::<u16>().ok()
+}
+
+#[derive(Default)]
+struct FortiVipEntry {
+    extip: Option<Ipv4Addr>,
+    mappedip: Option<Ipv4Addr>,
+    extintf: Option<String>,
+    portforward: bool,
+    protocol: Option<u8>,
+    extport: Option<u16>,
+    mappedport: Option<u16>,
+}
+
+fn parse_fortios_vip_leaf(text: &str, entry: &mut FortiVipEntry) -> bool {
+    if let Some(val) = text.strip_prefix("set extip ")
+        && let Some(ip) = parse_fortios_first_ipv4(val)
+    {
+        entry.extip = Some(ip);
+        return true;
+    }
+    if let Some(val) = text.strip_prefix("set mappedip ")
+        && let Some(ip) = parse_fortios_first_ipv4(val)
+    {
+        entry.mappedip = Some(ip);
+        return true;
+    }
+    if let Some(val) = text.strip_prefix("set extintf ") {
+        let iface = strip_quotes(val);
+        if !iface.is_empty() && !iface.eq_ignore_ascii_case("any") {
+            entry.extintf = Some(iface.to_string());
+        }
+        return true;
+    }
+    if text == "set portforward enable" {
+        entry.portforward = true;
+        return true;
+    }
+    if text == "set portforward disable" {
+        entry.portforward = false;
+        return true;
+    }
+    if let Some(val) = text.strip_prefix("set protocol ") {
+        match strip_quotes(val).to_ascii_lowercase().as_str() {
+            "tcp" => {
+                entry.protocol = Some(6);
+                return true;
+            }
+            "udp" => {
+                entry.protocol = Some(17);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    if let Some(val) = text.strip_prefix("set extport ")
+        && let Some(p) = parse_fortios_first_port(val)
+    {
+        entry.extport = Some(p);
+        return true;
+    }
+    if let Some(val) = text.strip_prefix("set mappedport ")
+        && let Some(p) = parse_fortios_first_port(val)
+    {
+        entry.mappedport = Some(p);
+        return true;
+    }
+    false
+}
+
+fn lower_firewall_vip(
+    tree: &Tree,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for edit_id in tree.arena[node_id].children.iter() {
+        let Some(edit_node) = tree.get(edit_id) else {
+            continue;
+        };
+        let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
+            continue;
+        };
+        let name = strip_quotes(rest).to_string();
+        if name.is_empty() {
+            continue;
+        }
+
+        let mut entry = FortiVipEntry::default();
+        let mut matched_ids: Vec<NodeId> = Vec::new();
+        for child_id in tree.arena[edit_id].children.iter() {
+            let Some(child) = tree.get(child_id) else {
+                continue;
+            };
+            if child.is_leaf() && parse_fortios_vip_leaf(child.text.trim(), &mut entry) {
+                matched_ids.push(child_id);
+            }
+        }
+
+        if let (Some(ext), Some(mapped)) = (entry.extip, entry.mappedip)
+            && let (Ok(ext_pfx), Ok(mapped_pfx)) =
+                (Ipv4Prefix::new(ext, 32), Ipv4Prefix::new(mapped, 32))
+        {
+            model.nat_rules.push(NatRule {
+                name: name.clone(),
+                direction: NatDirection::Destination,
+                kind: NatKind::Static,
+                match_acl: None,
+                match_prefix: Some(ext_pfx),
+                translated_prefix: Some(mapped_pfx),
+                pool_name: None,
+                interface: entry.extintf,
+                vrf: None,
+                overload: entry.portforward,
+            });
+
+            if entry.portforward {
+                let pool_name = format!("{name}_pool");
+                let mut pool = LoadBalancerPool::new(&pool_name);
+                pool.members.push(PoolMember::new(
+                    IpAddr::V4(mapped),
+                    entry.mappedport.or(entry.extport).unwrap_or(0),
+                ));
+                model.lb_pools.insert(pool_name.clone(), pool);
+
+                let mut vs = VirtualServer::new(&name, IpAddr::V4(ext), pool_name);
+                vs.vip_port = entry.extport;
+                vs.protocol = entry.protocol;
+                model.virtual_servers.insert(name.clone(), vs);
+                model
+                    .defined_structures
+                    .insert(StructureId::new(StructureKind::VirtualServer, &name));
+            }
+
+            for id in matched_ids {
+                consumed.mark(id);
+            }
+        }
+    }
+}
+
+fn lower_firewall_ippool(
+    tree: &Tree,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for edit_id in tree.arena[node_id].children.iter() {
+        let Some(edit_node) = tree.get(edit_id) else {
+            continue;
+        };
+        let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
+            continue;
+        };
+        let name = strip_quotes(rest).to_string();
+        if name.is_empty() {
+            continue;
+        }
+
+        let mut start_ip: Option<Ipv4Addr> = None;
+        let mut end_ip: Option<Ipv4Addr> = None;
+        let mut overload = true;
+        let mut matched_ids: Vec<NodeId> = Vec::new();
+
+        for child_id in tree.arena[edit_id].children.iter() {
+            let Some(child) = tree.get(child_id) else {
+                continue;
+            };
+            if !child.is_leaf() {
+                continue;
+            }
+            let text = child.text.trim();
+            if let Some(val) = text.strip_prefix("set startip ")
+                && let Ok(ip) = strip_quotes(val).parse::<Ipv4Addr>()
+            {
+                start_ip = Some(ip);
+                matched_ids.push(child_id);
+            } else if let Some(val) = text.strip_prefix("set endip ")
+                && let Ok(ip) = strip_quotes(val).parse::<Ipv4Addr>()
+            {
+                end_ip = Some(ip);
+                matched_ids.push(child_id);
+            } else if let Some(val) = text.strip_prefix("set type ") {
+                overload = !strip_quotes(val).eq_ignore_ascii_case("one-to-one");
+                matched_ids.push(child_id);
+            }
+        }
+
+        if let Some(start) = start_ip {
+            let end = end_ip.unwrap_or(start);
+            let prefixes = ipv4_range_to_prefixes(start, end);
+            let translated_pfx = prefixes
+                .first()
+                .copied()
+                .or_else(|| Ipv4Prefix::new(start, 32).ok());
+            let prefix_len = translated_pfx.map_or(32, Ipv4Prefix::prefix_len);
+
+            model.nat_pools.insert(
+                name.clone(),
+                NatPool {
+                    name: name.clone(),
+                    start_ip: start,
+                    end_ip: end,
+                    prefix_len,
+                },
+            );
+            model
+                .defined_structures
+                .insert(StructureId::new(StructureKind::NatPool, &name));
+            model.nat_rules.push(NatRule {
+                name: name.clone(),
+                direction: NatDirection::Source,
+                kind: NatKind::DynamicPool,
+                match_acl: None,
+                match_prefix: None,
+                translated_prefix: translated_pfx,
+                pool_name: Some(name),
+                interface: None,
+                vrf: None,
+                overload,
+            });
+            for id in matched_ids {
+                consumed.mark(id);
+            }
+        }
+    }
+}
+
+fn emit_firewall_service_groups(
+    tree: &mut Tree,
+    groups: &BTreeMap<String, ApplicationGroup>,
+) -> Result<(), RenderError> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let section = tree.add_child(tree.root, "config firewall service group", false, false)?;
+    for group in groups.values() {
+        let edit = tree.add_child(section, &format!("edit \"{}\"", group.name), false, false)?;
+        if !group.members.is_empty() {
+            let refs: Vec<&str> = group.members.iter().map(String::as_str).collect();
+            tree.add_child(
+                edit,
+                &format!("set member {}", format_quoted_list(refs)),
+                false,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_firewall_nat(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let vips: Vec<&NatRule> = model
+        .nat_rules
+        .iter()
+        .filter(|r| r.direction == NatDirection::Destination)
+        .collect();
+    if !vips.is_empty() {
+        let section = tree.add_child(tree.root, "config firewall vip", false, false)?;
+        for vip in vips {
+            let edit = tree.add_child(section, &format!("edit \"{}\"", vip.name), false, false)?;
+            if let Some(ext) = vip.match_prefix {
+                tree.add_child(edit, &format!("set extip {}", ext.addr()), false, false)?;
+            }
+            if let Some(mapped) = vip.translated_prefix {
+                tree.add_child(
+                    edit,
+                    &format!("set mappedip \"{}\"", mapped.addr()),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(iface) = &vip.interface {
+                tree.add_child(edit, &format!("set extintf \"{iface}\""), false, false)?;
+            }
+            if let Some(vs) = model.virtual_servers.get(&vip.name) {
+                tree.add_child(edit, "set portforward enable", false, false)?;
+                if let Some(proto) = vs.protocol {
+                    let pname = if proto == 17 { "udp" } else { "tcp" };
+                    tree.add_child(edit, &format!("set protocol {pname}"), false, false)?;
+                }
+                if let Some(ep) = vs.vip_port {
+                    tree.add_child(edit, &format!("set extport {ep}"), false, false)?;
+                }
+                if let Some(pool) = model.lb_pools.get(&vs.pool_name)
+                    && let Some(member) = pool.members.first()
+                    && member.port != 0
+                {
+                    tree.add_child(
+                        edit,
+                        &format!("set mappedport {}", member.port),
+                        false,
+                        false,
+                    )?;
+                }
+            }
+        }
+    }
+
+    if !model.nat_pools.is_empty() {
+        let section = tree.add_child(tree.root, "config firewall ippool", false, false)?;
+        for pool in model.nat_pools.values() {
+            let edit = tree.add_child(section, &format!("edit \"{}\"", pool.name), false, false)?;
+            tree.add_child(
+                edit,
+                &format!("set startip {}", pool.start_ip),
+                false,
+                false,
+            )?;
+            tree.add_child(edit, &format!("set endip {}", pool.end_ip), false, false)?;
+        }
+    }
+    Ok(())
 }
 
 fn lower_router_bgp(

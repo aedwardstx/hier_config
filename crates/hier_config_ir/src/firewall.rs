@@ -223,6 +223,27 @@ impl ZonePolicyRule {
     }
 }
 
+/// Named group of firewall application/service identifiers (e.g. PAN-OS
+/// `application-group`, `FortiOS` `firewall service group` / `application-list`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplicationGroup {
+    /// Canonical application group name.
+    pub name: String,
+    /// Member application names or nested [`ApplicationGroup`] names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+}
+
+impl ApplicationGroup {
+    /// Creates an empty [`ApplicationGroup`] with the given name.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            members: Vec::new(),
+        }
+    }
+}
+
 /// Device-level stateful firewall session tracking configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FirewallSessionConfig {
@@ -265,8 +286,10 @@ pub fn resolve_firewall_application(app: &str) -> Option<(IpProtocol, Option<Por
             Some((IpProtocol::Icmp, None))
         }
         "icmpv6" | "all_icmp6" | "junos-icmp6-all" => Some((IpProtocol::Icmpv6, None)),
-        "http" | "www" | "junos-http" => Some((IpProtocol::Tcp, Some(PortRange::single(80)))),
-        "https" | "junos-https" => Some((IpProtocol::Tcp, Some(PortRange::single(443)))),
+        "http" | "www" | "junos-http" | "web-browsing" => {
+            Some((IpProtocol::Tcp, Some(PortRange::single(80))))
+        }
+        "https" | "junos-https" | "ssl" => Some((IpProtocol::Tcp, Some(PortRange::single(443)))),
         "ssh" | "junos-ssh" => Some((IpProtocol::Tcp, Some(PortRange::single(22)))),
         "telnet" | "junos-telnet" => Some((IpProtocol::Tcp, Some(PortRange::single(23)))),
         "smtp" | "junos-smtp" => Some((IpProtocol::Tcp, Some(PortRange::single(25)))),
@@ -278,7 +301,25 @@ pub fn resolve_firewall_application(app: &str) -> Option<(IpProtocol, Option<Por
         "syslog" | "junos-syslog" => Some((IpProtocol::Udp, Some(PortRange::single(514)))),
         "ftp" | "junos-ftp" => Some((IpProtocol::Tcp, Some(PortRange::single(21)))),
         "rdp" | "junos-rdp" => Some((IpProtocol::Tcp, Some(PortRange::single(3389)))),
-        _ => None,
+        other => parse_l4_app_signature(other),
+    }
+}
+
+fn parse_l4_app_signature(norm: &str) -> Option<(IpProtocol, Option<PortRange>)> {
+    let (proto, port_str) = if let Some(rest) = norm.strip_prefix("tcp/") {
+        (IpProtocol::Tcp, rest)
+    } else {
+        let rest = norm.strip_prefix("udp/")?;
+        (IpProtocol::Udp, rest)
+    };
+    if let Some((start_s, end_s)) = port_str.split_once('-') {
+        let start = start_s.parse::<u16>().ok()?;
+        let end = end_s.parse::<u16>().ok()?;
+        let range = PortRange::new(start, end).ok()?;
+        Some((proto, Some(range)))
+    } else {
+        let port = port_str.parse::<u16>().ok()?;
+        Some((proto, Some(PortRange::single(port))))
     }
 }
 

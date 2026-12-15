@@ -5,7 +5,7 @@ use crate::eigrp_rip::{EigrpInterfaceConfig, EigrpProcess, RipProcess};
 use crate::evpn::{
     EvpnType2Route, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
-use crate::firewall::{FirewallSessionConfig, SecurityZone, ZonePolicyRule};
+use crate::firewall::{ApplicationGroup, FirewallSessionConfig, SecurityZone, ZonePolicyRule};
 use crate::ipv6_routing::{Ospfv3InterfaceConfig, Ospfv3Process};
 use crate::isis::{IsisInterfaceConfig, IsisProcess};
 use crate::linux_tc::{LinuxMangleRule, LinuxPolicyRule, LinuxTrafficControl};
@@ -733,6 +733,9 @@ pub struct NeutralConfig {
     /// Named security zones keyed by canonical zone name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub security_zones: BTreeMap<String, SecurityZone>,
+    /// Named firewall application/service groups keyed by group name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub application_groups: BTreeMap<String, ApplicationGroup>,
     /// Ordered zone-to-zone firewall policy rules (per-rule content-addressable via [`Arc`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zone_policies: Vec<Arc<ZonePolicyRule>>,
@@ -929,6 +932,9 @@ impl NeutralConfig {
         }
         for pool in self.lb_pools.values_mut() {
             pool.members.shrink_to_fit();
+        }
+        for group in self.application_groups.values_mut() {
+            group.members.shrink_to_fit();
         }
         self.zone_policies.shrink_to_fit();
         for rule_arc in &mut self.zone_policies {
