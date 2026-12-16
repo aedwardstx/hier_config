@@ -487,8 +487,214 @@ pub fn compile_ipv6_acl_to_bdds(
     })
 }
 
+/// Exact per-line bounding box for fast IPv4 ACL overlap filtering.
+#[derive(Debug, Clone, Copy)]
+struct Ipv4LineBbox {
+    proto: Option<u8>,
+    src_lo: u32,
+    src_hi: u32,
+    dst_lo: u32,
+    dst_hi: u32,
+    src_port_lo: u16,
+    src_port_hi: u16,
+    dst_port_lo: u16,
+    dst_port_hi: u16,
+    exact_dst_port: Option<u16>,
+    invalid_field: bool,
+}
+
+impl Ipv4LineBbox {
+    fn from_line(line: &AclLine) -> Self {
+        let mut invalid_field = false;
+        let (src_lo, src_hi) = match line.src_prefix {
+            Some(pfx) if pfx.prefix_len() <= 32 => {
+                let net = pfx.network().to_bits();
+                let host_mask = !pfx.mask_bits();
+                (net, net | host_mask)
+            }
+            Some(_) => {
+                invalid_field = true;
+                (0, 0)
+            }
+            None => (0, u32::MAX),
+        };
+        let (dst_lo, dst_hi) = match line.dst_prefix {
+            Some(pfx) if pfx.prefix_len() <= 32 => {
+                let net = pfx.network().to_bits();
+                let host_mask = !pfx.mask_bits();
+                (net, net | host_mask)
+            }
+            Some(_) => {
+                invalid_field = true;
+                (0, 0)
+            }
+            None => (0, u32::MAX),
+        };
+        let (src_port_lo, src_port_hi) = port_list_bounds(&line.src_ports);
+        let (dst_port_lo, dst_port_hi) = port_list_bounds(&line.dst_ports);
+        let exact_dst_port =
+            if line.dst_ports.len() == 1 && line.dst_ports[0].start() == line.dst_ports[0].end() {
+                Some(line.dst_ports[0].start())
+            } else {
+                None
+            };
+        Self {
+            proto: line.protocol.to_number(),
+            src_lo,
+            src_hi,
+            dst_lo,
+            dst_hi,
+            src_port_lo,
+            src_port_hi,
+            dst_port_lo,
+            dst_port_hi,
+            exact_dst_port,
+            invalid_field,
+        }
+    }
+
+    #[inline]
+    const fn overlaps(self, other: Self) -> bool {
+        if let (Some(a), Some(b)) = (self.proto, other.proto)
+            && a != b
+        {
+            return false;
+        }
+        self.src_lo <= other.src_hi
+            && other.src_lo <= self.src_hi
+            && self.dst_lo <= other.dst_hi
+            && other.dst_lo <= self.dst_hi
+            && self.dst_port_lo <= other.dst_port_hi
+            && other.dst_port_lo <= self.dst_port_hi
+            && self.src_port_lo <= other.src_port_hi
+            && other.src_port_lo <= self.src_port_hi
+    }
+}
+
+fn port_list_bounds(ranges: &[IrPortRange]) -> (u16, u16) {
+    if ranges.is_empty() {
+        return (0, u16::MAX);
+    }
+    let mut lo = u16::MAX;
+    let mut hi = 0u16;
+    for r in ranges {
+        lo = lo.min(r.start());
+        hi = hi.max(r.end());
+    }
+    (lo, hi)
+}
+
+#[inline]
+const fn mark_proto_seen(bits: &mut [u64; 4], proto: u8) {
+    bits[(proto >> 6) as usize] |= 1u64 << (proto & 63);
+}
+
+#[inline]
+const fn all_protos_seen(bits: &[u64; 4]) -> bool {
+    bits[0] == u64::MAX && bits[1] == u64::MAX && bits[2] == u64::MAX && bits[3] == u64::MAX
+}
+
+fn get_or_encode_ipv4_line(
+    arena: &mut BddArena,
+    lines: &[AclLine],
+    cache: &mut [Option<BddId>],
+    idx: usize,
+) -> Result<BddId, BddLimitError> {
+    if let Some(bdd) = cache[idx] {
+        return Ok(bdd);
+    }
+    let bdd = encode_ipv4_line(arena, &lines[idx])?;
+    cache[idx] = Some(bdd);
+    Ok(bdd)
+}
+
+struct Ipv4ReachabilityIndex {
+    bboxes: Vec<Ipv4LineBbox>,
+    exact_buckets: FxHashMap<(u8, u16), Vec<usize>>,
+    proto_exact_ports: FxHashMap<u8, Vec<usize>>,
+    proto_wildcard_port: FxHashMap<u8, Vec<usize>>,
+    any_proto_lines: Vec<usize>,
+    proto_seen: [u64; 4],
+}
+
+impl Ipv4ReachabilityIndex {
+    fn new(lines: &[AclLine]) -> Self {
+        let bboxes = lines.iter().map(Ipv4LineBbox::from_line).collect();
+        Self {
+            bboxes,
+            exact_buckets: FxHashMap::default(),
+            proto_exact_ports: FxHashMap::default(),
+            proto_wildcard_port: FxHashMap::default(),
+            any_proto_lines: Vec::new(),
+            proto_seen: [0u64; 4],
+        }
+    }
+
+    fn extend_overlapping(&self, list: &[usize], bbox: Ipv4LineBbox, out: &mut Vec<usize>) {
+        for &j in list {
+            if self.bboxes[j].overlaps(bbox) {
+                out.push(j);
+            }
+        }
+    }
+
+    fn collect_candidates(&self, idx: usize, out: &mut Vec<usize>) -> bool {
+        out.clear();
+        let bbox = self.bboxes[idx];
+        if let Some(proto) = bbox.proto {
+            self.extend_overlapping(&self.any_proto_lines, bbox, out);
+            if let Some(list) = self.proto_wildcard_port.get(&proto) {
+                self.extend_overlapping(list, bbox, out);
+            }
+            if let Some(port) = bbox.exact_dst_port {
+                if let Some(list) = self.exact_buckets.get(&(proto, port)) {
+                    self.extend_overlapping(list, bbox, out);
+                }
+            } else if let Some(list) = self.proto_exact_ports.get(&proto) {
+                self.extend_overlapping(list, bbox, out);
+            }
+        } else {
+            // Wildcard protocol line: if no earlier wildcard-proto line exists
+            // and fewer than all 256 IP protocols have appeared, at least one
+            // protocol is guaranteed uncovered -> provably reachable in O(1).
+            if self.any_proto_lines.is_empty() && !all_protos_seen(&self.proto_seen) {
+                return false;
+            }
+            for (j, earlier) in self.bboxes.iter().enumerate().take(idx) {
+                if earlier.overlaps(bbox) {
+                    out.push(j);
+                }
+            }
+        }
+        true
+    }
+
+    fn insert(&mut self, idx: usize) {
+        let bbox = self.bboxes[idx];
+        if let Some(proto) = bbox.proto {
+            mark_proto_seen(&mut self.proto_seen, proto);
+            if let Some(port) = bbox.exact_dst_port {
+                self.exact_buckets
+                    .entry((proto, port))
+                    .or_default()
+                    .push(idx);
+                self.proto_exact_ports.entry(proto).or_default().push(idx);
+            } else {
+                self.proto_wildcard_port.entry(proto).or_default().push(idx);
+            }
+        } else {
+            self.any_proto_lines.push(idx);
+        }
+    }
+}
+
 /// Identifies shadowed or unreachable lines in an IPv4 [`IpAccessList`]
 /// (`filterLineReachability`).
+///
+/// Uses exact protocol/port/prefix bounding-box indexing so non-overlapping
+/// lines are proven reachable in `O(1)` without BDD allocation, while
+/// overlapping candidates are verified with exact restricted ROBDD differences
+/// yielding bit-for-bit identical `blocking_lines`.
 ///
 /// # Errors
 /// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
@@ -496,9 +702,92 @@ pub fn filter_line_reachability(
     arena: &mut BddArena,
     acl: &IpAccessList,
 ) -> Result<Vec<ShadowedLine>, BddLimitError> {
-    let compiled = compile_acl_to_bdds(arena, acl)?;
-    let names: Vec<Option<String>> = acl.lines.iter().map(|l| l.name.clone()).collect();
-    collect_shadowed_lines(arena, &compiled, &names)
+    if acl.lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut index = Ipv4ReachabilityIndex::new(&acl.lines);
+    let mut encoded_cache: Vec<Option<BddId>> = vec![None; acl.lines.len()];
+    let mut candidates: Vec<usize> = Vec::new();
+    let mut shadowed = Vec::new();
+
+    for (idx, line) in acl.lines.iter().enumerate() {
+        let bbox = index.bboxes[idx];
+        if bbox.invalid_field {
+            let raw = get_or_encode_ipv4_line(arena, &acl.lines, &mut encoded_cache, idx)?;
+            if !arena.is_sat(raw) {
+                shadowed.push(ShadowedLine {
+                    line_index: idx,
+                    line_name: line.name.clone(),
+                    blocking_lines: Vec::new(),
+                    independently_unmatchable: true,
+                });
+                continue;
+            }
+        }
+
+        let might_be_shadowed = index.collect_candidates(idx, &mut candidates);
+        if might_be_shadowed && !candidates.is_empty() {
+            candidates.sort_unstable();
+            let raw_i = get_or_encode_ipv4_line(arena, &acl.lines, &mut encoded_cache, idx)?;
+            if !arena.is_sat(raw_i) {
+                shadowed.push(ShadowedLine {
+                    line_index: idx,
+                    line_name: line.name.clone(),
+                    blocking_lines: Vec::new(),
+                    independently_unmatchable: true,
+                });
+                continue;
+            }
+            let mut remaining = raw_i;
+            let mut local_blockers: Vec<usize> = Vec::new();
+            for &earlier_idx in &candidates {
+                let raw_j =
+                    get_or_encode_ipv4_line(arena, &acl.lines, &mut encoded_cache, earlier_idx)?;
+                let hit = arena.and(raw_j, remaining)?;
+                if arena.is_sat(hit) {
+                    local_blockers.push(earlier_idx);
+                    remaining = arena.diff(remaining, hit)?;
+                    if !arena.is_sat(remaining) {
+                        break;
+                    }
+                }
+            }
+            if !arena.is_sat(remaining) {
+                shadowed.push(ShadowedLine {
+                    line_index: idx,
+                    line_name: line.name.clone(),
+                    blocking_lines: local_blockers,
+                    independently_unmatchable: false,
+                });
+                // Shadowed line matches zero new packets, so it cannot block
+                // any later line; skip inserting it into the index.
+                continue;
+            }
+        }
+
+        index.insert(idx);
+    }
+
+    Ok(shadowed)
+}
+
+/// Encodes a single IPv4 [`AclLine`] into a header-space [`BddId`].
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn encode_ipv4_acl_line(arena: &mut BddArena, line: &AclLine) -> Result<BddId, BddLimitError> {
+    encode_ipv4_line(arena, line)
+}
+
+/// Encodes a single IPv6 [`Ipv6AclLine`] into a header-space [`BddId`].
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn encode_ipv6_acl_line(
+    arena: &mut BddArena,
+    line: &Ipv6AclLine,
+) -> Result<BddId, BddLimitError> {
+    encode_ipv6_line(arena, line)
 }
 
 /// Identifies shadowed or unreachable lines in an IPv4 [`IpAccessList`] after

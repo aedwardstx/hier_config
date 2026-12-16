@@ -52,9 +52,9 @@ pub mod vrf_leak;
 
 pub use acl::{
     CompiledAcl, FilterResult, ShadowedLine, compile_acl_to_bdds, compile_acl_to_bdds_with_config,
-    compile_ipv6_acl_to_bdds, filter_line_reachability, filter_line_reachability_with_config,
-    ipv6_filter_line_reachability, test_filter, test_filter_with_config, test_ipv6_filter,
-    test_soa_filter,
+    compile_ipv6_acl_to_bdds, encode_ipv4_acl_line, encode_ipv6_acl_line, filter_line_reachability,
+    filter_line_reachability_with_config, ipv6_filter_line_reachability, test_filter,
+    test_filter_with_config, test_ipv6_filter, test_soa_filter,
 };
 pub use atomic_predicates::{
     AtomBitSet, BranchPredicateOverlay, DecInterval, DecIntervalV4, DecIntervalV6, DecTable,

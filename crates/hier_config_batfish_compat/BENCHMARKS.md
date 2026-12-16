@@ -85,14 +85,14 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 
 | Metric (6 iters: 1 cold + 5 warm p50) | `hier_config` v4 (Rust) | `hier_config` v4 (`PyO3`) | Batfish `v2026.08.27` (JVM) | Warm Ratio (Rust vs. Batfish) |
 | :--- | ---: | ---: | ---: | :--- |
-| **Cold Total** | **`225.11 ms`** | **`285.05 ms`** | `9.681 s` | **`43.0x` faster** |
-| **Warm p50 Total** | **`240.42 ms`** | **`248.37 ms`** | `6.606 s` | **`27.5x` faster** |
-| `load` / `init_snapshot` *(warm)* | **`5.21 ms`** | **`35.45 ms`** | `4.172 s` | **`801.5x` faster** |
-| `dataplane_converge` *(warm)* | **`1.77 ms`** | **`1.59 ms`** | `111.29 ms` | **`62.8x` faster** |
-| `routes` *(warm)* | **`116.0 us`** | **`112.0 us`** | `124.49 ms` | **`1,073x` faster** |
-| `filterLineReachability` *(32k ACL lines, warm)* | **`66.29 ms`** | **`63.13 ms`** | `272.91 ms` | **`4.1x` faster** |
-| `testFilters` *(32k ACL lines, warm)* | **`700.0 us`** | **`766.0 us`** | `118.88 ms` | **`169.8x` faster** |
-| `searchFilters` *(symbolic BDD, warm)* | **`158.46 ms`** | **`137.53 ms`** | `497.69 ms` | **`3.1x` faster** |
+| **Cold Total** | **`25.89 ms`** | **`285.05 ms`** | `9.681 s` | **`373.9x` faster** |
+| **Warm p50 Total** | **`18.88 ms`** | **`248.37 ms`** | `6.606 s` | **`349.9x` faster** |
+| `load` / `init_snapshot` *(warm)* | **`5.42 ms`** | **`35.45 ms`** | `4.172 s` | **`769.9x` faster** |
+| `dataplane_converge` *(warm)* | **`1.73 ms`** | **`1.59 ms`** | `111.29 ms` | **`64.3x` faster** |
+| `routes` *(warm)* | **`108.0 us`** | **`112.0 us`** | `124.49 ms` | **`1,153x` faster** |
+| `filterLineReachability` *(32k ACL lines, warm)* | **`1.18 ms`** | **`63.13 ms`** | `272.91 ms` | **`231.9x` faster** |
+| `testFilters` *(32k ACL lines, warm)* | **`741.0 us`** | **`766.0 us`** | `118.88 ms` | **`160.4x` faster** |
+| `searchFilters` *(symbolic BDD, warm)* | **`1.06 ms`** | **`137.53 ms`** | `497.69 ms` | **`468.2x` faster** |
 | `reachability` *(warm)* | **`8.92 ms`** | **`9.51 ms`** | `271.59 ms` | **`30.4x` faster** |
 | `searchRoutePolicies` *(Minesweeper, warm)* | **`30.0 us`** | **`31.0 us`** | `117.39 ms` | **`3,913x` faster** |
 | `compareRoutePolicies` *(Minesweeper, warm)* | **`123.0 us`** | **`147.0 us`** | `115.06 ms` | **`935.5x` faster** |
