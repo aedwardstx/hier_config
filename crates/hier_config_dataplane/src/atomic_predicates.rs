@@ -667,7 +667,21 @@ impl<'a> FactoredReachabilityEngine<'a> {
         let mut device_acl_pred_idx: FxHashMap<(String, String), usize> = FxHashMap::default();
 
         for (node_name, dev) in self.dataplane.snapshot().devices() {
+            let applied: FxHashSet<&str> = dev
+                .model
+                .interfaces
+                .values()
+                .flat_map(|i| {
+                    i.ingress_ipv4_acl
+                        .as_deref()
+                        .into_iter()
+                        .chain(i.egress_ipv4_acl.as_deref())
+                })
+                .collect();
             for (acl_name, acl) in &dev.model.ipv4_acls {
+                if !applied.contains(acl_name.as_str()) {
+                    continue;
+                }
                 let expanded = expand_object_groups_cow(&dev.model, acl);
                 let bucket = unique_acls.entry(expanded.lines.len()).or_default();
                 let pred_idx = if let Some((_, existing_idx)) =
@@ -675,9 +689,9 @@ impl<'a> FactoredReachabilityEngine<'a> {
                 {
                     *existing_idx
                 } else {
-                    let compiled = fdd_arena.compile_ipv4_acl(&expanded);
+                    let permit = fdd_arena.compile_ipv4_acl_restricted(&expanded, header_fdd);
                     let idx = acl_pred_ids.len();
-                    acl_pred_ids.push(compiled.permit);
+                    acl_pred_ids.push(permit);
                     bucket.push((expanded.lines.clone(), idx));
                     idx
                 };
@@ -724,17 +738,32 @@ impl<'a> FactoredReachabilityEngine<'a> {
         let mut device_acl_pred_idx: FxHashMap<(String, String), usize> = FxHashMap::default();
 
         for (node_name, dev) in self.dataplane.snapshot().devices() {
+            let applied: FxHashSet<&str> = dev
+                .model
+                .interfaces
+                .values()
+                .flat_map(|i| {
+                    i.ingress_ipv6_acl
+                        .as_deref()
+                        .into_iter()
+                        .chain(i.egress_ipv6_acl.as_deref())
+                })
+                .collect();
             for (acl_name, acl) in &dev.model.ipv6_acls {
-                let bucket = unique_acls.entry(acl.lines.len()).or_default();
+                if !applied.contains(acl_name.as_str()) {
+                    continue;
+                }
+                let expanded = crate::nat_pbr::expand_ipv6_object_groups_cow(&dev.model, acl);
+                let bucket = unique_acls.entry(expanded.lines.len()).or_default();
                 let pred_idx = if let Some((_, existing_idx)) =
-                    bucket.iter().find(|(lines, _)| lines == &acl.lines)
+                    bucket.iter().find(|(lines, _)| lines == &expanded.lines)
                 {
                     *existing_idx
                 } else {
-                    let compiled = fdd_arena.compile_ipv6_acl(acl);
+                    let permit = fdd_arena.compile_ipv6_acl_restricted(&expanded, header_fdd);
                     let idx = acl_pred_ids.len();
-                    acl_pred_ids.push(compiled.permit);
-                    bucket.push((acl.lines.clone(), idx));
+                    acl_pred_ids.push(permit);
+                    bucket.push((expanded.lines.clone(), idx));
                     idx
                 };
                 device_acl_pred_idx.insert((node_name.clone(), acl_name.clone()), pred_idx);

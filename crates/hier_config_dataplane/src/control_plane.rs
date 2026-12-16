@@ -314,7 +314,7 @@ pub(crate) struct ControlPlaneOutput {
     pub report: DataplaneReport,
 }
 
-type PackedRibMap = BTreeMap<String, BTreeMap<String, PackedVrfRib>>;
+pub(crate) type PackedRibMap = BTreeMap<String, BTreeMap<String, PackedVrfRib>>;
 
 /// Bounded device batch size for parallel `VrfRib` compute-and-pack so transient unpacked
 /// RIB memory stays `O(RIB_CHUNK_SIZE)` instead of `O(num_devices)`.
@@ -657,6 +657,7 @@ fn evaluate_device_iteration(
     packed_ribs: &PackedRibMap,
     route_arena: &RouteArena,
     stub_templates: &FxHashMap<StubRemoteKey, StubRemoteTemplate>,
+    prepack_readonly: bool,
 ) -> DeviceApplyOutcome {
     let any_protocol_changed = tables.protocol_changed_devices.contains(device_name);
     let has_leak = flags.leaking_devices.contains(device_name);
@@ -686,9 +687,13 @@ fn evaluate_device_iteration(
             };
         }
         let direct_ribs = build_device_direct_ribs(device_name, model, flags, tables, route_arena);
-        let updated_ribs = match try_pack_device_direct_vrfs_readonly(&direct_ribs, route_arena) {
-            Some(packed_vrfs) => EvaluatedDeviceRibs::PrePacked(packed_vrfs),
-            None => EvaluatedDeviceRibs::Direct(direct_ribs),
+        let updated_ribs = if prepack_readonly {
+            match try_pack_device_direct_vrfs_readonly(&direct_ribs, route_arena) {
+                Some(packed_vrfs) => EvaluatedDeviceRibs::PrePacked(packed_vrfs),
+                None => EvaluatedDeviceRibs::Direct(direct_ribs),
+            }
+        } else {
+            EvaluatedDeviceRibs::Direct(direct_ribs)
         };
         return DeviceApplyOutcome {
             device_name: device_name.to_string(),
@@ -883,6 +888,7 @@ fn apply_device_iteration(
                             packed_ref,
                             arena_ref,
                             templates_ref,
+                            false,
                         )
                     })
                     .collect()
@@ -905,6 +911,7 @@ fn apply_device_iteration(
                                             packed_ref,
                                             arena_ref,
                                             templates_ref,
+                                            true,
                                         )
                                     })
                                     .collect::<Vec<_>>()
@@ -989,7 +996,7 @@ fn evaluate_initial_device_ribs(
     }
 }
 
-fn compute_initial_packed_ribs(
+pub(crate) fn compute_initial_packed_ribs(
     snapshot: &NetworkSnapshot,
     tracks: &TrackEvaluator,
 ) -> (RouteArena, SharedRibCache, PackedRibMap) {
@@ -1075,6 +1082,7 @@ fn compute_initial_packed_ribs(
 struct DirtyProtocolTracker {
     rib_vrfs: FxHashSet<NodeVrfKey>,
     rib_devices: FxHashSet<String>,
+    non_bgp_changed_devices: FxHashSet<String>,
     isis_vrfs: FxHashSet<NodeVrfKey>,
     bgp_vrfs: FxHashSet<NodeVrfKey>,
     deferred_bgp_stubs: FxHashSet<usize>,
@@ -1088,6 +1096,7 @@ impl DirtyProtocolTracker {
         Self {
             rib_vrfs: FxHashSet::default(),
             rib_devices: FxHashSet::default(),
+            non_bgp_changed_devices: FxHashSet::default(),
             isis_vrfs: FxHashSet::default(),
             bgp_vrfs: FxHashSet::default(),
             deferred_bgp_stubs: FxHashSet::default(),
@@ -1142,6 +1151,7 @@ fn step_ospf_isis_bgp_dirty(
     protocol_changed_devices: &mut FxHashSet<String>,
     enable_bgp_fast_paths: bool,
 ) {
+    let mut next_non_bgp_changed: FxHashSet<String> = FxHashSet::default();
     if let (Some(ctx), Some(state)) = (ospf_ctx, tables.ospf_state.as_mut()) {
         if iter == 1 || ctx.any_dynamic_origination_dirty(&dirty.rib_vrfs) {
             let ospf_ribs = if flags.ospf_dynamic_devices.is_empty() {
@@ -1159,6 +1169,7 @@ fn step_ospf_isis_bgp_dirty(
                 (iter > 1).then_some(&dirty.rib_devices),
             );
             drop(ospf_ribs);
+            next_non_bgp_changed.extend(changed.iter().cloned());
             protocol_changed_devices.extend(changed);
         } else {
             state.clear_changed();
@@ -1184,6 +1195,7 @@ fn step_ospf_isis_bgp_dirty(
                 &dirty.isis_vrfs,
                 &mut tables.isis_tables,
             );
+            next_non_bgp_changed.extend(dirty.isis_vrfs.iter().map(|(dev, _)| dev.clone()));
             protocol_changed_devices.extend(dirty.isis_vrfs.iter().map(|(dev, _)| dev.clone()));
         } else {
             dirty.isis_vrfs.clear();
@@ -1200,6 +1212,7 @@ fn step_ospf_isis_bgp_dirty(
             rib_cache,
             &dirty.rib_vrfs,
             &dirty.bgp_vrfs,
+            &dirty.non_bgp_changed_devices,
             &mut dirty.deferred_bgp_stubs,
             &mut tables.bgp_tables,
             &mut tables.bgp_multipath_overrides,
@@ -1208,6 +1221,7 @@ fn step_ospf_isis_bgp_dirty(
         );
         protocol_changed_devices.extend(dirty.bgp_vrfs.iter().map(|(dev, _)| dev.clone()));
     }
+    dirty.non_bgp_changed_devices = next_non_bgp_changed;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1240,7 +1254,8 @@ fn step_evpn_eigrp_rip_dirty(
             &dirty.rib_vrfs,
             &mut tables.evpn_tables,
         );
-        protocol_changed_devices.extend(evpn_changed);
+        protocol_changed_devices.extend(evpn_changed.iter().cloned());
+        dirty.non_bgp_changed_devices.extend(evpn_changed);
     }
     if flags.has_eigrp() {
         if iter == 1
@@ -1262,6 +1277,9 @@ fn step_evpn_eigrp_rip_dirty(
                 &dirty.eigrp_vrfs,
                 &mut tables.eigrp_tables,
             );
+            dirty
+                .non_bgp_changed_devices
+                .extend(dirty.eigrp_vrfs.iter().map(|(dev, _)| dev.clone()));
             protocol_changed_devices.extend(dirty.eigrp_vrfs.iter().map(|(dev, _)| dev.clone()));
         } else {
             dirty.eigrp_vrfs.clear();
@@ -1287,6 +1305,9 @@ fn step_evpn_eigrp_rip_dirty(
                 &dirty.rip_keys,
                 &mut tables.rip_tables,
             );
+            dirty
+                .non_bgp_changed_devices
+                .extend(dirty.rip_keys.iter().map(|(dev, _)| dev.clone()));
             protocol_changed_devices.extend(dirty.rip_keys.iter().map(|(dev, _)| dev.clone()));
         } else {
             dirty.rip_keys.clear();
@@ -1509,6 +1530,20 @@ fn converge_control_plane_with_tracks_and_opts(
     let mut converged = false;
     let mut iterations_run = 0;
 
+    let can_defer_rib_apply = enable_bgp_fast_paths
+        && flags.ospf_dynamic_devices.is_empty()
+        && flags.isis_redist_devices.is_empty()
+        && flags.eigrp_redist_devices.is_empty()
+        && flags.rip_redist_devices.is_empty()
+        && flags.ospfv3_redist_devices.is_empty()
+        && flags.leaking_devices.is_empty()
+        && flags.tracked_route_devices.is_empty()
+        && flags.evpn_l3_devices.is_empty()
+        && !flags.has_bgp_v6()
+        && bgp_ctx.as_ref().is_none_or(|bctx| {
+            bctx.all_ribs_protocol_invariant(snapshot, &packed_ribs, &route_arena)
+        });
+
     for iter in 1..=cap {
         iterations_run = iter;
         let protocol_changed_devices = step_all_protocols_dirty(
@@ -1530,6 +1565,16 @@ fn converge_control_plane_with_tracks_and_opts(
             &mut tables,
             enable_bgp_fast_paths,
         );
+
+        if can_defer_rib_apply {
+            if protocol_changed_devices.is_empty() && dirty.deferred_bgp_stubs.is_empty() {
+                converged = true;
+                last_changed_nodes.clear();
+                break;
+            }
+            last_changed_nodes = protocol_changed_devices.into_iter().collect();
+            continue;
+        }
 
         let iter_tables = IterationTables {
             iter,
@@ -1567,6 +1612,50 @@ fn converge_control_plane_with_tracks_and_opts(
             break;
         }
         last_changed_nodes = step_result.nodes;
+    }
+
+    if can_defer_rib_apply {
+        let empty_changed: FxHashSet<String> = FxHashSet::default();
+        let iter_tables = IterationTables {
+            iter: 1,
+            protocol_changed_devices: &empty_changed,
+            prev_dirty_rib_devices: &empty_changed,
+            ospf_ctx: ospf_ctx.as_ref(),
+            ospf_state: tables.ospf_state.as_ref(),
+            isis_tables: &tables.isis_tables,
+            bgp_loc_tables: &tables.bgp_tables,
+            bgp_mp_overrides: &tables.bgp_multipath_overrides,
+            evpn_tables: &tables.evpn_tables,
+            eigrp_tables: &tables.eigrp_tables,
+            rip_tables: &tables.rip_tables,
+            ospfv3_tables: &tables.ospfv3_tables,
+            bgp_v6_tables: &tables.bgp_v6_tables,
+        };
+        if snapshot.devices().len() < 64 {
+            for (device_name, dev) in snapshot.devices() {
+                let model = &dev.model;
+                let direct_vrfs = build_device_direct_ribs(
+                    device_name,
+                    model,
+                    &flags,
+                    &iter_tables,
+                    &route_arena,
+                );
+                let packed_vrfs = pack_device_direct_vrfs_opt(direct_vrfs, &mut route_arena, None);
+                packed_ribs.insert(device_name.clone(), packed_vrfs);
+            }
+        } else {
+            let _ = apply_device_iteration(
+                snapshot,
+                &flags,
+                tracks,
+                &iter_tables,
+                &mut packed_ribs,
+                &mut route_arena,
+                &mut rib_cache,
+                &mut vrf_leaks,
+            );
+        }
     }
 
     // Eagerly release transient convergence protocol tables before BGP packing & FIB compilation.
@@ -1694,7 +1783,10 @@ fn build_ip_owner_index(snapshot: &NetworkSnapshot) -> IpOwnerIndex {
     let mut index: IpOwnerIndex = FxHashMap::default();
     for (device_name, device) in snapshot.devices() {
         for iface in device.model.interfaces.values() {
-            if !iface.enabled || iface.bundle_id.is_some() {
+            if !iface.enabled
+                || iface.bundle_id.is_some()
+                || (iface.ipv4_addresses.is_empty() && iface.ipv6_addresses.is_empty())
+            {
                 continue;
             }
             if matches!(
@@ -1955,6 +2047,7 @@ fn build_peer_export_cache(
     PeerExportCache { by_node_vrf }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct PrecomputedBgpProcess {
     device_name: String,
     proc_idx: usize,
@@ -1966,13 +2059,22 @@ struct PrecomputedBgpProcess {
     /// `true` when this device is a degree-1 BGP stub that cannot feed newly-learned
     /// BGP routes back to its single peer after iteration 1 local origination.
     is_pure_stub: bool,
+    /// `true` when a BGP-only update to this device's own RIB could change its BGP
+    /// next-hop resolution or origination (iBGP, eBGP multihop, import policy setting
+    /// next-hop, or VRF leaking / tracked static routes).
+    bgp_rib_self_sensitive: bool,
+    /// `true` when this `is_pure_stub` process can never alter what its single peer
+    /// accepts after iteration 1 local origination (peer has `allowas_in == 0`,
+    /// no import policy can override local `weight >= LOCAL_BGP_WEIGHT`).
+    is_silent_stub_after_iter1: bool,
 }
 
 struct BgpPrecomputedContext {
     ip_owner_index: IpOwnerIndex,
     direct_l3_pairs: DirectL3Pairs,
     processes: Vec<PrecomputedBgpProcess>,
-    dependents_by_key: FxHashMap<NodeVrfKey, Vec<usize>>,
+    peer_dependents_by_key: FxHashMap<NodeVrfKey, Vec<usize>>,
+    rib_dependents_by_key: FxHashMap<NodeVrfKey, Vec<usize>>,
     shared_export_specs: Vec<SharedExportSpec>,
     has_external_announcements: bool,
 }
@@ -1988,7 +2090,8 @@ impl BgpPrecomputedContext {
         let direct_l3_pairs = build_direct_l3_pairs(topology);
         let has_external_announcements = !snapshot.external_bgp_announcements().is_empty();
         let mut processes = Vec::new();
-        let mut dependents_by_key: FxHashMap<NodeVrfKey, Vec<usize>> = FxHashMap::default();
+        let mut peer_dependents_by_key: FxHashMap<NodeVrfKey, Vec<usize>> = FxHashMap::default();
+        let mut rib_dependents_by_key: FxHashMap<NodeVrfKey, Vec<usize>> = FxHashMap::default();
         let mut node_procs: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
         for (device_name, device) in snapshot.devices() {
             let model = &device.model;
@@ -2001,6 +2104,8 @@ impl BgpPrecomputedContext {
                 || flags.leaking_devices.contains(device_name.as_str())
                 || flags.tracked_route_devices.contains(device_name.as_str())
                 || flags.ospf_dynamic_devices.contains(device_name.as_str());
+            let device_leak_or_track = flags.leaking_devices.contains(device_name.as_str())
+                || flags.tracked_route_devices.contains(device_name.as_str());
             for (proc_idx, bgp) in model.bgp_processes.iter().enumerate() {
                 let router_id = effective_bgp_router_id(model, bgp);
                 let effective_neighbors =
@@ -2011,19 +2116,36 @@ impl BgpPrecomputedContext {
                     .or_default()
                     .push(idx);
                 let self_key = (device_name.clone(), bgp.vrf.clone());
-                dependents_by_key.entry(self_key).or_default().push(idx);
+                rib_dependents_by_key.entry(self_key).or_default().push(idx);
                 let mut enabled_nbr_count = 0usize;
                 let mut single_nbr: Option<&BgpNeighbor> = None;
+                let mut bgp_rib_self_sensitive = device_leak_or_track;
                 for nbr in &effective_neighbors {
                     if !nbr.enabled || nbr.remote_as.is_none() {
                         continue;
                     }
                     enabled_nbr_count += 1;
                     single_nbr = Some(nbr);
+                    if !bgp_rib_self_sensitive
+                        && (nbr.remote_as == Some(bgp.local_as)
+                            || nbr.ebgp_multihop.is_some_and(|h| h > 1)
+                            || nbr.import_policy.as_deref().is_some_and(|p| {
+                                model.route_policies.get(p).is_some_and(|rp| {
+                                    rp.statements.iter().any(|s| s.set_next_hop.is_some())
+                                })
+                            })
+                            || nbr.import_policy_chain.iter().any(|p| {
+                                model.route_policies.get(p).is_some_and(|rp| {
+                                    rp.statements.iter().any(|s| s.set_next_hop.is_some())
+                                })
+                            }))
+                    {
+                        bgp_rib_self_sensitive = true;
+                    }
                     if let Some(owners) = ip_owner_index.get(&nbr.peer_ip) {
                         for (cand_vrf, cand_node) in owners {
                             if cand_node != device_name {
-                                dependents_by_key
+                                peer_dependents_by_key
                                     .entry((cand_node.clone(), cand_vrf.clone()))
                                     .or_default()
                                     .push(idx);
@@ -2054,6 +2176,30 @@ impl BgpPrecomputedContext {
                             && !n.route_reflector_client
                             && n.allowas_in.unwrap_or(0) == 0
                     });
+                let is_silent_stub_after_iter1 = is_pure_stub
+                    && single_nbr.is_some_and(|n| {
+                        if n.weight.is_some_and(|w| w >= LOCAL_BGP_WEIGHT) {
+                            return false;
+                        }
+                        ip_owner_index.get(&n.peer_ip).is_some_and(|owners| {
+                            owners.iter().all(|(cand_vrf, cand_node)| {
+                                cand_node == device_name
+                                    || snapshot.devices().get(cand_node).is_some_and(|peer_dev| {
+                                        peer_dev
+                                            .model
+                                            .bgp_processes
+                                            .iter()
+                                            .filter(|pb| &pb.vrf == cand_vrf)
+                                            .all(|pb| {
+                                                pb.neighbors.values().all(|pn| {
+                                                    pn.allowas_in.unwrap_or(0) == 0
+                                                        && !pn.route_reflector_client
+                                                })
+                                            })
+                                    })
+                            })
+                        })
+                    });
                 processes.push(PrecomputedBgpProcess {
                     device_name: device_name.clone(),
                     proc_idx,
@@ -2061,10 +2207,16 @@ impl BgpPrecomputedContext {
                     effective_neighbors,
                     needs_all_overrides,
                     is_pure_stub,
+                    bgp_rib_self_sensitive,
+                    is_silent_stub_after_iter1,
                 });
             }
         }
-        for deps in dependents_by_key.values_mut() {
+        for deps in peer_dependents_by_key.values_mut() {
+            deps.sort_unstable();
+            deps.dedup();
+        }
+        for deps in rib_dependents_by_key.values_mut() {
             deps.sort_unstable();
             deps.dedup();
         }
@@ -2074,10 +2226,69 @@ impl BgpPrecomputedContext {
             ip_owner_index,
             direct_l3_pairs,
             processes,
-            dependents_by_key,
+            peer_dependents_by_key,
+            rib_dependents_by_key,
             shared_export_specs,
             has_external_announcements,
         }
+    }
+
+    fn all_ribs_protocol_invariant(
+        &self,
+        snapshot: &NetworkSnapshot,
+        init_ribs: &PackedRibMap,
+        route_arena: &RouteArena,
+    ) -> bool {
+        if self.has_external_announcements {
+            return false;
+        }
+        for proc in &self.processes {
+            if proc.bgp_rib_self_sensitive {
+                return false;
+            }
+            let Some(dev) = snapshot.devices().get(&proc.device_name) else {
+                return false;
+            };
+            let bgp = &dev.model.bgp_processes[proc.proc_idx];
+            if bgp.redistribute_ospf || bgp.redistribute_rip {
+                return false;
+            }
+            for nbr in &proc.effective_neighbors {
+                if !nbr.enabled || nbr.remote_as.is_none() {
+                    continue;
+                }
+                if nbr.default_originate_route_map.is_some()
+                    || nbr.export_policy.as_deref().is_some_and(|p| {
+                        dev.model.route_policies.get(p).is_some_and(|rp| {
+                            rp.statements.iter().any(|s| s.set_next_hop.is_some())
+                        })
+                    })
+                    || nbr.export_policy_chain.iter().any(|p| {
+                        dev.model.route_policies.get(p).is_some_and(|rp| {
+                            rp.statements.iter().any(|s| s.set_next_hop.is_some())
+                        })
+                    })
+                {
+                    return false;
+                }
+            }
+            if !bgp.networks.is_empty() {
+                let Some(vrf_rib) = init_ribs
+                    .get(&proc.device_name)
+                    .and_then(|m| m.get(&bgp.vrf))
+                else {
+                    return false;
+                };
+                if bgp.networks.iter().any(|&net| {
+                    vrf_rib
+                        .lookup_prefix(canonical_prefix(net), route_arena)
+                        .is_empty()
+                }) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -2464,12 +2675,17 @@ fn apply_optional_bgp_updates(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_dirty_bgp_indices(
     iter: usize,
     cap: usize,
     bctx: &BgpPrecomputedContext,
+    snapshot: &NetworkSnapshot,
+    bgp_tables: &PackedBgpTableMap,
+    route_arena: &RouteArena,
     prev_dirty_rib_vrfs: &FxHashSet<NodeVrfKey>,
     prev_dirty_bgp_vrfs: &FxHashSet<NodeVrfKey>,
+    prev_non_bgp_changed_devices: &FxHashSet<String>,
     deferred_bgp_stubs: &mut FxHashSet<usize>,
     enable_bgp_fast_paths: bool,
 ) -> Vec<usize> {
@@ -2477,9 +2693,51 @@ fn select_dirty_bgp_indices(
         (0..bctx.processes.len()).collect()
     } else {
         let mut set: Vec<usize> = Vec::new();
-        for key in prev_dirty_rib_vrfs.iter().chain(prev_dirty_bgp_vrfs.iter()) {
-            if let Some(deps) = bctx.dependents_by_key.get(key) {
+        for key in prev_dirty_bgp_vrfs {
+            if enable_bgp_fast_paths
+                && iter > 2
+                && bctx.rib_dependents_by_key.get(key).is_some_and(|procs| {
+                    !procs.is_empty()
+                        && procs
+                            .iter()
+                            .all(|&idx| bctx.processes[idx].is_silent_stub_after_iter1)
+                })
+            {
+                continue;
+            }
+            if let Some(deps) = bctx.peer_dependents_by_key.get(key) {
                 set.extend_from_slice(deps);
+            }
+        }
+        for key in prev_dirty_rib_vrfs {
+            let Some(deps) = bctx.rib_dependents_by_key.get(key) else {
+                continue;
+            };
+            if prev_non_bgp_changed_devices.contains(key.0.as_str()) {
+                set.extend_from_slice(deps);
+            } else {
+                let existing_tbl = bgp_tables.get(key);
+                let device = snapshot.devices().get(&key.0);
+                for &idx in deps {
+                    let proc = &bctx.processes[idx];
+                    if proc.bgp_rib_self_sensitive {
+                        set.push(idx);
+                        continue;
+                    }
+                    let has_unoriginated_network = device.is_some_and(|dev| {
+                        let bgp = &dev.model.bgp_processes[proc.proc_idx];
+                        !bgp.networks.is_empty()
+                            && bgp.networks.iter().any(|&net| {
+                                let canonical = canonical_prefix(net);
+                                existing_tbl.is_none_or(|tbl| {
+                                    tbl.lookup_prefix(canonical, route_arena).is_empty()
+                                })
+                            })
+                    });
+                    if has_unoriginated_network {
+                        set.push(idx);
+                    }
+                }
             }
         }
         set.sort_unstable();
@@ -2562,6 +2820,7 @@ fn step_bgp_tables_dirty(
     rib_cache: &mut SharedRibCache,
     prev_dirty_rib_vrfs: &FxHashSet<NodeVrfKey>,
     prev_dirty_bgp_vrfs: &FxHashSet<NodeVrfKey>,
+    prev_non_bgp_changed_devices: &FxHashSet<String>,
     deferred_bgp_stubs: &mut FxHashSet<usize>,
     bgp_tables: &mut PackedBgpTableMap,
     bgp_multipath_overrides: &mut PackedBgpTableMap,
@@ -2572,8 +2831,12 @@ fn step_bgp_tables_dirty(
         iter,
         cap,
         bctx,
+        snapshot,
+        bgp_tables,
+        route_arena,
         prev_dirty_rib_vrfs,
         prev_dirty_bgp_vrfs,
+        prev_non_bgp_changed_devices,
         deferred_bgp_stubs,
         enable_bgp_fast_paths,
     );
@@ -2609,7 +2872,9 @@ fn step_bgp_tables_dirty(
             let mut packed_best =
                 PackedBgpTable::from_conv_bgp_loc_rib(&outcome.best_table, route_arena);
             drop(outcome.best_table);
-            rib_cache.intern_bgp(&mut packed_best);
+            if snapshot.devices().len() >= 64 {
+                rib_cache.intern_bgp(&mut packed_best);
+            }
 
             let packed_mp = pack_optional_bgp_multi(outcome.mp_overrides, route_arena, rib_cache);
             let packed_all = pack_optional_bgp_multi(outcome.all_overrides, route_arena, rib_cache);
@@ -4433,6 +4698,13 @@ fn evaluate_cached_bgp_advertisement_with_import(
     let prefix = cached.prefix;
     let is_ebgp = session_kind != BgpSessionKind::Ibgp;
     let is_intra_confed = session_kind == BgpSessionKind::IntraConfedEbgp;
+    // Fast loop rejection before cloning `as_path` and `communities` into `RoutePolicyContext`.
+    if is_ebgp && !is_intra_confed && nbr.allowas_in.unwrap_or(0) == 0 {
+        let local_as = bgp.local_as;
+        if peer_as_seen == local_as || cached.exported_attrs.as_path.contains(&local_as) {
+            return None;
+        }
+    }
     let mut ctx = RoutePolicyContext {
         prefix,
         local_preference: cached.local_preference,
@@ -5364,6 +5636,23 @@ impl DirectVrfRib {
     }
 
     fn intern_iface(&mut self, name: &str) -> IfaceOrdinal {
+        if self.iface_map.is_empty() {
+            if let Some(pos) = self.ifaces.iter().position(|s| s == name) {
+                return IfaceOrdinal(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
+            }
+            let ord =
+                IfaceOrdinal(u16::try_from(self.ifaces.len()).unwrap_or_else(|_| unreachable!()));
+            self.ifaces.push(name.to_string());
+            if self.ifaces.len() > 16 {
+                for (i, s) in self.ifaces.iter().enumerate() {
+                    self.iface_map.insert(
+                        s.clone(),
+                        IfaceOrdinal(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
+                    );
+                }
+            }
+            return ord;
+        }
         if let Some(&ord) = self.iface_map.get(name) {
             return ord;
         }
@@ -5374,6 +5663,24 @@ impl DirectVrfRib {
     }
 
     fn intern_neighbor(&mut self, ip: IpAddr) -> NeighborSlot {
+        if self.neighbor_map.is_empty() {
+            if let Some(pos) = self.neighbors.iter().position(|&n| n == ip) {
+                return NeighborSlot(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
+            }
+            let slot = NeighborSlot(
+                u16::try_from(self.neighbors.len()).unwrap_or_else(|_| unreachable!()),
+            );
+            self.neighbors.push(ip);
+            if self.neighbors.len() > 16 {
+                for (i, &n) in self.neighbors.iter().enumerate() {
+                    self.neighbor_map.insert(
+                        n,
+                        NeighborSlot(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
+                    );
+                }
+            }
+            return slot;
+        }
         if let Some(&slot) = self.neighbor_map.get(&ip) {
             return slot;
         }
@@ -5385,6 +5692,22 @@ impl DirectVrfRib {
     }
 
     fn intern_vrf(&mut self, name: &str) -> VrfId {
+        if self.vrf_map.is_empty() {
+            if let Some(pos) = self.next_vrfs.iter().position(|s| s == name) {
+                return VrfId(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
+            }
+            let id = VrfId(u16::try_from(self.next_vrfs.len()).unwrap_or_else(|_| unreachable!()));
+            self.next_vrfs.push(name.to_string());
+            if self.next_vrfs.len() > 16 {
+                for (i, s) in self.next_vrfs.iter().enumerate() {
+                    self.vrf_map.insert(
+                        s.clone(),
+                        VrfId(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
+                    );
+                }
+            }
+            return id;
+        }
         if let Some(&id) = self.vrf_map.get(name) {
             return id;
         }
@@ -5632,6 +5955,82 @@ impl DirectVrfRib {
         }
     }
 
+    fn try_finalize_direct_connected_recursive(&mut self, rec: &[CompactCandidate]) -> bool {
+        let mut resolved: [Option<(IpPrefix, IpAddr)>; 8] = [None; 8];
+        let mut used_mask: u8 = 0;
+        for &cand in rec {
+            let CompactNextHop::Ip { neighbor } = cand.route.next_hop else {
+                return false;
+            };
+            let idx = usize::from(neighbor.0);
+            if idx >= 8 {
+                return false;
+            }
+            let bit = 1u8 << idx;
+            if (used_mask & bit) == 0 {
+                let ip = self.neighbors[idx];
+                let Some((matched, bucket)) = self.longest_prefix_match(ip) else {
+                    return false;
+                };
+                if !bucket
+                    .as_slice()
+                    .iter()
+                    .all(|r| !matches!(r.next_hop, CompactNextHop::Ip { .. }))
+                {
+                    return false;
+                }
+                resolved[idx] = Some((matched, ip));
+                used_mask |= bit;
+            }
+        }
+        // Verify no recursive candidate that could actually install can shadow any resolved neighbor LPM.
+        for &cand in rec {
+            // If `self.routes` already has a strictly better AD route for `cand.prefix`
+            // (e.g. Connected AD 0 vs eBGP AD 20), `cand` can never be installed or shadow anything.
+            if self.routes.get(&cand.prefix).is_some_and(|b| {
+                b.as_slice()
+                    .first()
+                    .is_some_and(|r| r.admin_distance < cand.route.admin_distance)
+            }) {
+                continue;
+            }
+            let CompactNextHop::Ip { neighbor } = cand.route.next_hop else {
+                return false;
+            };
+            if let Some((own_matched, _)) = resolved[usize::from(neighbor.0)]
+                && own_matched == cand.prefix
+            {
+                return false;
+            }
+            let mut m = used_mask;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if let Some((matched, ip)) = resolved[bit]
+                    && prefix_contains(cand.prefix, ip)
+                    && cand.prefix.prefix_len() >= matched.prefix_len()
+                {
+                    return false;
+                }
+            }
+        }
+        // All recursive candidates resolve directly and cannot shadow each other's next-hops.
+        for &cand in rec {
+            if let Some(bucket) = self.routes.get_mut(&cand.prefix) {
+                insert_compact_candidate(bucket, cand.route);
+            } else {
+                self.routes
+                    .insert(cand.prefix, CompactBucket::One(cand.route));
+            }
+        }
+        for bucket in self.routes.values_mut() {
+            if matches!(bucket, CompactBucket::Many(_)) {
+                finalize_compact_bucket(bucket, &self.ifaces, &self.neighbors, &self.next_vrfs);
+            }
+        }
+        true
+    }
+
     fn finalize_and_resolve(&mut self) {
         for bucket in self.routes.values_mut() {
             finalize_compact_bucket(bucket, &self.ifaces, &self.neighbors, &self.next_vrfs);
@@ -5643,6 +6042,9 @@ impl DirectVrfRib {
         }
 
         let mut rec = std::mem::take(&mut self.recursive_candidates);
+        if self.neighbors.len() <= 8 && self.try_finalize_direct_connected_recursive(&rec) {
+            return;
+        }
         rec.sort_unstable_by_key(|c| c.prefix);
         let mut rec_by_prefix: FxHashMap<IpPrefix, (usize, usize)> = FxHashMap::default();
         rec_by_prefix.reserve(rec.len());
@@ -6804,9 +7206,17 @@ fn try_pack_device_direct_vrfs_readonly(
 }
 
 fn pack_direct_vrf_rib(
-    mut direct: DirectVrfRib,
+    direct: DirectVrfRib,
     route_arena: &mut RouteArena,
     rib_cache: &mut SharedRibCache,
+) -> PackedVrfRib {
+    pack_direct_vrf_rib_opt(direct, route_arena, Some(rib_cache))
+}
+
+fn pack_direct_vrf_rib_opt(
+    mut direct: DirectVrfRib,
+    route_arena: &mut RouteArena,
+    rib_cache: Option<&mut SharedRibCache>,
 ) -> PackedVrfRib {
     if direct.sorted_routes.is_empty() && !direct.routes.is_empty() {
         direct.pre_sort_for_packing();
@@ -6859,7 +7269,26 @@ fn pack_direct_vrf_rib(
         next_vrfs,
         overflow,
     );
-    rib_cache.intern_rib(&mut packed);
+    if let Some(cache) = rib_cache
+        && !packed.shared_remote().is_empty()
+    {
+        cache.intern_rib(&mut packed);
+    }
+    packed
+}
+
+fn pack_device_direct_vrfs_opt(
+    direct_vrfs: BTreeMap<String, DirectVrfRib>,
+    route_arena: &mut RouteArena,
+    mut rib_cache: Option<&mut SharedRibCache>,
+) -> BTreeMap<String, PackedVrfRib> {
+    let mut packed = BTreeMap::new();
+    for (vrf, direct) in direct_vrfs {
+        packed.insert(
+            vrf,
+            pack_direct_vrf_rib_opt(direct, route_arena, rib_cache.as_deref_mut()),
+        );
+    }
     packed
 }
 
@@ -7981,6 +8410,7 @@ mod direct_rib_parity_tests {
             &empty_packed,
             &arena,
             &empty_templates,
+            false,
         );
         let EvaluatedDeviceRibs::Direct(direct_vrfs) = outcome.updated_ribs else {
             panic!(

@@ -432,6 +432,15 @@ impl Layer2Topology {
                 connect_logical_link(snapshot, &ep_a, pair.0, &ep_b, pair.1, &mut raw_edges);
             }
         }
+        if interner.endpoints.is_empty()
+            && raw_edges.is_empty()
+            && snapshot
+                .devices()
+                .values()
+                .all(|d| d.model.mlag.is_none() && d.model.stp.is_none())
+        {
+            return Self::default();
+        }
         raw_edges.sort_unstable();
         raw_edges.dedup();
 

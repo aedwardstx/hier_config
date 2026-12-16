@@ -410,7 +410,10 @@ impl IpOwners {
         // 1. Direct active L3 interface IPs.
         for (device_name, device) in snapshot.devices() {
             for iface in device.model.interfaces.values() {
-                if !iface.enabled || iface.bundle_id.is_some() {
+                if !iface.enabled
+                    || iface.bundle_id.is_some()
+                    || (iface.ipv4_addresses.is_empty() && iface.ipv6_addresses.is_empty())
+                {
                     continue;
                 }
                 if matches!(
@@ -419,20 +422,36 @@ impl IpOwners {
                 ) {
                     continue;
                 }
-                let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF).to_string();
-                let ep = NodeInterface::new(device_name.clone(), iface.name.clone());
-                let vrf_map = owners.entry(vrf).or_default();
-                for p in &iface.ipv4_addresses {
+                let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+                let vrf_map = if let Some(map) = owners.get_mut(vrf) {
+                    map
+                } else {
+                    owners.entry(vrf.to_string()).or_default()
+                };
+                let total_ips = iface.ipv4_addresses.len() + iface.ipv6_addresses.len();
+                if total_ips == 1 {
+                    let ip = iface.ipv4_addresses.first().map_or_else(
+                        || IpAddr::V6(iface.ipv6_addresses[0].addr()),
+                        |p| IpAddr::V4(p.addr()),
+                    );
                     vrf_map
-                        .entry(IpAddr::V4(p.addr()))
+                        .entry(ip)
                         .or_default()
-                        .insert(ep.clone());
-                }
-                for p in &iface.ipv6_addresses {
-                    vrf_map
-                        .entry(IpAddr::V6(p.addr()))
-                        .or_default()
-                        .insert(ep.clone());
+                        .insert(NodeInterface::new(device_name.clone(), iface.name.clone()));
+                } else {
+                    let ep = NodeInterface::new(device_name.clone(), iface.name.clone());
+                    for p in &iface.ipv4_addresses {
+                        vrf_map
+                            .entry(IpAddr::V4(p.addr()))
+                            .or_default()
+                            .insert(ep.clone());
+                    }
+                    for p in &iface.ipv6_addresses {
+                        vrf_map
+                            .entry(IpAddr::V6(p.addr()))
+                            .or_default()
+                            .insert(ep.clone());
+                    }
                 }
             }
         }

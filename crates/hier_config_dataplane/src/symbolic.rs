@@ -11,12 +11,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-use hier_config_ir::{DEFAULT_VRF, IpAccessList, Ipv6AccessList, NatDirection};
+use hier_config_ir::{AclAction, DEFAULT_VRF, IpAccessList, Ipv6AccessList, NatDirection};
 use hier_config_topology::{Layer3Edge, NodeInterface};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Dataplane;
-use crate::acl::{CompiledAcl, compile_acl_to_bdds, compile_ipv6_acl_to_bdds};
+use crate::acl::{
+    CompiledAcl, compile_acl_to_bdds, compile_ipv6_acl_to_bdds, encode_ipv4_acl_line,
+    encode_ipv6_acl_line,
+};
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::fib::{FibAction, RelativeVrfFib, VrfFib};
 use crate::firewall::{
@@ -28,8 +31,8 @@ use crate::header_space::{
 };
 use crate::load_balancer::{partition_symbolic_lb, symbolic_lb_pullback};
 use crate::nat_pbr::{
-    ResolvedPbrAction, SymbolicNatMatch, expand_object_groups_cow, partition_symbolic_nat,
-    partition_symbolic_pbr, symbolic_preimage_ipv4,
+    ResolvedPbrAction, SymbolicNatMatch, expand_ipv6_object_groups_cow, expand_object_groups_cow,
+    partition_symbolic_nat, partition_symbolic_pbr, symbolic_preimage_ipv4,
 };
 use crate::nfv_sdwan::apply_symbolic_inline_nfv_chain;
 use crate::traceroute::{FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation};
@@ -2056,28 +2059,16 @@ impl<'a> SymbolicReachabilityEngine<'a> {
 
         let (v4_perm, v4_deny) = if v4_in.is_false() {
             (BddId::FALSE, BddId::FALSE)
-        } else if has_v4
-            && let Some(compiled) =
-                self.compiled_ipv4_acl(arena, node, iface, ingress, &mut caches.acls)?
-        {
-            (
-                arena.and(v4_in, compiled.permit_bdd)?,
-                arena.and(v4_in, compiled.deny_bdd)?,
-            )
+        } else if has_v4 {
+            self.eval_ipv4_interface_acl(arena, node, iface, ingress, v4_in, &mut caches.acls)?
         } else {
             (v4_in, BddId::FALSE)
         };
 
         let (v6_perm, v6_deny) = if v6_in.is_false() {
             (BddId::FALSE, BddId::FALSE)
-        } else if has_v6
-            && let Some(compiled) =
-                self.compiled_ipv6_acl(arena, node, iface, ingress, &mut caches.acls)?
-        {
-            (
-                arena.and(v6_in, compiled.permit_bdd)?,
-                arena.and(v6_in, compiled.deny_bdd)?,
-            )
+        } else if has_v6 {
+            self.eval_ipv6_interface_acl(arena, node, iface, ingress, v6_in, &mut caches.acls)?
         } else {
             (v6_in, BddId::FALSE)
         };
@@ -2087,49 +2078,118 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         Ok((permitted, denied))
     }
 
-    fn compiled_ipv4_acl(
+    fn eval_ipv4_interface_acl(
         &self,
         arena: &mut BddArena,
         node: &str,
         iface: &str,
         ingress: bool,
+        v4_in: BddId,
         acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
-    ) -> Result<Option<CompiledAcl>, BddLimitError> {
+    ) -> Result<(BddId, BddId), BddLimitError> {
         let key = (node.to_string(), iface.to_string(), ingress, false);
         if let Some(cached) = acl_cache.get(&key) {
-            return Ok(Some(cached.clone()));
+            return Ok((
+                arena.and(v4_in, cached.permit_bdd)?,
+                arena.and(v4_in, cached.deny_bdd)?,
+            ));
         }
         let Some(acl) = self.lookup_ipv4_acl(node, iface, ingress) else {
-            return Ok(None);
+            return Ok((v4_in, BddId::FALSE));
         };
-        let compiled = if let Some(device) = self.dataplane.snapshot().device(node) {
-            let expanded = expand_object_groups_cow(&device.model, acl);
-            compile_acl_to_bdds(arena, &expanded)?
+        let expanded = if let Some(device) = self.dataplane.snapshot().device(node) {
+            expand_object_groups_cow(&device.model, acl)
         } else {
-            compile_acl_to_bdds(arena, acl)?
+            std::borrow::Cow::Borrowed(acl)
         };
-        acl_cache.insert(key, compiled.clone());
-        Ok(Some(compiled))
+        if expanded.lines.len() <= 64 {
+            let compiled = compile_acl_to_bdds(arena, &expanded)?;
+            let res = (
+                arena.and(v4_in, compiled.permit_bdd)?,
+                arena.and(v4_in, compiled.deny_bdd)?,
+            );
+            acl_cache.insert(key, compiled);
+            return Ok(res);
+        }
+        // Large ACL fast path: restrict line evaluation directly to `v4_in` and
+        // short-circuit the instant `remaining` becomes FALSE.
+        let mut remaining = v4_in;
+        let mut perm = BddId::FALSE;
+        let mut deny = BddId::FALSE;
+        for line in &expanded.lines {
+            if remaining.is_false() {
+                break;
+            }
+            let line_bdd = encode_ipv4_acl_line(arena, line)?;
+            let hit = arena.and(line_bdd, remaining)?;
+            if !hit.is_false() {
+                remaining = arena.diff(remaining, hit)?;
+                match line.action {
+                    AclAction::Permit => perm = arena.or(perm, hit)?,
+                    AclAction::Deny => deny = arena.or(deny, hit)?,
+                }
+            }
+        }
+        if !remaining.is_false() {
+            deny = arena.or(deny, remaining)?;
+        }
+        Ok((perm, deny))
     }
 
-    fn compiled_ipv6_acl(
+    fn eval_ipv6_interface_acl(
         &self,
         arena: &mut BddArena,
         node: &str,
         iface: &str,
         ingress: bool,
+        v6_in: BddId,
         acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
-    ) -> Result<Option<CompiledAcl>, BddLimitError> {
+    ) -> Result<(BddId, BddId), BddLimitError> {
         let key = (node.to_string(), iface.to_string(), ingress, true);
         if let Some(cached) = acl_cache.get(&key) {
-            return Ok(Some(cached.clone()));
+            return Ok((
+                arena.and(v6_in, cached.permit_bdd)?,
+                arena.and(v6_in, cached.deny_bdd)?,
+            ));
         }
         let Some(acl) = self.lookup_ipv6_acl(node, iface, ingress) else {
-            return Ok(None);
+            return Ok((v6_in, BddId::FALSE));
         };
-        let compiled = compile_ipv6_acl_to_bdds(arena, acl)?;
-        acl_cache.insert(key, compiled.clone());
-        Ok(Some(compiled))
+        let expanded = if let Some(device) = self.dataplane.snapshot().device(node) {
+            expand_ipv6_object_groups_cow(&device.model, acl)
+        } else {
+            std::borrow::Cow::Borrowed(acl)
+        };
+        if expanded.lines.len() <= 64 {
+            let compiled = compile_ipv6_acl_to_bdds(arena, &expanded)?;
+            let res = (
+                arena.and(v6_in, compiled.permit_bdd)?,
+                arena.and(v6_in, compiled.deny_bdd)?,
+            );
+            acl_cache.insert(key, compiled);
+            return Ok(res);
+        }
+        let mut remaining = v6_in;
+        let mut perm = BddId::FALSE;
+        let mut deny = BddId::FALSE;
+        for line in &expanded.lines {
+            if remaining.is_false() {
+                break;
+            }
+            let line_bdd = encode_ipv6_acl_line(arena, line)?;
+            let hit = arena.and(line_bdd, remaining)?;
+            if !hit.is_false() {
+                remaining = arena.diff(remaining, hit)?;
+                match line.action {
+                    AclAction::Permit => perm = arena.or(perm, hit)?,
+                    AclAction::Deny => deny = arena.or(deny, hit)?,
+                }
+            }
+        }
+        if !remaining.is_false() {
+            deny = arena.or(deny, remaining)?;
+        }
+        Ok((perm, deny))
     }
 
     fn lookup_ipv4_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&IpAccessList> {

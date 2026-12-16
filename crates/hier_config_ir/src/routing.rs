@@ -826,6 +826,20 @@ pub fn format_as_path(as_path: &[u32]) -> String {
 /// patterns like `_65002_`, `^65001_`, and `^$` work identically across vendors.
 #[must_use]
 pub fn matches_as_path_regex(pattern: &str, as_path: &[u32]) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed == ".*" {
+        return true;
+    }
+    if trimmed == "^$" {
+        return as_path.is_empty();
+    }
+    if let Some(inner) = trimmed.strip_prefix('_').and_then(|s| s.strip_suffix('_'))
+        && !inner.is_empty()
+        && inner.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(asn) = inner.parse::<u32>()
+    {
+        return as_path.contains(&asn);
+    }
     let formatted = format_as_path(as_path);
     matches_as_path_regex_formatted(pattern, &formatted)
 }

@@ -464,6 +464,29 @@ impl FddArena {
         }
     }
 
+    /// Compiles an IPv4 [`IpAccessList`] restricted to `universe`, returning the
+    /// exact `permit & universe` FDD while short-circuiting as soon as `universe`
+    /// is completely covered by earlier ACL lines.
+    pub fn compile_ipv4_acl_restricted(&mut self, acl: &IpAccessList, universe: FddId) -> FddId {
+        let ipv4 = self.encode_ipv4_only();
+        let mut remaining = self.and(universe, ipv4);
+        let mut permit = FddId::FALSE;
+        for line in &acl.lines {
+            if remaining.is_false() {
+                break;
+            }
+            let raw = self.encode_ipv4_acl_line(line);
+            let effective = self.and(raw, remaining);
+            if !effective.is_false() {
+                remaining = self.diff(remaining, effective);
+                if line.action == AclAction::Permit {
+                    permit = self.or(permit, effective);
+                }
+            }
+        }
+        permit
+    }
+
     /// Compiles an IPv4 [`IpAccessList`] with object-group references resolved
     /// against `config` directly into FDDs without Cartesian expansion.
     ///
@@ -693,6 +716,29 @@ impl FddArena {
             deny,
             effective_lines,
         }
+    }
+
+    /// Compiles an IPv6 [`Ipv6AccessList`] restricted to `universe`, returning
+    /// the exact `permit & universe` FDD while short-circuiting as soon as
+    /// `universe` is completely covered by earlier ACL lines.
+    pub fn compile_ipv6_acl_restricted(&mut self, acl: &Ipv6AccessList, universe: FddId) -> FddId {
+        let ipv6 = self.encode_ipv6_only();
+        let mut remaining = self.and(universe, ipv6);
+        let mut permit = FddId::FALSE;
+        for line in &acl.lines {
+            if remaining.is_false() {
+                break;
+            }
+            let raw = self.encode_ipv6_acl_line(line);
+            let effective = self.and(raw, remaining);
+            if !effective.is_false() {
+                remaining = self.diff(remaining, effective);
+                if line.action == AclAction::Permit {
+                    permit = self.or(permit, effective);
+                }
+            }
+        }
+        permit
     }
 
     /// Returns the logical complement `!id`.

@@ -85,19 +85,19 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 
 | Metric (6 iters: 1 cold + 5 warm p50) | `hier_config` v4 (Rust) | `hier_config` v4 (`PyO3`) | Batfish `v2026.08.27` (JVM) | Warm Ratio (Rust vs. Batfish) |
 | :--- | ---: | ---: | ---: | :--- |
-| **Cold Total** | **`25.89 ms`** | **`285.05 ms`** | `9.681 s` | **`373.9x` faster** |
-| **Warm p50 Total** | **`18.88 ms`** | **`248.37 ms`** | `6.606 s` | **`349.9x` faster** |
-| `load` / `init_snapshot` *(warm)* | **`5.42 ms`** | **`35.45 ms`** | `4.172 s` | **`769.9x` faster** |
-| `dataplane_converge` *(warm)* | **`1.73 ms`** | **`1.59 ms`** | `111.29 ms` | **`64.3x` faster** |
-| `routes` *(warm)* | **`108.0 us`** | **`112.0 us`** | `124.49 ms` | **`1,153x` faster** |
-| `filterLineReachability` *(32k ACL lines, warm)* | **`1.18 ms`** | **`63.13 ms`** | `272.91 ms` | **`231.9x` faster** |
-| `testFilters` *(32k ACL lines, warm)* | **`741.0 us`** | **`766.0 us`** | `118.88 ms` | **`160.4x` faster** |
-| `searchFilters` *(symbolic BDD, warm)* | **`1.06 ms`** | **`137.53 ms`** | `497.69 ms` | **`468.2x` faster** |
-| `reachability` *(warm)* | **`8.92 ms`** | **`9.51 ms`** | `271.59 ms` | **`30.4x` faster** |
-| `searchRoutePolicies` *(Minesweeper, warm)* | **`30.0 us`** | **`31.0 us`** | `117.39 ms` | **`3,913x` faster** |
-| `compareRoutePolicies` *(Minesweeper, warm)* | **`123.0 us`** | **`147.0 us`** | `115.06 ms` | **`935.5x` faster** |
-| `multipathConsistency` *(warm)* | **`98.0 us`** | **`339.0 us`** | `272.25 ms` | **`2,778x` faster** |
-| `unusedStructures` *(warm)* | **`60.0 us`** | **`50.0 us`** | `115.09 ms` | **`1,918x` faster** |
+| **Cold Total** | **`16.06 ms`** | **`285.05 ms`** | `9.681 s` | **`602.7x` faster** |
+| **Warm p50 Total** | **`9.24 ms`** | **`248.37 ms`** | `6.606 s` | **`714.8x` faster** |
+| `load` / `init_snapshot` *(warm)* | **`5.03 ms`** | **`35.45 ms`** | `4.172 s` | **`829.8x` faster** |
+| `dataplane_converge` *(warm)* | **`520.0 us`** | **`1.59 ms`** | `111.29 ms` | **`214.0x` faster** |
+| `routes` *(warm)* | **`103.0 us`** | **`112.0 us`** | `124.49 ms` | **`1,209x` faster** |
+| `filterLineReachability` *(32k ACL lines, warm)* | **`1.22 ms`** | **`63.13 ms`** | `272.91 ms` | **`223.1x` faster** |
+| `testFilters` *(32k ACL lines, warm)* | **`716.0 us`** | **`766.0 us`** | `118.88 ms` | **`166.0x` faster** |
+| `searchFilters` *(symbolic BDD, warm)* | **`997.0 us`** | **`137.53 ms`** | `497.69 ms` | **`499.2x` faster** |
+| `reachability` *(warm)* | **`219.0 us`** | **`9.51 ms`** | `271.59 ms` | **`1,240x` faster** |
+| `searchRoutePolicies` *(Minesweeper, warm)* | **`25.0 us`** | **`31.0 us`** | `117.39 ms` | **`4,696x` faster** |
+| `compareRoutePolicies` *(Minesweeper, warm)* | **`128.0 us`** | **`147.0 us`** | `115.06 ms` | **`898.9x` faster** |
+| `multipathConsistency` *(warm)* | **`116.0 us`** | **`339.0 us`** | `272.25 ms` | **`2,347x` faster** |
+| `unusedStructures` *(warm)* | **`41.0 us`** | **`50.0 us`** | `115.09 ms` | **`2,807x` faster** |
 | `undefinedReferences` *(warm)* | **`3.0 us`** | **`4.0 us`** | `116.69 ms` | **`38,896x` faster** |
 | **Max RSS / XNU Peak (6 iters)** | **`127.8 MiB / 119.3 MiB`** | **`119.2 MiB`** | `8.44 GiB / 8.42 GiB` | **`67.6x` less RSS** |
 

@@ -159,11 +159,11 @@ pub use vpn_route::{PackedVpnBgpEntry, PackedVpnTable, RouteDistinguisher, Route
 pub use vrf_leak::has_vrf_leaking;
 
 pub(crate) fn parallel_worker_count(item_count: usize) -> usize {
-    if item_count < 16 {
+    if item_count < 64 {
         return 1;
     }
     let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    cpus.min(item_count / 4).max(1)
+    cpus.min(item_count / 16).max(1)
 }
 
 /// Bounded device batch size for parallel FIB compilation so transient per-thread
@@ -180,7 +180,7 @@ type LazyBgpMultiMap =
 struct ConvergedState {
     topology: Arc<SynthesizedTopology>,
     route_arena: Arc<RouteArena>,
-    packed_ribs: BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    packed_ribs: Arc<BTreeMap<String, BTreeMap<String, PackedVrfRib>>>,
     total_rib_routes: usize,
     packed_bgp_loc: BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
     /// Sparse per-`(node, vrf)` packed overrides for prefixes with `> 1` ECMP winner.
@@ -330,12 +330,12 @@ impl Dataplane {
         );
 
         let route_arena = Arc::new(cp.route_arena);
-        let packed_ribs = cp.packed_ribs;
+        let packed_ribs = Arc::new(cp.packed_ribs);
         let total_rib_routes = cp.total_rib_routes;
 
         let (fibs, lazy_fib_slots) = if lazy_fibs {
             let mut slots: BTreeMap<String, BTreeMap<String, OnceLock<VrfFib>>> = BTreeMap::new();
-            for (node, vrfs) in &packed_ribs {
+            for (node, vrfs) in packed_ribs.as_ref() {
                 let mut node_slots = BTreeMap::new();
                 for vrf in vrfs.keys() {
                     node_slots.insert(vrf.clone(), OnceLock::new());

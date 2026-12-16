@@ -696,6 +696,22 @@ fn intern_action_set<T: Eq + std::hash::Hash + Clone>(
     intern: &mut FxHashMap<Vec<T>, u32>,
     actions: Vec<T>,
 ) -> u32 {
+    if intern.is_empty() {
+        if let Some(pos) = action_sets.iter().position(|existing| existing == &actions) {
+            return u32::try_from(pos).unwrap_or_else(|_| unreachable!());
+        }
+        let id = u32::try_from(action_sets.len()).unwrap_or_else(|_| unreachable!());
+        action_sets.push(actions);
+        if action_sets.len() > 16 {
+            for (i, existing) in action_sets.iter().enumerate() {
+                intern.insert(
+                    existing.clone(),
+                    u32::try_from(i).unwrap_or_else(|_| unreachable!()),
+                );
+            }
+        }
+        return id;
+    }
     if let Some(&id) = intern.get(&actions) {
         return id;
     }
@@ -817,6 +833,24 @@ impl BindingBuilder {
     }
 
     fn intern_iface(&mut self, name: &str) -> IfaceOrdinal {
+        if self.iface_map.is_empty() {
+            if let Some(pos) = self.binding.ifaces.iter().position(|s| s == name) {
+                return IfaceOrdinal(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
+            }
+            let ord = IfaceOrdinal(
+                u16::try_from(self.binding.ifaces.len()).unwrap_or_else(|_| unreachable!()),
+            );
+            self.binding.ifaces.push(name.to_string());
+            if self.binding.ifaces.len() > 16 {
+                for (i, s) in self.binding.ifaces.iter().enumerate() {
+                    self.iface_map.insert(
+                        s.clone(),
+                        IfaceOrdinal(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
+                    );
+                }
+            }
+            return ord;
+        }
         if let Some(&ord) = self.iface_map.get(name) {
             return ord;
         }
@@ -832,6 +866,24 @@ impl BindingBuilder {
         let Some(ip) = arp_ip else {
             return NeighborSlot::NONE;
         };
+        if self.neighbor_map.is_empty() {
+            if let Some(pos) = self.binding.neighbors.iter().position(|&n| n == Some(ip)) {
+                return NeighborSlot(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
+            }
+            let slot = NeighborSlot(
+                u16::try_from(self.binding.neighbors.len()).unwrap_or_else(|_| unreachable!()),
+            );
+            self.binding.neighbors.push(Some(ip));
+            if self.binding.neighbors.len() > 16 {
+                for (i, &n) in self.binding.neighbors.iter().enumerate() {
+                    self.neighbor_map.insert(
+                        n,
+                        NeighborSlot(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
+                    );
+                }
+            }
+            return slot;
+        }
         if let Some(&slot) = self.neighbor_map.get(&Some(ip)) {
             return slot;
         }
@@ -844,6 +896,24 @@ impl BindingBuilder {
     }
 
     fn intern_vrf(&mut self, vrf: &str) -> VrfId {
+        if self.vrf_map.is_empty() {
+            if let Some(pos) = self.binding.next_vrfs.iter().position(|s| s == vrf) {
+                return VrfId(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
+            }
+            let id = VrfId(
+                u16::try_from(self.binding.next_vrfs.len()).unwrap_or_else(|_| unreachable!()),
+            );
+            self.binding.next_vrfs.push(vrf.to_string());
+            if self.binding.next_vrfs.len() > 16 {
+                for (i, s) in self.binding.next_vrfs.iter().enumerate() {
+                    self.vrf_map.insert(
+                        s.clone(),
+                        VrfId(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
+                    );
+                }
+            }
+            return id;
+        }
         if let Some(&id) = self.vrf_map.get(vrf) {
             return id;
         }
@@ -1255,7 +1325,7 @@ fn populate_v4_trie(
     mut relativize: impl FnMut(u32) -> Vec<RelativeFibAction>,
     mut to_concrete: impl FnMut(u32) -> Vec<FibAction>,
 ) -> PrefixTrie {
-    let cap = (non_local.len() + shadow.len() + connected_hosts.len()).saturating_mul(2);
+    let cap = (non_local.len() + shadow.len() + connected_hosts.len()).saturating_mul(12);
     let mut trie = PrefixTrie::with_capacity(cap);
     let Some(dom_act_id) = find_dominant_dynamic_action_id(non_local) else {
         let offload_static = non_local.len() <= MAX_STATIC_ONLY_OVERLAY;
