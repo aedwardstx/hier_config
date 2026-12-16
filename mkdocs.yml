@@ -136,6 +136,7 @@ nav:
           - Least-Privilege Policy Synthesis: experimental/verification/excess-reachability-and-policy-synthesis.md
           - Resilience & Recovery Timing: experimental/verification/resilience-and-recovery-timing.md
           - Safe Changes & Agent Gating: experimental/verification/safe-changes-and-agent-gating.md
+          - Scenario-Driven MC/DC Testing Plan: experimental/verification/mcdc-scenario-testing-plan.md
       - Roadmap & Future Designs:
           - Overview: experimental/roadmap/index.md
           - Master Prioritized Backlog: experimental/roadmap/prioritized-master-backlog.md

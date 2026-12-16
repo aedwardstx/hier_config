@@ -39,6 +39,7 @@
 - [Least-Privilege Policy Synthesis](verification/excess-reachability-and-policy-synthesis.md)
 - [Resilience & Recovery Timing](verification/resilience-and-recovery-timing.md)
 - [Safe Changes & Agent Gating](verification/safe-changes-and-agent-gating.md)
+- [Scenario-Driven MC/DC Testing Plan](verification/mcdc-scenario-testing-plan.md)
 
 ## Roadmap & Future Designs
 
