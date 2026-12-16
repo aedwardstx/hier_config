@@ -1,0 +1,36 @@
+{
+  "reason": "Map Batfish filterLineReachability text-formatted Sources/Unreachable_Line columns to hier_config native structured filter_line_reachability columns (node, filter_name, address_family, unreachable_line_index, blocking_lines).",
+  "patch": [
+    {
+      "op": "replace",
+      "path": "/checks/0/expect",
+      "value": {
+        "min_rows": 3,
+        "mode": "subset",
+        "rows": [
+          {
+            "address_family": "ipv4",
+            "blocking_lines": [1],
+            "filter_name": "EXT_EDGE_IN",
+            "node": "fw1-ios",
+            "unreachable_line_index": 2
+          },
+          {
+            "address_family": "ipv4",
+            "blocking_lines": [0],
+            "filter_name": "STD_MGMT",
+            "node": "fw1-ios",
+            "unreachable_line_index": 1
+          },
+          {
+            "address_family": "ipv6",
+            "blocking_lines": [0],
+            "filter_name": "V6_EDGE_IN",
+            "node": "fw1-ios",
+            "unreachable_line_index": 1
+          }
+        ]
+      }
+    }
+  ]
+}
