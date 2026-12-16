@@ -89,6 +89,14 @@ pub struct ZonePolicyRule {
     /// Optional destination network object-group names referenced by this rule.
     #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
     pub dst_object_groups: SharedStrSet,
+    /// Optional Internet Service Database (ISDB) / `SaaS` service names referenced
+    /// by this rule (e.g. `FortiOS` `set internet-service-name "Microsoft-Office365"`).
+    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
+    pub internet_services: SharedStrSet,
+    /// Optional L7 webfilter / URL-filter profile attached to this rule
+    /// (e.g. `FortiOS` `set webfilter-profile "corporate-web"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webfilter_profile: Option<String>,
     /// Permit or deny decision when this rule matches.
     pub action: AclAction,
     /// Administrative status (`true` = enabled, `false` = disabled e.g. `set status disable`).
@@ -116,6 +124,8 @@ impl ZonePolicyRule {
             applications: SharedStrSet::new(),
             src_object_groups: SharedStrSet::new(),
             dst_object_groups: SharedStrSet::new(),
+            internet_services: SharedStrSet::new(),
+            webfilter_profile: None,
             action,
             enabled: true,
             stateful: true,
@@ -186,6 +196,20 @@ impl ZonePolicyRule {
         self
     }
 
+    /// Adds an Internet Service Database (ISDB) selector.
+    #[must_use]
+    pub fn with_internet_service(mut self, service: impl Into<String>) -> Self {
+        self.internet_services.insert(service.into());
+        self
+    }
+
+    /// Attaches an L7 webfilter / URL-filter profile name to this rule.
+    #[must_use]
+    pub fn with_webfilter_profile(mut self, profile: impl Into<String>) -> Self {
+        self.webfilter_profile = Some(profile.into());
+        self
+    }
+
     /// Sets the administrative enabled status of this rule.
     #[must_use]
     pub const fn with_enabled(mut self, enabled: bool) -> Self {
@@ -241,6 +265,166 @@ impl ApplicationGroup {
             name: name.into(),
             members: Vec::new(),
         }
+    }
+}
+
+/// URL match pattern kind for an L7 [`WebfilterUrlEntry`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WebfilterUrlMatchType {
+    /// Substring / prefix host-or-URL match (e.g. `FortiOS` `set type simple`).
+    #[default]
+    Simple,
+    /// Glob wildcard match with `*` and `?` (e.g. `FortiOS` `set type wildcard`).
+    Wildcard,
+    /// Regular expression match (e.g. `FortiOS` `set type regex`).
+    Regex,
+}
+
+/// Action taken when an L7 [`WebfilterUrlEntry`] matches a flow's URL/host.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WebfilterUrlAction {
+    /// Permit the request.
+    Allow,
+    /// Block / deny the request.
+    #[default]
+    Block,
+    /// Exempt the request from further inspection and permit it.
+    Exempt,
+    /// Log and permit the request.
+    Monitor,
+}
+
+/// Single L7 URL filter rule inside a [`WebfilterProfile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebfilterUrlEntry {
+    /// URL or hostname pattern (e.g. `*.bad.example.com`, `example.com/admin`).
+    pub url: String,
+    /// Pattern matching mode.
+    #[serde(default)]
+    pub match_type: WebfilterUrlMatchType,
+    /// Action when matched.
+    #[serde(default)]
+    pub action: WebfilterUrlAction,
+    /// Whether this entry is administratively enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl WebfilterUrlEntry {
+    /// Creates an enabled [`WebfilterUrlEntry`].
+    pub fn new(
+        url: impl Into<String>,
+        match_type: WebfilterUrlMatchType,
+        action: WebfilterUrlAction,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            match_type,
+            action,
+            enabled: true,
+        }
+    }
+
+    /// Evaluates whether this URL entry matches an L7 `host` and/or `url`.
+    #[must_use]
+    pub fn matches_l7(&self, host: Option<&str>, url: Option<&str>) -> bool {
+        if !self.enabled || self.url.is_empty() {
+            return false;
+        }
+        let pattern = self.url.trim().to_ascii_lowercase();
+        let candidates: Vec<String> = [url, host]
+            .into_iter()
+            .flatten()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        match self.match_type {
+            WebfilterUrlMatchType::Simple => candidates
+                .iter()
+                .any(|cand| cand == &pattern || cand.contains(&pattern)),
+            WebfilterUrlMatchType::Wildcard => {
+                candidates.iter().any(|cand| wildcard_match(&pattern, cand))
+            }
+            WebfilterUrlMatchType::Regex => regex::Regex::new(&self.url).is_ok_and(|re| {
+                [url, host]
+                    .into_iter()
+                    .flatten()
+                    .any(|cand| re.is_match(cand))
+            }),
+        }
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=t.len() {
+            if p[i - 1] == '*' {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if p[i - 1] == '?' || p[i - 1] == t[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[p.len()][t.len()]
+}
+
+/// Named L7 webfilter / URL-filter profile (e.g. `FortiOS` `config webfilter profile`
+/// linked to `config webfilter urlfilter`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebfilterProfile {
+    /// Canonical profile name (e.g. `"corporate-web"`).
+    pub name: String,
+    /// Optional vendor table ID (e.g. `FortiOS` `urlfilter-table` ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_filter_id: Option<u32>,
+    /// Ordered URL filter entries evaluated top-down.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<WebfilterUrlEntry>,
+}
+
+impl WebfilterProfile {
+    /// Creates an empty [`WebfilterProfile`] with the given name.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            url_filter_id: None,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Appends a [`WebfilterUrlEntry`] to this profile.
+    #[must_use]
+    pub fn with_entry(mut self, entry: WebfilterUrlEntry) -> Self {
+        self.entries.push(entry);
+        self
+    }
+
+    /// Evaluates ordered URL entries against `(host, url)` and returns the first
+    /// matching [`WebfilterUrlAction`], if any.
+    #[must_use]
+    pub fn evaluate_l7(&self, host: Option<&str>, url: Option<&str>) -> Option<WebfilterUrlAction> {
+        self.entries
+            .iter()
+            .find(|entry| entry.matches_l7(host, url))
+            .map(|entry| entry.action)
     }
 }
 

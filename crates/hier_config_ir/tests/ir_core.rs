@@ -902,6 +902,7 @@ fn build_overallocated_neutral_config() -> NeutralConfig {
     let mut og = NetworkObjectGroup {
         name: "RFC1918".to_string(),
         prefixes: Vec::with_capacity(64),
+        fqdns: Vec::new(),
         nested_groups: Vec::with_capacity(16),
     };
     og.prefixes

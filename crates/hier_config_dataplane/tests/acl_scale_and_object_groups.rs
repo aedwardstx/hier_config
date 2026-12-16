@@ -463,6 +463,7 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
         Arc::new(NetworkObjectGroup {
             name: "NET_A".to_string(),
             prefixes: vec![v4("192.0.2.0/24")],
+            fqdns: Vec::new(),
             nested_groups: vec!["NET_B".to_string()],
         }),
     );
@@ -471,6 +472,7 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
         Arc::new(NetworkObjectGroup {
             name: "NET_B".to_string(),
             prefixes: vec![v4("198.51.100.0/24")],
+            fqdns: Vec::new(),
             nested_groups: vec!["NET_A".to_string()],
         }),
     );
@@ -480,6 +482,7 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
         Arc::new(NetworkObjectGroup {
             name: "EMPTY_A".to_string(),
             prefixes: Vec::new(),
+            fqdns: Vec::new(),
             nested_groups: vec!["EMPTY_B".to_string()],
         }),
     );
@@ -488,6 +491,7 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
         Arc::new(NetworkObjectGroup {
             name: "EMPTY_B".to_string(),
             prefixes: Vec::new(),
+            fqdns: Vec::new(),
             nested_groups: vec!["EMPTY_A".to_string()],
         }),
     );

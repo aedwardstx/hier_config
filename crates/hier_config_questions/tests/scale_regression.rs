@@ -15,7 +15,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hier_config_batfish_compat::{BatfishSnapshotLoader, SnapshotLoadConfig};
+use hier_config_codecs::lower_tree;
+use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
     BgpRouteConstraints, Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix,
     Ipv6Prefix as HsIpv6Prefix, PortRange, PrefixSpaceConstraint, StartLocation, TcpFlags,
@@ -60,16 +61,60 @@ impl Drop for TempSnapshotDir {
     }
 }
 
+fn detect_platform_from_text(text: &str) -> Platform {
+    for line in text.lines().take(5) {
+        let lower = line.trim().to_ascii_lowercase();
+        if lower.contains("rancid-content-type: arista") {
+            return Platform::AristaEos;
+        }
+        if lower.contains("rancid-content-type: fortios") || lower == "config system global" {
+            return Platform::FortinetFortios;
+        }
+        if lower.contains("rancid-content-type: cisco-nx")
+            || lower.starts_with("!command: show running-config")
+            || lower.starts_with("feature ")
+        {
+            return Platform::CiscoNxos;
+        }
+        if lower.contains("rancid-content-type: cisco-xr") {
+            return Platform::CiscoXr;
+        }
+        if lower.contains("rancid-content-type: juniper") {
+            return Platform::JuniperJunos;
+        }
+    }
+    Platform::CiscoIos
+}
+
 fn load_snapshot(dir: &Path) -> hier_config_topology::NetworkSnapshot {
-    let loader = BatfishSnapshotLoader::with_config(
-        SnapshotLoadConfig::new()
-            .with_max_files(1_000)
-            .with_max_total_bytes(64 * 1024 * 1024),
-    );
-    loader
-        .load(dir)
-        .unwrap_or_else(|err| panic!("failed to load snapshot at {}: {err}", dir.display()))
-        .snapshot
+    let configs_dir = dir.join("configs");
+    let mut entries: Vec<PathBuf> = fs::read_dir(&configs_dir)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", configs_dir.display()))
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    entries.sort();
+
+    let mut devices = Vec::with_capacity(entries.len());
+    for path in entries {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("device")
+            .to_string();
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        let platform = detect_platform_from_text(&raw);
+        let tree = Tree::from_str(platform, &raw)
+            .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
+        let dev = lower_tree(&tree)
+            .unwrap_or_else(|err| panic!("failed to lower {}: {err}", path.display()));
+        devices.push((name, dev));
+    }
+
+    let mut snap = hier_config_topology::NetworkSnapshot::new();
+    snap.insert_devices(devices);
+    snap
 }
 
 fn write_cfg(configs_dir: &Path, filename: &str, body: &str) {

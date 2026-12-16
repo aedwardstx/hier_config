@@ -12,8 +12,9 @@ use hier_config_dataplane::{
     TcpFlags,
 };
 use hier_config_ir::{
-    AclAction, IpPrefix, Ipv4Prefix, Ipv6Prefix, LowerError, LoweringMode, LoweringOptions,
-    NeutralDeviceConfig, ResidualConfig, RoutePolicyAction, StructureKind,
+    AclAction, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, LowerError, LoweringMode,
+    LoweringOptions, NeutralDeviceConfig, PortRange, ResidualConfig, RoutePolicyAction,
+    StructureKind,
 };
 use hier_config_questions::{
     BgpRibQuestion, BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion,
@@ -33,8 +34,8 @@ use hier_config_questions::{
     ZonePoliciesQuestion,
 };
 use hier_config_topology::{
-    DeviceSource, HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
-    SynthesizedTopology,
+    DeviceSource, HostEndpoint, IsdbServiceEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot,
+    NodeInterface, SynthesizedTopology,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -610,6 +611,73 @@ impl PyNetworkSnapshot {
             self.invalidate_cache()?;
         }
         Ok(count)
+    }
+
+    /// Registers offline point-in-time FQDN / wildcard-FQDN -> IP CIDR prefix
+    /// resolutions on this snapshot and invalidates cached dataplane state.
+    #[pyo3(signature = (resolutions))]
+    #[gen_stub(override_return_type(type_repr="None", imports=()))]
+    fn set_fqdn_resolutions(
+        &self,
+        #[gen_stub(override_type(type_repr="dict[str, list[str]]", imports=()))]
+        resolutions: BTreeMap<String, Vec<String>>,
+    ) -> PyResult<()> {
+        let mut parsed = Vec::with_capacity(resolutions.len());
+        for (fqdn, raw_prefixes) in resolutions {
+            let mut prefixes = Vec::with_capacity(raw_prefixes.len());
+            for raw in raw_prefixes {
+                let pfx: IpPrefix = raw.trim().parse().map_err(|e| {
+                    PyValueError::new_err(format!("invalid prefix '{raw}' for FQDN '{fqdn}': {e}"))
+                })?;
+                prefixes.push(pfx);
+            }
+            parsed.push((fqdn, prefixes));
+        }
+        let mut guard = self.inner.write_py()?;
+        let updated = NetworkSnapshot::clone(&guard).with_fqdn_resolutions(parsed);
+        *guard = Arc::new(updated);
+        drop(guard);
+        self.invalidate_cache()?;
+        Ok(())
+    }
+
+    /// Registers offline point-in-time ISDB service -> `(prefix, protocol, port_range)`
+    /// endpoint resolutions on this snapshot and invalidates cached dataplane state.
+    #[pyo3(signature = (resolutions))]
+    #[gen_stub(override_return_type(type_repr="None", imports=()))]
+    fn set_isdb_resolutions(
+        &self,
+        #[gen_stub(override_type(type_repr="dict[str, list[tuple[str, str, tuple[int, int] | None]]]", imports=()))]
+        resolutions: BTreeMap<String, Vec<(String, String, Option<(u16, u16)>)>>,
+    ) -> PyResult<()> {
+        let mut parsed = Vec::with_capacity(resolutions.len());
+        for (service, raw_eps) in resolutions {
+            let mut eps = Vec::with_capacity(raw_eps.len());
+            for (raw_pfx, raw_proto, raw_port) in raw_eps {
+                let prefix: IpPrefix = raw_pfx.trim().parse().map_err(|e| {
+                    PyValueError::new_err(format!(
+                        "invalid prefix '{raw_pfx}' for ISDB '{service}': {e}"
+                    ))
+                })?;
+                let protocol = parse_isdb_protocol(&raw_proto)?;
+                let dst_port = match raw_port {
+                    Some((start, end)) => Some(PortRange::new(start, end).map_err(|e| {
+                        PyValueError::new_err(format!(
+                            "invalid port range ({start}, {end}) for ISDB '{service}': {e}"
+                        ))
+                    })?),
+                    None => None,
+                };
+                eps.push(IsdbServiceEndpoint::new(prefix, protocol, dst_port));
+            }
+            parsed.push((service, eps));
+        }
+        let mut guard = self.inner.write_py()?;
+        let updated = NetworkSnapshot::clone(&guard).with_isdb_resolutions(parsed);
+        *guard = Arc::new(updated);
+        drop(guard);
+        self.invalidate_cache()?;
+        Ok(())
     }
 
     /// Binds `acl_name` to `interface_name` on `device_name` (for what-if `fork()`
@@ -2436,6 +2504,25 @@ impl PyNetworkSnapshot {
             guard.devices().len(),
             guard.hosts().len(),
         ))
+    }
+}
+
+fn parse_isdb_protocol(raw: &str) -> PyResult<IpProtocol> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "any" | "ip" => Ok(IpProtocol::Any),
+        "tcp" => Ok(IpProtocol::Tcp),
+        "udp" => Ok(IpProtocol::Udp),
+        "icmp" => Ok(IpProtocol::Icmp),
+        "icmpv6" => Ok(IpProtocol::Icmpv6),
+        "gre" => Ok(IpProtocol::Gre),
+        "esp" => Ok(IpProtocol::Esp),
+        "ah" => Ok(IpProtocol::Ah),
+        "ospf" => Ok(IpProtocol::Ospf),
+        other => other
+            .parse::<u8>()
+            .map(IpProtocol::Number)
+            .map_err(|_| PyValueError::new_err(format!("unsupported ISDB protocol '{trimmed}'"))),
     }
 }
 

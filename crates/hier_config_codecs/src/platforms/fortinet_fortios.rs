@@ -138,6 +138,9 @@ impl PlatformCodec for FortinetFortiosCodec {
                 "config firewall address" => {
                     lower_firewall_address(canonical_tree, child_id, &mut model, consumed);
                 }
+                "config firewall wildcard-fqdn custom" => {
+                    lower_firewall_wildcard_fqdn(canonical_tree, child_id, &mut model, consumed);
+                }
                 "config firewall addrgrp" => {
                     lower_firewall_addrgrp(canonical_tree, child_id, &mut model, consumed);
                 }
@@ -1187,11 +1190,16 @@ fn lower_firewall_address(
             if let Some(pfx) = parse_fortios_ipv4(text, "set subnet ") {
                 group.prefixes.push(pfx);
                 consumed.mark(child_id);
+            } else if let Some(fqdn_rest) = text.strip_prefix("set fqdn ") {
+                let fqdn = strip_quotes(fqdn_rest);
+                if !fqdn.is_empty() && !group.fqdns.iter().any(|f| f.eq_ignore_ascii_case(fqdn)) {
+                    group.fqdns.push(fqdn.to_string());
+                }
+                consumed.mark(child_id);
             } else if matches!(
                 text,
                 "set type ipmask" | "set type iprange" | "set type fqdn"
-            ) || text.starts_with("set fqdn ")
-            {
+            ) {
                 consumed.mark(child_id);
             } else if let Some(ip_s) = text.strip_prefix("set start-ip ")
                 && let Ok(ip) = ip_s.trim().parse::<Ipv4Addr>()
@@ -1210,6 +1218,57 @@ fn lower_firewall_address(
             group.prefixes.extend(ipv4_range_to_prefixes(s, e));
             for id in range_ids {
                 consumed.mark(id);
+            }
+        }
+    }
+}
+
+fn lower_firewall_wildcard_fqdn(
+    tree: &Tree,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for edit_id in tree.arena[node_id].children.iter() {
+        let Some(edit_node) = tree.get(edit_id) else {
+            continue;
+        };
+        let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
+            continue;
+        };
+        let name = strip_quotes(rest).to_string();
+        if name.is_empty() {
+            continue;
+        }
+        consumed.record_definition(
+            StructureId::new(StructureKind::NetworkObjectGroup, &name),
+            edit_id,
+        );
+        let group = std::sync::Arc::make_mut(
+            model
+                .network_object_groups
+                .entry(name.clone())
+                .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(&name))),
+        );
+        let children: Vec<NodeId> = tree.arena[edit_id].children.iter().collect();
+        if children.is_empty() {
+            consumed.mark(edit_id);
+            continue;
+        }
+        for child_id in children {
+            let Some(child) = tree.get(child_id) else {
+                continue;
+            };
+            if !child.is_leaf() {
+                continue;
+            }
+            let text = child.text.trim();
+            if let Some(fqdn_rest) = text.strip_prefix("set wildcard-fqdn ") {
+                let fqdn = strip_quotes(fqdn_rest);
+                if !fqdn.is_empty() && !group.fqdns.iter().any(|f| f.eq_ignore_ascii_case(fqdn)) {
+                    group.fqdns.push(fqdn.to_string());
+                }
+                consumed.mark(child_id);
             }
         }
     }
@@ -2524,10 +2583,26 @@ fn emit_firewall_object_groups(
     tree: &mut Tree,
     groups: &hier_config_ir::CatalogMap<NetworkObjectGroup>,
 ) -> Result<(), RenderError> {
+    let wildcard_fqdn_groups: Vec<&NetworkObjectGroup> = groups
+        .values()
+        .map(std::sync::Arc::as_ref)
+        .filter(|g| {
+            g.prefixes.is_empty()
+                && g.nested_groups.is_empty()
+                && !g.fqdns.is_empty()
+                && g.fqdns.iter().all(|f| f.starts_with("*."))
+        })
+        .collect();
     let addr_groups: Vec<&NetworkObjectGroup> = groups
         .values()
         .map(std::sync::Arc::as_ref)
-        .filter(|g| !g.prefixes.is_empty() || g.nested_groups.is_empty())
+        .filter(|g| {
+            (!g.prefixes.is_empty() || g.nested_groups.is_empty())
+                && !(g.prefixes.is_empty()
+                    && g.nested_groups.is_empty()
+                    && !g.fqdns.is_empty()
+                    && g.fqdns.iter().all(|f| f.starts_with("*.")))
+        })
         .collect();
     if !addr_groups.is_empty() {
         let section = tree.add_child(tree.root, "config firewall address", false, false)?;
@@ -2544,6 +2619,26 @@ fn emit_firewall_object_groups(
                         false,
                     )?;
                 }
+            } else if !group.fqdns.is_empty() {
+                tree.add_child(edit, "set type fqdn", false, false)?;
+                for fqdn in &group.fqdns {
+                    tree.add_child(edit, &format!("set fqdn \"{fqdn}\""), false, false)?;
+                }
+            }
+        }
+    }
+    if !wildcard_fqdn_groups.is_empty() {
+        let section = tree.add_child(
+            tree.root,
+            "config firewall wildcard-fqdn custom",
+            false,
+            false,
+        )?;
+        for group in wildcard_fqdn_groups {
+            let edit =
+                tree.add_child(section, &format!("edit \"{}\"", group.name), false, false)?;
+            for fqdn in &group.fqdns {
+                tree.add_child(edit, &format!("set wildcard-fqdn \"{fqdn}\""), false, false)?;
             }
         }
     }

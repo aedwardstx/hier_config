@@ -16,7 +16,8 @@ use crate::stp::StpTopology;
 use hier_config_core::Platform;
 use hier_config_ir::{
     AclStore, BgpOrigin, CanonicalIpv4Acl, CanonicalIpv6Acl, DEFAULT_VRF, IpAccessList, IpPrefix,
-    Ipv4Prefix, Ipv6AccessList, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
+    IpProtocol, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig,
+    NeutralInterface, PortRange,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -279,6 +280,89 @@ impl DeviceSource {
     }
 }
 
+/// Resolved Internet Service Database (ISDB) / `SaaS` service endpoint tuple
+/// supplied offline to a [`NetworkSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IsdbServiceEndpoint {
+    /// Resolved destination IPv4 or IPv6 CIDR prefix.
+    pub prefix: IpPrefix,
+    /// Matched IP protocol (defaults to [`IpProtocol::Any`]).
+    #[serde(default)]
+    pub protocol: IpProtocol,
+    /// Optional matched destination L4 port range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_port: Option<PortRange>,
+}
+
+impl IsdbServiceEndpoint {
+    /// Creates a new [`IsdbServiceEndpoint`].
+    pub const fn new(prefix: IpPrefix, protocol: IpProtocol, dst_port: Option<PortRange>) -> Self {
+        Self {
+            prefix,
+            protocol,
+            dst_port,
+        }
+    }
+}
+
+/// Deterministic, offline point-in-time runtime resolution table attached to a
+/// [`NetworkSnapshot`] for FQDN / wildcard-FQDN address objects and Internet
+/// Service Database (ISDB) firewall selectors.
+///
+/// Keys are canonicalized to lowercase ASCII on insertion and lookup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeResolutions {
+    /// Lowercase FQDN / wildcard-FQDN hostname -> resolved IPv4/IPv6 prefixes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fqdn_resolutions: BTreeMap<String, Vec<IpPrefix>>,
+    /// Lowercase ISDB service name -> resolved `(prefix, protocol, dst_port)` endpoints.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub isdb_resolutions: BTreeMap<String, Vec<IsdbServiceEndpoint>>,
+}
+
+impl RuntimeResolutions {
+    /// Creates an empty [`RuntimeResolutions`] table.
+    pub const fn new() -> Self {
+        Self {
+            fqdn_resolutions: BTreeMap::new(),
+            isdb_resolutions: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `true` if no FQDN or ISDB resolutions are registered.
+    pub fn is_empty(&self) -> bool {
+        self.fqdn_resolutions.is_empty() && self.isdb_resolutions.is_empty()
+    }
+
+    /// Registers resolved IP prefixes for `fqdn` (case-insensitive).
+    pub fn insert_fqdn(&mut self, fqdn: impl Into<String>, prefixes: Vec<IpPrefix>) {
+        let key = fqdn.into().trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.fqdn_resolutions.insert(key, prefixes);
+        }
+    }
+
+    /// Registers resolved ISDB endpoints for `service` (case-insensitive).
+    pub fn insert_isdb(&mut self, service: impl Into<String>, endpoints: Vec<IsdbServiceEndpoint>) {
+        let key = service.into().trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.isdb_resolutions.insert(key, endpoints);
+        }
+    }
+
+    /// Looks up resolved IP prefixes for `fqdn` (case-insensitive).
+    pub fn resolve_fqdn(&self, fqdn: &str) -> Option<&[IpPrefix]> {
+        let key = fqdn.trim().to_ascii_lowercase();
+        self.fqdn_resolutions.get(&key).map(Vec::as_slice)
+    }
+
+    /// Looks up resolved ISDB endpoints for `service` (case-insensitive).
+    pub fn resolve_isdb(&self, service: &str) -> Option<&[IsdbServiceEndpoint]> {
+        let key = service.trim().to_ascii_lowercase();
+        self.isdb_resolutions.get(&key).map(Vec::as_slice)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct NetworkSnapshotData {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -291,6 +375,8 @@ struct NetworkSnapshotData {
     external_bgp_announcements: Vec<ExternalBgpAnnouncement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     endpoint_locations: Vec<EndpointLocation>,
+    #[serde(default, skip_serializing_if = "RuntimeResolutions::is_empty")]
+    resolutions: RuntimeResolutions,
     #[serde(skip)]
     acl_cache: SnapshotAclCache,
     #[serde(skip)]
@@ -306,6 +392,7 @@ impl PartialEq for NetworkSnapshotData {
             && self.layer1 == other.layer1
             && self.external_bgp_announcements == other.external_bgp_announcements
             && self.endpoint_locations == other.endpoint_locations
+            && self.resolutions == other.resolutions
     }
 }
 
@@ -318,6 +405,7 @@ impl NetworkSnapshotData {
             && self.layer1.is_none()
             && self.external_bgp_announcements.is_empty()
             && self.endpoint_locations.is_empty()
+            && self.resolutions.is_empty()
     }
 }
 
@@ -325,6 +413,7 @@ static EMPTY_DEVICES: BTreeMap<String, NeutralDeviceConfig> = BTreeMap::new();
 static EMPTY_HOSTS: BTreeMap<String, HostEndpoint> = BTreeMap::new();
 static EMPTY_ACL_STORE: AclStore = AclStore::new();
 static EMPTY_DEVICE_SOURCES: BTreeMap<String, DeviceSource> = BTreeMap::new();
+static EMPTY_RESOLUTIONS: RuntimeResolutions = RuntimeResolutions::new();
 
 /// Immutable collection of named device configurations, end-hosts, and
 /// optional explicit Layer 1 physical wiring.
@@ -399,6 +488,61 @@ impl NetworkSnapshot {
         let data = self.data_mut();
         data.policy_cache.intern_device_in_place(&name, &mut config);
         data.devices.insert(name, config);
+        self
+    }
+
+    /// Returns the point-in-time FQDN and ISDB [`RuntimeResolutions`] attached to this snapshot.
+    pub fn resolutions(&self) -> &RuntimeResolutions {
+        self.inner
+            .as_deref()
+            .map_or(&EMPTY_RESOLUTIONS, |data| &data.resolutions)
+    }
+
+    /// Registers resolved IP prefixes for a single FQDN / wildcard-FQDN hostname.
+    #[must_use]
+    pub fn with_fqdn_resolution(
+        mut self,
+        fqdn: impl Into<String>,
+        prefixes: Vec<IpPrefix>,
+    ) -> Self {
+        self.data_mut().resolutions.insert_fqdn(fqdn, prefixes);
+        self
+    }
+
+    /// Registers a batch of FQDN / wildcard-FQDN -> IP prefix resolutions.
+    #[must_use]
+    pub fn with_fqdn_resolutions(
+        mut self,
+        entries: impl IntoIterator<Item = (String, Vec<IpPrefix>)>,
+    ) -> Self {
+        let res = &mut self.data_mut().resolutions;
+        for (fqdn, prefixes) in entries {
+            res.insert_fqdn(fqdn, prefixes);
+        }
+        self
+    }
+
+    /// Registers resolved endpoints for a single ISDB service name.
+    #[must_use]
+    pub fn with_isdb_resolution(
+        mut self,
+        service: impl Into<String>,
+        endpoints: Vec<IsdbServiceEndpoint>,
+    ) -> Self {
+        self.data_mut().resolutions.insert_isdb(service, endpoints);
+        self
+    }
+
+    /// Registers a batch of ISDB service -> endpoint resolutions.
+    #[must_use]
+    pub fn with_isdb_resolutions(
+        mut self,
+        entries: impl IntoIterator<Item = (String, Vec<IsdbServiceEndpoint>)>,
+    ) -> Self {
+        let res = &mut self.data_mut().resolutions;
+        for (service, endpoints) in entries {
+            res.insert_isdb(service, endpoints);
+        }
         self
     }
 

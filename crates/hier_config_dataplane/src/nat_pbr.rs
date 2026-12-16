@@ -11,7 +11,7 @@ use hier_config_ir::{
     Ipv6Prefix as IrIpv6Prefix, NatDirection, NatKind, NatRule, NeutralConfig, PbrEntry,
     ServiceObjectEntry,
 };
-use hier_config_topology::NodeInterface;
+use hier_config_topology::{NodeInterface, RuntimeResolutions};
 
 use crate::Dataplane;
 use crate::acl::{compile_acl_to_bdds, test_filter};
@@ -28,6 +28,17 @@ use crate::header_space::{Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix};
 /// packets).
 #[must_use]
 pub fn expand_object_groups(config: &NeutralConfig, acl: &IpAccessList) -> IpAccessList {
+    expand_object_groups_with_resolutions(config, acl, None)
+}
+
+/// Like [`expand_object_groups`], additionally hydrating FQDN / wildcard-FQDN
+/// entries inside [`hier_config_ir::NetworkObjectGroup`]s using `resolutions`.
+#[must_use]
+pub fn expand_object_groups_with_resolutions(
+    config: &NeutralConfig,
+    acl: &IpAccessList,
+    resolutions: Option<&RuntimeResolutions>,
+) -> IpAccessList {
     let mut expanded_lines = Vec::with_capacity(acl.lines.len());
     for line in &acl.lines {
         if line.src_object_group.is_none()
@@ -39,17 +50,21 @@ pub fn expand_object_groups(config: &NeutralConfig, acl: &IpAccessList) -> IpAcc
         }
 
         let srcs: Vec<Option<IrIpv4Prefix>> = match &line.src_object_group {
-            Some(group_name) => resolve_network_object_group(config, group_name)
-                .into_iter()
-                .map(Some)
-                .collect(),
+            Some(group_name) => {
+                resolve_network_object_group_v4_with_resolutions(config, group_name, resolutions)
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            }
             None => vec![line.src_prefix],
         };
         let dsts: Vec<Option<IrIpv4Prefix>> = match &line.dst_object_group {
-            Some(group_name) => resolve_network_object_group(config, group_name)
-                .into_iter()
-                .map(Some)
-                .collect(),
+            Some(group_name) => {
+                resolve_network_object_group_v4_with_resolutions(config, group_name, resolutions)
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            }
             None => vec![line.dst_prefix],
         };
         let services: Vec<ServiceObjectEntry> = match &line.service_object_group {
@@ -116,32 +131,80 @@ pub fn expand_object_groups_cow<'a>(
 /// cycle detection, returning deduplicated IPv4 prefixes in deterministic order.
 #[must_use]
 pub fn resolve_network_object_group(config: &NeutralConfig, name: &str) -> Vec<IrIpv4Prefix> {
+    resolve_network_object_group_v4_with_resolutions(config, name, None)
+}
+
+/// Resolves a named [`hier_config_ir::NetworkObjectGroup`] recursively with
+/// cycle detection, hydrating any FQDN / wildcard-FQDN hostnames via `resolutions`
+/// and returning deduplicated IPv4/IPv6 [`IrIpPrefix`] values.
+#[must_use]
+pub fn resolve_network_object_group_with_resolutions(
+    config: &NeutralConfig,
+    name: &str,
+    resolutions: Option<&RuntimeResolutions>,
+) -> Vec<IrIpPrefix> {
     let mut visiting = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    collect_network_group(config, name, &mut visiting, &mut seen, &mut out);
+    collect_network_group_ip(
+        config,
+        name,
+        resolutions,
+        &mut visiting,
+        &mut seen,
+        &mut out,
+    );
     out
 }
 
-fn collect_network_group<'a>(
+/// Resolves a named [`hier_config_ir::NetworkObjectGroup`] recursively into IPv4
+/// prefixes, hydrating IPv4 FQDN resolutions from `resolutions`.
+#[must_use]
+pub fn resolve_network_object_group_v4_with_resolutions(
+    config: &NeutralConfig,
+    name: &str,
+    resolutions: Option<&RuntimeResolutions>,
+) -> Vec<IrIpv4Prefix> {
+    resolve_network_object_group_with_resolutions(config, name, resolutions)
+        .into_iter()
+        .filter_map(|p| match p {
+            IrIpPrefix::V4(v4) => Some(v4),
+            IrIpPrefix::V6(_) => None,
+        })
+        .collect()
+}
+
+fn collect_network_group_ip<'a>(
     config: &'a NeutralConfig,
     name: &'a str,
+    resolutions: Option<&RuntimeResolutions>,
     visiting: &mut BTreeSet<&'a str>,
-    seen: &mut BTreeSet<IrIpv4Prefix>,
-    out: &mut Vec<IrIpv4Prefix>,
+    seen: &mut BTreeSet<IrIpPrefix>,
+    out: &mut Vec<IrIpPrefix>,
 ) {
     if !visiting.insert(name) {
         return;
     }
     if let Some(group) = config.network_object_groups.get(name) {
         for &prefix in &group.prefixes {
-            let canon = prefix.canonical();
+            let canon = IrIpPrefix::V4(prefix.canonical());
             if seen.insert(canon) {
                 out.push(canon);
             }
         }
+        if let Some(res) = resolutions {
+            for fqdn in &group.fqdns {
+                if let Some(resolved) = res.resolve_fqdn(fqdn) {
+                    for &pfx in resolved {
+                        if seen.insert(pfx) {
+                            out.push(pfx);
+                        }
+                    }
+                }
+            }
+        }
         for nested in &group.nested_groups {
-            collect_network_group(config, nested, visiting, seen, out);
+            collect_network_group_ip(config, nested, resolutions, visiting, seen, out);
         }
     }
     visiting.remove(name);

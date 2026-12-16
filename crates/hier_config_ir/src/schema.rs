@@ -5,7 +5,9 @@ use crate::eigrp_rip::{EigrpInterfaceConfig, EigrpProcess, RipProcess};
 use crate::evpn::{
     EvpnType2Route, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
-use crate::firewall::{ApplicationGroup, FirewallSessionConfig, SecurityZone, ZonePolicyRule};
+use crate::firewall::{
+    ApplicationGroup, FirewallSessionConfig, SecurityZone, WebfilterProfile, ZonePolicyRule,
+};
 use crate::ipv6_routing::{Ospfv3InterfaceConfig, Ospfv3Process};
 use crate::isis::{IsisInterfaceConfig, IsisProcess};
 use crate::linux_tc::{LinuxMangleRule, LinuxPolicyRule, LinuxTrafficControl};
@@ -739,6 +741,9 @@ pub struct NeutralConfig {
     /// Ordered zone-to-zone firewall policy rules (per-rule content-addressable via [`Arc`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zone_policies: Vec<Arc<ZonePolicyRule>>,
+    /// Named L7 webfilter / URL-filter profiles keyed by profile name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub webfilter_profiles: BTreeMap<String, WebfilterProfile>,
     /// Device-level stateful firewall session tracking configuration.
     #[serde(default, skip_serializing_if = "FirewallSessionConfig::is_default")]
     pub firewall_sessions: FirewallSessionConfig,

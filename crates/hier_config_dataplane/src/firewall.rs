@@ -7,8 +7,9 @@ use std::net::IpAddr;
 use hier_config_ir::firewall::ApplicationGroup;
 use hier_config_ir::{
     AclAction, IpPrefix, IpProtocol, NeutralConfig, PortRange as IrPortRange, SecurityZone,
-    ServiceObjectEntry, ZonePolicyRule, resolve_firewall_application,
+    ServiceObjectEntry, WebfilterUrlAction, ZonePolicyRule, resolve_firewall_application,
 };
+use hier_config_topology::{IsdbServiceEndpoint, RuntimeResolutions};
 use serde::{Deserialize, Serialize};
 
 use crate::acl::ShadowedLine;
@@ -17,7 +18,50 @@ use crate::header_space::{
     Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
     PortRange as HsPortRange, TcpFlags,
 };
-use crate::nat_pbr::{resolve_network_object_group, resolve_service_object_group};
+use crate::nat_pbr::{resolve_network_object_group_with_resolutions, resolve_service_object_group};
+
+/// Optional Layer 7 flow metadata (TLS SNI, HTTP `Host`, HTTP URL) used to
+/// evaluate L7 webfilter / URL-filter profiles during concrete firewall checks.
+///
+/// Kept separate from [`Flow`] so [`Flow`] remains `Copy` on the L3/L4 hot path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L7FlowContext {
+    /// Optional TLS Server Name Indication (SNI) hostname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_sni: Option<String>,
+    /// Optional HTTP `Host` header hostname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_host: Option<String>,
+    /// Optional full HTTP/HTTPS URL or host+path (e.g. `example.com/admin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_url: Option<String>,
+}
+
+impl L7FlowContext {
+    /// Creates an [`L7FlowContext`] with an HTTP URL.
+    pub fn with_url(url: impl Into<String>) -> Self {
+        Self {
+            tls_sni: None,
+            http_host: None,
+            http_url: Some(url.into()),
+        }
+    }
+
+    /// Creates an [`L7FlowContext`] with a TLS SNI / host name.
+    pub fn with_host(host: impl Into<String>) -> Self {
+        Self {
+            tls_sni: None,
+            http_host: Some(host.into()),
+            http_url: None,
+        }
+    }
+
+    /// Returns the effective L7 hostname (`http_host` preferred over `tls_sni`).
+    #[must_use]
+    pub fn effective_host(&self) -> Option<&str> {
+        self.http_host.as_deref().or(self.tls_sni.as_deref())
+    }
+}
 
 /// A single stateful firewall session installed when a forward packet matches
 /// a stateful permit [`ZonePolicyRule`].
@@ -215,6 +259,31 @@ pub fn evaluate_zone_transition(
     flow: Flow,
     sessions: Option<&mut FirewallSessionTable>,
 ) -> Option<ZonePolicyDecision> {
+    evaluate_zone_transition_with_context(
+        node,
+        config,
+        ingress_iface,
+        egress_iface,
+        flow,
+        sessions,
+        None,
+        None,
+    )
+}
+
+/// Evaluates security-zone policies for a packet on `node` with optional offline
+/// FQDN/ISDB [`RuntimeResolutions`] and L7 [`L7FlowContext`] webfilter evaluation.
+#[expect(clippy::too_many_arguments)]
+pub fn evaluate_zone_transition_with_context(
+    node: &str,
+    config: &NeutralConfig,
+    ingress_iface: Option<&str>,
+    egress_iface: &str,
+    flow: Flow,
+    sessions: Option<&mut FirewallSessionTable>,
+    resolutions: Option<&RuntimeResolutions>,
+    l7: Option<&L7FlowContext>,
+) -> Option<ZonePolicyDecision> {
     if config.security_zones.is_empty() && config.zone_policies.is_empty() {
         return None;
     }
@@ -239,14 +308,21 @@ pub fn evaluate_zone_transition(
 
     // 2. Evaluate explicit zone policy rules top-down (8-wide SIMD fast path for
     //    pure single-prefix/port IPv4 rules).
-    if let Some(matched_rule) = find_first_matching_zone_rule(
-        &config.zone_policies,
-        &src_zone.name,
-        &dst_zone.name,
-        flow,
-        &config.application_groups,
-    ) {
-        if matched_rule.action == AclAction::Permit
+    if let Some(matched_rule) =
+        find_first_matching_zone_rule(config, &src_zone.name, &dst_zone.name, flow, resolutions)
+    {
+        let mut effective_action = matched_rule.action;
+        if effective_action == AclAction::Permit
+            && let (Some(profile_name), Some(l7_ctx)) = (&matched_rule.webfilter_profile, l7)
+            && let Some(profile) = config.webfilter_profiles.get(profile_name)
+            && matches!(
+                profile.evaluate_l7(l7_ctx.effective_host(), l7_ctx.http_url.as_deref()),
+                Some(WebfilterUrlAction::Block)
+            )
+        {
+            effective_action = AclAction::Deny;
+        }
+        if effective_action == AclAction::Permit
             && matched_rule.stateful
             && config.firewall_sessions.enabled
             && let Some(table) = sessions
@@ -262,7 +338,7 @@ pub fn evaluate_zone_transition(
         return Some(ZonePolicyDecision {
             src_zone: src_zone.name.clone(),
             dst_zone: dst_zone.name.clone(),
-            action: matched_rule.action,
+            action: effective_action,
             rule_name: Some(matched_rule.name.clone()),
             matched_session: false,
         });
@@ -291,6 +367,9 @@ pub fn zone_rule_matches_flow(rule: &ZonePolicyRule, flow: Flow) -> bool {
 
 fn is_simd_ipv4_zone_rule(rule: &ZonePolicyRule, flow_is_tcp_or_udp: bool) -> bool {
     rule.applications.is_empty()
+        && rule.src_object_groups.is_empty()
+        && rule.dst_object_groups.is_empty()
+        && rule.internet_services.is_empty()
         && rule.src_prefixes.len() <= 1
         && rule
             .src_prefixes
@@ -362,12 +441,13 @@ fn match_zone_batch_simd(
 }
 
 fn find_first_matching_zone_rule<'a>(
-    policies: &'a [std::sync::Arc<ZonePolicyRule>],
+    config: &'a NeutralConfig,
     src_zone: &str,
     dst_zone: &str,
     flow: Flow,
-    application_groups: &BTreeMap<String, ApplicationGroup>,
+    resolutions: Option<&RuntimeResolutions>,
 ) -> Option<&'a ZonePolicyRule> {
+    let policies = &config.zone_policies;
     if let (IpAddr::V4(src_v4), IpAddr::V4(dst_v4)) = (flow.src_ip, flow.dst_ip)
         && policies.len() >= 8
     {
@@ -379,7 +459,7 @@ fn find_first_matching_zone_rule<'a>(
 
         for rule_arc in policies {
             let rule = rule_arc.as_ref();
-            if !rule.matches_zones(src_zone, dst_zone) {
+            if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
                 continue;
             }
             if is_simd_ipv4_zone_rule(rule, is_tcp_udp) {
@@ -394,18 +474,18 @@ fn find_first_matching_zone_rule<'a>(
                 }
             } else {
                 for pending in batch.iter().take(batch_len).flatten() {
-                    if zone_rule_matches_flow_with_groups(pending, flow, application_groups) {
+                    if zone_rule_matches_flow_with_context(pending, flow, config, resolutions) {
                         return Some(pending);
                     }
                 }
                 batch_len = 0;
-                if zone_rule_matches_flow_with_groups(rule, flow, application_groups) {
+                if zone_rule_matches_flow_with_context(rule, flow, config, resolutions) {
                     return Some(rule);
                 }
             }
         }
         for pending in batch.iter().take(batch_len).flatten() {
-            if zone_rule_matches_flow_with_groups(pending, flow, application_groups) {
+            if zone_rule_matches_flow_with_context(pending, flow, config, resolutions) {
                 return Some(pending);
             }
         }
@@ -413,9 +493,108 @@ fn find_first_matching_zone_rule<'a>(
     }
 
     policies.iter().map(std::sync::Arc::as_ref).find(|rule| {
-        rule.matches_zones(src_zone, dst_zone)
-            && zone_rule_matches_flow_with_groups(rule, flow, application_groups)
+        rule.enabled
+            && rule.matches_zones(src_zone, dst_zone)
+            && zone_rule_matches_flow_with_context(rule, flow, config, resolutions)
     })
+}
+
+/// Evaluates whether a single [`ZonePolicyRule`]'s header selectors match `flow`,
+/// resolving object-groups (including FQDN resolutions), ISDB services, and
+/// application groups from `config` and `resolutions`.
+#[must_use]
+pub fn zone_rule_matches_flow_with_context(
+    rule: &ZonePolicyRule,
+    flow: Flow,
+    config: &NeutralConfig,
+    resolutions: Option<&RuntimeResolutions>,
+) -> bool {
+    if !rule.src_prefixes.is_empty() || !rule.src_object_groups.is_empty() {
+        let direct_match = rule
+            .src_prefixes
+            .iter()
+            .any(|pfx| ip_prefix_contains(*pfx, flow.src_ip));
+        let group_match = !direct_match
+            && rule.src_object_groups.iter().any(|group| {
+                resolve_network_object_group_with_resolutions(config, group, resolutions)
+                    .into_iter()
+                    .any(|pfx| ip_prefix_contains(pfx, flow.src_ip))
+            });
+        if !direct_match && !group_match {
+            return false;
+        }
+    }
+
+    if !rule.dst_prefixes.is_empty() || !rule.dst_object_groups.is_empty() {
+        let direct_match = rule
+            .dst_prefixes
+            .iter()
+            .any(|pfx| ip_prefix_contains(*pfx, flow.dst_ip));
+        let group_match = !direct_match
+            && rule.dst_object_groups.iter().any(|group| {
+                resolve_network_object_group_with_resolutions(config, group, resolutions)
+                    .into_iter()
+                    .any(|pfx| ip_prefix_contains(pfx, flow.dst_ip))
+            });
+        if !direct_match && !group_match {
+            return false;
+        }
+    }
+
+    if !rule.internet_services.is_empty() {
+        let isdb_match = resolutions.is_some_and(|res| {
+            rule.internet_services.iter().any(|svc| {
+                res.resolve_isdb(svc)
+                    .is_some_and(|eps| eps.iter().any(|ep| isdb_endpoint_matches_flow(ep, flow)))
+            })
+        });
+        if !isdb_match {
+            return false;
+        }
+    }
+
+    if !rule.ip_protocols.is_empty()
+        && !rule
+            .ip_protocols
+            .iter()
+            .any(|proto| protocol_matches(*proto, flow.ip_protocol))
+    {
+        return false;
+    }
+
+    if !rule.dst_ports.is_empty() {
+        if !matches!(flow.ip_protocol, 6 | 17) {
+            return false;
+        }
+        if !rule.dst_ports.iter().any(|r| r.contains(flow.dst_port)) {
+            return false;
+        }
+    }
+
+    if rule.applications.is_empty() {
+        return true;
+    }
+
+    rule.applications.iter().any(|app| {
+        let mut visited = BTreeSet::new();
+        application_or_group_matches_flow(app, flow, &config.application_groups, &mut visited)
+    })
+}
+
+const fn isdb_endpoint_matches_flow(ep: &IsdbServiceEndpoint, flow: Flow) -> bool {
+    if !ip_prefix_contains(ep.prefix, flow.dst_ip) {
+        return false;
+    }
+    if !protocol_matches(ep.protocol, flow.ip_protocol) {
+        return false;
+    }
+    if let Some(port_range) = ep.dst_port {
+        if !matches!(flow.ip_protocol, 6 | 17) {
+            return false;
+        }
+        return port_range.contains(flow.dst_port);
+    }
+    true
 }
 
 /// Evaluates whether a single [`ZonePolicyRule`]'s header selectors match `flow`,
@@ -574,6 +753,21 @@ pub fn compile_zone_policy_to_bdds(
     src_zone: &str,
     dst_zone: &str,
 ) -> Result<CompiledZonePolicy, BddLimitError> {
+    compile_zone_policy_to_bdds_with_resolutions(arena, config, src_zone, dst_zone, None)
+}
+
+/// Like [`compile_zone_policy_to_bdds`], additionally hydrating FQDN and ISDB
+/// selectors from `resolutions`.
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn compile_zone_policy_to_bdds_with_resolutions(
+    arena: &mut BddArena,
+    config: &NeutralConfig,
+    src_zone: &str,
+    dst_zone: &str,
+    resolutions: Option<&RuntimeResolutions>,
+) -> Result<CompiledZonePolicy, BddLimitError> {
     let mut matched = BddId::FALSE;
     let mut permit_bdd = BddId::FALSE;
     let mut deny_bdd = BddId::FALSE;
@@ -582,7 +776,7 @@ pub fn compile_zone_policy_to_bdds(
         if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
             continue;
         }
-        let rule_bdd = encode_zone_rule_bdd(arena, rule, config)?;
+        let rule_bdd = encode_zone_rule_bdd(arena, rule, config, resolutions)?;
         let effective = arena.diff(rule_bdd, matched)?;
         match rule.action {
             AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
@@ -628,6 +822,21 @@ pub fn zone_policy_line_reachability(
     src_zone: &str,
     dst_zone: &str,
 ) -> Result<Vec<ShadowedLine>, BddLimitError> {
+    zone_policy_line_reachability_with_resolutions(arena, config, src_zone, dst_zone, None)
+}
+
+/// Like [`zone_policy_line_reachability`], additionally hydrating FQDN and ISDB
+/// selectors from `resolutions`.
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn zone_policy_line_reachability_with_resolutions(
+    arena: &mut BddArena,
+    config: &NeutralConfig,
+    src_zone: &str,
+    dst_zone: &str,
+    resolutions: Option<&RuntimeResolutions>,
+) -> Result<Vec<ShadowedLine>, BddLimitError> {
     let mut covered = BddId::FALSE;
     let mut prior_effective_bdds: Vec<(usize, BddId)> = Vec::new();
     let mut shadowed = Vec::new();
@@ -636,7 +845,7 @@ pub fn zone_policy_line_reachability(
         if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
             continue;
         }
-        let rule_bdd = encode_zone_rule_bdd(arena, rule, config)?;
+        let rule_bdd = encode_zone_rule_bdd(arena, rule, config, resolutions)?;
         if !arena.is_sat(rule_bdd) {
             shadowed.push(ShadowedLine {
                 line_index: idx,
@@ -674,6 +883,7 @@ fn encode_zone_rule_bdd(
     arena: &mut BddArena,
     rule: &ZonePolicyRule,
     config: &NeutralConfig,
+    resolutions: Option<&RuntimeResolutions>,
 ) -> Result<BddId, BddLimitError> {
     let mut acc = BddId::TRUE;
 
@@ -683,6 +893,7 @@ fn encode_zone_rule_bdd(
             &rule.src_prefixes,
             &rule.src_object_groups,
             config,
+            resolutions,
             true,
         )?;
         acc = arena.and(acc, disj)?;
@@ -694,8 +905,14 @@ fn encode_zone_rule_bdd(
             &rule.dst_prefixes,
             &rule.dst_object_groups,
             config,
+            resolutions,
             false,
         )?;
+        acc = arena.and(acc, disj)?;
+    }
+
+    if !rule.internet_services.is_empty() {
+        let disj = encode_zone_isdb_services(arena, &rule.internet_services, resolutions)?;
         acc = arena.and(acc, disj)?;
     }
 
@@ -727,11 +944,41 @@ fn encode_zone_rule_bdd(
     Ok(acc)
 }
 
+fn encode_zone_isdb_services(
+    arena: &mut BddArena,
+    services: &hier_config_ir::SharedStrSet,
+    resolutions: Option<&RuntimeResolutions>,
+) -> Result<BddId, BddLimitError> {
+    let Some(res) = resolutions else {
+        return Ok(BddId::FALSE);
+    };
+    let mut disj = BddId::FALSE;
+    for svc in services {
+        let Some(endpoints) = res.resolve_isdb(svc) else {
+            continue;
+        };
+        for ep in endpoints {
+            let mut ep_bdd = encode_dst_ir_prefix(arena, ep.prefix)?;
+            let proto_bdd = encode_ip_protocol(arena, ep.protocol)?;
+            ep_bdd = arena.and(ep_bdd, proto_bdd)?;
+            if let Some(port_range) = ep.dst_port {
+                let l4 = encode_tcp_or_udp(arena)?;
+                let port_bdd = encode_dst_ir_port_range(arena, port_range)?;
+                ep_bdd = arena.and(ep_bdd, l4)?;
+                ep_bdd = arena.and(ep_bdd, port_bdd)?;
+            }
+            disj = arena.or(disj, ep_bdd)?;
+        }
+    }
+    Ok(disj)
+}
+
 fn encode_zone_prefix_set(
     arena: &mut BddArena,
     prefixes: &[IpPrefix],
     object_groups: &hier_config_ir::SharedStrSet,
     config: &NeutralConfig,
+    resolutions: Option<&RuntimeResolutions>,
     is_src: bool,
 ) -> Result<BddId, BddLimitError> {
     let mut disj = BddId::FALSE;
@@ -744,8 +991,7 @@ fn encode_zone_prefix_set(
         disj = arena.or(disj, bdd)?;
     }
     for group in object_groups {
-        for pfx in resolve_network_object_group(config, group) {
-            let ip_pfx = IpPrefix::V4(pfx);
+        for ip_pfx in resolve_network_object_group_with_resolutions(config, group, resolutions) {
             let bdd = if is_src {
                 encode_src_ir_prefix(arena, ip_pfx)?
             } else {
@@ -1108,6 +1354,7 @@ mod tests {
             Arc::new(hier_config_ir::NetworkObjectGroup {
                 name: "CORP_NET".to_string(),
                 prefixes: vec!["10.0.0.0/16".parse().expect("prefix")],
+                fqdns: Vec::new(),
                 nested_groups: Vec::new(),
             }),
         );

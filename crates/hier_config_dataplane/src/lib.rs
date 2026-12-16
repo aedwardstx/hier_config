@@ -83,9 +83,12 @@ pub use fib::{
     compile_host_fibs_shared,
 };
 pub use firewall::{
-    CompiledZonePolicy, FirewallSessionEntry, FirewallSessionTable, ZonePolicyDecision,
-    build_return_flow, compile_zone_policy_to_bdds, evaluate_zone_transition,
-    interface_security_zone, zone_policy_line_reachability, zone_rule_matches_flow,
+    CompiledZonePolicy, FirewallSessionEntry, FirewallSessionTable, L7FlowContext,
+    ZonePolicyDecision, build_return_flow, compile_zone_policy_to_bdds,
+    compile_zone_policy_to_bdds_with_resolutions, evaluate_zone_transition,
+    evaluate_zone_transition_with_context, interface_security_zone, zone_policy_line_reachability,
+    zone_policy_line_reachability_with_resolutions, zone_rule_matches_flow,
+    zone_rule_matches_flow_with_context,
 };
 pub use header_space::{
     Flow, HeaderError, HeaderSpace, IpPrefix, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
@@ -116,9 +119,11 @@ pub use minesweeper::{
 };
 pub use nat_pbr::{
     NatTransformResult, ResolvedPbrAction, SymbolicNatMatch, apply_concrete_nat, eval_concrete_pbr,
-    expand_object_groups, expand_object_groups_cow, partition_symbolic_nat, partition_symbolic_pbr,
-    resolve_network_object_group, resolve_service_object_group, symbolic_preimage_ipv4,
-    symbolic_rewrite_ipv4,
+    expand_object_groups, expand_object_groups_cow, expand_object_groups_with_resolutions,
+    partition_symbolic_nat, partition_symbolic_pbr, resolve_network_object_group,
+    resolve_network_object_group_v4_with_resolutions,
+    resolve_network_object_group_with_resolutions, resolve_service_object_group,
+    symbolic_preimage_ipv4, symbolic_rewrite_ipv4,
 };
 pub use nfv_sdwan::{
     InlineNfvEvalResult, SdWanPathSelection, SlaEvaluator, apply_symbolic_inline_nfv_chain,

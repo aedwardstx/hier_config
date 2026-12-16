@@ -54,7 +54,7 @@ pub use nfv_sdwan::{
     synthesize_transparent_nfv_l3_edges,
 };
 pub use snapshot::{
-    DeviceSource, ExternalBgpAnnouncement, HostEndpoint, NetworkSnapshot, NodeInterface,
-    SynthesizedTopology,
+    DeviceSource, ExternalBgpAnnouncement, HostEndpoint, IsdbServiceEndpoint, NetworkSnapshot,
+    NodeInterface, RuntimeResolutions, SynthesizedTopology,
 };
 pub use stp::{StpPortRole, StpPortState, StpTopology, StpVlanTopology};

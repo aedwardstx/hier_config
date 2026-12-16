@@ -19,7 +19,9 @@ use crate::Dataplane;
 use crate::acl::{CompiledAcl, compile_acl_to_bdds, compile_ipv6_acl_to_bdds};
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::fib::{FibAction, RelativeVrfFib, VrfFib};
-use crate::firewall::{CompiledZonePolicy, compile_zone_policy_to_bdds, interface_security_zone};
+use crate::firewall::{
+    CompiledZonePolicy, compile_zone_policy_to_bdds_with_resolutions, interface_security_zone,
+};
 use crate::header_space::{
     Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, VAR_DST_IP_BASE,
     VAR_IP_VERSION,
@@ -2018,8 +2020,13 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         let compiled = if let Some(&cached) = zone_cache.get(&key) {
             cached
         } else {
-            let c =
-                compile_zone_policy_to_bdds(arena, &device.model, &src_zone.name, &dst_zone.name)?;
+            let c = compile_zone_policy_to_bdds_with_resolutions(
+                arena,
+                &device.model,
+                &src_zone.name,
+                &dst_zone.name,
+                Some(self.dataplane.snapshot().resolutions()),
+            )?;
             zone_cache.insert(key, c);
             c
         };

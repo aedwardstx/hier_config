@@ -55,7 +55,8 @@ pub use evpn::{
     FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
 pub use firewall::{
-    FirewallSessionConfig, SecurityZone, ZonePolicyRule, resolve_firewall_application,
+    FirewallSessionConfig, SecurityZone, WebfilterProfile, WebfilterUrlAction, WebfilterUrlEntry,
+    WebfilterUrlMatchType, ZonePolicyRule, resolve_firewall_application,
 };
 pub use ipv6_routing::{
     BgpIpv6Neighbor, BgpIpv6UnicastConfig, Ospfv3InterfaceConfig, Ospfv3Process,

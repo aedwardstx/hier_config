@@ -27,8 +27,8 @@ use hier_config_dataplane::{
     RouteArena, RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch,
     Trace, TracerouteEngine, compile_acl_to_bdds, compile_ipv6_acl_to_bdds,
     expand_object_groups_cow, filter_line_reachability, ipv6_filter_line_reachability,
-    resolve_network_object_group, resolve_service_object_group, test_filter, test_ipv6_filter,
-    zone_policy_line_reachability,
+    resolve_network_object_group_with_resolutions, resolve_service_object_group, test_filter,
+    test_ipv6_filter, zone_policy_line_reachability_with_resolutions,
 };
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpPrefix as IrIpPrefix, StructureId, StructureKind, SwitchportMode,
@@ -1447,6 +1447,7 @@ impl FilterLineReachabilityQuestion {
                 self.append_zone_policy_shadowed_rows(
                     node_name,
                     &device.model,
+                    snapshot.resolutions(),
                     max_nodes,
                     &mut zone_cache,
                     &mut rows,
@@ -1461,6 +1462,7 @@ impl FilterLineReachabilityQuestion {
         &self,
         node_name: &str,
         model: &hier_config_ir::NeutralConfig,
+        resolutions: &hier_config_topology::RuntimeResolutions,
         max_nodes: usize,
         zone_cache: &mut ShadowedCache<ResolvedZoneRuleKey>,
         rows: &mut Vec<AnswerRow>,
@@ -1470,7 +1472,7 @@ impl FilterLineReachabilityQuestion {
             if !matches_filter_list(&self.filters, &policy_name) {
                 continue;
             }
-            let key = resolve_zone_policy_key(model, src_zone, dst_zone);
+            let key = resolve_zone_policy_key(model, src_zone, dst_zone, resolutions);
             if key.is_empty() {
                 continue;
             }
@@ -1481,7 +1483,13 @@ impl FilterLineReachabilityQuestion {
                 cached.clone()
             } else {
                 let mut bdd = BddArena::with_max_nodes(max_nodes);
-                let computed = zone_policy_line_reachability(&mut bdd, model, src_zone, dst_zone)?;
+                let computed = zone_policy_line_reachability_with_resolutions(
+                    &mut bdd,
+                    model,
+                    src_zone,
+                    dst_zone,
+                    Some(resolutions),
+                )?;
                 bucket.push((key, computed.clone()));
                 computed
             };
@@ -1508,6 +1516,7 @@ struct ResolvedZoneRuleKey {
     src_prefixes: Vec<IrIpPrefix>,
     has_dst_constraint: bool,
     dst_prefixes: Vec<IrIpPrefix>,
+    internet_services: Vec<String>,
     ip_protocols: Vec<hier_config_ir::IpProtocol>,
     dst_ports: Vec<hier_config_ir::PortRange>,
     has_app_constraint: bool,
@@ -1562,6 +1571,7 @@ fn resolve_zone_policy_key(
     config: &hier_config_ir::NeutralConfig,
     src_zone: &str,
     dst_zone: &str,
+    resolutions: &hier_config_topology::RuntimeResolutions,
 ) -> Vec<ResolvedZoneRuleKey> {
     let mut key = Vec::new();
     for (idx, rule) in config.zone_policies.iter().enumerate() {
@@ -1572,18 +1582,22 @@ fn resolve_zone_policy_key(
             !rule.src_prefixes.is_empty() || !rule.src_object_groups.is_empty();
         let mut src_prefixes = rule.src_prefixes.clone();
         for group in &rule.src_object_groups {
-            for pfx in resolve_network_object_group(config, group) {
-                src_prefixes.push(IrIpPrefix::V4(pfx));
-            }
+            src_prefixes.extend(resolve_network_object_group_with_resolutions(
+                config,
+                group,
+                Some(resolutions),
+            ));
         }
 
         let has_dst_constraint =
             !rule.dst_prefixes.is_empty() || !rule.dst_object_groups.is_empty();
         let mut dst_prefixes = rule.dst_prefixes.clone();
         for group in &rule.dst_object_groups {
-            for pfx in resolve_network_object_group(config, group) {
-                dst_prefixes.push(IrIpPrefix::V4(pfx));
-            }
+            dst_prefixes.extend(resolve_network_object_group_with_resolutions(
+                config,
+                group,
+                Some(resolutions),
+            ));
         }
 
         let has_app_constraint = !rule.applications.is_empty();
@@ -1606,6 +1620,7 @@ fn resolve_zone_policy_key(
             src_prefixes,
             has_dst_constraint,
             dst_prefixes,
+            internet_services: rule.internet_services.iter().map(str::to_string).collect(),
             ip_protocols: rule.ip_protocols.clone(),
             dst_ports: rule.dst_ports.clone(),
             has_app_constraint,
@@ -4228,6 +4243,7 @@ mod tests {
                 Arc::new(NetworkObjectGroup {
                     name: "CORP_SUBNETS".to_string(),
                     prefixes: vec!["10.10.0.0/16".parse().expect("prefix")],
+                    fqdns: Vec::new(),
                     nested_groups: Vec::new(),
                 }),
             );
@@ -4251,6 +4267,7 @@ mod tests {
             Arc::new(NetworkObjectGroup {
                 name: "CORP_SUBNETS".to_string(),
                 prefixes: vec!["10.20.0.0/16".parse().expect("prefix")],
+                fqdns: Vec::new(),
                 nested_groups: Vec::new(),
             }),
         );

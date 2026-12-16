@@ -5,7 +5,10 @@ use crate::platforms::cisco_ios::canonicalize_interface_name;
 use hier_config_core::{NodeId, Tree};
 use hier_config_ir::catalog::SharedStrSet;
 use hier_config_ir::codec::{LowerError, RenderError};
-use hier_config_ir::firewall::{SecurityZone, ZonePolicyRule};
+use hier_config_ir::firewall::{
+    SecurityZone, WebfilterProfile, WebfilterUrlAction, WebfilterUrlEntry, WebfilterUrlMatchType,
+    ZonePolicyRule,
+};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::schema::{AclAction, NeutralConfig, StructureId, StructureKind};
@@ -290,6 +293,7 @@ pub fn lower_fortios_firewall(
 ) {
     let root_children: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
     let mut address_book: BTreeMap<String, IpPrefix> = BTreeMap::new();
+    let mut urlfilter_tables: BTreeMap<u32, Vec<WebfilterUrlEntry>> = BTreeMap::new();
 
     for &child_id in &root_children {
         let Some(node) = tree.get(child_id) else {
@@ -300,7 +304,19 @@ pub fn lower_fortios_firewall(
             "config firewall address" => {
                 collect_fortios_addresses(tree, child_id, &mut address_book);
             }
+            "config webfilter urlfilter" => {
+                lower_fortios_webfilter_urlfilter(tree, child_id, &mut urlfilter_tables, consumed);
+            }
             _ => {}
+        }
+    }
+
+    for &child_id in &root_children {
+        let Some(node) = tree.get(child_id) else {
+            continue;
+        };
+        if node.text.trim() == "config webfilter profile" {
+            lower_fortios_webfilter_profiles(tree, child_id, &urlfilter_tables, model, consumed);
         }
     }
 
@@ -311,6 +327,174 @@ pub fn lower_fortios_firewall(
         if node.text.trim() == "config firewall policy" {
             lower_fortios_policies(tree, child_id, &address_book, model, consumed);
         }
+    }
+}
+
+fn lower_fortios_webfilter_urlfilter(
+    tree: &Tree,
+    section_id: NodeId,
+    tables: &mut BTreeMap<u32, Vec<WebfilterUrlEntry>>,
+    consumed: &mut ConsumedNodes,
+) {
+    for edit_id in tree.arena[section_id].children.iter() {
+        let Some(edit_node) = tree.get(edit_id) else {
+            continue;
+        };
+        let Some(id_rest) = edit_node.text.trim().strip_prefix("edit ") else {
+            continue;
+        };
+        let Ok(table_id) = strip_quotes(id_rest).parse::<u32>() else {
+            continue;
+        };
+        let mut entries = Vec::new();
+        for child_id in tree.arena[edit_id].children.iter() {
+            let Some(child) = tree.get(child_id) else {
+                continue;
+            };
+            let text = child.text.trim();
+            if text.starts_with("set name ") {
+                consumed.mark(child_id);
+            } else if text == "config entries" {
+                lower_fortios_urlfilter_entries(tree, child_id, &mut entries, consumed);
+            }
+        }
+        tables.insert(table_id, entries);
+    }
+}
+
+fn lower_fortios_urlfilter_entries(
+    tree: &Tree,
+    entries_id: NodeId,
+    out: &mut Vec<WebfilterUrlEntry>,
+    consumed: &mut ConsumedNodes,
+) {
+    for entry_edit_id in tree.arena[entries_id].children.iter() {
+        let Some(entry_node) = tree.get(entry_edit_id) else {
+            continue;
+        };
+        if !entry_node.text.trim().starts_with("edit ") {
+            continue;
+        }
+        let mut url = String::new();
+        let mut match_type = WebfilterUrlMatchType::Simple;
+        let mut action = WebfilterUrlAction::Block;
+        let mut enabled = true;
+        let mut matched_ids = Vec::new();
+
+        for leaf_id in tree.arena[entry_edit_id].children.iter() {
+            let Some(leaf) = tree.get(leaf_id) else {
+                continue;
+            };
+            if !leaf.is_leaf() {
+                continue;
+            }
+            let text = leaf.text.trim();
+            if let Some(rest) = text.strip_prefix("set url ") {
+                url = strip_quotes(rest).to_string();
+                matched_ids.push(leaf_id);
+            } else if let Some(rest) = text.strip_prefix("set type ") {
+                match rest.trim() {
+                    "simple" => {
+                        match_type = WebfilterUrlMatchType::Simple;
+                        matched_ids.push(leaf_id);
+                    }
+                    "wildcard" => {
+                        match_type = WebfilterUrlMatchType::Wildcard;
+                        matched_ids.push(leaf_id);
+                    }
+                    "regex" => {
+                        match_type = WebfilterUrlMatchType::Regex;
+                        matched_ids.push(leaf_id);
+                    }
+                    _ => {}
+                }
+            } else if let Some(rest) = text.strip_prefix("set action ") {
+                match rest.trim() {
+                    "allow" => {
+                        action = WebfilterUrlAction::Allow;
+                        matched_ids.push(leaf_id);
+                    }
+                    "block" => {
+                        action = WebfilterUrlAction::Block;
+                        matched_ids.push(leaf_id);
+                    }
+                    "exempt" => {
+                        action = WebfilterUrlAction::Exempt;
+                        matched_ids.push(leaf_id);
+                    }
+                    "monitor" => {
+                        action = WebfilterUrlAction::Monitor;
+                        matched_ids.push(leaf_id);
+                    }
+                    _ => {}
+                }
+            } else if let Some(rest) = text.strip_prefix("set status ") {
+                match rest.trim() {
+                    "enable" => {
+                        enabled = true;
+                        matched_ids.push(leaf_id);
+                    }
+                    "disable" => {
+                        enabled = false;
+                        matched_ids.push(leaf_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !url.is_empty() {
+            for id in matched_ids {
+                consumed.mark(id);
+            }
+            let mut entry = WebfilterUrlEntry::new(url, match_type, action);
+            entry.enabled = enabled;
+            out.push(entry);
+        }
+    }
+}
+
+fn lower_fortios_webfilter_profiles(
+    tree: &Tree,
+    section_id: NodeId,
+    tables: &BTreeMap<u32, Vec<WebfilterUrlEntry>>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for edit_id in tree.arena[section_id].children.iter() {
+        let Some(edit_node) = tree.get(edit_id) else {
+            continue;
+        };
+        let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
+            continue;
+        };
+        let name = strip_quotes(rest).to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let mut profile = WebfilterProfile::new(&name);
+        for child_id in tree.arena[edit_id].children.iter() {
+            let Some(child) = tree.get(child_id) else {
+                continue;
+            };
+            if child.text.trim() == "config web" {
+                for web_leaf_id in tree.arena[child_id].children.iter() {
+                    let Some(leaf) = tree.get(web_leaf_id) else {
+                        continue;
+                    };
+                    if let Some(id_rest) = leaf.text.trim().strip_prefix("set urlfilter-table ")
+                        && let Ok(table_id) = strip_quotes(id_rest).parse::<u32>()
+                    {
+                        profile.url_filter_id = Some(table_id);
+                        if let Some(entries) = tables.get(&table_id) {
+                            profile.entries.clone_from(entries);
+                        }
+                        consumed.mark(web_leaf_id);
+                    }
+                }
+            }
+        }
+        model.webfilter_profiles.insert(name, profile);
     }
 }
 
@@ -484,6 +668,24 @@ fn lower_fortios_policy_leaf(
             if !svc.eq_ignore_ascii_case("ALL") {
                 rule.applications.insert(svc);
             }
+        }
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("set internet-service ") {
+        return matches!(rest.trim(), "enable" | "disable");
+    }
+    if let Some(rest) = text.strip_prefix("set internet-service-name ") {
+        for svc in split_quoted_tokens(rest) {
+            if !svc.is_empty() {
+                rule.internet_services.insert(svc);
+            }
+        }
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("set webfilter-profile ") {
+        let profile = strip_quotes(rest);
+        if !profile.is_empty() {
+            rule.webfilter_profile = Some(profile.to_string());
         }
         return true;
     }
@@ -664,6 +866,29 @@ pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(
                 false,
             )?;
 
+            if !rule.internet_services.is_empty() {
+                tree.add_child(edit, "set internet-service enable", false, false)?;
+                let isdb_refs: Vec<&str> = rule.internet_services.iter().collect();
+                tree.add_child(
+                    edit,
+                    &format!(
+                        "set internet-service-name {}",
+                        format_quoted_list(isdb_refs)
+                    ),
+                    false,
+                    false,
+                )?;
+            }
+
+            if let Some(profile) = &rule.webfilter_profile {
+                tree.add_child(
+                    edit,
+                    &format!("set webfilter-profile \"{profile}\""),
+                    false,
+                    false,
+                )?;
+            }
+
             let action_str = match rule.action {
                 AclAction::Permit => "accept",
                 AclAction::Deny => "deny",
@@ -680,6 +905,99 @@ pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(
         }
     }
 
+    emit_fortios_webfilter(tree, model)?;
+
+    Ok(())
+}
+
+fn emit_fortios_webfilter(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    if model.webfilter_profiles.is_empty() {
+        return Ok(());
+    }
+    let mut urlfilter_section: Option<NodeId> = None;
+    let mut emitted_tables: BTreeSet<u32> = BTreeSet::new();
+    let mut next_table_id = 1u32;
+    let mut profile_table_ids: BTreeMap<String, u32> = BTreeMap::new();
+
+    for profile in model.webfilter_profiles.values() {
+        if profile.entries.is_empty() {
+            if let Some(id) = profile.url_filter_id {
+                profile_table_ids.insert(profile.name.clone(), id);
+            }
+            continue;
+        }
+        let table_id = profile.url_filter_id.unwrap_or_else(|| {
+            while emitted_tables.contains(&next_table_id) {
+                next_table_id += 1;
+            }
+            let assigned = next_table_id;
+            next_table_id += 1;
+            assigned
+        });
+        profile_table_ids.insert(profile.name.clone(), table_id);
+        if !emitted_tables.insert(table_id) {
+            continue;
+        }
+        let section = if let Some(id) = urlfilter_section {
+            id
+        } else {
+            let id = tree.add_child(tree.root, "config webfilter urlfilter", false, false)?;
+            urlfilter_section = Some(id);
+            id
+        };
+        let edit = tree.add_child(section, &format!("edit {table_id}"), false, false)?;
+        let entries_node = tree.add_child(edit, "config entries", false, false)?;
+        for (idx, entry) in profile.entries.iter().enumerate() {
+            let entry_edit =
+                tree.add_child(entries_node, &format!("edit {}", idx + 1), false, false)?;
+            tree.add_child(
+                entry_edit,
+                &format!("set url \"{}\"", entry.url),
+                false,
+                false,
+            )?;
+            let type_str = match entry.match_type {
+                WebfilterUrlMatchType::Simple => "simple",
+                WebfilterUrlMatchType::Wildcard => "wildcard",
+                WebfilterUrlMatchType::Regex => "regex",
+            };
+            tree.add_child(entry_edit, &format!("set type {type_str}"), false, false)?;
+            let action_str = match entry.action {
+                WebfilterUrlAction::Allow => "allow",
+                WebfilterUrlAction::Block => "block",
+                WebfilterUrlAction::Exempt => "exempt",
+                WebfilterUrlAction::Monitor => "monitor",
+            };
+            tree.add_child(
+                entry_edit,
+                &format!("set action {action_str}"),
+                false,
+                false,
+            )?;
+            if !entry.enabled {
+                tree.add_child(entry_edit, "set status disable", false, false)?;
+            }
+        }
+    }
+
+    let profile_section = tree.add_child(tree.root, "config webfilter profile", false, false)?;
+    for profile in model.webfilter_profiles.values() {
+        let edit = tree.add_child(
+            profile_section,
+            &format!("edit \"{}\"", profile.name),
+            false,
+            false,
+        )?;
+        if let Some(&table_id) = profile_table_ids.get(&profile.name) {
+            let web_node = tree.add_child(edit, "config web", false, false)?;
+            tree.add_child(
+                web_node,
+                &format!("set urlfilter-table {table_id}"),
+                false,
+                false,
+            )?;
+        }
+    }
     Ok(())
 }
 

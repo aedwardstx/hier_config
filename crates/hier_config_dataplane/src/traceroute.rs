@@ -18,7 +18,9 @@ use crate::Dataplane;
 use crate::acl::{FilterResult, test_filter, test_ipv6_filter};
 use crate::evpn::resolve_remote_vtep_vrf;
 use crate::fib::FibAction;
-use crate::firewall::{FirewallSessionTable, build_return_flow, evaluate_zone_transition};
+use crate::firewall::{
+    FirewallSessionTable, L7FlowContext, build_return_flow, evaluate_zone_transition_with_context,
+};
 use crate::header_space::{Flow, TcpFlags};
 use crate::linux_tc::{
     LinuxPolicyDecision, PacketMeta, eval_linux_mangle, eval_linux_policy_rules, eval_tc_filters,
@@ -335,6 +337,7 @@ type VisitKey = (String, String, Option<String>);
 pub struct TracerouteEngine<'a> {
     dataplane: &'a Dataplane,
     max_hops: usize,
+    l7_context: Option<&'a L7FlowContext>,
 }
 
 impl<'a> TracerouteEngine<'a> {
@@ -343,7 +346,16 @@ impl<'a> TracerouteEngine<'a> {
         Self {
             dataplane,
             max_hops: MAX_TRACEROUTE_HOPS,
+            l7_context: None,
         }
+    }
+
+    /// Attaches optional L7 flow context (TLS SNI / HTTP host / URL) for
+    /// evaluating L7 webfilter / URL-filter profiles on zone policies.
+    #[must_use]
+    pub const fn with_l7_context(mut self, l7: &'a L7FlowContext) -> Self {
+        self.l7_context = Some(l7);
+        self
     }
 
     /// Overrides the maximum hop cap per trace branch.
@@ -1547,13 +1559,15 @@ impl<'a> TracerouteEngine<'a> {
         let Some(device) = self.dataplane.snapshot().device(node) else {
             return true;
         };
-        let Some(decision) = evaluate_zone_transition(
+        let Some(decision) = evaluate_zone_transition_with_context(
             node,
             &device.model,
             ingress_iface,
             egress_iface,
             flow,
             sessions,
+            Some(self.dataplane.snapshot().resolutions()),
+            self.l7_context,
         ) else {
             return true;
         };

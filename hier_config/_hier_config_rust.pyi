@@ -1027,6 +1027,18 @@ class NetworkSnapshot:
         `DeviceSource` file in full lowering mode), invalidates cached topology and
         dataplane state, and returns the number of dormant structures promoted.
         """
+    def set_fqdn_resolutions(self, resolutions: dict[str, list[str]]) -> None:
+        r"""
+        Registers offline point-in-time FQDN / wildcard-FQDN -> IP CIDR prefix
+        resolutions on this snapshot and invalidates cached dataplane state.
+        """
+    def set_isdb_resolutions(
+        self, resolutions: dict[str, list[tuple[str, str, tuple[int, int] | None]]]
+    ) -> None:
+        r"""
+        Registers offline point-in-time ISDB service -> `(prefix, protocol, port_range)`
+        endpoint resolutions on this snapshot and invalidates cached dataplane state.
+        """
     def bind_and_hydrate(
         self,
         device_name: str,

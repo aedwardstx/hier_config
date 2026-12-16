@@ -303,6 +303,22 @@ impl UnknownsLedger {
                     interface: iface,
                 });
             }
+
+            // Record runtime-dependent firewall policy unknowns: unresolved FQDN
+            // object-groups, unresolved ISDB services, and L7 webfilter profiles.
+            let runtime_unknowns =
+                collect_policy_runtime_unknowns(&dev.model, snapshot.resolutions());
+            for lineage in runtime_unknowns {
+                affecting_count += 1;
+                entries.push(UnknownEntry {
+                    device: device_name.clone(),
+                    platform: platform.clone(),
+                    lineage,
+                    category: ResidualCategory::AclOrFirewall,
+                    impact: ResidualImpact::Affecting,
+                    interface: None,
+                });
+            }
         }
 
         let verdict = if critical_count > 0 {
@@ -555,6 +571,90 @@ impl FleetUnknownsSummaryQuestion {
 
         table
     }
+}
+
+fn collect_unresolved_group_fqdns<'a>(
+    model: &'a hier_config_ir::NeutralConfig,
+    group_name: &'a str,
+    resolutions: &hier_config_topology::RuntimeResolutions,
+    visiting: &mut BTreeSet<&'a str>,
+    out: &mut BTreeSet<Vec<String>>,
+) {
+    if !visiting.insert(group_name) {
+        return;
+    }
+    if let Some(group) = model.network_object_groups.get(group_name) {
+        for fqdn in &group.fqdns {
+            if resolutions.resolve_fqdn(fqdn).is_none() {
+                out.insert(vec![
+                    "unresolved_fqdn".to_string(),
+                    group_name.to_string(),
+                    fqdn.clone(),
+                ]);
+            }
+        }
+        for nested in &group.nested_groups {
+            collect_unresolved_group_fqdns(model, nested, resolutions, visiting, out);
+        }
+    }
+    visiting.remove(group_name);
+}
+
+fn collect_policy_runtime_unknowns(
+    model: &hier_config_ir::NeutralConfig,
+    resolutions: &hier_config_topology::RuntimeResolutions,
+) -> Vec<Vec<String>> {
+    let mut out: BTreeSet<Vec<String>> = BTreeSet::new();
+    for rule in &model.zone_policies {
+        if !rule.enabled {
+            continue;
+        }
+        for group_name in rule
+            .src_object_groups
+            .iter()
+            .chain(rule.dst_object_groups.iter())
+        {
+            let mut visiting = BTreeSet::new();
+            collect_unresolved_group_fqdns(model, group_name, resolutions, &mut visiting, &mut out);
+        }
+        for svc in &rule.internet_services {
+            if resolutions.resolve_isdb(svc).is_none() {
+                out.insert(vec![
+                    "unresolved_isdb".to_string(),
+                    rule.name.clone(),
+                    svc.to_string(),
+                ]);
+            }
+        }
+        if rule.action == hier_config_ir::AclAction::Permit
+            && let Some(profile) = &rule.webfilter_profile
+        {
+            out.insert(vec![
+                "l7_webfilter_profile".to_string(),
+                rule.name.clone(),
+                profile.clone(),
+            ]);
+        }
+    }
+    for acl in model.ipv4_acls.values() {
+        for line in &acl.lines {
+            for group_name in line
+                .src_object_group
+                .iter()
+                .chain(line.dst_object_group.iter())
+            {
+                let mut visiting = BTreeSet::new();
+                collect_unresolved_group_fqdns(
+                    model,
+                    group_name,
+                    resolutions,
+                    &mut visiting,
+                    &mut out,
+                );
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Classifies a single residual command lineage into `(category, impact, interface)`.
