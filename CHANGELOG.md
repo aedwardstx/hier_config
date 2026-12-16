@@ -51,6 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Phase 2 of the scenario-driven MC/DC testing plan (**Decision Hygiene**):
   - Decomposed all 14 oversized compound boolean predicates (`> 5` atomic conditions) across Tier A crates (`hier_config_dataplane`, `hier_config_questions`, `hier_config_topology`) into named domain helpers and eliminated all 3 coupled redundant `!x.is_empty() && x.iter().any(...)` checks.
   - Added automated static guardrail `scripts/check_decision_hygiene.py` (with unit tests in `tests/unit/test_decision_hygiene.py`) wired directly into `./scripts/build.py lint` and `lint-and-test` so oversized predicates and coupled conditions cannot regress.
+- Phase 3 of the scenario-driven MC/DC testing plan (**12 Realistic Mixed-Vendor MC/DC Matrices + Batfish `.ref` Sync**):
+  - Authored all 12 Schema v2 MC/DC matrices under `testdata/scenarios/native/` (`bgp_session_mcdc`, `bgp_bestpath_and_multipath_mcdc`, `bgp_export_and_loop_prevention_mcdc`, expanded `ospf_wan_edge_mcdc_matrix`, `redistribution_and_ad_mcdc`, `zone_firewall_negation_mcdc`, `acl_v4_v6_and_lo0_protect_re_mcdc`, `nat44_nat66_twice_nat_mcdc`, `l2_vlan_stp_mlag_mcdc`, `evpn_vxlan_and_ipsec_mcdc`, `cloud_hybrid_routing_mcdc` across AWS+Azure+GCP, and `negative_and_malformed_inputs_mcdc`), all passing the 5x Invariant Multiplier and strict `NeutralConfig`-only identical CLI emission (Matrices #1–#11).
+  - Deterministically imported 4 Batfish `.ref` fixtures into `testdata/scenarios/batfish_imported/` with `manifest.json` and 2 sidecar overrides in `testdata/scenarios/batfish_overrides/`.
 
 ### Fixed
 
