@@ -111,6 +111,7 @@ nav:
       - Topology Branching & Storage: roadmap/branching-and-storage.md
       - Programmatic Service Exposure: roadmap/service-exposure.md
       - Compiler, Optimizer & Ecosystem: roadmap/compiler-optimizer-and-ecosystem.md
+      - Topology Visualization: roadmap/topology-visualization.md
       - Roadmap & Landscape: roadmap/roadmap-and-landscape.md
       - Remaining Batfish Parity Backlog: roadmap/batfish-remaining-parity-backlog.md
   - Verification & Operations:
