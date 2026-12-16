@@ -11,12 +11,12 @@
     {
       "name": "edge-r1",
       "platform": "CISCO_IOS",
-      "config": "hostname edge-r1\ninterface GigabitEthernet0/0\n  mtu 1500\n  ip address 10.0.12.1 255.255.255.252\n  ip ospf 1 area 0\n  ip ospf hello-interval 10\n  ip ospf dead-interval 40\ninterface Loopback0\n  ip address 10.1.1.1 255.255.255.255\n  ip ospf 1 area 0\nrouter ospf 1\n  router-id 10.1.1.1\n"
+      "config": "hostname edge-r1\ninterface GigabitEthernet0/0\n  mtu 1500\n  ip address 10.0.12.1 255.255.255.252\n  ip ospf 1 area 0\n  ip ospf network point-to-point\n  ip ospf hello-interval 10\n  ip ospf dead-interval 40\ninterface Loopback0\n  ip address 10.1.1.1 255.255.255.255\n  ip ospf 1 area 0\nrouter ospf 1\n  router-id 10.1.1.1\n"
     },
     {
       "name": "edge-r2",
       "platform": "CISCO_IOS",
-      "config": "hostname edge-r2\ninterface GigabitEthernet0/0\n  mtu 1500\n  ip address 10.0.12.2 255.255.255.252\n  ip ospf 1 area 0\n  ip ospf hello-interval 10\n  ip ospf dead-interval 40\ninterface Loopback0\n  ip address 10.2.2.2 255.255.255.255\n  ip ospf 1 area 0\nrouter ospf 1\n  router-id 10.2.2.2\n"
+      "config": "hostname edge-r2\ninterface GigabitEthernet0/0\n  mtu 1500\n  ip address 10.0.12.2 255.255.255.252\n  ip ospf 1 area 0\n  ip ospf network point-to-point\n  ip ospf hello-interval 10\n  ip ospf dead-interval 40\ninterface Loopback0\n  ip address 10.2.2.2 255.255.255.255\n  ip ospf 1 area 0\nrouter ospf 1\n  router-id 10.2.2.2\n"
     }
   ],
   "layer1_edges": [
@@ -162,6 +162,94 @@
           },
           "expect": {
             "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_dead_interval",
+      "condition": "dead_interval_equal",
+      "replace_cli": {
+        "device": "edge-r2",
+        "target": "  ip ospf dead-interval 40",
+        "replacement": "  ip ospf dead-interval 60"
+      },
+      "checks": [
+        {
+          "question": "ospf_session_compatibility",
+          "params": {},
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "node": "edge-r1",
+                "interface": "GigabitEthernet0/0",
+                "status": "INCOMPATIBLE",
+                "reason": "OSPF dead interval mismatch"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_area_mismatch",
+      "condition": "area_equal",
+      "replace_cli": {
+        "device": "edge-r2",
+        "target": "  ip ospf 1 area 0",
+        "replacement": "  ip ospf 1 area 1"
+      },
+      "checks": [
+        {
+          "question": "ospf_session_compatibility",
+          "params": {},
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "node": "edge-r1",
+                "interface": "GigabitEthernet0/0",
+                "status": "AREA_MISMATCH",
+                "reason": "OSPF area mismatch"
+              }
+            ]
+          }
+        },
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["edge-r1"],
+            "protocols": ["ospf"]
+          },
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_network_type_mismatch",
+      "condition": "network_type_equal",
+      "replace_cli": {
+        "device": "edge-r2",
+        "target": "  ip ospf network point-to-point",
+        "replacement": "  ip ospf network broadcast"
+      },
+      "checks": [
+        {
+          "question": "ospf_session_compatibility",
+          "params": {},
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "node": "edge-r1",
+                "interface": "GigabitEthernet0/0",
+                "status": "INCOMPATIBLE",
+                "reason": "OSPF network type mismatch"
+              }
+            ]
           }
         }
       ]
