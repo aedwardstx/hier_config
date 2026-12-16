@@ -9,8 +9,10 @@ host-specific paths so repeated sync/convert runs are strictly idempotent.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import operator
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,6 +114,28 @@ class ConvertOptions:
     name: str
     description: str | None = None
     question: str | None = None
+    upstream_ref: str | None = None
+    overrides_dir: Path | None = None
+
+
+@dataclass(frozen=True)
+class OverrideSpec:
+    """Parsed sidecar override file (`<name>.override.json`)."""
+
+    reason: str
+    batfish_issue: str | None = None
+    patch: tuple[JsonObject, ...] = ()
+    merge_patch: JsonObject | None = None
+
+
+@dataclass(frozen=True)
+class ManifestEntry:
+    """Single converted scenario entry recorded in `manifest.json`."""
+
+    name: str
+    path: str
+    source_ref_sha256: str
+    override_applied: bool
     upstream_ref: str | None = None
 
 
@@ -328,6 +352,286 @@ def _extract_checks_from_ref(
     return checks
 
 
+def _clone_json(value: JsonValue) -> JsonValue:
+    """Return a deep copy of a JSON-compatible value."""
+    if isinstance(value, list):
+        return [_clone_json(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _clone_json(v) for k, v in value.items()}
+    return value
+
+
+def _parse_json_pointer(pointer: str) -> list[str]:
+    """Decode an RFC 6901 JSON Pointer into unescaped reference tokens."""
+    if not pointer:
+        return []
+    if not pointer.startswith("/"):
+        msg = f"invalid JSON Pointer (must be empty or start with '/'): {pointer!r}"
+        raise ValueError(msg)
+    return [
+        token.replace("~1", "/").replace("~0", "~") for token in pointer[1:].split("/")
+    ]
+
+
+def _parse_array_index(segment: str, length: int, *, allow_end: bool) -> int:
+    """Parse an RFC 6901 array index segment against a list of `length`."""
+    if allow_end and segment == "-":
+        return length
+    if not segment.isdigit() or (len(segment) > 1 and segment.startswith("0")):
+        msg = f"invalid JSON Pointer array index: {segment!r}"
+        raise ValueError(msg)
+    idx = int(segment)
+    upper = length if allow_end else length - 1
+    if idx < 0 or idx > upper:
+        msg = f"JSON Pointer array index out of bounds: {idx} (len={length})"
+        raise ValueError(msg)
+    return idx
+
+
+def _resolve_parent(root: JsonValue, segments: list[str]) -> JsonValue:
+    """Navigate `segments` from `root` and return the target container."""
+    current: JsonValue = root
+    for segment in segments:
+        if isinstance(current, dict):
+            if segment not in current:
+                msg = f"JSON Pointer object key not found: {segment!r}"
+                raise ValueError(msg)
+            current = current[segment]
+        elif isinstance(current, list):
+            idx = _parse_array_index(segment, len(current), allow_end=False)
+            current = current[idx]
+        else:
+            msg = f"cannot traverse non-container at segment {segment!r}"
+            raise TypeError(msg)
+    return current
+
+
+def _apply_object_op(
+    parent: JsonObject,
+    key: str,
+    op: str,
+    value: JsonValue,
+) -> None:
+    if op == "add":
+        parent[key] = _clone_json(value)
+    elif op == "replace":
+        if key not in parent:
+            msg = f"JSON Patch replace target does not exist: {key!r}"
+            raise ValueError(msg)
+        parent[key] = _clone_json(value)
+    elif op == "remove":
+        if key not in parent:
+            msg = f"JSON Patch remove target does not exist: {key!r}"
+            raise ValueError(msg)
+        del parent[key]
+
+
+def _apply_list_op(
+    parent: list[JsonValue],
+    token: str,
+    op: str,
+    value: JsonValue,
+) -> None:
+    if op == "add":
+        idx = _parse_array_index(token, len(parent), allow_end=True)
+        parent.insert(idx, _clone_json(value))
+    elif op == "replace":
+        idx = _parse_array_index(token, len(parent), allow_end=False)
+        parent[idx] = _clone_json(value)
+    elif op == "remove":
+        idx = _parse_array_index(token, len(parent), allow_end=False)
+        parent.pop(idx)
+
+
+def _apply_single_patch_op(document: JsonValue, operation: JsonObject) -> JsonValue:
+    op = operation.get("op")
+    path = operation.get("path")
+    if not isinstance(op, str) or op not in {"add", "replace", "remove"}:
+        msg = f"unsupported JSON Patch op: {op!r}"
+        raise ValueError(msg)
+    if not isinstance(path, str):
+        msg = f"JSON Patch operation missing string 'path': {operation!r}"
+        raise TypeError(msg)
+    if op in {"add", "replace"} and "value" not in operation:
+        msg = f"JSON Patch '{op}' operation missing 'value': {operation!r}"
+        raise ValueError(msg)
+
+    value = operation.get("value")
+    segments = _parse_json_pointer(path)
+    if not segments:
+        if op == "remove":
+            msg = "JSON Patch cannot remove document root"
+            raise ValueError(msg)
+        return _clone_json(value)
+
+    parent = _resolve_parent(document, segments[:-1])
+    last = segments[-1]
+    if isinstance(parent, dict):
+        _apply_object_op(parent, last, op, value)
+    elif isinstance(parent, list):
+        _apply_list_op(parent, last, op, value)
+    else:
+        msg = f"JSON Patch parent at {path!r} is not an object or array"
+        raise TypeError(msg)
+    return document
+
+
+def apply_json_patch(
+    document: JsonValue,
+    operations: list[JsonObject] | tuple[JsonObject, ...],
+) -> JsonValue:
+    """Apply RFC 6902 JSON Patch (`add`, `replace`, `remove`) deterministically."""
+    result = _clone_json(document)
+    for operation in operations:
+        result = _apply_single_patch_op(result, operation)
+    return result
+
+
+def apply_merge_patch(target: JsonValue, patch: JsonValue) -> JsonValue:
+    """Apply an RFC 7396 JSON Merge Patch deterministically."""
+    if not isinstance(patch, dict):
+        return _clone_json(patch)
+    result: JsonObject = (
+        {k: _clone_json(v) for k, v in target.items()}
+        if isinstance(target, dict)
+        else {}
+    )
+    for key in sorted(patch):
+        val = patch[key]
+        if val is None:
+            result.pop(key, None)
+        else:
+            result[key] = apply_merge_patch(result.get(key), val)
+    return result
+
+
+def load_override(overrides_dir: Path, scenario_name: str) -> OverrideSpec | None:
+    """Load `<overrides_dir>/<scenario_name>.override.json` if it exists."""
+    override_path = overrides_dir / f"{scenario_name}.override.json"
+    if not override_path.is_file():
+        return None
+    raw: JsonValue = json.loads(override_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        msg = f"override file must contain a JSON object: {override_path}"
+        raise TypeError(msg)
+
+    reason = raw.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        msg = f"override file missing non-empty string 'reason': {override_path}"
+        raise ValueError(msg)
+
+    batfish_issue = raw.get("batfish_issue")
+    if batfish_issue is not None and not isinstance(batfish_issue, str):
+        msg = f"override 'batfish_issue' must be a string: {override_path}"
+        raise TypeError(msg)
+
+    raw_patch = raw.get("patch")
+    patch_ops: list[JsonObject] = []
+    if raw_patch is not None:
+        if not isinstance(raw_patch, list) or not all(
+            isinstance(op, dict) for op in raw_patch
+        ):
+            msg = f"override 'patch' must be a list of JSON objects: {override_path}"
+            raise TypeError(msg)
+        patch_ops = [op for op in raw_patch if isinstance(op, dict)]
+
+    raw_merge = raw.get("merge_patch")
+    if raw_merge is not None and not isinstance(raw_merge, dict):
+        msg = f"override 'merge_patch' must be a JSON object: {override_path}"
+        raise TypeError(msg)
+
+    return OverrideSpec(
+        reason=reason,
+        batfish_issue=batfish_issue,
+        patch=tuple(patch_ops),
+        merge_patch=raw_merge,
+    )
+
+
+def apply_override(scenario: JsonObject, override: OverrideSpec) -> JsonObject:
+    """Apply an `OverrideSpec` to a scenario dict and record provenance metadata."""
+    patched: JsonValue = _clone_json(scenario)
+    if override.merge_patch is not None:
+        patched = apply_merge_patch(patched, override.merge_patch)
+    if override.patch:
+        patched = apply_json_patch(patched, override.patch)
+    if not isinstance(patched, dict):
+        msg = "override result must remain a JSON object"
+        raise TypeError(msg)
+
+    raw_prov = patched.get("provenance")
+    provenance: JsonObject = dict(raw_prov) if isinstance(raw_prov, dict) else {}
+    override_meta: JsonObject = {"reason": override.reason}
+    if override.batfish_issue is not None:
+        override_meta["batfish_issue"] = override.batfish_issue
+    provenance["override_applied"] = override_meta
+    patched["provenance"] = provenance
+    return patched
+
+
+def sha256_file(path: Path) -> str:
+    """Return the lowercase hexadecimal SHA-256 digest of a file's raw bytes."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def relative_posix_path(target: Path, base_dir: Path) -> str:
+    """Return a deterministic relative POSIX path from `base_dir` to `target`."""
+    rel = os.path.relpath(target.resolve(), base_dir.resolve())
+    return Path(rel).as_posix()
+
+
+def _entry_to_json(entry: ManifestEntry) -> JsonObject:
+    record: JsonObject = {
+        "name": entry.name,
+        "override_applied": entry.override_applied,
+        "path": entry.path,
+        "source_ref_sha256": entry.source_ref_sha256,
+    }
+    if entry.upstream_ref is not None:
+        record["upstream_ref"] = entry.upstream_ref
+    return record
+
+
+def _load_existing_manifest(
+    manifest_path: Path,
+) -> tuple[str | None, dict[str, JsonObject]]:
+    if not manifest_path.is_file():
+        return None, {}
+    raw: JsonValue = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        return None, {}
+
+    prev_commit = raw.get("batfish_commit")
+    commit = prev_commit if isinstance(prev_commit, str) else None
+    entries: dict[str, JsonObject] = {}
+    prev_scenarios = raw.get("scenarios")
+    if isinstance(prev_scenarios, list):
+        for item in prev_scenarios:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                entries[str(item["path"])] = dict(item)
+    return commit, entries
+
+
+def update_manifest(
+    manifest_path: Path,
+    entry: ManifestEntry,
+    *,
+    batfish_commit: str | None = None,
+) -> JsonObject:
+    """Build or update a deterministic sorted `manifest.json` payload."""
+    prev_commit, existing_entries = _load_existing_manifest(manifest_path)
+    resolved_commit = batfish_commit if batfish_commit is not None else prev_commit
+    existing_entries[entry.path] = _entry_to_json(entry)
+    sorted_scenarios: list[JsonValue] = [
+        existing_entries[key] for key in sorted(existing_entries)
+    ]
+    return {
+        "batfish_commit": resolved_commit,
+        "schema_version": SCHEMA_VERSION,
+        "scenarios": sorted_scenarios,
+    }
+
+
 def convert_batfish_ref(
     testrig_dir: Path,
     ref_file: Path,
@@ -357,6 +661,10 @@ def convert_batfish_ref(
     }
     if hosts:
         scenario["hosts"] = hosts
+    if options.overrides_dir is not None:
+        override = load_override(options.overrides_dir, options.name)
+        if override is not None:
+            scenario = apply_override(scenario, override)
     return scenario
 
 
@@ -411,11 +719,51 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Relative POSIX path of the upstream Batfish ref for provenance.",
     )
     parser.add_argument(
+        "--overrides-dir",
+        type=Path,
+        default=None,
+        help="Optional directory containing <name>.override.json sidecar overlays.",
+    )
+    parser.add_argument(
+        "--batfish-commit",
+        default=None,
+        help="Optional upstream Batfish Git commit SHA to pin in manifest.json.",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional path to manifest.json to write or update.",
+    )
+    parser.add_argument(
+        "--write-manifest",
+        action="store_true",
+        help="Write or update manifest.json in the output directory.",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Exit non-zero if --output differs from the regenerated canonical JSON.",
     )
     return parser.parse_args(argv)
+
+
+def _check_file_matches(path: Path, expected: str, label: str) -> bool:
+    if not path.is_file():
+        sys.stderr.write(f"missing expected {label} file: {path}\n")
+        return False
+    if path.read_text(encoding="utf-8") != expected:
+        sys.stderr.write(f"{label} drift detected in {path}\n")
+        return False
+    return True
+
+
+def _resolve_manifest_path(args: argparse.Namespace) -> Path | None:
+    if args.manifest is not None:
+        return Path(args.manifest)
+    if args.write_manifest:
+        return Path(args.output).parent / "manifest.json"
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -426,22 +774,48 @@ def main(argv: list[str] | None = None) -> int:
         description=args.description,
         question=args.question,
         upstream_ref=args.upstream_ref,
+        overrides_dir=args.overrides_dir,
     )
     scenario = convert_batfish_ref(args.testrig, args.ref, options)
     rendered = serialize_scenario(scenario)
 
+    manifest_path = _resolve_manifest_path(args)
+    rendered_manifest: str | None = None
+    if manifest_path is not None:
+        raw_prov = scenario.get("provenance")
+        override_applied = isinstance(raw_prov, dict) and "override_applied" in raw_prov
+        entry = ManifestEntry(
+            name=args.name,
+            path=relative_posix_path(args.output, manifest_path.parent),
+            source_ref_sha256=sha256_file(args.ref),
+            override_applied=override_applied,
+            upstream_ref=Path(args.upstream_ref).as_posix()
+            if args.upstream_ref
+            else None,
+        )
+        manifest_payload = update_manifest(
+            manifest_path,
+            entry,
+            batfish_commit=args.batfish_commit,
+        )
+        rendered_manifest = serialize_scenario(manifest_payload)
+
     if args.check:
-        if not args.output.is_file():
-            sys.stderr.write(f"missing expected scenario file: {args.output}\n")
+        if not _check_file_matches(args.output, rendered, "scenario"):
             return 1
-        existing = args.output.read_text(encoding="utf-8")
-        if existing != rendered:
-            sys.stderr.write(f"scenario drift detected in {args.output}\n")
+        if (
+            manifest_path is not None
+            and rendered_manifest is not None
+            and not _check_file_matches(manifest_path, rendered_manifest, "manifest")
+        ):
             return 1
         return 0
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(rendered, encoding="utf-8")
+    if manifest_path is not None and rendered_manifest is not None:
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(rendered_manifest, encoding="utf-8")
     return 0
 
 

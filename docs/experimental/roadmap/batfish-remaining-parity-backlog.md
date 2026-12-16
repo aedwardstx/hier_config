@@ -25,11 +25,26 @@ All initial parity waves plus parity items **#1–#7** are **now shipped and tes
 
 ## 2. Remaining Ranked Roadmap Items
 
-With parity items #1–#7 shipped, only the persistent multi-user server storage tier remains on the ranked parity roadmap:
+With parity items #1–#7 shipped, two ranked roadmap items remain — the persistent multi-user server storage tier and live operational state reconciliation requiring live/lab device interaction:
 
 | Rank | Roadmap Item | Scope | Confidence | Target Crate(s) | Notes |
 |---:|---|---|---:|---|---|
 | **#8** | **Persistent Multi-User Snapshot Store** | Content-addressed `BLAKE3` Merkle snapshot store backed by SQLite / PostgreSQL for multi-user serving, Git-like topology branching, and incremental diffing. | **85%** | `hier_config_topology`, `hier_config_dataplane` | Currently in-memory; see [Topology Branching & Storage](branching-and-storage.md) for the full design. |
+| **#9** | **Live Operational RIB/Session Reconciliation (`reconcile_live_state()`)** | Extend `OperationalFactBundle` with live `rib_entries` and `bgp_sessions` snapshots collected from production or lab devices, diff them against simulated `Dataplane` state, and classify every discrepancy into **Missing Codec Syntax**, **Vendor Default Mismatch**, or **Operational Drift / External Peer**. | **85%** | `hier_config_topology`, `hier_config_dataplane`, `hier_config_questions` | **Requires live/lab device interaction** (e.g. Containerlab real-NOS topologies or read-only NETCONF/SSH/gNMI state collectors); complements static config analysis with empirical grounding. |
+
+### Live Operational RIB/Session Reconciliation (`reconcile_live_state()`)
+
+Static configuration simulation can only verify what is present in configuration text and known vendor defaults. To catch silent modeling drift against real network operating systems, **`reconcile_live_state()`** (requires live or lab device interaction) closes the loop between simulated and observed control-plane state:
+
+1. **Extend `OperationalFactBundle` with live control-plane snapshots:**
+   - `rib_entries`: normalized live RIB/FIB tables captured from devices (`show ip route` / `show bgp` / gNMI / NETCONF operational datastores) keyed by node, VRF, prefix, protocol, next-hop, and admin distance/metric.
+   - `bgp_sessions`: live BGP neighbor session states (`Established`, `Active`, `Idle`, received/advertised prefix counts, negotiated address families, remote AS, and local/peer IPs).
+2. **Reconcile simulated `Dataplane` vs. live snapshots via `reconcile_live_state()`:**
+   - Compare simulated `Dataplane` RIB entries and BGP session compatibility results against the captured `OperationalFactBundle` snapshots.
+3. **Classify every discrepancy into one of three actionable root-cause buckets:**
+   - **Missing Codec Syntax**: the device's raw config contains unmodeled or residual CLI lines (cross-referenced with `UnknownsLedger`) that explain the missing or altered route/session.
+   - **Vendor Default Mismatch**: the config was fully lowered with zero relevant residuals, yet the live NOS exhibits a different default behavior (e.g., default admin distance, tie-breaker, timer, or route-import default) than `hier_config` modeled.
+   - **Operational Drift / External Peer**: the config and defaults match, but runtime state diverges due to external peer behavior, link/hardware failure, transient flap, or out-of-band operational state not present in static configs.
 
 ---
 
@@ -63,9 +78,10 @@ Because `scripts/convert_batfish_ref.py` is strictly deterministic and byte-idem
        "patch": []
      }
      ```
-   - Apply the override deterministically via RFC 6902 JSON Patch or JSON Merge Patch inside `scripts/convert_batfish_ref.py` (or in the Rust declarative scenario runner at load time).
+   - Apply the override deterministically via RFC 6902 JSON Patch (`patch`: `add`, `replace`, `remove`) and/or RFC 7396 JSON Merge Patch (`merge_patch`) inside `scripts/convert_batfish_ref.py --overrides-dir testdata/scenarios/batfish_overrides`, recording `override_applied` (`reason`, `batfish_issue`) in the scenario's `provenance` block.
 3. **Pin upstream provenance in a manifest:**
-   - Write `testdata/scenarios/batfish_imported/manifest.json` recording the upstream Batfish commit SHA and the SHA-256 hash of each source `.ref` file.
+   - Pass `--batfish-commit <sha> --write-manifest` (or `--manifest <path>`) to write a deterministic sorted `testdata/scenarios/batfish_imported/manifest.json` recording the upstream Batfish commit SHA, each scenario's relative path, the SHA-256 hash of each source `.ref` file, and whether an override was applied.
+   - The Rust declarative scenario runner (`crates/hier_config_questions/tests/declarative_scenarios.rs`) recursively discovers `*.json` under `testdata/scenarios/` (running both `native/` and `batfish_imported/` while skipping `manifest.json` and `*.override.json`).
    - On every future re-import from Batfish, `git diff testdata/scenarios/batfish_imported/` shows *only* genuine upstream Batfish test changes, while all `hier_config`-specific overrides stay cleanly isolated and automatically re-applied.
 
 ---
@@ -74,7 +90,6 @@ Because `scripts/convert_batfish_ref.py` is strictly deterministic and byte-idem
 
 See the [Master Prioritized Ideation Backlog](prioritized-master-backlog.md) for how these items rank alongside memory optimization, operational grounding, and resiliency verification:
 
-1. **#6 — Deep NGFW NAT Permutations** (Cisco ASA Twice-NAT manual ordering, Junos SRX multi-pool NAT rulesets, FortiOS `vip`/`ippool` port-forwarding — highest enterprise firewall fidelity return).
-2. **#7 — OSPF Virtual Links & Multi-ABR LSA Type-3/4/5/7 Corner Cases** (closes the remaining OSPF control-plane edge cases).
-3. **#8 — Persistent Multi-User Snapshot Store** (`BLAKE3` Merkle / SQLite / PostgreSQL per [Topology Branching & Storage](branching-and-storage.md)).
-4. **Automated Batfish-JVM + Containerlab differential CI gate** on complex multi-feature snapshots.
+1. **#8 — Persistent Multi-User Snapshot Store** (`BLAKE3` Merkle / SQLite / PostgreSQL per [Topology Branching & Storage](branching-and-storage.md)).
+2. **#9 — Live Operational RIB/Session Reconciliation (`reconcile_live_state()`)** (requires live/lab device interaction to extend `OperationalFactBundle` with live `rib_entries` & `bgp_sessions` snapshots and classify diffs).
+3. **Automated Batfish-JVM + Containerlab differential CI gate** on complex multi-feature snapshots.

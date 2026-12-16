@@ -172,6 +172,7 @@ structured-data negation from set-style command validation.
 - **Tests mirror the source layout**: unit tests for individual classes and functions live in `tests/unit/` (with driver unit tests in `tests/unit/platforms/` and config view tests in `tests/unit/platforms/views/`); end-to-end remediation scenarios live in `tests/integration/` with one file per platform (e.g., `test_cisco_xr.py`). Driver behavior changes belong in the matching file.
 - **Fixtures** are module-scoped, defined in the relevant `conftest.py`, and read config text from the sibling `fixtures/` directory. Add new sample configs there rather than embedding large configs inline.
 - **Full type annotations** — test functions are annotated (`def test_x() -> None:`) and pass the same strict type checking as library code.
+- **End-to-end raw CLI coverage for vendor protocol & policy features** — every vendor protocol/policy feature must include at least one end-to-end raw CLI text -> `NetworkSnapshot` -> `Dataplane` / `Question` test (not IR-only struct construction). Parsing raw vendor configuration text through `Tree::from_str()` -> `lower_tree()` -> `NetworkSnapshot` -> `Dataplane` / `Question` (or a declarative JSON scenario under `testdata/scenarios/native/`) ensures that codec lowering, IR semantics, control-plane simulation, and question evaluation are verified together rather than masking parser or lowering gaps behind hand-built IR structs.
 
 ## The Dominant Test Idiom
 

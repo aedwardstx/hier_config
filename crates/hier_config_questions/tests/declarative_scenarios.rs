@@ -1,7 +1,9 @@
 //! Native JSON declarative test-scenario runner for `hier_config`.
 //!
-//! Auto-discovers and executes every `testdata/scenarios/*.json` file in
-//! deterministic sorted order with zero external Batfish dependency.
+//! Recursively auto-discovers and executes every `*.json` scenario under
+//! `testdata/scenarios/` (including `native/` and `batfish_imported/`, while
+//! skipping `manifest.json` and `*.override.json` files) in deterministic
+//! sorted order with zero external Batfish dependency.
 
 #![forbid(unsafe_code)]
 
@@ -55,6 +57,8 @@ struct ScenarioProvenance {
     license: Option<String>,
     #[serde(default)]
     upstream_ref: Option<String>,
+    #[serde(default)]
+    override_applied: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -627,6 +631,32 @@ fn parse_flow_from_params(params: &serde_json::Value) -> Flow {
     }
 }
 
+fn is_scenario_json_file(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if file_name == "manifest.json" || file_name.ends_with(".override.json") {
+        return false;
+    }
+    path.extension().and_then(|e| e.to_str()) == Some("json")
+}
+
+fn collect_scenario_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", dir.display()))
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        if path.is_dir() {
+            collect_scenario_files(&path, out);
+        } else if path.is_file() && is_scenario_json_file(&path) {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
 fn run_all_native_declarative_json_scenarios() {
     let scenarios_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -640,15 +670,12 @@ fn run_all_native_declarative_json_scenarios() {
         scenarios_dir.display()
     );
 
-    let mut files: Vec<PathBuf> = fs::read_dir(&scenarios_dir)
-        .expect("read testdata/scenarios")
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-        .collect();
+    let mut files = Vec::new();
+    collect_scenario_files(&scenarios_dir, &mut files);
     files.sort();
     assert!(
         !files.is_empty(),
-        "expected at least one .json scenario in {}",
+        "expected at least one .json scenario under {}",
         scenarios_dir.display()
     );
 
@@ -669,4 +696,23 @@ fn run_all_native_declarative_json_scenarios() {
             run_check(&scenario.name, &snapshot, &dataplane, check);
         }
     }
+}
+
+#[test]
+fn scenario_discovery_skips_manifest_and_override_files() {
+    assert!(is_scenario_json_file(Path::new(
+        "testdata/scenarios/native/ebgp_acl_reachability.json"
+    )));
+    assert!(is_scenario_json_file(Path::new(
+        "testdata/scenarios/batfish_imported/basic_routes.json"
+    )));
+    assert!(!is_scenario_json_file(Path::new(
+        "testdata/scenarios/batfish_imported/manifest.json"
+    )));
+    assert!(!is_scenario_json_file(Path::new(
+        "testdata/scenarios/batfish_overrides/basic_routes.override.json"
+    )));
+    assert!(!is_scenario_json_file(Path::new(
+        "testdata/scenarios/batfish_imported/README.md"
+    )));
 }
