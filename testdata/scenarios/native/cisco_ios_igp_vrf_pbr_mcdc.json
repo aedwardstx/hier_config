@@ -1,0 +1,318 @@
+{
+  "schema_version": 2,
+  "name": "cisco_ios_igp_vrf_pbr_mcdc",
+  "description": "4-router Cisco IOS enterprise core exercising IS-IS, RIP, EIGRP (with default-metric and BGP redistribution), OSPF (stub, NSSA, virtual-link, area range, default-information originate, summary-address), OSPFv3, BGPv4/v6 with confederation and dynamic listen-range, VRF with route-targets, PBR, track objects, HSRP/VRRP, AAA/SNMP, and MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-core1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-core1\naaa authentication login default group tacacs+ local\nsnmp-server community corp-ro RO 10\nvrf definition CORP_VRF\n  rd 65000:100\n  route-target import 65000:100\n  route-target export 65000:100\nip access-list extended 10\n  10 permit ip 10.10.1.0 0.0.0.255 any\nip access-list extended PBR_MATCH\n  10 permit tcp 10.10.1.0 0.0.0.255 any eq 8080\nip prefix-list CORE_PFX seq 10 permit 10.0.0.0/8 le 32\nip prefix-list STRICT_PFX seq 10 permit 10.10.0.0/16 le 24\nroute-map BGP_OUT permit 10\n  match ip address prefix-list CORE_PFX\n  set local-preference 200\n  set metric 10\nroute-map BGP_OUT_STRICT permit 10\n  match ip address prefix-list STRICT_PFX\n  set local-preference 150\nroute-map PBR_WEB permit 10\n  match ip address PBR_MATCH\n  set ip next-hop 10.0.12.2\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\n  ipv6 address 2001:db8:0:12::1/64\n  ip router isis CORE\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  ip address 10.0.13.1 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.0.14.1 255.255.255.252\ninterface GigabitEthernet0/3\n  ip address 10.10.1.2 255.255.255.0\n  ipv6 address 2001:db8:10:1::1/64\n  ip policy route-map PBR_WEB\n  standby 10 ip 10.10.1.1\n  standby 10 priority 120\n  standby 10 preempt\ninterface GigabitEthernet0/4\n  vrf forwarding CORP_VRF\n  ip address 172.16.1.1 255.255.255.0\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\n  ip router isis CORE\n  ipv6 ospf 1 area 0\nrouter ospf 1\n  router-id 10.255.0.1\n  network 10.0.12.0 0.0.0.3 area 0\n  network 10.0.13.0 0.0.0.3 area 10\n  network 10.0.14.0 0.0.0.3 area 20\n  network 10.10.1.0 0.0.0.255 area 0\n  network 10.255.0.1 0.0.0.0 area 0\n  area 10 stub\n  area 20 nssa\n  area 20 virtual-link 10.255.0.4\n  area 10 range 10.30.0.0 255.255.0.0\n  default-information originate\n  redistribute static\nipv6 router ospf 1\n  router-id 10.255.0.1\nrouter isis CORE\n  net 49.0001.0100.0000.0001.00\n  is-type level-2-only\nrouter eigrp 100\n  network 10.0.13.0 0.0.0.3\n  default-metric 10000 100 255 1 1500\n  redistribute bgp 65100\nrouter rip\n  version 2\n  network 10.0.0.0\nrouter bgp 65100\n  bgp router-id 10.255.0.1\n  bgp confederation identifier 65000\n  bgp confederation peers 65101\n  bgp listen range 10.0.99.0/24 peer-group DYN_PEERS\n  neighbor DYN_PEERS peer-group\n  neighbor DYN_PEERS remote-as 65101\n  neighbor 10.0.12.2 remote-as 65101\n  neighbor 10.0.12.2 route-map BGP_OUT out\n  neighbor 2001:db8:0:12::2 remote-as 65101\n  network 10.10.1.0 mask 255.255.255.0\n  address-family ipv6 unicast\n    network 2001:db8:10:1::/64\n    neighbor 2001:db8:0:12::2 activate\n    exit-address-family\ntrack 10 ip route 10.20.1.0 255.255.255.0 reachability\nip route 0.0.0.0 0.0.0.0 Null0\nip route 10.30.0.0 255.255.0.0 Null0\n"
+    },
+    {
+      "name": "ios-core2",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-core2\naaa authentication login default group radius local\nsnmp-server community corp-ro RO 10\nip access-list extended 10\n  10 permit ip 10.20.1.0 0.0.0.255 any\ninterface GigabitEthernet0/0\n  ip address 10.0.12.2 255.255.255.252\n  ipv6 address 2001:db8:0:12::2/64\n  ip router isis CORE\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  ip address 10.20.1.2 255.255.255.0\n  ipv6 address 2001:db8:20:1::1/64\n  vrrp 20 ip 10.20.1.1\n  vrrp 20 priority 110\n  ipv6 ospf 1 area 0\ninterface Loopback0\n  ip address 10.255.0.2 255.255.255.255\n  ipv6 address 2001:db8:ff::2/128\n  ip router isis CORE\n  ipv6 ospf 1 area 0\nrouter ospf 1\n  router-id 10.255.0.2\n  network 10.0.12.0 0.0.0.3 area 0\n  network 10.20.1.0 0.0.0.255 area 0\n  network 10.255.0.2 0.0.0.0 area 0\nipv6 router ospf 1\n  router-id 10.255.0.2\nrouter isis CORE\n  net 49.0001.0100.0000.0002.00\n  is-type level-2-only\nrouter bgp 65101\n  bgp router-id 10.255.0.2\n  bgp confederation identifier 65000\n  bgp confederation peers 65100\n  neighbor 10.0.12.1 remote-as 65100\n  neighbor 2001:db8:0:12::1 remote-as 65100\n  network 10.20.1.0 mask 255.255.255.0\n  address-family ipv6 unicast\n    network 2001:db8:20:1::/64\n    neighbor 2001:db8:0:12::1 activate\n    exit-address-family\n"
+    },
+    {
+      "name": "ios-branch1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-branch1\ninterface GigabitEthernet0/0\n  ip address 10.0.13.2 255.255.255.252\ninterface Loopback0\n  ip address 10.30.1.1 255.255.255.255\nrouter ospf 1\n  router-id 10.255.0.3\n  network 10.0.13.0 0.0.0.3 area 10\n  network 10.30.1.1 0.0.0.0 area 10\n  area 10 stub\nrouter eigrp 100\n  network 10.0.13.0 0.0.0.3\n  network 10.30.1.1 0.0.0.0\nrouter rip\n  version 2\n  network 10.0.0.0\nip route 10.30.0.0 255.255.0.0 Null0\n"
+    },
+    {
+      "name": "ios-nssa1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-nssa1\ninterface GigabitEthernet0/0\n  ip address 10.0.14.2 255.255.255.252\ninterface Loopback0\n  ip address 10.255.0.4 255.255.255.255\nrouter ospf 1\n  router-id 10.255.0.4\n  network 10.0.14.0 0.0.0.3 area 20\n  network 10.255.0.4 0.0.0.0 area 20\n  area 20 nssa\n  area 20 virtual-link 10.255.0.1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ios-core1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "ios-core2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "ios-core1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "ios-branch1",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "ios-core1",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "ios-nssa1",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["ios-core1"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 6,
+        "rows": [
+          {
+            "node": "ios-core1",
+            "network": "10.20.1.0/24"
+          },
+          {
+            "node": "ios-core1",
+            "network": "10.30.1.1/32"
+          },
+          {
+            "node": "ios-core1",
+            "network": "10.255.0.4/32"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": ["ios-core1", "ios-core2"]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "isis_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "isis_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "eigrp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "vrrp_hsrp_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": ["ios-core1"],
+        "policies": ["BGP_OUT"],
+        "action": "permit"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": ["ios-core1"],
+        "policy_a": "BGP_OUT",
+        "policy_b": "BGP_OUT_STRICT"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ios-core1",
+        "start_interface": "GigabitEthernet0/3",
+        "src_ip": "10.10.1.10/32",
+        "dst_ip": "10.20.1.2/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "family": "ipv6",
+        "start_node": "ios-core1",
+        "start_vrf": "default",
+        "src_ipv6": "2001:db8:ff::1/128",
+        "dst_ipv6": "2001:db8:ff::2/128",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "ios-core1",
+        "start_vrf": "default",
+        "src_ip": "10.255.0.1",
+        "dst_ip": "10.255.0.2",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "ios-core1",
+        "start_vrf": "default",
+        "src_ip": "10.255.0.1/32",
+        "dst_ip": "10.255.0.2/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "aaa_authentication_login",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "snmp_community_clients",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "checks": [
+          "no_loops",
+          "no_undefined_references",
+          "no_shadowed_filters"
+        ]
+      },
+      "expect": {
+        "passed": true,
+        "passed_count": 3,
+        "failed_count": 0
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_core_link_shutdown",
+      "condition": "core_interconnect_up",
+      "replace_cli": {
+        "device": "ios-core2",
+        "target": "interface GigabitEthernet0/0\n  ip address 10.0.12.2 255.255.255.252\n  ipv6 address 2001:db8:0:12::2/64",
+        "replacement": "interface GigabitEthernet0/0\n  ip address 10.0.12.2 255.255.255.252\n  ipv6 address 2001:db8:0:12::2/64\n  shutdown"
+      },
+      "checks": [
+        {
+          "question": "isis_edges",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "bgp_edges",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ios-core1",
+            "start_vrf": "default",
+            "src_ip": "10.255.0.1/32",
+            "dst_ip": "10.255.0.2/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "null_routed"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_eigrp_asn_mismatch",
+      "condition": "eigrp_asn_matches",
+      "replace_cli": {
+        "device": "ios-branch1",
+        "target": "router eigrp 100",
+        "replacement": "router eigrp 200"
+      },
+      "checks": [
+        {
+          "question": "eigrp_edges",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    }
+  ]
+}
