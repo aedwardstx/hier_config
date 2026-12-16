@@ -1,0 +1,268 @@
+{
+  "schema_version": 2,
+  "name": "evpn_vxlan_and_ipsec_mcdc",
+  "description": "Two-leaf Arista EOS VXLAN/EVPN fabric with OSPF underlay, BGP EVPN overlay, L2/L3 VNI mapping, IPsec-protected GRE tunnel, and single-flip MC/DC perturbations for VRF route-target import mismatch, VXLAN VRF VNI mismatch, and underlay link shutdown.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "leaf-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-1\nvlan 10\n  name TENANT_A_APP\nvrf instance TENANT_A\n  rd 10.255.0.1:50001\n  route-target import 65001:50001\n  route-target export 65001:50001\nvrf instance TENANT_B\n  rd 10.255.0.1:50099\n  route-target import 65001:50099\n  route-target export 65001:50099\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.1/30\n  ip ospf area 0\ninterface Ethernet2\n  switchport mode access\n  switchport access vlan 10\ninterface Loopback1\n  ip address 10.255.0.1/32\n  ip ospf area 0\ninterface Loopback10\n  vrf TENANT_A\n  ip address 10.10.20.1/32\ninterface Tunnel0\n  tunnel source 10.255.0.1\n  tunnel destination 10.255.0.2\n  tunnel protection ipsec profile CORP-IPSEC\n  ip address 10.200.0.1/30\ninterface Vlan10\n  vrf TENANT_A\n  ip address 10.10.1.1/24\ninterface Vxlan1\n  vxlan source-interface Loopback1\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT_A vni 50001\nip routing vrf TENANT_A\nrouter ospf 1\n  router-id 10.255.0.1\nrouter bgp 65001\n  vlan 10\n    rd 10.255.0.1:10010\n    route-target both 65001:10010\n    redistribute learned\n  router-id 10.255.0.1\n  neighbor 10.255.0.2 remote-as 65001\n  neighbor 10.255.0.2 update-source Loopback1\n"
+    },
+    {
+      "name": "leaf-2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-2\nvlan 10\n  name TENANT_A_APP\nvrf instance TENANT_A\n  rd 10.255.0.2:50001\n  route-target import 65001:50001\n  route-target export 65001:50001\nvrf instance TENANT_B\n  rd 10.255.0.2:50099\n  route-target import 65001:50099\n  route-target export 65001:50099\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.2/30\n  ip ospf area 0\ninterface Ethernet2\n  switchport mode access\n  switchport access vlan 10\ninterface Loopback1\n  ip address 10.255.0.2/32\n  ip ospf area 0\ninterface Loopback10\n  vrf TENANT_A\n  ip address 10.10.20.2/32\ninterface Tunnel0\n  tunnel source 10.255.0.2\n  tunnel destination 10.255.0.1\n  tunnel protection ipsec profile CORP-IPSEC\n  ip address 10.200.0.2/30\ninterface Vlan10\n  vrf TENANT_A\n  ip address 10.10.2.1/24\ninterface Vxlan1\n  vxlan source-interface Loopback1\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT_A vni 50001\nip routing vrf TENANT_A\nrouter ospf 1\n  router-id 10.255.0.2\nrouter bgp 65001\n  vlan 10\n    rd 10.255.0.2:10010\n    route-target both 65001:10010\n    redistribute learned\n  router-id 10.255.0.2\n  neighbor 10.255.0.1 remote-as 65001\n  neighbor 10.255.0.1 update-source Loopback1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "leaf-1",
+      "iface1": "Ethernet1",
+      "node2": "leaf-2",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["leaf-1"],
+        "vrfs": ["default"],
+        "protocols": ["ospf"]
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "node": "leaf-1",
+            "network": "10.255.0.2/32",
+            "protocol": "ospf"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["leaf-1"],
+        "vrfs": ["TENANT_A"]
+      },
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          {
+            "node": "leaf-1",
+            "vrf": "TENANT_A",
+            "network": "10.10.1.0/24",
+            "protocol": "connected"
+          },
+          {
+            "node": "leaf-1",
+            "vrf": "TENANT_A",
+            "network": "10.10.2.0/24"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "leaf-1",
+        "start_vrf": "TENANT_A",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "10.10.20.2",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "leaf-1",
+        "start_vrf": "default",
+        "dst_ip": "10.255.0.2/32"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_vrf_rt_import_mismatch",
+      "condition": "evpn_vrf_route_target_matches",
+      "replace_cli": {
+        "device": "leaf-1",
+        "target": "vrf instance TENANT_A\n  rd 10.255.0.1:50001\n  route-target import 65001:50001",
+        "replacement": "vrf instance TENANT_A\n  rd 10.255.0.1:50001\n  route-target import 65001:59999"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["leaf-1"],
+            "vrfs": ["TENANT_A"]
+          },
+          "expect": {
+            "row_count": 2,
+            "rows": [
+              {
+                "node": "leaf-1",
+                "vrf": "TENANT_A",
+                "network": "10.10.1.0/24",
+                "protocol": "connected"
+              }
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "leaf-1",
+            "start_vrf": "TENANT_A",
+            "dst_ip": "10.10.20.2/32"
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "no_route"
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_vxlan_vrf_vni_mismatch",
+      "condition": "vxlan_vrf_l3_vni_matches",
+      "replace_cli": {
+        "device": "leaf-2",
+        "target": "  vxlan vrf TENANT_A vni 50001",
+        "replacement": "  vxlan vrf TENANT_B vni 50099"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["leaf-1"],
+            "vrfs": ["TENANT_A"]
+          },
+          "expect": {
+            "row_count": 2,
+            "rows": [
+              {
+                "node": "leaf-1",
+                "vrf": "TENANT_A",
+                "network": "10.10.1.0/24",
+                "protocol": "connected"
+              }
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "leaf-1",
+            "start_vrf": "TENANT_A",
+            "dst_ip": "10.10.20.2/32"
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "no_route"
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_underlay_link_shutdown",
+      "condition": "underlay_vtep_reachable",
+      "replace_cli": {
+        "device": "leaf-2",
+        "target": "interface Ethernet1\n  no switchport\n  ip address 10.0.12.2/30\n  ip ospf area 0",
+        "replacement": "interface Ethernet1\n  no switchport\n  ip address 10.0.12.2/30\n  shutdown\n  ip ospf area 0"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["leaf-1"],
+            "vrfs": ["default"],
+            "protocols": ["ospf"]
+          },
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "leaf-1",
+            "start_vrf": "TENANT_A",
+            "dst_ip": "10.10.20.2/32"
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "no_route"
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    }
+  ]
+}
