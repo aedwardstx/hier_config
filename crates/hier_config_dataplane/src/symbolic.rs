@@ -31,8 +31,9 @@ use crate::header_space::{
 };
 use crate::load_balancer::{partition_symbolic_lb, symbolic_lb_pullback};
 use crate::nat_pbr::{
-    ResolvedPbrAction, SymbolicNatMatch, expand_ipv6_object_groups_cow, expand_object_groups_cow,
-    partition_symbolic_nat, partition_symbolic_pbr, symbolic_preimage_ipv4,
+    ResolvedPbrAction, SymbolicAnyNatMatch, expand_ipv6_object_groups_cow,
+    expand_object_groups_cow, partition_symbolic_nat_all, partition_symbolic_pbr,
+    symbolic_preimage_ipv4, symbolic_preimage_ipv6,
 };
 use crate::nfv_sdwan::apply_symbolic_inline_nfv_chain;
 use crate::traceroute::{FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation};
@@ -832,7 +833,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         if let Some(device) = self.dataplane.snapshot().device(node)
             && !device.model.nat_rules.is_empty()
         {
-            let (dnat_matches, unmatched) = partition_symbolic_nat(
+            let (dnat_matches, unmatched) = partition_symbolic_nat_all(
                 arena,
                 &device.model,
                 vrf,
@@ -848,7 +849,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     node,
                     vrf,
                     ingress_iface,
-                    m.transformed,
+                    m.transformed(),
                     depth,
                     &key,
                     visited,
@@ -1624,7 +1625,16 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         result: &mut ReachabilityResult,
     ) -> Result<(), BddLimitError> {
         match action {
-            FibAction::Accept => result.record(arena, FlowDisposition::Accepted, flows),
+            FibAction::Accept => self.symbolic_accept(
+                arena,
+                node,
+                vrf,
+                ingress_iface,
+                flows,
+                is_v6,
+                caches,
+                result,
+            ),
             FibAction::DropNullRoute => result.record(arena, FlowDisposition::NullRouted, flows),
             FibAction::NextVrf(next_vrf) => self.propagate(
                 arena,
@@ -1691,11 +1701,10 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         if flows.is_false() {
             return Ok(());
         }
-        if !is_v6
-            && let Some(device) = self.dataplane.snapshot().device(node)
+        if let Some(device) = self.dataplane.snapshot().device(node)
             && !device.model.nat_rules.is_empty()
         {
-            let (snat_matches, unmatched) = partition_symbolic_nat(
+            let (snat_matches, unmatched) = partition_symbolic_nat_all(
                 arena,
                 &device.model,
                 vrf,
@@ -1710,7 +1719,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     arena,
                     node,
                     iface,
-                    m.transformed,
+                    m.transformed(),
                     is_v6,
                     depth,
                     visited,
@@ -1817,11 +1826,10 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         if flows.is_false() {
             return Ok(());
         }
-        if !is_v6
-            && let Some(device) = self.dataplane.snapshot().device(node)
+        if let Some(device) = self.dataplane.snapshot().device(node)
             && !device.model.nat_rules.is_empty()
         {
-            let (snat_matches, unmatched) = partition_symbolic_nat(
+            let (snat_matches, unmatched) = partition_symbolic_nat_all(
                 arena,
                 &device.model,
                 vrf,
@@ -1837,7 +1845,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     node,
                     egress_iface,
                     arp_ip,
-                    m.transformed,
+                    m.transformed(),
                     is_v6,
                     depth,
                     visited,
@@ -1988,6 +1996,47 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             caches,
             result,
         )
+    }
+
+    /// Evaluates Junos `lo0` / `lo0.<unit>` input firewall filter (protect-RE) for
+    /// control-plane / device-destined traffic (`FibAction::Accept`) (#2764).
+    #[allow(clippy::too_many_arguments)]
+    fn symbolic_accept(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        vrf: &str,
+        ingress_iface: Option<&str>,
+        flows: BddId,
+        is_v6: bool,
+        caches: &mut SymbolicCaches,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        let protect_re_iface = self.dataplane.snapshot().device(node).and_then(|device| {
+            device
+                .model
+                .interfaces
+                .values()
+                .find(|iface| {
+                    iface.enabled
+                        && (iface.name == "lo0" || iface.name.starts_with("lo0."))
+                        && ingress_iface != Some(iface.name.as_str())
+                        && iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vrf
+                        && if is_v6 {
+                            iface.ingress_ipv6_acl.is_some()
+                        } else {
+                            iface.ingress_ipv4_acl.is_some()
+                        }
+                })
+                .map(|iface| iface.name.as_str())
+        });
+        if let Some(lo_name) = protect_re_iface {
+            let (permitted, denied) =
+                self.apply_interface_acl(arena, node, lo_name, true, flows, caches)?;
+            result.record(arena, FlowDisposition::DeniedIn, denied)?;
+            return result.record(arena, FlowDisposition::Accepted, permitted);
+        }
+        result.record(arena, FlowDisposition::Accepted, flows)
     }
 
     fn apply_zone_policy(
@@ -2239,19 +2288,29 @@ impl<'a> SymbolicReachabilityEngine<'a> {
 
 fn pullback_nat_result(
     arena: &mut BddArena,
-    nat_match: &SymbolicNatMatch,
+    nat_match: &SymbolicAnyNatMatch,
     sub_result: &ReachabilityResult,
     target: &mut ReachabilityResult,
 ) -> Result<(), BddLimitError> {
     for (&disp, &post_bdd) in sub_result.dispositions() {
-        let pre_bdd = symbolic_preimage_ipv4(
-            arena,
-            nat_match.matched,
-            post_bdd,
-            nat_match.direction,
-            nat_match.target_prefix,
-            nat_match.rewrite_prefix_len,
-        )?;
+        let pre_bdd = match *nat_match {
+            SymbolicAnyNatMatch::V4(m) => symbolic_preimage_ipv4(
+                arena,
+                m.matched,
+                post_bdd,
+                m.direction,
+                m.target_prefix,
+                m.rewrite_prefix_len,
+            )?,
+            SymbolicAnyNatMatch::V6(m) => symbolic_preimage_ipv6(
+                arena,
+                m.matched,
+                post_bdd,
+                m.direction,
+                m.target_prefix,
+                m.rewrite_prefix_len,
+            )?,
+        };
         target.record(arena, disp, pre_bdd)?;
     }
     Ok(())

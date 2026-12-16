@@ -518,6 +518,134 @@ pub fn partition_symbolic_nat(
     Ok((partitions, remaining))
 }
 
+/// Single symbolic IPv6 NAT66 rule partition returned by [`partition_symbolic_nat_all`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SymbolicNat66Match {
+    /// Original (pre-NAT66) header-space BDD matched by this rule.
+    pub matched: BddId,
+    /// Rewritten (post-NAT66) header-space BDD to propagate downstream.
+    pub transformed: BddId,
+    /// Translation direction (`Source` or `Destination`).
+    pub direction: NatDirection,
+    /// Resolved target IPv6 prefix.
+    pub target_prefix: IrIpv6Prefix,
+    /// Number of high-order IPv6 bits rewritten (`128` for host/dynamic, `<128` for prefix NAT66).
+    pub rewrite_prefix_len: u8,
+}
+
+/// Family-tagged symbolic NAT rule partition (IPv4 NAT or IPv6 NAT66).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SymbolicAnyNatMatch {
+    /// IPv4 NAT rewrite.
+    V4(SymbolicNatMatch),
+    /// IPv6 NAT66 / `NPTv6` rewrite.
+    V6(SymbolicNat66Match),
+}
+
+impl SymbolicAnyNatMatch {
+    pub(crate) const fn transformed(self) -> BddId {
+        match self {
+            Self::V4(m) => m.transformed,
+            Self::V6(m) => m.transformed,
+        }
+    }
+}
+
+/// Partitions `flows` across ordered IPv4 NAT and IPv6 NAT66 rules for `direction`
+/// on `(vrf, iface)`.
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub(crate) fn partition_symbolic_nat_all(
+    arena: &mut BddArena,
+    config: &NeutralConfig,
+    vrf: &str,
+    iface: Option<&str>,
+    direction: NatDirection,
+    flows: BddId,
+) -> Result<(Vec<SymbolicAnyNatMatch>, BddId), BddLimitError> {
+    if flows.is_false() || config.nat_rules.is_empty() {
+        return Ok((Vec::new(), flows));
+    }
+
+    let mut remaining = flows;
+    let mut partitions = Vec::new();
+
+    for rule in &config.nat_rules {
+        if remaining.is_false() {
+            break;
+        }
+        if !rule_in_scope(rule, vrf, iface, direction) {
+            continue;
+        }
+        let Some(target_prefix) = resolve_nat_target_ip_prefix(config, rule) else {
+            continue;
+        };
+        match target_prefix {
+            IrIpPrefix::V4(v4_target) => {
+                let match_bdd = compile_nat_rule_match(arena, config, rule)?;
+                if match_bdd.is_false() {
+                    continue;
+                }
+                let matched = arena.and(remaining, match_bdd)?;
+                if matched.is_false() {
+                    continue;
+                }
+                let rewrite_prefix_len = match rule.kind {
+                    NatKind::Static => v4_target.prefix_len(),
+                    NatKind::DynamicPool => 32,
+                };
+                let transformed = symbolic_rewrite_ipv4(
+                    arena,
+                    matched,
+                    direction,
+                    v4_target,
+                    rewrite_prefix_len,
+                )?;
+                remaining = arena.diff(remaining, match_bdd)?;
+                partitions.push(SymbolicAnyNatMatch::V4(SymbolicNatMatch {
+                    matched,
+                    transformed,
+                    direction,
+                    target_prefix: v4_target,
+                    rewrite_prefix_len,
+                }));
+            }
+            IrIpPrefix::V6(v6_target) => {
+                let match_bdd = compile_nat66_rule_match(arena, config, rule)?;
+                if match_bdd.is_false() {
+                    continue;
+                }
+                let matched = arena.and(remaining, match_bdd)?;
+                if matched.is_false() {
+                    continue;
+                }
+                let rewrite_prefix_len = match rule.kind {
+                    NatKind::Static => v6_target.prefix_len(),
+                    NatKind::DynamicPool => 128,
+                };
+                let transformed = symbolic_rewrite_ipv6(
+                    arena,
+                    matched,
+                    direction,
+                    v6_target,
+                    rewrite_prefix_len,
+                )?;
+                remaining = arena.diff(remaining, match_bdd)?;
+                partitions.push(SymbolicAnyNatMatch::V6(SymbolicNat66Match {
+                    matched,
+                    transformed,
+                    direction,
+                    target_prefix: v6_target,
+                    rewrite_prefix_len,
+                }));
+            }
+        }
+    }
+
+    Ok((partitions, remaining))
+}
+
 /// Applies a forward symbolic IPv4 NAT rewrite to `flows` in `arena`.
 ///
 /// Existentially quantifies the rewritten high-order bits (`0..rewrite_prefix_len`)
@@ -896,12 +1024,22 @@ fn nat_rule_matches_concrete(config: &NeutralConfig, rule: &NatRule, flow: Flow)
         }
     }
     if let Some(acl_name) = &rule.match_acl {
-        let Some(acl) = config.ipv4_acls.get(acl_name) else {
-            return false;
-        };
-        let expanded = expand_object_groups(config, acl);
-        if test_filter(&expanded, flow).action != AclAction::Permit {
-            return false;
+        if flow.dst_ip.is_ipv6() {
+            let Some(acl6) = config.ipv6_acls.get(acl_name) else {
+                return false;
+            };
+            let expanded = expand_ipv6_object_groups_cow(config, acl6);
+            if test_ipv6_filter(&expanded, flow).action != AclAction::Permit {
+                return false;
+            }
+        } else {
+            let Some(acl) = config.ipv4_acls.get(acl_name) else {
+                return false;
+            };
+            let expanded = expand_object_groups(config, acl);
+            if test_filter(&expanded, flow).action != AclAction::Permit {
+                return false;
+            }
         }
     }
     true
@@ -947,6 +1085,51 @@ fn compile_nat_rule_match(
         };
         let expanded = expand_object_groups(config, acl);
         let compiled = compile_acl_to_bdds(arena, &expanded)?;
+        acc = arena.and(acc, compiled.permit_bdd)?;
+    }
+    Ok(acc)
+}
+
+fn compile_nat66_rule_match(
+    arena: &mut BddArena,
+    config: &NeutralConfig,
+    rule: &NatRule,
+) -> Result<BddId, BddLimitError> {
+    if rule.match_acl.is_none() && rule.match_prefix.is_none() {
+        return Ok(BddId::FALSE);
+    }
+    let mut acc = HeaderSpace::encode_ipv6_only(arena)?;
+    if let Some(prefix) = rule.match_prefix {
+        let IrIpPrefix::V6(prefix) = prefix else {
+            return Ok(BddId::FALSE);
+        };
+        let Ok(hs) = HsIpv6Prefix::new(prefix.addr(), prefix.prefix_len()) else {
+            return Ok(BddId::FALSE);
+        };
+        let p_bdd = match rule.direction {
+            NatDirection::Source => HeaderSpace::encode_src_ipv6_prefix(arena, hs)?,
+            NatDirection::Destination => HeaderSpace::encode_dst_ipv6_prefix(arena, hs)?,
+        };
+        acc = arena.and(acc, p_bdd)?;
+    }
+    if let Some(proto) = rule.ip_protocol {
+        let proto_bdd = HeaderSpace::encode_ip_protocol(arena, proto)?;
+        acc = arena.and(acc, proto_bdd)?;
+    }
+    if let Some(mp) = rule.match_port {
+        let pr = crate::header_space::PortRange::single(mp);
+        let port_bdd = match rule.direction {
+            NatDirection::Source => HeaderSpace::encode_src_port_range(arena, pr)?,
+            NatDirection::Destination => HeaderSpace::encode_dst_port_range(arena, pr)?,
+        };
+        acc = arena.and(acc, port_bdd)?;
+    }
+    if let Some(acl_name) = &rule.match_acl {
+        let Some(acl6) = config.ipv6_acls.get(acl_name) else {
+            return Ok(BddId::FALSE);
+        };
+        let expanded = expand_ipv6_object_groups_cow(config, acl6);
+        let compiled = compile_ipv6_acl_to_bdds(arena, &expanded)?;
         acc = arena.and(acc, compiled.permit_bdd)?;
     }
     Ok(acc)
