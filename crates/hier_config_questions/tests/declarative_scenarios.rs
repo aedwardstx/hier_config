@@ -1,9 +1,20 @@
-//! Native JSON declarative test-scenario runner for `hier_config`.
+//! Native JSON declarative test-scenario runner (v2) for `hier_config`.
 //!
 //! Recursively auto-discovers and executes every `*.json` scenario under
 //! `testdata/scenarios/` (including `native/` and `batfish_imported/`, while
 //! skipping `manifest.json` and `*.override.json` files) in deterministic
 //! sorted order with zero external Batfish dependency.
+//!
+//! Schema v2 scenarios additionally support `perturbations` (single-condition
+//! MC/DC flips), `layer1_edges`, `cloud`, `external_bgp_announcements`,
+//! `operational_facts`, and the automatic **5x Invariant Multiplier**:
+//! 1. Strict `NeutralConfig`-only identical CLI emission (empty residual +
+//!    zero `WorkflowRemediation` diff)
+//! 2. Explicit domain assertions (`checks`)
+//! 3. Concrete <-> Symbolic witness replay (`BDD == Trace`)
+//! 4. Fast-path <-> Reference-path equivalence (`ActiveOnly` + `from_snapshot_lazy`
+//!    + test-mode parallel threshold `2`)
+//! 5. Incremental `fork_with_snapshot()` <-> cold `Dataplane::from_snapshot()` equivalence
 
 #![forbid(unsafe_code)]
 
@@ -12,24 +23,34 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use hier_config_cloud::{
+    load_aws_json_into_snapshot, load_azure_json_into_snapshot, load_gcp_json_into_snapshot,
+};
+use hier_config_codecs::{lower_tree_with_opts, render_tree};
+use hier_config_core::{Platform, Tree, WorkflowRemediation};
 use hier_config_dataplane::{
-    Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, L7FlowContext,
-    PortRange as HsPortRange, StartLocation, TcpFlags, TracerouteEngine,
+    BddArena, Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, L7FlowContext,
+    PortRange as HsPortRange, RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags,
+    TracerouteEngine, set_test_parallel_threshold,
 };
-use hier_config_ir::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange};
+use hier_config_ir::{
+    AclAction, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, LoweringMode, LoweringOptions,
+    PortRange, RenderMode,
+};
 use hier_config_questions::{
-    AnswerTable, AnswerValue, BgpSessionCompatibilityQuestion, DetectLoopsQuestion, EdgeType,
-    EdgesQuestion, EpistemicVerdict, FilterLineReachabilityQuestion, HeaderConstraint,
+    AnswerTable, AnswerValue, BgpRibQuestion, BgpSessionCompatibilityQuestion, DetectLoopsQuestion,
+    EdgeType, EdgesQuestion, EpistemicVerdict, FilterLineReachabilityQuestion, HeaderConstraint,
     MultipathConsistencyQuestion, OspfSessionCompatibilityQuestion, ReachabilityQuestion,
-    RoutesQuestion, TestFiltersQuestion, UndefinedReferencesQuestion, UnknownsLedger,
-    UnusedStructuresQuestion,
+    RoutesQuestion, SearchFiltersQuestion, TestFiltersQuestion, UndefinedReferencesQuestion,
+    UnknownsLedger, UnusedStructuresQuestion,
 };
-use hier_config_topology::{HostEndpoint, IsdbServiceEndpoint, NetworkSnapshot};
+use hier_config_topology::{
+    ExternalBgpAnnouncement, HostEndpoint, IsdbServiceEndpoint, Layer1Edge, Layer1Topology,
+    NetworkSnapshot, NodeInterface, OperationalFactBundle,
+};
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct DeclarativeScenario {
     schema_version: u32,
     name: String,
@@ -39,17 +60,36 @@ struct DeclarativeScenario {
     #[serde(default)]
     #[allow(dead_code)]
     provenance: Option<ScenarioProvenance>,
+    #[serde(default)]
+    require_identical_neutral_emit: Option<bool>,
     devices: Vec<ScenarioDevice>,
     #[serde(default)]
+    layer1_edges: Vec<ScenarioLayer1Edge>,
+    #[serde(default)]
     hosts: Vec<ScenarioHost>,
+    #[serde(default)]
+    cloud: Option<ScenarioCloud>,
+    #[serde(default)]
+    external_bgp_announcements: Vec<ExternalBgpAnnouncement>,
+    #[serde(default)]
+    operational_facts: Option<OperationalFactBundle>,
     #[serde(default)]
     fqdn_resolutions: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     isdb_resolutions: BTreeMap<String, Vec<ScenarioIsdbEndpoint>>,
     checks: Vec<ScenarioCheck>,
+    #[serde(default)]
+    perturbations: Vec<ScenarioPerturbation>,
 }
 
-#[derive(Debug, Deserialize)]
+impl DeclarativeScenario {
+    fn require_identical_emit_default(&self) -> bool {
+        self.require_identical_neutral_emit
+            .unwrap_or(self.schema_version >= 2)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
 struct ScenarioProvenance {
     source: String,
@@ -61,7 +101,7 @@ struct ScenarioProvenance {
     override_applied: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ScenarioDevice {
     name: String,
     platform: String,
@@ -71,7 +111,51 @@ struct ScenarioDevice {
     config_file: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct ScenarioLayer1Edge {
+    node1: String,
+    iface1: String,
+    node2: String,
+    iface2: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ScenarioCloud {
+    #[serde(default)]
+    aws_json: Option<serde_json::Value>,
+    #[serde(default)]
+    azure_json: Option<serde_json::Value>,
+    #[serde(default)]
+    gcp_json: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CliReplacement {
+    device: String,
+    target: String,
+    replacement: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ScenarioPerturbation {
+    id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    condition: Option<String>,
+    #[serde(default)]
+    replace_cli: Option<CliReplacement>,
+    #[serde(default)]
+    replace_clis: Vec<CliReplacement>,
+    #[serde(default)]
+    add_layer1_edges: Vec<ScenarioLayer1Edge>,
+    #[serde(default)]
+    remove_layer1_edges: Vec<ScenarioLayer1Edge>,
+    #[serde(default)]
+    require_identical_neutral_emit: Option<bool>,
+    checks: Vec<ScenarioCheck>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct ScenarioHost {
     name: String,
     #[serde(default = "default_eth0")]
@@ -92,7 +176,7 @@ fn default_eth0() -> String {
     "eth0".to_string()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ScenarioIsdbEndpoint {
     prefix: String,
     #[serde(default = "default_any_proto")]
@@ -105,7 +189,7 @@ fn default_any_proto() -> String {
     "any".to_string()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ScenarioCheck {
     question: String,
     #[serde(default)]
@@ -113,7 +197,7 @@ struct ScenarioCheck {
     expect: CheckExpectation,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct CheckExpectation {
     #[serde(default = "default_match_mode")]
     mode: String,
@@ -137,6 +221,21 @@ struct CheckExpectation {
 
 fn default_match_mode() -> String {
     "subset".to_string()
+}
+
+struct ParallelThresholdGuard;
+
+impl ParallelThresholdGuard {
+    fn set(threshold: usize) -> Self {
+        set_test_parallel_threshold(threshold);
+        Self
+    }
+}
+
+impl Drop for ParallelThresholdGuard {
+    fn drop(&mut self) {
+        set_test_parallel_threshold(0);
+    }
 }
 
 fn parse_platform(raw: &str) -> Platform {
@@ -207,6 +306,25 @@ fn parse_disposition(raw: &str) -> FlowDisposition {
     }
 }
 
+fn parse_route_protocol(raw: &str) -> RouteProtocol {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "connected" => RouteProtocol::Connected,
+        "static" => RouteProtocol::Static,
+        "ospf" => RouteProtocol::Ospf,
+        "ospf_inter_area" | "ospfia" => RouteProtocol::OspfInterArea,
+        "ospf_e1" | "ospfe1" => RouteProtocol::OspfE1,
+        "ospf_e2" | "ospfe2" => RouteProtocol::OspfE2,
+        "ebgp" => RouteProtocol::Ebgp,
+        "ibgp" => RouteProtocol::Ibgp,
+        "isis_l1" => RouteProtocol::IsisL1,
+        "isis_l2" => RouteProtocol::IsisL2,
+        "eigrp_internal" | "eigrp" => RouteProtocol::EigrpInternal,
+        "eigrp_external" => RouteProtocol::EigrpExternal,
+        "rip" => RouteProtocol::Rip,
+        other => panic!("unsupported RouteProtocol '{other}'"),
+    }
+}
+
 fn parse_verdict(raw: &str) -> EpistemicVerdict {
     match raw.trim().to_ascii_lowercase().as_str() {
         "proven" => EpistemicVerdict::Proven,
@@ -216,42 +334,140 @@ fn parse_verdict(raw: &str) -> EpistemicVerdict {
     }
 }
 
-fn build_snapshot(scenario_path: &Path, scenario: &DeclarativeScenario) -> NetworkSnapshot {
+fn resolve_device_configs(
+    scenario_path: &Path,
+    scenario: &DeclarativeScenario,
+) -> Vec<(String, Platform, String)> {
     let base_dir = scenario_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut snapshot = NetworkSnapshot::new();
+    scenario
+        .devices
+        .iter()
+        .map(|dev| {
+            let platform = parse_platform(&dev.platform);
+            let text = match (&dev.config, &dev.config_file) {
+                (Some(inline), None) => inline.clone(),
+                (None, Some(rel_path)) => {
+                    let full = base_dir.join(rel_path);
+                    fs::read_to_string(&full).unwrap_or_else(|err| {
+                        panic!(
+                            "scenario '{}': failed to read config_file '{}': {err}",
+                            scenario.name,
+                            full.display()
+                        )
+                    })
+                }
+                _ => panic!(
+                    "scenario '{}': device '{}' must specify exactly one of `config` or `config_file`",
+                    scenario.name, dev.name
+                ),
+            };
+            (dev.name.clone(), platform, text)
+        })
+        .collect()
+}
 
-    for dev in &scenario.devices {
-        let platform = parse_platform(&dev.platform);
-        let text = match (&dev.config, &dev.config_file) {
-            (Some(inline), None) => inline.clone(),
-            (None, Some(rel_path)) => {
-                let full = base_dir.join(rel_path);
-                fs::read_to_string(&full).unwrap_or_else(|err| {
-                    panic!(
-                        "scenario '{}': failed to read config_file '{}': {err}",
-                        scenario.name,
-                        full.display()
-                    )
-                })
-            }
-            _ => panic!(
-                "scenario '{}': device '{}' must specify exactly one of `config` or `config_file`",
-                scenario.name, dev.name
-            ),
-        };
-        let tree = Tree::from_str(platform, &text).unwrap_or_else(|err| {
-            panic!(
-                "scenario '{}': parse failed for '{}': {err}",
-                scenario.name, dev.name
-            )
+fn normalize_cli_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Invariant 1: Strict `NeutralConfig`-only identical CLI emission.
+fn verify_strict_neutral_identical_emit(
+    label: &str,
+    dev_name: &str,
+    platform: Platform,
+    input_text: &str,
+    input_tree: &Tree,
+    neutral: &hier_config_ir::NeutralDeviceConfig,
+) {
+    assert!(
+        neutral.residual.is_empty(),
+        "scenario '{label}': device '{dev_name}' has non-empty residual under require_identical_neutral_emit=true: {:?}",
+        neutral.residual
+    );
+    let rendered = render_tree(neutral, platform, RenderMode::Strict).unwrap_or_else(|err| {
+        panic!("scenario '{label}': strict NeutralConfig render failed for '{dev_name}': {err}")
+    });
+    let emitted_text = rendered.tree.dump_simple(false).join("\n");
+    let input_lines = normalize_cli_lines(input_text);
+    let emitted_lines = normalize_cli_lines(&emitted_text);
+    assert_eq!(
+        emitted_lines, input_lines,
+        "scenario '{label}': NeutralConfig-only emitted CLI differs from input CLI on '{dev_name}'.\n--- input ---\n{input_text}\n--- emitted ---\n{emitted_text}"
+    );
+    let workflow = WorkflowRemediation::new(input_tree.clone(), rendered.tree)
+        .unwrap_or_else(|err| panic!("scenario '{label}': WorkflowRemediation failed: {err}"));
+    let remediation = workflow
+        .remediation_config()
+        .unwrap_or_else(|err| panic!("scenario '{label}': remediation_config failed: {err}"));
+    assert!(
+        remediation.is_empty(),
+        "scenario '{label}': non-empty WorkflowRemediation diff for '{dev_name}':\n{}",
+        remediation.dump_simple(false).join("\n")
+    );
+}
+
+fn build_snapshot_from_resolved(
+    label: &str,
+    scenario: &DeclarativeScenario,
+    devices: &[(String, Platform, String)],
+    layer1_edges: &[ScenarioLayer1Edge],
+    lowering_mode: LoweringMode,
+    require_identical_emit: bool,
+) -> NetworkSnapshot {
+    let mut snapshot = NetworkSnapshot::new();
+    let opts = LoweringOptions {
+        mode: lowering_mode,
+        ..LoweringOptions::default()
+    };
+
+    for (dev_name, platform, text) in devices {
+        let tree = Tree::from_str(*platform, text).unwrap_or_else(|err| {
+            panic!("scenario '{label}': parse failed for '{dev_name}': {err}")
         });
-        let neutral = lower_tree(&tree).unwrap_or_else(|err| {
-            panic!(
-                "scenario '{}': lower failed for '{}': {err}",
-                scenario.name, dev.name
-            )
+        let neutral = lower_tree_with_opts(&tree, opts).unwrap_or_else(|err| {
+            panic!("scenario '{label}': lower failed for '{dev_name}': {err}")
         });
-        snapshot = snapshot.with_device(&dev.name, neutral);
+        if require_identical_emit && lowering_mode == LoweringMode::Full {
+            verify_strict_neutral_identical_emit(label, dev_name, *platform, text, &tree, &neutral);
+        }
+        snapshot = snapshot.with_device(dev_name, neutral);
+    }
+
+    if !layer1_edges.is_empty() {
+        let mut l1 = Layer1Topology::new();
+        for edge in layer1_edges {
+            l1.add_edge(Layer1Edge::new(
+                NodeInterface::new(&edge.node1, &edge.iface1),
+                NodeInterface::new(&edge.node2, &edge.iface2),
+            ));
+        }
+        snapshot = snapshot.with_layer1(l1);
+    }
+
+    if let Some(cloud) = &scenario.cloud {
+        if let Some(aws) = &cloud.aws_json {
+            let raw = serde_json::to_string(aws).expect("serialize aws_json");
+            load_aws_json_into_snapshot(&mut snapshot, &raw)
+                .unwrap_or_else(|err| panic!("scenario '{label}': load_aws_json failed: {err}"));
+        }
+        if let Some(azure) = &cloud.azure_json {
+            let raw = serde_json::to_string(azure).expect("serialize azure_json");
+            load_azure_json_into_snapshot(&mut snapshot, &raw)
+                .unwrap_or_else(|err| panic!("scenario '{label}': load_azure_json failed: {err}"));
+        }
+        if let Some(gcp) = &cloud.gcp_json {
+            let raw = serde_json::to_string(gcp).expect("serialize gcp_json");
+            load_gcp_json_into_snapshot(&mut snapshot, &raw)
+                .unwrap_or_else(|err| panic!("scenario '{label}': load_gcp_json failed: {err}"));
+        }
+    }
+
+    for announcement in &scenario.external_bgp_announcements {
+        snapshot = snapshot.with_external_bgp_announcement(announcement.clone());
     }
 
     for host in &scenario.hosts {
@@ -310,7 +526,50 @@ fn build_snapshot(scenario_path: &Path, scenario: &DeclarativeScenario) -> Netwo
         snapshot = snapshot.with_isdb_resolution(service, eps);
     }
 
+    if let Some(facts) = &scenario.operational_facts {
+        snapshot.apply_fact_bundle(facts);
+    }
+
     snapshot
+}
+
+fn apply_perturbation(
+    scenario_name: &str,
+    base_devices: &[(String, Platform, String)],
+    base_edges: &[ScenarioLayer1Edge],
+    pert: &ScenarioPerturbation,
+) -> (Vec<(String, Platform, String)>, Vec<ScenarioLayer1Edge>) {
+    let mut devices = base_devices.to_vec();
+    let mut replacements: Vec<&CliReplacement> = Vec::new();
+    if let Some(single) = &pert.replace_cli {
+        replacements.push(single);
+    }
+    replacements.extend(pert.replace_clis.iter());
+
+    for rep in replacements {
+        let Some((_, _, text)) = devices.iter_mut().find(|(name, _, _)| name == &rep.device) else {
+            panic!(
+                "scenario '{scenario_name}' perturbation '{}': unknown device '{}'",
+                pert.id, rep.device
+            );
+        };
+        assert!(
+            text.contains(&rep.target),
+            "scenario '{scenario_name}' perturbation '{}': target {:?} not found in device '{}' config:\n{text}",
+            pert.id,
+            rep.target,
+            rep.device
+        );
+        *text = text.replacen(&rep.target, &rep.replacement, 1);
+    }
+
+    let mut edges = base_edges.to_vec();
+    for rem in &pert.remove_layer1_edges {
+        edges.retain(|e| e != rem);
+    }
+    edges.extend(pert.add_layer1_edges.iter().cloned());
+
+    (devices, edges)
 }
 
 fn answer_value_to_json(val: &AnswerValue) -> serde_json::Value {
@@ -400,11 +659,37 @@ fn param_str_list(params: &serde_json::Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn parse_header_constraint(p: &serde_json::Value) -> HeaderConstraint {
+    let mut headers = HeaderConstraint::ipv4();
+    if let Some(dst) = p.get("dst_ip").and_then(|v| v.as_str()) {
+        let pfx: Ipv4Prefix = dst.parse().expect("valid reachability dst_ip CIDR");
+        headers =
+            headers.with_dst_ipv4(HsIpv4Prefix::new(pfx.addr(), pfx.prefix_len()).expect("pfx"));
+    }
+    if let Some(src) = p.get("src_ip").and_then(|v| v.as_str()) {
+        let pfx: Ipv4Prefix = src.parse().expect("valid reachability src_ip CIDR");
+        headers =
+            headers.with_src_ipv4(HsIpv4Prefix::new(pfx.addr(), pfx.prefix_len()).expect("pfx"));
+    }
+    if let Some(port) = p
+        .get("dst_port")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok())
+    {
+        headers = headers.with_dst_port(HsPortRange::single(port));
+    }
+    if let Some(proto) = p.get("ip_protocol").and_then(|v| v.as_str()) {
+        headers = headers.with_ip_protocol(parse_proto_num(proto));
+    }
+    headers
+}
+
 fn run_check(
     scenario_name: &str,
     snapshot: &NetworkSnapshot,
     dataplane: &Dataplane,
     check: &ScenarioCheck,
+    replay_symbolic_witnesses: bool,
 ) {
     let p = &check.params;
     match check.question.as_str() {
@@ -418,8 +703,28 @@ fn run_check(
             if !vrfs.is_empty() {
                 q = q.with_vrfs(vrfs);
             }
+            let protocols: Vec<RouteProtocol> = param_str_list(p, "protocols")
+                .iter()
+                .map(|s| parse_route_protocol(s))
+                .collect();
+            if !protocols.is_empty() {
+                q = q.with_protocols(protocols);
+            }
             let table = q.execute(dataplane);
             assert_table_expectation(scenario_name, "routes", &table, &check.expect);
+        }
+        "bgp_rib" => {
+            let mut q = BgpRibQuestion::new();
+            let nodes = param_str_list(p, "nodes");
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            let vrfs = param_str_list(p, "vrfs");
+            if !vrfs.is_empty() {
+                q = q.with_vrfs(vrfs);
+            }
+            let table = q.execute(dataplane);
+            assert_table_expectation(scenario_name, "bgp_rib", &table, &check.expect);
         }
         "layer3_edges" => {
             let table = EdgesQuestion::new(EdgeType::Layer3).execute(snapshot);
@@ -440,6 +745,30 @@ fn run_check(
                 &table,
                 &check.expect,
             );
+        }
+        "search_filters" => {
+            let headers = parse_header_constraint(p);
+            let action = match p
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("permit")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "deny" => AclAction::Deny,
+                _ => AclAction::Permit,
+            };
+            let mut q = SearchFiltersQuestion::new(action).with_headers(headers);
+            let nodes = param_str_list(p, "nodes");
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            let filters = param_str_list(p, "filters");
+            if !filters.is_empty() {
+                q = q.with_filters(filters);
+            }
+            let table = q.execute(snapshot).expect("search_filters execute");
+            assert_table_expectation(scenario_name, "search_filters", &table, &check.expect);
         }
         "test_filters" => {
             let flow = parse_flow_from_params(p);
@@ -500,25 +829,33 @@ fn run_check(
         }
         "reachability" => {
             let start = parse_start_location(p);
-            let mut headers = HeaderConstraint::ipv4();
-            if let Some(dst) = p.get("dst_ip").and_then(|v| v.as_str()) {
-                let pfx: Ipv4Prefix = dst.parse().expect("valid reachability dst_ip CIDR");
-                headers = headers
-                    .with_dst_ipv4(HsIpv4Prefix::new(pfx.addr(), pfx.prefix_len()).expect("pfx"));
-            }
-            if let Some(port) = p
-                .get("dst_port")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u16::try_from(n).ok())
-            {
-                headers = headers.with_dst_port(HsPortRange::single(port));
-            }
+            let headers = parse_header_constraint(p);
             let table = ReachabilityQuestion::new()
-                .with_start_location(start)
-                .with_headers(headers)
+                .with_start_location(start.clone())
+                .with_headers(headers.clone())
                 .execute(dataplane)
                 .expect("reachability execute");
             assert_table_expectation(scenario_name, "reachability", &table, &check.expect);
+
+            // Invariant 3: Concrete <-> Symbolic witness replay.
+            if replay_symbolic_witnesses {
+                let mut arena = BddArena::new();
+                let constraint = headers
+                    .encode(&mut arena)
+                    .expect("header constraint to BDD");
+                let sym = SymbolicReachabilityEngine::new(dataplane)
+                    .reachability(&mut arena, &start, constraint)
+                    .expect("symbolic reachability witness replay");
+                let tracer = TracerouteEngine::new(dataplane);
+                for (disp, witness_flow) in sym.witnesses(&arena) {
+                    let traces = tracer.trace(&start, witness_flow);
+                    assert!(
+                        traces.iter().any(|t| t.disposition == disp),
+                        "scenario '{scenario_name}' [reachability witness replay]: symbolic disposition {disp:?} for flow {witness_flow:?} did not match concrete traces {:?}",
+                        traces.iter().map(|t| t.disposition).collect::<Vec<_>>()
+                    );
+                }
+            }
         }
         "traceroute" => {
             let start = parse_start_location(p);
@@ -657,6 +994,75 @@ fn collect_scenario_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Executes all checks on a state under both the eager `Full` reference path and
+/// (for Schema v2) the fleet fast path (`ActiveOnly` + `from_snapshot_lazy` + parallel=2).
+fn run_state_with_multiplier(
+    label: &str,
+    scenario: &DeclarativeScenario,
+    devices: &[(String, Platform, String)],
+    edges: &[ScenarioLayer1Edge],
+    checks: &[ScenarioCheck],
+    require_identical_emit: bool,
+    base_dataplane_for_fork: Option<&Dataplane>,
+) -> Dataplane {
+    // Reference path: LoweringMode::Full + eager Dataplane::from_snapshot
+    // (also enforces Invariant 1: strict NeutralConfig-only identical emission).
+    let ref_snapshot = build_snapshot_from_resolved(
+        label,
+        scenario,
+        devices,
+        edges,
+        LoweringMode::Full,
+        require_identical_emit,
+    );
+    let ref_dataplane = Dataplane::from_snapshot(&ref_snapshot);
+    let is_v2 = scenario.schema_version >= 2;
+
+    // Invariants 2 & 3: explicit checks + concrete<->symbolic witness replay.
+    for check in checks {
+        run_check(label, &ref_snapshot, &ref_dataplane, check, is_v2);
+    }
+
+    if is_v2 {
+        // Invariant 4: Fleet fast-path equivalence (ActiveOnly + lazy FIB + parallel threshold=2).
+        let _guard = ParallelThresholdGuard::set(2);
+        let fast_snapshot = build_snapshot_from_resolved(
+            &format!("{label}[fast]"),
+            scenario,
+            devices,
+            edges,
+            LoweringMode::ActiveOnly,
+            false,
+        );
+        let fast_dataplane = Dataplane::from_snapshot_lazy(&fast_snapshot);
+        for check in checks {
+            run_check(
+                &format!("{label}[fast]"),
+                &fast_snapshot,
+                &fast_dataplane,
+                check,
+                false,
+            );
+        }
+
+        // Invariant 5: Incremental fork_with_snapshot() <-> cold Dataplane equivalence.
+        if let Some(base_dp) = base_dataplane_for_fork {
+            let forked_dp = base_dp.fork_with_snapshot(&ref_snapshot);
+            for check in checks {
+                run_check(
+                    &format!("{label}[fork]"),
+                    &ref_snapshot,
+                    &forked_dp,
+                    check,
+                    false,
+                );
+            }
+        }
+    }
+
+    ref_dataplane
+}
+
 #[test]
 fn run_all_native_declarative_json_scenarios() {
     let scenarios_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -684,16 +1090,39 @@ fn run_all_native_declarative_json_scenarios() {
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
         let scenario: DeclarativeScenario = serde_json::from_str(&raw)
             .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
-        assert_eq!(
+        assert!(
+            matches!(scenario.schema_version, 1 | 2),
+            "unsupported schema_version {} in {}",
             scenario.schema_version,
-            1,
-            "unsupported schema_version in {}",
             path.display()
         );
-        let snapshot = build_snapshot(&path, &scenario);
-        let dataplane = Dataplane::from_snapshot(&snapshot);
-        for check in &scenario.checks {
-            run_check(&scenario.name, &snapshot, &dataplane, check);
+
+        let base_devices = resolve_device_configs(&path, &scenario);
+        let base_emit = scenario.require_identical_emit_default();
+        let base_dp = run_state_with_multiplier(
+            &scenario.name,
+            &scenario,
+            &base_devices,
+            &scenario.layer1_edges,
+            &scenario.checks,
+            base_emit,
+            None,
+        );
+
+        for pert in &scenario.perturbations {
+            let (pert_devices, pert_edges) =
+                apply_perturbation(&scenario.name, &base_devices, &scenario.layer1_edges, pert);
+            let pert_label = format!("{}::{}", scenario.name, pert.id);
+            let pert_emit = pert.require_identical_neutral_emit.unwrap_or(base_emit);
+            let _ = run_state_with_multiplier(
+                &pert_label,
+                &scenario,
+                &pert_devices,
+                &pert_edges,
+                &pert.checks,
+                pert_emit,
+                Some(&base_dp),
+            );
         }
     }
 }

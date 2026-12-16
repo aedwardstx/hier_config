@@ -158,12 +158,25 @@ pub use traceroute::{
 pub use vpn_route::{PackedVpnBgpEntry, PackedVpnTable, RouteDistinguisher, RouteTarget};
 pub use vrf_leak::has_vrf_leaking;
 
+static TEST_PARALLEL_THRESHOLD: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets a process-wide parallel-worker threshold override for testing fleet
+/// parallel fast paths on small topologies (pass `0` to restore default `64`).
+pub fn set_test_parallel_threshold(threshold: usize) {
+    TEST_PARALLEL_THRESHOLD.store(threshold, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the worker count to spawn for a parallel batch of `item_count` items.
 pub(crate) fn parallel_worker_count(item_count: usize) -> usize {
-    if item_count < 64 {
+    let override_min = TEST_PARALLEL_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    let min_items = if override_min > 0 { override_min } else { 64 };
+    if item_count < min_items {
         return 1;
     }
     let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    cpus.min(item_count / 16).max(1)
+    let divisor = if override_min > 0 { 1 } else { 16 };
+    cpus.min((item_count / divisor).max(1)).max(1)
 }
 
 /// Bounded device batch size for parallel FIB compilation so transient per-thread

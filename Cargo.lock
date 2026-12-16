@@ -341,6 +341,7 @@ dependencies = [
 name = "hier_config_questions"
 version = "4.0.0"
 dependencies = [
+ "hier_config_cloud",
  "hier_config_codecs",
  "hier_config_core",
  "hier_config_dataplane",

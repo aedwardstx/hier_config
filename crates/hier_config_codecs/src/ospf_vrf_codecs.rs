@@ -505,9 +505,15 @@ pub fn lower_ios_eos_ospf_interface_network_types(
                 "ip ospf network loopback" => Some(OspfNetworkType::Loopback),
                 _ => None,
             };
-            let Some(nt) = net_type else {
+            let hello_interval = child
+                .strip_prefix("ip ospf hello-interval ")
+                .and_then(|s| s.trim().parse::<u16>().ok());
+            let dead_interval = child
+                .strip_prefix("ip ospf dead-interval ")
+                .and_then(|s| s.trim().parse::<u16>().ok());
+            if net_type.is_none() && hello_interval.is_none() && dead_interval.is_none() {
                 continue;
-            };
+            }
             let iface_name =
                 iface_name_cache.get_or_insert_with(|| canonicalize_iface(raw_name.trim()));
             if iface_name.is_empty() {
@@ -524,12 +530,16 @@ pub fn lower_ios_eos_ospf_interface_network_types(
                 .find(|p| p.vrf == iface_vrf)
                 .map(|p| ospf_advanced_key(&p.vrf, &p.process_id));
             if let Some(key) = proc_key {
-                model
-                    .ospf_advanced
-                    .entry(key)
-                    .or_default()
-                    .ospf_network_type
-                    .insert(iface_name.clone(), nt);
+                let adv = model.ospf_advanced.entry(key).or_default();
+                if let Some(nt) = net_type {
+                    adv.ospf_network_type.insert(iface_name.clone(), nt);
+                }
+                if let Some(hello) = hello_interval {
+                    adv.ospf_hello_interval.insert(iface_name.clone(), hello);
+                }
+                if let Some(dead) = dead_interval {
+                    adv.ospf_dead_interval.insert(iface_name.clone(), dead);
+                }
                 consumed.mark(child_id);
             }
         }
@@ -745,11 +755,11 @@ pub fn emit_ios_eos_interface_ospf_network_type(
             continue;
         }
         let key = ospf_advanced_key(&ospf.vrf, &ospf.process_id);
-        if let Some(nt) = model
-            .ospf_advanced
-            .get(&key)
-            .and_then(|a| a.ospf_network_type.get(iface_name))
-        {
+        let Some(adv) = model.ospf_advanced.get(&key) else {
+            continue;
+        };
+        let mut emitted_any = false;
+        if let Some(nt) = adv.ospf_network_type.get(iface_name) {
             let suffix = match nt {
                 OspfNetworkType::PointToPoint => "point-to-point",
                 OspfNetworkType::Broadcast => "broadcast",
@@ -761,6 +771,27 @@ pub fn emit_ios_eos_interface_ospf_network_type(
                 check_idempotency,
                 check_idempotency,
             )?;
+            emitted_any = true;
+        }
+        if let Some(&hello) = adv.ospf_hello_interval.get(iface_name) {
+            tree.add_child(
+                iface_id,
+                &format!("ip ospf hello-interval {hello}"),
+                check_idempotency,
+                check_idempotency,
+            )?;
+            emitted_any = true;
+        }
+        if let Some(&dead) = adv.ospf_dead_interval.get(iface_name) {
+            tree.add_child(
+                iface_id,
+                &format!("ip ospf dead-interval {dead}"),
+                check_idempotency,
+                check_idempotency,
+            )?;
+            emitted_any = true;
+        }
+        if emitted_any {
             break;
         }
     }

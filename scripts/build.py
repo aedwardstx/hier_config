@@ -368,6 +368,46 @@ def _run_for_thread(command: str) -> tuple[str, int, str]:
     return command, result.returncode, output
 
 
+DEFAULT_MCDC_PACKAGES: tuple[str, ...] = (
+    "hier_config_dataplane",
+    "hier_config_questions",
+    "hier_config_topology",
+)
+
+
+@app.command()
+def mcdc(
+    *,
+    package: list[str] | None = None,
+    html: bool = False,
+    json_output: str | None = None,
+    toolchain: str = "nightly",
+) -> None:
+    """Run optional local nightly Rust MC/DC coverage diagnostics (not required in CI)."""
+    selected = tuple(package) if package else DEFAULT_MCDC_PACKAGES
+    _run(
+        _mcdc_command(
+            packages=selected, html=html, json_output=json_output, toolchain=toolchain
+        )
+    )
+
+
+def _mcdc_command(
+    *,
+    packages: tuple[str, ...] = DEFAULT_MCDC_PACKAGES,
+    html: bool = False,
+    json_output: str | None = None,
+    toolchain: str = "nightly",
+) -> str:
+    pkg_flags = " ".join(f"--package {pkg}" for pkg in packages)
+    command = f"cargo +{toolchain} llvm-cov --mcdc --locked {pkg_flags}"
+    if html:
+        command += " --html"
+    if json_output is not None:
+        command += f" --json --output-path {json_output}"
+    return command
+
+
 @cache
 def _repo_path() -> Path:
     return Path(__file__).parents[1]
