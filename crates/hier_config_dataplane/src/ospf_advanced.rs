@@ -2730,6 +2730,42 @@ fn for_each_stub_projected_route(
     });
 }
 
+/// Structural key identifying a stub-projected OSPF remote route table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct OspfStubProjectionKey {
+    pub(crate) parent_idx: usize,
+    pub(crate) dst_area: u32,
+    pub(crate) effective_link_area_type: OspfAreaType,
+    pub(crate) src_is_abr: bool,
+    pub(crate) src_max_metric: bool,
+    pub(crate) dst_cost: u32,
+}
+
+/// Visits every remote route projected from `key.parent_idx` without any per-stub
+/// `local_routes` filtering (used to build shared stub templates once per unique key).
+pub(crate) fn for_each_ospf_stub_template_route(
+    ctx: &OspfContext,
+    ospf_state: &OspfState,
+    key: OspfStubProjectionKey,
+    f: impl FnMut(IpPrefix, RouteProtocol, u32),
+) {
+    let parent_table = &ospf_state.tables[key.parent_idx];
+    let parent_nssa = &ctx.nodes[key.parent_idx].nssa_translator_areas;
+    for_each_stub_projected_route(
+        &ospf_state.prefixes,
+        ospf_state.default_prefix_id,
+        parent_table,
+        parent_nssa,
+        key.dst_area,
+        key.effective_link_area_type,
+        key.src_is_abr,
+        key.src_max_metric,
+        key.dst_cost,
+        &[],
+        f,
+    );
+}
+
 /// Read-only view over a single `(device, vrf)` converged OSPF table and its incoming adjacencies.
 pub(crate) struct OspfVrfView<'a> {
     vrf: &'a str,
@@ -2757,6 +2793,48 @@ impl<'a> OspfVrfView<'a> {
         self.incoming_edges
             .iter()
             .map(|adj| (adj.egress_iface.as_ref(), adj.peer_ip))
+    }
+
+    /// If this VRF is a single-uplink stub projection, returns its structural key,
+    /// its single `(egress_iface, peer_ip)` adjacency, and its local OSPF route prefixes.
+    pub(crate) fn stub_projection_info(
+        &self,
+    ) -> Option<(OspfStubProjectionKey, (&'a str, IpAddr), Vec<IpPrefix>)> {
+        let [adj] = self.incoming_edges else {
+            return None;
+        };
+        if let OspfTableStorage::StubOf {
+            parent_idx,
+            dst_area,
+            effective_link_area_type,
+            src_is_abr,
+            src_max_metric,
+            dst_cost,
+            local_routes,
+            ..
+        } = &self.table.storage
+        {
+            self.parent_table?;
+            let key = OspfStubProjectionKey {
+                parent_idx: *parent_idx,
+                dst_area: *dst_area,
+                effective_link_area_type: *effective_link_area_type,
+                src_is_abr: *src_is_abr,
+                src_max_metric: *src_max_metric,
+                dst_cost: *dst_cost,
+            };
+            let local_prefixes = local_routes
+                .iter()
+                .map(|&(pid, _)| self.prefixes[pid as usize])
+                .collect();
+            Some((
+                key,
+                (adj.egress_iface.as_ref(), adj.peer_ip),
+                local_prefixes,
+            ))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn for_each_route(

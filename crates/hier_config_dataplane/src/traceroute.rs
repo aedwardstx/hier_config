@@ -1295,41 +1295,7 @@ impl<'a> TracerouteEngine<'a> {
     }
 
     fn is_ip_owned_in_snapshot(&self, ip: IpAddr) -> bool {
-        let snapshot = self.dataplane.snapshot();
-        for dev in snapshot.devices().values() {
-            for iface in dev.model.interfaces.values() {
-                if !iface.enabled {
-                    continue;
-                }
-                match ip {
-                    IpAddr::V4(v4) => {
-                        if iface.ipv4_addresses.iter().any(|p| p.addr() == v4) {
-                            return true;
-                        }
-                    }
-                    IpAddr::V6(v6) => {
-                        if iface.ipv6_addresses.iter().any(|p| p.addr() == v6) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        for host in snapshot.hosts().values() {
-            match ip {
-                IpAddr::V4(v4) => {
-                    if host.ipv4_addresses.iter().any(|p| p.addr() == v4) {
-                        return true;
-                    }
-                }
-                IpAddr::V6(v6) => {
-                    if host.ipv6_addresses.iter().any(|p| p.addr() == v6) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        self.dataplane.is_ip_owned(ip)
     }
 
     #[allow(clippy::too_many_arguments)]

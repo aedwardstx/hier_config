@@ -1973,6 +1973,7 @@ impl RoutesQuestion {
             target_prefix_id,
             protocols: self.protocols.clone(),
             schema,
+            sorted_remote_cache: std::sync::Mutex::new(HashMap::with_hasher(FastBuildHasher)),
         });
         AnswerTable::new("routes", columns).with_lazy_segmented_columnar(
             provider,
@@ -2081,14 +2082,35 @@ fn count_packed_rib_rows(
             .sum();
     }
 
-    if protocols.is_empty() && packed_rib.shadowed_remote().is_empty() {
+    if protocols.is_empty() {
         let shared = packed_rib.shared_remote();
         let key = (shared.as_ptr() as usize, neighbors_len);
         let shared_rows = *shared_count_cache
             .entry(key)
             .or_insert_with(|| shared.iter().map(count_entry).sum());
+        let shadowed = packed_rib.shadowed_remote();
+        let shadowed_rows: usize = if shadowed.is_empty() {
+            0
+        } else {
+            shadowed
+                .iter()
+                .map(|&pid| {
+                    let start =
+                        hier_config_simd::partition_point_u32_key_simd(shared, pid.0, |entry| {
+                            entry.prefix.0
+                        });
+                    let mut sum = 0usize;
+                    let mut i = start;
+                    while i < shared.len() && shared[i].prefix == pid {
+                        sum += count_entry(&shared[i]);
+                        i += 1;
+                    }
+                    sum
+                })
+                .sum()
+        };
         let local_rows: usize = packed_rib.local_entries().iter().map(count_entry).sum();
-        return shared_rows + local_rows;
+        return shared_rows - shadowed_rows + local_rows;
     }
 
     packed_rib.iter().map(count_entry).sum()
@@ -2101,6 +2123,9 @@ struct PackedRoutesSegmentProvider {
     target_prefix_id: Option<PrefixId>,
     protocols: Vec<RouteProtocol>,
     schema: Arc<RowSchema>,
+    /// Per-`shared_remote.as_ptr()` indices sorted by ASCII prefix string, so repeated
+    /// `row_at` calls across sibling devices avoid re-sorting 10k+ remote routes.
+    sorted_remote_cache: std::sync::Mutex<HashMap<usize, Arc<[u32]>, FastBuildHasher>>,
 }
 
 impl fmt::Debug for PackedRoutesSegmentProvider {
@@ -2141,6 +2166,397 @@ impl LazyTableSegmentProvider for PackedRoutesSegmentProvider {
             None,
             Arc::clone(&self.schema),
         )
+    }
+
+    #[allow(
+        clippy::cognitive_complexity,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::type_complexity,
+        clippy::similar_names
+    )]
+    fn row_at(&self, chunk_idx: usize, local_idx: usize) -> Option<AnswerRow> {
+        let [(node_name, vrf_name)] = self.chunks.get(chunk_idx)?.as_slice() else {
+            return None;
+        };
+        let arena = self.dataplane.route_arena();
+        let rib = self.dataplane.packed_ribs().get(node_name)?.get(vrf_name)?;
+        let neighbors = rib.neighbors();
+        let ifaces = rib.ifaces();
+        let next_vrfs = rib.next_vrfs();
+
+        struct StackBuf {
+            buf: [u8; 48],
+            len: usize,
+        }
+        impl fmt::Write for StackBuf {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let bytes = s.as_bytes();
+                let end = self.len + bytes.len();
+                if end > self.buf.len() {
+                    return Err(fmt::Error);
+                }
+                self.buf[self.len..end].copy_from_slice(bytes);
+                self.len = end;
+                Ok(())
+            }
+        }
+        #[inline]
+        const fn push_u8_dec(buf: &mut [u8; 48], pos: &mut usize, v: u8) {
+            if v >= 100 {
+                buf[*pos] = b'0' + (v / 100);
+                *pos += 1;
+                buf[*pos] = b'0' + ((v / 10) % 10);
+                *pos += 1;
+                buf[*pos] = b'0' + (v % 10);
+            } else if v >= 10 {
+                buf[*pos] = b'0' + (v / 10);
+                *pos += 1;
+                buf[*pos] = b'0' + (v % 10);
+            } else {
+                buf[*pos] = b'0' + v;
+            }
+            *pos += 1;
+        }
+        #[inline]
+        fn fmt_pfx_stack(arena: &RouteArena, pid: PrefixId) -> StackBuf {
+            let mut sb = StackBuf {
+                buf: [0u8; 48],
+                len: 0,
+            };
+            match arena.prefixes.get(pid) {
+                Some(hier_config_ir::IpPrefix::V4(v4)) => {
+                    let octs = v4.addr().octets();
+                    let mut pos = 0usize;
+                    push_u8_dec(&mut sb.buf, &mut pos, octs[0]);
+                    sb.buf[pos] = b'.';
+                    pos += 1;
+                    push_u8_dec(&mut sb.buf, &mut pos, octs[1]);
+                    sb.buf[pos] = b'.';
+                    pos += 1;
+                    push_u8_dec(&mut sb.buf, &mut pos, octs[2]);
+                    sb.buf[pos] = b'.';
+                    pos += 1;
+                    push_u8_dec(&mut sb.buf, &mut pos, octs[3]);
+                    sb.buf[pos] = b'/';
+                    pos += 1;
+                    push_u8_dec(&mut sb.buf, &mut pos, v4.prefix_len());
+                    sb.len = pos;
+                }
+                Some(hier_config_ir::IpPrefix::V6(v6)) => {
+                    use fmt::Write as _;
+                    let _ = write!(&mut sb, "{v6}");
+                }
+                None => {}
+            }
+            sb
+        }
+        let decode_nh =
+            |nh: CompactNextHop| -> (&'static str, Option<String>, Option<&str>, Option<&str>) {
+                match nh {
+                    CompactNextHop::Connected { iface } => (
+                        "connected",
+                        None,
+                        Some(ifaces.get(usize::from(iface.0)).map_or("", String::as_str)),
+                        None,
+                    ),
+                    CompactNextHop::Forward { iface, neighbor } => {
+                        let if_s = ifaces.get(usize::from(iface.0)).map_or("", String::as_str);
+                        if neighbor.is_none() {
+                            ("interface", None, Some(if_s), None)
+                        } else if let Some(&addr) = neighbors.get(usize::from(neighbor.0)) {
+                            ("interface_and_ip", Some(addr.to_string()), Some(if_s), None)
+                        } else {
+                            ("interface", None, Some(if_s), None)
+                        }
+                    }
+                    CompactNextHop::Ip { neighbor } => (
+                        "ip",
+                        neighbors
+                            .get(usize::from(neighbor.0))
+                            .map(ToString::to_string),
+                        None,
+                        None,
+                    ),
+                    CompactNextHop::Discard => ("discard", None, None, None),
+                    CompactNextHop::NextVrf { vrf } => (
+                        "next_vrf",
+                        None,
+                        None,
+                        Some(next_vrfs.get(usize::from(vrf.0)).map_or("", String::as_str)),
+                    ),
+                }
+            };
+        let cmp_tie = |&(ea, nha): &(PackedRibEntry, CompactNextHop),
+                       &(eb, nhb): &(PackedRibEntry, CompactNextHop)|
+         -> Ordering {
+            let proto_ord =
+                route_protocol_name(ea.protocol()).cmp(route_protocol_name(eb.protocol()));
+            if proto_ord != Ordering::Equal {
+                return proto_ord;
+            }
+            let ad_ord = ea.admin_distance().cmp(&eb.admin_distance());
+            if ad_ord != Ordering::Equal {
+                return ad_ord;
+            }
+            let (ma, ta) = rib.decode_metric_tag(ea);
+            let (mb, tb) = rib.decode_metric_tag(eb);
+            let metric_ord = ma.cmp(&mb);
+            if metric_ord != Ordering::Equal {
+                return metric_ord;
+            }
+            let (ta_s, ipa, ifa, nva) = decode_nh(nha);
+            let (tb_s, ipb, ifb, nvb) = decode_nh(nhb);
+            ta_s.cmp(tb_s)
+                .then_with(|| ipa.cmp(&ipb))
+                .then_with(|| ifa.cmp(&ifb))
+                .then_with(|| nva.cmp(&nvb))
+                .then_with(|| ta.cmp(&tb))
+        };
+
+        // Fast path: reuse cached ASCII-prefix-sorted index of `shared_remote` and merge
+        // with the small `local_entries` slice in O(1) extra memory.
+        let shared = rib.shared_remote();
+        if self.target_prefix_id.is_none() && self.protocols.is_empty() && shared.len() >= 64 {
+            let key = shared.as_ptr() as usize;
+            let order: Arc<[u32]> = {
+                let mut guard = self
+                    .sorted_remote_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Arc::clone(guard.entry(key).or_insert_with(|| {
+                    let mut keyed: Vec<(StackBuf, u32)> = shared
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| arena.prefixes.get(e.prefix).is_some())
+                        .map(|(i, e)| {
+                            #[allow(clippy::cast_possible_truncation)]
+                            (fmt_pfx_stack(arena, e.prefix), i as u32)
+                        })
+                        .collect();
+                    keyed.sort_unstable_by(|(sa, _), (sb, _)| {
+                        sa.buf[..sa.len].cmp(&sb.buf[..sb.len])
+                    });
+                    Arc::from(keyed.into_iter().map(|(_, i)| i).collect::<Vec<u32>>())
+                }))
+            };
+
+            let mut local_groups: Vec<(StackBuf, PrefixId, Vec<(PackedRibEntry, CompactNextHop)>)> =
+                Vec::new();
+            let locals = rib.local_entries();
+            let mut li = 0usize;
+            while li < locals.len() {
+                let pid = locals[li].prefix;
+                let start = li;
+                li += 1;
+                while li < locals.len() && locals[li].prefix == pid {
+                    li += 1;
+                }
+                if arena.prefixes.get(pid).is_none() {
+                    continue;
+                }
+                let mut grp = Vec::new();
+                for &entry in &locals[start..li] {
+                    if let Some(nhs) = arena.next_hop_groups.get(entry.nh_group) {
+                        for &nh in nhs {
+                            if let CompactNextHop::Ip { neighbor } = nh
+                                && usize::from(neighbor.0) >= neighbors.len()
+                            {
+                                continue;
+                            }
+                            grp.push((entry, nh));
+                        }
+                    }
+                }
+                if !grp.is_empty() {
+                    local_groups.push((fmt_pfx_stack(arena, pid), pid, grp));
+                }
+            }
+            local_groups
+                .sort_unstable_by(|(sa, _, _), (sb, _, _)| sa.buf[..sa.len].cmp(&sb.buf[..sb.len]));
+
+            let mut pos = 0usize;
+            let mut r_idx = 0usize;
+            let mut l_idx = 0usize;
+            let mut chosen: Option<(PackedRibEntry, CompactNextHop)> = None;
+            while r_idx < order.len() || l_idx < local_groups.len() {
+                // Skip shadowed remote entries.
+                while r_idx < order.len()
+                    && rib.is_remote_shadowed(shared[order[r_idx] as usize].prefix)
+                {
+                    r_idx += 1;
+                }
+                let take_local = if r_idx >= order.len() {
+                    l_idx < local_groups.len()
+                } else if l_idx >= local_groups.len() {
+                    false
+                } else {
+                    let r_pid = shared[order[r_idx] as usize].prefix;
+                    let r_sb = fmt_pfx_stack(arena, r_pid);
+                    let l_sb = &local_groups[l_idx].0;
+                    l_sb.buf[..l_sb.len] < r_sb.buf[..r_sb.len]
+                };
+                if take_local {
+                    let (_, _, ref mut grp) = local_groups[l_idx];
+                    if local_idx < pos + grp.len() {
+                        if grp.len() > 1 {
+                            grp.sort_unstable_by(&cmp_tie);
+                        }
+                        chosen = Some(grp[local_idx - pos]);
+                        break;
+                    }
+                    pos += grp.len();
+                    l_idx += 1;
+                } else if r_idx < order.len() {
+                    let r_pid = shared[order[r_idx] as usize].prefix;
+                    let group_start = r_idx;
+                    r_idx += 1;
+                    while r_idx < order.len() && shared[order[r_idx] as usize].prefix == r_pid {
+                        r_idx += 1;
+                    }
+                    let mut group_rows = 0usize;
+                    for &oi in &order[group_start..r_idx] {
+                        let e = shared[oi as usize];
+                        if let Some(nhs) = arena.next_hop_groups.get(e.nh_group) {
+                            for &nh in nhs {
+                                if let CompactNextHop::Ip { neighbor } = nh
+                                    && usize::from(neighbor.0) >= neighbors.len()
+                                {
+                                    continue;
+                                }
+                                group_rows += 1;
+                            }
+                        }
+                    }
+                    if local_idx < pos + group_rows {
+                        let mut grp = Vec::with_capacity(group_rows);
+                        for &oi in &order[group_start..r_idx] {
+                            let e = shared[oi as usize];
+                            if let Some(nhs) = arena.next_hop_groups.get(e.nh_group) {
+                                for &nh in nhs {
+                                    if let CompactNextHop::Ip { neighbor } = nh
+                                        && usize::from(neighbor.0) >= neighbors.len()
+                                    {
+                                        continue;
+                                    }
+                                    grp.push((e, nh));
+                                }
+                            }
+                        }
+                        if grp.len() > 1 {
+                            grp.sort_unstable_by(&cmp_tie);
+                        }
+                        chosen = Some(grp[local_idx - pos]);
+                        break;
+                    }
+                    pos += group_rows;
+                }
+            }
+            let (entry, nh) = chosen?;
+            let (metric, tag) = rib.decode_metric_tag(entry);
+            let (nh_type, nh_ip, nh_iface, next_vrf) = decode_nh(nh);
+            let network_str = arena
+                .prefixes
+                .get(entry.prefix)
+                .map_or_else(String::new, |p| p.to_string());
+            return Some(
+                AnswerRow::new()
+                    .with_value("node", node_name.as_str())
+                    .with_value("vrf", vrf_name.as_str())
+                    .with_value("network", network_str)
+                    .with_value("protocol", route_protocol_name(entry.protocol()))
+                    .with_value("admin_distance", u64::from(entry.admin_distance()))
+                    .with_value("metric", u64::from(metric))
+                    .with_value("next_hop_type", nh_type)
+                    .with_value(
+                        "next_hop_ip",
+                        nh_ip.map_or(AnswerValue::Null, AnswerValue::String),
+                    )
+                    .with_value(
+                        "next_hop_interface",
+                        nh_iface.map_or(AnswerValue::Null, |s| AnswerValue::String(s.to_owned())),
+                    )
+                    .with_value(
+                        "next_vrf",
+                        next_vrf.map_or(AnswerValue::Null, |s| AnswerValue::String(s.to_owned())),
+                    )
+                    .with_value("tag", tag.map_or(AnswerValue::Null, AnswerValue::from)),
+            );
+        }
+
+        let mut rows: Vec<(PackedRibEntry, CompactNextHop)> = Vec::with_capacity(rib.len());
+        let mut collect = |entry: PackedRibEntry| {
+            if !self.protocols.is_empty() && !self.protocols.contains(&entry.protocol()) {
+                return;
+            }
+            if arena.prefixes.get(entry.prefix).is_none() {
+                return;
+            }
+            let Some(nhs) = arena.next_hop_groups.get(entry.nh_group) else {
+                return;
+            };
+            for &nh in nhs {
+                if let CompactNextHop::Ip { neighbor } = nh
+                    && usize::from(neighbor.0) >= neighbors.len()
+                {
+                    continue;
+                }
+                rows.push((entry, nh));
+            }
+        };
+        if let Some(pid) = self.target_prefix_id {
+            for entry in rib.lookup_prefix_id(pid) {
+                collect(*entry);
+            }
+        } else {
+            for entry in rib.iter() {
+                collect(*entry);
+            }
+        }
+        if local_idx >= rows.len() {
+            return None;
+        }
+
+        let (_, &mut (entry, nh), _) = rows.select_nth_unstable_by(local_idx, |a, b| {
+            if a.0.prefix != b.0.prefix {
+                let sa = fmt_pfx_stack(arena, a.0.prefix);
+                let sb = fmt_pfx_stack(arena, b.0.prefix);
+                let ord = sa.buf[..sa.len].cmp(&sb.buf[..sb.len]);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            cmp_tie(a, b)
+        });
+
+        let (metric, tag) = rib.decode_metric_tag(entry);
+        let (nh_type, nh_ip, nh_iface, next_vrf) = decode_nh(nh);
+        let network_str = arena
+            .prefixes
+            .get(entry.prefix)
+            .map_or_else(String::new, |p| p.to_string());
+        let row = AnswerRow::new()
+            .with_value("node", node_name.as_str())
+            .with_value("vrf", vrf_name.as_str())
+            .with_value("network", network_str)
+            .with_value("protocol", route_protocol_name(entry.protocol()))
+            .with_value("admin_distance", u64::from(entry.admin_distance()))
+            .with_value("metric", u64::from(metric))
+            .with_value("next_hop_type", nh_type)
+            .with_value(
+                "next_hop_ip",
+                nh_ip.map_or(AnswerValue::Null, AnswerValue::String),
+            )
+            .with_value(
+                "next_hop_interface",
+                nh_iface.map_or(AnswerValue::Null, |s| AnswerValue::String(s.to_owned())),
+            )
+            .with_value(
+                "next_vrf",
+                next_vrf.map_or(AnswerValue::Null, |s| AnswerValue::String(s.to_owned())),
+            )
+            .with_value("tag", tag.map_or(AnswerValue::Null, AnswerValue::from));
+        Some(row)
     }
 }
 

@@ -200,6 +200,7 @@ struct ConvergedState {
 struct DataplaneInner {
     snapshot: Arc<NetworkSnapshot>,
     converged: Arc<ConvergedState>,
+    owned_ips: OnceLock<FxHashSet<std::net::IpAddr>>,
 }
 
 /// Compiled multi-device dataplane synthesized from a [`NetworkSnapshot`].
@@ -366,6 +367,7 @@ impl Dataplane {
                     tracks: tracks.clone(),
                     report: cp.report,
                 }),
+                owned_ips: OnceLock::new(),
             }),
         }
     }
@@ -387,6 +389,7 @@ impl Dataplane {
                 inner: Arc::new(DataplaneInner {
                     snapshot: Arc::new(delta_snapshot.clone()),
                     converged: Arc::clone(&self.inner.converged),
+                    owned_ips: OnceLock::new(),
                 }),
             };
         }
@@ -437,6 +440,37 @@ impl Dataplane {
             &std::collections::BTreeSet::new(),
             &mut cache,
         )
+    }
+
+    /// Returns `true` if `ip` is owned by any enabled device interface or host in the snapshot.
+    #[must_use]
+    pub(crate) fn is_ip_owned(&self, ip: std::net::IpAddr) -> bool {
+        let set = self.inner.owned_ips.get_or_init(|| {
+            let mut ips = FxHashSet::default();
+            for dev in self.inner.snapshot.devices().values() {
+                for iface in dev.model.interfaces.values() {
+                    if !iface.enabled {
+                        continue;
+                    }
+                    for p in &iface.ipv4_addresses {
+                        ips.insert(std::net::IpAddr::V4(p.addr()));
+                    }
+                    for p in &iface.ipv6_addresses {
+                        ips.insert(std::net::IpAddr::V6(p.addr()));
+                    }
+                }
+            }
+            for host in self.inner.snapshot.hosts().values() {
+                for p in &host.ipv4_addresses {
+                    ips.insert(std::net::IpAddr::V4(p.addr()));
+                }
+                for p in &host.ipv6_addresses {
+                    ips.insert(std::net::IpAddr::V6(p.addr()));
+                }
+            }
+            ips
+        });
+        set.contains(&ip)
     }
 
     /// Returns the shared [`RouteArena`] backing all packed RIB and BGP tables.
@@ -902,6 +936,7 @@ fn compile_all_fibs_from_packed(
 ) -> BTreeMap<String, BTreeMap<String, VrfFib>> {
     let mut fibs: BTreeMap<String, BTreeMap<String, VrfFib>> = BTreeMap::new();
     let mut cache = SharedFibCache::new();
+    cache.precompile_remote_bases(snapshot, packed_ribs, arena);
 
     let dev_items: Vec<(
         &String,
@@ -925,6 +960,7 @@ fn compile_all_fibs_from_packed(
                 fibs.insert(device_name.clone(), forwarding_tables);
             }
         } else {
+            let remote_bases = cache.remote_bases_map();
             let sub_chunk = batch.len().div_ceil(workers);
             let batch_results: Vec<Vec<(String, BTreeMap<String, VrfFib>)>> =
                 std::thread::scope(|s| {
@@ -938,10 +974,11 @@ fn compile_all_fibs_from_packed(
                                     .map(|&(device_name, model, packed_vrfs)| {
                                         (
                                             device_name.clone(),
-                                            compile_device_fibs_from_packed_shared(
+                                            fib::compile_device_fibs_from_packed_with_remote_bases(
                                                 model,
                                                 packed_vrfs,
                                                 arena,
+                                                remote_bases,
                                                 &mut local_cache,
                                             ),
                                         )

@@ -1225,6 +1225,12 @@ pub trait LazyTableSegmentProvider: Send + Sync + fmt::Debug {
 
     /// Builds and returns the [`ColumnarTable`] for `chunk_idx`.
     fn build_chunk(&self, chunk_idx: usize) -> Arc<ColumnarTable>;
+
+    /// Optional fast path returning a single [`AnswerRow`] at `local_idx` inside
+    /// `chunk_idx` without materializing the full chunk.
+    fn row_at(&self, _chunk_idx: usize, _local_idx: usize) -> Option<AnswerRow> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -2221,6 +2227,18 @@ impl AnswerTable {
                     chunk_ends[chunk_idx - 1]
                 };
                 let local_idx = index - chunk_start;
+                if let Ok(guard) = last_chunk.lock()
+                    && let Some((cached_idx, ref cached_chunk)) = *guard
+                    && cached_idx == chunk_idx
+                {
+                    return Some(AnswerRow::from_columnar(
+                        Arc::clone(cached_chunk),
+                        local_idx,
+                    ));
+                }
+                if let Some(row) = provider.row_at(chunk_idx, local_idx) {
+                    return Some(row);
+                }
                 let chunk = lazy_get_chunk(provider, last_chunk, chunk_idx);
                 Some(AnswerRow::from_columnar(chunk, local_idx))
             }

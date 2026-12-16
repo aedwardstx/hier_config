@@ -74,7 +74,7 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 | **500 dev / 567.6k routes** | **Batfish JVM** *(2 iters)* | `74.994 s` | `68.405 s` | `4.367 s` *(warm)* | `835.10 ms` | `8.597 s` (CF: `843.01 ms`) | `2626.9B` *(2 iters)* | `10.47 GiB / 16.78 GiB` |
 | **1,000 dev / 2.26M routes** | **`hier_config` Rust** | **`582.99 ms`** (`585.33 ms` +v6) | - | **`244.10 ms`** | **`15.86 ms`** | **`8.49 ms`** (CF: `411.0 us`) | **`19.51B`** | **`166.6 MiB / 160.6 MiB`** |
 | **2,500 dev / 14.09M routes** | **`hier_config` Rust** | **`2.305 s`** (`2.310 s` +v6) | - | **`1.210 s`** | **`51.41 ms`** | **`21.55 ms`** (CF: `530.0 us`) | **`98.75B`** | **`323.9 MiB / 314.1 MiB`** |
-| **5,000 dev / 56.27M routes** | **`hier_config` Rust** | **`7.370 s`** (`7.380 s` +v6) | - | **`4.449 s`** | **`134.76 ms`** | **`38.95 ms`** (CF: `507.0 us`) | **`365.06B`** | **`562.2 MiB / 547.2 MiB`** |
+| **5,000 dev / 56.27M routes** | **`hier_config` Rust** | **`1.996 s`** (`1.997 s` +v6) | - | **`1.156 s`** | **`135.12 ms`** | **`33.72 ms`** (CF: `542.0 us`) | **`71.27B`** | **`574.3 MiB / 568.2 MiB`** |
 
 **500-Device Parity & Load-Exercise Breakdown (Warm p50):**
 - **`routes_all` vs. Full Row Materialization**: `hier_config` lazy `TableStorage::LazySegmented` = **`52.70 ms`**; full `571,137`-row materialization (`routes_all_materialized`) = **`116.38 ms`** vs. Batfish `routes().answer().frame()` = `34.012 s` (**`292.2x`** faster even when fully materialized).
@@ -109,7 +109,7 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 | **Enterprise WAN + Firewalls (`100` dev, Batfish JVM)** *(same snapshot, 2 iters)* | `6,300` | `19,200` ACL lines + `1,920` FW rules + DNATs | `9.247 s` / `5.729 s` | `266.54 ms` | `118.91 ms` | - | `8.17 GiB / 8.16 GiB` |
 | **Enterprise WAN + Firewalls (`500` dev, `hier_config` Rust)** (`8` EOS cores, `246` FortiOS FWs, `246` IOS-XE branches; `30%` unique policies, DNAT VIPs, HSRP) | `131,984` | `98,400` ACL lines + `9,840` FW rules + `246` DNATs | **`766.96 ms`** | **`19.54 ms`** | **`251.53 ms`** | `0.4 MiB` (`2.9 B`) | **`145.0 MiB / 139.8 MiB`** |
 | **Service Provider Backbone (`500` dev, `hier_config` Rust)** (`8` EOS iBGP RRs, `32` IOS-XR P cores, `460` EOS EVPN PEs; `1,840` VRFs; IS-IS + iBGP + EVPN) | `3,708` | `1,840` EVPN L3VNIs + 8-RR BGP route-maps | **`397.91 ms`** | **`368.11 ms`** | **`17.0 us`** | `0.4 MiB` (`116.2 B`) | **`396.3 MiB / 391.4 MiB`** |
-| **Hyperscaler Clos** (`5,000` dev: `32` EOS spines, `1,232` NX-OS leaves, `2,463` IOS branches, `1,273` Junos edges) | `56,270,305` | `88,844` ACL lines | **`7.380 s`** | **`4.449 s`** | **`5.17 ms`** | `17.1 MiB` (`0.3 B`) | **`562.2 MiB / 547.2 MiB`** |
+| **Hyperscaler Clos** (`5,000` dev: `32` EOS spines, `1,232` NX-OS leaves, `2,463` IOS branches, `1,273` Junos edges) | `56,270,305` | `88,844` ACL lines | **`1.997 s`** | **`1.156 s`** | **`4.46 ms`** | `17.1 MiB` (`0.3 B`) | **`574.3 MiB / 568.2 MiB`** |
 
 ---
 
@@ -124,7 +124,7 @@ All multi-scale benchmarks were executed on identical Apple Silicon hardware (32
 | **500 devices** | `571,137` | `106.06 MiB` | **`195 B`** | `1.7 MiB` (`3.2 B`) | `10,725 MiB` | `19,812 B` | **`6.79M routes/s`** (`84.10 ms`) | `130.0k routes/s` (`4.367 s`) |
 | **1,000 devices** | `2,263,297` | `166.62 MiB` | **`77 B`** | `4.3 MiB` (`2.0 B`) | OOM (`>16 GiB`) | - | **`9.27M routes/s`** (`244.10 ms`) | - |
 | **2,500 devices** | `14,085,925` | `323.89 MiB` | **`24 B`** | `11.7 MiB` (`0.9 B`) | OOM (`>16 GiB`) | - | **`11.64M routes/s`** (`1.210 s`) | - |
-| **5,000 devices** | `56,270,305` | `562.23 MiB` | **`10 B`** | `17.1 MiB` (`0.3 B`) | OOM (`>16 GiB`) | - | **`12.65M routes/s`** (`4.449 s`) | - |
+| **5,000 devices** | `56,270,305` | `574.31 MiB` | **`11 B`** | `17.1 MiB` (`0.3 B`) | OOM (`>16 GiB`) | - | **`48.69M routes/s`** (`1.156 s`) | - |
 
 ### 5.2 Per-ACL-Line Memory & Verification Throughput
 

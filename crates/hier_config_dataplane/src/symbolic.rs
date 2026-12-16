@@ -2224,26 +2224,13 @@ fn build_constrained_v4_plan(
     query_prefix: HsIpv4Prefix,
     caches: &mut SymbolicCaches,
 ) -> Result<ConstrainedFibPlan, BddLimitError> {
-    let entries = fib.ipv4_entries_most_specific_first();
-    let q_len = query_prefix.prefix_len();
-    let q_addr = query_prefix.addr();
-    let mut more_specific: Vec<(hier_config_ir::Ipv4Prefix, &[FibAction])> = Vec::new();
-    let mut fallback: Option<&[FibAction]> = None;
-
-    for (pfx, actions) in entries {
-        let plen = pfx.prefix_len();
-        if plen > q_len {
-            if query_prefix.contains(pfx.network()) {
-                more_specific.push((pfx, actions));
-                if more_specific.len() > CONSTRAINED_LINEAR_THRESHOLD {
-                    return Ok(ConstrainedFibPlan::FallbackFull);
-                }
-            }
-        } else if pfx.contains(q_addr) {
-            fallback = Some(actions);
-            break;
-        }
-    }
+    let Some((more_specific, fallback)) = fib.query_v4_constrained(
+        query_prefix.addr(),
+        query_prefix.prefix_len(),
+        CONSTRAINED_LINEAR_THRESHOLD,
+    ) else {
+        return Ok(ConstrainedFibPlan::FallbackFull);
+    };
 
     if more_specific.is_empty() {
         let actions: Arc<[FibAction]> = fallback.map_or_else(|| Arc::from([]), Arc::from);
@@ -2714,10 +2701,16 @@ fn compile_v4_partition_from_shared_relative(
     let rel_part = get_or_compile_relative_v4(arena, fib.relative_fib(), caches)?;
     let resolved_rel_actions = resolve_relative_sets(fib);
 
-    let all_entries = fib.ipv4_entries_most_specific_first();
+    let mut local_entries: Vec<(hier_config_ir::Ipv4Prefix, &[FibAction])> =
+        fib.local_v4_overlay_entries().collect();
+    local_entries.sort_by(|(a, _), (b, _)| {
+        b.prefix_len()
+            .cmp(&a.prefix_len())
+            .then_with(|| a.addr().cmp(&b.addr()))
+    });
     let mut local_claimed = BddId::FALSE;
     let mut by_action: BTreeMap<FibAction, BddId> = BTreeMap::new();
-    for (pfx, actions) in all_entries {
+    for (pfx, actions) in local_entries {
         let net = pfx.network().to_bits();
         let plen = pfx.prefix_len();
         let matches_rel = rel_part

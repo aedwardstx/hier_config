@@ -200,11 +200,22 @@ impl RelativeVrfFib {
     }
 }
 
+/// Precompiled [`RelativeVrfFib`] for a uniform-per-family `PackedVrfRib::shared_remote` slice.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteBaseFib {
+    relative: SharedFibTrie,
+    v4_nh_groups: Vec<NextHopGroupId>,
+    v6_nh_groups: Vec<NextHopGroupId>,
+    v4_rel_id: Option<u32>,
+    v6_rel_id: Option<u32>,
+}
+
 /// Content-addressing cache deduplicating structurally identical [`RelativeVrfFib`] tries
 /// by their deterministic 128-bit hash (with full structural equality verification).
 #[derive(Debug, Default)]
 pub struct SharedFibCache {
     buckets: FxHashMap<u128, Vec<SharedFibTrie>>,
+    remote_bases: FxHashMap<usize, Option<RemoteBaseFib>>,
 }
 
 impl SharedFibCache {
@@ -212,6 +223,56 @@ impl SharedFibCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Precompiles [`RemoteBaseFib`] entries for any uniform-action `shared_remote` slices
+    /// present in `packed_ribs` so parallel FIB compilation workers can reuse the shared
+    /// [`RelativeVrfFib`] trie without rebuilding or hashing it per device.
+    pub(crate) fn precompile_remote_bases(
+        &mut self,
+        snapshot: &hier_config_topology::NetworkSnapshot,
+        packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+        arena: &RouteArena,
+    ) {
+        let empty = BTreeSet::new();
+        for (node, vrfs) in packed_ribs {
+            let mut local_ips_by_vrf: Option<BTreeMap<String, BTreeSet<IpAddr>>> = None;
+            for (vrf, packed) in vrfs {
+                let remote = packed.shared_remote();
+                if remote.len() < 64 {
+                    continue;
+                }
+                let ptr = remote.as_ptr() as usize;
+                if self.remote_bases.contains_key(&ptr) {
+                    continue;
+                }
+                let by_vrf = local_ips_by_vrf.get_or_insert_with(|| {
+                    snapshot
+                        .device(node)
+                        .map_or_else(BTreeMap::new, |d| collect_device_local_ips(&d.model))
+                });
+                let local_ips = by_vrf.get(vrf).unwrap_or(&empty);
+                let built = build_remote_base_fib(packed, arena, local_ips).map(
+                    |(rel, v4_nh_groups, v6_nh_groups, v4_rel_id, v6_rel_id)| {
+                        let relative = self.intern(rel);
+                        RemoteBaseFib {
+                            relative,
+                            v4_nh_groups,
+                            v6_nh_groups,
+                            v4_rel_id,
+                            v6_rel_id,
+                        }
+                    },
+                );
+                self.remote_bases.insert(ptr, built);
+            }
+        }
+    }
+
+    /// Returns a cloned snapshot of precompiled `shared_remote` base tries for read-only
+    /// sharing across parallel worker threads.
+    pub(crate) const fn remote_bases_map(&self) -> &FxHashMap<usize, Option<RemoteBaseFib>> {
+        &self.remote_bases
     }
 
     /// Interns `relative`, returning an existing [`SharedFibTrie`] if an identical structure
@@ -235,7 +296,7 @@ impl SharedFibCache {
         let hash = relative.structure_hash;
         let bucket = self.buckets.entry(hash).or_default();
         for existing in bucket.iter() {
-            if existing.as_ref() == relative.as_ref() {
+            if Arc::ptr_eq(existing, &relative) || existing.as_ref() == relative.as_ref() {
                 return Arc::clone(existing);
             }
         }
@@ -338,6 +399,115 @@ impl PrefixTrie {
             self.len += 1;
         }
         self.nodes[idx].value = value;
+    }
+
+    /// Returns `true` if the exact prefix `(bits, prefix_len)` is stored in this trie
+    /// with value `expected_val`.
+    fn contains_exact_v4(&self, bits: u32, prefix_len: u8, expected_val: u32) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let len = prefix_len.min(32);
+        let mut idx = 0usize;
+        for bit_pos in 0..len {
+            let shift = u32::from(31 - bit_pos);
+            let bit = usize::from(((bits >> shift) & 1) != 0);
+            let next = self.nodes[idx].children[bit];
+            if next == NO_CHILD {
+                return false;
+            }
+            idx = next as usize;
+        }
+        self.nodes[idx].value == expected_val
+    }
+
+    /// Returns `true` if the exact prefix `(bits, prefix_len)` is stored in this trie
+    /// with value `expected_val`.
+    fn contains_exact_v6(&self, bits: u128, prefix_len: u8, expected_val: u32) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let len = prefix_len.min(128);
+        let mut idx = 0usize;
+        for bit_pos in 0..len {
+            let shift = u32::from(127 - bit_pos);
+            let bit = usize::from(((bits >> shift) & 1) != 0);
+            let next = self.nodes[idx].children[bit];
+            if next == NO_CHILD {
+                return false;
+            }
+            idx = next as usize;
+        }
+        self.nodes[idx].value == expected_val
+    }
+
+    /// Visits every `(Ipv4Prefix, value)` stored in this trie that is strictly more specific
+    /// than `(q_net_bits, q_len)`, returning the deepest fallback `(len, value)` at `depth <= q_len`.
+    /// Stops early and returns `Err(())` if `f` returns `false`.
+    fn query_v4_constrained(
+        &self,
+        q_net_bits: u32,
+        q_len: u8,
+        mut f: impl FnMut(Ipv4Prefix, u32) -> bool,
+    ) -> Result<(i16, u32), ()> {
+        if self.len == 0 {
+            return Ok((-1, NO_VALUE));
+        }
+        let mut idx = 0usize;
+        let root_val = self.nodes[0].value;
+        let mut best_val = root_val;
+        let mut best_len: i16 = if root_val == NO_VALUE { -1 } else { 0 };
+        let mut reached = true;
+        for bit_pos in 0..q_len {
+            let shift = u32::from(31 - bit_pos);
+            let bit = usize::from(((q_net_bits >> shift) & 1) != 0);
+            let next = self.nodes[idx].children[bit];
+            if next == NO_CHILD {
+                reached = false;
+                break;
+            }
+            idx = next as usize;
+            let val = self.nodes[idx].value;
+            if val != NO_VALUE {
+                best_val = val;
+                best_len = i16::from(bit_pos) + 1;
+            }
+        }
+        if reached && q_len < 32 {
+            let mut stack: Vec<(usize, u32, u8)> = Vec::with_capacity(33);
+            let shift = u32::from(31 - q_len);
+            let node = &self.nodes[idx];
+            if node.children[1] != NO_CHILD {
+                stack.push((
+                    node.children[1] as usize,
+                    q_net_bits | (1u32 << shift),
+                    q_len + 1,
+                ));
+            }
+            if node.children[0] != NO_CHILD {
+                stack.push((node.children[0] as usize, q_net_bits, q_len + 1));
+            }
+            while let Some((cur, bits, depth)) = stack.pop() {
+                let n = &self.nodes[cur];
+                if n.value != NO_VALUE {
+                    let prefix = Ipv4Prefix::new(Ipv4Addr::from_bits(bits), depth)
+                        .unwrap_or_else(|_| unreachable!());
+                    if !f(prefix, n.value) {
+                        return Err(());
+                    }
+                }
+                if depth < 32 {
+                    let s = u32::from(31 - depth);
+                    if n.children[1] != NO_CHILD {
+                        stack.push((n.children[1] as usize, bits | (1u32 << s), depth + 1));
+                    }
+                    if n.children[0] != NO_CHILD {
+                        stack.push((n.children[0] as usize, bits, depth + 1));
+                    }
+                }
+            }
+        }
+        Ok((best_len, best_val))
     }
 
     /// Visits every `(Ipv4Prefix, value)` stored in this trie via iterative pre-order DFS
@@ -874,7 +1044,33 @@ impl<'a> PackedRibIndex<'a> {
                 }
             }
         }
-        grouped.sort_unstable_by_key(|&(prefix, _)| prefix);
+        if grouped.len() >= 256 {
+            let mut v4_keyed: Vec<(u64, u32)> = Vec::with_capacity(grouped.len());
+            let mut v6_entries: Vec<(IpPrefix, &'a [PackedRibEntry])> = Vec::new();
+            for (idx, &(prefix, slice)) in grouped.iter().enumerate() {
+                match prefix {
+                    IpPrefix::V4(v4) => {
+                        let key =
+                            (u64::from(v4.addr().to_bits()) << 8) | u64::from(v4.prefix_len());
+                        #[allow(clippy::cast_possible_truncation)]
+                        v4_keyed.push((key, idx as u32));
+                    }
+                    IpPrefix::V6(_) => v6_entries.push((prefix, slice)),
+                }
+            }
+            hier_config_simd::radix_sort_u64_with_u32_simd(&mut v4_keyed);
+            if v6_entries.len() > 1 {
+                v6_entries.sort_unstable_by_key(|&(prefix, _)| prefix);
+            }
+            let mut ordered = Vec::with_capacity(grouped.len());
+            for (_, idx) in v4_keyed {
+                ordered.push(grouped[idx as usize]);
+            }
+            ordered.extend(v6_entries);
+            grouped = ordered;
+        } else {
+            grouped.sort_unstable_by_key(|&(prefix, _)| prefix);
+        }
         Self {
             grouped,
             v4_len_mask,
@@ -1621,8 +1817,31 @@ impl VrfFib {
         local_ips: &BTreeSet<IpAddr>,
         cache: Option<&mut SharedFibCache>,
     ) -> Self {
+        if let Some(c) = cache.as_deref()
+            && let Some(fast) =
+                try_build_vrf_fib_from_remote_base(packed, arena, local_ips, c.remote_bases_map())
+        {
+            return fast;
+        }
         let built = build_relative_fib_components_from_packed(packed, arena, local_ips);
         Self::finish_from_built(packed.vrf(), built, cache)
+    }
+
+    /// Compiles a [`VrfFib`] using a read-only precompiled remote-base map plus a local
+    /// deduplication cache.
+    pub(crate) fn from_packed_rib_with_remote_bases(
+        packed: &PackedVrfRib,
+        arena: &RouteArena,
+        local_ips: &BTreeSet<IpAddr>,
+        remote_bases: &FxHashMap<usize, Option<RemoteBaseFib>>,
+        cache: &mut SharedFibCache,
+    ) -> Self {
+        if let Some(fast) =
+            try_build_vrf_fib_from_remote_base(packed, arena, local_ips, remote_bases)
+        {
+            return fast;
+        }
+        Self::from_packed_rib_inner(packed, arena, local_ips, Some(cache))
     }
 
     fn finish_from_built(
@@ -1906,6 +2125,167 @@ impl VrfFib {
         });
         out
     }
+
+    /// Returns `(more_specific_entries, fallback_action)` for `query_prefix` in `O(q_len + k)`
+    /// time using the prefix trie, returning `None` if more than `max_more_specific` strictly
+    /// more-specific entries exist.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn query_v4_constrained(
+        &self,
+        q_addr: Ipv4Addr,
+        q_len: u8,
+        max_more_specific: usize,
+    ) -> Option<(Vec<(Ipv4Prefix, &[FibAction])>, Option<&[FibAction]>)> {
+        let q_prefix = Ipv4Prefix::new(q_addr, q_len).ok()?.canonical();
+        let q_net_bits = q_prefix.network().to_bits();
+        let mut more_specific: Vec<(Ipv4Prefix, &[FibAction])> = Vec::new();
+
+        let (mut best_len, shared_best_id) = self
+            .relative
+            .v4
+            .query_v4_constrained(q_net_bits, q_len, |prefix, id| {
+                let shadowed_by_accept = prefix.prefix_len() == 32
+                    && self
+                        .binding
+                        .local_v4
+                        .binary_search(&prefix.network())
+                        .is_ok();
+                if shadowed_by_accept {
+                    return true;
+                }
+                let shadowed_by_local = self
+                    .local_connected_v4
+                    .binary_search_by_key(&prefix, |&(p, _)| p)
+                    .is_ok();
+                if shadowed_by_local {
+                    return true;
+                }
+                more_specific.push((prefix, self.resolved_action_sets[id as usize].as_slice()));
+                more_specific.len() <= max_more_specific
+            })
+            .ok()?;
+
+        let mut fallback: Option<&[FibAction]> = if shared_best_id == NO_VALUE {
+            None
+        } else {
+            Some(self.resolved_action_sets[shared_best_id as usize].as_slice())
+        };
+
+        for &(prefix, id) in &self.local_connected_v4 {
+            let plen = prefix.prefix_len();
+            if plen > q_len {
+                if q_prefix.contains(prefix.network()) {
+                    more_specific.push((prefix, self.local_action_sets[id as usize].as_slice()));
+                    if more_specific.len() > max_more_specific {
+                        return None;
+                    }
+                }
+            } else if prefix.contains(q_addr) && i16::from(plen) >= best_len {
+                best_len = i16::from(plen);
+                fallback = Some(self.local_action_sets[id as usize].as_slice());
+            }
+        }
+
+        if q_len == 32 {
+            if self.binding.local_v4.binary_search(&q_addr).is_ok() {
+                fallback = Some(&ACCEPT_ACTIONS);
+            }
+        } else {
+            let lo = q_net_bits;
+            let hi = q_net_bits | (!0u32 >> q_len);
+            let start = self
+                .binding
+                .local_v4
+                .partition_point(|ip| ip.to_bits() < lo);
+            for &ip in &self.binding.local_v4[start..] {
+                if ip.to_bits() > hi {
+                    break;
+                }
+                let prefix = Ipv4Prefix::new(ip, 32).unwrap_or_else(|_| unreachable!());
+                more_specific.push((prefix, &ACCEPT_ACTIONS));
+                if more_specific.len() > max_more_specific {
+                    return None;
+                }
+            }
+        }
+
+        more_specific.sort_by(|(a, _), (b, _)| {
+            b.prefix_len()
+                .cmp(&a.prefix_len())
+                .then_with(|| a.addr().cmp(&b.addr()))
+        });
+        Some((more_specific, fallback))
+    }
+
+    /// Visits every unshadowed IPv4 FIB entry with more than one ECMP action, without
+    /// allocating or sorting non-ECMP entries.
+    pub fn for_each_ecmp_v4_entry(&self, mut f: impl FnMut(Ipv4Prefix, &[FibAction])) {
+        if self.resolved_action_sets.iter().any(|s| s.len() > 1) {
+            self.relative.v4.for_each_v4(|prefix, id| {
+                let actions = self.resolved_action_sets[id as usize].as_slice();
+                if actions.len() <= 1 {
+                    return;
+                }
+                let shadowed_by_accept = prefix.prefix_len() == 32
+                    && self
+                        .binding
+                        .local_v4
+                        .binary_search(&prefix.network())
+                        .is_ok();
+                if shadowed_by_accept {
+                    return;
+                }
+                let shadowed_by_local = self
+                    .local_connected_v4
+                    .binary_search_by_key(&prefix, |&(p, _)| p)
+                    .is_ok();
+                if !shadowed_by_local {
+                    f(prefix, actions);
+                }
+            });
+        }
+        for &(prefix, id) in &self.local_connected_v4 {
+            let actions = self.local_action_sets[id as usize].as_slice();
+            if actions.len() > 1 {
+                f(prefix, actions);
+            }
+        }
+    }
+
+    /// Visits every unshadowed IPv6 FIB entry with more than one ECMP action, without
+    /// allocating or sorting non-ECMP entries.
+    pub fn for_each_ecmp_v6_entry(&self, mut f: impl FnMut(Ipv6Prefix, &[FibAction])) {
+        if self.resolved_action_sets.iter().any(|s| s.len() > 1) {
+            self.relative.v6.for_each_v6(|prefix, id| {
+                let actions = self.resolved_action_sets[id as usize].as_slice();
+                if actions.len() <= 1 {
+                    return;
+                }
+                let shadowed_by_accept = prefix.prefix_len() == 128
+                    && self
+                        .binding
+                        .local_v6
+                        .binary_search(&prefix.network())
+                        .is_ok();
+                if shadowed_by_accept {
+                    return;
+                }
+                let shadowed_by_local = self
+                    .local_connected_v6
+                    .binary_search_by_key(&prefix, |&(p, _)| p)
+                    .is_ok();
+                if !shadowed_by_local {
+                    f(prefix, actions);
+                }
+            });
+        }
+        for &(prefix, id) in &self.local_connected_v6 {
+            let actions = self.local_action_sets[id as usize].as_slice();
+            if actions.len() > 1 {
+                f(prefix, actions);
+            }
+        }
+    }
 }
 
 /// Collects locally owned interface IP addresses per VRF for `config`.
@@ -2003,6 +2383,496 @@ pub fn compile_host_fibs_shared(
     let mut fibs = BTreeMap::new();
     for (vrf, rib) in ribs {
         fibs.insert(vrf.clone(), VrfFib::from_rib_shared(rib, &local_ips, cache));
+    }
+    fibs
+}
+
+/// Resolves `nh_group_id` directly using non-recursive next-hops plus `CompactNextHop::Ip`
+/// lookups against the device's directly connected local subnets.
+fn resolve_remote_nh_group_via_local_connected(
+    packed: &PackedVrfRib,
+    arena: &RouteArena,
+    nh_group_id: NextHopGroupId,
+    local_v4_conn: &[(Ipv4Prefix, IfaceOrdinal)],
+    local_v6_conn: &[(Ipv6Prefix, IfaceOrdinal)],
+) -> Option<Vec<PackedFibAction>> {
+    let nhs = arena.next_hop_groups.get(nh_group_id)?;
+    if nhs.is_empty() {
+        return None;
+    }
+    let mut acts = Vec::with_capacity(nhs.len());
+    for &nh in nhs {
+        match nh {
+            CompactNextHop::Connected { .. } => return None,
+            CompactNextHop::Ip { neighbor } => {
+                let &addr = packed.neighbors().get(usize::from(neighbor.0))?;
+                match addr {
+                    IpAddr::V4(v4) => {
+                        let mut best: Option<(u8, IfaceOrdinal)> = None;
+                        for &(pfx, iface) in local_v4_conn {
+                            if pfx.contains(v4) && best.is_none_or(|(bl, _)| pfx.prefix_len() > bl)
+                            {
+                                best = Some((pfx.prefix_len(), iface));
+                            }
+                        }
+                        let (_, iface) = best?;
+                        acts.push(PackedFibAction::Forward {
+                            iface,
+                            arp_ip: Some(addr),
+                        });
+                    }
+                    IpAddr::V6(v6) => {
+                        let mut best: Option<(u8, IfaceOrdinal)> = None;
+                        for &(pfx, iface) in local_v6_conn {
+                            if pfx.contains(v6) && best.is_none_or(|(bl, _)| pfx.prefix_len() > bl)
+                            {
+                                best = Some((pfx.prefix_len(), iface));
+                            }
+                        }
+                        let (_, iface) = best?;
+                        acts.push(PackedFibAction::Forward {
+                            iface,
+                            arp_ip: Some(addr),
+                        });
+                    }
+                }
+            }
+            other => {
+                let act = non_recursive_compact_nh_to_action(packed, other)?;
+                acts.push(act);
+            }
+        }
+    }
+    if acts.is_empty() {
+        return None;
+    }
+    sort_and_dedup_packed_actions(&mut acts, packed);
+    Some(acts)
+}
+
+/// Collects directly-connected `(prefix, iface)` pairs from `packed.local_entries()`.
+#[allow(clippy::type_complexity)]
+fn collect_local_connected_ifaces(
+    packed: &PackedVrfRib,
+    arena: &RouteArena,
+) -> (
+    Vec<(Ipv4Prefix, IfaceOrdinal)>,
+    Vec<(Ipv6Prefix, IfaceOrdinal)>,
+) {
+    let mut v4_conn = Vec::new();
+    let mut v6_conn = Vec::new();
+    for entry in packed.local_entries() {
+        let Some(prefix) = arena.prefixes.get(entry.prefix) else {
+            continue;
+        };
+        let Some(nhs) = arena.next_hop_groups.get(entry.nh_group) else {
+            continue;
+        };
+        for &nh in nhs {
+            if let CompactNextHop::Connected { iface } = nh {
+                match prefix {
+                    IpPrefix::V4(v4) if v4.prefix_len() < 32 => {
+                        v4_conn.push((v4.canonical(), iface));
+                    }
+                    IpPrefix::V6(v6) if v6.prefix_len() < 128 => {
+                        v6_conn.push((v6.canonical(), iface));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (v4_conn, v6_conn)
+}
+
+/// Attempts to precompile a [`RelativeVrfFib`] for a uniform-per-family `shared_remote` slice.
+///
+/// Returns `Some((relative, v4_nh_groups, v6_nh_groups, v4_rel_id, v6_rel_id))` when every
+/// IPv4 entry in `packed.shared_remote()` resolves to a single dominant dynamic action set
+/// and every IPv6 entry resolves to a single dominant dynamic action set.
+#[allow(clippy::type_complexity, clippy::cognitive_complexity)]
+fn build_remote_base_fib(
+    packed: &PackedVrfRib,
+    arena: &RouteArena,
+    local_ips: &BTreeSet<IpAddr>,
+) -> Option<(
+    RelativeVrfFib,
+    Vec<NextHopGroupId>,
+    Vec<NextHopGroupId>,
+    Option<u32>,
+    Option<u32>,
+)> {
+    let remote = packed.shared_remote().as_ref();
+    if remote.is_empty() {
+        return None;
+    }
+    let (local_v4_conn, local_v6_conn) = collect_local_connected_ifaces(packed, arena);
+    let mut v4_nh_groups: Vec<NextHopGroupId> = Vec::new();
+    let mut v6_nh_groups: Vec<NextHopGroupId> = Vec::new();
+    let mut dom_v4_acts: Option<Vec<PackedFibAction>> = None;
+    let mut dom_v6_acts: Option<Vec<PackedFibAction>> = None;
+
+    for entry in remote {
+        if entry.protocol() == crate::rib::RouteProtocol::Static
+            || entry.protocol() == crate::rib::RouteProtocol::Connected
+        {
+            return None;
+        }
+        let prefix = arena.prefixes.get(entry.prefix)?;
+        match prefix {
+            IpPrefix::V4(_) => {
+                if !v4_nh_groups.contains(&entry.nh_group) {
+                    if v4_nh_groups.len() >= 8 {
+                        return None;
+                    }
+                    let acts = resolve_remote_nh_group_via_local_connected(
+                        packed,
+                        arena,
+                        entry.nh_group,
+                        &local_v4_conn,
+                        &local_v6_conn,
+                    )?;
+                    match &dom_v4_acts {
+                        None => dom_v4_acts = Some(acts),
+                        Some(prev) if *prev == acts => {}
+                        Some(_) => return None,
+                    }
+                    v4_nh_groups.push(entry.nh_group);
+                }
+            }
+            IpPrefix::V6(_) => {
+                if !v6_nh_groups.contains(&entry.nh_group) {
+                    if v6_nh_groups.len() >= 8 {
+                        return None;
+                    }
+                    let acts = resolve_remote_nh_group_via_local_connected(
+                        packed,
+                        arena,
+                        entry.nh_group,
+                        &local_v4_conn,
+                        &local_v6_conn,
+                    )?;
+                    match &dom_v6_acts {
+                        None => dom_v6_acts = Some(acts),
+                        Some(prev) if *prev == acts => {}
+                        Some(_) => return None,
+                    }
+                    v6_nh_groups.push(entry.nh_group);
+                }
+            }
+        }
+    }
+
+    // Build the exact canonical RelativeVrfFib for this base device (including its own
+    // connected subnets and peer-advertised loopback host routes, which sibling devices
+    // see as dynamic routes in their local_entries masked-base overrides).
+    let built = build_relative_fib_components_from_packed(packed, arena, local_ips);
+    let mut bb = BindingBuilder::new(&BTreeSet::new());
+    let v4_rel_id = if let Some(acts) = &dom_v4_acts {
+        let rel = bb.relativize_packed(acts, packed);
+        let id = built.relative.action_sets.iter().position(|s| s == &rel)?;
+        Some(u32::try_from(id).ok()?)
+    } else {
+        None
+    };
+    let v6_rel_id = if let Some(acts) = &dom_v6_acts {
+        let rel = bb.relativize_packed(acts, packed);
+        let id = built.relative.action_sets.iter().position(|s| s == &rel)?;
+        Some(u32::try_from(id).ok()?)
+    } else {
+        None
+    };
+    Some((
+        built.relative,
+        v4_nh_groups,
+        v6_nh_groups,
+        v4_rel_id,
+        v6_rel_id,
+    ))
+}
+
+/// Fast-path [`VrfFib`] compilation reusing a precompiled [`RemoteBaseFib`] when `packed`
+/// shares a uniform-per-family `shared_remote` slice and all device-local entries fit cleanly
+/// into the local connected/static overlay without altering the shared trie topology.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn try_build_vrf_fib_from_remote_base(
+    packed: &PackedVrfRib,
+    arena: &RouteArena,
+    local_ips: &BTreeSet<IpAddr>,
+    remote_bases: &FxHashMap<usize, Option<RemoteBaseFib>>,
+) -> Option<VrfFib> {
+    let remote = packed.shared_remote().as_ref();
+    if remote.len() < 64 {
+        return None;
+    }
+    let base = remote_bases.get(&(remote.as_ptr() as usize))?.as_ref()?;
+    let (local_v4_conn, local_v6_conn) = collect_local_connected_ifaces(packed, arena);
+
+    let mut dom_v4_acts: Option<Vec<PackedFibAction>> = None;
+    for &nh_group in &base.v4_nh_groups {
+        let acts = resolve_remote_nh_group_via_local_connected(
+            packed,
+            arena,
+            nh_group,
+            &local_v4_conn,
+            &local_v6_conn,
+        )?;
+        match &dom_v4_acts {
+            None => dom_v4_acts = Some(acts),
+            Some(prev) if *prev == acts => {}
+            Some(_) => return None,
+        }
+    }
+    let mut dom_v6_acts: Option<Vec<PackedFibAction>> = None;
+    for &nh_group in &base.v6_nh_groups {
+        let acts = resolve_remote_nh_group_via_local_connected(
+            packed,
+            arena,
+            nh_group,
+            &local_v4_conn,
+            &local_v6_conn,
+        )?;
+        match &dom_v6_acts {
+            None => dom_v6_acts = Some(acts),
+            Some(prev) if *prev == acts => {}
+            Some(_) => return None,
+        }
+    }
+
+    let mut binding_builder = BindingBuilder::new(local_ips);
+    if let (Some(id), Some(acts)) = (base.v4_rel_id, &dom_v4_acts) {
+        let rel = binding_builder.relativize_packed(acts, packed);
+        if base.relative.action_sets.get(id as usize) != Some(&rel) {
+            return None;
+        }
+    }
+    if let (Some(id), Some(acts)) = (base.v6_rel_id, &dom_v6_acts) {
+        let rel = binding_builder.relativize_packed(acts, packed);
+        if base.relative.action_sets.get(id as usize) != Some(&rel) {
+            return None;
+        }
+    }
+
+    let in_base_trie = |prefix: IpPrefix| -> bool {
+        match prefix {
+            IpPrefix::V4(v4) => base.v4_rel_id.is_some_and(|id| {
+                let c = v4.canonical();
+                base.relative
+                    .v4
+                    .contains_exact_v4(c.network().to_bits(), c.prefix_len(), id)
+            }),
+            IpPrefix::V6(v6) => base.v6_rel_id.is_some_and(|id| {
+                let c = v6.canonical();
+                base.relative
+                    .v6
+                    .contains_exact_v6(c.network().to_bits(), c.prefix_len(), id)
+            }),
+        }
+    };
+
+    let local_entries = packed.local_entries();
+    let shadowed = packed.shadowed_remote();
+    let mut covered_shadowed = 0usize;
+    let mut local_action_sets: Vec<Vec<FibAction>> = Vec::new();
+    let mut local_action_intern: FxHashMap<Vec<FibAction>, u32> = FxHashMap::default();
+    let mut local_connected_v4: Vec<(Ipv4Prefix, u32)> = Vec::new();
+    let mut local_connected_v6: Vec<(Ipv6Prefix, u32)> = Vec::new();
+    let mut non_dom_static_v4 = 0usize;
+    let mut non_dom_static_v6 = 0usize;
+
+    let mut i = 0usize;
+    while i < local_entries.len() {
+        let pid = local_entries[i].prefix;
+        let start = i;
+        i += 1;
+        while i < local_entries.len() && local_entries[i].prefix == pid {
+            i += 1;
+        }
+        let group = &local_entries[start..i];
+        let prefix = arena.prefixes.get(pid)?;
+        let is_shadowed = shadowed.binary_search(&pid).is_ok();
+
+        if is_overridden_by_local(prefix, local_ips) {
+            let is_connected_host = group.iter().all(|e| {
+                e.protocol() == crate::rib::RouteProtocol::Connected
+                    || arena.next_hop_groups.get(e.nh_group).is_some_and(|g| {
+                        !g.is_empty()
+                            && g.iter()
+                                .all(|nh| matches!(nh, CompactNextHop::Connected { .. }))
+                    })
+            });
+            if is_connected_host {
+                if is_shadowed {
+                    if !in_base_trie(prefix) {
+                        return None;
+                    }
+                    covered_shadowed += 1;
+                } else if !in_base_trie(prefix) {
+                    // Only safe to omit from the shared trie when no peer host route
+                    // exists in the same /16 (v4) or /64 (v6) block.
+                    let has_peer = match prefix {
+                        IpPrefix::V4(v4) => {
+                            let block_hi = v4.canonical().network().to_bits() & 0xFFFF_0000;
+                            let mut found = false;
+                            let _ = base.relative.v4.query_v4_constrained(block_hi, 16, |p, _| {
+                                if p.prefix_len() == 32 && p != v4.canonical() {
+                                    found = true;
+                                    return false;
+                                }
+                                true
+                            });
+                            found
+                        }
+                        IpPrefix::V6(_) => base.relative.v6.len > 0,
+                    };
+                    if has_peer {
+                        return None;
+                    }
+                }
+            } else if is_shadowed {
+                return None;
+            }
+            continue;
+        }
+
+        let mut acts: Vec<PackedFibAction> = Vec::new();
+        let mut all_connected = true;
+        for entry in group {
+            let entry_nhs = arena.next_hop_groups.get(entry.nh_group)?;
+            for &nh in entry_nhs {
+                if let CompactNextHop::Connected { iface } = nh {
+                    acts.push(PackedFibAction::DeliverToSubnet { iface });
+                } else {
+                    all_connected = false;
+                }
+            }
+        }
+        if !all_connected {
+            acts.clear();
+            for entry in group {
+                let resolved = resolve_remote_nh_group_via_local_connected(
+                    packed,
+                    arena,
+                    entry.nh_group,
+                    &local_v4_conn,
+                    &local_v6_conn,
+                )?;
+                acts.extend(resolved);
+            }
+        }
+        if acts.is_empty() {
+            if is_shadowed {
+                return None;
+            }
+            continue;
+        }
+        sort_and_dedup_packed_actions(&mut acts, packed);
+        if all_connected {
+            let needs_base_entry = match prefix {
+                IpPrefix::V4(_) => base.v4_rel_id.is_some(),
+                IpPrefix::V6(_) => base.v6_rel_id.is_some(),
+            };
+            if needs_base_entry && !in_base_trie(prefix) {
+                return None;
+            }
+            if is_shadowed {
+                covered_shadowed += 1;
+            }
+            let concrete: Vec<FibAction> = acts.iter().map(|&a| a.to_concrete(packed)).collect();
+            let local_id =
+                intern_action_set(&mut local_action_sets, &mut local_action_intern, concrete);
+            match prefix {
+                IpPrefix::V4(v4) => local_connected_v4.push((v4.canonical(), local_id)),
+                IpPrefix::V6(v6) => local_connected_v6.push((v6.canonical(), local_id)),
+            }
+        } else {
+            let matches_dom = match prefix {
+                IpPrefix::V4(_) => dom_v4_acts.as_ref() == Some(&acts),
+                IpPrefix::V6(_) => dom_v6_acts.as_ref() == Some(&acts),
+            };
+            if matches_dom {
+                // Masked-base dynamic override (e.g. base device's connected prefix seen
+                // as a remote route on sibling devices): already present in base trie.
+                if !in_base_trie(prefix) {
+                    return None;
+                }
+                if is_shadowed {
+                    covered_shadowed += 1;
+                }
+            } else {
+                let is_static = group
+                    .iter()
+                    .all(|e| e.protocol() == crate::rib::RouteProtocol::Static);
+                if !is_static || is_shadowed {
+                    return None;
+                }
+                let concrete: Vec<FibAction> =
+                    acts.iter().map(|&a| a.to_concrete(packed)).collect();
+                let local_id =
+                    intern_action_set(&mut local_action_sets, &mut local_action_intern, concrete);
+                match prefix {
+                    IpPrefix::V4(v4) => {
+                        non_dom_static_v4 += 1;
+                        if non_dom_static_v4 > MAX_LOCAL_STATIC_OVERLAY {
+                            return None;
+                        }
+                        local_connected_v4.push((v4.canonical(), local_id));
+                    }
+                    IpPrefix::V6(v6) => {
+                        non_dom_static_v6 += 1;
+                        if non_dom_static_v6 > MAX_LOCAL_STATIC_OVERLAY {
+                            return None;
+                        }
+                        local_connected_v6.push((v6.canonical(), local_id));
+                    }
+                }
+            }
+        }
+    }
+
+    if covered_shadowed != shadowed.len() {
+        return None;
+    }
+
+    local_connected_v4.sort_unstable_by_key(|&(pfx, _)| pfx);
+    local_connected_v6.sort_unstable_by_key(|&(pfx, _)| pfx);
+    let resolved_action_sets =
+        resolve_relative_action_sets(&base.relative, &binding_builder.binding);
+    Some(VrfFib {
+        vrf: packed.vrf().to_string(),
+        relative: Arc::clone(&base.relative),
+        binding: binding_builder.binding,
+        resolved_action_sets,
+        local_action_sets,
+        local_connected_v4,
+        local_connected_v6,
+    })
+}
+
+/// Compiles per-VRF FIBs for a device directly from [`PackedVrfRib`]s and [`RouteArena`]
+/// using precompiled remote-base tries plus a per-thread deduplication cache.
+pub(crate) fn compile_device_fibs_from_packed_with_remote_bases(
+    config: &NeutralConfig,
+    packed_ribs: &BTreeMap<String, PackedVrfRib>,
+    arena: &RouteArena,
+    remote_bases: &FxHashMap<usize, Option<RemoteBaseFib>>,
+    cache: &mut SharedFibCache,
+) -> BTreeMap<String, VrfFib> {
+    let local_ips_by_vrf = collect_device_local_ips(config);
+    let empty = BTreeSet::new();
+    let mut fibs = BTreeMap::new();
+    for (vrf, packed) in packed_ribs {
+        let local_ips = local_ips_by_vrf.get(vrf).unwrap_or(&empty);
+        fibs.insert(
+            vrf.clone(),
+            VrfFib::from_packed_rib_with_remote_bases(
+                packed,
+                arena,
+                local_ips,
+                remote_bases,
+                cache,
+            ),
+        );
     }
     fibs
 }

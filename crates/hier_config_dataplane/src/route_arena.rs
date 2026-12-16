@@ -1197,11 +1197,32 @@ impl SharedRibCache {
         Self::default()
     }
 
+    /// Precomputes the `(hash, samples)` fingerprint of `rib`'s `shared_remote` slice.
+    ///
+    /// Safe to execute in parallel across worker threads before passing the result to
+    /// [`Self::intern_rib_with_fingerprint`] on the main thread.
+    #[must_use]
+    pub fn precompute_rib_fingerprint(
+        rib: &PackedVrfRib,
+    ) -> (u128, [Option<PackedRibEntry>; SAMPLE_SLOTS]) {
+        hash_and_sample_rib_entries(&rib.shared_remote)
+    }
+
     /// Deduplicates `rib`'s `shared_remote` entry slice against previously interned remote
     /// RIB slices, replacing it with a shared [`Arc`] handle when structurally identical or
     /// within [`MAX_MASKED_DIFF`] shadowed/extra prefixes of an existing canonical base.
     pub fn intern_rib(&mut self, rib: &mut PackedVrfRib) {
         let (hash, samples) = hash_and_sample_rib_entries(&rib.shared_remote);
+        self.intern_rib_with_fingerprint(rib, hash, samples);
+    }
+
+    /// Like [`Self::intern_rib`], reusing a precomputed `(hash, samples)` fingerprint.
+    pub fn intern_rib_with_fingerprint(
+        &mut self,
+        rib: &mut PackedVrfRib,
+        hash: u128,
+        samples: [Option<PackedRibEntry>; SAMPLE_SLOTS],
+    ) {
         if let Some(exact) =
             find_exact_cached_slice(&mut self.rib_buckets, hash, &rib.shared_remote)
         {
@@ -1488,6 +1509,46 @@ impl PackedVrfRib {
             ri: 0,
             si: 0,
             li: 0,
+        }
+    }
+
+    /// Returns the metric/tag overflow table backing this packed RIB.
+    #[must_use]
+    pub(crate) fn metric_tag_overflow(&self) -> &[(u32, Option<u32>)] {
+        &self.metric_tag_overflow
+    }
+
+    /// Constructs a [`PackedVrfRib`] directly from an already-interned `shared_remote` template
+    /// plus per-device `shadowed_remote` mask and `local_entries`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_shared_template(
+        vrf: String,
+        shared_remote: Arc<[PackedRibEntry]>,
+        mut shadowed_remote: Vec<PrefixId>,
+        mut local_entries: Vec<PackedRibEntry>,
+        ifaces: Vec<String>,
+        neighbors: Vec<IpAddr>,
+        next_vrfs: Vec<String>,
+        metric_tag_overflow: Vec<(u32, Option<u32>)>,
+    ) -> Self {
+        shadowed_remote.sort_unstable();
+        shadowed_remote.dedup();
+        let mut shadowed_count = 0usize;
+        for &pid in &shadowed_remote {
+            shadowed_count += lookup_prefix_in_sorted(&shared_remote, pid).len();
+        }
+        local_entries.sort_unstable();
+        Self {
+            vrf,
+            shared_remote,
+            shadowed_remote: shadowed_remote.into_boxed_slice(),
+            shadowed_remote_entry_count: u32::try_from(shadowed_count)
+                .unwrap_or_else(|_| unreachable!()),
+            local_entries: local_entries.into_boxed_slice(),
+            ifaces: ifaces.into_boxed_slice(),
+            neighbors: neighbors.into_boxed_slice(),
+            next_vrfs: next_vrfs.into_boxed_slice(),
+            metric_tag_overflow: metric_tag_overflow.into_boxed_slice(),
         }
     }
 

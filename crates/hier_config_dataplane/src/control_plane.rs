@@ -318,7 +318,7 @@ type PackedRibMap = BTreeMap<String, BTreeMap<String, PackedVrfRib>>;
 
 /// Bounded device batch size for parallel `VrfRib` compute-and-pack so transient unpacked
 /// RIB memory stays `O(RIB_CHUNK_SIZE)` instead of `O(num_devices)`.
-const RIB_CHUNK_SIZE: usize = 64;
+const RIB_CHUNK_SIZE: usize = 256;
 
 /// Bounded BGP process batch size for parallel Jacobi evaluation so transient unpacked
 /// `BgpProcessOutcome` memory stays `O(BGP_CHUNK_SIZE)` instead of `O(num_devices)`.
@@ -578,22 +578,64 @@ fn pack_device_vrfs(
 }
 
 fn count_packed_rib_routes(packed_ribs: &PackedRibMap, route_arena: &RouteArena) -> usize {
+    let mut shared_count_cache: FxHashMap<usize, usize> = FxHashMap::default();
+    let count_entry = |entry: &PackedRibEntry| -> usize {
+        route_arena
+            .next_hop_groups
+            .get(entry.nh_group)
+            .map_or(0, <[CompactNextHop]>::len)
+    };
     let mut total = 0usize;
     for vrfs in packed_ribs.values() {
         for packed in vrfs.values() {
-            for entry in packed.iter() {
-                total += route_arena
-                    .next_hop_groups
-                    .get(entry.nh_group)
-                    .map_or(0, <[CompactNextHop]>::len);
-            }
+            let shared = packed.shared_remote();
+            let shared_rows = *shared_count_cache
+                .entry(shared.as_ptr() as usize)
+                .or_insert_with(|| shared.iter().map(count_entry).sum());
+            let shadowed_rows: usize = packed
+                .shadowed_remote()
+                .iter()
+                .map(|&pid| {
+                    let start =
+                        hier_config_simd::partition_point_u32_key_simd(shared, pid.0, |e| {
+                            e.prefix.0
+                        });
+                    let mut sum = 0usize;
+                    let mut i = start;
+                    while i < shared.len() && shared[i].prefix == pid {
+                        sum += count_entry(&shared[i]);
+                        i += 1;
+                    }
+                    sum
+                })
+                .sum();
+            let local_rows: usize = packed.local_entries().iter().map(count_entry).sum();
+            total += shared_rows - shadowed_rows + local_rows;
         }
     }
     total
 }
 
+type PrePackedRib = (PackedVrfRib, u128, [Option<PackedRibEntry>; 4]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StubRemoteKey {
+    ospf: crate::ospf_advanced::OspfStubProjectionKey,
+    bgp_shared_ptr: usize,
+}
+
+struct StubRemoteTemplate {
+    shared_remote: Arc<[PackedRibEntry]>,
+    overflow: Box<[(u32, Option<u32>)]>,
+    /// OSPF-only packed entries for prefixes where BGP beat OSPF in `shared_remote`,
+    /// used when a sibling device filters a BGP prefix (e.g. AS-path loop prevention)
+    /// and falls back to the underlying OSPF stub route.
+    ospf_fallback: FxHashMap<crate::route_arena::PrefixId, PackedRibEntry>,
+}
+
 enum EvaluatedDeviceRibs {
-    PrePacked(BTreeMap<String, PackedVrfRib>),
+    AlreadyInterned(BTreeMap<String, PackedVrfRib>),
+    PrePacked(BTreeMap<String, PrePackedRib>),
     Direct(BTreeMap<String, DirectVrfRib>),
     Fallback(BTreeMap<String, VrfRib>),
 }
@@ -605,6 +647,7 @@ struct DeviceApplyOutcome {
     any_protocol_changed: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_device_iteration(
     device_name: &str,
     model: &NeutralConfig,
@@ -613,6 +656,7 @@ fn evaluate_device_iteration(
     tables: &IterationTables<'_>,
     packed_ribs: &PackedRibMap,
     route_arena: &RouteArena,
+    stub_templates: &FxHashMap<StubRemoteKey, StubRemoteTemplate>,
 ) -> DeviceApplyOutcome {
     let any_protocol_changed = tables.protocol_changed_devices.contains(device_name);
     let has_leak = flags.leaking_devices.contains(device_name);
@@ -624,6 +668,23 @@ fn evaluate_device_iteration(
         && !has_evpn_dev;
 
     if can_use_direct {
+        if !stub_templates.is_empty()
+            && let Some(packed_vrfs) = try_build_device_stub_template_ribs(
+                device_name,
+                model,
+                flags,
+                tables,
+                route_arena,
+                stub_templates,
+            )
+        {
+            return DeviceApplyOutcome {
+                device_name: device_name.to_string(),
+                updated_ribs: EvaluatedDeviceRibs::AlreadyInterned(packed_vrfs),
+                leak_update: None,
+                any_protocol_changed,
+            };
+        }
         let direct_ribs = build_device_direct_ribs(device_name, model, flags, tables, route_arena);
         let updated_ribs = match try_pack_device_direct_vrfs_readonly(&direct_ribs, route_arena) {
             Some(packed_vrfs) => EvaluatedDeviceRibs::PrePacked(packed_vrfs),
@@ -800,11 +861,15 @@ fn apply_device_iteration(
     let mut changed_rib_devices = FxHashSet::default();
     let mut changed_rib_vrfs = FxHashSet::default();
 
+    let stub_templates =
+        precompute_stub_remote_templates(&devices, flags, tables, route_arena, rib_cache);
+
     for batch in devices.chunks(RIB_CHUNK_SIZE) {
         let workers = crate::parallel_worker_count(batch.len());
         let outcomes: Vec<DeviceApplyOutcome> = {
             let packed_ref: &PackedRibMap = packed_ribs;
             let arena_ref: &RouteArena = route_arena;
+            let templates_ref: &FxHashMap<StubRemoteKey, StubRemoteTemplate> = &stub_templates;
             if workers <= 1 {
                 batch
                     .iter()
@@ -817,6 +882,7 @@ fn apply_device_iteration(
                             tables,
                             packed_ref,
                             arena_ref,
+                            templates_ref,
                         )
                     })
                     .collect()
@@ -838,6 +904,7 @@ fn apply_device_iteration(
                                             tables,
                                             packed_ref,
                                             arena_ref,
+                                            templates_ref,
                                         )
                                     })
                                     .collect::<Vec<_>>()
@@ -863,9 +930,12 @@ fn apply_device_iteration(
             }
 
             let new_packed_vrfs = match outcome.updated_ribs {
-                EvaluatedDeviceRibs::PrePacked(mut packed_vrfs) => {
-                    for packed in packed_vrfs.values_mut() {
-                        rib_cache.intern_rib(packed);
+                EvaluatedDeviceRibs::AlreadyInterned(packed_vrfs) => packed_vrfs,
+                EvaluatedDeviceRibs::PrePacked(prepacked) => {
+                    let mut packed_vrfs = BTreeMap::new();
+                    for (vrf, (mut packed, hash, samples)) in prepacked {
+                        rib_cache.intern_rib_with_fingerprint(&mut packed, hash, samples);
+                        packed_vrfs.insert(vrf, packed);
                     }
                     packed_vrfs
                 }
@@ -972,9 +1042,12 @@ fn compute_initial_packed_ribs(
         };
         for (device_name, device_ribs) in batch_ribs {
             let packed_vrfs = match device_ribs {
-                EvaluatedDeviceRibs::PrePacked(mut packed_vrfs) => {
-                    for packed in packed_vrfs.values_mut() {
-                        rib_cache.intern_rib(packed);
+                EvaluatedDeviceRibs::AlreadyInterned(packed) => packed,
+                EvaluatedDeviceRibs::PrePacked(prepacked) => {
+                    let mut packed_vrfs = BTreeMap::new();
+                    for (vrf, (mut packed, hash, samples)) in prepacked {
+                        rib_cache.intern_rib_with_fingerprint(&mut packed, hash, samples);
+                        packed_vrfs.insert(vrf, packed);
                     }
                     packed_vrfs
                 }
@@ -6720,11 +6793,12 @@ fn try_pack_direct_vrf_rib_readonly(
 fn try_pack_device_direct_vrfs_readonly(
     direct_vrfs: &BTreeMap<String, DirectVrfRib>,
     route_arena: &RouteArena,
-) -> Option<BTreeMap<String, PackedVrfRib>> {
+) -> Option<BTreeMap<String, PrePackedRib>> {
     let mut packed_vrfs = BTreeMap::new();
     for (vrf, direct) in direct_vrfs {
         let packed = try_pack_direct_vrf_rib_readonly(direct, route_arena)?;
-        packed_vrfs.insert(vrf.clone(), packed);
+        let (hash, samples) = SharedRibCache::precompute_rib_fingerprint(&packed);
+        packed_vrfs.insert(vrf.clone(), (packed, hash, samples));
     }
     Some(packed_vrfs)
 }
@@ -6800,6 +6874,596 @@ fn pack_device_direct_vrfs(
         packed_vrfs.insert(vrf, packed);
     }
     packed_vrfs
+}
+
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+fn precompute_stub_remote_templates(
+    devices: &[(&str, &NeutralConfig)],
+    flags: &ActiveProtocolFlags<'_>,
+    tables: &IterationTables<'_>,
+    route_arena: &mut RouteArena,
+    rib_cache: &mut SharedRibCache,
+) -> FxHashMap<StubRemoteKey, StubRemoteTemplate> {
+    let mut templates = FxHashMap::default();
+    if devices.len() < 32 {
+        return templates;
+    }
+    let (Some(ospf_ctx), Some(ospf_state)) = (tables.ospf_ctx, tables.ospf_state) else {
+        return templates;
+    };
+
+    // Collect unique stub projection keys shared by >= 4 devices so 1-off keys don't
+    // pay template overhead, and build the surviving templates in parallel.
+    let mut key_counts: FxHashMap<StubRemoteKey, (usize, Option<(&PackedBgpTable, usize)>)> =
+        FxHashMap::default();
+    for &(device_name, model) in devices {
+        if flags.leaking_devices.contains(device_name)
+            || flags.tracked_route_devices.contains(device_name)
+            || (flags.has_evpn() && tables.evpn_tables.contains_device(device_name))
+        {
+            continue;
+        }
+        for_each_device_ospf_vrf(device_name, ospf_ctx, ospf_state, |view| {
+            let Some((ospf_key, (_, ospf_peer_ip), _)) = view.stub_projection_info() else {
+                return;
+            };
+            let vrf = view.vrf();
+            if model
+                .bgp_processes
+                .iter()
+                .any(|p| p.vrf == vrf && !p.aggregates.is_empty())
+            {
+                return;
+            }
+            let bgp_key = (device_name.to_string(), vrf.to_string());
+            if tables.bgp_mp_overrides.contains_key(&bgp_key) {
+                return;
+            }
+            let rep_bgp = match tables.bgp_loc_tables.get(&bgp_key) {
+                Some(bgp) => {
+                    if let Some(peer_slot) =
+                        bgp.next_hops().iter().position(|&ip| ip == ospf_peer_ip)
+                    {
+                        Some((bgp, peer_slot))
+                    } else if bgp.entries().iter().all(|e| {
+                        route_arena
+                            .path_attrs
+                            .get(e.attr)
+                            .is_some_and(|a| a.locally_originated)
+                    }) {
+                        // Iteration 1 before peers advertise: local-only BGP contributes 0 RIB routes.
+                        None
+                    } else {
+                        return;
+                    }
+                }
+                None => None,
+            };
+            let bgp_shared_ptr = rep_bgp.map_or(0, |(b, _)| b.entries().as_ptr() as usize);
+            let entry = key_counts
+                .entry(StubRemoteKey {
+                    ospf: ospf_key,
+                    bgp_shared_ptr,
+                })
+                .or_insert((0, rep_bgp));
+            entry.0 += 1;
+        });
+    }
+
+    let work_items: Vec<(StubRemoteKey, Option<(&PackedBgpTable, usize)>)> = key_counts
+        .into_iter()
+        .filter_map(|(key, (count, rep_bgp))| (count >= 4).then_some((key, rep_bgp)))
+        .collect();
+    if work_items.is_empty() {
+        return templates;
+    }
+
+    // Pre-intern common small local next-hop groups so parallel read-only local packing
+    // hits 100% on the first iteration without falling back to full direct RIB builds.
+    route_arena
+        .next_hop_groups
+        .intern(vec![CompactNextHop::Discard]);
+    for slot in 0..4u16 {
+        route_arena
+            .next_hop_groups
+            .intern(vec![CompactNextHop::Connected {
+                iface: IfaceOrdinal(slot),
+            }]);
+        route_arena.next_hop_groups.intern(vec![CompactNextHop::Ip {
+            neighbor: NeighborSlot(slot),
+        }]);
+    }
+
+    let build_one = |key: StubRemoteKey,
+                     rep_bgp: Option<(&PackedBgpTable, usize)>,
+                     arena_ref: &RouteArena|
+     -> Option<(
+        StubRemoteKey,
+        DirectVrfRib,
+        Vec<(IpPrefix, RouteProtocol, u32)>,
+    )> {
+        if let Some((bgp, peer_slot)) = rep_bgp {
+            let uniform_peer = bgp.entries().iter().all(|e| {
+                arena_ref
+                    .path_attrs
+                    .get(e.attr)
+                    .is_some_and(|a| a.locally_originated || usize::from(e.nh_slot()) == peer_slot)
+            });
+            if !uniform_peer {
+                return None;
+            }
+        }
+        let mut rib = DirectVrfRib::new(DEFAULT_VRF.to_string());
+        let uplink_iface = rib.intern_iface("__stub_uplink__");
+        let uplink_peer = rib.intern_neighbor(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let ospf_nh = CompactNextHop::Forward {
+            iface: uplink_iface,
+            neighbor: uplink_peer,
+        };
+        let mut ospf_routes_for_fallback: Vec<(IpPrefix, RouteProtocol, u32)> = Vec::new();
+        let has_bgp = rep_bgp.is_some();
+        crate::ospf_advanced::for_each_ospf_stub_template_route(
+            ospf_ctx,
+            ospf_state,
+            key.ospf,
+            |prefix, protocol, cost| {
+                if has_bgp {
+                    ospf_routes_for_fallback.push((prefix, protocol, cost));
+                }
+                rib.insert_direct(
+                    prefix,
+                    CompactRoute {
+                        protocol,
+                        admin_distance: OSPF_ADMIN_DISTANCE,
+                        metric: cost,
+                        next_hop: ospf_nh,
+                        tag: None,
+                    },
+                );
+            },
+        );
+        if let Some((bgp, _)) = rep_bgp {
+            for entry in bgp.entries().as_ref() {
+                let Some(prefix) = arena_ref.prefixes.get(entry.prefix) else {
+                    continue;
+                };
+                let Some(attrs) = arena_ref.path_attrs.get(entry.attr) else {
+                    continue;
+                };
+                if attrs.locally_originated {
+                    continue;
+                }
+                rib.insert_direct(
+                    prefix,
+                    CompactRoute {
+                        protocol: if attrs.is_ebgp {
+                            RouteProtocol::Ebgp
+                        } else {
+                            RouteProtocol::Ibgp
+                        },
+                        admin_distance: if attrs.is_ebgp {
+                            EBGP_ADMIN_DISTANCE
+                        } else {
+                            IBGP_ADMIN_DISTANCE
+                        },
+                        metric: attrs.med,
+                        next_hop: CompactNextHop::Ip {
+                            neighbor: uplink_peer,
+                        },
+                        tag: attrs.tag,
+                    },
+                );
+            }
+        }
+        rib.pre_sort_for_packing();
+        Some((key, rib, ospf_routes_for_fallback))
+    };
+
+    let workers = crate::parallel_worker_count(work_items.len());
+    let built_ribs: Vec<(
+        StubRemoteKey,
+        DirectVrfRib,
+        Vec<(IpPrefix, RouteProtocol, u32)>,
+    )> = {
+        let arena_ref: &RouteArena = route_arena;
+        if workers <= 1 {
+            work_items
+                .into_iter()
+                .filter_map(|(key, rep_bgp)| build_one(key, rep_bgp, arena_ref))
+                .collect()
+        } else {
+            let chunk_size = work_items.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = work_items
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            chunk
+                                .iter()
+                                .filter_map(|&(key, rep_bgp)| build_one(key, rep_bgp, arena_ref))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(work_items.len());
+                for h in handles {
+                    all.extend(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                }
+                all
+            })
+        }
+    };
+
+    let ospf_nh_group = route_arena
+        .next_hop_groups
+        .intern(vec![CompactNextHop::Forward {
+            iface: IfaceOrdinal(0),
+            neighbor: NeighborSlot(0),
+        }]);
+
+    for (key, rib, ospf_routes_for_fallback) in built_ribs {
+        let mut state = DirectPackState::new(&rib);
+        let mut remote_entries = Vec::with_capacity(rib.sorted_routes.len());
+        for (prefix, bucket) in &rib.sorted_routes {
+            state.pack_bucket(*prefix, bucket, route_arena, &mut remote_entries);
+        }
+        let mut ospf_fallback = FxHashMap::default();
+        if !ospf_routes_for_fallback.is_empty() {
+            for (prefix, protocol, cost) in ospf_routes_for_fallback {
+                if let Some(pid) = route_arena.prefixes.lookup(prefix) {
+                    let metric_slot = PackedVrfRib::encode_metric_tag(
+                        cost,
+                        None,
+                        &mut state.overflow,
+                        &mut state.overflow_map,
+                    );
+                    ospf_fallback.insert(
+                        pid,
+                        PackedRibEntry {
+                            prefix: pid,
+                            nh_group: ospf_nh_group,
+                            proto_ad: PackedRibEntry::pack_proto_ad(protocol, OSPF_ADMIN_DISTANCE),
+                            metric_slot,
+                        },
+                    );
+                }
+            }
+        }
+        let DirectPackState {
+            ifaces,
+            neighbors,
+            next_vrfs,
+            overflow,
+            ..
+        } = state;
+        // Require canonical slot 0 for uplink iface/neighbor so per-device bindings match.
+        if ifaces.len() != 1 || neighbors.len() != 1 || !next_vrfs.is_empty() {
+            continue;
+        }
+        let mut tmp = PackedVrfRib::from_parts(
+            DEFAULT_VRF.to_string(),
+            remote_entries,
+            Vec::new(),
+            ifaces,
+            neighbors,
+            next_vrfs,
+            overflow,
+        );
+        rib_cache.intern_rib(&mut tmp);
+        templates.insert(
+            key,
+            StubRemoteTemplate {
+                shared_remote: Arc::clone(tmp.shared_remote()),
+                overflow: tmp.metric_tag_overflow().to_vec().into_boxed_slice(),
+                ospf_fallback,
+            },
+        );
+    }
+
+    templates
+}
+
+#[allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::type_complexity
+)]
+fn try_build_device_stub_template_ribs(
+    device_name: &str,
+    model: &NeutralConfig,
+    flags: &ActiveProtocolFlags<'_>,
+    tables: &IterationTables<'_>,
+    route_arena: &RouteArena,
+    stub_templates: &FxHashMap<StubRemoteKey, StubRemoteTemplate>,
+) -> Option<BTreeMap<String, PackedVrfRib>> {
+    let (Some(ospf_ctx), Some(ospf_state)) = (tables.ospf_ctx, tables.ospf_state) else {
+        return None;
+    };
+
+    // Collect OSPF stub info per VRF; bail if any VRF on this device has non-stub OSPF.
+    let mut ospf_stubs: FxHashMap<
+        String,
+        (
+            crate::ospf_advanced::OspfStubProjectionKey,
+            (&str, IpAddr),
+            Vec<IpPrefix>,
+        ),
+    > = FxHashMap::default();
+    let mut has_non_stub_ospf = false;
+    for_each_device_ospf_vrf(device_name, ospf_ctx, ospf_state, |view| {
+        if let Some(info) = view.stub_projection_info() {
+            ospf_stubs.insert(view.vrf().to_string(), info);
+        } else {
+            has_non_stub_ospf = true;
+        }
+    });
+    if has_non_stub_ospf || ospf_stubs.is_empty() {
+        return None;
+    }
+
+    let vrf_names = collect_device_vrf_names_direct(device_name, model, flags, tables);
+    let mut local_vrfs: BTreeMap<String, DirectVrfRib> = vrf_names
+        .into_iter()
+        .map(|v| {
+            let rib = DirectVrfRib::new(v.clone());
+            (v, rib)
+        })
+        .collect();
+    populate_direct_connected(model, &mut local_vrfs);
+    populate_direct_static(model, &mut local_vrfs);
+    for rib in local_vrfs.values_mut() {
+        rib.finalize_and_resolve();
+        rib.pre_sort_for_packing();
+    }
+
+    let mut packed_vrfs: BTreeMap<String, PackedVrfRib> = BTreeMap::new();
+    for (vrf, direct_local) in local_vrfs {
+        let key_pair = (device_name.to_string(), vrf.clone());
+        let has_remote_eigrp = flags.has_eigrp()
+            && tables.eigrp_tables.get(&key_pair).is_some_and(|by_key| {
+                by_key.values().any(|rs| {
+                    rs.iter()
+                        .any(|r| r.egress_iface.is_some() && r.next_hop_ip.is_some())
+                })
+            });
+        if (flags.has_isis() && tables.isis_tables.contains_key(&key_pair))
+            || has_remote_eigrp
+            || (flags.has_rip() && tables.rip_tables.contains_key(&key_pair))
+            || (flags.has_ospfv3() && tables.ospfv3_tables.contains_key(&key_pair))
+            || (flags.has_bgp_v6() && tables.bgp_v6_tables.contains_key(&key_pair))
+        {
+            return None;
+        }
+        let Some((ospf_key, (ospf_iface, ospf_peer_ip), ospf_local_prefixes)) =
+            ospf_stubs.get(&vrf)
+        else {
+            if tables.bgp_loc_tables.contains_key(&key_pair) {
+                return None;
+            }
+            let packed = try_pack_direct_vrf_rib_readonly(&direct_local, route_arena)?;
+            packed_vrfs.insert(vrf, packed);
+            continue;
+        };
+
+        if tables.bgp_mp_overrides.contains_key(&key_pair)
+            || model
+                .bgp_processes
+                .iter()
+                .any(|p| p.vrf == vrf && !p.aggregates.is_empty())
+        {
+            return None;
+        }
+        let bgp_opt = tables.bgp_loc_tables.get(&key_pair);
+        let mut bgp_remote_overrides: Vec<(crate::route_arena::PrefixId, CompactRoute)> =
+            Vec::new();
+        let bgp_shared_ptr = if let Some(bgp) = bgp_opt {
+            if let Some(peer_slot) = bgp.next_hops().iter().position(|&ip| ip == *ospf_peer_ip) {
+                // Verify ospf_peer_ip is reachable via this VRF's local routes so BGP recursive
+                // next-hops resolve identically to the template.
+                let peer_reachable = direct_local
+                    .sorted_routes
+                    .iter()
+                    .any(|(pfx, _)| prefix_contains(*pfx, *ospf_peer_ip));
+                if !peer_reachable {
+                    return None;
+                }
+                for entry in bgp.local_overrides() {
+                    let attrs = route_arena.path_attrs.get(entry.attr)?;
+                    if attrs.locally_originated {
+                        continue;
+                    }
+                    if usize::from(entry.nh_slot()) != peer_slot {
+                        return None;
+                    }
+                    // Only eBGP (AD 20) strictly beats any OSPF (AD 110) route in the template;
+                    // bail on iBGP overrides so full AD/metric tie-breaking runs.
+                    if !attrs.is_ebgp {
+                        return None;
+                    }
+                    bgp_remote_overrides.push((
+                        entry.prefix,
+                        CompactRoute {
+                            protocol: RouteProtocol::Ebgp,
+                            admin_distance: EBGP_ADMIN_DISTANCE,
+                            metric: attrs.med,
+                            next_hop: CompactNextHop::Ip {
+                                neighbor: NeighborSlot(0),
+                            },
+                            tag: attrs.tag,
+                        },
+                    ));
+                }
+                bgp.entries().as_ptr() as usize
+            } else {
+                // Local-only BGP table (e.g. Iteration 1 before peers advertise): verify all
+                // entries are locally originated so BGP contributes 0 RIB routes.
+                let all_local = bgp.entries().iter().chain(bgp.local_overrides()).all(|e| {
+                    route_arena
+                        .path_attrs
+                        .get(e.attr)
+                        .is_some_and(|a| a.locally_originated)
+                });
+                if !all_local {
+                    return None;
+                }
+                0
+            }
+        } else {
+            0
+        };
+
+        let template = stub_templates.get(&StubRemoteKey {
+            ospf: *ospf_key,
+            bgp_shared_ptr,
+        })?;
+
+        let static_prefix_count = direct_local
+            .sorted_routes
+            .iter()
+            .filter(|(_, b)| !b.is_connected() && b.is_static())
+            .count();
+        if static_prefix_count > crate::route_arena::MAX_LOCAL_STATIC_ENTRIES {
+            return None;
+        }
+        // Ensure every local Connected/Static route has AD < 20 so it strictly wins over
+        // remote OSPF (110) and eBGP (20) / iBGP (200) routes.
+        for (_, bucket) in &direct_local.sorted_routes {
+            let best_ad = match bucket {
+                CompactBucket::One(r) => r.admin_distance,
+                CompactBucket::Many(rs) => rs.first().map_or(u8::MAX, |r| r.admin_distance),
+            };
+            if best_ad >= EBGP_ADMIN_DISTANCE {
+                return None;
+            }
+        }
+
+        // Pack local entries with slot 0 pre-bound to `(ospf_iface, ospf_peer_ip)` and
+        // `overflow` pre-seeded with `template.overflow`.
+        let mut state = DirectPackState::new(&direct_local);
+        state.ifaces.push((*ospf_iface).to_string());
+        for (i, name) in direct_local.ifaces.iter().enumerate() {
+            if name == *ospf_iface {
+                state.iface_remap[i] = Some(IfaceOrdinal(0));
+            }
+        }
+        state.neighbors.push(*ospf_peer_ip);
+        for (i, &ip) in direct_local.neighbors.iter().enumerate() {
+            if ip == *ospf_peer_ip {
+                state.neighbor_remap[i] = Some(NeighborSlot(0));
+            }
+        }
+        for (idx, &ov) in template.overflow.iter().enumerate() {
+            state.overflow.push(ov);
+            if let Ok(slot) = u16::try_from(idx) {
+                state.overflow_map.insert(ov, slot);
+            }
+        }
+
+        let mut local_entries = Vec::with_capacity(direct_local.sorted_routes.len());
+        let mut local_prefix_ids: FxHashSet<crate::route_arena::PrefixId> =
+            FxHashSet::with_capacity_and_hasher(
+                direct_local.sorted_routes.len(),
+                rustc_hash::FxBuildHasher,
+            );
+        let mut shadowed_remote: Vec<crate::route_arena::PrefixId> = Vec::new();
+        for (prefix, bucket) in &direct_local.sorted_routes {
+            let pid = route_arena.prefixes.lookup(*prefix)?;
+            if !state.try_pack_bucket_readonly(*prefix, bucket, route_arena, &mut local_entries) {
+                return None;
+            }
+            local_prefix_ids.insert(pid);
+            if template
+                .shared_remote
+                .binary_search_by_key(&pid, |e| e.prefix)
+                .is_ok()
+            {
+                shadowed_remote.push(pid);
+            }
+        }
+
+        // Apply any non-local eBGP masked-base overrides (e.g. the base device's own
+        // locally-originated LAN prefix learned via eBGP on sibling devices).
+        for (pid, route) in bgp_remote_overrides {
+            if local_prefix_ids.contains(&pid) {
+                continue;
+            }
+            let nh_group = route_arena
+                .next_hop_groups
+                .lookup(std::slice::from_ref(&route.next_hop))?;
+            let metric_slot = PackedVrfRib::encode_metric_tag(
+                route.metric,
+                route.tag,
+                &mut state.overflow,
+                &mut state.overflow_map,
+            );
+            local_entries.push(PackedRibEntry {
+                prefix: pid,
+                nh_group,
+                proto_ad: PackedRibEntry::pack_proto_ad(route.protocol, route.admin_distance),
+                metric_slot,
+            });
+            local_prefix_ids.insert(pid);
+            if template
+                .shared_remote
+                .binary_search_by_key(&pid, |e| e.prefix)
+                .is_ok()
+            {
+                shadowed_remote.push(pid);
+            }
+        }
+
+        // Verify every stub-local OSPF prefix and every shadowed BGP prefix is covered
+        // by a local Connected/Static prefix.
+        for &ospf_local_pfx in ospf_local_prefixes {
+            let pid = route_arena.prefixes.lookup(ospf_local_pfx)?;
+            if !local_prefix_ids.contains(&pid) {
+                return None;
+            }
+        }
+        if bgp_shared_ptr != 0
+            && let Some(bgp) = bgp_opt
+        {
+            for &pid in bgp.shadowed_entries() {
+                if local_prefix_ids.contains(&pid) {
+                    continue;
+                }
+                // BGP filtered this prefix on this device (e.g. AS-path loop prevention):
+                // shadow the template's BGP entry and restore the underlying OSPF stub route
+                // if one exists.
+                if template
+                    .shared_remote
+                    .binary_search_by_key(&pid, |e| e.prefix)
+                    .is_ok()
+                {
+                    shadowed_remote.push(pid);
+                }
+                if let Some(&ospf_entry) = template.ospf_fallback.get(&pid) {
+                    local_entries.push(ospf_entry);
+                }
+            }
+        }
+
+        let DirectPackState {
+            ifaces,
+            neighbors,
+            next_vrfs,
+            overflow,
+            ..
+        } = state;
+        let packed = PackedVrfRib::from_shared_template(
+            vrf.clone(),
+            Arc::clone(&template.shared_remote),
+            shadowed_remote,
+            local_entries,
+            ifaces,
+            neighbors,
+            next_vrfs,
+            overflow,
+        );
+        packed_vrfs.insert(vrf, packed);
+    }
+
+    Some(packed_vrfs)
 }
 
 #[cfg(test)]
@@ -7307,6 +7971,7 @@ mod direct_rib_parity_tests {
         };
         let empty_packed: PackedRibMap = BTreeMap::new();
         let arena = RouteArena::new();
+        let empty_templates = FxHashMap::default();
         let outcome = evaluate_device_iteration(
             "r1",
             &r1,
@@ -7315,6 +7980,7 @@ mod direct_rib_parity_tests {
             &iter_tables,
             &empty_packed,
             &arena,
+            &empty_templates,
         );
         let EvaluatedDeviceRibs::Direct(direct_vrfs) = outcome.updated_ribs else {
             panic!(
