@@ -5,7 +5,7 @@ Executes the Rust (``bench_diverse_scale``), Python ``PyO3``
 (``--with-batfish``) benchmark suites under ``/usr/bin/time -l``.  Every JSON
 payload is validated against strict ``extra="forbid"`` Pydantic models in
 ``scripts/benchmark_schema.py`` with zero silent ``0.0`` defaults before
-rendering ``crates/hier_config_batfish_compat/BENCHMARKS.md``.
+rendering ``docs/experimental/benchmarks.md``.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from scripts.benchmark_schema import (
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BENCH_BIN = REPO_ROOT / "target" / "release" / "examples" / "bench_diverse_scale"
 BENCH_PY = REPO_ROOT / "scripts" / "bench_diverse_scale.py"
-BENCHMARKS_MD = REPO_ROOT / "crates" / "hier_config_batfish_compat" / "BENCHMARKS.md"
+BENCHMARKS_MD = REPO_ROOT / "docs" / "experimental" / "benchmarks.md"
 BATFISH_BASELINES_JSON = REPO_ROOT / "scripts" / "batfish_baselines.json"
 
 _MAX_RSS_RE = re.compile(r"^\s*(\d+)\s+maximum resident set size\s*$", re.MULTILINE)

@@ -72,7 +72,7 @@ This document provides an objective technical comparison between **`hier_config`
 
 Rather than duplicating static numbers here that drift as optimizations land, all live head-to-head benchmark tables (**45-scenario common suite**, **`50 → 5,000`-device scaling curves** up to `56.2M` routes, **Heavy Enterprise Policy**, **unconstrained `* → *` symbolic reachability**, **bytes/route**, **retired CPU instructions**, and **OS kernel Max RSS / XNU peak footprint** against Batfish `v2026.08.27` JVM) are maintained procedurally in:
 
-- **[`crates/hier_config_batfish_compat/BENCHMARKS.md`](https://github.com/netdevops/hier_config/blob/next/crates/hier_config_batfish_compat/BENCHMARKS.md)** — canonical head-to-head `hier_config` v4 vs. Batfish report, regenerated directly from hardware runs via:
+- **[Performance & Scale Benchmarks](benchmarks.md)** — canonical head-to-head `hier_config` v4 vs. Batfish report, regenerated directly from hardware runs via:
   ```bash
   uv run --no-sync python scripts/refresh_benchmarks.py
   ```

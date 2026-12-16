@@ -56,4 +56,4 @@ Routing tables depend only on `dst_ip`, while ACLs depend on the 5-tuple header 
 - Explores `RoutePolicy` statement paths symbolically over `(prefix/len, local_preference, med, tag, origin, communities, as_path)` — supporting `match_prefix_lists`, `match_acls`, `match_communities`, `match_as_path_*`, negated matches, `continue_seq`, `call_policy`, and attribute mutations — with zero external Z3/SMT dependencies.
 - Every synthesized witness route is double-checked against `evaluate_route_policy_full` to guarantee concrete soundness.
 
-For current empirical wall-time, instruction-count, and memory benchmarks of this engine vs. Batfish, see [`crates/hier_config_batfish_compat/BENCHMARKS.md`](https://github.com/netdevops/hier_config/blob/next/crates/hier_config_batfish_compat/BENCHMARKS.md).
+For current empirical wall-time, instruction-count, and memory benchmarks of this engine vs. Batfish, see [Performance & Scale Benchmarks](../benchmarks.md).

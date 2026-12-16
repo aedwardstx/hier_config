@@ -22,6 +22,8 @@
   verification, FQDN/ISDB runtime resolutions, and `NetworkAuditSuite`.
 - [Comparison with Batfish](batfish-comparison.md) — Feature, architecture, and
   benchmark comparison against Batfish.
+- [Performance & Scale Benchmarks](benchmarks.md) — Empirical wall-time, RSS
+  memory, and Batfish head-to-head scale benchmarks up to 5,000 devices.
 
 ## Architecture
 

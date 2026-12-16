@@ -124,6 +124,7 @@ nav:
           - Vendor-Neutral Configs: experimental/vendor-neutral-configs.md
           - Network Analysis: experimental/network-analysis.md
           - Comparison with Batfish: experimental/batfish-comparison.md
+          - Performance & Scale Benchmarks: experimental/benchmarks.md
       - System Architecture:
           - Overview: experimental/architecture/index.md
           - Memory & Data Structures: experimental/architecture/memory-and-data-structures.md
