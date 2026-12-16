@@ -2619,7 +2619,7 @@ fn append_range(out: &mut String, start: u16, end: u16) {
 // NX-OS route-map, router bgp, and track
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_nxos_route_map(
     tree: &Tree,
     node_id: NodeId,
@@ -2662,6 +2662,18 @@ fn lower_nxos_route_map(
         let matched = if let Some(pl) = line.strip_prefix("match ip address prefix-list ") {
             stmt.match_prefix_lists.push(pl.trim().to_string());
             true
+        } else if let Some(ifaces_s) = line.strip_prefix("match interface ") {
+            let ifaces: Vec<String> = ifaces_s
+                .split_whitespace()
+                .map(canonicalize_nxos_interface_name)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if ifaces.is_empty() {
+                false
+            } else {
+                stmt.match_interfaces.extend(ifaces);
+                true
+            }
         } else if let Some(lp_s) = line.strip_prefix("set local-preference ")
             && let Ok(lp) = lp_s.trim().parse::<u32>()
         {
@@ -2809,6 +2821,14 @@ fn emit_nxos_route_policies(
                     false,
                 )?;
             }
+            if !stmt.match_interfaces.is_empty() {
+                tree.add_child(
+                    rm_id,
+                    &format!("match interface {}", stmt.match_interfaces.join(" ")),
+                    false,
+                    false,
+                )?;
+            }
             if let Some(lp) = stmt.set_local_preference {
                 tree.add_child(rm_id, &format!("set local-preference {lp}"), false, false)?;
             }
@@ -2901,6 +2921,14 @@ fn lower_nxos_bgp(
         } else if line == "bestpath as-path multipath-relax" {
             proc.multipath_relax = true;
             consumed.mark(cid);
+        } else if line == "bestpath med missing-as-worst" {
+            proc.bestpath_med_missing_as_worst = true;
+            consumed.mark(cid);
+        } else if let Some(lp_s) = line.strip_prefix("default-local-preference ")
+            && let Ok(lp) = lp_s.trim().parse::<u32>()
+        {
+            proc.default_local_preference = Some(lp);
+            consumed.mark(cid);
         } else if line == "address-family ipv6 unicast" {
             if crate::ipv6_routing_codecs::lower_nxos_bgp_ipv6_af(tree, cid, &mut proc, consumed) {
                 consumed.mark(cid);
@@ -2980,6 +3008,14 @@ fn lower_nxos_bgp_vrf(
         {
             vrf_proc.router_id = Some(rid);
             consumed.mark(vcid);
+        } else if vline == "bestpath med missing-as-worst" {
+            vrf_proc.bestpath_med_missing_as_worst = true;
+            consumed.mark(vcid);
+        } else if let Some(lp_s) = vline.strip_prefix("default-local-preference ")
+            && let Ok(lp) = lp_s.trim().parse::<u32>()
+        {
+            vrf_proc.default_local_preference = Some(lp);
+            consumed.mark(vcid);
         } else if vline == "address-family ipv4 unicast" {
             if lower_nxos_bgp_af(tree, vcid, &mut vrf_proc, consumed) {
                 consumed.mark(vcid);
@@ -3012,6 +3048,7 @@ fn lower_nxos_bgp_vrf(
     (vrf_proc, vrf_ok)
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn lower_nxos_bgp_af(
     tree: &Tree,
     af_id: NodeId,
@@ -3029,10 +3066,45 @@ fn lower_nxos_bgp_af(
         {
             proc.networks.push(p);
             consumed.mark(af_cid);
-        } else if let Some(mp_s) = af_line.strip_prefix("maximum-paths ")
-            && let Ok(mp) = mp_s.trim().parse::<u32>()
+        } else if let Some(mp_s) = af_line.strip_prefix("maximum-paths ") {
+            let mp_tokens: Vec<&str> = mp_s.split_whitespace().collect();
+            match mp_tokens.as_slice() {
+                [n_s] if n_s.parse::<u32>().is_ok() => {
+                    proc.maximum_paths = n_s.parse::<u32>().ok();
+                    consumed.mark(af_cid);
+                }
+                ["ibgp", n_s] if n_s.parse::<u32>().is_ok() => {
+                    proc.maximum_paths_ibgp = n_s.parse::<u32>().ok();
+                    consumed.mark(af_cid);
+                }
+                ["eibgp", n_s] if n_s.parse::<u32>().is_ok() => {
+                    proc.maximum_paths_eibgp = n_s.parse::<u32>().ok();
+                    consumed.mark(af_cid);
+                }
+                _ => {
+                    af_ok = false;
+                }
+            }
+        } else if let Some(dist_s) = af_line.strip_prefix("distance ") {
+            let dist_tokens: Vec<&str> = dist_s.split_whitespace().collect();
+            if let [ebgp_s, ibgp_s, local_s] = dist_tokens.as_slice()
+                && let (Ok(ebgp), Ok(ibgp), Ok(local)) = (
+                    ebgp_s.parse::<u8>(),
+                    ibgp_s.parse::<u8>(),
+                    local_s.parse::<u8>(),
+                )
+            {
+                proc.distance_ebgp = Some(ebgp);
+                proc.distance_ibgp = Some(ibgp);
+                proc.distance_local = Some(local);
+                consumed.mark(af_cid);
+            } else {
+                af_ok = false;
+            }
+        } else if let Some(lp_s) = af_line.strip_prefix("default-local-preference ")
+            && let Ok(lp) = lp_s.trim().parse::<u32>()
         {
-            proc.maximum_paths = Some(mp);
+            proc.default_local_preference = Some(lp);
             consumed.mark(af_cid);
         } else if af_line == "redistribute direct" || af_line.starts_with("redistribute direct ") {
             proc.redistribute_connected = true;
@@ -3231,6 +3303,7 @@ fn lower_nxos_bgp_neighbor_af(
     af_ok
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn emit_nxos_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), RenderError> {
     for proc in procs {
         if proc.vrf != DEFAULT_VRF {
@@ -3270,6 +3343,17 @@ fn emit_nxos_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), 
         if proc.multipath_relax {
             tree.add_child(bgp_id, "bestpath as-path multipath-relax", false, false)?;
         }
+        if proc.bestpath_med_missing_as_worst {
+            tree.add_child(bgp_id, "bestpath med missing-as-worst", false, false)?;
+        }
+        if let Some(lp) = proc.default_local_preference {
+            tree.add_child(
+                bgp_id,
+                &format!("default-local-preference {lp}"),
+                false,
+                false,
+            )?;
+        }
         emit_nxos_bgp_ipv4_af(tree, bgp_id, proc)?;
         crate::ipv6_routing_codecs::emit_nxos_bgp_ipv6_af(tree, bgp_id, proc)?;
         for nbr in proc.neighbors.values() {
@@ -3286,6 +3370,17 @@ fn emit_nxos_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), 
             let vrf_id = tree.add_child(bgp_id, &format!("vrf {}", vrf_proc.vrf), false, false)?;
             if let Some(rid) = vrf_proc.router_id {
                 tree.add_child(vrf_id, &format!("router-id {rid}"), false, false)?;
+            }
+            if vrf_proc.bestpath_med_missing_as_worst {
+                tree.add_child(vrf_id, "bestpath med missing-as-worst", false, false)?;
+            }
+            if let Some(lp) = vrf_proc.default_local_preference {
+                tree.add_child(
+                    vrf_id,
+                    &format!("default-local-preference {lp}"),
+                    false,
+                    false,
+                )?;
             }
             emit_nxos_bgp_ipv4_af(tree, vrf_id, vrf_proc)?;
             crate::ipv6_routing_codecs::emit_nxos_bgp_ipv6_af(tree, vrf_id, vrf_proc)?;
@@ -3306,8 +3401,14 @@ fn emit_nxos_bgp_ipv4_af(
     parent_id: NodeId,
     proc: &BgpProcess,
 ) -> Result<(), RenderError> {
+    let has_distance = proc.distance_ebgp.is_some()
+        || proc.distance_ibgp.is_some()
+        || proc.distance_local.is_some();
     if proc.networks.is_empty()
         && proc.maximum_paths.is_none()
+        && proc.maximum_paths_ibgp.is_none()
+        && proc.maximum_paths_eibgp.is_none()
+        && !has_distance
         && !proc.redistribute_connected
         && !proc.redistribute_static
         && !proc.redistribute_rip
@@ -3317,6 +3418,23 @@ fn emit_nxos_bgp_ipv4_af(
     let af_id = tree.add_child(parent_id, "address-family ipv4 unicast", false, false)?;
     if let Some(mp) = proc.maximum_paths {
         tree.add_child(af_id, &format!("maximum-paths {mp}"), false, false)?;
+    }
+    if let Some(mp) = proc.maximum_paths_ibgp {
+        tree.add_child(af_id, &format!("maximum-paths ibgp {mp}"), false, false)?;
+    }
+    if let Some(mp) = proc.maximum_paths_eibgp {
+        tree.add_child(af_id, &format!("maximum-paths eibgp {mp}"), false, false)?;
+    }
+    if has_distance {
+        let ebgp = proc.distance_ebgp.unwrap_or(20);
+        let ibgp = proc.distance_ibgp.unwrap_or(200);
+        let local = proc.distance_local.unwrap_or(200);
+        tree.add_child(
+            af_id,
+            &format!("distance {ebgp} {ibgp} {local}"),
+            false,
+            false,
+        )?;
     }
     for net in &proc.networks {
         tree.add_child(af_id, &format!("network {net}"), false, false)?;

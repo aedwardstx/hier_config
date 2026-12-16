@@ -27,6 +27,7 @@ use hier_config_ir::schema::{
     StructureKind, StructureRef, SwitchportMode,
 };
 use hier_config_ir::secret::SecretValue;
+use hier_config_ir::vrf_leak::{OspfAreaRange, ospf_advanced_key};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -160,6 +161,7 @@ impl PlatformCodec for JuniperJunosCodec {
         emit_ipv4_filters(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_filters(&mut tree, &model.ipv6_acls)?;
         crate::firewall_codecs::emit_junos_srx_firewall(&mut tree, model)?;
+        emit_junos_srx_address_exclusions(&mut tree, model)?;
         emit_junos_srx_nat(&mut tree, model)?;
 
         Ok(tree)
@@ -3078,6 +3080,90 @@ fn lower_policy_statement_term(
     }
 }
 
+fn lower_junos_ospf_pref_and_area_range(
+    rest: &[&str],
+    ospf: &mut OspfProcess,
+    model: &mut NeutralConfig,
+) -> bool {
+    match rest {
+        ["preference", ad_s] => {
+            if let Ok(ad) = ad_s.parse::<u8>() {
+                let key = ospf_advanced_key(&ospf.vrf, &ospf.process_id);
+                model.ospf_advanced.entry(key).or_default().admin_distance = Some(ad);
+                return true;
+            }
+            false
+        }
+        ["external-preference", ad_s] => {
+            if let Ok(ad) = ad_s.parse::<u8>() {
+                let key = ospf_advanced_key(&ospf.vrf, &ospf.process_id);
+                model
+                    .ospf_advanced
+                    .entry(key)
+                    .or_default()
+                    .external_admin_distance = Some(ad);
+                return true;
+            }
+            false
+        }
+        ["area", area_s, "area-range", pfx_s, tail @ ..] => {
+            let (Some(area_id), Ok(pfx)) = (parse_ospf_area(area_s), pfx_s.parse::<Ipv4Prefix>())
+            else {
+                return false;
+            };
+            let mut set_restrict = false;
+            let mut override_metric: Option<u32> = None;
+            let mut idx = 0;
+            while idx < tail.len() {
+                match tail[idx] {
+                    "restrict" => {
+                        set_restrict = true;
+                        idx += 1;
+                    }
+                    "override-metric" => {
+                        let Some(val) = tail.get(idx + 1).and_then(|s| s.parse::<u32>().ok())
+                        else {
+                            return false;
+                        };
+                        override_metric = Some(val);
+                        idx += 2;
+                    }
+                    _ => return false,
+                }
+            }
+            let canonical = pfx.canonical();
+            ospf.areas.entry(area_id).or_insert(OspfArea {
+                id: area_id,
+                stub: false,
+                nssa: false,
+            });
+            let key = ospf_advanced_key(&ospf.vrf, &ospf.process_id);
+            let adv = model.ospf_advanced.entry(key).or_default();
+            if let Some(existing) = adv
+                .area_ranges
+                .iter_mut()
+                .find(|r| r.area_id == area_id && r.prefix == canonical)
+            {
+                if set_restrict {
+                    existing.not_advertise = true;
+                }
+                if let Some(m) = override_metric {
+                    existing.cost = Some(m);
+                }
+            } else {
+                adv.area_ranges.push(OspfAreaRange {
+                    area_id,
+                    prefix: canonical,
+                    not_advertise: set_restrict,
+                    cost: override_metric,
+                });
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn lower_ospf_tokens(
     rest: &[&str],
     model: &mut NeutralConfig,
@@ -3119,6 +3205,9 @@ fn lower_ospf_tokens_for_process(
     disabled: &mut BTreeSet<String>,
     model: &mut NeutralConfig,
 ) -> bool {
+    if lower_junos_ospf_pref_and_area_range(rest, ospf, model) {
+        return true;
+    }
     if crate::ospf_vrf_codecs::lower_junos_ospf_advanced_tokens(rest, ospf, model) {
         return true;
     }
@@ -3887,6 +3976,39 @@ fn emit_protocols_ospf(
             }
         }
         crate::ospf_vrf_codecs::emit_junos_ospf_advanced(tree, proc, model)?;
+        let adv_key = ospf_advanced_key(&proc.vrf, &proc.process_id);
+        if let Some(adv) = model.ospf_advanced.get(&adv_key) {
+            if let Some(ad) = adv.admin_distance {
+                tree.add_child(
+                    tree.root,
+                    &format!("set protocols ospf preference {ad}"),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(ext_ad) = adv.external_admin_distance {
+                tree.add_child(
+                    tree.root,
+                    &format!("set protocols ospf external-preference {ext_ad}"),
+                    false,
+                    false,
+                )?;
+            }
+            for range in &adv.area_ranges {
+                if let Some(m) = range.cost {
+                    let dotted = format_ospf_area_dotted(range.area_id);
+                    tree.add_child(
+                        tree.root,
+                        &format!(
+                            "set protocols ospf area {dotted} area-range {} override-metric {m}",
+                            range.prefix
+                        ),
+                        false,
+                        false,
+                    )?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -4656,8 +4778,7 @@ fn lower_junos_security_extended(
                         ))
                         .or_default()
                         .0 = true;
-                    // Preserve in residual until `ZonePolicyRule.negate_src_addresses` lands (#1237).
-                    false
+                    true
                 }
                 ["match", "destination-address-excluded"] => {
                     entry.negate_dst_addresses = true;
@@ -4670,8 +4791,7 @@ fn lower_junos_security_extended(
                         ))
                         .or_default()
                         .1 = true;
-                    // Preserve in residual until `ZonePolicyRule.negate_dst_addresses` lands (#1237).
-                    false
+                    true
                 }
                 ["match", "application", app] => {
                     if !app.eq_ignore_ascii_case("any") {
@@ -4715,8 +4835,7 @@ fn lower_junos_security_extended(
                     ))
                     .or_default()
                     .0 = true;
-                // Preserve in residual until `ZonePolicyRule.negate_src_addresses` lands (#1237).
-                false
+                true
             }
             ["match", "destination-address-excluded"] => {
                 state
@@ -4728,8 +4847,7 @@ fn lower_junos_security_extended(
                     ))
                     .or_default()
                     .1 = true;
-                // Preserve in residual until `ZonePolicyRule.negate_dst_addresses` lands (#1237).
-                false
+                true
             }
             ["then", "permit", _modifier, ..] => {
                 // Support SRX modifiers like `then permit no-services-offload` (#9348).
@@ -4831,6 +4949,52 @@ fn finalize_junos_global_policies(
             .insert(StructureId::new(StructureKind::FirewallPolicy, policy_name));
         model.zone_policies.push(Arc::new(rule));
     }
+}
+
+fn emit_junos_srx_address_exclusions(
+    tree: &mut Tree,
+    model: &NeutralConfig,
+) -> Result<(), RenderError> {
+    for rule in &model.zone_policies {
+        if !rule.negate_src_addresses && !rule.negate_dst_addresses {
+            continue;
+        }
+        let src_zones: Vec<&str> = if rule.src_zones.is_empty() {
+            vec!["any"]
+        } else {
+            rule.src_zones.iter().collect()
+        };
+        let dst_zones: Vec<&str> = if rule.dst_zones.is_empty() {
+            vec!["any"]
+        } else {
+            rule.dst_zones.iter().collect()
+        };
+        for src in &src_zones {
+            for dst in &dst_zones {
+                let prefix = format!(
+                    "set security policies from-zone {src} to-zone {dst} policy {}",
+                    rule.name
+                );
+                if rule.negate_src_addresses {
+                    tree.add_child(
+                        tree.root,
+                        &format!("{prefix} match source-address-excluded"),
+                        false,
+                        false,
+                    )?;
+                }
+                if rule.negate_dst_addresses {
+                    tree.add_child(
+                        tree.root,
+                        &format!("{prefix} match destination-address-excluded"),
+                        false,
+                        false,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_junos_srx_address_exclusions(
