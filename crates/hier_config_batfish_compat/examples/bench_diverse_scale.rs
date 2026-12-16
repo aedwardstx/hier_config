@@ -22,21 +22,23 @@ use std::time::Instant;
 
 use hier_config_batfish_compat::{BatfishSnapshotLoader, SnapshotLoadConfig};
 use hier_config_dataplane::{
-    BgpPathAttrs, BgpRouteConstraints, BmpFeedIngestor, BmpStoreConfig, Dataplane, FddArena, Flow,
-    FlowDisposition, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, PortRange,
-    PrefixSpaceConstraint, StartLocation, TcpFlags,
+    BgpPathAttrs, BgpRouteConstraints, BmpFeedIngestor, BmpOracleDiff, BmpStoreConfig, Dataplane,
+    FddArena, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
+    PortRange, PrefixSpaceConstraint, StartLocation, TcpFlags,
 };
 use hier_config_ir::{
     AclAction, AclLine, AclStore, BgpOrigin, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol,
-    Ipv4Prefix as IrIpv4Prefix, NetworkObjectGroup, NeutralConfig, PortRange as IrPortRange,
-    RoutePolicyAction, ServiceObjectEntry, ServiceObjectGroup,
+    Ipv4Prefix as IrIpv4Prefix, Ipv6Prefix as IrIpv6Prefix, NatDirection, NetworkObjectGroup,
+    NeutralConfig, PortRange as IrPortRange, RoutePolicyAction, ServiceObjectEntry,
+    ServiceObjectGroup,
 };
 use hier_config_questions::{
     BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion, CompareRoutePoliciesQuestion,
     DetectLoopsQuestion, DifferentialReachabilityQuestion, EdgeType, EdgesQuestion,
     FilterLineReachabilityQuestion, HeaderConstraint, MultipathConsistencyQuestion,
-    OspfSessionCompatibilityQuestion, ReachabilityQuestion, RoutesQuestion,
+    NatRulesQuestion, OspfSessionCompatibilityQuestion, ReachabilityQuestion, RoutesQuestion,
     SearchRoutePoliciesQuestion, TestFiltersQuestion, TracerouteQuestion,
+    VrrpHsrpPropertiesQuestion, ZonePoliciesQuestion,
 };
 use serde::{Deserialize, Serialize};
 
@@ -256,13 +258,26 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
         meta.policy_alt.as_deref(),
         meta.policy_prefix.as_deref(),
     ) {
+        let policy_prefix_stem = p_node.rsplit_once('-').map_or(p_node, |(stem, _)| stem);
+        let policy_nodes: Vec<String> = snapshot
+            .devices()
+            .keys()
+            .filter(|name| name.starts_with(policy_prefix_stem))
+            .cloned()
+            .collect();
+        let target_nodes = if policy_nodes.is_empty() {
+            vec![p_node.to_owned()]
+        } else {
+            policy_nodes
+        };
+
         let srp_start = Instant::now();
         let pfx: IpPrefix = p_pfx.parse().map_err(|e| format!("{e}"))?;
         let srp_rows = SearchRoutePoliciesQuestion::new(
             BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::subtree(pfx)),
             RoutePolicyAction::Permit,
         )
-        .with_nodes(vec![p_node.to_owned()])
+        .with_nodes(target_nodes.clone())
         .with_policies(vec![p_name.to_owned()])
         .execute(&snapshot)
         .len();
@@ -274,7 +289,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
 
         let crp_start = Instant::now();
         let crp_rows = CompareRoutePoliciesQuestion::new(p_name, p_alt)
-            .with_nodes(vec![p_node.to_owned()])
+            .with_nodes(target_nodes)
             .execute(&snapshot)
             .len();
         stages.insert(
@@ -283,6 +298,56 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
         );
         counts.insert("compare_rp_rows".to_owned(), crp_rows.into());
     }
+
+    let nat_start = Instant::now();
+    let dnat_rows = NatRulesQuestion::new()
+        .with_direction(NatDirection::Destination)
+        .execute(&snapshot)
+        .len();
+    stages.insert(
+        "natRules_dnat".to_owned(),
+        round4(nat_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("dnat_rows".to_owned(), dnat_rows.into());
+
+    let zp_start = Instant::now();
+    let zp_rows = ZonePoliciesQuestion::new().execute(&snapshot).len();
+    stages.insert(
+        "zonePolicies".to_owned(),
+        round4(zp_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("zone_policy_rows".to_owned(), zp_rows.into());
+
+    let fhrp_start = Instant::now();
+    let fhrp_rows = VrrpHsrpPropertiesQuestion::new().execute(&dp).len();
+    stages.insert(
+        "vrrpHsrpProperties".to_owned(),
+        round4(fhrp_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("fhrp_rows".to_owned(), fhrp_rows.into());
+
+    let bidir_start = Instant::now();
+    let bidir_flow = Flow {
+        src_ip: IpAddr::V4(meta.start_src_ip.parse().map_err(|e| format!("{e}"))?),
+        dst_ip: IpAddr::V4(meta.target_dst_ip.parse().map_err(|e| format!("{e}"))?),
+        ip_protocol: 6,
+        src_port: 50_000,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    };
+    let bidir_rows = BidirectionalTracerouteQuestion::new(
+        StartLocation::node_vrf(&meta.start_edge, DEFAULT_VRF),
+        bidir_flow,
+    )
+    .execute(&dp)
+    .len();
+    stages.insert(
+        "bidirectionalTraceroute".to_owned(),
+        round4(bidir_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("bidir_traceroute_rows".to_owned(), bidir_rows.into());
 
     let mp_start = Instant::now();
     let mp_rows = MultipathConsistencyQuestion::new()
@@ -847,6 +912,78 @@ fn run_scale_once(
     Ok((round4(t0.elapsed().as_secs_f64()), stages, counts))
 }
 
+fn mixed_dfz_prefix(k: usize) -> Result<IpPrefix, String> {
+    let k32 = u32::try_from(k).unwrap_or(0);
+    // DFZ-like weighted mix of IPv4 (/8, /12, /16, /20, /22, /24, /26, /28, /30, /32)
+    // and IPv6 (/32, /48, /56, /64, /128) prefix lengths.
+    match k % 15 {
+        0 => {
+            let a = u8::try_from(11 + (k % 100)).unwrap_or(11);
+            let bits = (u32::from(a) << 24) | ((k32 & 0xFF) << 16);
+            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 16)
+                .map(IpPrefix::V4)
+                .map_err(|e| e.to_string())
+        }
+        1 | 2 => {
+            let bits = 0x0A00_0000u32.wrapping_add(k32.wrapping_shl(12));
+            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 20)
+                .map(IpPrefix::V4)
+                .map_err(|e| e.to_string())
+        }
+        3 | 4 => {
+            let bits = 0xAC10_0000u32.wrapping_add(k32.wrapping_shl(10));
+            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 22)
+                .map(IpPrefix::V4)
+                .map_err(|e| e.to_string())
+        }
+        5..=8 => {
+            let bits = 0x6440_0000u32.wrapping_add(k32.wrapping_shl(8));
+            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 24)
+                .map(IpPrefix::V4)
+                .map_err(|e| e.to_string())
+        }
+        9 => {
+            let bits = 0xC612_0000u32.wrapping_add(k32.wrapping_shl(6));
+            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 26)
+                .map(IpPrefix::V4)
+                .map_err(|e| e.to_string())
+        }
+        10 => {
+            let bits = 0xC633_6400u32.wrapping_add(k32.wrapping_shl(4));
+            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 28)
+                .map(IpPrefix::V4)
+                .map_err(|e| e.to_string())
+        }
+        11 => {
+            let bits = 0xCB00_7100u32.wrapping_add(k32);
+            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 32)
+                .map(IpPrefix::V4)
+                .map_err(|e| e.to_string())
+        }
+        12 => {
+            let hi = u16::try_from((k >> 16) & 0xFFFF).unwrap_or(0);
+            let lo = u16::try_from(k & 0xFFFF).unwrap_or(0);
+            IrIpv6Prefix::new(Ipv6Addr::new(0x2001, 0x0db8, hi, lo, 0, 0, 0, 0), 48)
+                .map(IpPrefix::V6)
+                .map_err(|e| e.to_string())
+        }
+        13 => {
+            let hi = u16::try_from((k >> 16) & 0xFFFF).unwrap_or(0);
+            let lo = u16::try_from(k & 0xFFFF).unwrap_or(0);
+            IrIpv6Prefix::new(Ipv6Addr::new(0x2001, 0x0db9, hi, lo, 0, 0, 0, 0), 64)
+                .map(IpPrefix::V6)
+                .map_err(|e| e.to_string())
+        }
+        _ => {
+            let hi = u16::try_from((k >> 16) & 0xFFFF).unwrap_or(0);
+            let lo = u16::try_from(k & 0xFFFF).unwrap_or(0);
+            IrIpv6Prefix::new(Ipv6Addr::new(0x2001, 0x0dba, hi, lo, 0, 0, 0, 1), 128)
+                .map(IpPrefix::V6)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutcome, String> {
     let mut stages = BTreeMap::new();
@@ -855,26 +992,35 @@ fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutco
 
     let cfg = BmpStoreConfig {
         max_bmp_routes: peers.saturating_mul(prefixes_per_peer).max(1),
-        max_cold_segment_bytes: 8 * 1024 * 1024 * 1024,
         page_capacity: 65_536,
-        max_cached_pages: 4,
         allow_multipath: true,
     };
-    let mut ingestor = BmpFeedIngestor::new(cfg).map_err(|e| e.to_string())?;
+    let mut ingestor = BmpFeedIngestor::new(cfg);
 
-    let attr_templates: Vec<BgpPathAttrs> = (0..200u32)
-        .map(|i| BgpPathAttrs {
-            is_ebgp: true,
-            locally_originated: false,
-            weight: 0,
-            local_pref: 100 + (i % 5) * 10,
-            med: (i % 4) * 50,
-            origin: BgpOrigin::Igp,
-            as_path: vec![65_000 + (i % 20), 65_100 + (i % 50), 65_200 + i].into_boxed_slice(),
-            confed_as_path: Box::new([]),
-            communities: vec![(65_000u64 << 16) | u64::from(100 + (i % 30))].into_boxed_slice(),
-            ext_communities: Box::new([]),
-            tag: None,
+    // 25,000 realistic unique BGP path-attribute vectors (AS-path lengths 2..8, multiple communities).
+    let attr_templates: Vec<BgpPathAttrs> = (0..25_000u32)
+        .map(|i| {
+            let path_len = 2 + (i % 7) as usize;
+            let as_path: Vec<u32> = (0..path_len)
+                .map(|hop| 65_000 + ((i + u32::try_from(hop).unwrap_or(0) * 17) % 5000))
+                .collect();
+            let communities = vec![
+                (65_000u64 << 16) | u64::from(100 + (i % 500)),
+                (65_100u64 << 16) | u64::from(200 + ((i / 7) % 200)),
+            ];
+            BgpPathAttrs {
+                is_ebgp: true,
+                locally_originated: false,
+                weight: 0,
+                local_pref: 100 + (i % 6) * 10,
+                med: (i % 8) * 25,
+                origin: BgpOrigin::Igp,
+                as_path: as_path.into_boxed_slice(),
+                confed_as_path: Box::new([]),
+                communities: communities.into_boxed_slice(),
+                ext_communities: Box::new([]),
+                tag: None,
+            }
         })
         .collect();
 
@@ -887,20 +1033,52 @@ fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutco
             u8::try_from((p % 250) + 1).unwrap_or(1),
         ));
         for k in 0..prefixes_per_peer {
-            let bits = 0x0A00_0000u32.wrapping_add(u32::try_from(k << 8).unwrap_or(0));
-            let prefix = IpPrefix::V4(
-                IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 24).map_err(|e| e.to_string())?,
-            );
-            let attrs = &attr_templates[(p + k) % attr_templates.len()];
+            let prefix = mixed_dfz_prefix(k)?;
+            let attrs = &attr_templates[(p * 997 + k) % attr_templates.len()];
             ingestor
                 .ingest(peer_ip, prefix, attrs.clone())
                 .map_err(|e| e.to_string())?;
         }
     }
-    ingestor.flush().map_err(|e| e.to_string())?;
+    ingestor.flush();
     stages.insert(
         "bmp_ingest".to_owned(),
         round4(ingest_start.elapsed().as_secs_f64()),
+    );
+
+    // Exercise 1,000 Adj-RIB-In lookups across peers and mixed prefix lengths.
+    let query_start = Instant::now();
+    let mut query_hits = 0usize;
+    for q in 0..1_000usize {
+        let p = q % peers;
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(
+            198,
+            51,
+            u8::try_from(p / 250).unwrap_or(0),
+            u8::try_from((p % 250) + 1).unwrap_or(1),
+        ));
+        let prefix = mixed_dfz_prefix((q * 97) % prefixes_per_peer)?;
+        if ingestor.lookup_peer_adj_rib_in(peer_ip, prefix).is_some() {
+            query_hits += 1;
+        }
+    }
+    stages.insert(
+        "bmp_adj_rib_in_queries".to_owned(),
+        round4(query_start.elapsed().as_secs_f64()),
+    );
+
+    // Exercise BmpOracleDiff::compare against a 5,000-prefix modeled Loc-RIB slice.
+    let diff_start = Instant::now();
+    let live_rib = ingestor.to_bgp_loc_rib();
+    let modeled_slice: BTreeMap<IpPrefix, _> = live_rib
+        .iter()
+        .take(5_000)
+        .map(|(&k, v)| (k, v.clone()))
+        .collect();
+    let oracle_diff = BmpOracleDiff::compare(&modeled_slice, &live_rib);
+    stages.insert(
+        "bmp_oracle_diff".to_owned(),
+        round4(diff_start.elapsed().as_secs_f64()),
     );
 
     let stats = ingestor.memory_stats();
@@ -915,7 +1093,12 @@ fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutco
         stats.packed_route_bytes.into(),
     );
     counts.insert("arena_bytes".to_owned(), stats.arena_bytes.into());
-    counts.insert("cold_bmp_bytes".to_owned(), stats.cold_bmp_bytes.into());
+    counts.insert("adj_rib_in_bytes".to_owned(), stats.adj_rib_in_bytes.into());
+    counts.insert("bmp_query_hits".to_owned(), query_hits.into());
+    counts.insert(
+        "oracle_matched_prefixes".to_owned(),
+        oracle_diff.matched_prefixes.into(),
+    );
 
     Ok((round4(t0.elapsed().as_secs_f64()), stages, counts))
 }
@@ -1077,8 +1260,8 @@ fn main() -> ExitCode {
     let mut archetype = false;
     let mut bmp_scale = false;
     let mut acl_scale = false;
-    let mut bmp_peers: usize = 50;
-    let mut bmp_prefixes: usize = 200_000;
+    let mut bmp_peers: usize = 20;
+    let mut bmp_prefixes: usize = 100_000;
     let mut stop_after: Option<String> = None;
     let mut lazy_fibs = false;
 

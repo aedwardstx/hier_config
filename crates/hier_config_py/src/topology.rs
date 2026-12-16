@@ -2261,7 +2261,10 @@ impl PyNetworkSnapshot {
                 "unique_shared_fibs".to_owned(),
                 dp_stats.unique_shared_fibs as u64,
             );
-            map.insert("cold_bmp_bytes".to_owned(), dp_stats.cold_bmp_bytes);
+            map.insert(
+                "adj_rib_in_bytes".to_owned(),
+                dp_stats.adj_rib_in_bytes as u64,
+            );
             map.insert("unique_acls".to_owned(), acl_stats.unique_acls as u64);
             map.insert(
                 "total_acl_bindings".to_owned(),

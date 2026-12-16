@@ -1,24 +1,18 @@
-//! Streaming BMP `Adj-RIB-In` ingestion, safe segmented `SoA` cold storage,
+//! In-memory streaming BMP `Adj-RIB-In` ingestion, packed `SoA` segment pages,
 //! BMP-vs-modeled `Loc-RIB` oracle diffing, and [`DataplaneMemoryStats`].
 //!
-//! All cold segment I/O uses 100% safe Rust (`std::fs::File` + `BufReader`, zero `unsafe`,
-//! no `mmap`), checksummed Structure-of-Arrays (`SoA`) binary pages (`prefixes`, `attrs`,
-//! `peers`), and a `0700`-permissioned RAII temporary directory cleaned deterministically
-//! on [`Drop`].
+//! All storage is 100% pure in-memory safe Rust (zero filesystem writes, zero `unsafe`).
+//! Optional cold on-disk `Adj-RIB-In` segment spilling is tracked as a future roadmap item
+//! in `docs/roadmap/million-device-scale.md`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hier_config_ir::{BgpOrigin, IpPrefix};
-use hier_config_simd::soa::{filter_eq_u32_indices_simd, hash_u32_slice_simd};
+use hier_config_simd::soa::filter_eq_u32_indices_simd;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -26,79 +20,35 @@ use crate::control_plane::BgpRoute;
 use crate::rib::canonical_prefix;
 use crate::route_arena::{BgpPathAttrs, PackedBgpEntry, PathAttrId, PrefixId, RouteArena};
 
-const SEGMENT_MAGIC: [u8; 8] = *b"HCBMP001";
-const SEGMENT_HEADER_BYTES: u64 = 20;
-static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Error returned by [`BmpFeedIngestor`] operations.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BmpStoreError {
-    /// Underlying filesystem or I/O error.
-    Io(io::Error),
     /// Configured `max_bmp_routes` budget exceeded.
     RouteBudgetExceeded {
         /// Configured limit.
         limit: usize,
     },
-    /// Configured `max_cold_segment_bytes` budget exceeded.
-    ColdStorageBudgetExceeded {
-        /// Configured byte limit.
-        limit: u64,
-    },
-    /// Caller-supplied base directory failed confinement validation (`..` or symlink).
-    InvalidBaseDirectory(String),
-    /// Cold segment file header or checksum failed verification.
-    CorruptSegment(String),
 }
 
 impl fmt::Display for BmpStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(err) => write!(f, "BMP cold store I/O error: {err}"),
             Self::RouteBudgetExceeded { limit } => {
                 write!(f, "BMP route ingestion budget exceeded (limit: {limit})")
             }
-            Self::ColdStorageBudgetExceeded { limit } => {
-                write!(
-                    f,
-                    "BMP cold segment storage budget exceeded (limit: {limit} bytes)"
-                )
-            }
-            Self::InvalidBaseDirectory(msg) => write!(f, "invalid BMP base directory: {msg}"),
-            Self::CorruptSegment(msg) => write!(f, "corrupt BMP cold segment: {msg}"),
         }
     }
 }
 
-impl std::error::Error for BmpStoreError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(err) => Some(err),
-            Self::RouteBudgetExceeded { .. }
-            | Self::ColdStorageBudgetExceeded { .. }
-            | Self::InvalidBaseDirectory(_)
-            | Self::CorruptSegment(_) => None,
-        }
-    }
-}
-
-impl From<io::Error> for BmpStoreError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
+impl std::error::Error for BmpStoreError {}
 
 /// Configuration knobs and resource budgets for [`BmpFeedIngestor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BmpStoreConfig {
     /// Maximum total BMP routes accepted before returning [`BmpStoreError::RouteBudgetExceeded`].
     pub max_bmp_routes: usize,
-    /// Maximum total bytes written to cold segment files.
-    pub max_cold_segment_bytes: u64,
-    /// Number of `SoA` records buffered before flushing a cold segment file.
+    /// Number of `SoA` records buffered before sealing an in-memory sorted segment page.
     pub page_capacity: usize,
-    /// Maximum number of decoded cold pages retained in the bounded read cache.
-    pub max_cached_pages: usize,
     /// When `true`, equal-cost best paths across peers are retained in the hot `Loc-RIB`.
     pub allow_multipath: bool,
 }
@@ -106,74 +56,14 @@ pub struct BmpStoreConfig {
 impl Default for BmpStoreConfig {
     fn default() -> Self {
         Self {
-            max_bmp_routes: 100_000_000,
-            max_cold_segment_bytes: 4 * 1024 * 1024 * 1024,
+            max_bmp_routes: 10_000_000,
             page_capacity: 65_536,
-            max_cached_pages: 8,
             allow_multipath: true,
         }
     }
 }
 
-/// RAII `0700` private temporary directory for cold BMP segments, removed on [`Drop`].
-#[derive(Debug)]
-struct ColdSegmentDir {
-    path: PathBuf,
-}
-
-impl ColdSegmentDir {
-    fn create_in_system_temp() -> Result<Self, BmpStoreError> {
-        let base = std::env::temp_dir();
-        Self::create_under(&base)
-    }
-
-    fn create_in_confined_dir(base: &Path) -> Result<Self, BmpStoreError> {
-        for component in base.components() {
-            if matches!(component, Component::ParentDir) {
-                return Err(BmpStoreError::InvalidBaseDirectory(
-                    "parent directory traversal ('..') is forbidden".to_string(),
-                ));
-            }
-        }
-        if let Ok(meta) = fs::symlink_metadata(base)
-            && meta.file_type().is_symlink()
-        {
-            return Err(BmpStoreError::InvalidBaseDirectory(
-                "symlink base directories are forbidden".to_string(),
-            ));
-        }
-        Self::create_under(base)
-    }
-
-    fn create_under(base: &Path) -> Result<Self, BmpStoreError> {
-        let pid = std::process::id();
-        let seq = TEMP_DIR_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0u128, |d| d.as_nanos());
-        let dir_name = format!("hier_config_bmp_{pid}_{seq}_{nanos}");
-        let path = base.join(dir_name);
-        fs::create_dir_all(&path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ColdSegmentDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-/// Structure-of-Arrays (`SoA`) cold page storing raw per-peer `Adj-RIB-In` records.
+/// Structure-of-Arrays (`SoA`) page of raw BMP `Adj-RIB-In` records (`12 B/record` in RAM).
 #[derive(Debug, Clone, Default)]
 struct SoaPage {
     prefixes: Vec<u32>,
@@ -209,94 +99,17 @@ impl SoaPage {
         self.attrs.clear();
         self.peers.clear();
     }
+
+    const fn byte_len(&self) -> usize {
+        self.prefixes.len() * 12
+    }
 }
 
-#[derive(Debug)]
-struct SegmentMeta {
-    path: PathBuf,
-    byte_len: u64,
+#[derive(Debug, Clone)]
+struct InMemorySegment {
+    page: SoaPage,
+    /// Per-peer contiguous `[start, end)` range sorted by `PrefixId` inside `page`.
     peer_ranges: FxHashMap<u32, (usize, usize)>,
-}
-
-fn compute_page_checksum(page: &SoaPage) -> u64 {
-    let h_prefixes = hash_u32_slice_simd(&page.prefixes);
-    let h_attrs = hash_u32_slice_simd(&page.attrs);
-    let h_peers = hash_u32_slice_simd(&page.peers);
-    let mut h = h_prefixes ^ h_attrs.rotate_left(21) ^ h_peers.rotate_left(42);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
-}
-
-fn write_soa_segment(path: &Path, page: &SoaPage) -> Result<u64, BmpStoreError> {
-    let count = u32::try_from(page.len()).unwrap_or_else(|_| unreachable!());
-    let checksum = compute_page_checksum(page);
-    let file = File::create(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    let mut writer = BufWriter::new(file);
-    writer.write_all(&SEGMENT_MAGIC)?;
-    writer.write_all(&count.to_le_bytes())?;
-    writer.write_all(&checksum.to_le_bytes())?;
-    for &v in &page.prefixes {
-        writer.write_all(&v.to_le_bytes())?;
-    }
-    for &v in &page.attrs {
-        writer.write_all(&v.to_le_bytes())?;
-    }
-    for &v in &page.peers {
-        writer.write_all(&v.to_le_bytes())?;
-    }
-    writer.flush()?;
-    Ok(SEGMENT_HEADER_BYTES + u64::from(count) * 12)
-}
-
-fn read_u32_vec<R: Read>(reader: &mut R, count: usize) -> Result<Vec<u32>, BmpStoreError> {
-    let mut raw = vec![0u8; count * 4];
-    reader.read_exact(&mut raw)?;
-    let (chunks, _) = raw.as_chunks::<4>();
-    let mut out = Vec::with_capacity(count);
-    for &chunk in chunks {
-        out.push(u32::from_le_bytes(chunk));
-    }
-    Ok(out)
-}
-
-fn read_soa_segment(path: &Path) -> Result<SoaPage, BmpStoreError> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut header = [0u8; 20];
-    reader.read_exact(&mut header)?;
-    if header[0..8] != SEGMENT_MAGIC {
-        return Err(BmpStoreError::CorruptSegment(
-            "invalid segment magic header".to_string(),
-        ));
-    }
-    let count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-    let expected_checksum = u64::from_le_bytes([
-        header[12], header[13], header[14], header[15], header[16], header[17], header[18],
-        header[19],
-    ]);
-    let prefixes = read_u32_vec(&mut reader, count)?;
-    let attrs = read_u32_vec(&mut reader, count)?;
-    let peers = read_u32_vec(&mut reader, count)?;
-    let page = SoaPage {
-        prefixes,
-        attrs,
-        peers,
-    };
-    let actual_checksum = compute_page_checksum(&page);
-    if actual_checksum != expected_checksum {
-        return Err(BmpStoreError::CorruptSegment(format!(
-            "checksum mismatch: expected {expected_checksum:#x}, got {actual_checksum:#x}"
-        )));
-    }
-    Ok(page)
 }
 
 const fn origin_rank(origin: BgpOrigin) -> u8 {
@@ -307,8 +120,9 @@ const fn origin_rank(origin: BgpOrigin) -> u8 {
     }
 }
 
-/// Compares two [`BgpPathAttrs`] according to BGP best-path preference.
-/// Returns `Ordering::Greater` when `candidate` is strictly better than `incumbent`.
+/// Returns `Ordering::Greater` if `candidate` is strictly preferred over `incumbent`
+/// according to standard BGP best-path selection (weight, local-pref, AS-path length,
+/// origin, MED, eBGP > iBGP).
 fn compare_bgp_preference(candidate: &BgpPathAttrs, incumbent: &BgpPathAttrs) -> Ordering {
     candidate
         .weight
@@ -320,24 +134,19 @@ fn compare_bgp_preference(candidate: &BgpPathAttrs, incumbent: &BgpPathAttrs) ->
         .then_with(|| candidate.is_ebgp.cmp(&incumbent.is_ebgp))
 }
 
-/// Streaming BGP Monitoring Protocol (BMP) feed ingestor.
+/// In-memory streaming BGP Monitoring Protocol (BMP) feed ingestor.
 ///
 /// Interns prefixes and path attributes into [`RouteArena`], maintains a compact hot
-/// winning/multipath `Loc-RIB` in `12 B` [`PackedBgpEntry`] slices, and streams raw
-/// per-peer `Adj-RIB-In` pages into checksummed `SoA` cold segment files inside a `0700`
-/// RAII temporary directory.
+/// winning/multipath `Loc-RIB` in `12 B` [`PackedBgpEntry`] slices, and keeps per-peer
+/// `Adj-RIB-In` records in sorted in-memory `SoA` segment pages (`12 B/record`, zero disk I/O).
 #[derive(Debug)]
 pub struct BmpFeedIngestor {
     arena: RouteArena,
     config: BmpStoreConfig,
-    temp_dir: ColdSegmentDir,
     peers: Vec<IpAddr>,
     peer_map: FxHashMap<IpAddr, u32>,
     buffer: SoaPage,
-    segments: Vec<SegmentMeta>,
-    page_cache: FxHashMap<usize, SoaPage>,
-    page_cache_order: VecDeque<usize>,
-    cold_bytes: u64,
+    segments: Vec<InMemorySegment>,
     total_ingested: usize,
     /// Hot winning/multipath Loc-RIB keyed by `PrefixId`.
     hot_winners: FxHashMap<PrefixId, Vec<PackedBgpEntry>>,
@@ -345,39 +154,15 @@ pub struct BmpFeedIngestor {
 }
 
 impl BmpFeedIngestor {
-    /// Creates a new [`BmpFeedIngestor`] with an empty [`RouteArena`] and a private `0700`
-    /// RAII temp directory.
-    ///
-    /// # Errors
-    /// Returns [`BmpStoreError`] if the private temporary directory cannot be created.
-    pub fn new(config: BmpStoreConfig) -> Result<Self, BmpStoreError> {
+    /// Creates a new in-memory [`BmpFeedIngestor`] with an empty [`RouteArena`].
+    #[must_use]
+    pub fn new(config: BmpStoreConfig) -> Self {
         Self::with_arena(RouteArena::new(), config)
     }
 
-    /// Creates a new [`BmpFeedIngestor`] backed by an existing [`RouteArena`].
-    ///
-    /// # Errors
-    /// Returns [`BmpStoreError`] if the private temporary directory cannot be created.
-    pub fn with_arena(arena: RouteArena, config: BmpStoreConfig) -> Result<Self, BmpStoreError> {
-        let temp_dir = ColdSegmentDir::create_in_system_temp()?;
-        Ok(Self::from_parts(arena, config, temp_dir))
-    }
-
-    /// Creates a new [`BmpFeedIngestor`] storing cold segments inside a caller-supplied
-    /// confined directory (rejecting `..` and symlinks).
-    ///
-    /// # Errors
-    /// Returns [`BmpStoreError`] if `base_dir` fails confinement checks or creation fails.
-    pub fn with_confined_dir(
-        arena: RouteArena,
-        config: BmpStoreConfig,
-        base_dir: &Path,
-    ) -> Result<Self, BmpStoreError> {
-        let temp_dir = ColdSegmentDir::create_in_confined_dir(base_dir)?;
-        Ok(Self::from_parts(arena, config, temp_dir))
-    }
-
-    fn from_parts(arena: RouteArena, config: BmpStoreConfig, temp_dir: ColdSegmentDir) -> Self {
+    /// Creates a new in-memory [`BmpFeedIngestor`] backed by an existing [`RouteArena`].
+    #[must_use]
+    pub fn with_arena(arena: RouteArena, config: BmpStoreConfig) -> Self {
         let page_cap = config.page_capacity.max(1);
         Self {
             arena,
@@ -385,14 +170,10 @@ impl BmpFeedIngestor {
                 page_capacity: page_cap,
                 ..config
             },
-            temp_dir,
             peers: Vec::new(),
             peer_map: FxHashMap::default(),
             buffer: SoaPage::with_capacity(page_cap.min(65_536)),
             segments: Vec::new(),
-            page_cache: FxHashMap::default(),
-            page_cache_order: VecDeque::new(),
-            cold_bytes: 0,
             total_ingested: 0,
             hot_winners: FxHashMap::default(),
             cached_loc_rib: None,
@@ -402,11 +183,11 @@ impl BmpFeedIngestor {
     /// Ingests a single BMP `Adj-RIB-In` route update `(peer_ip, prefix, attrs)`.
     ///
     /// Interns `prefix` and `attrs` into [`RouteArena`], updates the hot winning/multipath
-    /// `Loc-RIB`, and appends the raw record to the active `SoA` cold page (flushing to disk
-    /// when `page_capacity` is reached).
+    /// `Loc-RIB`, and appends the raw record to the active in-memory `SoA` page (sealing a
+    /// sorted segment page when `page_capacity` is reached).
     ///
     /// # Errors
-    /// Returns [`BmpStoreError`] if route/storage budgets are exceeded or disk flush fails.
+    /// Returns [`BmpStoreError::RouteBudgetExceeded`] if `max_bmp_routes` is exceeded.
     pub fn ingest(
         &mut self,
         peer_ip: IpAddr,
@@ -428,7 +209,7 @@ impl BmpFeedIngestor {
         self.cached_loc_rib = None;
 
         if self.buffer.len() >= self.config.page_capacity {
-            self.flush_buffer()?;
+            self.seal_buffer();
         }
         Ok(())
     }
@@ -484,27 +265,17 @@ impl BmpFeedIngestor {
         }
     }
 
-    /// Flushes any buffered `Adj-RIB-In` records to a checksummed `SoA` cold segment file.
-    ///
-    /// # Errors
-    /// Returns [`BmpStoreError`] if writing the segment fails or exceeds the byte budget.
-    pub fn flush(&mut self) -> Result<(), BmpStoreError> {
+    /// Seals any buffered `Adj-RIB-In` records into a sorted in-memory `SoA` segment page.
+    pub fn flush(&mut self) {
         if !self.buffer.is_empty() {
-            self.flush_buffer()?;
+            self.seal_buffer();
         }
-        Ok(())
     }
 
-    fn flush_buffer(&mut self) -> Result<(), BmpStoreError> {
+    fn seal_buffer(&mut self) {
         let count = self.buffer.len();
         if count == 0 {
-            return Ok(());
-        }
-        let projected_bytes = SEGMENT_HEADER_BYTES + (count as u64) * 12;
-        if self.cold_bytes.saturating_add(projected_bytes) > self.config.max_cold_segment_bytes {
-            return Err(BmpStoreError::ColdStorageBudgetExceeded {
-                limit: self.config.max_cold_segment_bytes,
-            });
+            return;
         }
 
         // Sort indices by (peer, prefix, original_order) so each peer's records are contiguous
@@ -538,109 +309,59 @@ impl BmpFeedIngestor {
             start = end;
         }
 
-        let seg_idx = self.segments.len();
-        let seg_path = self.temp_dir.path().join(format!("seg_{seg_idx:06}.hcbmp"));
-        let written = write_soa_segment(&seg_path, &sorted)?;
-        self.cold_bytes = self.cold_bytes.saturating_add(written);
-        self.segments.push(SegmentMeta {
-            path: seg_path,
-            byte_len: written,
+        self.segments.push(InMemorySegment {
+            page: sorted,
             peer_ranges,
         });
         self.buffer.clear();
-        Ok(())
     }
 
-    fn load_segment(&mut self, seg_idx: usize) -> Result<&SoaPage, BmpStoreError> {
-        if !self.page_cache.contains_key(&seg_idx) {
-            let page = read_soa_segment(&self.segments[seg_idx].path)?;
-            if self.config.max_cached_pages > 0 {
-                while self.page_cache.len() >= self.config.max_cached_pages {
-                    if let Some(evicted) = self.page_cache_order.pop_front() {
-                        self.page_cache.remove(&evicted);
-                    } else {
-                        break;
-                    }
-                }
-                self.page_cache.insert(seg_idx, page);
-                self.page_cache_order.push_back(seg_idx);
-            } else {
-                // Keep a single transient entry when cache size is configured to 0.
-                self.page_cache.clear();
-                self.page_cache.insert(seg_idx, page);
-            }
-        }
-        Ok(&self.page_cache[&seg_idx])
-    }
+    /// Looks up the exact `Adj-RIB-In` [`PathAttrId`] advertised by `peer_ip` for `prefix`.
+    #[must_use]
+    pub fn lookup_peer_adj_rib_in(&self, peer_ip: IpAddr, prefix: IpPrefix) -> Option<PathAttrId> {
+        let &peer_idx = self.peer_map.get(&peer_ip)?;
+        let prefix_id = self.arena.prefixes.lookup(prefix)?;
 
-    /// Looks up the exact `Adj-RIB-In` [`PathAttrId`] advertised by `peer_ip` for `prefix`,
-    /// reading from buffered entries or cold `SoA` segments on demand.
-    ///
-    /// # Errors
-    /// Returns [`BmpStoreError`] if a cold segment fails I/O or checksum validation.
-    pub fn lookup_peer_adj_rib_in(
-        &mut self,
-        peer_ip: IpAddr,
-        prefix: IpPrefix,
-    ) -> Result<Option<PathAttrId>, BmpStoreError> {
-        let Some(&peer_idx) = self.peer_map.get(&peer_ip) else {
-            return Ok(None);
-        };
-        let Some(prefix_id) = self.arena.prefixes.lookup(prefix) else {
-            return Ok(None);
-        };
-
-        // Check unflushed buffer first (reverse scan over SIMD-matched prefix indices
+        // Check unsealed buffer first (reverse scan over SIMD-matched prefix indices
         // so the latest update wins).
         let mut matched_indices = Vec::new();
         filter_eq_u32_indices_simd(&self.buffer.prefixes, prefix_id.0, &mut matched_indices);
         for i in matched_indices.into_iter().rev() {
             if self.buffer.peers[i] == peer_idx {
-                return Ok(Some(PathAttrId(self.buffer.attrs[i])));
+                return Some(PathAttrId(self.buffer.attrs[i]));
             }
         }
 
-        // Scan cold segments in reverse chronological order so the newest update wins.
-        for seg_idx in (0..self.segments.len()).rev() {
-            let Some(&(start, end)) = self.segments[seg_idx].peer_ranges.get(&peer_idx) else {
+        // Scan sealed segments in reverse chronological order so the newest update wins.
+        for seg in self.segments.iter().rev() {
+            let Some(&(start, end)) = seg.peer_ranges.get(&peer_idx) else {
                 continue;
             };
-            let page = self.load_segment(seg_idx)?;
-            let slice = &page.prefixes[start..end];
+            let slice = &seg.page.prefixes[start..end];
             if let Ok(mut pos) = slice.binary_search(&prefix_id.0) {
-                // Advance to the last duplicate in case the same prefix was updated twice in one page.
                 while pos + 1 < slice.len() && slice[pos + 1] == prefix_id.0 {
                     pos += 1;
                 }
-                return Ok(Some(PathAttrId(page.attrs[start + pos])));
+                return Some(PathAttrId(seg.page.attrs[start + pos]));
             }
         }
-        Ok(None)
+        None
     }
 
-    /// Reconstructs the complete `Adj-RIB-In` for `peer_ip` across all cold segments and buffer.
-    ///
-    /// # Errors
-    /// Returns [`BmpStoreError`] if a cold segment fails I/O or checksum validation.
-    pub fn peer_adj_rib_in(
-        &mut self,
-        peer_ip: IpAddr,
-    ) -> Result<BTreeMap<IpPrefix, PathAttrId>, BmpStoreError> {
+    /// Reconstructs the complete `Adj-RIB-In` for `peer_ip` across all in-memory segments and buffer.
+    #[must_use]
+    pub fn peer_adj_rib_in(&self, peer_ip: IpAddr) -> BTreeMap<IpPrefix, PathAttrId> {
         let mut out = BTreeMap::new();
         let Some(&peer_idx) = self.peer_map.get(&peer_ip) else {
-            return Ok(out);
+            return out;
         };
-        for seg_idx in 0..self.segments.len() {
-            let Some(&(start, end)) = self.segments[seg_idx].peer_ranges.get(&peer_idx) else {
+        for seg in &self.segments {
+            let Some(&(start, end)) = seg.peer_ranges.get(&peer_idx) else {
                 continue;
             };
-            let page = self.load_segment(seg_idx)?;
-            let prefixes_slice: Vec<(u32, u32)> = (start..end)
-                .map(|i| (page.prefixes[i], page.attrs[i]))
-                .collect();
-            for (p_raw, a_raw) in prefixes_slice {
-                if let Some(prefix) = self.arena.prefixes.get(PrefixId(p_raw)) {
-                    out.insert(prefix, PathAttrId(a_raw));
+            for i in start..end {
+                if let Some(prefix) = self.arena.prefixes.get(PrefixId(seg.page.prefixes[i])) {
+                    out.insert(prefix, PathAttrId(seg.page.attrs[i]));
                 }
             }
         }
@@ -651,7 +372,7 @@ impl BmpFeedIngestor {
                 out.insert(prefix, PathAttrId(self.buffer.attrs[i]));
             }
         }
-        Ok(out)
+        out
     }
 
     /// Returns the sorted hot winning/multipath `Loc-RIB` as an `Arc<[PackedBgpEntry]>`.
@@ -672,6 +393,7 @@ impl BmpFeedIngestor {
 
     /// Materializes the best winning hot `Loc-RIB` route per prefix into a
     /// `BTreeMap<IpPrefix, BgpRoute>` suitable for [`BmpOracleDiff::compare`].
+    #[must_use]
     pub fn to_bgp_loc_rib(&self) -> BTreeMap<IpPrefix, BgpRoute> {
         let mut out = BTreeMap::new();
         for (&prefix_id, winners) in &self.hot_winners {
@@ -720,16 +442,15 @@ impl BmpFeedIngestor {
         &self.arena
     }
 
-    /// Returns the path of the `0700` RAII temporary directory holding cold segments.
+    /// Returns the total bytes occupied by in-memory `Adj-RIB-In` `SoA` segment pages.
     #[must_use]
-    pub fn temp_dir_path(&self) -> &Path {
-        self.temp_dir.path()
-    }
-
-    /// Returns the total bytes written to cold segment files on disk.
-    #[must_use]
-    pub const fn cold_bytes(&self) -> u64 {
-        self.cold_bytes
+    pub fn adj_rib_in_bytes(&self) -> usize {
+        self.buffer.byte_len()
+            + self
+                .segments
+                .iter()
+                .map(|s| s.page.byte_len())
+                .sum::<usize>()
     }
 
     /// Returns the total number of BMP `Adj-RIB-In` route updates ingested.
@@ -738,7 +459,7 @@ impl BmpFeedIngestor {
         self.total_ingested
     }
 
-    /// Returns the number of flushed cold `SoA` segment files.
+    /// Returns the number of sealed in-memory `SoA` segment pages.
     #[must_use]
     pub const fn segment_count(&self) -> usize {
         self.segments.len()
@@ -760,7 +481,6 @@ impl BmpFeedIngestor {
     #[must_use]
     pub fn memory_stats(&self) -> DataplaneMemoryStats {
         let hot_entries = self.hot_loc_rib_len();
-        let disk_sum: u64 = self.segments.iter().map(|s| s.byte_len).sum();
         DataplaneMemoryStats {
             unique_prefixes: self.arena.prefixes.len(),
             unique_path_attrs: self.arena.path_attrs.len(),
@@ -771,7 +491,7 @@ impl BmpFeedIngestor {
             arena_bytes: self.arena.arena_bytes(),
             compiled_vrf_fibs: 0,
             unique_shared_fibs: 0,
-            cold_bmp_bytes: disk_sum,
+            adj_rib_in_bytes: self.adj_rib_in_bytes(),
         }
     }
 }
@@ -949,6 +669,6 @@ pub struct DataplaneMemoryStats {
     pub compiled_vrf_fibs: usize,
     /// Number of distinct [`crate::RelativeVrfFib`] tries shared across compiled FIBs.
     pub unique_shared_fibs: usize,
-    /// Total bytes stored in cold BMP `SoA` segment files on disk.
-    pub cold_bmp_bytes: u64,
+    /// Total bytes occupied by in-memory BMP `Adj-RIB-In` `SoA` segment pages.
+    pub adj_rib_in_bytes: usize,
 }

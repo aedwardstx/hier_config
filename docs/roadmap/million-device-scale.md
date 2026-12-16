@@ -179,6 +179,16 @@ We apply the **Atomic Predicates (Yang & Lam)** reduction layered directly over 
 
 ---
 
+## 5. Opt-In Cold On-Disk BMP `Adj-RIB-In` Spilling (Future Roadmap)
+
+`BmpFeedIngestor` currently operates **100% in memory** (interning unique prefixes and `BgpPathAttrs` in `RouteArena` and retaining sorted `12 B/route` `SoA` `Adj-RIB-In` segment pages in RAM with zero filesystem side effects). When live BMP ingestion scales beyond host RAM (e.g., 100M+ raw multi-peer DFZ `Adj-RIB-In` updates via a future BMP collector API), we plan to re-introduce **explicitly opt-in** cold on-disk segment spilling:
+
+- **Opt-In Configuration Only:** Callers must explicitly enable disk spilling (e.g., `ColdSpillConfig::new(dir, max_bytes)`); default library usage remains strictly in-memory with zero disk writes.
+- **Checksummed `SoA` Segment Files:** Flush `65,536`-record sorted `SoA` pages (`prefixes`, `attrs`, `peers` = `12 B/record`) with SIMD checksum verification and a bounded LRU page cache for on-demand `lookup_peer_adj_rib_in` and `peer_adj_rib_in` queries.
+- **Confined Storage & Lifecycle:** Enforce directory confinement (rejecting traversal/symlinks) and deterministic cleanup on drop or explicit compaction.
+
+---
+
 ## 5. Summary of Scale Targets
 
 | Metric | Naive Single-Process | Proposed Sharded + CoI Architecture |

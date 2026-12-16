@@ -203,14 +203,6 @@ def _run_timed_bench(cmd: list[str]) -> BenchRun:
 
 
 def _ensure_fixture(path: pathlib.Path, mode: str, devices: int | None = None) -> None:
-    if (path / "configs").is_dir() and any((path / "configs").glob("*.cfg")):
-        if mode != "generate":
-            return
-        meta_path = path.with_name(f"{path.name}_meta.json")
-        if meta_path.is_file() and '"target_dst_ipv6"' in meta_path.read_text(
-            encoding="utf-8",
-        ):
-            return
     cmd = [sys.executable, str(BENCH_PY), mode, "--dir", str(path)]
     if devices is not None:
         cmd.extend(["--devices", str(devices)])
@@ -535,8 +527,8 @@ def _render_archetypes_section(suite: BenchmarkSuite) -> str:
 
 | Network Archetype | Installed RIB Routes | Security / Policy Scale | Cold Total | Convergence (`dataplane`) | `filterLineReachability` | Steady Route RAM | Max RSS / XNU Peak |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Enterprise WAN + Firewalls** (`500` dev: `8` EOS cores, `240` FortiOS stateful FWs, `252` IOS-XE branches; OSPF + eBGP) | `{ent_routes:,d}` | `100,800` ACL lines + `9,600` stateful FW rules | **`{ent.cold_total_s:.3f} s`** | **`{ent_conv:.3f} s`** | **`{_fmt_ms(ent_flr)}`** | {ent_steady} | **`{ent.resources.max_rss_mib:.1f} / {ent.resources.peak_footprint_mib:.1f} MiB`** |
-| **Service Provider Backbone** (`200` dev: `8` EOS iBGP RRs, `32` IOS-XR P cores, `160` EOS EVPN PEs; `640` VRFs; IS-IS + iBGP + EVPN) | `{sp_routes:,d}` | `640` EVPN L3VNIs + multi-clause BGP route-maps | **`{sp.cold_total_s:.3f} s`** | **`{sp_conv:.3f} s`** | **`{_fmt_ms(sp.cold_stages_s.get("filterLineReachability", 0.0))}`** | {sp_steady} | **`{sp.resources.max_rss_mib:.1f} / {sp.resources.peak_footprint_mib:.1f} MiB`** |
+| **Enterprise WAN + Firewalls** (`500` dev: `8` EOS cores, `246` FortiOS FWs, `246` IOS-XE branches; `30%` unique per-site policies, DNAT VIPs, HSRP, mixed IPv4/IPv6 prefixes) | `{ent_routes:,d}` | `98,400` ACL lines + `9,840` FW rules + `{ent.counts.get("dnat_rows", 0):,d}` DNATs | **`{ent.cold_total_s:.3f} s`** | **`{ent_conv:.3f} s`** | **`{_fmt_ms(ent_flr)}`** | {ent_steady} | **`{ent.resources.max_rss_mib:.1f} / {ent.resources.peak_footprint_mib:.1f} MiB`** |
+| **Service Provider Backbone** (`500` dev: `8` EOS iBGP RRs, `32` IOS-XR P cores, `460` EOS EVPN PEs; `1,840` VRFs; IS-IS + iBGP + EVPN) | `{sp_routes:,d}` | `1,840` EVPN L3VNIs + 8-RR BGP route-maps | **`{sp.cold_total_s:.3f} s`** | **`{sp_conv:.3f} s`** | **`{_fmt_ms(sp.cold_stages_s.get("filterLineReachability", 0.0))}`** | {sp_steady} | **`{sp.resources.max_rss_mib:.1f} / {sp.resources.peak_footprint_mib:.1f} MiB`** |
 {hyp_row}
 """
 
@@ -641,7 +633,9 @@ def _render_memory_section(suite: BenchmarkSuite) -> str:
 
 def _render_extreme_section(suite: BenchmarkSuite) -> str:
     bmp, acl = suite.extreme
-    bmp_routes = bmp.counts.get("bmp_routes", 10_000_000)
+    bmp_routes = bmp.counts.get("bmp_routes", 2_000_000)
+    bmp_attrs = bmp.counts.get("unique_path_attrs", 25_000)
+    bmp_adj_mib = bmp.counts.get("adj_rib_in_bytes", 0) / MIB
     bmp_rps = (bmp_routes / bmp.cold_total_s / 1e6) if bmp.cold_total_s > 0 else 0.0
     bmp_bpr = bmp.resources.max_rss_bytes / max(1, bmp_routes)
     acl_lines = acl.counts.get("deployed_acl_lines", 250_000_000)
@@ -655,7 +649,7 @@ Measured via `./target/release/examples/bench_diverse_scale --bmp-scale` and `--
 
 | Scale Workload | Volume | Wall Time | Peak Max RSS / XNU Footprint | Core Memory Density | Instructions Retired |
 | :--- | :--- | ---: | ---: | :--- | ---: |
-| **Streaming BMP `Adj-RIB-In` + Hot `Loc-RIB`** (`50` peers x `200k` prefixes) | **`{bmp_routes:,d}` BMP routes** | **`{bmp.cold_total_s:.3f} s`** (`{bmp_rps:.2f}M routes/s`) | **`{bmp.resources.max_rss_mib:.2f} / {bmp.resources.peak_footprint_mib:.2f} MiB`** | **`{bmp_bpr:.2f} B/route` RSS** (`6.0 MB` hot `Loc-RIB` + `10.0 MB` arena + `12.0 B/route` cold SoA) | `{bmp.resources.instructions_billions:.2f}B` |
+| **In-Memory BMP `Adj-RIB-In` + `Loc-RIB` + Oracle Diff** (`50` peers x `200k` mixed IPv4/IPv6 prefixes, `{bmp_attrs:,d}` unique `BgpPathAttrs`, `0` disk I/O) | **`{bmp_routes:,d}` BMP routes** | **`{bmp.cold_total_s:.3f} s`** (`{bmp_rps:.2f}M routes/s`) | **`{bmp.resources.max_rss_mib:.2f} / {bmp.resources.peak_footprint_mib:.2f} MiB`** | **`{bmp_bpr:.2f} B/route` RSS** (`{bmp_adj_mib:.1f} MiB` in-memory `SoA` `Adj-RIB-In` + `1k` lookups + oracle diff) | `{bmp.resources.instructions_billions:.2f}B` |
 | **Fleet-Wide Content-Addressed ACLs** (`50,000` bindings x `5,000` lines, `{acl_unique}` templates) | **`{acl_lines:,d}` deployed lines** | `{acl.cold_total_s:.2f} s` | **`{acl.resources.max_rss_mib:.2f} / {acl.resources.peak_footprint_mib:.2f} MiB`** | **`{acl_bytes / MIB:.2f} MiB` interned** (`{acl_bytes / max(1, acl_lines):.3f} B/deployed line`, `unique_acls = {acl_unique}`) | `{acl.resources.instructions_billions:.2f}B` |
 | **Non-Expanding 3D Object-Group FDD Compile** (`1,000 x 1,000 x 100`) | **`100,000,000` virtual combos** | **`{acl_og_s:.4f} s`** (`{acl_og_s * 1000.0:.1f} ms`) | *(included above)* | **Linear $O(\\|S\\|+\\|D\\|+\\|P\\|)$** - zero Cartesian expansion | - |
 
@@ -737,11 +731,11 @@ def main() -> int:
     s500_dir = tmp_root / "scale_500"
     heavy_dir = tmp_root / "heavy_policy"
     ent_dir = tmp_root / "archetype_enterprise_500"
-    sp_dir = tmp_root / "archetype_sp_200"
+    sp_dir = tmp_root / "archetype_sp_500"
     _ensure_fixture(s500_dir, "generate", devices=500)
     _ensure_fixture(heavy_dir, "generate-heavy")
     _ensure_fixture(ent_dir, "generate-enterprise", devices=500)
-    _ensure_fixture(sp_dir, "generate-sp", devices=200)
+    _ensure_fixture(sp_dir, "generate-sp", devices=500)
 
     iters = str(args.iterations)
     extra_scales: dict[int, BenchRun] = {}

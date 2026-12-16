@@ -792,12 +792,39 @@ fn build_dual_stack_clos_100_snapshot(configs_dir: &Path) {
         if leaf_idx == 1 {
             let _ = writeln!(cfg, "ipv6 route ::/0 2001:db8:{oct_b:x}:{oct_c:x}::1");
         }
-        for v6_i in 1..=4 {
-            let _ = writeln!(
-                cfg,
-                "ipv6 route 2001:db8:2{v6_i:02x}:{leaf_idx:x}::/64 2001:db8:b:{leaf_idx:x}::fe"
-            );
-        }
+        let _ = writeln!(
+            cfg,
+            "ip route 172.20.{leaf_idx}.0 255.255.255.0 172.16.{leaf_idx}.254"
+        );
+        let _ = writeln!(
+            cfg,
+            "ip route 172.20.{leaf_idx}.0 255.255.255.192 172.16.{leaf_idx}.254"
+        );
+        let _ = writeln!(
+            cfg,
+            "ip route 172.20.{leaf_idx}.128 255.255.255.240 172.16.{leaf_idx}.254"
+        );
+        let _ = writeln!(
+            cfg,
+            "ip route 172.20.{leaf_idx}.200 255.255.255.255 172.16.{leaf_idx}.254"
+        );
+        let _ = writeln!(
+            cfg,
+            "ipv6 route 2001:db8:{:x}::/48 2001:db8:b:{leaf_idx:x}::fe",
+            0x2100 + leaf_idx
+        );
+        let _ = writeln!(
+            cfg,
+            "ipv6 route 2001:db8:201:{leaf_idx:x}::/56 2001:db8:b:{leaf_idx:x}::fe"
+        );
+        let _ = writeln!(
+            cfg,
+            "ipv6 route 2001:db8:200:{leaf_idx:x}::/64 2001:db8:b:{leaf_idx:x}::fe"
+        );
+        let _ = writeln!(
+            cfg,
+            "ipv6 route 2001:db8:200:{leaf_idx:x}::100/128 2001:db8:b:{leaf_idx:x}::fe"
+        );
         if leaf_idx == n_leaves {
             let _ = writeln!(cfg, "ipv6 router ospf 1");
             let _ = writeln!(cfg, " router-id 10.254.0.{leaf_idx}");

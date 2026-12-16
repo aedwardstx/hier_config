@@ -144,6 +144,7 @@ def _write_ent_firewalls(
         lan_b = 16 + (fw_idx // 250)
         lan_c = (fw_idx % 250) + 1
         local_as = 65200 + (fw_idx % 300)
+        is_custom_site = (fw_idx % 10) < 3
         lines = [
             "#config-version=FGT60F-7.2.5",
             "config system global",
@@ -181,12 +182,29 @@ def _write_ent_firewalls(
             '        set member "NET_CORP" "NET_BRANCHES"',
             "    next",
             "end",
+            "config firewall vip",
+            f'    edit "VIP_APP_{fw_idx:03d}"',
+            f"        set extip 203.0.{113 + (fw_idx // 250)}.{lan_c}",
+            f'        set mappedip "172.{lan_b}.{lan_c}.10"',
+            '        set extintf "port1"',
+            "        set portforward enable",
+            "        set protocol tcp",
+            "        set extport 443",
+            f"        set mappedport {8443 + (fw_idx % 10) if is_custom_site else 8443}",
+            "    next",
+            "end",
             "config firewall policy",
         ]
         for r_idx in range(1, rules_per_fw + 1):
             src_addr = "GRP_TRUSTED" if r_idx % 2 == 0 else "NET_CORP"
             dst_addr = "NET_SITE_LAN" if r_idx == rules_per_fw else "NET_BRANCHES"
-            action = "accept" if r_idx % 5 != 0 else "deny"
+            # 30% of firewalls carry unique per-site action/service cadence (partial sharing).
+            if is_custom_site:
+                action = "accept" if (r_idx + fw_idx) % 4 != 0 else "deny"
+                svc = "HTTP" if (r_idx + fw_idx) % 3 == 0 else "HTTPS"
+            else:
+                action = "accept" if r_idx % 5 != 0 else "deny"
+                svc = "HTTPS"
             lines.extend(
                 [
                     f"    edit {r_idx}",
@@ -195,7 +213,7 @@ def _write_ent_firewalls(
                     f'        set srcaddr "{src_addr}"',
                     f'        set dstaddr "{dst_addr}"',
                     f"        set action {action}",
-                    '        set service "HTTPS"',
+                    f'        set service "{svc}"',
                     "    next",
                 ],
             )
@@ -242,13 +260,16 @@ def _write_ent_branches(
         lan_b = 24 + (br_idx // 250)
         lan_c = (br_idx % 250) + 1
         local_as = 65600 + (br_idx % 300)
-        tpl = br_idx % 8
+        # 30% of branches get unique per-site ACLs (partial-sharing stress tier); 70% share 8 templates.
+        is_custom_branch = (br_idx % 10) < 3
+        tpl = br_idx if is_custom_branch else (br_idx % 8)
         lines = [
             f"hostname ent-br-{br_idx:03d}",
+            "ipv6 unicast-routing",
             "ip access-list extended ACL_BRANCH_IN",
         ]
         for rule_i in range(acl_lines_per_branch - 4):
-            port = 1000 + (rule_i % 500)
+            port = 1000 + ((rule_i + (br_idx if is_custom_branch else 0)) % 500)
             src_oct = 1 + ((rule_i + tpl) % 200)
             action = "permit" if rule_i % 7 != 0 else "deny"
             lines.append(
@@ -267,13 +288,26 @@ def _write_ent_branches(
             [
                 "interface Loopback0",
                 f" ip address 10.253.{br_idx // 250}.{br_idx % 250 + 1} 255.255.255.255",
+                f" ipv6 address 2001:db8:ed:{br_idx:x}::1/128",
                 "interface GigabitEthernet0/0",
                 f" ip address 10.{oct_b}.{oct_c}.2 255.255.255.252",
                 " ip access-group ACL_BRANCH_IN in",
+                " ip nat outside",
                 " no shutdown",
                 "interface GigabitEthernet0/1",
                 f" ip address 172.{lan_b}.{lan_c}.1 255.255.255.0",
+                f" ipv6 address 2001:db8:ee:{br_idx:x}::1/64",
+                f" standby 1 ip 172.{lan_b}.{lan_c}.254",
+                " standby 1 priority 110",
+                " ip nat inside",
                 " no shutdown",
+                f"ip nat outside source static tcp 172.{lan_b}.{lan_c}.10 8080 198.51.{120 + (br_idx // 250)}.{lan_c} 80",
+                f"ip route 100.{90 + (br_idx // 250)}.{lan_c}.0 255.255.255.0 172.{lan_b}.{lan_c}.254",
+                f"ip route 100.{90 + (br_idx // 250)}.{lan_c}.0 255.255.255.192 172.{lan_b}.{lan_c}.254",
+                f"ip route 100.{90 + (br_idx // 250)}.{lan_c}.128 255.255.255.240 172.{lan_b}.{lan_c}.254",
+                f"ip route 100.{90 + (br_idx // 250)}.{lan_c}.200 255.255.255.255 172.{lan_b}.{lan_c}.254",
+                f"ipv6 route 2001:db8:{0x4000 + br_idx:x}::/48 2001:db8:ee:{br_idx:x}::fe",
+                f"ipv6 route 2001:db8:ef:{br_idx:x}::/64 2001:db8:ee:{br_idx:x}::fe",
                 "router ospf 1",
                 f" router-id 10.253.{br_idx // 250}.{br_idx % 250 + 1}",
                 f" network 10.{oct_b}.{oct_c}.0 0.0.0.3 area 0",
@@ -423,7 +457,7 @@ def _write_sp_rrs(
                     ],
                 )
         for pe_idx in range(rr_idx, n_pe + 1, n_rr):
-            pe_lo = f"10.255.2.{pe_idx}"
+            pe_lo = f"10.255.{4 + (pe_idx // 250)}.{pe_idx % 250 + 1}"
             lines.extend(
                 [
                     f"  neighbor {pe_lo} remote-as 65500",
@@ -457,10 +491,12 @@ def _write_sp_ps(configs_dir: pathlib.Path, n_p: int, n_pe: int) -> int:
         ]
         isis_ifaces = ["Loopback0", "GigabitEthernet0/0/0/0"]
         for port, pe_idx in enumerate(range(p_idx, n_pe + 1, n_p), start=1):
+            p2p_b = 210 + (pe_idx // 64)
+            p2p_c = (pe_idx % 64) * 4
             lines.extend(
                 [
                     f"interface GigabitEthernet0/0/0/{port}",
-                    f" ipv4 address 10.210.{pe_idx}.1 255.255.255.252",
+                    f" ipv4 address 10.{p2p_b}.{p2p_c}.1 255.255.255.252",
                     " no shutdown",
                     "!",
                 ],
@@ -495,6 +531,10 @@ def _write_sp_pes(
     total_lines = 0
     for pe_idx in range(1, n_pe + 1):
         rr_idx = ((pe_idx - 1) % n_rr) + 1
+        pe_lo_b = 4 + (pe_idx // 250)
+        pe_lo_c = pe_idx % 250 + 1
+        p2p_b = 210 + (pe_idx // 64)
+        p2p_c = (pe_idx % 64) * 4
         lines = [
             "!RANCID-CONTENT-TYPE: arista",
             f"hostname sp-pe-{pe_idx:03d}",
@@ -505,21 +545,22 @@ def _write_sp_pes(
         lines.extend(
             [
                 "interface Loopback0",
-                f"  ip address 10.255.2.{pe_idx}/32",
+                f"  ip address 10.255.{pe_lo_b}.{pe_lo_c}/32",
                 "  isis enable CORE",
                 "interface Ethernet1",
                 "  no switchport",
-                f"  ip address 10.210.{pe_idx}.2/30",
+                f"  ip address 10.{p2p_b}.{p2p_c}.2/30",
                 "  isis enable CORE",
                 "  no shutdown",
             ],
         )
         for v_i, vrf_name in enumerate(vrfs, start=1):
+            vrf_b = 64 + (v_i - 1) * 4 + (pe_idx // 250)
             lines.extend(
                 [
                     f"interface Vlan{100 * v_i}",
                     f"  vrf {vrf_name}",
-                    f"  ip address 100.{64 + v_i}.{pe_idx}.1/24",
+                    f"  ip address 100.{vrf_b}.{pe_lo_c}.1/24",
                     "  no shutdown",
                 ],
             )
@@ -534,8 +575,8 @@ def _write_sp_pes(
                 f"  net 49.0001.0000.0002.{pe_idx:04d}.00",
                 "  is-type level-2",
                 "router bgp 65500",
-                f"  router-id 10.255.2.{pe_idx}",
-                f"  network 10.255.2.{pe_idx}/32",
+                f"  router-id 10.255.{pe_lo_b}.{pe_lo_c}",
+                f"  network 10.255.{pe_lo_b}.{pe_lo_c}/32",
                 f"  neighbor 10.255.1.{rr_idx} remote-as 65500",
                 f"  neighbor 10.255.1.{rr_idx} update-source Loopback0",
                 f"  neighbor 10.255.1.{rr_idx} next-hop-self",
@@ -563,9 +604,9 @@ def _write_sp_pes(
 def generate_sp_snapshot(
     out_dir: pathlib.Path,
     *,
-    devices: int = 200,
+    devices: int = 500,
 ) -> dict[str, object]:
-    """Generate a 200-device Service Provider IS-IS + iBGP RR + EVPN/VRF snapshot."""
+    """Generate a 500-device Service Provider IS-IS + iBGP RR + EVPN/VRF snapshot."""
     configs_dir = out_dir / "configs"
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -580,15 +621,17 @@ def generate_sp_snapshot(
         + _write_sp_ps(configs_dir, n_p, n_pe)
         + _write_sp_pes(configs_dir, n_rr, n_pe, vrfs)
     )
+    last_pe_b = 4 + (n_pe // 250)
+    last_pe_c = n_pe % 250 + 1
     meta: dict[str, object] = {
         "archetype": "service_provider",
         "devices": devices,
         "vrfs": n_pe * len(vrfs),
         "start_edge": "sp-pe-001",
-        "start_src_ip": "10.255.2.1",
-        "start_src_prefix": "10.255.2.1/32",
-        "target_dst_prefix": f"10.255.2.{n_pe}/32",
-        "target_dst_ip": f"10.255.2.{n_pe}",
+        "start_src_ip": "10.255.4.2",
+        "start_src_prefix": "10.255.4.2/32",
+        "target_dst_prefix": f"10.255.{last_pe_b}.{last_pe_c}/32",
+        "target_dst_ip": f"10.255.{last_pe_b}.{last_pe_c}",
         "policy_node": "sp-rr-01",
         "policy_name": "RM_SP_EXPORT",
         "policy_alt": "RM_SP_EXPORT_ALT",

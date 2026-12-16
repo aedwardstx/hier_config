@@ -214,15 +214,34 @@ def generate_dc_leaves(
             ],
         )
         total_acls += 20
-        for route_i in range(1, 11):
-            lines.append(
-                f"ip route 192.{168 + (leaf_idx // 250)}.{leaf_idx % 250 + 1}.{route_i * 16}/28 {lan_base}.254",
-            )
+        # Mixed IPv4 static prefix lengths (/24, /26, /28, /30, /32) with
+        # overlapping supernet -> subnet chains to stress LPM trie depth & DEC intervals.
+        super_oct = 168 + (leaf_idx // 250)
+        sub_oct = leaf_idx % 250 + 1
+        v4_statics = [
+            f"192.{super_oct}.{sub_oct}.0/24",
+            f"192.{super_oct}.{sub_oct}.0/26",
+            f"192.{super_oct}.{sub_oct}.64/26",
+            f"192.{super_oct}.{sub_oct}.128/28",
+            f"192.{super_oct}.{sub_oct}.144/28",
+            f"192.{super_oct}.{sub_oct}.160/28",
+            f"192.{super_oct}.{sub_oct}.176/30",
+            f"192.{super_oct}.{sub_oct}.180/30",
+            f"192.{super_oct}.{sub_oct}.200/32",
+            f"192.{super_oct}.{sub_oct}.201/32",
+        ]
+        for pfx_str in v4_statics:
+            lines.append(f"ip route {pfx_str} {lan_base}.254")
             total_routes += 1
-        for v6_i in range(1, 5):
-            lines.append(
-                f"ipv6 route 2001:db8:1{v6_i:02x}:{leaf_idx:x}::/64 2001:db8:a:{leaf_idx:x}::fe",
-            )
+        # Mixed IPv6 static prefix lengths (/48, /56, /64, /128) with supernet -> subnet overlap.
+        v6_statics = [
+            f"2001:db8:100:{leaf_idx:x}::/64",
+            f"2001:db8:101:{leaf_idx:x}::/56",
+            f"2001:db8:{0x1100 + (leaf_idx & 0x0FFF):x}::/48",
+            f"2001:db8:100:{leaf_idx:x}::100/128",
+        ]
+        for v6_pfx in v6_statics:
+            lines.append(f"ipv6 route {v6_pfx} 2001:db8:a:{leaf_idx:x}::fe")
             total_routes += 1
         lines.extend(
             [
@@ -321,15 +340,32 @@ def generate_branches(
                 ],
             )
         total_acls += 24
-        for route_i in range(1, 11):
-            lines.append(
-                f"ip route 100.{80 + (branch_idx // 250)}.{branch_idx % 250 + 1}.{route_i * 16} 255.255.255.240 {lan_base}.254",
-            )
+        # Mixed IPv4 static prefix lengths (/24, /26, /28, /30, /32) with supernet -> subnet overlap.
+        br_oct_b = 80 + (branch_idx // 250)
+        br_oct_c = branch_idx % 250 + 1
+        br_v4_statics = [
+            (f"100.{br_oct_b}.{br_oct_c}.0", "255.255.255.0"),
+            (f"100.{br_oct_b}.{br_oct_c}.0", "255.255.255.192"),
+            (f"100.{br_oct_b}.{br_oct_c}.64", "255.255.255.192"),
+            (f"100.{br_oct_b}.{br_oct_c}.128", "255.255.255.240"),
+            (f"100.{br_oct_b}.{br_oct_c}.144", "255.255.255.240"),
+            (f"100.{br_oct_b}.{br_oct_c}.160", "255.255.255.240"),
+            (f"100.{br_oct_b}.{br_oct_c}.176", "255.255.255.252"),
+            (f"100.{br_oct_b}.{br_oct_c}.180", "255.255.255.252"),
+            (f"100.{br_oct_b}.{br_oct_c}.200", "255.255.255.255"),
+            (f"100.{br_oct_b}.{br_oct_c}.201", "255.255.255.255"),
+        ]
+        for net, mask in br_v4_statics:
+            lines.append(f"ip route {net} {mask} {lan_base}.254")
             total_routes += 1
-        for v6_i in range(1, 5):
-            lines.append(
-                f"ipv6 route 2001:db8:2{v6_i:02x}:{branch_idx:x}::/64 2001:db8:b:{branch_idx:x}::fe",
-            )
+        br_v6_statics = [
+            f"2001:db8:200:{branch_idx:x}::/64",
+            f"2001:db8:201:{branch_idx:x}::/56",
+            f"2001:db8:{0x2100 + (branch_idx & 0x0FFF):x}::/48",
+            f"2001:db8:200:{branch_idx:x}::100/128",
+        ]
+        for v6_pfx in br_v6_statics:
+            lines.append(f"ipv6 route {v6_pfx} 2001:db8:b:{branch_idx:x}::fe")
             total_routes += 1
         lines.extend(
             [
@@ -393,15 +429,34 @@ def generate_wan_edges(
             "set firewall family inet filter EDGE_FILTER term default-allow then accept",
         ]
         total_acls += 4
-        for route_i in range(1, 11):
+        ed_oct_b = 100 + (edge_idx // 250)
+        ed_oct_c = edge_idx % 250 + 1
+        ed_v4_statics = [
+            f"100.{ed_oct_b}.{ed_oct_c}.0/24",
+            f"100.{ed_oct_b}.{ed_oct_c}.0/26",
+            f"100.{ed_oct_b}.{ed_oct_c}.64/26",
+            f"100.{ed_oct_b}.{ed_oct_c}.128/28",
+            f"100.{ed_oct_b}.{ed_oct_c}.144/28",
+            f"100.{ed_oct_b}.{ed_oct_c}.160/28",
+            f"100.{ed_oct_b}.{ed_oct_c}.176/30",
+            f"100.{ed_oct_b}.{ed_oct_c}.180/30",
+            f"100.{ed_oct_b}.{ed_oct_c}.200/32",
+            f"100.{ed_oct_b}.{ed_oct_c}.201/32",
+        ]
+        for pfx_str in ed_v4_statics:
             lines.append(
-                f"set routing-options static route 100.{100 + (edge_idx // 250)}.{edge_idx % 250 + 1}.{route_i * 16}/28 "
-                f"next-hop {lan_base}.254",
+                f"set routing-options static route {pfx_str} next-hop {lan_base}.254",
             )
             total_routes += 1
-        for v6_i in range(1, 5):
+        ed_v6_statics = [
+            f"2001:db8:300:{edge_idx:x}::/64",
+            f"2001:db8:301:{edge_idx:x}::/56",
+            f"2001:db8:{0x3100 + (edge_idx & 0x0FFF):x}::/48",
+            f"2001:db8:300:{edge_idx:x}::100/128",
+        ]
+        for v6_pfx in ed_v6_statics:
             lines.append(
-                f"set routing-options rib inet6.0 static route 2001:db8:3{v6_i:02x}:{edge_idx:x}::/64 "
+                f"set routing-options rib inet6.0 static route {v6_pfx} "
                 f"next-hop 2001:db8:e:{edge_idx:x}::fe",
             )
             total_routes += 1

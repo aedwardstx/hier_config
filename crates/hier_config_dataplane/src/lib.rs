@@ -804,7 +804,7 @@ impl Dataplane {
             arena_bytes: conv.route_arena.arena_bytes(),
             compiled_vrf_fibs: self.compiled_fib_count(),
             unique_shared_fibs: self.unique_shared_fib_count(),
-            cold_bmp_bytes: 0,
+            adj_rib_in_bytes: 0,
         }
     }
 

@@ -222,21 +222,24 @@ def _generate_wan_edges(
     return generate_wan_edges(configs_dir, n_edges)
 
 
-def _write_delta_snapshot(out_dir: pathlib.Path, last_branch_name: str) -> pathlib.Path:
-    """Create a 1-file delta directory for incremental ``fork_snapshot`` / CoW diff."""
+def _write_delta_snapshot(out_dir: pathlib.Path, n_branches: int) -> pathlib.Path:
+    """Create a multi-device delta (up to 10 branches) for realistic what-if ``fork`` diffs."""
     delta_dir = out_dir.with_name(f"{out_dir.name}_delta")
     if delta_dir.exists():
         shutil.rmtree(delta_dir)
     delta_cfgs = delta_dir / "configs"
     delta_cfgs.mkdir(parents=True)
-    src_cfg = out_dir / "configs" / f"{last_branch_name}.cfg"
-    original = src_cfg.read_text(encoding="utf-8")
-    updated = original.replace(
-        " permit tcp 10.0.0.0 0.255.255.255 any eq 443\n",
-        "",
-        1,
-    )
-    (delta_cfgs / f"{last_branch_name}.cfg").write_text(updated, encoding="utf-8")
+    start_br = max(1, n_branches - 9)
+    for br_idx in range(start_br, n_branches + 1):
+        br_name = f"branch-{br_idx:04d}"
+        src_cfg = out_dir / "configs" / f"{br_name}.cfg"
+        original = src_cfg.read_text(encoding="utf-8")
+        updated = original.replace(
+            " permit tcp 10.0.0.0 0.255.255.255 any eq 443\n",
+            "",
+            1,
+        )
+        (delta_cfgs / f"{br_name}.cfg").write_text(updated, encoding="utf-8")
     return delta_dir
 
 
@@ -258,7 +261,7 @@ def generate_diverse_snapshot(
         _generate_wan_edges(configs_dir, n_edges),
     ]
     last_branch_name = f"branch-{n_branches:04d}"
-    delta_dir = _write_delta_snapshot(out_dir, last_branch_name)
+    delta_dir = _write_delta_snapshot(out_dir, n_branches)
     meta: dict[str, object] = {
         "devices": n_spines + n_leaves + n_branches + n_edges,
         "target_branch": last_branch_name,

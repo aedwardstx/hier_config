@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
 use std::sync::Arc;
 
 use hier_config_dataplane::{
@@ -348,6 +347,46 @@ fn lazy_fib_compilation_skips_unqueried_vrfs() {
     assert_eq!(lazy_leaf0.lookup(probe), eager_leaf0.lookup(probe));
 }
 
+fn mixed_bmp_prefix(p_idx: u32) -> IpPrefix {
+    let q = p_idx / 6;
+    let hi = u8::try_from((q / 64) % 256).expect("u8");
+    let lo = u8::try_from((q % 64) * 4).expect("u8");
+    let q_hi = u8::try_from((q / 256) % 256).expect("u8");
+    let q_lo = u8::try_from(q % 256).expect("u8");
+    match p_idx % 6 {
+        0 => v4_prefix(10, q_hi, q_lo, 0, 24),
+        1 => v4_prefix(172, 16 + hi, lo, 0, 22),
+        2 => v4_prefix(198, 18 + (q_hi / 64), (q_hi % 64) * 4, q_lo, 32),
+        3 => v4_prefix(100, 64 + (q_hi % 64), q_lo, 0, 28),
+        4 => v6_prefix(
+            Ipv6Addr::new(
+                0x2001,
+                0x0db8,
+                u16::try_from(q).expect("u16"),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ),
+            48,
+        ),
+        _ => v6_prefix(
+            Ipv6Addr::new(
+                0x2001,
+                0x0db8,
+                0x8000 | u16::from(q_hi),
+                u16::from(q_lo),
+                0,
+                0,
+                0,
+                0,
+            ),
+            64,
+        ),
+    }
+}
+
 fn ingest_synthetic_bmp_feed(ingestor: &mut BmpFeedIngestor, peers: u32, prefixes: u32) {
     for peer_idx in 0..peers {
         let peer_ip = IpAddr::V4(Ipv4Addr::new(
@@ -358,26 +397,22 @@ fn ingest_synthetic_bmp_feed(ingestor: &mut BmpFeedIngestor, peers: u32, prefixe
         ));
         let attrs = sample_attrs(200 - peer_idx, peer_idx * 5, &[65000 + peer_idx, 65500]);
         for p_idx in 0..prefixes {
-            let high = u8::try_from(p_idx / 256).expect("u8");
-            let low = u8::try_from(p_idx % 256).expect("u8");
-            let prefix = v4_prefix(198, 18 + (high / 64), (high % 64) * 4, low, 32);
+            let prefix = mixed_bmp_prefix(p_idx);
             ingestor
                 .ingest(peer_ip, prefix, attrs.clone())
                 .expect("ingest route");
         }
     }
-    ingestor.flush().expect("flush remaining");
+    ingestor.flush();
 }
 
-fn verify_cold_bmp_lookups(ingestor: &mut BmpFeedIngestor) {
-    let probe_prefix = v4_prefix(198, 18, 0, 42, 32);
+fn verify_in_memory_bmp_lookups(ingestor: &BmpFeedIngestor) {
+    let probe_prefix = mixed_bmp_prefix(42);
     let attr0 = ingestor
         .lookup_peer_adj_rib_in(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), probe_prefix)
-        .expect("cold lookup")
         .expect("peer0 entry");
     let attr19 = ingestor
         .lookup_peer_adj_rib_in(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)), probe_prefix)
-        .expect("cold lookup")
         .expect("peer19 entry");
     assert_eq!(
         ingestor.arena().path_attrs.get(attr0).map(|a| a.local_pref),
@@ -396,48 +431,38 @@ fn verify_cold_bmp_lookups(ingestor: &mut BmpFeedIngestor) {
     assert_eq!(stats.unique_path_attrs, 20);
     assert_eq!(stats.total_bmp_routes, 200_000);
     assert_eq!(stats.packed_route_bytes, 10_000 * 12);
-    assert_eq!(stats.cold_bmp_bytes, ingestor.cold_bytes());
+    assert_eq!(stats.adj_rib_in_bytes, 200_000 * 12);
 }
 
 #[test]
-fn streaming_bmp_200k_routes_cold_lookup_and_raii_cleanup() {
+fn streaming_bmp_200k_mixed_prefix_in_memory_lookup_and_budget() {
     let config = BmpStoreConfig {
-        max_bmp_routes: 500_000,
-        max_cold_segment_bytes: 64 * 1024 * 1024,
+        max_bmp_routes: 200_000,
         page_capacity: 25_000,
-        max_cached_pages: 4,
         allow_multipath: false,
     };
 
-    let bad =
-        BmpFeedIngestor::with_confined_dir(RouteArena::new(), config, Path::new("/tmp/../etc"));
-    assert!(matches!(bad, Err(BmpStoreError::InvalidBaseDirectory(_))));
+    let mut ingestor = BmpFeedIngestor::new(config);
+    ingest_synthetic_bmp_feed(&mut ingestor, 20, 10_000);
 
-    let temp_path = {
-        let mut ingestor = BmpFeedIngestor::new(config).expect("create ingestor");
-        let dir = ingestor.temp_dir_path().to_path_buf();
-        assert!(dir.exists());
+    assert_eq!(ingestor.total_ingested_routes(), 200_000);
+    assert_eq!(ingestor.peer_count(), 20);
+    assert_eq!(ingestor.segment_count(), 8);
+    assert_eq!(ingestor.adj_rib_in_bytes(), 200_000 * 12);
+    assert_eq!(ingestor.hot_loc_rib().len(), 10_000);
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&dir).expect("meta").permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700);
-        }
+    verify_in_memory_bmp_lookups(&ingestor);
 
-        ingest_synthetic_bmp_feed(&mut ingestor, 20, 10_000);
-
-        assert_eq!(ingestor.total_ingested_routes(), 200_000);
-        assert_eq!(ingestor.peer_count(), 20);
-        assert_eq!(ingestor.segment_count(), 8);
-        assert!(ingestor.cold_bytes() >= 200_000 * 12);
-        assert_eq!(ingestor.hot_loc_rib().len(), 10_000);
-
-        verify_cold_bmp_lookups(&mut ingestor);
-        dir
-    };
-
-    assert!(!temp_path.exists());
+    // Budget enforcement rejects routes past `max_bmp_routes`.
+    let over = ingestor.ingest(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        v4_prefix(203, 0, 113, 0, 24),
+        sample_attrs(100, 0, &[65001]),
+    );
+    assert!(matches!(
+        over,
+        Err(BmpStoreError::RouteBudgetExceeded { limit: 200_000 })
+    ));
 }
 
 fn make_bgp_route(prefix: IpPrefix, peer_octet: u8, lp: u32, as_path: Vec<u32>) -> BgpRoute {
