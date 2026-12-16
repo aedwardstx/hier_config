@@ -1,0 +1,240 @@
+{
+  "schema_version": 2,
+  "name": "junos_srx_sp_full_mcdc",
+  "description": "Two-router Juniper Junos + SRX service-provider and security topology exercising interfaces (v4/v6, vlan-tagging, irb, ae0/ESI, GRE, lo0), routing-instances (VRF/EVPN), OSPF (stub/NSSA/area-range/external-preference), IS-IS, BGP (groups/import/export/local-as/multipath), policy-options, inet/inet6 firewall filters, SRX security zones/address-book/policies (including global + source-address-excluded), NAT pools/rulesets, and IKE/IPsec with MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "srx-pe1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name srx-pe1\nset vlans vlan100 vlan-id 100\nset routing-options router-id 10.255.0.1\nset routing-options autonomous-system 65001\nset routing-options static route 10.100.1.0/24 discard\nset routing-options rib inet6.0 static route 2001:db8:100::/48 next-hop 2001:db8:12::2\nset interfaces ge-0/0/0 unit 0 family inet filter input PROTECT_IN\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30\nset interfaces ge-0/0/0 unit 0 family inet6 filter input PROTECT_IN_V6\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::1/64\nset interfaces ge-0/0/0 unit 0 family iso\nset interfaces ge-0/0/1 vlan-tagging\nset interfaces ge-0/0/1 unit 100 vlan-id 100\nset interfaces ge-0/0/1 unit 100 family inet address 10.10.1.1/24\nset interfaces ge-0/0/1 unit 100 family inet6 address 2001:db8:10:1::1/64\nset interfaces ge-0/0/2 unit 0 family inet address 198.51.100.1/24\nset interfaces ge-0/0/2 unit 0 family inet6 address 2001:db8:200::1/64\nset interfaces irb unit 10 family inet address 10.50.10.1/24\nset interfaces ae0 esi 00:11:22:33:44:55:66:77:88:99\nset interfaces ae0 esi all-active\nset interfaces ae0 aggregated-ether-options lacp active\nset interfaces ae0 unit 0 family inet address 10.0.50.1/30\nset interfaces gr-0/0/0 unit 0 tunnel source 10.255.0.1\nset interfaces gr-0/0/0 unit 0 tunnel destination 10.255.0.2\nset interfaces gr-0/0/0 unit 0 tunnel key 42\nset interfaces gr-0/0/0 unit 0 family inet address 10.200.0.1/30\nset interfaces lo0 unit 0 family inet address 10.255.0.1/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:255::1/128\nset interfaces lo0 unit 0 family iso address 49.0001.0102.5500.0001.00\nset routing-instances CORP instance-type vrf\nset routing-instances CORP description customer-corp\nset routing-instances CORP route-distinguisher 65001:100\nset routing-instances CORP vrf-target target:65001:100\nset routing-instances CORP interface irb.10\nset routing-instances EVPN_BD instance-type evpn\nset routing-instances EVPN_BD vlans bd10 vlan-id 10\nset routing-instances EVPN_BD vlans bd10 vxlan vni 10010\nset protocols ospf preference 10\nset protocols ospf external-preference 150\nset protocols ospf area 0.0.0.0 interface all\nset protocols ospf area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf area 0.0.0.0 interface lo0.0 passive\nset protocols ospf area 0.0.0.1 stub\nset protocols ospf area 0.0.0.1 area-range 10.100.0.0/16 override-metric 25\nset protocols ospf area 0.0.0.2 nssa\nset protocols isis level 1 disable\nset protocols isis interface ge-0/0/0.0 point-to-point\nset protocols isis interface ge-0/0/0.0 level 2 metric 10\nset protocols isis interface lo0.0 passive\nset policy-options prefix-list CORP_NETS 10.10.0.0/16\nset policy-options prefix-list PEER_NETS 10.20.0.0/16\nset policy-options community GOLD members 65001:100\nset policy-options as-path ORIGIN_65002 \"^65002$\"\nset policy-options policy-statement IMPORT_CORE term allow-peer from prefix-list PEER_NETS\nset policy-options policy-statement IMPORT_CORE term allow-peer from as-path ORIGIN_65002\nset policy-options policy-statement IMPORT_CORE term allow-peer then local-preference 200\nset policy-options policy-statement IMPORT_CORE term allow-peer then metric 50\nset policy-options policy-statement IMPORT_CORE term allow-peer then community add GOLD\nset policy-options policy-statement IMPORT_CORE term allow-peer then accept\nset policy-options policy-statement IMPORT_CORE term default-accept then accept\nset policy-options policy-statement IMPORT_ALT term allow-peer from prefix-list PEER_NETS\nset policy-options policy-statement IMPORT_ALT term allow-peer then local-preference 150\nset policy-options policy-statement IMPORT_ALT term allow-peer then accept\nset policy-options policy-statement IMPORT_ALT term default-reject then reject\nset policy-options policy-statement EXPORT_CORE term export-corp from prefix-list CORP_NETS\nset policy-options policy-statement EXPORT_CORE term export-corp then community add GOLD\nset policy-options policy-statement EXPORT_CORE term export-corp then accept\nset protocols bgp group EBGP_PEER type external\nset protocols bgp group EBGP_PEER local-as 65001\nset protocols bgp group EBGP_PEER multipath\nset protocols bgp group EBGP_PEER import IMPORT_CORE\nset protocols bgp group EBGP_PEER export EXPORT_CORE\nset protocols bgp group EBGP_PEER peer-as 65002\nset protocols bgp group EBGP_PEER neighbor 10.0.12.2\nset firewall family inet filter PROTECT_IN term allow-https from protocol tcp\nset firewall family inet filter PROTECT_IN term allow-https from destination-port 443\nset firewall family inet filter PROTECT_IN term allow-https then accept\nset firewall family inet filter PROTECT_IN term deny-telnet from protocol tcp\nset firewall family inet filter PROTECT_IN term deny-telnet from destination-port 23\nset firewall family inet filter PROTECT_IN term deny-telnet then discard\nset firewall family inet filter PROTECT_IN term allow-all then accept\nset firewall family inet6 filter PROTECT_IN_V6 term allow-v6-https from next-header tcp\nset firewall family inet6 filter PROTECT_IN_V6 term allow-v6-https from destination-port 443\nset firewall family inet6 filter PROTECT_IN_V6 term allow-v6-https then accept\nset firewall family inet6 filter PROTECT_IN_V6 term deny-v6-telnet from next-header tcp\nset firewall family inet6 filter PROTECT_IN_V6 term deny-v6-telnet from destination-port 23\nset firewall family inet6 filter PROTECT_IN_V6 term deny-v6-telnet then discard\nset firewall family inet6 filter PROTECT_IN_V6 term allow-v6-all then accept\nset security zones security-zone trust interfaces ge-0/0/1.100\nset security zones security-zone untrust interfaces ge-0/0/2.0\nset security zones security-zone core interfaces ge-0/0/0.0\nset security zones security-zone trust address-book address lan-net 10.10.1.0/24\nset security zones security-zone trust address-book address blocked-host 10.10.1.99/32\nset security zones security-zone untrust address-book address wan-net 198.51.100.0/24\nset security zones security-zone core address-book address pe2-lo0 10.255.0.2/32\nset security address-book global address corp-global 10.20.0.0/16\nset security address-book global address blocked-global 10.10.1.99/32\nset security policies from-zone trust to-zone untrust policy allow-web match source-address lan-net\nset security policies from-zone trust to-zone untrust policy allow-web match destination-address wan-net\nset security policies from-zone trust to-zone untrust policy allow-web match application junos-https\nset security policies from-zone trust to-zone untrust policy allow-web then permit\nset security policies from-zone trust to-zone untrust policy allow-web then log session-init\nset security policies from-zone trust to-zone core policy allow-core-except-blocked match source-address blocked-host\nset security policies from-zone trust to-zone core policy allow-core-except-blocked match source-address-excluded\nset security policies from-zone trust to-zone core policy allow-core-except-blocked match destination-address pe2-lo0\nset security policies from-zone trust to-zone core policy allow-core-except-blocked match application any\nset security policies from-zone trust to-zone core policy allow-core-except-blocked then permit\nset security policies global policy global-corp-access match from-zone trust\nset security policies global policy global-corp-access match to-zone core\nset security policies global policy global-corp-access match source-address blocked-global\nset security policies global policy global-corp-access match source-address-excluded\nset security policies global policy global-corp-access match destination-address corp-global\nset security policies global policy global-corp-access match application any\nset security policies global policy global-corp-access then permit\nset security nat source pool snat-pool address 198.51.100.10/32\nset security nat source rule-set rs-trust-to-untrust from zone trust\nset security nat source rule-set rs-trust-to-untrust to zone untrust\nset security nat source rule-set rs-trust-to-untrust rule r-snat match source-address 10.10.1.0/24\nset security nat source rule-set rs-trust-to-untrust rule r-snat then source-nat pool snat-pool\nset security nat destination pool dnat-pool address 10.10.1.20/32 port 8443\nset security nat destination rule-set rs-untrust-to-trust from zone untrust\nset security nat destination rule-set rs-untrust-to-trust rule r-dnat match destination-address 198.51.100.20/32\nset security nat destination rule-set rs-untrust-to-trust rule r-dnat then destination-nat pool dnat-pool\nset security ike policy ike-pol mode main\nset security ike gateway gw-pe2 ike-policy ike-pol\nset security ike gateway gw-pe2 address 10.255.0.2\nset security ipsec policy ipsec-pol proposals esp-aes256\nset security ipsec vpn vpn-pe2 ike gateway gw-pe2\nset security ipsec vpn vpn-pe2 ike ipsec-policy ipsec-pol\n"
+    },
+    {
+      "name": "srx-pe2",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name srx-pe2\nset routing-options router-id 10.255.0.2\nset routing-options autonomous-system 65002\nset routing-options static route 10.20.1.0/24 discard\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::2/64\nset interfaces ge-0/0/0 unit 0 family iso\nset interfaces ge-0/0/1 unit 0 family inet address 10.20.2.1/24\nset interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:100::1/64\nset interfaces gr-0/0/0 unit 0 tunnel source 10.255.0.2\nset interfaces gr-0/0/0 unit 0 tunnel destination 10.255.0.1\nset interfaces gr-0/0/0 unit 0 tunnel key 42\nset interfaces gr-0/0/0 unit 0 family inet address 10.200.0.2/30\nset interfaces lo0 unit 0 family inet address 10.255.0.2/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:255::2/128\nset interfaces lo0 unit 0 family iso address 49.0001.0102.5500.0002.00\nset protocols ospf area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf area 0.0.0.0 interface lo0.0 passive\nset protocols isis level 1 disable\nset protocols isis interface ge-0/0/0.0 point-to-point\nset protocols isis interface ge-0/0/0.0 level 2 metric 10\nset protocols isis interface lo0.0 passive\nset policy-options prefix-list ADV_PE2 10.20.0.0/16\nset policy-options policy-statement EXPORT_PE2 term adv from prefix-list ADV_PE2\nset policy-options policy-statement EXPORT_PE2 term adv then accept\nset protocols bgp group EBGP_PE1 type external\nset protocols bgp group EBGP_PE1 local-as 65002\nset protocols bgp group EBGP_PE1 export EXPORT_PE2\nset protocols bgp group EBGP_PE1 peer-as 65001\nset protocols bgp group EBGP_PE1 neighbor 10.0.12.1\nset security ike policy ike-pol mode main\nset security ike gateway gw-pe1 ike-policy ike-pol\nset security ike gateway gw-pe1 address 10.255.0.1\nset security ipsec policy ipsec-pol proposals esp-aes256\nset security ipsec vpn vpn-pe1 ike gateway gw-pe1\nset security ipsec vpn vpn-pe1 ike ipsec-policy ipsec-pol\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "srx-pe1",
+      "iface1": "ge-0/0/0.0",
+      "node2": "srx-pe2",
+      "iface2": "ge-0/0/0.0"
+    }
+  ],
+  "external_bgp_announcements": [
+    {
+      "dst_node": "srx-pe1",
+      "network": "10.20.0.0/16",
+      "next_hop_ip": "10.0.12.2",
+      "src_ip": "10.0.12.2",
+      "is_ebgp": true,
+      "as_path": [65002]
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["srx-pe1"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          {
+            "node": "srx-pe1",
+            "network": "10.255.0.2/32",
+            "protocol": "ospf"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": ["srx-pe1"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "isis_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "ipsec_edges",
+      "params": {},
+      "expect": {
+        "max_rows": 4
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "node": "srx-pe1"
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": {
+        "nodes": ["srx-pe1"]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": ["srx-pe1"],
+        "policies": ["IMPORT_CORE"],
+        "action": "permit"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": ["srx-pe1"],
+        "policy_a": "IMPORT_CORE",
+        "policy_b": "IMPORT_ALT"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "srx-pe1",
+        "start_vrf": "default",
+        "dst_ip": "10.255.0.2/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "family": "ipv6",
+        "start_node": "srx-pe1",
+        "start_vrf": "default",
+        "dst_ipv6": "2001:db8:100::1/128",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "srx-pe1",
+        "start_interface": "ge-0/0/1.100",
+        "src_ip": "10.10.1.50",
+        "dst_ip": "10.255.0.2",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "checks": [
+          "no_loops",
+          "no_undefined_references",
+          "no_shadowed_filters"
+        ]
+      },
+      "expect": {
+        "passed": true,
+        "passed_count": 3,
+        "failed_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_srx_core_policy_to_deny",
+      "condition": "srx_trust_to_core_policy_permits_traffic",
+      "replace_cli": {
+        "device": "srx-pe1",
+        "target": "set security policies from-zone trust to-zone core policy allow-core-except-blocked then permit",
+        "replacement": "set security policies from-zone trust to-zone core policy allow-core-except-blocked then deny"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "srx-pe1",
+            "start_interface": "ge-0/0/1.100",
+            "src_ip": "10.10.1.50",
+            "dst_ip": "10.255.0.2",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_ospf_area_mismatch",
+      "condition": "ospf_backbone_area_matches",
+      "replace_cli": {
+        "device": "srx-pe2",
+        "target": "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+        "replacement": "set protocols ospf area 0.0.0.99 interface ge-0/0/0.0"
+      },
+      "checks": [
+        {
+          "question": "ospf_edges",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    }
+  ]
+}
