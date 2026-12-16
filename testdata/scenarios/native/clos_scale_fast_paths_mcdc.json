@@ -1,0 +1,2442 @@
+{
+  "schema_version": 2,
+  "name": "clos_scale_fast_paths_mcdc",
+  "description": "12-device enterprise spine-leaf-branch Clos topology (2 EOS spines + 4 symmetric EOS/NX-OS leaves + 6 symmetric IOS stub branches) with 68 external BGP prefixes, OSPF underlay, eBGP spine-leaf-branch overlay, ACLs, and ECMP/blackhole perturbations exercising SharedRibCache masked sharing, SharedFibCache pod sharing, CompactOspfEntry stub folding, BGP stub deferral, DetectLoops equivalence-class pruning, MultipathConsistency ECMP cut extraction, and FactoredReachabilityEngine.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "spine-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname spine-1\nip routing\nip prefix-list EXT_ALLOWED seq 10 permit 198.18.0.0/16 le 24\nroute-map RM_FROM_EXT permit 10\n  match ip address prefix-list EXT_ALLOWED\n  set local-preference 150\nroute-map RM_FROM_EXT permit 20\ninterface Loopback0\n  ip address 10.255.0.1/32\n  ip ospf area 0.0.0.0\ninterface Ethernet10\n  no switchport\n  ip address 192.0.2.1/30\ninterface Ethernet1\n  no switchport\n  ip address 10.0.10.1/30\n  ip ospf area 0.0.0.0\ninterface Ethernet2\n  no switchport\n  ip address 10.0.10.5/30\n  ip ospf area 0.0.0.0\ninterface Ethernet3\n  no switchport\n  ip address 10.0.10.9/30\n  ip ospf area 0.0.0.0\ninterface Ethernet4\n  no switchport\n  ip address 10.0.10.13/30\n  ip ospf area 0.0.0.0\nrouter ospf 1\n  router-id 10.255.0.1\n  maximum-paths 4\nrouter bgp 65000\n  router-id 10.255.0.1\n  maximum-paths 4 ecmp 4\n  network 10.255.0.1/32\n  neighbor 192.0.2.2 remote-as 65999\n  neighbor 192.0.2.2 route-map RM_FROM_EXT in\n  neighbor 10.0.10.2 remote-as 65101\n  neighbor 10.0.10.6 remote-as 65102\n  neighbor 10.0.10.10 remote-as 65103\n  neighbor 10.0.10.14 remote-as 65104\n"
+    },
+    {
+      "name": "spine-2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname spine-2\nip routing\nip prefix-list EXT_ALLOWED seq 10 permit 198.18.0.0/16 le 24\nroute-map RM_FROM_EXT permit 10\n  match ip address prefix-list EXT_ALLOWED\n  set local-preference 150\nroute-map RM_FROM_EXT permit 20\ninterface Loopback0\n  ip address 10.255.0.2/32\n  ip ospf area 0.0.0.0\ninterface Ethernet10\n  no switchport\n  ip address 192.0.2.5/30\ninterface Ethernet1\n  no switchport\n  ip address 10.0.20.1/30\n  ip ospf area 0.0.0.0\ninterface Ethernet2\n  no switchport\n  ip address 10.0.20.5/30\n  ip ospf area 0.0.0.0\ninterface Ethernet3\n  no switchport\n  ip address 10.0.20.9/30\n  ip ospf area 0.0.0.0\ninterface Ethernet4\n  no switchport\n  ip address 10.0.20.13/30\n  ip ospf area 0.0.0.0\nrouter ospf 1\n  router-id 10.255.0.2\n  maximum-paths 4\nrouter bgp 65000\n  router-id 10.255.0.2\n  maximum-paths 4 ecmp 4\n  network 10.255.0.2/32\n  neighbor 192.0.2.6 remote-as 65999\n  neighbor 192.0.2.6 route-map RM_FROM_EXT in\n  neighbor 10.0.20.2 remote-as 65101\n  neighbor 10.0.20.6 remote-as 65102\n  neighbor 10.0.20.10 remote-as 65103\n  neighbor 10.0.20.14 remote-as 65104\n"
+    },
+    {
+      "name": "leaf-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-1\nip routing\nip access-list LEAF_EDGE_IN\n  10 permit tcp any any eq 443\n  20 permit tcp any any eq 80\n  30 deny tcp any any eq 23\n  40 permit icmp any any\n  50 permit ip any any\ninterface Loopback0\n  ip address 10.255.1.1/32\n  ip ospf area 0.0.0.0\ninterface Ethernet1\n  no switchport\n  ip address 10.0.10.2/30\n  ip ospf area 0.0.0.0\ninterface Ethernet2\n  no switchport\n  ip address 10.0.20.2/30\n  ip ospf area 0.0.0.0\ninterface Ethernet3\n  no switchport\n  ip address 10.10.1.1/24\n  ip access-group LEAF_EDGE_IN in\ninterface Ethernet4\n  no switchport\n  ip address 10.0.31.1/30\n  ip ospf area 0.0.0.0\ninterface Ethernet5\n  no switchport\n  ip address 10.0.32.1/30\n  ip ospf area 0.0.0.0\nrouter ospf 1\n  router-id 10.255.1.1\n  maximum-paths 4\nrouter bgp 65101\n  router-id 10.255.1.1\n  maximum-paths 4 ecmp 4\n  network 10.255.1.1/32\n  network 10.10.1.0/24\n  neighbor 10.0.10.1 remote-as 65000\n  neighbor 10.0.20.1 remote-as 65000\n  neighbor 10.0.31.2 remote-as 65201\n  neighbor 10.0.32.2 remote-as 65202\n"
+    },
+    {
+      "name": "leaf-2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-2\nip routing\nip access-list LEAF_EDGE_IN\n  10 permit tcp any any eq 443\n  20 permit tcp any any eq 80\n  30 deny tcp any any eq 23\n  40 permit icmp any any\n  50 permit ip any any\ninterface Loopback0\n  ip address 10.255.1.2/32\n  ip ospf area 0.0.0.0\ninterface Ethernet1\n  no switchport\n  ip address 10.0.10.6/30\n  ip ospf area 0.0.0.0\ninterface Ethernet2\n  no switchport\n  ip address 10.0.20.6/30\n  ip ospf area 0.0.0.0\ninterface Ethernet3\n  no switchport\n  ip address 10.10.2.1/24\n  ip access-group LEAF_EDGE_IN in\ninterface Ethernet4\n  no switchport\n  ip address 10.0.33.1/30\n  ip ospf area 0.0.0.0\nrouter ospf 1\n  router-id 10.255.1.2\n  maximum-paths 4\nrouter bgp 65102\n  router-id 10.255.1.2\n  maximum-paths 4 ecmp 4\n  network 10.255.1.2/32\n  network 10.10.2.0/24\n  neighbor 10.0.10.5 remote-as 65000\n  neighbor 10.0.20.5 remote-as 65000\n  neighbor 10.0.33.2 remote-as 65203\n"
+    },
+    {
+      "name": "leaf-3",
+      "platform": "CISCO_NXOS",
+      "config": "hostname leaf-3\nip access-list LEAF_EDGE_IN\n  10 permit tcp any any eq 443\n  20 permit tcp any any eq 80\n  30 deny tcp any any eq 23\n  40 permit icmp any any\n  50 permit ip any any\ninterface loopback0\n  ip address 10.255.1.3/32\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/1\n  no switchport\n  ip address 10.0.10.10/30\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/2\n  no switchport\n  ip address 10.0.20.10/30\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/3\n  no switchport\n  ip address 10.10.3.1/24\n  ip access-group LEAF_EDGE_IN in\ninterface Ethernet1/4\n  no switchport\n  ip address 10.0.34.1/30\n  ip router ospf 1 area 0.0.0.0\nrouter ospf 1\n  router-id 10.255.1.3\nrouter bgp 65103\n  router-id 10.255.1.3\n  address-family ipv4 unicast\n    maximum-paths 4\n    network 10.255.1.3/32\n    network 10.10.3.0/24\n  neighbor 10.0.10.9\n    remote-as 65000\n    address-family ipv4 unicast\n  neighbor 10.0.20.9\n    remote-as 65000\n    address-family ipv4 unicast\n  neighbor 10.0.34.2\n    remote-as 65204\n    address-family ipv4 unicast\n"
+    },
+    {
+      "name": "leaf-4",
+      "platform": "CISCO_NXOS",
+      "config": "hostname leaf-4\nip access-list LEAF_EDGE_IN\n  10 permit tcp any any eq 443\n  20 permit tcp any any eq 80\n  30 deny tcp any any eq 23\n  40 permit icmp any any\n  50 permit ip any any\ninterface loopback0\n  ip address 10.255.1.4/32\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/1\n  no switchport\n  ip address 10.0.10.14/30\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/2\n  no switchport\n  ip address 10.0.20.14/30\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/3\n  no switchport\n  ip address 10.10.4.1/24\n  ip access-group LEAF_EDGE_IN in\ninterface Ethernet1/4\n  no switchport\n  ip address 10.0.35.1/30\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/5\n  no switchport\n  ip address 10.0.36.1/30\n  ip router ospf 1 area 0.0.0.0\nrouter ospf 1\n  router-id 10.255.1.4\nrouter bgp 65104\n  router-id 10.255.1.4\n  address-family ipv4 unicast\n    maximum-paths 4\n    network 10.255.1.4/32\n    network 10.10.4.0/24\n  neighbor 10.0.10.13\n    remote-as 65000\n    address-family ipv4 unicast\n  neighbor 10.0.20.13\n    remote-as 65000\n    address-family ipv4 unicast\n  neighbor 10.0.35.2\n    remote-as 65205\n    address-family ipv4 unicast\n  neighbor 10.0.36.2\n    remote-as 65206\n    address-family ipv4 unicast\n"
+    },
+    {
+      "name": "branch-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname branch-1\nip access-list extended BRANCH_IN\n  permit tcp any any eq 443\n  permit tcp any any eq 80\n  deny tcp any any eq 23\n  permit icmp any any\n  permit ip any any\ninterface Loopback0\n  ip address 10.255.2.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.31.2 255.255.255.252\n  ip access-group BRANCH_IN in\ninterface GigabitEthernet0/1\n  ip address 10.20.1.1 255.255.255.0\nrouter ospf 1\n  router-id 10.255.2.1\n  network 10.0.31.0 0.0.0.3 area 0\n  network 10.255.2.1 0.0.0.0 area 0\nrouter bgp 65201\n  bgp router-id 10.255.2.1\n  neighbor 10.0.31.1 remote-as 65101\n  network 10.255.2.1 mask 255.255.255.255\n  network 10.20.1.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "branch-2",
+      "platform": "CISCO_IOS",
+      "config": "hostname branch-2\nip access-list extended BRANCH_IN\n  permit tcp any any eq 443\n  permit tcp any any eq 80\n  deny tcp any any eq 23\n  permit icmp any any\n  permit ip any any\ninterface Loopback0\n  ip address 10.255.2.2 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.32.2 255.255.255.252\n  ip access-group BRANCH_IN in\ninterface GigabitEthernet0/1\n  ip address 10.20.2.1 255.255.255.0\nrouter ospf 1\n  router-id 10.255.2.2\n  network 10.0.32.0 0.0.0.3 area 0\n  network 10.255.2.2 0.0.0.0 area 0\nrouter bgp 65202\n  bgp router-id 10.255.2.2\n  neighbor 10.0.32.1 remote-as 65101\n  network 10.255.2.2 mask 255.255.255.255\n  network 10.20.2.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "branch-3",
+      "platform": "CISCO_IOS",
+      "config": "hostname branch-3\nip access-list extended BRANCH_IN\n  permit tcp any any eq 443\n  permit tcp any any eq 80\n  deny tcp any any eq 23\n  permit icmp any any\n  permit ip any any\ninterface Loopback0\n  ip address 10.255.2.3 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.33.2 255.255.255.252\n  ip access-group BRANCH_IN in\ninterface GigabitEthernet0/1\n  ip address 10.20.3.1 255.255.255.0\nrouter ospf 1\n  router-id 10.255.2.3\n  network 10.0.33.0 0.0.0.3 area 0\n  network 10.255.2.3 0.0.0.0 area 0\nrouter bgp 65203\n  bgp router-id 10.255.2.3\n  neighbor 10.0.33.1 remote-as 65102\n  network 10.255.2.3 mask 255.255.255.255\n  network 10.20.3.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "branch-4",
+      "platform": "CISCO_IOS",
+      "config": "hostname branch-4\nip access-list extended BRANCH_IN\n  permit tcp any any eq 443\n  permit tcp any any eq 80\n  deny tcp any any eq 23\n  permit icmp any any\n  permit ip any any\ninterface Loopback0\n  ip address 10.255.2.4 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.34.2 255.255.255.252\n  ip access-group BRANCH_IN in\ninterface GigabitEthernet0/1\n  ip address 10.20.4.1 255.255.255.0\nrouter ospf 1\n  router-id 10.255.2.4\n  network 10.0.34.0 0.0.0.3 area 0\n  network 10.255.2.4 0.0.0.0 area 0\nrouter bgp 65204\n  bgp router-id 10.255.2.4\n  neighbor 10.0.34.1 remote-as 65103\n  network 10.255.2.4 mask 255.255.255.255\n  network 10.20.4.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "branch-5",
+      "platform": "CISCO_IOS",
+      "config": "hostname branch-5\nip access-list extended BRANCH_IN\n  permit tcp any any eq 443\n  permit tcp any any eq 80\n  deny tcp any any eq 23\n  permit icmp any any\n  permit ip any any\ninterface Loopback0\n  ip address 10.255.2.5 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.35.2 255.255.255.252\n  ip access-group BRANCH_IN in\ninterface GigabitEthernet0/1\n  ip address 10.20.5.1 255.255.255.0\nrouter ospf 1\n  router-id 10.255.2.5\n  network 10.0.35.0 0.0.0.3 area 0\n  network 10.255.2.5 0.0.0.0 area 0\nrouter bgp 65205\n  bgp router-id 10.255.2.5\n  neighbor 10.0.35.1 remote-as 65104\n  network 10.255.2.5 mask 255.255.255.255\n  network 10.20.5.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "branch-6",
+      "platform": "CISCO_IOS",
+      "config": "hostname branch-6\nip access-list extended BRANCH_IN\n  permit tcp any any eq 443\n  permit tcp any any eq 80\n  deny tcp any any eq 23\n  permit icmp any any\n  permit ip any any\ninterface Loopback0\n  ip address 10.255.2.6 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.36.2 255.255.255.252\n  ip access-group BRANCH_IN in\ninterface GigabitEthernet0/1\n  ip address 10.20.6.1 255.255.255.0\nrouter ospf 1\n  router-id 10.255.2.6\n  network 10.0.36.0 0.0.0.3 area 0\n  network 10.255.2.6 0.0.0.0 area 0\nrouter bgp 65206\n  bgp router-id 10.255.2.6\n  neighbor 10.0.36.1 remote-as 65104\n  network 10.255.2.6 mask 255.255.255.255\n  network 10.20.6.0 mask 255.255.255.0\n"
+    }
+  ],
+  "external_bgp_announcements": [
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.1.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.2.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.3.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.4.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.5.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.6.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.7.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.8.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.9.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.10.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.11.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.12.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.13.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.14.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.15.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.16.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.17.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.18.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.19.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.20.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.21.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.22.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.23.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.24.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.25.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.26.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.27.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.28.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.29.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.30.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.31.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.32.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.33.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.34.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.35.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.36.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.37.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.38.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.39.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.40.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.41.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.42.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.43.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.44.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.45.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.46.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.47.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.48.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.49.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.50.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.51.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.52.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.53.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.54.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.55.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.56.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.57.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.58.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.59.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.60.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.61.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.62.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.63.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.64.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.65.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.66.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.67.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-1",
+      "dst_vrf": "default",
+      "network": "198.18.68.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.1.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.2.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.3.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.4.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.5.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.6.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.7.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.8.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.9.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.10.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.11.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.12.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.13.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.14.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.15.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.16.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.17.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.18.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.19.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.20.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.21.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.22.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.23.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.24.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.25.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.26.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.27.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.28.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.29.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.30.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.31.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.32.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.33.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.34.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.35.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.36.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.37.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.38.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.39.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.40.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.41.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.42.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.43.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.44.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.45.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.46.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.47.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.48.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.49.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.50.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.51.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.52.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.53.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.54.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.55.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.56.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.57.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.58.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.59.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.60.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.61.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.62.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.63.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.64.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.65.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.66.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.67.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    },
+    {
+      "dst_node": "spine-2",
+      "dst_vrf": "default",
+      "network": "198.18.68.0/24",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:100"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "leaf-1"
+        ],
+        "protocols": [
+          "ebgp"
+        ]
+      },
+      "expect": {
+        "min_rows": 140,
+        "rows": [
+          {
+            "node": "leaf-1",
+            "network": "10.20.6.0/24",
+            "protocol": "ebgp",
+            "next_hop_ip": "10.0.10.1"
+          },
+          {
+            "node": "leaf-1",
+            "network": "10.20.6.0/24",
+            "protocol": "ebgp",
+            "next_hop_ip": "10.0.20.1"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "branch-1"
+        ],
+        "protocols": [
+          "ebgp"
+        ]
+      },
+      "expect": {
+        "min_rows": 70,
+        "rows": [
+          {
+            "node": "branch-1",
+            "network": "198.18.10.0/24",
+            "protocol": "ebgp",
+            "next_hop_ip": "10.0.31.1"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": [
+          "branch-1"
+        ]
+      },
+      "expect": {
+        "min_rows": 70
+      }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 28
+      }
+    },
+    {
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 28
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "multipath_consistency",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "branch-1",
+        "start_vrf": "default"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "branch-1",
+        "start_vrf": "default",
+        "dst_ip": "10.20.6.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "branch-1",
+        "start_vrf": "default",
+        "dst_ip": "10.20.6.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "prefix_tracer",
+      "params": {
+        "prefix": "10.20.6.0/24"
+      },
+      "expect": {
+        "min_rows": 12
+      }
+    },
+    {
+      "question": "ip_owners",
+      "params": {
+        "nodes": [
+          "spine-1",
+          "leaf-1",
+          "branch-1"
+        ]
+      },
+      "expect": {
+        "min_rows": 12
+      }
+    },
+    {
+      "question": "lpm_routes",
+      "params": {
+        "nodes": [
+          "branch-1"
+        ],
+        "ip": "198.18.10.1"
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          {
+            "node": "branch-1",
+            "network": "198.18.10.0/24",
+            "protocol": "ebgp"
+          }
+        ]
+      }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": [
+          "leaf-1",
+          "branch-1"
+        ]
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "checks": [
+          "no_loops",
+          "no_undefined_references",
+          "no_shadowed_filters"
+        ]
+      },
+      "expect": {
+        "passed": true,
+        "passed_count": 3,
+        "failed_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "shut_spine1_leaf1_ecmp_failover",
+      "condition": "single_spine_link_failure_preserves_reachability_via_spine2",
+      "replace_cli": {
+        "device": "leaf-1",
+        "target": "interface Ethernet1\n  no switchport\n  ip address 10.0.10.2/30",
+        "replacement": "interface Ethernet1\n  no switchport\n  shutdown\n  ip address 10.0.10.2/30"
+      },
+      "checks": [
+        {
+          "question": "lpm_routes",
+          "params": {
+            "nodes": [
+              "leaf-1"
+            ],
+            "ip": "10.20.6.1"
+          },
+          "expect": {
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "leaf-1",
+                "network": "10.20.6.0/24",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.20.1"
+              }
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "branch-1",
+            "start_vrf": "default",
+            "dst_ip": "10.20.6.1/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "accepted"
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "multipath_consistency",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "add_static_blackhole_spine1",
+      "condition": "asymmetric_spine_blackhole_triggers_multipath_inconsistency",
+      "replace_cli": {
+        "device": "spine-1",
+        "target": "ip routing\n",
+        "replacement": "ip routing\nip route 10.20.6.0/24 Null0\n"
+      },
+      "checks": [
+        {
+          "question": "lpm_routes",
+          "params": {
+            "nodes": [
+              "spine-1"
+            ],
+            "ip": "10.20.6.1"
+          },
+          "expect": {
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "spine-1",
+                "network": "10.20.6.0/24",
+                "protocol": "static"
+              }
+            ]
+          }
+        },
+        {
+          "question": "multipath_consistency",
+          "params": {},
+          "expect": {
+            "min_rows": 1
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "branch-1",
+            "start_vrf": "default",
+            "dst_ip": "10.20.6.1/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 2,
+            "rows": [
+              {
+                "disposition": "accepted"
+              },
+              {
+                "disposition": "null_routed"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

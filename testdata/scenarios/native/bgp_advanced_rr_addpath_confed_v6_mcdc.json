@@ -1,0 +1,421 @@
+{
+  "schema_version": 2,
+  "name": "bgp_advanced_rr_addpath_confed_v6_mcdc",
+  "description": "6-router dual-stack SP core (Cisco IOS + Arista EOS) exercising dual BGP Route Reflectors (cluster-id, RR split-horizon & cluster-list loop prevention), BGP Confederation (intra-confed eBGP 65100<->65200), MP-BGP IPv6 unicast, OSPFv3, OSPF multi-area (Area 0 backbone + Area 1 Stub with ABR Type-3 area range summary/not-advertise + Area 2 NSSA with redistribution + Area 3 transit virtual-link + default-information originate always + summary-address), external_bgp_announcements, dual-stack hosts, and MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "rr-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname rr-1\nipv6 unicast-routing\nip route 0.0.0.0 0.0.0.0 Null0\nip route 10.10.0.0 255.255.0.0 Null0\nip prefix-list CORE_V4 seq 10 permit 10.10.0.0/16 le 24\nip prefix-list CORE_V4 seq 20 permit 10.20.0.0/16 le 24\nroute-map RM_RR_IN permit 10\n  match ip address prefix-list CORE_V4\n  set local-preference 150\nroute-map RM_RR_IN permit 20\nroute-map RM_RR_IN_ALT permit 10\n  match ip address prefix-list CORE_V4\n  set local-preference 200\nroute-map RM_RR_IN_ALT deny 20\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\n  ipv6 address 2001:db8:0:12::1/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  ip address 10.0.13.1 255.255.255.252\n  ipv6 address 2001:db8:0:13::1/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/2\n  ip address 10.0.14.1 255.255.255.252\n  ipv6 address 2001:db8:0:14::1/64\n  ipv6 ospf 1 area 0\nrouter ospf 1\n  router-id 10.255.0.1\n  network 10.255.0.1 0.0.0.0 area 0\n  network 10.0.12.0 0.0.0.3 area 0\n  network 10.0.14.0 0.0.0.3 area 0\n  network 10.0.13.0 0.0.0.3 area 1\n  area 1 stub\n  area 1 range 10.10.0.0 255.255.0.0\n  area 1 range 10.11.0.0 255.255.0.0 not-advertise\n  default-information originate always\nipv6 router ospf 1\n  router-id 10.255.0.1\nrouter bgp 65100\n  bgp router-id 10.255.0.1\n  bgp cluster-id 10.255.0.1\n  bgp confederation identifier 65000\n  bgp confederation peers 65200\n  maximum-paths ibgp 1\n  neighbor 10.255.0.2 remote-as 65100\n  neighbor 10.255.0.2 update-source Loopback0\n  neighbor 10.255.0.3 remote-as 65100\n  neighbor 10.255.0.3 update-source Loopback0\n  neighbor 10.255.0.3 route-reflector-client\n  neighbor 10.255.0.3 route-map RM_RR_IN in\n  neighbor 10.255.0.4 remote-as 65100\n  neighbor 10.255.0.4 update-source Loopback0\n  neighbor 10.255.0.4 route-reflector-client\n  neighbor 2001:db8:ff::2 remote-as 65100\n  neighbor 2001:db8:ff::2 update-source Loopback0\n  neighbor 2001:db8:ff::3 remote-as 65100\n  neighbor 2001:db8:ff::3 update-source Loopback0\n  neighbor 2001:db8:ff::3 route-reflector-client\n  neighbor 2001:db8:ff::4 remote-as 65100\n  neighbor 2001:db8:ff::4 update-source Loopback0\n  neighbor 2001:db8:ff::4 route-reflector-client\n  address-family ipv6 unicast\n    neighbor 2001:db8:ff::2 activate\n    neighbor 2001:db8:ff::3 activate\n    neighbor 2001:db8:ff::4 activate\n    exit-address-family\n"
+    },
+    {
+      "name": "rr-2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname rr-2\nip routing\nipv6 unicast-routing\nip route 0.0.0.0/0 Null0\nip route 10.10.0.0/16 Null0\nip prefix-list CONFED_PFX seq 10 permit 10.60.0.0/16 le 24\nroute-map RM_CONFED_IN permit 10\n  match ip address prefix-list CONFED_PFX\n  set local-preference 180\nroute-map RM_CONFED_IN permit 20\nroute-map RM_CONFED_IN_ALT permit 10\n  match ip address prefix-list CONFED_PFX\n  set local-preference 120\nroute-map RM_CONFED_IN_ALT deny 20\ninterface Loopback0\n  ip address 10.255.0.2/32\n  ip ospf area 0.0.0.0\n  ipv6 address 2001:db8:ff::2/128\n  ipv6 ospf 1 area 0.0.0.0\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.2/30\n  ip ospf area 0.0.0.0\n  ipv6 address 2001:db8:0:12::2/64\n  ipv6 ospf 1 area 0.0.0.0\ninterface Ethernet2\n  no switchport\n  ip address 10.0.23.1/30\n  ip ospf area 0.0.0.1\n  ipv6 address 2001:db8:0:23::1/64\n  ipv6 ospf 1 area 0.0.0.0\ninterface Ethernet3\n  no switchport\n  ip address 10.0.25.1/30\n  ip ospf area 0.0.0.3\n  ipv6 address 2001:db8:0:25::1/64\ninterface Ethernet4\n  no switchport\n  ip address 10.0.26.1/30\n  ip ospf area 0.0.0.2\n  ipv6 address 2001:db8:0:26::1/64\n  ipv6 ospf 1 area 0.0.0.0\nrouter ospf 1\n  router-id 10.255.0.2\n  area 1 stub\n  area 1 range 10.10.0.0 255.255.0.0\n  area 1 range 10.11.0.0 255.255.0.0 not-advertise\n  area 2 nssa default-information-originate\n  area 3 virtual-link 10.255.0.6\n  summary-address 172.16.0.0 255.255.0.0\nipv6 router ospf 1\n  router-id 10.255.0.2\nrouter bgp 65100\n  router-id 10.255.0.2\n  bgp cluster-id 10.255.0.2\n  bgp confederation identifier 65000\n  bgp confederation peers 65200\n  maximum-paths 1\n  neighbor 10.255.0.1 remote-as 65100\n  neighbor 10.255.0.1 update-source Loopback0\n  neighbor 10.255.0.3 remote-as 65100\n  neighbor 10.255.0.3 update-source Loopback0\n  neighbor 10.255.0.3 route-reflector-client\n  neighbor 10.255.0.4 remote-as 65100\n  neighbor 10.255.0.4 update-source Loopback0\n  neighbor 10.255.0.4 route-reflector-client\n  neighbor 10.0.25.2 remote-as 65200\n  neighbor 10.0.25.2 route-map RM_CONFED_IN in\n  neighbor 2001:db8:ff::1 remote-as 65100\n  neighbor 2001:db8:ff::1 update-source Loopback0\n  neighbor 2001:db8:ff::3 remote-as 65100\n  neighbor 2001:db8:ff::3 update-source Loopback0\n  neighbor 2001:db8:ff::3 route-reflector-client\n  neighbor 2001:db8:ff::4 remote-as 65100\n  neighbor 2001:db8:ff::4 update-source Loopback0\n  neighbor 2001:db8:ff::4 route-reflector-client\n  neighbor 2001:db8:0:25::2 remote-as 65200\n  address-family ipv6 unicast\n    neighbor 2001:db8:ff::1 activate\n    neighbor 2001:db8:ff::3 activate\n    neighbor 2001:db8:ff::4 activate\n    neighbor 2001:db8:0:25::2 activate\n"
+    },
+    {
+      "name": "pe-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname pe-1\nipv6 unicast-routing\ninterface Loopback0\n  ip address 10.255.0.3 255.255.255.255\n  ipv6 address 2001:db8:ff::3/128\n  ipv6 ospf 1 area 0\ninterface Loopback1\n  ip address 10.11.1.1 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 10.0.13.2 255.255.255.252\n  ipv6 address 2001:db8:0:13::2/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  ip address 10.0.23.2 255.255.255.252\n  ipv6 address 2001:db8:0:23::2/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/2\n  ip address 10.10.1.1 255.255.255.0\n  ipv6 address 2001:db8:10:1::1/64\ninterface GigabitEthernet0/3\n  ip address 192.0.2.1 255.255.255.252\n  ipv6 address 2001:db8:e0::1/64\nrouter ospf 1\n  router-id 10.255.0.3\n  network 10.255.0.3 0.0.0.0 area 1\n  network 10.0.13.0 0.0.0.3 area 1\n  network 10.0.23.0 0.0.0.3 area 1\n  network 10.10.1.0 0.0.0.255 area 1\n  network 10.11.1.0 0.0.0.255 area 1\n  area 1 stub\nipv6 router ospf 1\n  router-id 10.255.0.3\nrouter bgp 65100\n  bgp router-id 10.255.0.3\n  bgp confederation identifier 65000\n  bgp confederation peers 65200\n  maximum-paths ibgp 1\n  network 10.10.1.0 mask 255.255.255.0\n  aggregate-address 10.10.0.0 255.255.0.0 summary-only\n  neighbor 10.255.0.1 remote-as 65100\n  neighbor 10.255.0.1 update-source Loopback0\n  neighbor 10.255.0.2 remote-as 65100\n  neighbor 10.255.0.2 update-source Loopback0\n  neighbor 192.0.2.2 remote-as 65999\n  neighbor 2001:db8:ff::1 remote-as 65100\n  neighbor 2001:db8:ff::1 update-source Loopback0\n  neighbor 2001:db8:ff::2 remote-as 65100\n  neighbor 2001:db8:ff::2 update-source Loopback0\n  neighbor 2001:db8:e0::2 remote-as 65999\n  address-family ipv6 unicast\n    network 2001:db8:10:1::/64\n    neighbor 2001:db8:ff::1 activate\n    neighbor 2001:db8:ff::2 activate\n    neighbor 2001:db8:e0::2 activate\n    exit-address-family\n"
+    },
+    {
+      "name": "pe-2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname pe-2\nip routing\nipv6 unicast-routing\ninterface Loopback0\n  ip address 10.255.0.4/32\n  ip ospf area 0.0.0.0\n  ipv6 address 2001:db8:ff::4/128\n  ipv6 ospf 1 area 0.0.0.0\ninterface Ethernet1\n  no switchport\n  ip address 10.0.14.2/30\n  ip ospf area 0.0.0.0\n  ipv6 address 2001:db8:0:14::2/64\n  ipv6 ospf 1 area 0.0.0.0\ninterface Ethernet3\n  no switchport\n  ip address 10.20.1.1/24\n  ipv6 address 2001:db8:20:1::1/64\nrouter ospf 1\n  router-id 10.255.0.4\nipv6 router ospf 1\n  router-id 10.255.0.4\nrouter bgp 65100\n  router-id 10.255.0.4\n  bgp confederation identifier 65000\n  bgp confederation peers 65200\n  maximum-paths 1\n  network 10.20.1.0/24\n  neighbor 10.255.0.1 remote-as 65100\n  neighbor 10.255.0.1 update-source Loopback0\n  neighbor 10.255.0.2 remote-as 65100\n  neighbor 10.255.0.2 update-source Loopback0\n  neighbor 2001:db8:ff::1 remote-as 65100\n  neighbor 2001:db8:ff::1 update-source Loopback0\n  neighbor 2001:db8:ff::2 remote-as 65100\n  neighbor 2001:db8:ff::2 update-source Loopback0\n  address-family ipv6 unicast\n    network 2001:db8:20:1::/64\n    neighbor 2001:db8:ff::1 activate\n    neighbor 2001:db8:ff::2 activate\n"
+    },
+    {
+      "name": "confed-asbr-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname confed-asbr-1\nip routing\nipv6 unicast-routing\ninterface Loopback0\n  ip address 10.255.0.5/32\n  ip ospf area 0.0.0.3\n  ipv6 address 2001:db8:ff::5/128\n  ipv6 ospf 1 area 0.0.0.0\ninterface Ethernet1\n  no switchport\n  ip address 10.0.25.2/30\n  ip ospf area 0.0.0.3\n  ipv6 address 2001:db8:0:25::2/64\ninterface Ethernet3\n  no switchport\n  ip address 10.0.56.1/30\n  ip ospf area 0.0.0.3\n  ipv6 address 2001:db8:0:56::1/64\n  ipv6 ospf 1 area 0.0.0.0\ninterface Ethernet4\n  no switchport\n  ip address 10.60.1.1/24\n  ipv6 address 2001:db8:60:1::1/64\nrouter ospf 1\n  router-id 10.255.0.5\nipv6 router ospf 1\n  router-id 10.255.0.5\nrouter bgp 65200\n  router-id 10.255.0.5\n  bgp confederation identifier 65000\n  bgp confederation peers 65100\n  network 10.60.1.0/24\n  neighbor 10.0.25.1 remote-as 65100\n  neighbor 10.0.56.2 remote-as 65200\n  neighbor 2001:db8:0:25::1 remote-as 65100\n  neighbor 2001:db8:0:56::2 remote-as 65200\n  address-family ipv6 unicast\n    network 2001:db8:60:1::/64\n    neighbor 2001:db8:0:25::1 activate\n    neighbor 2001:db8:0:56::2 activate\n"
+    },
+    {
+      "name": "nssa-pe-2",
+      "platform": "CISCO_IOS",
+      "config": "hostname nssa-pe-2\nipv6 unicast-routing\nip route 172.16.1.0 255.255.255.0 Null0\ninterface Loopback0\n  ip address 10.255.0.6 255.255.255.255\n  ipv6 address 2001:db8:ff::6/128\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/0\n  ip address 10.0.26.2 255.255.255.252\n  ipv6 address 2001:db8:0:26::2/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  ip address 10.0.56.2 255.255.255.252\n  ipv6 address 2001:db8:0:56::2/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/2\n  ip address 10.60.2.1 255.255.255.0\n  ipv6 address 2001:db8:60:2::1/64\nrouter ospf 1\n  router-id 10.255.0.6\n  network 10.255.0.6 0.0.0.0 area 2\n  network 10.0.26.0 0.0.0.3 area 2\n  network 10.0.56.0 0.0.0.3 area 3\n  area 2 nssa\n  area 3 virtual-link 10.255.0.2\n  redistribute static subnets\nipv6 router ospf 1\n  router-id 10.255.0.6\nrouter bgp 65200\n  bgp router-id 10.255.0.6\n  bgp confederation identifier 65000\n  bgp confederation peers 65100\n  network 10.60.2.0 mask 255.255.255.0\n  neighbor 10.0.56.1 remote-as 65200\n  neighbor 2001:db8:0:56::1 remote-as 65200\n  address-family ipv6 unicast\n    network 2001:db8:60:2::/64\n    neighbor 2001:db8:0:56::1 activate\n    exit-address-family\n"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "host-v4v6-a",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.10.1.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:10:1::10/64"
+      ],
+      "gateway_ipv4": "10.10.1.1",
+      "gateway_ipv6": "2001:db8:10:1::1"
+    },
+    {
+      "name": "host-v4v6-b",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.20.1.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:20:1::10/64"
+      ],
+      "gateway_ipv4": "10.20.1.1",
+      "gateway_ipv6": "2001:db8:20:1::1"
+    }
+  ],
+  "external_bgp_announcements": [
+    {
+      "dst_node": "pe-1",
+      "dst_vrf": "default",
+      "network": "198.51.100.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:1"
+      ]
+    },
+    {
+      "dst_node": "pe-1",
+      "dst_vrf": "default",
+      "network": "2001:db8:999::/48",
+      "next_hop_ip": "2001:db8:e0::2",
+      "src_ip": "2001:db8:e0::2",
+      "as_path": [
+        65999
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": [
+        "65999:6"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "bgp_session_status",
+      "params": {
+        "status": [
+          "ESTABLISHED"
+        ]
+      },
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "ospf_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "ospf_area_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "ospf_process_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "question": "ospf_interface_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "pe-2"
+        ]
+      },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          {
+            "node": "pe-2",
+            "network": "10.60.1.0/24"
+          },
+          {
+            "node": "pe-2",
+            "network": "10.10.0.0/16"
+          },
+          {
+            "node": "pe-2",
+            "network": "2001:db8:10:1::/64"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "pe-1"
+        ]
+      },
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          {
+            "node": "pe-1",
+            "network": "0.0.0.0/0"
+          },
+          {
+            "node": "pe-1",
+            "network": "10.20.1.0/24"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": [
+          "pe-2"
+        ]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "pe-1",
+        "start_vrf": "default"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "pe-1",
+        "start_vrf": "default",
+        "family": "ipv6"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "pe-1",
+        "start_vrf": "default",
+        "dst_ip": "10.20.1.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "pe-1",
+        "start_vrf": "default",
+        "dst_ipv6": "2001:db8:20:1::1/128",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "pe-1",
+        "start_vrf": "default",
+        "src_ip": "10.10.1.1",
+        "dst_ip": "10.20.1.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "pe-1",
+        "start_vrf": "default",
+        "src_ip": "2001:db8:10:1::1",
+        "dst_ip": "2001:db8:20:1::1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "multipath_consistency",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "prefix_tracer",
+      "params": {
+        "prefix": "10.60.1.0/24"
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "rr-1"
+        ],
+        "policies": [
+          "RM_RR_IN"
+        ],
+        "action": "permit"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "rr-2"
+        ],
+        "policy_a": "RM_CONFED_IN",
+        "policy_b": "RM_CONFED_IN_ALT"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "dual_rr_failover_shut_rr1_pe1_link",
+      "condition": "single_rr_link_failure_preserves_ibgp_reflection_via_rr2",
+      "replace_cli": {
+        "device": "rr-1",
+        "target": "interface GigabitEthernet0/1\n  ip address 10.0.13.1 255.255.255.252",
+        "replacement": "interface GigabitEthernet0/1\n  shutdown\n  ip address 10.0.13.1 255.255.255.252"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "pe-1",
+            "start_vrf": "default",
+            "src_ip": "10.10.1.1",
+            "dst_ip": "10.20.1.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "pe-1",
+            "start_vrf": "default",
+            "src_ip": "2001:db8:10:1::1",
+            "dst_ip": "2001:db8:20:1::1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "ospf_area1_stub_flag_mismatch",
+      "condition": "removing_area1_stub_on_pe1_breaks_ospf_area1_compatibility",
+      "replace_cli": {
+        "device": "pe-1",
+        "target": "  area 1 stub\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "ospf_session_compatibility",
+          "params": {
+            "nodes": [
+              "pe-1"
+            ]
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}
