@@ -1354,6 +1354,7 @@ mod tests {
             Arc::new(hier_config_ir::NetworkObjectGroup {
                 name: "CORP_NET".to_string(),
                 prefixes: vec!["10.0.0.0/16".parse().expect("prefix")],
+                ipv6_prefixes: Vec::new(),
                 fqdns: Vec::new(),
                 nested_groups: Vec::new(),
             }),

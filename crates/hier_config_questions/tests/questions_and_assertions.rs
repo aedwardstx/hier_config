@@ -761,6 +761,9 @@ interface GigabitEthernet0/1
                 icmp_type: None,
                 icmp_code: None,
                 log: false,
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
             }],
         },
     );

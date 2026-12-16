@@ -1971,6 +1971,9 @@ fn parse_ipv6_acl_line(line: &str) -> Option<Ipv6AclLine> {
         icmp_type,
         icmp_code,
         log,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
     })
 }
 

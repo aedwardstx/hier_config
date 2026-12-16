@@ -1390,12 +1390,14 @@ fn run_acl_scale_once() -> Result<RunOutcome, String> {
     let mut src_og = NetworkObjectGroup {
         name: "SRC_1K".to_owned(),
         prefixes: Vec::with_capacity(1_000),
+        ipv6_prefixes: Vec::new(),
         fqdns: Vec::new(),
         nested_groups: Vec::new(),
     };
     let mut dst_og = NetworkObjectGroup {
         name: "DST_1K".to_owned(),
         prefixes: Vec::with_capacity(1_000),
+        ipv6_prefixes: Vec::new(),
         fqdns: Vec::new(),
         nested_groups: Vec::new(),
     };

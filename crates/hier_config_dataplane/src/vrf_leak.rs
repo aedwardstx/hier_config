@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hier_config_ir::{
     CrossVrfRouteProvenance, NeutralConfig, RoutePolicyContext, VrfLeakMechanism,
-    evaluate_route_policy_with_acls,
+    evaluate_route_policy_with_all_acls,
 };
 
 use crate::rib::{EBGP_ADMIN_DISTANCE, RibNextHop, RibRoute, VrfRib};
@@ -85,13 +85,14 @@ fn evaluate_optional_leak_policy(
         origin: None,
         tag: None,
     };
-    evaluate_route_policy_with_acls(
+    evaluate_route_policy_with_all_acls(
         pol,
         &mut ctx,
         &config.prefix_lists,
         &config.community_lists,
         &config.as_path_lists,
         &config.ipv4_acls,
+        &config.ipv6_acls,
     )
 }
 

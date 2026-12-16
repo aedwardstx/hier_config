@@ -1744,6 +1744,9 @@ fn finalize_v6_filters(
                 icmp_type: term.icmp_type,
                 icmp_code: term.icmp_code,
                 log: term.log,
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
             });
         }
         if !lines.is_empty() {

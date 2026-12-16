@@ -991,6 +991,12 @@ impl CanonicalIpv6Acl {
                 icmp_type: hot.icmp_type(),
                 icmp_code: hot.icmp_code(),
                 log: hot.log(),
+                src_object_group: meta
+                    .and_then(|m| m.src_object_group.as_deref().map(ToOwned::to_owned)),
+                dst_object_group: meta
+                    .and_then(|m| m.dst_object_group.as_deref().map(ToOwned::to_owned)),
+                service_object_group: meta
+                    .and_then(|m| m.service_object_group.as_deref().map(ToOwned::to_owned)),
             });
         }
         Ipv6AccessList {

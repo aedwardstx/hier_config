@@ -804,7 +804,218 @@ pub fn filter_line_reachability_with_config(
     filter_line_reachability(arena, &expanded)
 }
 
+/// Evaluates an IPv6 [`Ipv6AccessList`] after expanding any network or service
+/// object-group references against `config`.
+#[must_use]
+pub fn test_ipv6_filter_with_config(
+    config: &NeutralConfig,
+    acl: &Ipv6AccessList,
+    flow: Flow,
+) -> FilterResult {
+    let expanded = crate::nat_pbr::expand_ipv6_object_groups_cow(config, acl);
+    test_ipv6_filter(&expanded, flow)
+}
+
+/// Identifies shadowed or unreachable lines in an IPv6 [`Ipv6AccessList`] after
+/// expanding any network or service object-group references against `config`.
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn ipv6_filter_line_reachability_with_config(
+    arena: &mut BddArena,
+    config: &NeutralConfig,
+    acl: &Ipv6AccessList,
+) -> Result<Vec<ShadowedLine>, BddLimitError> {
+    let expanded = crate::nat_pbr::expand_ipv6_object_groups_cow(config, acl);
+    ipv6_filter_line_reachability(arena, &expanded)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ipv6LineBbox {
+    proto: Option<u8>,
+    src_lo: u128,
+    src_hi: u128,
+    dst_lo: u128,
+    dst_hi: u128,
+    src_port_lo: u16,
+    src_port_hi: u16,
+    dst_port_lo: u16,
+    dst_port_hi: u16,
+    exact_dst_port: Option<u16>,
+    invalid_field: bool,
+}
+
+impl Ipv6LineBbox {
+    fn from_line(line: &Ipv6AclLine) -> Self {
+        let mut invalid_field = false;
+        let (src_lo, src_hi) = match line.src_prefix {
+            Some(pfx) if pfx.prefix_len() <= 128 => {
+                let net = pfx.canonical().addr().to_bits();
+                let mask = if pfx.prefix_len() == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - pfx.prefix_len())
+                };
+                (net, net | !mask)
+            }
+            Some(_) => {
+                invalid_field = true;
+                (0, 0)
+            }
+            None => (0, u128::MAX),
+        };
+        let (dst_lo, dst_hi) = match line.dst_prefix {
+            Some(pfx) if pfx.prefix_len() <= 128 => {
+                let net = pfx.canonical().addr().to_bits();
+                let mask = if pfx.prefix_len() == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - pfx.prefix_len())
+                };
+                (net, net | !mask)
+            }
+            Some(_) => {
+                invalid_field = true;
+                (0, 0)
+            }
+            None => (0, u128::MAX),
+        };
+        let (src_port_lo, src_port_hi) = port_list_bounds(&line.src_ports);
+        let (dst_port_lo, dst_port_hi) = port_list_bounds(&line.dst_ports);
+        let exact_dst_port =
+            if line.dst_ports.len() == 1 && line.dst_ports[0].start() == line.dst_ports[0].end() {
+                Some(line.dst_ports[0].start())
+            } else {
+                None
+            };
+        Self {
+            proto: line.protocol.to_number(),
+            src_lo,
+            src_hi,
+            dst_lo,
+            dst_hi,
+            src_port_lo,
+            src_port_hi,
+            dst_port_lo,
+            dst_port_hi,
+            exact_dst_port,
+            invalid_field,
+        }
+    }
+
+    #[inline]
+    const fn overlaps(self, other: Self) -> bool {
+        if let (Some(a), Some(b)) = (self.proto, other.proto)
+            && a != b
+        {
+            return false;
+        }
+        self.src_lo <= other.src_hi
+            && other.src_lo <= self.src_hi
+            && self.dst_lo <= other.dst_hi
+            && other.dst_lo <= self.dst_hi
+            && self.dst_port_lo <= other.dst_port_hi
+            && other.dst_port_lo <= self.dst_port_hi
+            && self.src_port_lo <= other.src_port_hi
+            && other.src_port_lo <= self.src_port_hi
+    }
+}
+
+fn get_or_encode_ipv6_line(
+    arena: &mut BddArena,
+    lines: &[Ipv6AclLine],
+    cache: &mut [Option<BddId>],
+    idx: usize,
+) -> Result<BddId, BddLimitError> {
+    if let Some(bdd) = cache[idx] {
+        return Ok(bdd);
+    }
+    let bdd = encode_ipv6_line(arena, &lines[idx])?;
+    cache[idx] = Some(bdd);
+    Ok(bdd)
+}
+
+struct Ipv6ReachabilityIndex {
+    bboxes: Vec<Ipv6LineBbox>,
+    exact_buckets: FxHashMap<(u8, u16), Vec<usize>>,
+    proto_exact_ports: FxHashMap<u8, Vec<usize>>,
+    proto_wildcard_port: FxHashMap<u8, Vec<usize>>,
+    any_proto_lines: Vec<usize>,
+    proto_seen: [u64; 4],
+}
+
+impl Ipv6ReachabilityIndex {
+    fn new(lines: &[Ipv6AclLine]) -> Self {
+        let bboxes = lines.iter().map(Ipv6LineBbox::from_line).collect();
+        Self {
+            bboxes,
+            exact_buckets: FxHashMap::default(),
+            proto_exact_ports: FxHashMap::default(),
+            proto_wildcard_port: FxHashMap::default(),
+            any_proto_lines: Vec::new(),
+            proto_seen: [0u64; 4],
+        }
+    }
+
+    fn extend_overlapping(&self, list: &[usize], bbox: Ipv6LineBbox, out: &mut Vec<usize>) {
+        for &j in list {
+            if self.bboxes[j].overlaps(bbox) {
+                out.push(j);
+            }
+        }
+    }
+
+    fn collect_candidates(&self, idx: usize, out: &mut Vec<usize>) -> bool {
+        out.clear();
+        let bbox = self.bboxes[idx];
+        if let Some(proto) = bbox.proto {
+            self.extend_overlapping(&self.any_proto_lines, bbox, out);
+            if let Some(list) = self.proto_wildcard_port.get(&proto) {
+                self.extend_overlapping(list, bbox, out);
+            }
+            if let Some(port) = bbox.exact_dst_port {
+                if let Some(list) = self.exact_buckets.get(&(proto, port)) {
+                    self.extend_overlapping(list, bbox, out);
+                }
+            } else if let Some(list) = self.proto_exact_ports.get(&proto) {
+                self.extend_overlapping(list, bbox, out);
+            }
+        } else {
+            if self.any_proto_lines.is_empty() && !all_protos_seen(&self.proto_seen) {
+                return false;
+            }
+            for (j, earlier) in self.bboxes.iter().enumerate().take(idx) {
+                if earlier.overlaps(bbox) {
+                    out.push(j);
+                }
+            }
+        }
+        true
+    }
+
+    fn insert(&mut self, idx: usize) {
+        let bbox = self.bboxes[idx];
+        if let Some(proto) = bbox.proto {
+            mark_proto_seen(&mut self.proto_seen, proto);
+            if let Some(port) = bbox.exact_dst_port {
+                self.exact_buckets
+                    .entry((proto, port))
+                    .or_default()
+                    .push(idx);
+                self.proto_exact_ports.entry(proto).or_default().push(idx);
+            } else {
+                self.proto_wildcard_port.entry(proto).or_default().push(idx);
+            }
+        } else {
+            self.any_proto_lines.push(idx);
+        }
+    }
+}
+
 /// Identifies shadowed or unreachable lines in an IPv6 [`Ipv6AccessList`].
+///
+/// Mirrors [`filter_line_reachability`] with exact 128-bit prefix and
+/// protocol/port bounding-box indexing plus restricted ROBDD differences.
 ///
 /// # Errors
 /// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
@@ -812,41 +1023,70 @@ pub fn ipv6_filter_line_reachability(
     arena: &mut BddArena,
     acl: &Ipv6AccessList,
 ) -> Result<Vec<ShadowedLine>, BddLimitError> {
-    let compiled = compile_ipv6_acl_to_bdds(arena, acl)?;
-    let names: Vec<Option<String>> = acl.lines.iter().map(|l| l.name.clone()).collect();
-    collect_shadowed_lines(arena, &compiled, &names)
-}
-
-fn collect_shadowed_lines(
-    arena: &mut BddArena,
-    compiled: &CompiledAcl,
-    names: &[Option<String>],
-) -> Result<Vec<ShadowedLine>, BddLimitError> {
+    if acl.lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut index = Ipv6ReachabilityIndex::new(&acl.lines);
+    let mut encoded_cache: Vec<Option<BddId>> = vec![None; acl.lines.len()];
+    let mut candidates: Vec<usize> = Vec::new();
     let mut shadowed = Vec::new();
-    for (idx, &effective) in compiled.effective_line_bdds.iter().enumerate() {
-        if arena.is_sat(effective) {
-            continue;
-        }
-        let raw = compiled.line_bdds[idx];
-        let independently_unmatchable = !arena.is_sat(raw);
-        let mut blocking_lines = Vec::new();
-        if !independently_unmatchable {
-            for (earlier_idx, &earlier_eff) in
-                compiled.effective_line_bdds[..idx].iter().enumerate()
-            {
-                let overlap = arena.and(earlier_eff, raw)?;
-                if arena.is_sat(overlap) {
-                    blocking_lines.push(earlier_idx);
-                }
+
+    for (idx, line) in acl.lines.iter().enumerate() {
+        let bbox = index.bboxes[idx];
+        if bbox.invalid_field {
+            let raw = get_or_encode_ipv6_line(arena, &acl.lines, &mut encoded_cache, idx)?;
+            if !arena.is_sat(raw) {
+                shadowed.push(ShadowedLine {
+                    line_index: idx,
+                    line_name: line.name.clone(),
+                    blocking_lines: Vec::new(),
+                    independently_unmatchable: true,
+                });
+                continue;
             }
         }
-        shadowed.push(ShadowedLine {
-            line_index: idx,
-            line_name: names.get(idx).cloned().flatten(),
-            blocking_lines,
-            independently_unmatchable,
-        });
+
+        let might_be_shadowed = index.collect_candidates(idx, &mut candidates);
+        if might_be_shadowed && !candidates.is_empty() {
+            candidates.sort_unstable();
+            let raw_i = get_or_encode_ipv6_line(arena, &acl.lines, &mut encoded_cache, idx)?;
+            if !arena.is_sat(raw_i) {
+                shadowed.push(ShadowedLine {
+                    line_index: idx,
+                    line_name: line.name.clone(),
+                    blocking_lines: Vec::new(),
+                    independently_unmatchable: true,
+                });
+                continue;
+            }
+            let mut remaining = raw_i;
+            let mut local_blockers: Vec<usize> = Vec::new();
+            for &earlier_idx in &candidates {
+                let raw_j =
+                    get_or_encode_ipv6_line(arena, &acl.lines, &mut encoded_cache, earlier_idx)?;
+                let hit = arena.and(raw_j, remaining)?;
+                if arena.is_sat(hit) {
+                    local_blockers.push(earlier_idx);
+                    remaining = arena.diff(remaining, hit)?;
+                    if !arena.is_sat(remaining) {
+                        break;
+                    }
+                }
+            }
+            if !arena.is_sat(remaining) {
+                shadowed.push(ShadowedLine {
+                    line_index: idx,
+                    line_name: line.name.clone(),
+                    blocking_lines: local_blockers,
+                    independently_unmatchable: false,
+                });
+                continue;
+            }
+        }
+
+        index.insert(idx);
     }
+
     Ok(shadowed)
 }
 

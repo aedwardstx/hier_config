@@ -93,6 +93,7 @@ fn build_nested_object_group_config() -> NeutralConfig {
         std::sync::Arc::new(NetworkObjectGroup {
             name: "CORP_ALL".to_string(),
             prefixes: vec![v4_prefix("192.0.2.0/25")],
+            ipv6_prefixes: Vec::new(),
             fqdns: Vec::new(),
             nested_groups: vec!["CORP_EXTRA".to_string(), "CYCLE_A".to_string()],
         }),
@@ -102,6 +103,7 @@ fn build_nested_object_group_config() -> NeutralConfig {
         std::sync::Arc::new(NetworkObjectGroup {
             name: "CORP_EXTRA".to_string(),
             prefixes: vec![v4_prefix("198.51.100.10/32")],
+            ipv6_prefixes: Vec::new(),
             fqdns: Vec::new(),
             nested_groups: Vec::new(),
         }),
@@ -111,6 +113,7 @@ fn build_nested_object_group_config() -> NeutralConfig {
         std::sync::Arc::new(NetworkObjectGroup {
             name: "CYCLE_A".to_string(),
             prefixes: vec![v4_prefix("203.0.113.10/32")],
+            ipv6_prefixes: Vec::new(),
             fqdns: Vec::new(),
             nested_groups: vec!["CYCLE_B".to_string()],
         }),
@@ -120,6 +123,7 @@ fn build_nested_object_group_config() -> NeutralConfig {
         std::sync::Arc::new(NetworkObjectGroup {
             name: "CYCLE_B".to_string(),
             prefixes: vec![v4_prefix("203.0.113.11/32")],
+            ipv6_prefixes: Vec::new(),
             fqdns: Vec::new(),
             nested_groups: vec!["CYCLE_A".to_string()],
         }),

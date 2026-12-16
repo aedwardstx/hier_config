@@ -688,6 +688,9 @@ fn ipv6_acl_evaluation_and_shadowed_lines() {
                 icmp_type: None,
                 icmp_code: None,
                 log: false,
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
             },
             Ipv6AclLine {
                 name: Some("shadowed-v6".to_string()),
@@ -702,6 +705,9 @@ fn ipv6_acl_evaluation_and_shadowed_lines() {
                 icmp_type: None,
                 icmp_code: None,
                 log: false,
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
             },
         ],
     };
@@ -924,6 +930,9 @@ fn host_endpoint_acls_and_ipv6_egress() {
             icmp_type: None,
             icmp_code: None,
             log: false,
+            src_object_group: None,
+            dst_object_group: None,
+            service_object_group: None,
         }],
     });
 

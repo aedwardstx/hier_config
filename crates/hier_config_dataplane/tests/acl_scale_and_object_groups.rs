@@ -149,6 +149,9 @@ fn packed_acl_line_sizes_and_lossless_round_trip() {
                 icmp_type: None,
                 icmp_code: None,
                 log: true,
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
             },
             Ipv6AclLine {
                 name: Some("junos-term-v6-nd".to_string()),
@@ -163,6 +166,9 @@ fn packed_acl_line_sizes_and_lossless_round_trip() {
                 icmp_type: Some(135),
                 icmp_code: Some(0),
                 log: false,
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
             },
         ],
     };
@@ -463,6 +469,7 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
         Arc::new(NetworkObjectGroup {
             name: "NET_A".to_string(),
             prefixes: vec![v4("192.0.2.0/24")],
+            ipv6_prefixes: Vec::new(),
             fqdns: Vec::new(),
             nested_groups: vec!["NET_B".to_string()],
         }),
@@ -472,6 +479,7 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
         Arc::new(NetworkObjectGroup {
             name: "NET_B".to_string(),
             prefixes: vec![v4("198.51.100.0/24")],
+            ipv6_prefixes: Vec::new(),
             fqdns: Vec::new(),
             nested_groups: vec!["NET_A".to_string()],
         }),
@@ -482,6 +490,7 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
         Arc::new(NetworkObjectGroup {
             name: "EMPTY_A".to_string(),
             prefixes: Vec::new(),
+            ipv6_prefixes: Vec::new(),
             fqdns: Vec::new(),
             nested_groups: vec!["EMPTY_B".to_string()],
         }),
@@ -491,6 +500,7 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
         Arc::new(NetworkObjectGroup {
             name: "EMPTY_B".to_string(),
             prefixes: Vec::new(),
+            ipv6_prefixes: Vec::new(),
             fqdns: Vec::new(),
             nested_groups: vec!["EMPTY_A".to_string()],
         }),

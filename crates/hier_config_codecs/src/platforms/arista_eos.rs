@@ -1527,6 +1527,9 @@ fn parse_eos_ipv6_acl_line(text: &str) -> Option<Ipv6AclLine> {
         icmp_type: tail.icmp_type,
         icmp_code: tail.icmp_code,
         log: tail.log,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
     })
 }
 

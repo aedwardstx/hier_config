@@ -654,6 +654,24 @@ fn collect_policy_runtime_unknowns(
             }
         }
     }
+    for acl in model.ipv6_acls.values() {
+        for line in &acl.lines {
+            for group_name in line
+                .src_object_group
+                .iter()
+                .chain(line.dst_object_group.iter())
+            {
+                let mut visiting = BTreeSet::new();
+                collect_unresolved_group_fqdns(
+                    model,
+                    group_name,
+                    resolutions,
+                    &mut visiting,
+                    &mut out,
+                );
+            }
+        }
+    }
     out.into_iter().collect()
 }
 

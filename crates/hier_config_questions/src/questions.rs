@@ -25,10 +25,11 @@ use hier_config_dataplane::{
     HeaderSpace, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
     MAX_TRACEROUTE_HOPS, PackedRibEntry, PackedVrfRib, PortRange as HsPortRange, PrefixId,
     RouteArena, RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch,
-    Trace, TracerouteEngine, encode_ipv4_acl_line, encode_ipv6_acl_line, expand_object_groups_cow,
-    filter_line_reachability, ipv6_filter_line_reachability,
-    resolve_network_object_group_with_resolutions, resolve_service_object_group, test_filter,
-    test_ipv6_filter, zone_policy_line_reachability_with_resolutions,
+    Trace, TracerouteEngine, encode_ipv4_acl_line, encode_ipv6_acl_line,
+    expand_ipv6_object_groups_cow, expand_object_groups_cow, filter_line_reachability,
+    ipv6_filter_line_reachability, resolve_network_object_group_with_resolutions,
+    resolve_service_object_group, test_filter, test_ipv6_filter,
+    zone_policy_line_reachability_with_resolutions,
 };
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpPrefix as IrIpPrefix, StructureId, StructureKind, SwitchportMode,
@@ -1322,7 +1323,8 @@ impl TestFiltersQuestion {
                     if !matches_filter_list(&self.filters, acl_name) {
                         continue;
                     }
-                    let res = test_ipv6_filter(acl, self.flow);
+                    let expanded = expand_ipv6_object_groups_cow(&device.model, acl);
+                    let res = test_ipv6_filter(&expanded, self.flow);
                     rows.push(
                         AnswerRow::new()
                             .with_value("node", node_name.clone())
@@ -1762,7 +1764,7 @@ impl SearchFiltersQuestion {
 struct DeduplicatedAcls<'a> {
     unique_v4: Vec<hier_config_ir::IpAccessList>,
     v4_refs: Vec<(&'a str, &'a str, usize)>,
-    unique_v6: Vec<&'a hier_config_ir::Ipv6AccessList>,
+    unique_v6: Vec<hier_config_ir::Ipv6AccessList>,
     v6_refs: Vec<(&'a str, &'a str, usize)>,
 }
 
@@ -1777,7 +1779,7 @@ fn collect_deduplicated_acls<'a>(
     let mut v4_index: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut v4_refs: Vec<(&'a str, &'a str, usize)> = Vec::new();
 
-    let mut unique_v6: Vec<&'a hier_config_ir::Ipv6AccessList> = Vec::new();
+    let mut unique_v6: Vec<hier_config_ir::Ipv6AccessList> = Vec::new();
     let mut v6_index: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut v6_refs: Vec<(&'a str, &'a str, usize)> = Vec::new();
 
@@ -1811,14 +1813,16 @@ fn collect_deduplicated_acls<'a>(
                 if !matches_filter_list(filters, acl_name) {
                     continue;
                 }
-                let bucket = v6_index.entry(acl.lines.len()).or_default();
-                let uid = if let Some(&existing) =
-                    bucket.iter().find(|&&u| unique_v6[u].lines == acl.lines)
+                let expanded = expand_ipv6_object_groups_cow(&device.model, acl);
+                let bucket = v6_index.entry(expanded.lines.len()).or_default();
+                let uid = if let Some(&existing) = bucket
+                    .iter()
+                    .find(|&&u| unique_v6[u].lines == expanded.lines)
                 {
                     existing
                 } else {
                     let id = unique_v6.len();
-                    unique_v6.push(acl);
+                    unique_v6.push(expanded.into_owned());
                     bucket.push(id);
                     id
                 };
@@ -2193,6 +2197,91 @@ fn search_ipv4_acl_witness(
     Ok(None)
 }
 
+fn intersect_v6_prefix_with_header(
+    line_pfx: Option<hier_config_ir::Ipv6Prefix>,
+    header_prefixes: &[HsIpPrefix],
+) -> Option<std::net::Ipv6Addr> {
+    let (l_lo, l_hi) = match line_pfx {
+        Some(p) if p.prefix_len() <= 128 => {
+            let net = p.canonical().addr().to_bits();
+            let mask = if p.prefix_len() == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - p.prefix_len())
+            };
+            (net, net | !mask)
+        }
+        Some(_) => return None,
+        None => (0u128, u128::MAX),
+    };
+    if header_prefixes.is_empty() {
+        return Some(std::net::Ipv6Addr::from_bits(l_lo));
+    }
+    for p in header_prefixes {
+        if let HsIpPrefix::V6(hp) = *p {
+            let h_net = hp.addr().to_bits();
+            let h_mask = if hp.prefix_len() == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - hp.prefix_len())
+            };
+            let h_lo = h_net & h_mask;
+            let h_hi = h_lo | !h_mask;
+            let lo = l_lo.max(h_lo);
+            let hi = l_hi.min(h_hi);
+            if lo <= hi {
+                return Some(std::net::Ipv6Addr::from_bits(lo));
+            }
+        }
+    }
+    None
+}
+
+fn direct_ipv6_line_header_witness(
+    line: &hier_config_ir::Ipv6AclLine,
+    headers: &HeaderConstraint,
+) -> Option<Flow> {
+    let src_ip = intersect_v6_prefix_with_header(line.src_prefix, &headers.src_prefixes)?;
+    let dst_ip = intersect_v6_prefix_with_header(line.dst_prefix, &headers.dst_prefixes)?;
+    let ip_protocol = intersect_u8_with_header(line.protocol.to_number(), &headers.ip_protocols)?;
+    let src_port = intersect_ports_with_header(&line.src_ports, &headers.src_ports)?;
+    let dst_port = intersect_ports_with_header(&line.dst_ports, &headers.dst_ports)?;
+    let icmp_type = intersect_u8_with_header(line.icmp_type, &headers.icmp_types)?;
+    let icmp_code = intersect_u8_with_header(line.icmp_code, &headers.icmp_codes)?;
+    let tcp_flags = intersect_tcp_flags_with_header(line.tcp_flags, headers.tcp_flags)?;
+    Some(Flow {
+        src_ip: IpAddr::V6(src_ip),
+        dst_ip: IpAddr::V6(dst_ip),
+        ip_protocol,
+        src_port,
+        dst_port,
+        icmp_type,
+        icmp_code,
+        tcp_flags,
+    })
+}
+
+fn direct_ipv6_header_witness(headers: &HeaderConstraint) -> Option<Flow> {
+    let src_ip = intersect_v6_prefix_with_header(None, &headers.src_prefixes)?;
+    let dst_ip = intersect_v6_prefix_with_header(None, &headers.dst_prefixes)?;
+    let ip_protocol = intersect_u8_with_header(None, &headers.ip_protocols)?;
+    let src_port = intersect_ports_with_header(&[], &headers.src_ports)?;
+    let dst_port = intersect_ports_with_header(&[], &headers.dst_ports)?;
+    let icmp_type = intersect_u8_with_header(None, &headers.icmp_types)?;
+    let icmp_code = intersect_u8_with_header(None, &headers.icmp_codes)?;
+    let tcp_flags = intersect_tcp_flags_with_header(None, headers.tcp_flags)?;
+    Some(Flow {
+        src_ip: IpAddr::V6(src_ip),
+        dst_ip: IpAddr::V6(dst_ip),
+        ip_protocol,
+        src_port,
+        dst_port,
+        icmp_type,
+        icmp_code,
+        tcp_flags,
+    })
+}
+
 /// Short-circuit restricted top-down symbolic search for a single IPv6 ACL.
 fn search_ipv6_acl_witness(
     acl: &hier_config_ir::Ipv6AccessList,
@@ -2200,45 +2289,73 @@ fn search_ipv6_acl_witness(
     target_action: AclAction,
     max_nodes: usize,
 ) -> Result<Option<SearchFilterWitness>, QuestionError> {
-    let mut arena = BddArena::with_max_nodes(max_nodes);
-    let v6_bdd = HeaderSpace::encode_ipv6_only(&mut arena)?;
-    let header_bdd = headers.encode(&mut arena)?;
-    let mut remaining = arena.and(v6_bdd, header_bdd)?;
-    if !arena.is_sat(remaining) {
-        return Ok(None);
-    }
+    let mut bdd_state: Option<(BddArena, BddId)> = None;
 
     for (idx, line) in acl.lines.iter().enumerate() {
-        let line_bdd = encode_ipv6_acl_line(&mut arena, line)?;
-        let hit = arena.and(line_bdd, remaining)?;
-        if !arena.is_sat(hit) {
+        let Some(direct_flow) = direct_ipv6_line_header_witness(line, headers) else {
             continue;
+        };
+
+        if bdd_state.is_none() {
+            if line.action == target_action {
+                return Ok(Some(SearchFilterWitness {
+                    action: line.action,
+                    matched_line: Some(idx),
+                    matched_line_name: line.name.clone(),
+                    flow: direct_flow,
+                }));
+            }
+            let mut arena = BddArena::with_max_nodes(max_nodes);
+            let v6_bdd = HeaderSpace::encode_ipv6_only(&mut arena)?;
+            let header_bdd = headers.encode(&mut arena)?;
+            let remaining = arena.and(v6_bdd, header_bdd)?;
+            if !arena.is_sat(remaining) {
+                return Ok(None);
+            }
+            bdd_state = Some((arena, remaining));
         }
-        if line.action == target_action {
-            let witness = HeaderSpace::sat_flow(&arena, hit)
-                .expect("satisfiable BDD must produce a concrete witness flow");
+
+        if let Some((arena, remaining)) = bdd_state.as_mut() {
+            let line_bdd = encode_ipv6_acl_line(arena, line)?;
+            let hit = arena.and(line_bdd, *remaining)?;
+            if !arena.is_sat(hit) {
+                continue;
+            }
+            if line.action == target_action {
+                let witness = HeaderSpace::sat_flow(arena, hit)
+                    .expect("satisfiable BDD must produce a concrete witness flow");
+                return Ok(Some(SearchFilterWitness {
+                    action: line.action,
+                    matched_line: Some(idx),
+                    matched_line_name: line.name.clone(),
+                    flow: witness,
+                }));
+            }
+            *remaining = arena.diff(*remaining, hit)?;
+            if !arena.is_sat(*remaining) {
+                return Ok(None);
+            }
+        }
+    }
+
+    if target_action == AclAction::Deny {
+        if let Some((arena, remaining)) = &bdd_state {
+            if let Some(witness) = HeaderSpace::sat_flow(arena, *remaining) {
+                return Ok(Some(SearchFilterWitness {
+                    action: AclAction::Deny,
+                    matched_line: None,
+                    matched_line_name: None,
+                    flow: witness,
+                }));
+            }
+        } else if let Some(witness) = direct_ipv6_header_witness(headers) {
             return Ok(Some(SearchFilterWitness {
-                action: line.action,
-                matched_line: Some(idx),
-                matched_line_name: line.name.clone(),
+                action: AclAction::Deny,
+                matched_line: None,
+                matched_line_name: None,
                 flow: witness,
             }));
         }
-        remaining = arena.diff(remaining, hit)?;
-        if !arena.is_sat(remaining) {
-            return Ok(None);
-        }
-    }
-
-    if target_action == AclAction::Deny
-        && let Some(witness) = HeaderSpace::sat_flow(&arena, remaining)
-    {
-        return Ok(Some(SearchFilterWitness {
-            action: AclAction::Deny,
-            matched_line: None,
-            matched_line_name: None,
-            flow: witness,
-        }));
     }
 
     Ok(None)
@@ -4697,6 +4814,7 @@ mod tests {
                 Arc::new(NetworkObjectGroup {
                     name: "CORP_SUBNETS".to_string(),
                     prefixes: vec!["10.10.0.0/16".parse().expect("prefix")],
+                    ipv6_prefixes: Vec::new(),
                     fqdns: Vec::new(),
                     nested_groups: Vec::new(),
                 }),
@@ -4721,6 +4839,7 @@ mod tests {
             Arc::new(NetworkObjectGroup {
                 name: "CORP_SUBNETS".to_string(),
                 prefixes: vec!["10.20.0.0/16".parse().expect("prefix")],
+                ipv6_prefixes: Vec::new(),
                 fqdns: Vec::new(),
                 nested_groups: Vec::new(),
             }),

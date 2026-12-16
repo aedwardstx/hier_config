@@ -53,8 +53,9 @@ pub mod vrf_leak;
 pub use acl::{
     CompiledAcl, FilterResult, ShadowedLine, compile_acl_to_bdds, compile_acl_to_bdds_with_config,
     compile_ipv6_acl_to_bdds, encode_ipv4_acl_line, encode_ipv6_acl_line, filter_line_reachability,
-    filter_line_reachability_with_config, ipv6_filter_line_reachability, test_filter,
-    test_filter_with_config, test_ipv6_filter, test_soa_filter,
+    filter_line_reachability_with_config, ipv6_filter_line_reachability,
+    ipv6_filter_line_reachability_with_config, test_filter, test_filter_with_config,
+    test_ipv6_filter, test_ipv6_filter_with_config, test_soa_filter,
 };
 pub use atomic_predicates::{
     AtomBitSet, BranchPredicateOverlay, DecInterval, DecIntervalV4, DecIntervalV6, DecTable,
@@ -119,11 +120,13 @@ pub use minesweeper::{
 };
 pub use nat_pbr::{
     NatTransformResult, ResolvedPbrAction, SymbolicNatMatch, apply_concrete_nat, eval_concrete_pbr,
-    expand_object_groups, expand_object_groups_cow, expand_object_groups_with_resolutions,
-    partition_symbolic_nat, partition_symbolic_pbr, resolve_network_object_group,
-    resolve_network_object_group_v4_with_resolutions,
+    expand_ipv6_object_groups, expand_ipv6_object_groups_cow,
+    expand_ipv6_object_groups_with_resolutions, expand_object_groups, expand_object_groups_cow,
+    expand_object_groups_with_resolutions, partition_symbolic_nat, partition_symbolic_pbr,
+    resolve_network_object_group, resolve_network_object_group_v4_with_resolutions,
+    resolve_network_object_group_v6_with_resolutions,
     resolve_network_object_group_with_resolutions, resolve_service_object_group,
-    symbolic_preimage_ipv4, symbolic_rewrite_ipv4,
+    symbolic_preimage_ipv4, symbolic_preimage_ipv6, symbolic_rewrite_ipv4, symbolic_rewrite_ipv6,
 };
 pub use nfv_sdwan::{
     InlineNfvEvalResult, SdWanPathSelection, SlaEvaluator, apply_symbolic_inline_nfv_chain,

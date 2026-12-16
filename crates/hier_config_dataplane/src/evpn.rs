@@ -475,6 +475,31 @@ fn is_route_exported_by_vrf_bgp(
     if bgp.networks.contains(&prefix) {
         return true;
     }
+    if let IpPrefix::V6(v6_pfx) = prefix
+        && let Some(v6) = &bgp.ipv6_unicast
+    {
+        if v6.networks.contains(&v6_pfx) {
+            return true;
+        }
+        let v6_redist = match protocol {
+            RouteProtocol::Ebgp | RouteProtocol::Ibgp => true,
+            RouteProtocol::Connected => v6.redistribute_connected,
+            RouteProtocol::Static => v6.redistribute_static,
+            RouteProtocol::Ospf
+            | RouteProtocol::OspfInterArea
+            | RouteProtocol::OspfE1
+            | RouteProtocol::OspfE2 => bgp.redistribute_ospf,
+            RouteProtocol::IsisL1
+            | RouteProtocol::IsisL2
+            | RouteProtocol::EigrpInternal
+            | RouteProtocol::EigrpExternal
+            | RouteProtocol::Rip
+            | RouteProtocol::EvpnType5 => false,
+        };
+        if v6_redist {
+            return true;
+        }
+    }
     match protocol {
         RouteProtocol::Ebgp | RouteProtocol::Ibgp => true,
         RouteProtocol::Connected => bgp.redistribute_connected,

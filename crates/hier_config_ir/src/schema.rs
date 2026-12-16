@@ -315,6 +315,15 @@ pub struct Ipv6AclLine {
     /// Whether matches are logged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log: bool,
+    /// Optional source network object-group name (`object-group <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_object_group: Option<String>,
+    /// Optional destination network object-group name (`object-group <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_object_group: Option<String>,
+    /// Optional service object-group name (`object-group <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_object_group: Option<String>,
 }
 
 /// Named IPv6 access control list.
@@ -1485,6 +1494,7 @@ impl NeutralConfig {
     ) {
         match current.kind {
             StructureKind::Ipv4Acl => self.expand_ipv4_acl(&current.name, active, worklist),
+            StructureKind::Ipv6Acl => self.expand_ipv6_acl(&current.name, active, worklist),
             StructureKind::NetworkObjectGroup => {
                 if let Some(group) = self.network_object_groups.get(&current.name) {
                     for nested in &group.nested_groups {
@@ -1521,8 +1531,7 @@ impl NeutralConfig {
             StructureKind::NacUserRole => {
                 self.expand_nac_user_role(&current.name, active, worklist);
             }
-            StructureKind::Ipv6Acl
-            | StructureKind::PrefixList
+            StructureKind::PrefixList
             | StructureKind::CommunityList
             | StructureKind::AsPathAccessList
             | StructureKind::NatPool
@@ -1532,6 +1541,37 @@ impl NeutralConfig {
             | StructureKind::Vrf
             | StructureKind::Vlan
             | StructureKind::Interface => {}
+        }
+    }
+
+    fn expand_ipv6_acl(
+        &self,
+        name: &str,
+        active: &mut BTreeSet<StructureId>,
+        worklist: &mut Vec<StructureId>,
+    ) {
+        let Some(acl) = self.ipv6_acls.get(name) else {
+            return;
+        };
+        for line in &acl.lines {
+            enqueue_opt(
+                active,
+                worklist,
+                StructureKind::NetworkObjectGroup,
+                line.src_object_group.as_deref(),
+            );
+            enqueue_opt(
+                active,
+                worklist,
+                StructureKind::NetworkObjectGroup,
+                line.dst_object_group.as_deref(),
+            );
+            enqueue_opt(
+                active,
+                worklist,
+                StructureKind::ServiceObjectGroup,
+                line.service_object_group.as_deref(),
+            );
         }
     }
 

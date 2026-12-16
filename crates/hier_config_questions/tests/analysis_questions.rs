@@ -76,6 +76,9 @@ const fn ipv6_line(action: AclAction, proto: IpProtocol) -> Ipv6AclLine {
         icmp_type: None,
         icmp_code: None,
         log: false,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
     }
 }
 

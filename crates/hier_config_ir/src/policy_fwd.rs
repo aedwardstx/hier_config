@@ -6,13 +6,13 @@ use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange}
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
 
-/// Named IPv4/FQDN network object-group (`object-group network <name>`,
-/// `config firewall address`, `config firewall addrgrp`).
+/// Named IPv4/IPv6/FQDN network object-group (`object-group network <name>`,
+/// `object-group ipv6`, `config firewall address`, `config firewall addrgrp`).
 ///
-/// Holds CIDR prefixes (including `/32` host entries), FQDN/wildcard-FQDN
-/// hostnames (e.g. `api.example.com`, `*.example.com`) resolved via an
-/// external point-in-time resolution table on `NetworkSnapshot`, and optional
-/// references to nested [`NetworkObjectGroup`] names.
+/// Holds IPv4 and IPv6 CIDR prefixes, FQDN/wildcard-FQDN hostnames
+/// (e.g. `api.example.com`, `*.example.com`) resolved via an external
+/// point-in-time resolution table on `NetworkSnapshot`, and optional references
+/// to nested [`NetworkObjectGroup`] names.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkObjectGroup {
     /// Canonical object-group name.
@@ -20,6 +20,9 @@ pub struct NetworkObjectGroup {
     /// Directly configured IPv4 prefixes and `/32` host entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefixes: Vec<Ipv4Prefix>,
+    /// Directly configured IPv6 prefixes and `/128` host entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv6_prefixes: Vec<Ipv6Prefix>,
     /// Directly configured FQDN or wildcard-FQDN hostnames (e.g. `api.example.com`, `*.example.com`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fqdns: Vec<String>,
@@ -34,9 +37,17 @@ impl NetworkObjectGroup {
         Self {
             name: name.into(),
             prefixes: Vec::new(),
+            ipv6_prefixes: Vec::new(),
             fqdns: Vec::new(),
             nested_groups: Vec::new(),
         }
+    }
+
+    /// Appends an IPv6 prefix to this object-group.
+    #[must_use]
+    pub fn with_ipv6_prefix(mut self, prefix: Ipv6Prefix) -> Self {
+        self.ipv6_prefixes.push(prefix);
+        self
     }
 
     /// Appends an FQDN or wildcard-FQDN hostname to this object-group.

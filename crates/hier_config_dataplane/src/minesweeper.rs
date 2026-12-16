@@ -23,10 +23,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 
 use hier_config_ir::{
-    BgpOrigin, CommunityList, IpAccessList, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig,
-    PrefixList, RoutePolicy, RoutePolicyAction, RoutePolicyContext, RoutePolicyStatement,
-    acl_matches_route_prefix, evaluate_policy_chain, evaluate_route_policy_full,
-    matches_as_path_regex, prefix_list_matches,
+    BgpOrigin, CommunityList, IpAccessList, IpPrefix, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix,
+    NeutralConfig, PrefixList, RoutePolicy, RoutePolicyAction, RoutePolicyContext,
+    RoutePolicyStatement, acl_matches_route_prefix, evaluate_policy_chain,
+    evaluate_route_policy_full, ipv6_acl_matches_route_prefix, matches_as_path_regex,
+    prefix_list_matches,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1190,8 +1191,14 @@ fn dedup_prefixes_by_signature(
             sig.push(m);
         }
         for name in &acl_names {
-            let m = if let Some(acl) = config.ipv4_acls.get(*name) {
+            let m = if let Some(acl) = config.ipv4_acls.get(*name)
+                && matches!(cand, IpPrefix::V4(_))
+            {
                 acl_matches_route_prefix(acl, cand)
+            } else if let Some(acl6) = config.ipv6_acls.get(*name)
+                && matches!(cand, IpPrefix::V6(_))
+            {
+                ipv6_acl_matches_route_prefix(acl6, cand)
             } else if let Some(pl) = config.prefix_lists.get(*name) {
                 prefix_list_matches(pl, cand)
             } else {
@@ -1220,6 +1227,7 @@ fn prefix_predicates_match(
     prefix: IpPrefix,
     prefix_lists: &BTreeMap<String, PrefixList>,
     ipv4_acls: &BTreeMap<String, IpAccessList>,
+    ipv6_acls: &BTreeMap<String, Ipv6AccessList>,
 ) -> bool {
     if !stmt.match_prefix_lists.is_empty()
         && !stmt.match_prefix_lists.iter().any(|name| {
@@ -1241,8 +1249,14 @@ fn prefix_predicates_match(
     }
     if !stmt.match_acls.is_empty()
         && !stmt.match_acls.iter().any(|name| {
-            if let Some(acl) = ipv4_acls.get(name) {
+            if let Some(acl) = ipv4_acls.get(name)
+                && matches!(prefix, IpPrefix::V4(_))
+            {
                 acl_matches_route_prefix(acl, prefix)
+            } else if let Some(acl6) = ipv6_acls.get(name)
+                && matches!(prefix, IpPrefix::V6(_))
+            {
+                ipv6_acl_matches_route_prefix(acl6, prefix)
             } else if let Some(pl) = prefix_lists.get(name) {
                 prefix_list_matches(pl, prefix)
             } else {
@@ -1391,7 +1405,13 @@ fn explore_policy(
     }
 
     let stmt = &policy.statements[idx];
-    if !prefix_predicates_match(stmt, prefix, &config.prefix_lists, &config.ipv4_acls) {
+    if !prefix_predicates_match(
+        stmt,
+        prefix,
+        &config.prefix_lists,
+        &config.ipv4_acls,
+        &config.ipv6_acls,
+    ) {
         explore_policy(
             config,
             policy,

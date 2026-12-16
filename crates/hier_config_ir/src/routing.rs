@@ -1082,6 +1082,37 @@ pub fn acl_matches_route_prefix(acl: &IpAccessList, prefix: IpPrefix) -> bool {
     false
 }
 
+/// Evaluates whether an IPv6 [`crate::schema::Ipv6AccessList`] permits a route
+/// prefix (`match ipv6 address <acl>`).
+#[must_use]
+pub fn ipv6_acl_matches_route_prefix(
+    acl: &crate::schema::Ipv6AccessList,
+    prefix: IpPrefix,
+) -> bool {
+    let IpPrefix::V6(v6) = prefix else {
+        return false;
+    };
+    let net = v6.canonical().addr();
+    let mask_bits = if v6.prefix_len() == 0 {
+        0u128
+    } else {
+        !0u128 << (128 - v6.prefix_len())
+    };
+    let mask = std::net::Ipv6Addr::from_bits(mask_bits);
+    for line in &acl.lines {
+        let src_ok = line
+            .src_prefix
+            .is_none_or(|sp| sp.canonical().contains(net));
+        let dst_ok = line
+            .dst_prefix
+            .is_none_or(|dp| dp.canonical().contains(mask));
+        if src_ok && dst_ok {
+            return line.action == AclAction::Permit;
+        }
+    }
+    false
+}
+
 /// Evaluates `policy` against `ctx`, mutating `ctx` in place on match and
 /// returning `true` if the route is permitted or `false` if denied.
 ///
@@ -1110,6 +1141,32 @@ pub fn evaluate_route_policy(
 
 /// Maximum policy-call nesting depth (`call <route-map>` / `apply <rpl>`).
 const MAX_POLICY_CALL_DEPTH: usize = 16;
+
+/// Evaluates `policy` against `ctx` with support for both `match ip address <acl>`
+/// (against `ipv4_acls`) and `match ipv6 address <acl>` (against `ipv6_acls`).
+#[must_use]
+pub fn evaluate_route_policy_with_all_acls(
+    policy: &RoutePolicy,
+    ctx: &mut RoutePolicyContext,
+    prefix_lists: &BTreeMap<String, PrefixList>,
+    community_lists: &BTreeMap<String, CommunityList>,
+    as_path_lists: &BTreeMap<String, AsPathAccessList>,
+    ipv4_acls: &BTreeMap<String, IpAccessList>,
+    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
+) -> bool {
+    let empty_policies = BTreeMap::new();
+    evaluate_route_policy_depth_with_v6(
+        policy,
+        ctx,
+        prefix_lists,
+        community_lists,
+        as_path_lists,
+        ipv4_acls,
+        ipv6_acls,
+        &empty_policies,
+        0,
+    )
+}
 
 /// Evaluates `policy` against `ctx` with support for `match ip address <acl>`
 /// against `ipv4_acls`.
@@ -1214,14 +1271,41 @@ fn evaluate_route_policy_depth(
     all_policies: &BTreeMap<String, RoutePolicy>,
     depth: usize,
 ) -> bool {
+    let empty_v6 = BTreeMap::new();
+    evaluate_route_policy_depth_with_v6(
+        policy,
+        ctx,
+        prefix_lists,
+        community_lists,
+        as_path_lists,
+        ipv4_acls,
+        &empty_v6,
+        all_policies,
+        depth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_route_policy_depth_with_v6(
+    policy: &RoutePolicy,
+    ctx: &mut RoutePolicyContext,
+    prefix_lists: &BTreeMap<String, PrefixList>,
+    community_lists: &BTreeMap<String, CommunityList>,
+    as_path_lists: &BTreeMap<String, AsPathAccessList>,
+    ipv4_acls: &BTreeMap<String, IpAccessList>,
+    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
+    all_policies: &BTreeMap<String, RoutePolicy>,
+    depth: usize,
+) -> bool {
     matches!(
-        evaluate_route_policy_outcome(
+        evaluate_route_policy_outcome_with_v6(
             policy,
             ctx,
             prefix_lists,
             community_lists,
             as_path_lists,
             ipv4_acls,
+            ipv6_acls,
             all_policies,
             depth,
         ),
@@ -1237,6 +1321,32 @@ fn evaluate_route_policy_outcome(
     community_lists: &BTreeMap<String, CommunityList>,
     as_path_lists: &BTreeMap<String, AsPathAccessList>,
     ipv4_acls: &BTreeMap<String, IpAccessList>,
+    all_policies: &BTreeMap<String, RoutePolicy>,
+    depth: usize,
+) -> PolicyOutcome {
+    let empty_v6 = BTreeMap::new();
+    evaluate_route_policy_outcome_with_v6(
+        policy,
+        ctx,
+        prefix_lists,
+        community_lists,
+        as_path_lists,
+        ipv4_acls,
+        &empty_v6,
+        all_policies,
+        depth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_route_policy_outcome_with_v6(
+    policy: &RoutePolicy,
+    ctx: &mut RoutePolicyContext,
+    prefix_lists: &BTreeMap<String, PrefixList>,
+    community_lists: &BTreeMap<String, CommunityList>,
+    as_path_lists: &BTreeMap<String, AsPathAccessList>,
+    ipv4_acls: &BTreeMap<String, IpAccessList>,
+    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
     all_policies: &BTreeMap<String, RoutePolicy>,
     depth: usize,
 ) -> PolicyOutcome {
@@ -1258,6 +1368,7 @@ fn evaluate_route_policy_outcome(
             community_lists,
             as_path_lists,
             ipv4_acls,
+            ipv6_acls,
         ) {
             idx += 1;
             continue;
@@ -1272,13 +1383,14 @@ fn evaluate_route_policy_outcome(
             let Some(callee) = all_policies.get(callee_name) else {
                 return PolicyOutcome::Deny;
             };
-            if !evaluate_route_policy_depth(
+            if !evaluate_route_policy_depth_with_v6(
                 callee,
                 ctx,
                 prefix_lists,
                 community_lists,
                 as_path_lists,
                 ipv4_acls,
+                ipv6_acls,
                 all_policies,
                 depth + 1,
             ) {
@@ -1321,6 +1433,7 @@ fn statement_matches_context(
     community_lists: &BTreeMap<String, CommunityList>,
     as_path_lists: &BTreeMap<String, AsPathAccessList>,
     ipv4_acls: &BTreeMap<String, IpAccessList>,
+    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
 ) -> bool {
     if !stmt.match_prefix_lists.is_empty()
         && !stmt.match_prefix_lists.iter().any(|pl_name| {
@@ -1344,8 +1457,14 @@ fn statement_matches_context(
 
     if !stmt.match_acls.is_empty()
         && !stmt.match_acls.iter().any(|acl_name| {
-            if let Some(acl) = ipv4_acls.get(acl_name) {
+            if let Some(acl) = ipv4_acls.get(acl_name)
+                && matches!(ctx.prefix, IpPrefix::V4(_))
+            {
                 acl_matches_route_prefix(acl, ctx.prefix)
+            } else if let Some(acl6) = ipv6_acls.get(acl_name)
+                && matches!(ctx.prefix, IpPrefix::V6(_))
+            {
+                ipv6_acl_matches_route_prefix(acl6, ctx.prefix)
             } else if let Some(pl) = prefix_lists.get(acl_name) {
                 // Cisco IOS allows `match ip address <prefix-list-name>` in route-maps.
                 prefix_list_matches(pl, ctx.prefix)

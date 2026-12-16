@@ -88,8 +88,9 @@ pub use routing::{
     BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, OspfArea, OspfNetwork,
     OspfProcess, RoutePolicyContext, TrackKind, TrackObject, acl_matches_route_prefix,
     evaluate_policy_chain, evaluate_route_policy, evaluate_route_policy_full,
-    evaluate_route_policy_with_acls, format_as_path, format_ospf_area_dotted, is_private_as,
-    matches_as_path_regex, parse_ospf_area, prefix_list_matches,
+    evaluate_route_policy_with_acls, evaluate_route_policy_with_all_acls, format_as_path,
+    format_ospf_area_dotted, ipv6_acl_matches_route_prefix, is_private_as, matches_as_path_regex,
+    parse_ospf_area, prefix_list_matches,
 };
 pub use schema::{
     AaaLoginMethodList, AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine,
