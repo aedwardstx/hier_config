@@ -22,16 +22,37 @@ use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
+use crate::control_plane::bgp_allows_redistribute_internal;
 use crate::rib::{RibNextHop, RibRoute, RouteProtocol, VrfRib, canonical_prefix};
 use crate::route_arena::{PackedVrfRib, RouteArena};
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy)]
+struct RedistSources {
+    connected: bool,
+    static_routes: bool,
+    external_bgp: bool,
+    internal_bgp: bool,
+}
+
+impl RedistSources {
+    const fn matches(self, proto: RouteProtocol) -> bool {
+        match proto {
+            RouteProtocol::Connected => self.connected,
+            RouteProtocol::Static => self.static_routes,
+            RouteProtocol::Ebgp => self.external_bgp,
+            RouteProtocol::Ibgp => self.internal_bgp,
+            _ => false,
+        }
+    }
+}
 
 trait V4RedistRibSource {
     fn for_each_redist_v4(
         &self,
         device_name: &str,
         vrf: &str,
-        redist_connected: bool,
-        redist_static: bool,
+        sources: RedistSources,
         f: impl FnMut(IpPrefix),
     );
 }
@@ -41,8 +62,7 @@ impl V4RedistRibSource for BTreeMap<String, BTreeMap<String, VrfRib>> {
         &self,
         device_name: &str,
         vrf: &str,
-        redist_connected: bool,
-        redist_static: bool,
+        sources: RedistSources,
         mut f: impl FnMut(IpPrefix),
     ) {
         let Some(vrf_rib) = self.get(device_name).and_then(|vrfs| vrfs.get(vrf)) else {
@@ -52,9 +72,7 @@ impl V4RedistRibSource for BTreeMap<String, BTreeMap<String, VrfRib>> {
             if !matches!(route.prefix, IpPrefix::V4(_)) {
                 continue;
             }
-            let eligible = (redist_connected && route.protocol == RouteProtocol::Connected)
-                || (redist_static && route.protocol == RouteProtocol::Static);
-            if eligible {
+            if sources.matches(route.protocol) {
                 f(route.prefix);
             }
         }
@@ -71,8 +89,7 @@ impl V4RedistRibSource
         &self,
         device_name: &str,
         vrf: &str,
-        redist_connected: bool,
-        redist_static: bool,
+        sources: RedistSources,
         mut f: impl FnMut(IpPrefix),
     ) {
         let (packed_ribs, route_arena) = *self;
@@ -80,10 +97,7 @@ impl V4RedistRibSource
             return;
         };
         for entry in packed_rib.iter() {
-            let proto = entry.protocol();
-            let eligible = (redist_connected && proto == RouteProtocol::Connected)
-                || (redist_static && proto == RouteProtocol::Static);
-            if !eligible {
+            if !sources.matches(entry.protocol()) {
                 continue;
             }
             if let Some(prefix @ IpPrefix::V4(_)) = route_arena.prefixes.get(entry.prefix) {
@@ -391,11 +405,10 @@ pub(crate) fn step_eigrp_tables_dirty(
     let mut dirty_keys: FxHashSet<(String, String)> = FxHashSet::default();
     for key in prev_dirty_rib_vrfs {
         if let Some(dev) = snapshot.devices().get(&key.0)
-            && dev
-                .model
-                .eigrp_processes
-                .iter()
-                .any(|p| p.vrf == key.1 && (p.redistribute_connected || p.redistribute_static))
+            && dev.model.eigrp_processes.iter().any(|p| {
+                p.vrf == key.1
+                    && (p.redistribute_connected || p.redistribute_static || p.redistribute_bgp)
+            })
         {
             dirty_keys.insert(key.clone());
         }
@@ -457,7 +470,14 @@ fn originate_eigrp_routes<'a, S: V4RedistRibSource>(
             proc_index.insert((device_name.as_str(), proc.vrf.as_str(), proc.asn), proc);
             let table = candidates.entry(key).or_default();
             let internal_prefixes = originate_eigrp_internal(&device.model, proc, table);
-            originate_eigrp_external(device_name, proc, ribs, &internal_prefixes, table);
+            originate_eigrp_external(
+                device_name,
+                &device.model,
+                proc,
+                ribs,
+                &internal_prefixes,
+                table,
+            );
         }
     }
 
@@ -500,44 +520,45 @@ fn originate_eigrp_internal(
 
 fn originate_eigrp_external<S: V4RedistRibSource>(
     device_name: &str,
+    model: &NeutralConfig,
     proc: &EigrpProcess,
     ribs: &S,
     internal_prefixes: &BTreeSet<IpPrefix>,
     table: &mut BTreeMap<(u32, IpPrefix), Vec<EigrpRouteEntry>>,
 ) {
-    if !proc.redistribute_connected && !proc.redistribute_static {
+    if !proc.redistribute_connected && !proc.redistribute_static && !proc.redistribute_bgp {
         return;
     }
+    let sources = RedistSources {
+        connected: proc.redistribute_connected,
+        static_routes: proc.redistribute_static,
+        external_bgp: proc.redistribute_bgp,
+        internal_bgp: proc.redistribute_bgp && bgp_allows_redistribute_internal(model, &proc.vrf),
+    };
     let seed_metric = eigrp_composite_metric(
         DEFAULT_EIGRP_BANDWIDTH_KBPS,
         DEFAULT_EIGRP_DELAY_TENS_USEC,
         proc.k_values,
     );
-    ribs.for_each_redist_v4(
-        device_name,
-        &proc.vrf,
-        proc.redistribute_connected,
-        proc.redistribute_static,
-        |prefix| {
-            if internal_prefixes.contains(&prefix) {
-                return;
-            }
-            table
-                .entry((proc.asn, prefix))
-                .or_default()
-                .push(EigrpRouteEntry {
-                    prefix,
-                    is_external: true,
-                    admin_distance: proc.external_ad,
-                    min_bw_kbps: DEFAULT_EIGRP_BANDWIDTH_KBPS,
-                    total_delay_tens_usec: DEFAULT_EIGRP_DELAY_TENS_USEC,
-                    metric: seed_metric,
-                    egress_iface: None,
-                    next_hop_ip: None,
-                    advertiser_node: None,
-                });
-        },
-    );
+    ribs.for_each_redist_v4(device_name, &proc.vrf, sources, |prefix| {
+        if internal_prefixes.contains(&prefix) {
+            return;
+        }
+        table
+            .entry((proc.asn, prefix))
+            .or_default()
+            .push(EigrpRouteEntry {
+                prefix,
+                is_external: true,
+                admin_distance: proc.external_ad,
+                min_bw_kbps: DEFAULT_EIGRP_BANDWIDTH_KBPS,
+                total_delay_tens_usec: DEFAULT_EIGRP_DELAY_TENS_USEC,
+                metric: seed_metric,
+                egress_iface: None,
+                next_hop_ip: None,
+                advertiser_node: None,
+            });
+    });
 }
 
 fn propagate_eigrp_routes(
@@ -867,8 +888,12 @@ fn originate_rip_routes<'a, S: V4RedistRibSource>(
                 ribs.for_each_redist_v4(
                     device_name,
                     &proc.vrf,
-                    proc.redistribute_connected,
-                    proc.redistribute_static,
+                    RedistSources {
+                        connected: proc.redistribute_connected,
+                        static_routes: proc.redistribute_static,
+                        external_bgp: false,
+                        internal_bgp: false,
+                    },
                     |prefix| {
                         table.entry(prefix).or_default().push(RipRouteEntry {
                             prefix,
