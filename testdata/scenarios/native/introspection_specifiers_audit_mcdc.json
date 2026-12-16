@@ -1,0 +1,542 @@
+{
+  "schema_version": 2,
+  "name": "introspection_specifiers_audit_mcdc",
+  "description": "Multi-vendor 4-device enterprise campus/WAN (Cisco IOS + Arista EOS + Cisco NX-OS + Juniper Junos) exercising every introspection, specifier, routing-session, unknowns, and audit question with deliberate outliers, same-name structure diffs, and 2 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "campus-ios",
+      "platform": "CISCO_IOS",
+      "config": "hostname campus-ios\naaa authentication login default group tacacs+ local\nsnmp-server community corp-ro RO SNMP_CLIENTS\nsnmp-server community corp-open RO\nvlan 10\n  name USERS\nvlan 20\n  name SERVERS\nip access-list standard SNMP_CLIENTS\n  10 permit 10.200.0.0 0.0.0.255\nip access-list extended CORP_FILTER\n  10 permit tcp any any eq 443\n  20 permit icmp any any\n  30 deny ip any any\nip access-list extended UNUSED_ACL\n  10 permit ip 192.0.2.0 0.0.0.255 any\nip prefix-list MGMT_PREFIXES seq 10 permit 10.200.0.0/24\nroute-map RM_EXPORT permit 10\n  match ip address prefix-list MGMT_PREFIXES\n  set local-preference 150\ninterface GigabitEthernet0/0\n  ip address 10.100.12.1 255.255.255.252\n  mtu 9000\n  ip access-group CORP_FILTER in\ninterface GigabitEthernet0/1\n  ip address 10.100.13.1 255.255.255.252\n  mtu 9000\ninterface GigabitEthernet0/2\n  switchport mode access\n  switchport access vlan 10\ninterface GigabitEthernet0/3\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\ninterface GigabitEthernet0/4\n  shutdown\ninterface Vlan10\n  ip address 10.10.10.1 255.255.255.0\ninterface Loopback0\n  ip address 10.100.0.1 255.255.255.255\nrouter ospf 1\n  router-id 10.100.0.1\n  network 10.100.12.0 0.0.0.3 area 0\n  network 10.100.13.0 0.0.0.3 area 0\n  network 10.100.0.1 0.0.0.0 area 0\nrouter bgp 65100\n  bgp router-id 10.100.0.1\n  neighbor 10.100.12.2 remote-as 65200\n  neighbor 10.100.12.2 route-map RM_EXPORT out\n  network 10.100.0.1 mask 255.255.255.255\n  network 10.10.10.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "dist-eos",
+      "platform": "ARISTA_EOS",
+      "config": "hostname dist-eos\naaa authentication login default group tacacs+ local\nsnmp-server community corp-ro RO SNMP_CLIENTS\nvlan 10\n  name USERS\nvlan 20\n  name SERVERS\nip access-list standard SNMP_CLIENTS\n  10 permit 10.200.0.0/24\nip access-list CORP_FILTER\n  10 permit tcp any any eq 443\n  20 permit icmp any any\n  30 deny ip any any\nip prefix-list MGMT_PREFIXES seq 10 permit 10.200.0.0/24\nroute-map RM_EXPORT permit 10\n  match ip address prefix-list MGMT_PREFIXES\n  set local-preference 150\ninterface Ethernet1\n  no switchport\n  ip address 10.100.12.2/30\n  mtu 9000\n  ip access-group CORP_FILTER in\ninterface Ethernet2\n  no switchport\n  ip address 10.100.24.1/30\n  mtu 9000\ninterface Ethernet3\n  switchport access vlan 10\ninterface Vlan10\n  ip address 10.10.10.2/24\ninterface Loopback0\n  ip address 10.100.0.2/32\nrouter ospf 1\n  router-id 10.100.0.2\n  network 10.100.12.0/30 area 0.0.0.0\n  network 10.100.24.0/30 area 0.0.0.0\n  network 10.100.0.2/32 area 0.0.0.0\nrouter bgp 65200\n  router-id 10.100.0.2\n  neighbor 10.100.12.1 remote-as 65100\n  neighbor 10.100.12.1 route-map RM_EXPORT out\n  neighbor 10.100.24.2 remote-as 65400\n  network 10.100.0.2/32\n"
+    },
+    {
+      "name": "dc-nxos",
+      "platform": "CISCO_NXOS",
+      "config": "hostname dc-nxos\naaa authentication login default group tacacs+ local\nsnmp-server community corp-ro RO SNMP_CLIENTS\nvlan 10\n  name USERS\nvlan 20\n  name SERVERS\nip access-list SNMP_CLIENTS\n  10 permit ip 10.200.0.0/24 any\nip access-list CORP_FILTER\n  10 permit tcp any any eq 443\n  20 permit icmp any any\n  30 deny ip any any\nip prefix-list MGMT_PREFIXES seq 10 permit 10.200.0.0/24\nroute-map RM_EXPORT permit 10\n  match ip address prefix-list MGMT_PREFIXES\n  set local-preference 150\ninterface Ethernet1/1\n  no switchport\n  ip address 10.100.13.2/30\n  mtu 9000\n  ip access-group CORP_FILTER in\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/2\n  no switchport\n  ip address 10.100.34.1/30\n  mtu 9000\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/3\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\ninterface loopback0\n  ip address 10.100.0.3/32\n  ip router ospf 1 area 0.0.0.0\nrouter ospf 1\n  router-id 10.100.0.3\nrouter bgp 65300\n  router-id 10.100.0.3\n  address-family ipv4 unicast\n    network 10.100.0.3/32\n  neighbor 10.100.34.2\n    remote-as 65400\n    address-family ipv4 unicast\n      route-map RM_EXPORT out\n"
+    },
+    {
+      "name": "wan-junos",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name wan-junos\nset system authentication-order password\nset interfaces ge-0/0/0 unit 0 family inet address 10.100.24.2/30\nset interfaces ge-0/0/0 unit 0 family inet mtu 1400\nset interfaces ge-0/0/0 unit 0 family inet filter input CORP_FILTER\nset interfaces ge-0/0/1 unit 0 family inet address 10.100.34.2/30\nset interfaces ge-0/0/1 unit 0 family inet mtu 1400\nset interfaces ge-0/0/1 unit 0 family inet filter output MISSING_OUT_ACL\nset interfaces lo0 unit 0 family inet address 10.100.0.4/32\nset firewall family inet filter CORP_FILTER term allow-http from protocol tcp\nset firewall family inet filter CORP_FILTER term allow-http from destination-port 80\nset firewall family inet filter CORP_FILTER term allow-http then accept\nset firewall family inet filter CORP_FILTER term allow-https from protocol tcp\nset firewall family inet filter CORP_FILTER term allow-https from destination-port 443\nset firewall family inet filter CORP_FILTER term allow-https then accept\nset firewall family inet filter CORP_FILTER term deny-all then discard\nset routing-options router-id 10.100.0.4\nset routing-options autonomous-system 65400\nset protocols ospf area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf area 0.0.0.0 interface ge-0/0/1.0\nset protocols ospf area 0.0.0.0 interface lo0.0\nset protocols bgp group EXT type external\nset protocols bgp group EXT neighbor 10.100.24.1 peer-as 65200\nset protocols bgp group EXT neighbor 10.100.34.1 peer-as 65300\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "campus-ios",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "dist-eos",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "campus-ios",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "dc-nxos",
+      "iface2": "Ethernet1/1"
+    },
+    {
+      "node1": "dist-eos",
+      "iface1": "Ethernet2",
+      "node2": "wan-junos",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "dc-nxos",
+      "iface1": "Ethernet1/2",
+      "node2": "wan-junos",
+      "iface2": "ge-0/0/1.0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "row_count": 4,
+        "rows": [
+          { "node": "campus-ios" },
+          { "node": "dist-eos" },
+          { "node": "dc-nxos" },
+          { "node": "wan-junos" }
+        ]
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 14
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {
+        "nodes": ["campus-ios"],
+        "only_active": true
+      },
+      "expect": {
+        "min_rows": 5,
+        "max_rows": 6
+      }
+    },
+    {
+      "question": "interface_mtu",
+      "params": {
+        "mtu_bytes": 1500,
+        "comparator": "<"
+      },
+      "expect": {
+        "row_count": 2,
+        "rows": [
+          { "node": "wan-junos", "interface_name": "ge-0/0/0.0", "mtu": 1400 },
+          { "node": "wan-junos", "interface_name": "ge-0/0/1.0", "mtu": 1400 }
+        ]
+      }
+    },
+    {
+      "question": "interface_mtu",
+      "params": {
+        "mtu_bytes": 9000,
+        "comparator": "=="
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "interface_mtu",
+      "params": {
+        "mtu_bytes": 1500,
+        "comparator": "<="
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "interface_mtu",
+      "params": {
+        "mtu_bytes": 1500,
+        "comparator": ">="
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "interface_mtu",
+      "params": {
+        "mtu_bytes": 1500,
+        "comparator": ">"
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "switched_vlan_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 6,
+        "rows": [
+          { "node": "campus-ios", "vlan_id": 10, "vlan_name": "USERS", "svi": "Vlan10" },
+          { "node": "dist-eos", "vlan_id": 10, "vlan_name": "USERS", "svi": "Vlan10" },
+          { "node": "dc-nxos", "vlan_id": 20, "vlan_name": "SERVERS" }
+        ]
+      }
+    },
+    {
+      "question": "defined_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 8
+      }
+    },
+    {
+      "question": "referenced_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "named_structures",
+      "params": {
+        "structure_types": ["ipv4_acl", "prefix_list", "route_policy"]
+      },
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "question": "unused_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          { "node": "campus-ios", "structure_name": "UNUSED_ACL" }
+        ]
+      }
+    },
+    {
+      "question": "undefined_references",
+      "params": {},
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "node": "wan-junos", "structure_name": "MISSING_OUT_ACL" }
+        ]
+      }
+    },
+    {
+      "question": "file_parse_status",
+      "params": {},
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "outliers",
+      "params": {
+        "hypothesis": "all"
+      },
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          { "node": "wan-junos", "property": "has_snmp", "hypothesis": "property" },
+          { "node": "wan-junos", "hypothesis": "sameDefinition", "structure_name": "CORP_FILTER" },
+          { "node": "wan-junos", "hypothesis": "sameName", "structure_name": "MGMT_PREFIXES" }
+        ]
+      }
+    },
+    {
+      "question": "compare_same_name",
+      "params": {
+        "names": ["CORP_FILTER"]
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          {
+            "structure_type": "ipv4_acl",
+            "structure_name": "CORP_FILTER",
+            "consistent": false,
+            "equivalence_class_count": 2
+          }
+        ]
+      }
+    },
+    {
+      "question": "aaa_authentication_login",
+      "params": {},
+      "expect": {
+        "row_count": 4,
+        "rows": [
+          { "node": "campus-ios", "list_name": "default", "allows_none": false },
+          { "node": "wan-junos", "list_name": "default", "allows_none": false }
+        ]
+      }
+    },
+    {
+      "question": "snmp_community_clients",
+      "params": {},
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          { "node": "campus-ios", "community": "corp-ro", "access_mode": "ro", "unrestricted": false },
+          { "node": "campus-ios", "community": "corp-open", "access_mode": "ro", "unrestricted": true }
+        ]
+      }
+    },
+    {
+      "question": "bgp_process_configuration",
+      "params": {},
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "bgp_peer_configuration",
+      "params": {},
+      "expect": {
+        "row_count": 6
+      }
+    },
+    {
+      "question": "bgp_session_status",
+      "params": {},
+      "expect": {
+        "row_count": 6
+      }
+    },
+    {
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": {
+        "row_count": 6
+      }
+    },
+    {
+      "question": "ospf_process_configuration",
+      "params": {},
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "ospf_area_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "ospf_interface_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 8
+      }
+    },
+    {
+      "question": "ospf_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "ip_owners",
+      "params": {},
+      "expect": {
+        "min_rows": 12
+      }
+    },
+    {
+      "question": "lpm_routes",
+      "params": {
+        "ip": "10.100.0.4",
+        "nodes": ["campus-ios"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "unique_ip_assignments",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "fleet_unknowns_summary",
+      "params": {
+        "include_benign": true
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "fleet_unknowns_summary",
+      "params": {
+        "include_benign": false
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {}
+    },
+    {
+      "question": "modeling_coverage",
+      "params": {},
+      "expect": {
+        "row_count": 4,
+        "min_fleet_coverage_pct": 85.0
+      }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "(/.*-(ios|eos|nxos)/ \\ dc-nxos) , /(?i)WAN.*/"
+      },
+      "expect": {
+        "row_count": 3
+      }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "@vrf(default) & (campus-ios, dist-eos)"
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "resolve_interface_specifier",
+      "params": {
+        "specifier": "campus-ios[/GigabitEthernet0\\/.*/] & @vrf(default)"
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "resolve_interface_specifier",
+      "params": {
+        "nodes": "dist-eos, dc-nxos",
+        "interfaces": "/Ethernet.*/"
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": {
+        "specifier": "(10.100.0.1-10.100.0.4 , 10.100.12.0/30) \\ 10.100.0.3"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "checks": [
+          "no_loops",
+          "no_undefined_references",
+          "no_shadowed_filters",
+          "no_unused_structures"
+        ]
+      },
+      "expect": {
+        "passed": false,
+        "passed_count": 2,
+        "failed_count": 2,
+        "rows": [
+          { "name": "no_loops", "passed": true },
+          { "name": "no_shadowed_filters", "passed": true },
+          { "name": "no_undefined_references", "passed": false },
+          { "name": "no_unused_structures", "passed": false }
+        ]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "fix_audit_findings",
+      "condition": "zero_undefined_and_unused_structures",
+      "replace_clis": [
+        {
+          "device": "wan-junos",
+          "target": "set interfaces ge-0/0/1 unit 0 family inet filter output MISSING_OUT_ACL\n",
+          "replacement": ""
+        },
+        {
+          "device": "campus-ios",
+          "target": "ip access-list extended UNUSED_ACL\n  10 permit ip 192.0.2.0 0.0.0.255 any\n",
+          "replacement": ""
+        }
+      ],
+      "checks": [
+        {
+          "question": "undefined_references",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "audit_suite",
+          "params": {
+            "checks": [
+              "no_loops",
+              "no_undefined_references",
+              "no_shadowed_filters"
+            ]
+          },
+          "expect": {
+            "passed": true,
+            "passed_count": 3,
+            "failed_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_mtu_and_bgp_session",
+      "condition": "uniform_mtu_and_bgp_asn_mismatch",
+      "replace_clis": [
+        {
+          "device": "wan-junos",
+          "target": "set interfaces ge-0/0/0 unit 0 family inet mtu 1400\n",
+          "replacement": "set interfaces ge-0/0/0 unit 0 family inet mtu 9000\n"
+        },
+        {
+          "device": "wan-junos",
+          "target": "set interfaces ge-0/0/1 unit 0 family inet mtu 1400\n",
+          "replacement": "set interfaces ge-0/0/1 unit 0 family inet mtu 9000\n"
+        },
+        {
+          "device": "dist-eos",
+          "target": "  neighbor 10.100.24.2 remote-as 65400",
+          "replacement": "  neighbor 10.100.24.2 remote-as 65999"
+        }
+      ],
+      "checks": [
+        {
+          "question": "interface_mtu",
+          "params": {
+            "mtu_bytes": 1500,
+            "comparator": "<"
+          },
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "bgp_session_compatibility",
+          "params": {},
+          "expect": {
+            "row_count": 6,
+            "rows": [
+              {
+                "node": "dist-eos",
+                "remote_ip": "10.100.24.2",
+                "status": "INCOMPATIBLE"
+              },
+              {
+                "node": "wan-junos",
+                "remote_ip": "10.100.24.1",
+                "status": "INCOMPATIBLE"
+              }
+            ]
+          }
+        },
+        {
+          "question": "bgp_session_status",
+          "params": {
+            "status": ["NOT_COMPATIBLE"]
+          },
+          "expect": {
+            "row_count": 2
+          }
+        }
+      ]
+    }
+  ]
+}
