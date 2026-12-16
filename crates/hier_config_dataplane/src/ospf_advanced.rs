@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use hier_config_ir::vrf_leak::OspfAreaRange;
 use hier_config_ir::{
-    DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralConfig, OspfAdvancedConfig, OspfAreaType,
-    OspfExternalMetricType, OspfNetworkType, OspfProcess, OspfRedistributePolicy,
+    DEFAULT_OSPF_PRIORITY, DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralConfig, OspfAdvancedConfig,
+    OspfAreaType, OspfExternalMetricType, OspfNetworkType, OspfProcess, OspfRedistributePolicy,
     OspfRedistributeSource, RoutePolicyContext, evaluate_route_policy_with_acls,
-    is_loopback_interface_name, ospf_advanced_key,
+    infer_ospf_router_id, is_loopback_interface_name, ospf_advanced_key,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1102,6 +1102,8 @@ impl OspfTable {
         &self,
         prefixes: &[IpPrefix],
         incoming_edges: &[OspfIncomingAdjacency],
+        internal_ad: u8,
+        external_ad: u8,
         bucket: &mut Vec<RibRoute>,
     ) {
         self.for_each_occupied(|prefix_id, entry| {
@@ -1111,16 +1113,16 @@ impl OspfTable {
                     if r.locally_originated {
                         continue;
                     }
-                    let protocol = match r.kind {
-                        OspfRouteKind::IntraArea => RouteProtocol::Ospf,
-                        OspfRouteKind::InterArea => RouteProtocol::OspfInterArea,
-                        OspfRouteKind::ExternalE1 => RouteProtocol::OspfE1,
-                        OspfRouteKind::ExternalE2 => RouteProtocol::OspfE2,
+                    let (protocol, admin_distance) = match r.kind {
+                        OspfRouteKind::IntraArea => (RouteProtocol::Ospf, internal_ad),
+                        OspfRouteKind::InterArea => (RouteProtocol::OspfInterArea, internal_ad),
+                        OspfRouteKind::ExternalE1 => (RouteProtocol::OspfE1, external_ad),
+                        OspfRouteKind::ExternalE2 => (RouteProtocol::OspfE2, external_ad),
                     };
                     bucket.push(RibRoute {
                         prefix,
                         protocol,
-                        admin_distance: OSPF_ADMIN_DISTANCE,
+                        admin_distance,
                         metric: r.cost,
                         next_hop: r.next_hop.to_rib_next_hop(incoming_edges),
                         tag: None,
@@ -1130,16 +1132,16 @@ impl OspfTable {
                 if entry.locally_originated() {
                     return;
                 }
-                let protocol = match entry.kind() {
-                    OspfRouteKind::IntraArea => RouteProtocol::Ospf,
-                    OspfRouteKind::InterArea => RouteProtocol::OspfInterArea,
-                    OspfRouteKind::ExternalE1 => RouteProtocol::OspfE1,
-                    OspfRouteKind::ExternalE2 => RouteProtocol::OspfE2,
+                let (protocol, admin_distance) = match entry.kind() {
+                    OspfRouteKind::IntraArea => (RouteProtocol::Ospf, internal_ad),
+                    OspfRouteKind::InterArea => (RouteProtocol::OspfInterArea, internal_ad),
+                    OspfRouteKind::ExternalE1 => (RouteProtocol::OspfE1, external_ad),
+                    OspfRouteKind::ExternalE2 => (RouteProtocol::OspfE2, external_ad),
                 };
                 bucket.push(RibRoute {
                     prefix,
                     protocol,
-                    admin_distance: OSPF_ADMIN_DISTANCE,
+                    admin_distance,
                     metric: entry.cost,
                     next_hop: inline_next_hop_to_rib(entry.inline_nh(), incoming_edges),
                     tag: None,
@@ -1185,6 +1187,23 @@ struct OspfNodeMeta {
     incoming_edges: Vec<OspfIncomingAdjacency>,
     /// Populated when this node is a degree-1 pure stub folded into its parent's table.
     stub_meta: Option<OspfStubMeta>,
+    /// Effective administrative distance for internal (intra/inter-area) OSPF routes.
+    internal_ad: u8,
+    /// Effective administrative distance for external (E1/E2) OSPF routes.
+    external_ad: u8,
+    /// `true` when this router originates a default route via `default-information originate always`
+    /// and therefore must not install a peer's OSPF `0.0.0.0/0` default route.
+    suppresses_learned_default: bool,
+}
+
+impl OspfNodeMeta {
+    #[inline]
+    const fn admin_distance_for(&self, protocol: RouteProtocol) -> u8 {
+        match protocol {
+            RouteProtocol::OspfE1 | RouteProtocol::OspfE2 => self.external_ad,
+            _ => self.internal_ad,
+        }
+    }
 }
 
 /// Pre-resolved ABR Type-3 summary range with interned `prefix_id` for fast relaxation.
@@ -1356,6 +1375,9 @@ fn register_ospf_node(
         static_routes: Vec::new(),
         incoming_edges: Vec::new(),
         stub_meta: None,
+        internal_ad: OSPF_ADMIN_DISTANCE,
+        external_ad: OSPF_ADMIN_DISTANCE,
+        suppresses_learned_default: false,
     });
     is_abr_node.push(false);
     new_idx
@@ -1417,10 +1439,26 @@ fn populate_ospf_node_process(
         || ospf.redistribute_static
         || adv.is_some_and(|a| {
             a.redistribute_policies.values().any(|p| p.enabled)
+                || a.redistribute_eigrp.values().any(|p| p.enabled)
                 || a.default_information_originate.is_some()
         });
     if has_redist {
         node.has_dynamic_originations = true;
+    }
+
+    if let Some(a) = adv {
+        if a.admin_distance.is_some() {
+            node.internal_ad = a.effective_internal_ad();
+        }
+        if a.external_admin_distance.is_some() || a.admin_distance.is_some() {
+            node.external_ad = a.effective_external_ad();
+        }
+        if a.default_information_originate
+            .as_ref()
+            .is_some_and(|d| d.always)
+        {
+            node.suppresses_learned_default = true;
+        }
     }
 
     if let Some(rid) = effective_ospf_router_id(model, ospf) {
@@ -1440,25 +1478,7 @@ fn populate_ospf_node_process(
 }
 
 fn effective_ospf_router_id(model: &NeutralConfig, ospf: &OspfProcess) -> Option<Ipv4Addr> {
-    if let Some(rid) = ospf.router_id {
-        return Some(rid);
-    }
-    let mut best_loopback: Option<Ipv4Addr> = None;
-    let mut best_any: Option<Ipv4Addr> = None;
-    for iface in model.interfaces.values() {
-        if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != ospf.vrf {
-            continue;
-        }
-        let is_lo = is_loopback_interface_name(&iface.name);
-        for addr in &iface.ipv4_addresses {
-            let ip = addr.addr();
-            if is_lo {
-                best_loopback = Some(best_loopback.map_or(ip, |cur| cur.max(ip)));
-            }
-            best_any = Some(best_any.map_or(ip, |cur| cur.max(ip)));
-        }
-    }
-    best_loopback.or(best_any)
+    infer_ospf_router_id(model, ospf)
 }
 
 fn populate_ospf_adjacencies(
@@ -1500,6 +1520,25 @@ fn populate_ospf_adjacencies(
         if src_area_type.is_stub_family() != dst_area_type.is_stub_family()
             || src_area_type.is_nssa_family() != dst_area_type.is_nssa_family()
         {
+            continue;
+        }
+        // RFC 2328 §10.4: on Broadcast/NBMA segments, two priority-0 (DROTHER) interfaces
+        // cannot elect a DR/BDR and do not form a Full adjacency with each other.
+        let src_uses_dr = src_adv.map_or_else(
+            || !is_loopback_interface_name(&edge.node1.interface),
+            |a| a.uses_dr_election(&edge.node1.interface),
+        );
+        let dst_uses_dr = dst_adv.map_or_else(
+            || !is_loopback_interface_name(&edge.node2.interface),
+            |a| a.uses_dr_election(&edge.node2.interface),
+        );
+        let src_prio = src_adv.map_or(DEFAULT_OSPF_PRIORITY, |a| {
+            a.effective_priority(&edge.node1.interface)
+        });
+        let dst_prio = dst_adv.map_or(DEFAULT_OSPF_PRIORITY, |a| {
+            a.effective_priority(&edge.node2.interface)
+        });
+        if src_uses_dr && dst_uses_dr && src_prio == 0 && dst_prio == 0 {
             continue;
         }
         // ABR's `no-summary` setting governs summary suppression into the area.
@@ -1847,6 +1886,9 @@ fn detect_ospf_stub_nodes(is_abr_node: &[bool], nodes: &mut [OspfNodeMeta]) {
             || !node.area_ranges.is_empty()
             || !node.nssa_translator_areas.is_empty()
             || node.has_dynamic_originations
+            || node.suppresses_learned_default
+            || node.internal_ad != OSPF_ADMIN_DISTANCE
+            || node.external_ad != OSPF_ADMIN_DISTANCE
         {
             continue;
         }
@@ -2435,6 +2477,11 @@ fn relax_ospf_node_chunk(
                 else {
                     continue;
                 };
+                if target_prefix_id == default_prefix_id
+                    && nodes[base_idx + offset].suppresses_learned_default
+                {
+                    continue;
+                }
                 if dst_table.insert_propagated_candidate(
                     in_edges,
                     target_prefix_id,
@@ -2775,12 +2822,24 @@ pub(crate) struct OspfVrfView<'a> {
     table: &'a OspfTable,
     parent_table: Option<&'a OspfTable>,
     parent_nssa_translator_areas: Option<&'a BTreeSet<u32>>,
+    internal_ad: u8,
+    external_ad: u8,
 }
 
 impl<'a> OspfVrfView<'a> {
     #[inline]
     pub(crate) const fn vrf(&self) -> &'a str {
         self.vrf
+    }
+
+    /// Returns the effective administrative distance for `protocol` in this OSPF VRF.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn admin_distance_for(&self, protocol: RouteProtocol) -> u8 {
+        match protocol {
+            RouteProtocol::OspfE1 | RouteProtocol::OspfE2 => self.external_ad,
+            _ => self.internal_ad,
+        }
     }
 
     #[inline]
@@ -2953,6 +3012,8 @@ pub(crate) fn for_each_device_ospf_vrf<'a>(
             table,
             parent_table,
             parent_nssa_translator_areas,
+            internal_ad: node.internal_ad,
+            external_ad: node.external_ad,
         });
     }
 }
@@ -3006,7 +3067,7 @@ pub(crate) fn append_ospf_rib_routes(
                     bucket.push(RibRoute {
                         prefix,
                         protocol,
-                        admin_distance: OSPF_ADMIN_DISTANCE,
+                        admin_distance: node.admin_distance_for(protocol),
                         metric,
                         next_hop: nh.clone(),
                         tag: None,
@@ -3020,8 +3081,38 @@ pub(crate) fn append_ospf_rib_routes(
         }
         let bucket = dynamic_by_vrf.entry(node.vrf.clone()).or_default();
         bucket.reserve(routes.len());
-        routes.append_rib_routes(&ospf_state.prefixes, &node.incoming_edges, bucket);
+        routes.append_rib_routes(
+            &ospf_state.prefixes,
+            &node.incoming_edges,
+            node.internal_ad,
+            node.external_ad,
+            bucket,
+        );
     }
+}
+
+/// Converges `OSPFv2` across `snapshot` and `topology` and returns per-device,
+/// per-VRF [`RibRoute`] lists with configured `admin_distance` and
+/// `external_admin_distance` overrides applied.
+#[must_use]
+pub fn compute_ospf_rib_routes(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
+) -> BTreeMap<String, BTreeMap<String, Vec<RibRoute>>> {
+    let ctx = OspfContext::build(snapshot, topology);
+    let max_steps = ctx.nodes.len().saturating_add(4);
+    let mut state = OspfState::empty(&ctx);
+    let _ = step_ospf_state_in_place(1, max_steps, &ctx, snapshot, ribs, &mut state, None);
+    let mut out = BTreeMap::new();
+    for device_name in snapshot.devices().keys() {
+        let mut by_vrf = BTreeMap::new();
+        append_ospf_rib_routes(device_name, &ctx, &state, &mut by_vrf);
+        if !by_vrf.is_empty() {
+            out.insert(device_name.clone(), by_vrf);
+        }
+    }
+    out
 }
 
 fn seed_abr_default_routes(
@@ -3098,20 +3189,33 @@ fn seed_redistributed_routes(
         if route.prefix == default_prefix {
             continue;
         }
-        let source = match route.protocol {
-            RouteProtocol::Connected => OspfRedistributeSource::Connected,
-            RouteProtocol::Static => OspfRedistributeSource::Static,
-            RouteProtocol::Ebgp | RouteProtocol::Ibgp => OspfRedistributeSource::Bgp,
-            _ => continue,
+        let policy = match route.protocol {
+            RouteProtocol::Connected => {
+                effective_redistribute_policy(ospf, adv, OspfRedistributeSource::Connected)
+            }
+            RouteProtocol::Static => {
+                effective_redistribute_policy(ospf, adv, OspfRedistributeSource::Static)
+            }
+            RouteProtocol::Ebgp | RouteProtocol::Ibgp => {
+                effective_redistribute_policy(ospf, adv, OspfRedistributeSource::Bgp)
+            }
+            RouteProtocol::EigrpInternal | RouteProtocol::EigrpExternal => {
+                adv.and_then(|a| a.redistribute_eigrp.values().find(|p| p.enabled).cloned())
+            }
+            _ => None,
         };
-        let Some(policy) = effective_redistribute_policy(ospf, adv, source) else {
+        let Some(policy) = policy else {
             continue;
         };
 
+        let seed_metric = policy
+            .metric
+            .or_else(|| adv.and_then(|a| a.default_metric))
+            .unwrap_or(OSPF_DEFAULT_REDISTRIBUTE_METRIC);
         let mut ctx = RoutePolicyContext {
             prefix: route.prefix,
             local_preference: 100,
-            metric: policy.metric.unwrap_or(OSPF_DEFAULT_REDISTRIBUTE_METRIC),
+            metric: seed_metric,
             as_path: Vec::new(),
             communities: BTreeSet::new(),
             next_hop: None,
@@ -3440,6 +3544,8 @@ mod tests {
             table,
             parent_table: None,
             parent_nssa_translator_areas: None,
+            internal_ad: OSPF_ADMIN_DISTANCE,
+            external_ad: OSPF_ADMIN_DISTANCE,
         };
         assert_eq!(view.route_count(), prefixes.len());
         let mut viewed = Vec::new();
@@ -3463,7 +3569,13 @@ mod tests {
         });
 
         let mut appended = Vec::new();
-        table.append_rib_routes(prefixes, in_edges, &mut appended);
+        table.append_rib_routes(
+            prefixes,
+            in_edges,
+            OSPF_ADMIN_DISTANCE,
+            OSPF_ADMIN_DISTANCE,
+            &mut appended,
+        );
         assert_eq!(appended.len(), expected_rib_len);
         assert_eq!(viewed, appended);
     }
@@ -3791,6 +3903,9 @@ mod tests {
                 static_routes,
                 incoming_edges,
                 stub_meta: None,
+                internal_ad: OSPF_ADMIN_DISTANCE,
+                external_ad: OSPF_ADMIN_DISTANCE,
+                suppresses_learned_default: false,
             }
         };
 
@@ -4083,6 +4198,9 @@ mod tests {
                 ],
                 incoming_edges: vec![mk_adj(1, 0, false, false, 10, 2, "eth0")],
                 stub_meta: None,
+                internal_ad: OSPF_ADMIN_DISTANCE,
+                external_ad: OSPF_ADMIN_DISTANCE,
+                suppresses_learned_default: false,
             },
             // 1: r1 (parent of r2 and r3; transit router)
             OspfNodeMeta {
@@ -4104,6 +4222,9 @@ mod tests {
                     mk_adj(3, 0, false, false, 9, 4, "eth2"),
                 ],
                 stub_meta: None,
+                internal_ad: OSPF_ADMIN_DISTANCE,
+                external_ad: OSPF_ADMIN_DISTANCE,
+                suppresses_learned_default: false,
             },
             // 2: r2 (degree-1 stub, normal parent link)
             OspfNodeMeta {
@@ -4128,6 +4249,9 @@ mod tests {
                 ],
                 incoming_edges: vec![mk_adj(1, 0, false, false, 7, 12, "eth0")],
                 stub_meta: None,
+                internal_ad: OSPF_ADMIN_DISTANCE,
+                external_ad: OSPF_ADMIN_DISTANCE,
+                suppresses_learned_default: false,
             },
             // 3: r3 (degree-1 stub, max-metric parent link)
             OspfNodeMeta {
@@ -4142,6 +4266,9 @@ mod tests {
                 static_routes: Vec::new(),
                 incoming_edges: vec![mk_adj(1, 0, false, true, 9, 13, "eth0")],
                 stub_meta: None,
+                internal_ad: OSPF_ADMIN_DISTANCE,
+                external_ad: OSPF_ADMIN_DISTANCE,
+                suppresses_learned_default: false,
             },
         ];
         let is_abr = vec![true, false, false, false];
@@ -4266,6 +4393,9 @@ mod tests {
                 static_routes: vec![(p_a, mk_local())],
                 incoming_edges: vec![mk_adj(1, 2)],
                 stub_meta: None,
+                internal_ad: OSPF_ADMIN_DISTANCE,
+                external_ad: OSPF_ADMIN_DISTANCE,
+                suppresses_learned_default: false,
             },
             OspfNodeMeta {
                 device_name: "b".to_string(),
@@ -4279,6 +4409,9 @@ mod tests {
                 static_routes: vec![(p_b, mk_local())],
                 incoming_edges: vec![mk_adj(0, 1)],
                 stub_meta: None,
+                internal_ad: OSPF_ADMIN_DISTANCE,
+                external_ad: OSPF_ADMIN_DISTANCE,
+                suppresses_learned_default: false,
             },
         ];
         detect_ospf_stub_nodes(&[false, false], &mut nodes);

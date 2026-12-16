@@ -13,8 +13,10 @@ use hier_config_dataplane::{
     CompactNextHop, Dataplane, MAX_RECURSION_DEPTH, PackedRibEntry, PackedVrfRib, RouteArena,
 };
 use hier_config_ir::{
-    BgpNeighbor, BgpProcess, DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig,
-    SwitchportMode,
+    BgpNeighbor, BgpProcess, DEFAULT_OSPF_HELLO_INTERVAL_SECS, DEFAULT_OSPF_PRIORITY, DEFAULT_VRF,
+    IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, NeutralInterface, OspfAdvancedConfig,
+    OspfNetworkType, OspfProcess, SecretValue, SwitchportMode, is_loopback_interface_name,
+    ospf_advanced_key,
 };
 use hier_config_topology::NodeInterface;
 use serde::{Deserialize, Serialize};
@@ -308,7 +310,8 @@ fn evaluate_bgp_neighbor(
     let peer_session_vrf = peer_nbr.session_vrf.as_deref().unwrap_or(&peer_bgp.vrf);
     let (status, reason) = check_reciprocal_bgp_compatibility(
         session_vrf,
-        bgp.local_as,
+        bgp,
+        peer_bgp,
         src_ip,
         nbr,
         peer_nbr,
@@ -333,10 +336,23 @@ fn evaluate_bgp_neighbor(
     )
 }
 
+fn effective_bgp_password<'a>(
+    bgp: &'a BgpProcess,
+    nbr: &'a BgpNeighbor,
+) -> Option<&'a SecretValue> {
+    nbr.password.as_ref().or_else(|| {
+        nbr.peer_group
+            .as_deref()
+            .and_then(|pg| bgp.peer_groups.get(pg))
+            .and_then(|g| g.password.as_ref())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_reciprocal_bgp_compatibility(
     vrf: &str,
-    local_as: u32,
+    bgp: &BgpProcess,
+    peer_bgp: &BgpProcess,
     local_ip: IpAddr,
     nbr: &BgpNeighbor,
     peer_nbr: &BgpNeighbor,
@@ -346,6 +362,7 @@ fn check_reciprocal_bgp_compatibility(
     route_arena: &RouteArena,
     direct_l3: &BTreeSet<(String, IpAddr, IpAddr)>,
 ) -> (BgpSessionStatus, &'static str) {
+    let local_as = bgp.local_as;
     if !peer_nbr.enabled {
         return (
             BgpSessionStatus::Incompatible,
@@ -364,13 +381,15 @@ fn check_reciprocal_bgp_compatibility(
             "remote peer expects different local AS",
         );
     }
-    if nbr.password.is_some() != peer_nbr.password.is_some() {
+    let local_password = effective_bgp_password(bgp, nbr);
+    let peer_password = effective_bgp_password(peer_bgp, peer_nbr);
+    if local_password.is_some() != peer_password.is_some() {
         return (
             BgpSessionStatus::Incompatible,
             "BGP password presence mismatch",
         );
     }
-    if nbr.password != peer_nbr.password {
+    if local_password != peer_password {
         return (
             BgpSessionStatus::Incompatible,
             "BGP password value mismatch",
@@ -498,6 +517,18 @@ impl OspfSessionCompatibilityQuestion {
                         .collect();
 
                     if neighbors.is_empty() {
+                        if let Some(mask_row) = check_l1_subnet_mask_mismatch(
+                            snapshot,
+                            topology.layer1.as_ref(),
+                            device_name,
+                            &ospf.vrf,
+                            iface,
+                            local_area,
+                            &endpoint,
+                        ) {
+                            rows.push(mask_row);
+                            continue;
+                        }
                         let (status, reason) = if local_passive {
                             (OspfSessionStatus::Passive, "interface is passive")
                         } else {
@@ -524,6 +555,10 @@ impl OspfSessionCompatibilityQuestion {
                     }
 
                     for edge in neighbors {
+                        let local_adv = device
+                            .model
+                            .ospf_advanced
+                            .get(&ospf_advanced_key(&ospf.vrf, &ospf.process_id));
                         let remote_info = snapshot.devices().get(&edge.node2.node).and_then(|d| {
                             find_ospf_iface_info(&d.model, &ospf.vrf, &edge.node2.interface)
                         });
@@ -542,23 +577,18 @@ impl OspfSessionCompatibilityQuestion {
                                     "remote interface does not participate in OSPF"
                                 },
                             ),
-                            Some((remote_area, remote_passive)) => {
-                                let area_val = AnswerValue::from(u64::from(remote_area));
-                                if local_passive || remote_passive {
-                                    (
-                                        area_val,
-                                        OspfSessionStatus::Passive,
-                                        "local or remote interface is passive",
-                                    )
-                                } else if local_area != remote_area {
-                                    (
-                                        area_val,
-                                        OspfSessionStatus::AreaMismatch,
-                                        "OSPF area mismatch",
-                                    )
-                                } else {
-                                    (area_val, OspfSessionStatus::UniqueMatch, "compatible")
-                                }
+                            Some(remote) => {
+                                let area_val = AnswerValue::from(u64::from(remote.area));
+                                let (st, rsn) = evaluate_ospf_link_compatibility(
+                                    local_area,
+                                    local_passive,
+                                    iface,
+                                    edge.ip1,
+                                    local_adv,
+                                    remote,
+                                    edge.ip2,
+                                );
+                                (area_val, st, rsn)
                             }
                         };
 
@@ -585,11 +615,200 @@ impl OspfSessionCompatibilityQuestion {
     }
 }
 
-fn find_ospf_iface_info(
-    config: &NeutralConfig,
+const DEFAULT_IPV4_IP_MTU: u32 = 1500;
+
+#[derive(Clone, Copy)]
+struct RemoteOspfIfaceInfo<'a> {
+    area: u32,
+    passive: bool,
+    iface: &'a NeutralInterface,
+    _ospf: &'a OspfProcess,
+    adv: Option<&'a OspfAdvancedConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectiveOspfLinkType {
+    Broadcast,
+    PointToPoint,
+    NonBroadcast,
+    Loopback,
+}
+
+impl EffectiveOspfLinkType {
+    const fn uses_dr_election(self) -> bool {
+        matches!(self, Self::Broadcast | Self::NonBroadcast)
+    }
+}
+
+fn effective_ospf_link_type(
+    adv: Option<&OspfAdvancedConfig>,
+    iface_name: &str,
+) -> EffectiveOspfLinkType {
+    if adv.is_some_and(|a| a.is_non_broadcast(iface_name)) {
+        return EffectiveOspfLinkType::NonBroadcast;
+    }
+    let net_type = adv.map_or_else(
+        || {
+            if is_loopback_interface_name(iface_name) {
+                OspfNetworkType::Loopback
+            } else {
+                OspfNetworkType::Broadcast
+            }
+        },
+        |a| a.effective_network_type(iface_name),
+    );
+    match net_type {
+        OspfNetworkType::Broadcast => EffectiveOspfLinkType::Broadcast,
+        OspfNetworkType::PointToPoint => EffectiveOspfLinkType::PointToPoint,
+        OspfNetworkType::Loopback => EffectiveOspfLinkType::Loopback,
+    }
+}
+
+fn effective_hello_dead(adv: Option<&OspfAdvancedConfig>, iface_name: &str) -> (u16, u16) {
+    adv.map_or(
+        (
+            DEFAULT_OSPF_HELLO_INTERVAL_SECS,
+            DEFAULT_OSPF_HELLO_INTERVAL_SECS * 4,
+        ),
+        |a| {
+            (
+                a.effective_hello_interval(iface_name),
+                a.effective_dead_interval(iface_name),
+            )
+        },
+    )
+}
+
+fn ipv4_prefix_len_for_ip(iface: &NeutralInterface, ip: IpAddr) -> Option<u8> {
+    let IpAddr::V4(v4) = ip else {
+        return None;
+    };
+    iface
+        .ipv4_addresses
+        .iter()
+        .find(|p| p.addr() == v4)
+        .map(|p| p.prefix_len())
+}
+
+fn evaluate_ospf_link_compatibility(
+    local_area: u32,
+    local_passive: bool,
+    local_iface: &NeutralInterface,
+    local_ip: IpAddr,
+    local_adv: Option<&OspfAdvancedConfig>,
+    remote: RemoteOspfIfaceInfo<'_>,
+    remote_ip: IpAddr,
+) -> (OspfSessionStatus, &'static str) {
+    if local_passive || remote.passive {
+        return (
+            OspfSessionStatus::Passive,
+            "local or remote interface is passive",
+        );
+    }
+    if local_area != remote.area {
+        return (OspfSessionStatus::AreaMismatch, "OSPF area mismatch");
+    }
+    if let (Some(local_mask), Some(remote_mask)) = (
+        ipv4_prefix_len_for_ip(local_iface, local_ip),
+        ipv4_prefix_len_for_ip(remote.iface, remote_ip),
+    ) && local_mask != remote_mask
+    {
+        return (OspfSessionStatus::Incompatible, "OSPF subnet mask mismatch");
+    }
+    let local_mtu = local_iface.mtu.unwrap_or(DEFAULT_IPV4_IP_MTU);
+    let remote_mtu = remote.iface.mtu.unwrap_or(DEFAULT_IPV4_IP_MTU);
+    if local_mtu != remote_mtu {
+        return (OspfSessionStatus::Incompatible, "OSPF IP MTU mismatch");
+    }
+    let local_link_type = effective_ospf_link_type(local_adv, &local_iface.name);
+    let remote_link_type = effective_ospf_link_type(remote.adv, &remote.iface.name);
+    if local_link_type != remote_link_type {
+        return (
+            OspfSessionStatus::Incompatible,
+            "OSPF network type mismatch",
+        );
+    }
+    let (local_hello, local_dead) = effective_hello_dead(local_adv, &local_iface.name);
+    let (remote_hello, remote_dead) = effective_hello_dead(remote.adv, &remote.iface.name);
+    if local_hello != remote_hello {
+        return (
+            OspfSessionStatus::Incompatible,
+            "OSPF hello interval mismatch",
+        );
+    }
+    if local_dead != remote_dead {
+        return (
+            OspfSessionStatus::Incompatible,
+            "OSPF dead interval mismatch",
+        );
+    }
+    let local_prio = local_adv.map_or(DEFAULT_OSPF_PRIORITY, |a| {
+        a.effective_priority(&local_iface.name)
+    });
+    let remote_prio = remote.adv.map_or(DEFAULT_OSPF_PRIORITY, |a| {
+        a.effective_priority(&remote.iface.name)
+    });
+    if local_link_type.uses_dr_election() && local_prio == 0 && remote_prio == 0 {
+        return (
+            OspfSessionStatus::Incompatible,
+            "OSPF DR election failed: both peers have priority 0",
+        );
+    }
+    (OspfSessionStatus::UniqueMatch, "compatible")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_l1_subnet_mask_mismatch(
+    snapshot: &hier_config_topology::NetworkSnapshot,
+    layer1: Option<&hier_config_topology::Layer1Topology>,
+    device_name: &str,
+    vrf: &str,
+    local_iface: &NeutralInterface,
+    local_area: u32,
+    endpoint: &NodeInterface,
+) -> Option<AnswerRow> {
+    let l1 = layer1?;
+    for l1_edge in l1.edges() {
+        let remote_ep = if &l1_edge.node1 == endpoint {
+            &l1_edge.node2
+        } else if &l1_edge.node2 == endpoint {
+            &l1_edge.node1
+        } else {
+            continue;
+        };
+        let remote_dev = snapshot.devices().get(&remote_ep.node)?;
+        let remote_info = find_ospf_iface_info(&remote_dev.model, vrf, &remote_ep.interface)?;
+        for p1 in &local_iface.ipv4_addresses {
+            for p2 in &remote_info.iface.ipv4_addresses {
+                if p1.prefix_len() != p2.prefix_len()
+                    && (p1.canonical().contains(p2.addr()) || p2.canonical().contains(p1.addr()))
+                {
+                    return Some(
+                        AnswerRow::new()
+                            .with_value("node", device_name)
+                            .with_value("vrf", vrf)
+                            .with_value("interface", local_iface.name.as_str())
+                            .with_value("ip", p1.addr().to_string())
+                            .with_value("area", u64::from(local_area))
+                            .with_value("remote_node", remote_ep.node.as_str())
+                            .with_value("remote_interface", remote_ep.interface.as_str())
+                            .with_value("remote_ip", p2.addr().to_string())
+                            .with_value("remote_area", u64::from(remote_info.area))
+                            .with_value("status", OspfSessionStatus::Incompatible.as_str())
+                            .with_value("reason", "OSPF subnet mask mismatch"),
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_ospf_iface_info<'a>(
+    config: &'a NeutralConfig,
     vrf: &str,
     iface_name: &str,
-) -> Option<(u32, bool)> {
+) -> Option<RemoteOspfIfaceInfo<'a>> {
     let iface = config.interfaces.get(iface_name)?;
     if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
         return None;
@@ -599,7 +818,16 @@ fn find_ospf_iface_info(
             continue;
         }
         if let Some(area) = ospf.area_for_interface(iface_name, &iface.ipv4_addresses) {
-            return Some((area, ospf.is_interface_passive(iface_name)));
+            let adv = config
+                .ospf_advanced
+                .get(&ospf_advanced_key(&ospf.vrf, &ospf.process_id));
+            return Some(RemoteOspfIfaceInfo {
+                area,
+                passive: ospf.is_interface_passive(iface_name),
+                iface,
+                _ospf: ospf,
+                adv,
+            });
         }
     }
     None
