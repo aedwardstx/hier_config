@@ -813,7 +813,12 @@ pub fn lower_junos_unit_evpn_topo(rest: &[&str], iface: &mut NeutralInterface) -
     // `tunnel source <ip>` / `tunnel destination <ip>` / `tunnel key <u32>`
     match rest {
         ["tunnel", "source", ip_s] => {
-            if let Ok(ip) = ip_s.parse::<IpAddr>() {
+            let parsed_ip = ip_s.parse::<IpAddr>().ok().or_else(|| {
+                ip_s.parse::<hier_config_ir::primitives::IpPrefix>()
+                    .ok()
+                    .map(hier_config_ir::primitives::IpPrefix::addr)
+            });
+            if let Some(ip) = parsed_ip {
                 iface
                     .tunnel
                     .get_or_insert_with(TunnelConfig::default)
@@ -822,7 +827,12 @@ pub fn lower_junos_unit_evpn_topo(rest: &[&str], iface: &mut NeutralInterface) -
             }
         }
         ["tunnel", "destination", ip_s] => {
-            if let Ok(ip) = ip_s.parse::<IpAddr>() {
+            let parsed_ip = ip_s.parse::<IpAddr>().ok().or_else(|| {
+                ip_s.parse::<hier_config_ir::primitives::IpPrefix>()
+                    .ok()
+                    .map(hier_config_ir::primitives::IpPrefix::addr)
+            });
+            if let Some(ip) = parsed_ip {
                 iface
                     .tunnel
                     .get_or_insert_with(TunnelConfig::default)

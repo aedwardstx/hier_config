@@ -6,6 +6,7 @@ use crate::stp_codecs::{emit_junos_stp, lower_junos_stp_tokens};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::evpn::VxlanVniConfig;
+use hier_config_ir::firewall::ZonePolicyRule;
 use hier_config_ir::isis::{
     IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess,
 };
@@ -27,8 +28,9 @@ use hier_config_ir::schema::{
 };
 use hier_config_ir::secret::SecretValue;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
 /// Bidirectional [`PlatformCodec`] implementation for set-style Juniper Junos configurations.
 #[derive(Debug, Clone, Copy, Default)]
@@ -171,6 +173,10 @@ struct JunosLowerState {
     routes: BTreeMap<(String, IpPrefix), RouteAccumulator>,
     /// Named VLAN references on interfaces (`interface_name`, `vlan_token`, `node_id`, `line_text`).
     pending_iface_vlans: Vec<(String, String, NodeId, String)>,
+    /// Named or deferred `native-vlan-id` references (`interface_name`, `vlan_token`, `node_id`, `line_text`).
+    pending_native_vlans: Vec<(String, String, NodeId, String)>,
+    /// Junos `interfaces interface-range <name> ...` definitions expanded onto members in finalize.
+    interface_ranges: BTreeMap<String, JunosInterfaceRange>,
     /// Ordered IPv4 firewall filter builders.
     v4_filters: BTreeMap<String, FilterBuilder<Ipv4Prefix>>,
     /// Ordered IPv6 firewall filter builders.
@@ -187,6 +193,10 @@ struct JunosLowerState {
     policies: BTreeMap<String, PolicyBuilder>,
     /// OSPF process builder for default VRF.
     ospf: Option<OspfProcess>,
+    /// OSPF process builders for non-default routing-instances keyed by VRF name.
+    vrf_ospf: BTreeMap<String, OspfProcess>,
+    /// Interfaces explicitly disabled under `protocols ospf area <id> interface <if> disable` per VRF.
+    ospf_disabled_interfaces: BTreeMap<String, BTreeSet<String>>,
     /// IS-IS process builder for default VRF.
     isis: Option<JunosIsisBuilder>,
     /// BGP group builders keyed by group name.
@@ -197,12 +207,55 @@ struct JunosLowerState {
     bgp_multipath_relax: bool,
     /// Accumulated Junos SRX security zone/policy state.
     firewall: crate::firewall_codecs::JunosFirewallLowerState,
+    /// Global SRX address-book entries (`set security address-book global address <name> <prefix>`).
+    global_address_book: BTreeMap<String, IpPrefix>,
+    /// Ordered Junos SRX global security policies (`set security policies global policy <name> ...`).
+    global_policy_order: Vec<String>,
+    /// Junos SRX global security policy builders keyed by policy name.
+    global_policies: BTreeMap<String, JunosGlobalPolicyBuilder>,
+    /// Junos SRX policy address negation flags keyed by `(src_zone, dst_zone, policy_name)`.
+    /// Tracks `source-address-excluded` / `destination-address-excluded` (#1237).
+    srx_address_exclusions: BTreeMap<(String, String, String), (bool, bool)>,
     /// Accumulated Junos SRX source/destination NAT pools and rule-sets.
     nat: JunosNatLowerState,
-    /// Pending VLAN-to-VNI mappings (`vlan_name`, `vni`).
-    pending_vlan_vnis: Vec<(String, u32)>,
+    /// Pending VLAN-to-VNI mappings (`vlan_name`, `vni`, `line_text`).
+    pending_vlan_vnis: Vec<(String, u32, String)>,
+    /// Pending `set vlans <name> interface <iface>` bindings (`vlan_name`, `iface_name`, `line_text`).
+    pending_vlan_ifaces: Vec<(String, String, String)>,
+    /// Pending `set vlans <name> l3-interface <irb>` bindings (`vlan_name`, `irb_name`, `line_text`).
+    pending_vlan_l3_ifaces: Vec<(String, String, String)>,
     /// Global or instance VTEP source interface (`switch-options vtep-source-interface <iface>`).
     vtep_source_interface: Option<String>,
+}
+
+#[derive(Default)]
+struct JunosInterfaceRangeUnit {
+    switchport_mode: Option<SwitchportMode>,
+    native_vlan: Option<(String, NodeId, String)>,
+    vlan_members: Vec<(String, NodeId, String)>,
+    filters: Vec<(String, String, String, String)>,
+    node_ids: Vec<NodeId>,
+}
+
+#[derive(Default)]
+struct JunosInterfaceRange {
+    members: Vec<String>,
+    phys_native_vlan: Option<(String, NodeId, String)>,
+    units: BTreeMap<String, JunosInterfaceRangeUnit>,
+    node_ids: Vec<NodeId>,
+}
+
+#[derive(Default)]
+struct JunosGlobalPolicyBuilder {
+    src_zones: BTreeSet<String>,
+    dst_zones: BTreeSet<String>,
+    src_addrs: Vec<String>,
+    dst_addrs: Vec<String>,
+    applications: BTreeSet<String>,
+    action: Option<AclAction>,
+    log: bool,
+    negate_src_addresses: bool,
+    negate_dst_addresses: bool,
 }
 
 #[derive(Default)]
@@ -254,6 +307,9 @@ struct RouteAccumulator {
     next_hops: Vec<(StaticRouteNextHop, NodeId, String)>,
     preference: Option<(u8, NodeId)>,
     tag: Option<(u32, NodeId)>,
+    /// Parsed `as-path path <asns>` attribute on Junos static routes (#7001).
+    /// Preserved in residual until `StaticRoute.as_path` is added to the IR.
+    as_path: Vec<u32>,
 }
 
 struct FilterBuilder<P> {
@@ -496,26 +552,49 @@ fn lower_set_tokens(
         ["system", "authentication-order", ..] | ["snmp", "community", ..] => {
             crate::aaa_snmp_codecs::lower_junos_aaa_snmp_tokens(tokens, line_text, model)
         }
+        ["interfaces", "interface-range", range_name, rest @ ..] => {
+            lower_interface_range_tokens(range_name, rest, line_text, node_id, state)
+        }
         ["interfaces", iface, rest @ ..] => {
             lower_interface_tokens(iface, rest, line_text, node_id, model, state)
         }
         ["vlans", vlan_name, "vlan-id", vid_str] => lower_vlan_tokens(vlan_name, vid_str, model),
         ["vlans", vlan_name, "vxlan", "vni", vni_s] => {
             if let Ok(vni) = vni_s.parse::<u32>() {
-                state
-                    .pending_vlan_vnis
-                    .push(((*vlan_name).to_string(), vni));
+                state.pending_vlan_vnis.push((
+                    (*vlan_name).to_string(),
+                    vni,
+                    line_text.to_string(),
+                ));
                 true
             } else {
                 false
             }
+        }
+        ["vlans", vlan_name, "interface", iface_name] => {
+            ensure_interface(model, iface_name);
+            state.pending_vlan_ifaces.push((
+                (*vlan_name).to_string(),
+                (*iface_name).to_string(),
+                line_text.to_string(),
+            ));
+            true
+        }
+        ["vlans", vlan_name, "l3-interface", irb_name] => {
+            ensure_interface(model, irb_name);
+            state.pending_vlan_l3_ifaces.push((
+                (*vlan_name).to_string(),
+                (*irb_name).to_string(),
+                line_text.to_string(),
+            ));
+            true
         }
         ["switch-options", "vtep-source-interface", iface] => {
             state.vtep_source_interface = Some((*iface).to_string());
             true
         }
         ["routing-options", rest @ ..] => {
-            crate::ospf_vrf_codecs::lower_junos_rib_group_tokens(rest, line_text, model)
+            lower_junos_rib_groups_defensive(rest, line_text, model)
                 || lower_routing_options_tokens(DEFAULT_VRF, rest, line_text, node_id, state)
         }
         ["routing-instances", vrf, rest @ ..] => {
@@ -546,9 +625,7 @@ fn lower_set_tokens(
             rest @ ..,
         ] => lower_firewall_tokens(family, filter_name, term_name, rest, node_id, state),
         ["security", "nat", rest @ ..] => lower_junos_security_nat_tokens(rest, &mut state.nat),
-        ["security", rest @ ..] => {
-            crate::firewall_codecs::lower_junos_security_tokens(rest, model, &mut state.firewall)
-        }
+        ["security", rest @ ..] => lower_junos_security_extended(rest, model, state),
         _ => false,
     }
 }
@@ -601,7 +678,10 @@ fn lower_interface_tokens(
             true
         }
         ["native-vlan-id", vid_str] => {
-            if let Ok(vid) = vid_str.parse::<u16>() {
+            if let Ok(vid) = vid_str.parse::<u16>()
+                && vid > 0
+                && vid <= 4094
+            {
                 ensure_interface(model, phys_name).native_vlan = Some(vid);
                 model.structure_references.push(StructureRef {
                     target: StructureId::new(StructureKind::Vlan, vid.to_string()),
@@ -610,9 +690,23 @@ fn lower_interface_tokens(
                 });
                 true
             } else {
+                ensure_interface(model, phys_name);
+                state.pending_native_vlans.push((
+                    phys_name.to_string(),
+                    (*vid_str).to_string(),
+                    node_id,
+                    line_text.to_string(),
+                ));
                 false
             }
         }
+        ["esi", ..] | ["aggregated-ether-options", "lacp", ..] => {
+            // Ensure the aggregated Ethernet interface exists in the model & defined_structures,
+            // while preserving exact EVPN ESI / LACP lines losslessly in residual (#6303).
+            ensure_interface(model, phys_name);
+            false
+        }
+        ["tunnel", ..] => lower_junos_unit_evpn_topo(rest, ensure_interface(model, phys_name)),
         ["unit", unit_str, unit_rest @ ..] => {
             let logical_name = format!("{phys_name}.{unit_str}");
             lower_unit_tokens(&logical_name, unit_rest, line_text, node_id, model, state)
@@ -636,6 +730,10 @@ fn lower_unit_tokens(
         }
         ["disable"] => {
             ensure_interface(model, logical_name).enabled = false;
+            true
+        }
+        ["encapsulation", "vlan-bridge"] => {
+            ensure_interface(model, logical_name);
             true
         }
         ["vlan-id", vid_str] => {
@@ -720,8 +818,14 @@ fn lower_unit_family_tokens(
                 false
             }
         }
-        ("inet" | "inet6", ["filter", dir @ ("input" | "output"), acl_name]) => {
-            lower_unit_filter_ref(logical_name, family, dir, acl_name, line_text, model);
+        ("inet" | "inet6", ["filter", filter_rest @ ..]) => {
+            lower_unit_filter_tokens(logical_name, family, filter_rest, line_text, model)
+        }
+        ("ethernet-switching", []) => {
+            let iface = ensure_interface(model, logical_name);
+            if iface.switchport_mode.is_none() {
+                iface.switchport_mode = Some(SwitchportMode::Access);
+            }
             true
         }
         ("ethernet-switching", ["interface-mode" | "port-mode", "access"]) => {
@@ -733,7 +837,10 @@ fn lower_unit_family_tokens(
             true
         }
         ("ethernet-switching", ["native-vlan-id", vid_str]) => {
-            if let Ok(vid) = vid_str.parse::<u16>() {
+            if let Ok(vid) = vid_str.parse::<u16>()
+                && vid > 0
+                && vid <= 4094
+            {
                 ensure_interface(model, logical_name).native_vlan = Some(vid);
                 model.structure_references.push(StructureRef {
                     target: StructureId::new(StructureKind::Vlan, vid.to_string()),
@@ -742,18 +849,66 @@ fn lower_unit_family_tokens(
                 });
                 true
             } else {
+                ensure_interface(model, logical_name);
+                state.pending_native_vlans.push((
+                    logical_name.to_string(),
+                    (*vid_str).to_string(),
+                    node_id,
+                    line_text.to_string(),
+                ));
                 false
             }
         }
-        ("ethernet-switching", ["vlan", "members", member]) => {
+        ("ethernet-switching", ["vlan", "members", members @ ..]) if !members.is_empty() => {
             ensure_interface(model, logical_name);
-            state.pending_iface_vlans.push((
-                logical_name.to_string(),
-                (*member).to_string(),
-                node_id,
-                line_text.to_string(),
-            ));
+            for &raw_member in members {
+                let cleaned = raw_member.trim_matches(|c| c == '[' || c == ']');
+                if !cleaned.is_empty() {
+                    state.pending_iface_vlans.push((
+                        logical_name.to_string(),
+                        cleaned.to_string(),
+                        node_id,
+                        line_text.to_string(),
+                    ));
+                }
+            }
             false
+        }
+        _ => false,
+    }
+}
+
+fn lower_unit_filter_tokens(
+    logical_name: &str,
+    family: &str,
+    filter_rest: &[&str],
+    line_text: &str,
+    model: &mut NeutralConfig,
+) -> bool {
+    match filter_rest {
+        [dir @ ("input" | "output"), acl_name]
+        | [dir @ ("input" | "output"), "filter-name", acl_name] => {
+            lower_unit_filter_ref(logical_name, family, dir, acl_name, line_text, model, true);
+            true
+        }
+        [list_dir @ ("input-list" | "output-list"), list_tokens @ ..]
+            if !list_tokens.is_empty() =>
+        {
+            let dir = if *list_dir == "input-list" {
+                "input"
+            } else {
+                "output"
+            };
+            let mut any = false;
+            for &raw in list_tokens {
+                let acl_name = raw.trim_matches(|c| c == '[' || c == ']');
+                if acl_name.is_empty() {
+                    continue;
+                }
+                lower_unit_filter_ref(logical_name, family, dir, acl_name, line_text, model, false);
+                any = true;
+            }
+            any
         }
         _ => false,
     }
@@ -766,23 +921,32 @@ fn lower_unit_filter_ref(
     acl_name: &str,
     line_text: &str,
     model: &mut NeutralConfig,
+    overwrite: bool,
 ) {
     let iface = ensure_interface(model, logical_name);
     let (kind, field) = match (family, dir) {
         ("inet", "input") => {
-            iface.ingress_ipv4_acl = Some(acl_name.to_string());
+            if overwrite || iface.ingress_ipv4_acl.is_none() {
+                iface.ingress_ipv4_acl = Some(acl_name.to_string());
+            }
             (StructureKind::Ipv4Acl, "ingress_ipv4_acl")
         }
         ("inet", _) => {
-            iface.egress_ipv4_acl = Some(acl_name.to_string());
+            if overwrite || iface.egress_ipv4_acl.is_none() {
+                iface.egress_ipv4_acl = Some(acl_name.to_string());
+            }
             (StructureKind::Ipv4Acl, "egress_ipv4_acl")
         }
         (_, "input") => {
-            iface.ingress_ipv6_acl = Some(acl_name.to_string());
+            if overwrite || iface.ingress_ipv6_acl.is_none() {
+                iface.ingress_ipv6_acl = Some(acl_name.to_string());
+            }
             (StructureKind::Ipv6Acl, "ingress_ipv6_acl")
         }
         _ => {
-            iface.egress_ipv6_acl = Some(acl_name.to_string());
+            if overwrite || iface.egress_ipv6_acl.is_none() {
+                iface.egress_ipv6_acl = Some(acl_name.to_string());
+            }
             (StructureKind::Ipv6Acl, "egress_ipv6_acl")
         }
     };
@@ -824,17 +988,28 @@ fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut Neutr
         })
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_routing_instance_tokens(
-    vrf_name: &str,
+    raw_vrf_name: &str,
     rest: &[&str],
     line_text: &str,
     node_id: NodeId,
     model: &mut NeutralConfig,
     state: &mut JunosLowerState,
 ) -> bool {
+    let vrf_name = if raw_vrf_name == "master" {
+        DEFAULT_VRF
+    } else {
+        raw_vrf_name
+    };
     match rest {
-        ["instance-type", "virtual-router" | "vrf"] => {
-            ensure_vrf(model, vrf_name);
+        [
+            "instance-type",
+            "virtual-router" | "vrf" | "virtual-switch" | "evpn",
+        ] => {
+            if vrf_name != DEFAULT_VRF {
+                ensure_vrf(model, vrf_name);
+            }
             true
         }
         ["description", desc] => {
@@ -846,13 +1021,17 @@ fn lower_routing_instance_tokens(
             true
         }
         ["interface", iface_name] => {
-            ensure_vrf(model, vrf_name);
-            ensure_interface(model, iface_name).vrf = Some(vrf_name.to_string());
-            model.structure_references.push(StructureRef {
-                target: StructureId::new(StructureKind::Vrf, vrf_name),
-                context: format!("routing-instances {vrf_name} interface {iface_name}"),
-                line_text: Some(line_text.to_string()),
-            });
+            if vrf_name == DEFAULT_VRF {
+                ensure_interface(model, iface_name);
+            } else {
+                ensure_vrf(model, vrf_name);
+                ensure_interface(model, iface_name).vrf = Some(vrf_name.to_string());
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::Vrf, vrf_name),
+                    context: format!("routing-instances {vrf_name} interface {iface_name}"),
+                    line_text: Some(line_text.to_string()),
+                });
+            }
             model.structure_references.push(StructureRef {
                 target: StructureId::new(StructureKind::Interface, *iface_name),
                 context: format!("routing-instances {vrf_name} interface"),
@@ -860,9 +1039,49 @@ fn lower_routing_instance_tokens(
             });
             true
         }
+        ["vlans", vlan_name, "vlan-id", vid_str] => lower_vlan_tokens(vlan_name, vid_str, model),
+        ["vlans", vlan_name, "vxlan", "vni", vni_s] => {
+            if let Ok(vni) = vni_s.parse::<u32>() {
+                state.pending_vlan_vnis.push((
+                    (*vlan_name).to_string(),
+                    vni,
+                    line_text.to_string(),
+                ));
+                true
+            } else {
+                false
+            }
+        }
+        ["vlans", vlan_name, "interface", iface_name] => {
+            ensure_interface(model, iface_name);
+            state.pending_vlan_ifaces.push((
+                (*vlan_name).to_string(),
+                (*iface_name).to_string(),
+                line_text.to_string(),
+            ));
+            true
+        }
+        ["vlans", vlan_name, "l3-interface", irb_name] => {
+            ensure_interface(model, irb_name);
+            state.pending_vlan_l3_ifaces.push((
+                (*vlan_name).to_string(),
+                (*irb_name).to_string(),
+                line_text.to_string(),
+            ));
+            true
+        }
         ["routing-options", ro_rest @ ..] => {
-            ensure_vrf(model, vrf_name);
-            lower_routing_options_tokens(vrf_name, ro_rest, line_text, node_id, state)
+            if vrf_name != DEFAULT_VRF {
+                ensure_vrf(model, vrf_name);
+            }
+            lower_junos_rib_groups_defensive(ro_rest, line_text, model)
+                || lower_routing_options_tokens(vrf_name, ro_rest, line_text, node_id, state)
+        }
+        ["protocols", "ospf", ospf_rest @ ..] => {
+            if vrf_name != DEFAULT_VRF {
+                ensure_vrf(model, vrf_name);
+            }
+            lower_vrf_ospf_tokens(vrf_name, ospf_rest, model, state)
         }
         ["vrf-target", ..] => {
             crate::ospf_vrf_codecs::lower_junos_vrf_target_tokens(vrf_name, rest, model)
@@ -985,6 +1204,19 @@ fn lower_routing_options_tokens(
         ["tag", tag_str] => {
             if let Ok(tag) = tag_str.parse::<u32>() {
                 acc.tag = Some((tag, node_id));
+            }
+            false
+        }
+        ["as-path", "path", path_tokens @ ..] if !path_tokens.is_empty() => {
+            // Parse Junos static route `as-path path "..."` / `as-path path <asn>...` (#7001).
+            // Leave unconsumed so `NeutralDeviceConfig.residual` preserves it losslessly
+            // until `StaticRoute.as_path` is added to the IR.
+            for &tok in path_tokens {
+                for sub in tok.split_ascii_whitespace() {
+                    if let Ok(asn) = sub.parse::<u32>() {
+                        acc.as_path.push(asn);
+                    }
+                }
             }
             false
         }
@@ -1139,11 +1371,23 @@ fn apply_common_term_tokens<P>(term: &mut TermBuilder<P>, rest: &[&str]) -> bool
 }
 
 fn finalize_junos_state(
-    state: JunosLowerState,
+    mut state: JunosLowerState,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    finalize_pending_iface_vlans(state.pending_iface_vlans, model, consumed);
+    expand_interface_ranges(
+        state.interface_ranges,
+        &mut state.pending_iface_vlans,
+        &mut state.pending_native_vlans,
+        model,
+        consumed,
+    );
+    finalize_pending_iface_vlans(
+        state.pending_iface_vlans,
+        state.pending_native_vlans,
+        model,
+        consumed,
+    );
     finalize_static_routes(state.route_order, &state.routes, model, consumed);
     finalize_v4_filters(state.v4_filters, model, consumed);
     finalize_v6_filters(state.v6_filters, model, consumed);
@@ -1156,6 +1400,8 @@ fn finalize_junos_state(
         state.bgp_dynamic_ranges,
         state.bgp_multipath_relax,
         state.ospf,
+        state.vrf_ospf,
+        &state.ospf_disabled_interfaces,
         state.bgp_groups,
         model,
         consumed,
@@ -1163,10 +1409,19 @@ fn finalize_junos_state(
     finalize_isis(state.isis, model);
     finalize_junos_evpn_vnis(
         state.pending_vlan_vnis,
+        state.pending_vlan_ifaces,
+        state.pending_vlan_l3_ifaces,
         state.vtep_source_interface.as_deref(),
         model,
     );
     crate::firewall_codecs::finalize_junos_firewall(state.firewall, model);
+    finalize_junos_global_policies(
+        &state.global_policy_order,
+        &state.global_policies,
+        &state.global_address_book,
+        model,
+    );
+    apply_junos_srx_address_exclusions(&state.srx_address_exclusions, model);
     finalize_junos_nat(&state.nat, model);
 }
 
@@ -1527,21 +1782,78 @@ fn emit_junos_srx_nat(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
     Ok(())
 }
 
+fn resolve_junos_vlan_name(model: &NeutralConfig, vlan_name: &str) -> Option<u16> {
+    vlan_name
+        .parse::<u16>()
+        .ok()
+        .filter(|&v| v > 0 && v <= 4094)
+        .or_else(|| {
+            model.vlans.values().find_map(|v| {
+                (v.name.as_deref() == Some(vlan_name) || format!("vlan{}", v.id) == vlan_name)
+                    .then_some(v.id)
+            })
+        })
+}
+
 fn finalize_junos_evpn_vnis(
-    pending_vlan_vnis: Vec<(String, u32)>,
+    pending_vlan_vnis: Vec<(String, u32, String)>,
+    pending_vlan_ifaces: Vec<(String, String, String)>,
+    pending_vlan_l3_ifaces: Vec<(String, String, String)>,
     vtep_source_interface: Option<&str>,
     model: &mut NeutralConfig,
 ) {
-    for (vlan_name, vni) in pending_vlan_vnis {
-        if let Some(vid) = model.vlans.values().find_map(|v| {
-            (v.name.as_deref() == Some(vlan_name.as_str()) || format!("vlan{}", v.id) == vlan_name)
-                .then_some(v.id)
-        }) {
+    for (vlan_name, vni, line_text) in pending_vlan_vnis {
+        if let Some(vid) = resolve_junos_vlan_name(model, &vlan_name) {
             model
                 .vxlan_vnis
                 .entry(vni)
                 .or_insert_with(|| VxlanVniConfig::l2(vni, vid));
+            // Track VLAN reference from VXLAN VNI binding (#6306).
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Vlan, vid.to_string()),
+                context: format!("vlans {vlan_name} vxlan vni {vni}"),
+                line_text: Some(line_text),
+            });
         }
+    }
+
+    // Track VLAN and interface references from `set vlans <name> interface <iface>`
+    // (including `encapsulation vlan-bridge` units) (#6306).
+    for (vlan_name, iface_name, line_text) in pending_vlan_ifaces {
+        if let Some(vid) = resolve_junos_vlan_name(model, &vlan_name) {
+            if let Some(iface) = model.interfaces.get_mut(&iface_name)
+                && iface.access_vlan.is_none()
+                && iface.switchport_mode.is_none()
+            {
+                iface.access_vlan = Some(vid);
+            }
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Vlan, vid.to_string()),
+                context: format!("vlans {vlan_name} interface {iface_name}"),
+                line_text: Some(line_text.clone()),
+            });
+        }
+        model.structure_references.push(StructureRef {
+            target: StructureId::new(StructureKind::Interface, iface_name),
+            context: format!("vlans {vlan_name} interface"),
+            line_text: Some(line_text),
+        });
+    }
+
+    // Track VLAN and IRB interface references from `set vlans <name> l3-interface <irb>` (#6306).
+    for (vlan_name, irb_name, line_text) in pending_vlan_l3_ifaces {
+        if let Some(vid) = resolve_junos_vlan_name(model, &vlan_name) {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Vlan, vid.to_string()),
+                context: format!("vlans {vlan_name} l3-interface {irb_name}"),
+                line_text: Some(line_text.clone()),
+            });
+        }
+        model.structure_references.push(StructureRef {
+            target: StructureId::new(StructureKind::Interface, irb_name),
+            context: format!("vlans {vlan_name} l3-interface"),
+            line_text: Some(line_text),
+        });
     }
 
     let resolved_vtep_ip = vtep_source_interface.and_then(|src| {
@@ -1578,8 +1890,34 @@ fn finalize_junos_evpn_vnis(
     }
 }
 
+fn resolve_junos_vlan_member_token(
+    member: &str,
+    vlan_name_to_id: &BTreeMap<String, u16>,
+    defined_vlans: &BTreeMap<u16, NeutralVlan>,
+) -> Vec<u16> {
+    if member.eq_ignore_ascii_case("all") {
+        return defined_vlans.keys().copied().collect();
+    }
+    if let Some((start_s, end_s)) = member.split_once('-')
+        && let (Ok(start), Ok(end)) = (start_s.parse::<u16>(), end_s.parse::<u16>())
+        && start > 0
+        && start <= end
+        && end <= 4094
+    {
+        return (start..=end).collect();
+    }
+    if let Ok(vid) = member.parse::<u16>()
+        && vid > 0
+        && vid <= 4094
+    {
+        return vec![vid];
+    }
+    vlan_name_to_id.get(member).copied().into_iter().collect()
+}
+
 fn finalize_pending_iface_vlans(
     pending: Vec<(String, String, NodeId, String)>,
+    pending_native: Vec<(String, String, NodeId, String)>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -1589,27 +1927,80 @@ fn finalize_pending_iface_vlans(
         .filter_map(|v| v.name.as_ref().map(|n| (n.clone(), v.id)))
         .collect();
 
-    for (iface_name, member, node_id, line_text) in pending {
-        let resolved_vid = member
+    // Resolve deferred / named `native-vlan-id` references (#7289).
+    for (iface_name, raw_vlan, node_id, line_text) in pending_native {
+        let resolved_vid = raw_vlan
             .parse::<u16>()
             .ok()
             .filter(|&v| v > 0 && v <= 4094)
-            .or_else(|| vlan_name_to_id.get(&member).copied());
-
+            .or_else(|| vlan_name_to_id.get(&raw_vlan).copied());
         if let Some(vid) = resolved_vid
             && let Some(iface) = model.interfaces.get_mut(&iface_name)
         {
-            if iface.switchport_mode == Some(SwitchportMode::Access) && iface.access_vlan.is_none()
-            {
-                iface.access_vlan = Some(vid);
-            } else {
-                iface.allowed_vlans.insert(vid);
+            if iface.native_vlan.is_none() {
+                iface.native_vlan = Some(vid);
             }
             model.structure_references.push(StructureRef {
                 target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                context: format!("interface {iface_name} vlan_members"),
+                context: format!("interface {iface_name} native_vlan"),
                 line_text: Some(line_text),
             });
+            consumed.mark(node_id);
+        }
+    }
+
+    // In Junos ELS, `set interfaces <phys> native-vlan-id <vid>` applies to `<phys>.0`
+    // carrying `family ethernet-switching` (#7289).
+    let phys_natives: Vec<(String, u16)> = model
+        .interfaces
+        .iter()
+        .filter_map(|(name, iface)| {
+            (!name.contains('.'))
+                .then_some(iface.native_vlan.map(|vid| (name.clone(), vid)))
+                .flatten()
+        })
+        .collect();
+    for (phys, vid) in phys_natives {
+        let unit0_name = format!("{phys}.0");
+        if let Some(unit0) = model.interfaces.get_mut(&unit0_name)
+            && unit0.native_vlan.is_none()
+        {
+            unit0.native_vlan = Some(vid);
+        }
+    }
+
+    for (iface_name, member, node_id, line_text) in pending {
+        let resolved_vids =
+            resolve_junos_vlan_member_token(&member, &vlan_name_to_id, &model.vlans);
+        if resolved_vids.is_empty() {
+            continue;
+        }
+        if let Some(iface) = model.interfaces.get_mut(&iface_name) {
+            if iface.switchport_mode.is_none() {
+                iface.switchport_mode = if iface.native_vlan.is_some()
+                    || resolved_vids.len() > 1
+                    || !iface.allowed_vlans.is_empty()
+                    || iface.access_vlan.is_some()
+                {
+                    Some(SwitchportMode::Trunk)
+                } else {
+                    Some(SwitchportMode::Access)
+                };
+            }
+            for vid in resolved_vids {
+                if iface.switchport_mode == Some(SwitchportMode::Access)
+                    && iface.access_vlan.is_none()
+                {
+                    iface.access_vlan = Some(vid);
+                } else {
+                    iface.allowed_vlans.insert(vid);
+                }
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::Vlan, vid.to_string()),
+                    context: format!("interface {iface_name} vlan_members"),
+                    line_text: Some(line_text.clone()),
+                });
+            }
             consumed.mark(node_id);
         }
     }
@@ -2664,6 +3055,22 @@ fn lower_policy_statement_term(
             });
             true
         }
+        ["from", "instance", inst] => {
+            // Treat Junos `master` routing-instance name as an alias for DEFAULT_VRF (#6398).
+            let canonical = if *inst == "master" {
+                DEFAULT_VRF
+            } else {
+                *inst
+            };
+            if canonical != DEFAULT_VRF {
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::Vrf, canonical),
+                    context: format!("policy-statement {pol_name} term {term_name} from instance"),
+                    line_text: Some(line_text.to_string()),
+                });
+            }
+            true
+        }
         _ => false,
     };
     if matched {
@@ -2678,7 +3085,40 @@ fn lower_ospf_tokens(
 ) -> bool {
     let ospf = state
         .ospf
-        .get_or_insert_with(|| OspfProcess::new("default"));
+        .get_or_insert_with(|| OspfProcess::new(DEFAULT_VRF));
+    let disabled = state
+        .ospf_disabled_interfaces
+        .entry(DEFAULT_VRF.to_string())
+        .or_default();
+    lower_ospf_tokens_for_process(rest, ospf, disabled, model)
+}
+
+fn lower_vrf_ospf_tokens(
+    vrf_name: &str,
+    rest: &[&str],
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) -> bool {
+    if vrf_name == DEFAULT_VRF {
+        return lower_ospf_tokens(rest, model, state);
+    }
+    let ospf = state
+        .vrf_ospf
+        .entry(vrf_name.to_string())
+        .or_insert_with(|| OspfProcess::new(vrf_name));
+    let disabled = state
+        .ospf_disabled_interfaces
+        .entry(vrf_name.to_string())
+        .or_default();
+    lower_ospf_tokens_for_process(rest, ospf, disabled, model)
+}
+
+fn lower_ospf_tokens_for_process(
+    rest: &[&str],
+    ospf: &mut OspfProcess,
+    disabled: &mut BTreeSet<String>,
+    model: &mut NeutralConfig,
+) -> bool {
     if crate::ospf_vrf_codecs::lower_junos_ospf_advanced_tokens(rest, ospf, model) {
         return true;
     }
@@ -2693,6 +3133,18 @@ fn lower_ospf_tokens(
                 stub: false,
                 nssa: false,
             });
+            true
+        }
+        ["area", area_s, "interface", iface, "disable"] => {
+            let Some(area) = parse_ospf_area(area_s) else {
+                return false;
+            };
+            ospf.areas.entry(area).or_insert(OspfArea {
+                id: area,
+                stub: false,
+                nssa: false,
+            });
+            disabled.insert((*iface).to_string());
             true
         }
         ["area", area_s, "interface", iface, "passive"] => {
@@ -3037,6 +3489,8 @@ fn finalize_routing_protocols(
     bgp_dynamic_ranges: Vec<BgpDynamicPeerRange>,
     bgp_multipath_relax: bool,
     ospf_opt: Option<OspfProcess>,
+    vrf_ospf: BTreeMap<String, OspfProcess>,
+    ospf_disabled: &BTreeMap<String, BTreeSet<String>>,
     bgp_groups: BTreeMap<String, JunosBgpGroup>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
@@ -3049,6 +3503,12 @@ fn finalize_routing_protocols(
             ospf.router_id = Some(rid);
             rid_used = true;
         }
+        expand_ospf_interface_all(&mut ospf, ospf_disabled.get(DEFAULT_VRF), model);
+        model.ospf_processes.push(ospf);
+    }
+
+    for (vrf_name, mut ospf) in vrf_ospf {
+        expand_ospf_interface_all(&mut ospf, ospf_disabled.get(&vrf_name), model);
         model.ospf_processes.push(ospf);
     }
 
@@ -3436,7 +3896,7 @@ fn emit_protocols_bgp(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), Rende
         if proc.vrf != DEFAULT_VRF {
             continue;
         }
-        let mut emitted_groups = std::collections::BTreeSet::new();
+        let mut emitted_groups = BTreeSet::new();
         for nbr in proc.neighbors.values() {
             let is_internal = nbr.remote_as == Some(proc.local_as) && proc.local_as != 0;
             let group_name =
@@ -3772,4 +4232,617 @@ fn emit_protocols_isis(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Junos interface-range expansion (#5869), OSPF interface all (#6399),
+// defensive rib-groups (#6579), and extended SRX security policies (#9348, #1237)
+// ---------------------------------------------------------------------------
+
+fn expand_junos_member_range(start_iface: &str, end_iface: &str) -> Vec<String> {
+    fn split_trailing_num(s: &str) -> Option<(&str, u32)> {
+        let digit_start = s.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+        if digit_start >= s.len() {
+            return None;
+        }
+        let num = s[digit_start..].parse::<u32>().ok()?;
+        Some((&s[..digit_start], num))
+    }
+
+    if let (Some((p1, n1)), Some((p2, n2))) = (
+        split_trailing_num(start_iface),
+        split_trailing_num(end_iface),
+    ) && p1 == p2
+        && n1 <= n2
+        && n2 - n1 <= 256
+    {
+        return (n1..=n2).map(|n| format!("{p1}{n}")).collect();
+    }
+    Vec::new()
+}
+
+#[allow(clippy::too_many_lines)]
+fn lower_interface_range_tokens(
+    range_name: &str,
+    rest: &[&str],
+    line_text: &str,
+    node_id: NodeId,
+    state: &mut JunosLowerState,
+) -> bool {
+    let range = state
+        .interface_ranges
+        .entry(range_name.to_string())
+        .or_default();
+    match rest {
+        ["member", iface] => {
+            if !range.members.iter().any(|m| m == iface) {
+                range.members.push((*iface).to_string());
+            }
+            range.node_ids.push(node_id);
+            false
+        }
+        ["member-range", start_iface, "to", end_iface] => {
+            for expanded in expand_junos_member_range(start_iface, end_iface) {
+                if !range.members.contains(&expanded) {
+                    range.members.push(expanded);
+                }
+            }
+            range.node_ids.push(node_id);
+            false
+        }
+        ["native-vlan-id", vid_or_name] => {
+            range.phys_native_vlan =
+                Some(((*vid_or_name).to_string(), node_id, line_text.to_string()));
+            false
+        }
+        [
+            "unit",
+            unit_str,
+            "family",
+            "ethernet-switching",
+            es_rest @ ..,
+        ] => {
+            let unit = range.units.entry((*unit_str).to_string()).or_default();
+            match es_rest {
+                [] => {
+                    if unit.switchport_mode.is_none() {
+                        unit.switchport_mode = Some(SwitchportMode::Access);
+                    }
+                    unit.node_ids.push(node_id);
+                    false
+                }
+                ["interface-mode" | "port-mode", "access"] => {
+                    unit.switchport_mode = Some(SwitchportMode::Access);
+                    unit.node_ids.push(node_id);
+                    false
+                }
+                ["interface-mode" | "port-mode", "trunk"] => {
+                    unit.switchport_mode = Some(SwitchportMode::Trunk);
+                    unit.node_ids.push(node_id);
+                    false
+                }
+                ["native-vlan-id", vid_or_name] => {
+                    unit.native_vlan =
+                        Some(((*vid_or_name).to_string(), node_id, line_text.to_string()));
+                    false
+                }
+                ["vlan", "members", members @ ..] if !members.is_empty() => {
+                    for &raw in members {
+                        let cleaned = raw.trim_matches(|c| c == '[' || c == ']');
+                        if !cleaned.is_empty() {
+                            unit.vlan_members.push((
+                                cleaned.to_string(),
+                                node_id,
+                                line_text.to_string(),
+                            ));
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+        [
+            "unit",
+            unit_str,
+            "family",
+            family @ ("inet" | "inet6"),
+            "filter",
+            filter_rest @ ..,
+        ] => {
+            let unit = range.units.entry((*unit_str).to_string()).or_default();
+            match filter_rest {
+                [dir @ ("input" | "output"), acl_name]
+                | [dir @ ("input" | "output"), "filter-name", acl_name] => {
+                    unit.filters.push((
+                        (*family).to_string(),
+                        (*dir).to_string(),
+                        (*acl_name).to_string(),
+                        line_text.to_string(),
+                    ));
+                    unit.node_ids.push(node_id);
+                    false
+                }
+                [list_dir @ ("input-list" | "output-list"), list_tokens @ ..]
+                    if !list_tokens.is_empty() =>
+                {
+                    let dir = if *list_dir == "input-list" {
+                        "input"
+                    } else {
+                        "output"
+                    };
+                    for &raw in list_tokens {
+                        let cleaned = raw.trim_matches(|c| c == '[' || c == ']');
+                        if !cleaned.is_empty() {
+                            unit.filters.push((
+                                (*family).to_string(),
+                                dir.to_string(),
+                                cleaned.to_string(),
+                                line_text.to_string(),
+                            ));
+                        }
+                    }
+                    unit.node_ids.push(node_id);
+                    false
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn expand_interface_ranges(
+    ranges: BTreeMap<String, JunosInterfaceRange>,
+    pending_iface_vlans: &mut Vec<(String, String, NodeId, String)>,
+    pending_native_vlans: &mut Vec<(String, String, NodeId, String)>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for range in ranges.into_values() {
+        if range.members.is_empty() {
+            continue;
+        }
+        for &nid in &range.node_ids {
+            consumed.mark(nid);
+        }
+        for member in &range.members {
+            if let Some((ref nv_tok, nid, ref line)) = range.phys_native_vlan {
+                ensure_interface(model, member);
+                pending_native_vlans.push((member.clone(), nv_tok.clone(), nid, line.clone()));
+            }
+            for (unit_str, unit_cfg) in &range.units {
+                let logical_name = format!("{member}.{unit_str}");
+                let iface = ensure_interface(model, &logical_name);
+                if iface.switchport_mode.is_none()
+                    && let Some(mode) = unit_cfg.switchport_mode
+                {
+                    iface.switchport_mode = Some(mode);
+                }
+                if let Some((ref nv_tok, nid, ref line)) = unit_cfg.native_vlan {
+                    pending_native_vlans.push((
+                        logical_name.clone(),
+                        nv_tok.clone(),
+                        nid,
+                        line.clone(),
+                    ));
+                }
+                for (vlan_tok, nid, line) in &unit_cfg.vlan_members {
+                    pending_iface_vlans.push((
+                        logical_name.clone(),
+                        vlan_tok.clone(),
+                        *nid,
+                        line.clone(),
+                    ));
+                }
+                for (family, dir, acl_name, line) in &unit_cfg.filters {
+                    lower_unit_filter_ref(&logical_name, family, dir, acl_name, line, model, false);
+                }
+                for &nid in &unit_cfg.node_ids {
+                    consumed.mark(nid);
+                }
+            }
+        }
+    }
+}
+
+fn expand_ospf_interface_all(
+    ospf: &mut OspfProcess,
+    disabled: Option<&BTreeSet<String>>,
+    model: &NeutralConfig,
+) {
+    if let Some(disabled_set) = disabled {
+        for iface_name in disabled_set {
+            ospf.interface_areas.remove(iface_name);
+            ospf.passive_interfaces.remove(iface_name);
+            ospf.interface_costs.remove(iface_name);
+        }
+    }
+
+    let Some(all_area) = ospf.interface_areas.remove("all") else {
+        return;
+    };
+    let all_passive = ospf.passive_interfaces.remove("all");
+    let all_cost = ospf.interface_costs.remove("all");
+
+    for (iface_name, iface) in &model.interfaces {
+        if !iface.enabled || iface.ipv4_addresses.is_empty() {
+            continue;
+        }
+        let iface_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+        if iface_vrf != ospf.vrf {
+            continue;
+        }
+        if disabled.is_some_and(|set| set.contains(iface_name)) {
+            continue;
+        }
+        ospf.interface_areas
+            .entry(iface_name.clone())
+            .or_insert(all_area);
+        if all_passive {
+            ospf.passive_interfaces.insert(iface_name.clone());
+        }
+        if let Some(cost) = all_cost {
+            ospf.interface_costs
+                .entry(iface_name.clone())
+                .or_insert(cost);
+        }
+    }
+}
+
+fn normalize_junos_master_rib(rib: &str) -> &str {
+    match rib {
+        "master.inet.0" => "inet.0",
+        "master.inet6.0" => "inet6.0",
+        other => other,
+    }
+}
+
+fn lower_junos_rib_groups_defensive(
+    rest: &[&str],
+    line_text: &str,
+    model: &mut NeutralConfig,
+) -> bool {
+    match rest {
+        ["rib-groups", name] => {
+            model
+                .rib_groups
+                .entry((*name).to_string())
+                .or_insert_with(|| hier_config_ir::vrf_leak::RibGroup {
+                    name: (*name).to_string(),
+                    ..hier_config_ir::vrf_leak::RibGroup::default()
+                });
+            true
+        }
+        [
+            "rib-groups",
+            name,
+            "export-rib" | "import-rib" | "import-policy",
+        ] => {
+            // Partial / truncated rib-group statement — ensure entry exists without panicking (#6579).
+            model
+                .rib_groups
+                .entry((*name).to_string())
+                .or_insert_with(|| hier_config_ir::vrf_leak::RibGroup {
+                    name: (*name).to_string(),
+                    ..hier_config_ir::vrf_leak::RibGroup::default()
+                });
+            true
+        }
+        ["rib-groups", name, "export-rib", rib] => {
+            let norm = normalize_junos_master_rib(rib);
+            let normalized = ["rib-groups", *name, "export-rib", norm];
+            crate::ospf_vrf_codecs::lower_junos_rib_group_tokens(&normalized, line_text, model)
+        }
+        ["rib-groups", name, "import-rib", ribs @ ..] if !ribs.is_empty() => {
+            let mut normalized: Vec<&str> = Vec::with_capacity(ribs.len() + 3);
+            normalized.push("rib-groups");
+            normalized.push(*name);
+            normalized.push("import-rib");
+            for &tok in ribs {
+                let cleaned = tok.trim_matches(|c| c == '[' || c == ']');
+                if !cleaned.is_empty() {
+                    normalized.push(normalize_junos_master_rib(cleaned));
+                }
+            }
+            if normalized.len() == 3 {
+                model
+                    .rib_groups
+                    .entry((*name).to_string())
+                    .or_insert_with(|| hier_config_ir::vrf_leak::RibGroup {
+                        name: (*name).to_string(),
+                        ..hier_config_ir::vrf_leak::RibGroup::default()
+                    });
+                true
+            } else {
+                crate::ospf_vrf_codecs::lower_junos_rib_group_tokens(&normalized, line_text, model)
+            }
+        }
+        ["rib-groups", name, "import-policy", pols @ ..] if !pols.is_empty() => {
+            let rg = model
+                .rib_groups
+                .entry((*name).to_string())
+                .or_insert_with(|| hier_config_ir::vrf_leak::RibGroup {
+                    name: (*name).to_string(),
+                    ..hier_config_ir::vrf_leak::RibGroup::default()
+                });
+            let mut recorded_any = false;
+            for &raw in pols {
+                let pol = raw.trim_matches(|c| c == '[' || c == ']');
+                if pol.is_empty() {
+                    continue;
+                }
+                if rg.import_policy.is_none() {
+                    rg.import_policy = Some(pol.to_string());
+                }
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, pol),
+                    context: format!("routing-options rib-groups {name} import-policy"),
+                    line_text: Some(line_text.to_string()),
+                });
+                recorded_any = true;
+            }
+            recorded_any
+        }
+        ["interface-routes", "rib-group", ..] => true,
+        _ => crate::ospf_vrf_codecs::lower_junos_rib_group_tokens(rest, line_text, model),
+    }
+}
+
+fn parse_junos_srx_prefix_token(raw: &str) -> Option<IpPrefix> {
+    if let Ok(pfx) = raw.parse::<IpPrefix>() {
+        return Some(pfx);
+    }
+    match raw.parse::<IpAddr>().ok()? {
+        IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).ok().map(IpPrefix::V4),
+        IpAddr::V6(v6) => Ipv6Prefix::new(v6, 128).ok().map(IpPrefix::V6),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn lower_junos_security_extended(
+    rest: &[&str],
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) -> bool {
+    match rest {
+        ["address-book", "global", "address", addr_name, prefix_str] => {
+            if let Some(pfx) = parse_junos_srx_prefix_token(prefix_str) {
+                state
+                    .global_address_book
+                    .insert((*addr_name).to_string(), pfx);
+                true
+            } else {
+                false
+            }
+        }
+        ["policies", "global", "policy", policy_name, tail @ ..] => {
+            if !state.global_policies.contains_key(*policy_name) {
+                state.global_policy_order.push((*policy_name).to_string());
+            }
+            let entry = state
+                .global_policies
+                .entry((*policy_name).to_string())
+                .or_default();
+            match tail {
+                ["match", "from-zone", z] => {
+                    if !z.eq_ignore_ascii_case("any") {
+                        entry.src_zones.insert((*z).to_string());
+                    }
+                    true
+                }
+                ["match", "to-zone", z] => {
+                    if !z.eq_ignore_ascii_case("any") {
+                        entry.dst_zones.insert((*z).to_string());
+                    }
+                    true
+                }
+                ["match", "source-address", addr] => {
+                    entry.src_addrs.push((*addr).to_string());
+                    true
+                }
+                ["match", "destination-address", addr] => {
+                    entry.dst_addrs.push((*addr).to_string());
+                    true
+                }
+                ["match", "source-address-excluded"] => {
+                    entry.negate_src_addresses = true;
+                    state
+                        .srx_address_exclusions
+                        .entry((
+                            "any".to_string(),
+                            "any".to_string(),
+                            (*policy_name).to_string(),
+                        ))
+                        .or_default()
+                        .0 = true;
+                    // Preserve in residual until `ZonePolicyRule.negate_src_addresses` lands (#1237).
+                    false
+                }
+                ["match", "destination-address-excluded"] => {
+                    entry.negate_dst_addresses = true;
+                    state
+                        .srx_address_exclusions
+                        .entry((
+                            "any".to_string(),
+                            "any".to_string(),
+                            (*policy_name).to_string(),
+                        ))
+                        .or_default()
+                        .1 = true;
+                    // Preserve in residual until `ZonePolicyRule.negate_dst_addresses` lands (#1237).
+                    false
+                }
+                ["match", "application", app] => {
+                    if !app.eq_ignore_ascii_case("any") {
+                        entry.applications.insert((*app).to_string());
+                    }
+                    true
+                }
+                ["then", "permit", ..] => {
+                    entry.action = Some(AclAction::Permit);
+                    true
+                }
+                ["then", "deny" | "reject", ..] => {
+                    entry.action = Some(AclAction::Deny);
+                    true
+                }
+                ["then", "log", ..] => {
+                    entry.log = true;
+                    true
+                }
+                ["then", "count"] => true,
+                _ => false,
+            }
+        }
+        [
+            "policies",
+            "from-zone",
+            src_zone,
+            "to-zone",
+            dst_zone,
+            "policy",
+            policy_name,
+            tail @ ..,
+        ] => match tail {
+            ["match", "source-address-excluded"] => {
+                state
+                    .srx_address_exclusions
+                    .entry((
+                        (*src_zone).to_string(),
+                        (*dst_zone).to_string(),
+                        (*policy_name).to_string(),
+                    ))
+                    .or_default()
+                    .0 = true;
+                // Preserve in residual until `ZonePolicyRule.negate_src_addresses` lands (#1237).
+                false
+            }
+            ["match", "destination-address-excluded"] => {
+                state
+                    .srx_address_exclusions
+                    .entry((
+                        (*src_zone).to_string(),
+                        (*dst_zone).to_string(),
+                        (*policy_name).to_string(),
+                    ))
+                    .or_default()
+                    .1 = true;
+                // Preserve in residual until `ZonePolicyRule.negate_dst_addresses` lands (#1237).
+                false
+            }
+            ["then", "permit", _modifier, ..] => {
+                // Support SRX modifiers like `then permit no-services-offload` (#9348).
+                let base = [
+                    "policies",
+                    "from-zone",
+                    *src_zone,
+                    "to-zone",
+                    *dst_zone,
+                    "policy",
+                    *policy_name,
+                    "then",
+                    "permit",
+                ];
+                crate::firewall_codecs::lower_junos_security_tokens(
+                    &base,
+                    model,
+                    &mut state.firewall,
+                )
+            }
+            ["then", "deny" | "reject", _modifier, ..] => {
+                let base = [
+                    "policies",
+                    "from-zone",
+                    *src_zone,
+                    "to-zone",
+                    *dst_zone,
+                    "policy",
+                    *policy_name,
+                    "then",
+                    "deny",
+                ];
+                crate::firewall_codecs::lower_junos_security_tokens(
+                    &base,
+                    model,
+                    &mut state.firewall,
+                )
+            }
+            ["then", "count"] => true,
+            _ => crate::firewall_codecs::lower_junos_security_tokens(
+                rest,
+                model,
+                &mut state.firewall,
+            ),
+        },
+        _ => crate::firewall_codecs::lower_junos_security_tokens(rest, model, &mut state.firewall),
+    }
+}
+
+fn finalize_junos_global_policies(
+    policy_order: &[String],
+    policies: &BTreeMap<String, JunosGlobalPolicyBuilder>,
+    global_address_book: &BTreeMap<String, IpPrefix>,
+    model: &mut NeutralConfig,
+) {
+    for policy_name in policy_order {
+        let Some(builder) = policies.get(policy_name) else {
+            continue;
+        };
+        let action = builder.action.unwrap_or(AclAction::Deny);
+        let mut rule = ZonePolicyRule::new(policy_name, action)
+            .with_stateful(true)
+            .with_log(builder.log);
+        for z in &builder.src_zones {
+            rule.src_zones.insert(z.clone());
+        }
+        for z in &builder.dst_zones {
+            rule.dst_zones.insert(z.clone());
+        }
+        for addr in &builder.src_addrs {
+            if addr.eq_ignore_ascii_case("any") {
+                continue;
+            }
+            if let Some(pfx) = global_address_book
+                .get(addr)
+                .copied()
+                .or_else(|| parse_junos_srx_prefix_token(addr))
+            {
+                rule.src_prefixes.push(pfx);
+            }
+        }
+        for addr in &builder.dst_addrs {
+            if addr.eq_ignore_ascii_case("any") {
+                continue;
+            }
+            if let Some(pfx) = global_address_book
+                .get(addr)
+                .copied()
+                .or_else(|| parse_junos_srx_prefix_token(addr))
+            {
+                rule.dst_prefixes.push(pfx);
+            }
+        }
+        rule.applications = builder.applications.iter().cloned().collect();
+        // Coordinator hookup (#1237): once `ZonePolicyRule` gains `negate_src_addresses` /
+        // `negate_dst_addresses` from `bf-fortios-linux`, set:
+        //   rule.negate_src_addresses = builder.negate_src_addresses;
+        //   rule.negate_dst_addresses = builder.negate_dst_addresses;
+        model
+            .defined_structures
+            .insert(StructureId::new(StructureKind::FirewallPolicy, policy_name));
+        model.zone_policies.push(Arc::new(rule));
+    }
+}
+
+const fn apply_junos_srx_address_exclusions(
+    exclusions: &BTreeMap<(String, String, String), (bool, bool)>,
+    model: &mut NeutralConfig,
+) {
+    // Coordinator hookup (#1237): once `ZonePolicyRule` gains `negate_src_addresses` /
+    // `negate_dst_addresses` from `bf-fortios-linux`, iterate `model.zone_policies` and set:
+    //   let rule = Arc::make_mut(rule_arc);
+    //   rule.negate_src_addresses = neg_src;
+    //   rule.negate_dst_addresses = neg_dst;
+    let _ = (exclusions, model);
 }
