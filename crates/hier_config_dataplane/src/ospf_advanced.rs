@@ -1882,14 +1882,14 @@ fn detect_ospf_stub_nodes(is_abr_node: &[bool], nodes: &mut [OspfNodeMeta]) {
             continue;
         }
         let node = &nodes[u];
-        if node.incoming_edges.len() != 1
-            || !node.area_ranges.is_empty()
-            || !node.nssa_translator_areas.is_empty()
-            || node.has_dynamic_originations
-            || node.suppresses_learned_default
-            || node.internal_ad != OSPF_ADMIN_DISTANCE
-            || node.external_ad != OSPF_ADMIN_DISTANCE
-        {
+        let basic_stub_ok = node.incoming_edges.len() == 1
+            && node.area_ranges.is_empty()
+            && node.nssa_translator_areas.is_empty()
+            && !node.has_dynamic_originations;
+        let default_ad_ok = !node.suppresses_learned_default
+            && node.internal_ad == OSPF_ADMIN_DISTANCE
+            && node.external_ad == OSPF_ADMIN_DISTANCE;
+        if !basic_stub_ok || !default_ad_ok {
             continue;
         }
         let edge = &node.incoming_edges[0];
@@ -2441,10 +2441,11 @@ fn relax_ospf_node_chunk(
             for r in src_delta {
                 let mut target_prefix_id = r.prefix_id;
                 let mut eff_route = *r;
-                if adj.src_is_abr
+                let abr_summary_eligible = adj.src_is_abr
                     && r.kind == OspfRouteKind::IntraArea
                     && r.area != adj.dst_area
-                    && !src_ranges.is_empty()
+                    && !src_ranges.is_empty();
+                if abr_summary_eligible
                     && let IpPrefix::V4(cand_v4) = prefixes[r.prefix_id as usize]
                     && let Some(matched) = src_ranges
                         .iter()

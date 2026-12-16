@@ -1883,17 +1883,16 @@ fn is_policy_free_transit_hop(
     let Some(dst_dev) = dataplane.snapshot().device(peer_node) else {
         return false;
     };
-    if !src_dev.model.nat_rules.is_empty()
-        || !src_dev.model.security_zones.is_empty()
-        || !src_dev.model.zone_policies.is_empty()
-        || !src_dev.model.virtual_servers.is_empty()
-        || !src_dev.model.linux_tc.is_empty()
-        || !dst_dev.model.nat_rules.is_empty()
-        || !dst_dev.model.security_zones.is_empty()
-        || !dst_dev.model.zone_policies.is_empty()
-        || !dst_dev.model.virtual_servers.is_empty()
+    let has_policy_transforms = |m: &NeutralConfig| {
+        !m.nat_rules.is_empty()
+            || !m.security_zones.is_empty()
+            || !m.zone_policies.is_empty()
+            || !m.virtual_servers.is_empty()
+            || !m.linux_tc.is_empty()
+    };
+    if has_policy_transforms(&src_dev.model)
+        || has_policy_transforms(&dst_dev.model)
         || !dst_dev.model.pbr_policies.is_empty()
-        || !dst_dev.model.linux_tc.is_empty()
         || dataplane.topology().layer1.is_some()
     {
         return false;

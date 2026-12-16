@@ -133,13 +133,10 @@ fn collect_transparent_bridge_transitions(
                 continue;
             };
             // Transparent bump-in-the-wire ports must be enabled and carry NO L3 IPs.
-            if !in_iface.enabled
-                || !out_iface.enabled
-                || !in_iface.ipv4_addresses.is_empty()
-                || !in_iface.ipv6_addresses.is_empty()
-                || !out_iface.ipv4_addresses.is_empty()
-                || !out_iface.ipv6_addresses.is_empty()
-            {
+            let is_transparent_l2 = |iface: &hier_config_ir::NeutralInterface| {
+                iface.enabled && iface.ipv4_addresses.is_empty() && iface.ipv6_addresses.is_empty()
+            };
+            if !is_transparent_l2(in_iface) || !is_transparent_l2(out_iface) {
                 continue;
             }
 

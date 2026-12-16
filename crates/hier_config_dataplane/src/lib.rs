@@ -1105,36 +1105,60 @@ fn routing_referenced_acls_equal(
     true
 }
 
+fn neutral_config_l2_and_policy_equal(
+    a: &hier_config_ir::NeutralConfig,
+    b: &hier_config_ir::NeutralConfig,
+) -> bool {
+    let base_ok = a.ip_forwarding == b.ip_forwarding
+        && a.stp == b.stp
+        && a.vrfs == b.vrfs
+        && a.vlans == b.vlans
+        && a.interfaces.len() == b.interfaces.len();
+    let policy_ok = a.prefix_lists == b.prefix_lists
+        && a.community_lists == b.community_lists
+        && a.as_path_lists == b.as_path_lists
+        && a.route_policies == b.route_policies;
+    base_ok && policy_ok
+}
+
+fn neutral_config_igp_equal(
+    a: &hier_config_ir::NeutralConfig,
+    b: &hier_config_ir::NeutralConfig,
+) -> bool {
+    let ospf_ok = a.ospf_processes == b.ospf_processes
+        && a.ospfv3_processes == b.ospfv3_processes
+        && a.ospf_advanced == b.ospf_advanced
+        && a.vrf_leak_configs == b.vrf_leak_configs
+        && a.rib_groups == b.rib_groups;
+    let other_igp_ok = a.isis_processes == b.isis_processes
+        && a.eigrp_processes == b.eigrp_processes
+        && a.rip_processes == b.rip_processes;
+    ospf_ok && other_igp_ok
+}
+
+fn neutral_config_bgp_and_overlay_equal(
+    a: &hier_config_ir::NeutralConfig,
+    b: &hier_config_ir::NeutralConfig,
+) -> bool {
+    let bgp_static_ok = a.bgp_processes == b.bgp_processes
+        && a.static_routes == b.static_routes
+        && a.track_objects == b.track_objects
+        && a.vxlan_vnis == b.vxlan_vnis
+        && a.mlag == b.mlag;
+    let overlay_ok = a.local_evpn_type2_routes == b.local_evpn_type2_routes
+        && a.transparent_bridges == b.transparent_bridges
+        && a.sdwan_overlay == b.sdwan_overlay
+        && a.linux_policy_rules == b.linux_policy_rules;
+    bgp_static_ok && overlay_ok
+}
+
 fn neutral_config_routing_equal(
     a: &hier_config_ir::NeutralConfig,
     b: &hier_config_ir::NeutralConfig,
 ) -> bool {
-    if a.ip_forwarding != b.ip_forwarding
-        || a.stp != b.stp
-        || a.vrfs != b.vrfs
-        || a.vlans != b.vlans
-        || a.interfaces.len() != b.interfaces.len()
-        || a.prefix_lists != b.prefix_lists
-        || a.community_lists != b.community_lists
-        || a.as_path_lists != b.as_path_lists
-        || a.route_policies != b.route_policies
-        || a.ospf_processes != b.ospf_processes
-        || a.ospfv3_processes != b.ospfv3_processes
-        || a.ospf_advanced != b.ospf_advanced
-        || a.vrf_leak_configs != b.vrf_leak_configs
-        || a.rib_groups != b.rib_groups
-        || a.isis_processes != b.isis_processes
-        || a.eigrp_processes != b.eigrp_processes
-        || a.rip_processes != b.rip_processes
-        || a.bgp_processes != b.bgp_processes
-        || a.static_routes != b.static_routes
-        || a.track_objects != b.track_objects
-        || a.vxlan_vnis != b.vxlan_vnis
-        || a.mlag != b.mlag
-        || a.local_evpn_type2_routes != b.local_evpn_type2_routes
-        || a.transparent_bridges != b.transparent_bridges
-        || a.sdwan_overlay != b.sdwan_overlay
-        || a.linux_policy_rules != b.linux_policy_rules
+    if !neutral_config_l2_and_policy_equal(a, b)
+        || !neutral_config_igp_equal(a, b)
+        || !neutral_config_bgp_and_overlay_equal(a, b)
     {
         return false;
     }

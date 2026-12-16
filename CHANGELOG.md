@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Phase 1 of the scenario-driven MC/DC testing plan (`declarative_scenarios.rs`, `hier_config_dataplane`, `hier_config_codecs`, `scripts/build.py`):
   - Upgraded `declarative_scenarios.rs` to **Runner v2** supporting Schema v2 (`perturbations`, `layer1_edges`, `cloud`, `external_bgp_announcements`, `operational_facts`, `bgp_rib`, `search_filters`, `routes` protocol filtering) and the automatic **5x Invariant Multiplier** (`NeutralConfig`-only identical CLI emission with empty residual and zero `WorkflowRemediation` diff, explicit checks, concrete↔symbolic witness replay, `ActiveOnly` + `from_snapshot_lazy` + test parallel threshold `2` fast-path equivalence, and `fork_with_snapshot()` ↔ cold `Dataplane` equivalence).
   - Wired IOS/EOS/NX-OS `ip ospf hello-interval` and `ip ospf dead-interval` lowering & emission (`ospf_vrf_codecs.rs`), added pilot Schema v2 scenario `testdata/scenarios/native/ospf_wan_edge_mcdc_matrix.json`, and added optional local nightly MC/DC diagnostic `./scripts/build.py mcdc`.
+- Phase 2 of the scenario-driven MC/DC testing plan (**Decision Hygiene**):
+  - Decomposed all 14 oversized compound boolean predicates (`> 5` atomic conditions) across Tier A crates (`hier_config_dataplane`, `hier_config_questions`, `hier_config_topology`) into named domain helpers and eliminated all 3 coupled redundant `!x.is_empty() && x.iter().any(...)` checks.
+  - Added automated static guardrail `scripts/check_decision_hygiene.py` (with unit tests in `tests/unit/test_decision_hygiene.py`) wired directly into `./scripts/build.py lint` and `lint-and-test` so oversized predicates and coupled conditions cannot regress.
 
 ### Fixed
 

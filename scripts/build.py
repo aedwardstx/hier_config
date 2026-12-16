@@ -41,6 +41,7 @@ def lint(*, fix: bool = False) -> None:
             _check_stub_types_command(),
             _check_formats_corpus_command(),
             _check_pyo3_advisories_command(),
+            _check_decision_hygiene_command(),
         ),
     )
 
@@ -65,6 +66,7 @@ def lint_and_test(*, fix: bool = False) -> None:
             _check_stub_types_command(),
             _check_formats_corpus_command(),
             _check_pyo3_advisories_command(),
+            _check_decision_hygiene_command(),
         ),
     )
 
@@ -140,6 +142,10 @@ def _check_displacement_markers_command() -> str:
 
 def _check_pyo3_advisories_command() -> str:
     return f"{sys.executable} scripts/check_pyo3_advisories.py"
+
+
+def _check_decision_hygiene_command() -> str:
+    return f"{sys.executable} scripts/check_decision_hygiene.py"
 
 
 @app.command()
@@ -400,7 +406,7 @@ def _mcdc_command(
     toolchain: str = "nightly",
 ) -> str:
     pkg_flags = " ".join(f"--package {pkg}" for pkg in packages)
-    command = f"cargo +{toolchain} llvm-cov --mcdc --locked {pkg_flags}"
+    command = f"cargo +{toolchain} llvm-cov --branch --locked {pkg_flags}"
     if html:
         command += " --html"
     if json_output is not None:

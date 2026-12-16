@@ -910,18 +910,20 @@ fn is_benign_management(first: &str, leaf: &str) -> bool {
         "config system ntp",
     ];
 
+    const BENIGN_LEAF_PREFIXES: &[&str] = &[
+        "description ",
+        "logging ",
+        "snmp ",
+        "cdp ",
+        "lldp ",
+        "load-interval ",
+        "carrier-delay ",
+        "dampening",
+    ];
+    const BENIGN_LEAF_EXACT: &[&str] = &["description", "end", "!"];
+
     // Leaf-level cosmetic/logging directives inside otherwise-modeled stanzas.
-    if leaf.starts_with("description ")
-        || leaf == "description"
-        || leaf.starts_with("logging ")
-        || leaf.starts_with("snmp ")
-        || leaf.starts_with("cdp ")
-        || leaf.starts_with("lldp ")
-        || leaf.starts_with("load-interval ")
-        || leaf.starts_with("carrier-delay ")
-        || leaf.starts_with("dampening")
-        || leaf == "end"
-        || leaf == "!"
+    if BENIGN_LEAF_EXACT.contains(&leaf) || BENIGN_LEAF_PREFIXES.iter().any(|p| leaf.starts_with(p))
     {
         return true;
     }

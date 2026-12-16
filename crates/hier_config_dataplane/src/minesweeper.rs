@@ -1238,13 +1238,11 @@ fn prefix_predicates_match(
     {
         return false;
     }
-    if !stmt.match_not_prefix_lists.is_empty()
-        && stmt.match_not_prefix_lists.iter().any(|name| {
-            prefix_lists
-                .get(name)
-                .is_some_and(|pl| prefix_list_matches(pl, prefix))
-        })
-    {
+    if stmt.match_not_prefix_lists.iter().any(|name| {
+        prefix_lists
+            .get(name)
+            .is_some_and(|pl| prefix_list_matches(pl, prefix))
+    }) {
         return false;
     }
     if !stmt.match_acls.is_empty()

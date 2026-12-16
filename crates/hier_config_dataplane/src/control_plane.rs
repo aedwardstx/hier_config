@@ -1531,16 +1531,18 @@ fn converge_control_plane_with_tracks_and_opts(
     let mut converged = false;
     let mut iterations_run = 0;
 
-    let can_defer_rib_apply = enable_bgp_fast_paths
-        && flags.ospf_dynamic_devices.is_empty()
+    let no_igp_redist = flags.ospf_dynamic_devices.is_empty()
         && flags.isis_redist_devices.is_empty()
         && flags.eigrp_redist_devices.is_empty()
         && flags.rip_redist_devices.is_empty()
-        && flags.ospfv3_redist_devices.is_empty()
-        && flags.leaking_devices.is_empty()
+        && flags.ospfv3_redist_devices.is_empty();
+    let no_overlay_or_track = flags.leaking_devices.is_empty()
         && flags.tracked_route_devices.is_empty()
         && flags.evpn_l3_devices.is_empty()
-        && !flags.has_bgp_v6()
+        && !flags.has_bgp_v6();
+    let can_defer_rib_apply = enable_bgp_fast_paths
+        && no_igp_redist
+        && no_overlay_or_track
         && bgp_ctx.as_ref().is_none_or(|bctx| {
             bctx.all_ribs_protocol_invariant(snapshot, &packed_ribs, &route_arena)
         });
@@ -2100,15 +2102,16 @@ impl BgpPrecomputedContext {
         let mut node_procs: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
         for (device_name, device) in snapshot.devices() {
             let model = &device.model;
-            let device_has_other_dynamic = !model.isis_processes.is_empty()
+            let has_other_igp = !model.isis_processes.is_empty()
                 || !model.eigrp_processes.is_empty()
                 || !model.rip_processes.is_empty()
-                || !model.ospfv3_processes.is_empty()
-                || flags.evpn_devices.contains(device_name.as_str())
+                || !model.ospfv3_processes.is_empty();
+            let has_dynamic_features = flags.evpn_devices.contains(device_name.as_str())
                 || flags.bgp_v6_devices.contains(device_name.as_str())
                 || flags.leaking_devices.contains(device_name.as_str())
                 || flags.tracked_route_devices.contains(device_name.as_str())
                 || flags.ospf_dynamic_devices.contains(device_name.as_str());
+            let device_has_other_dynamic = has_other_igp || has_dynamic_features;
             let device_leak_or_track = flags.leaking_devices.contains(device_name.as_str())
                 || flags.tracked_route_devices.contains(device_name.as_str());
             for (proc_idx, bgp) in model.bgp_processes.iter().enumerate() {
@@ -2166,22 +2169,25 @@ impl BgpPrecomputedContext {
                         .values()
                         .any(|n| n.add_path_send || n.advertise_external)
                     || bgp.peer_groups.values().any(|g| g.add_path_send);
-                let is_pure_stub = !has_external_announcements
+                let stub_env_ok = !has_external_announcements
                     && !needs_all_overrides
                     && !device_has_other_dynamic
                     && model.bgp_processes.len() == 1
-                    && bgp.aggregates.is_empty()
+                    && enabled_nbr_count == 1;
+                let stub_bgp_ok = bgp.aggregates.is_empty()
                     && !bgp.redistribute_ospf
                     && !bgp.redistribute_rip
                     && !bgp.redistribute_eigrp
-                    && bgp.maxas_limit.is_none()
-                    && enabled_nbr_count == 1
+                    && bgp.maxas_limit.is_none();
+                let is_pure_stub = stub_env_ok
+                    && stub_bgp_ok
                     && single_nbr.is_some_and(|n| {
-                        !n.default_originate
-                            && !n.remove_private_as
+                        let no_as_rewrites = !n.remove_private_as
                             && !n.remove_private_as_all
                             && !n.remove_private_as_replace_as
-                            && !n.local_as_replace_as
+                            && !n.local_as_replace_as;
+                        no_as_rewrites
+                            && !n.default_originate
                             && !n.route_reflector_client
                             && n.filter_list_in.is_none()
                             && n.filter_list_out.is_none()
@@ -2737,13 +2743,12 @@ fn select_dirty_bgp_indices(
                     }
                     let has_unoriginated_network = device.is_some_and(|dev| {
                         let bgp = &dev.model.bgp_processes[proc.proc_idx];
-                        !bgp.networks.is_empty()
-                            && bgp.networks.iter().any(|&net| {
-                                let canonical = canonical_prefix(net);
-                                existing_tbl.is_none_or(|tbl| {
-                                    tbl.lookup_prefix(canonical, route_arena).is_empty()
-                                })
+                        bgp.networks.iter().any(|&net| {
+                            let canonical = canonical_prefix(net);
+                            existing_tbl.is_none_or(|tbl| {
+                                tbl.lookup_prefix(canonical, route_arena).is_empty()
                             })
+                        })
                     });
                     if has_unoriginated_network {
                         set.push(idx);
@@ -3461,16 +3466,16 @@ fn select_bgp_multipath_cached(
         if winners.len() >= max_paths {
             break;
         }
-        if candidate.locally_originated != best.locally_originated
-            || candidate.weight != best.weight
-            || candidate.local_preference != best.local_preference
-            || candidate.as_path().len() != best.as_path().len()
-            || candidate.origin != best.origin
-            || effective_bgp_med(candidate.med, missing_med_as_worst) != best_med
-            || cached_igp_cost(local_rib, route_arena, candidate.next_hop, igp_cost_cache)
+        let primary_attrs_match = candidate.locally_originated == best.locally_originated
+            && candidate.weight == best.weight
+            && candidate.local_preference == best.local_preference
+            && candidate.as_path().len() == best.as_path().len();
+        let secondary_attrs_match = candidate.origin == best.origin
+            && effective_bgp_med(candidate.med, missing_med_as_worst) == best_med
+            && cached_igp_cost(local_rib, route_arena, candidate.next_hop, igp_cost_cache)
                 .unwrap_or(u32::MAX)
-                != best_igp
-        {
+                == best_igp;
+        if !primary_attrs_match || !secondary_attrs_match {
             continue;
         }
         if !allow_eibgp && candidate.is_ebgp != best.is_ebgp {
@@ -4915,11 +4920,9 @@ fn evaluate_cached_bgp_advertisement(
     let is_ebgp = session_kind != BgpSessionKind::Ibgp;
     let is_intra_confed = session_kind == BgpSessionKind::IntraConfedEbgp;
 
-    if !peer_bgp.aggregates.is_empty()
-        && peer_bgp.aggregates.iter().any(|agg| {
-            agg.summary_only && prefix_is_more_specific(prefix, canonical_prefix(agg.prefix))
-        })
-    {
+    if peer_bgp.aggregates.iter().any(|agg| {
+        agg.summary_only && prefix_is_more_specific(prefix, canonical_prefix(agg.prefix))
+    }) {
         return None;
     }
 
@@ -8070,12 +8073,11 @@ fn try_build_device_stub_template_ribs(
                         .any(|r| r.egress_iface.is_some() && r.next_hop_ip.is_some())
                 })
             });
-        if (flags.has_isis() && tables.isis_tables.contains_key(&key_pair))
-            || has_remote_eigrp
-            || (flags.has_rip() && tables.rip_tables.contains_key(&key_pair))
-            || (flags.has_ospfv3() && tables.ospfv3_tables.contains_key(&key_pair))
-            || (flags.has_bgp_v6() && tables.bgp_v6_tables.contains_key(&key_pair))
-        {
+        let has_isis = flags.has_isis() && tables.isis_tables.contains_key(&key_pair);
+        let has_rip = flags.has_rip() && tables.rip_tables.contains_key(&key_pair);
+        let has_ospfv3 = flags.has_ospfv3() && tables.ospfv3_tables.contains_key(&key_pair);
+        let has_bgp_v6 = flags.has_bgp_v6() && tables.bgp_v6_tables.contains_key(&key_pair);
+        if has_isis || has_remote_eigrp || has_rip || has_ospfv3 || has_bgp_v6 {
             return None;
         }
         let Some((ospf_key, (ospf_iface, ospf_peer_ip), ospf_local_prefixes)) =

@@ -97,13 +97,13 @@ impl FirewallSessionEntry {
         return_ingress_zone: &str,
         return_egress_zone: &str,
     ) -> bool {
-        if self.node != node
-            || self.ingress_zone != return_egress_zone
-            || self.egress_zone != return_ingress_zone
-            || self.src_ip != return_flow.dst_ip
-            || self.dst_ip != return_flow.src_ip
-            || self.ip_protocol != return_flow.ip_protocol
-        {
+        let zones_match = self.node == node
+            && self.ingress_zone == return_egress_zone
+            && self.egress_zone == return_ingress_zone;
+        let l3_proto_match = self.src_ip == return_flow.dst_ip
+            && self.dst_ip == return_flow.src_ip
+            && self.ip_protocol == return_flow.ip_protocol;
+        if !zones_match || !l3_proto_match {
             return false;
         }
         if matches!(self.ip_protocol, 6 | 17) {

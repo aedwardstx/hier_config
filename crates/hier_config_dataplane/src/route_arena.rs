@@ -1430,13 +1430,12 @@ pub struct PackedVrfRib {
 
 impl PartialEq for PackedVrfRib {
     fn eq(&self, other: &Self) -> bool {
-        if self.vrf != other.vrf
-            || self.len() != other.len()
-            || self.ifaces != other.ifaces
-            || self.neighbors != other.neighbors
-            || self.next_vrfs != other.next_vrfs
-            || self.metric_tag_overflow != other.metric_tag_overflow
-        {
+        let header_eq =
+            self.vrf == other.vrf && self.len() == other.len() && self.ifaces == other.ifaces;
+        let tables_eq = self.neighbors == other.neighbors
+            && self.next_vrfs == other.next_vrfs
+            && self.metric_tag_overflow == other.metric_tag_overflow;
+        if !header_eq || !tables_eq {
             return false;
         }
         if (self.shadowed_remote.is_empty() && other.shadowed_remote.is_empty())
@@ -2063,14 +2062,14 @@ impl PartialEq for PackedBgpTable {
         {
             return false;
         }
-        if (self.shadowed_entries.is_empty()
+        let both_unmasked = self.shadowed_entries.is_empty()
             && self.local_overrides.is_empty()
             && other.shadowed_entries.is_empty()
-            && other.local_overrides.is_empty())
-            || (Arc::ptr_eq(&self.entries, &other.entries)
-                && self.shadowed_entries == other.shadowed_entries
-                && self.local_overrides == other.local_overrides)
-        {
+            && other.local_overrides.is_empty();
+        let same_shared_overlay = Arc::ptr_eq(&self.entries, &other.entries)
+            && self.shadowed_entries == other.shadowed_entries
+            && self.local_overrides == other.local_overrides;
+        if both_unmasked || same_shared_overlay {
             return Arc::ptr_eq(&self.entries, &other.entries) || self.entries == other.entries;
         }
         self.merged_sorted_iter().eq(other.merged_sorted_iter())
