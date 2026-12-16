@@ -10,10 +10,11 @@
 //!   `nat`, `skbedit mark`, `police`, `flowid`/`classid`).
 
 use hier_config_ir::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix,
-    LinuxMangleRule, LinuxPolicyRule, LinuxRuleAction, NatDirection, NatKind, NatRule,
-    NeutralConfig, NeutralInterface, NeutralVrf, PortRange, StaticRoute, StaticRouteNextHop,
-    TcAction, TcClass, TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
+    Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, LinuxMangleRule, LinuxPolicyRule, LinuxRuleAction,
+    NatDirection, NatKind, NatRule, NeutralConfig, NeutralInterface, NeutralVrf, PortRange,
+    StaticRoute, StaticRouteNextHop, TcAction, TcClass, TcDirection, TcFilter, TcMatch, TcQdisc,
+    TcQdiscKind, TcpFlags,
 };
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -47,7 +48,38 @@ impl fmt::Display for LinuxParseError {
 
 impl Error for LinuxParseError {}
 
-/// Parses a Linux networking snippet (`ip`, `iptables-save`, `nftables`, `tc`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IptablesFamily {
+    V4,
+    V6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConntrackState {
+    New,
+    Established,
+    Related,
+    Invalid,
+    Untracked,
+    Snat,
+    Dnat,
+}
+
+impl ConntrackState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "NEW",
+            Self::Established => "ESTABLISHED",
+            Self::Related => "RELATED",
+            Self::Invalid => "INVALID",
+            Self::Untracked => "UNTRACKED",
+            Self::Snat => "SNAT",
+            Self::Dnat => "DNAT",
+        }
+    }
+}
+
+/// Parses a Linux networking snippet (`ip`, `iptables-save`, `ip6tables-save`, `nftables`, `tc`)
 /// into a fresh [`NeutralConfig`].
 ///
 /// # Errors
@@ -68,14 +100,75 @@ pub fn parse_linux_network_config_into(
     input: &str,
     model: &mut NeutralConfig,
 ) -> Result<(), LinuxParseError> {
+    parse_linux_network_config_with_family_into(input, IptablesFamily::V4, model)
+}
+
+/// Parses an `ip6tables-save` (IPv6) rule set and merges it into `model.ipv6_acls`.
+///
+/// # Errors
+///
+/// Returns [`LinuxParseError`] if a recognized command has malformed arguments.
+pub fn parse_ip6tables_save_into(
+    input: &str,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    parse_linux_network_config_with_family_into(input, IptablesFamily::V6, model)
+}
+
+/// Parses both an IPv4 `iptables-save` snippet and an IPv6 `ip6tables-save` snippet
+/// simultaneously for a single Linux host, populating both `ipv4_acls` and `ipv6_acls`.
+///
+/// # Errors
+///
+/// Returns [`LinuxParseError`] if either rule set contains malformed arguments.
+pub fn parse_linux_dual_stack_iptables(
+    iptables_v4: &str,
+    ip6tables_v6: &str,
+) -> Result<NeutralConfig, LinuxParseError> {
+    let mut model = NeutralConfig::new();
+    parse_linux_dual_stack_iptables_into(iptables_v4, ip6tables_v6, &mut model)?;
+    Ok(model)
+}
+
+/// Parses both an IPv4 `iptables-save` snippet and an IPv6 `ip6tables-save` snippet
+/// and merges them into `model`, populating both `ipv4_acls` and `ipv6_acls`.
+///
+/// # Errors
+///
+/// Returns [`LinuxParseError`] if either rule set contains malformed arguments.
+pub fn parse_linux_dual_stack_iptables_into(
+    iptables_v4: &str,
+    ip6tables_v6: &str,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
+    parse_linux_network_config_with_family_into(iptables_v4, IptablesFamily::V4, model)?;
+    parse_linux_network_config_with_family_into(ip6tables_v6, IptablesFamily::V6, model)?;
+    Ok(())
+}
+
+fn parse_linux_network_config_with_family_into(
+    input: &str,
+    default_family: IptablesFamily,
+    model: &mut NeutralConfig,
+) -> Result<(), LinuxParseError> {
     let mut current_iptables_table: Option<String> = None;
+    let mut current_iptables_family = default_family;
     let mut nft_chain: Option<String> = None;
     let mut nat_seq: usize = model.nat_rules.len();
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_no = idx + 1;
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(':') {
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("ip6tables-save") {
+                current_iptables_family = IptablesFamily::V6;
+            } else if lower.contains("iptables-save") {
+                current_iptables_family = IptablesFamily::V4;
+            }
             continue;
         }
         if let Some(tbl) = trimmed.strip_prefix('*') {
@@ -88,7 +181,14 @@ pub fn parse_linux_network_config_into(
         }
         if trimmed.starts_with("-A ") {
             let table = current_iptables_table.as_deref().unwrap_or("filter");
-            parse_iptables_append(trimmed, table, line_no, &mut nat_seq, model)?;
+            parse_iptables_append(
+                trimmed,
+                table,
+                current_iptables_family,
+                line_no,
+                &mut nat_seq,
+                model,
+            )?;
             continue;
         }
         if handle_nft_line(trimmed, &mut nft_chain, line_no, &mut nat_seq, model)? {
@@ -940,11 +1040,14 @@ struct ParsedFirewallRule {
     to_src: Option<Ipv4Addr>,
     masquerade: bool,
     verdict: Option<AclAction>,
+    conntrack_states: Vec<ConntrackState>,
+    conntrack_module: Option<&'static str>,
 }
 
 fn parse_iptables_append(
     line: &str,
     table: &str,
+    family: IptablesFamily,
     line_no: usize,
     nat_seq: &mut usize,
     model: &mut NeutralConfig,
@@ -955,8 +1058,40 @@ fn parse_iptables_append(
     }
     let chain = tokens[1];
     let parsed = parse_iptables_tokens(&tokens[2..], line_no)?;
-    apply_iptables_rule(table, chain, parsed, nat_seq, model);
+    apply_iptables_rule(table, chain, family, parsed, nat_seq, model);
     Ok(())
+}
+
+fn parse_conntrack_states(
+    raw: &str,
+    line_no: usize,
+) -> Result<Vec<ConntrackState>, LinuxParseError> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let tok = part.trim().to_ascii_lowercase();
+        let state = match tok.as_str() {
+            "new" => ConntrackState::New,
+            "established" => ConntrackState::Established,
+            "related" => ConntrackState::Related,
+            "invalid" => ConntrackState::Invalid,
+            "untracked" => ConntrackState::Untracked,
+            "snat" => ConntrackState::Snat,
+            "dnat" => ConntrackState::Dnat,
+            _ => {
+                return Err(LinuxParseError::new(
+                    line_no,
+                    format!("invalid conntrack/state value '{part}'"),
+                ));
+            }
+        };
+        if !out.contains(&state) {
+            out.push(state);
+        }
+    }
+    if out.is_empty() {
+        return Err(LinuxParseError::new(line_no, "empty conntrack state list"));
+    }
+    Ok(out)
 }
 
 fn parse_iptables_tokens(
@@ -1013,46 +1148,21 @@ fn parse_iptables_tokens(
                     val.and_then(|m| parse_u32_hex_or_dec(m.split('/').next().unwrap_or(m)));
                 i += 2;
             }
+            "-m" | "--match" => {
+                parse_iptables_match_module(val, &mut rule);
+                i += 2;
+            }
+            "--state" | "--ctstate" => {
+                parse_iptables_state_flag(tokens[i], val, line_no, &mut rule)?;
+                i += 2;
+            }
             "-j" | "--jump" => {
                 rule.target = val.map(ToString::to_string);
                 i += 2;
             }
-            "--set-mark" | "--set-xmark" => {
-                if let Some(m) = val {
-                    let base = m.split('/').next().unwrap_or(m);
-                    rule.set_mark = Some(parse_u32_hex_or_dec(base).ok_or_else(|| {
-                        LinuxParseError::new(line_no, format!("invalid --set-mark '{m}'"))
-                    })?);
-                }
-                i += 2;
-            }
-            "--set-dscp" | "--set-dscp-class" => {
-                if let Some(d) = val {
-                    rule.set_dscp = Some(parse_dscp_value(d).ok_or_else(|| {
-                        LinuxParseError::new(line_no, format!("invalid --set-dscp '{d}'"))
-                    })?);
-                }
-                i += 2;
-            }
-            "--to-destination" => {
-                if let Some(addr_s) = val {
-                    let ip_only = addr_s.split(':').next().unwrap_or(addr_s);
-                    rule.to_dest = Some(ip_only.parse::<Ipv4Addr>().map_err(|_| {
-                        LinuxParseError::new(
-                            line_no,
-                            format!("invalid --to-destination '{addr_s}'"),
-                        )
-                    })?);
-                }
-                i += 2;
-            }
-            "--to-source" => {
-                if let Some(addr_s) = val {
-                    let ip_only = addr_s.split(':').next().unwrap_or(addr_s);
-                    rule.to_src = Some(ip_only.parse::<Ipv4Addr>().map_err(|_| {
-                        LinuxParseError::new(line_no, format!("invalid --to-source '{addr_s}'"))
-                    })?);
-                }
+            "--set-mark" | "--set-xmark" | "--set-dscp" | "--set-dscp-class"
+            | "--to-destination" | "--to-source" => {
+                parse_iptables_target_option(tokens[i], val, line_no, &mut rule)?;
                 i += 2;
             }
             _ => i += 1,
@@ -1061,9 +1171,87 @@ fn parse_iptables_tokens(
     Ok(rule)
 }
 
+const fn parse_iptables_match_module(val: Option<&str>, rule: &mut ParsedFirewallRule) {
+    if let Some(m) = val {
+        if m.eq_ignore_ascii_case("state") {
+            rule.conntrack_module = Some("state");
+        } else if m.eq_ignore_ascii_case("conntrack") {
+            rule.conntrack_module = Some("conntrack");
+        }
+    }
+}
+
+fn parse_iptables_state_flag(
+    flag: &str,
+    val: Option<&str>,
+    line_no: usize,
+    rule: &mut ParsedFirewallRule,
+) -> Result<(), LinuxParseError> {
+    let raw_states = val
+        .ok_or_else(|| LinuxParseError::new(line_no, format!("missing state list after {flag}")))?;
+    let states = parse_conntrack_states(raw_states, line_no)?;
+    for state in states {
+        if !rule.conntrack_states.contains(&state) {
+            rule.conntrack_states.push(state);
+        }
+    }
+    if rule.conntrack_module.is_none() {
+        rule.conntrack_module = Some(if flag == "--ctstate" {
+            "conntrack"
+        } else {
+            "state"
+        });
+    }
+    Ok(())
+}
+
+fn parse_iptables_target_option(
+    flag: &str,
+    val: Option<&str>,
+    line_no: usize,
+    rule: &mut ParsedFirewallRule,
+) -> Result<(), LinuxParseError> {
+    match flag {
+        "--set-mark" | "--set-xmark" => {
+            if let Some(m) = val {
+                let base = m.split('/').next().unwrap_or(m);
+                rule.set_mark = Some(parse_u32_hex_or_dec(base).ok_or_else(|| {
+                    LinuxParseError::new(line_no, format!("invalid --set-mark '{m}'"))
+                })?);
+            }
+        }
+        "--set-dscp" | "--set-dscp-class" => {
+            if let Some(d) = val {
+                rule.set_dscp = Some(parse_dscp_value(d).ok_or_else(|| {
+                    LinuxParseError::new(line_no, format!("invalid --set-dscp '{d}'"))
+                })?);
+            }
+        }
+        "--to-destination" => {
+            if let Some(addr_s) = val {
+                let ip_only = addr_s.split(':').next().unwrap_or(addr_s);
+                rule.to_dest = Some(ip_only.parse::<Ipv4Addr>().map_err(|_| {
+                    LinuxParseError::new(line_no, format!("invalid --to-destination '{addr_s}'"))
+                })?);
+            }
+        }
+        "--to-source" => {
+            if let Some(addr_s) = val {
+                let ip_only = addr_s.split(':').next().unwrap_or(addr_s);
+                rule.to_src = Some(ip_only.parse::<Ipv4Addr>().map_err(|_| {
+                    LinuxParseError::new(line_no, format!("invalid --to-source '{addr_s}'"))
+                })?);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn apply_iptables_rule(
     table: &str,
     chain: &str,
+    family: IptablesFamily,
     rule: ParsedFirewallRule,
     nat_seq: &mut usize,
     model: &mut NeutralConfig,
@@ -1089,17 +1277,91 @@ fn apply_iptables_rule(
                 _ => None,
             };
             if let Some(act) = action {
-                push_firewall_acl_line(
-                    &format!("iptables_{}", chain.to_ascii_lowercase()),
-                    act,
-                    &rule.matcher,
-                    rule.in_iface,
+                let effective_family = if rule.matcher.src_prefix.is_some_and(IpPrefix::is_ipv6)
+                    || rule.matcher.dst_prefix.is_some_and(IpPrefix::is_ipv6)
+                    || matches!(rule.matcher.protocol, Some(IpProtocol::Icmpv6))
+                {
+                    IptablesFamily::V6
+                } else {
+                    family
+                };
+                let acl_prefix = match effective_family {
+                    IptablesFamily::V4 => "iptables",
+                    IptablesFamily::V6 => "ip6tables",
+                };
+                let protocol = rule.matcher.protocol.unwrap_or(IpProtocol::Any);
+                let (line_name, tcp_flags) = conntrack_acl_semantics(
+                    &rule.conntrack_states,
+                    rule.conntrack_module,
+                    protocol,
                     model,
                 );
+                let acl_name = format!("{acl_prefix}_{}", chain.to_ascii_lowercase());
+                match effective_family {
+                    IptablesFamily::V4 => push_firewall_acl_line(
+                        &acl_name,
+                        line_name,
+                        act,
+                        &rule.matcher,
+                        tcp_flags,
+                        rule.in_iface,
+                        model,
+                    ),
+                    IptablesFamily::V6 => push_firewall_ipv6_acl_line(
+                        &acl_name,
+                        line_name,
+                        act,
+                        &rule.matcher,
+                        tcp_flags,
+                        rule.in_iface,
+                        model,
+                    ),
+                }
             }
         }
         _ => {}
     }
+}
+
+fn conntrack_acl_semantics(
+    states: &[ConntrackState],
+    module: Option<&str>,
+    protocol: IpProtocol,
+    model: &mut NeutralConfig,
+) -> (Option<String>, Option<TcpFlags>) {
+    if states.is_empty() {
+        return (None, None);
+    }
+    let state_list = states
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let prefix = module.unwrap_or("conntrack");
+    let name = Some(format!("{prefix}:{state_list}"));
+
+    let has_est_rel = states
+        .iter()
+        .any(|s| matches!(s, ConntrackState::Established | ConntrackState::Related));
+    let has_new = states.contains(&ConntrackState::New);
+    let only_invalid = states.iter().all(|s| *s == ConntrackState::Invalid);
+
+    if has_est_rel {
+        model.firewall_sessions.enabled = true;
+        model.firewall_sessions.match_return_flows = true;
+    }
+
+    let tcp_flags = if only_invalid {
+        Some(TcpFlags::require_all(TcpFlags::SYN | TcpFlags::FIN))
+    } else if has_est_rel && !has_new {
+        Some(TcpFlags::require_all(TcpFlags::ACK))
+    } else if has_new && !has_est_rel && protocol == IpProtocol::Tcp {
+        Some(TcpFlags::new(TcpFlags::SYN | TcpFlags::ACK, TcpFlags::SYN))
+    } else {
+        None
+    };
+
+    (name, tcp_flags)
 }
 
 fn apply_iptables_nat(
@@ -1195,7 +1457,7 @@ fn parse_nft_tokens(
                 rule.out_iface = tokens.get(i + 1).map(|v| v.trim_matches('"').to_string());
                 i += 2;
             }
-            "ip" => i = parse_nft_ip_expr(tokens, i + 1, &mut rule),
+            "ip" | "ip6" => i = parse_nft_ip_expr(tokens, i + 1, &mut rule),
             "tcp" | "udp" => i = parse_nft_l4_expr(tokens, i, &mut rule),
             "meta" if tokens.get(i + 1).copied() == Some("mark") => {
                 i = parse_nft_mark_expr(tokens, i + 2, &mut rule);
@@ -1327,13 +1589,31 @@ fn apply_nft_rule(
             rule.out_iface,
         );
     } else if let Some(action) = rule.verdict {
-        push_firewall_acl_line(
-            &format!("nft_{}", chain.to_ascii_lowercase()),
-            action,
-            &rule.matcher,
-            rule.in_iface,
-            model,
-        );
+        let acl_name = format!("nft_{}", chain.to_ascii_lowercase());
+        if rule.matcher.src_prefix.is_some_and(IpPrefix::is_ipv6)
+            || rule.matcher.dst_prefix.is_some_and(IpPrefix::is_ipv6)
+            || matches!(rule.matcher.protocol, Some(IpProtocol::Icmpv6))
+        {
+            push_firewall_ipv6_acl_line(
+                &acl_name,
+                None,
+                action,
+                &rule.matcher,
+                None,
+                rule.in_iface,
+                model,
+            );
+        } else {
+            push_firewall_acl_line(
+                &acl_name,
+                None,
+                action,
+                &rule.matcher,
+                None,
+                rule.in_iface,
+                model,
+            );
+        }
     }
 }
 
@@ -1932,10 +2212,19 @@ fn push_masquerade_nat(
     });
 }
 
+const fn v6_only(prefix: Option<IpPrefix>) -> Option<Ipv6Prefix> {
+    match prefix {
+        Some(IpPrefix::V6(v6)) => Some(v6),
+        _ => None,
+    }
+}
+
 fn push_firewall_acl_line(
     acl_name: &str,
+    line_name: Option<String>,
     action: AclAction,
     matcher: &TcMatch,
+    tcp_flags: Option<TcpFlags>,
     in_iface: Option<String>,
     model: &mut NeutralConfig,
 ) {
@@ -1948,7 +2237,7 @@ fn push_firewall_acl_line(
         });
     let seq = u32::try_from((acl.lines.len() + 1) * 10).unwrap_or(u32::MAX);
     acl.lines.push(AclLine {
-        name: None,
+        name: line_name,
         sequence: Some(seq),
         action,
         protocol: matcher.protocol.unwrap_or(IpProtocol::Any),
@@ -1956,7 +2245,7 @@ fn push_firewall_acl_line(
         dst_prefix: v4_only(matcher.dst_prefix),
         src_ports: matcher.src_port.into_iter().collect(),
         dst_ports: matcher.dst_port.into_iter().collect(),
-        tcp_flags: None,
+        tcp_flags,
         icmp_type: None,
         icmp_code: None,
         log: false,
@@ -1971,6 +2260,51 @@ fn push_firewall_acl_line(
             .or_insert_with(|| NeutralInterface::new(iface_name));
         if iface.ingress_ipv4_acl.is_none() {
             iface.ingress_ipv4_acl = Some(acl_name.to_string());
+        }
+    }
+}
+
+fn push_firewall_ipv6_acl_line(
+    acl_name: &str,
+    line_name: Option<String>,
+    action: AclAction,
+    matcher: &TcMatch,
+    tcp_flags: Option<TcpFlags>,
+    in_iface: Option<String>,
+    model: &mut NeutralConfig,
+) {
+    let acl = model
+        .ipv6_acls
+        .entry(acl_name.to_string())
+        .or_insert_with(|| Ipv6AccessList {
+            name: acl_name.to_string(),
+            lines: Vec::new(),
+        });
+    let seq = u32::try_from((acl.lines.len() + 1) * 10).unwrap_or(u32::MAX);
+    acl.lines.push(Ipv6AclLine {
+        name: line_name,
+        sequence: Some(seq),
+        action,
+        protocol: matcher.protocol.unwrap_or(IpProtocol::Any),
+        src_prefix: v6_only(matcher.src_prefix),
+        dst_prefix: v6_only(matcher.dst_prefix),
+        src_ports: matcher.src_port.into_iter().collect(),
+        dst_ports: matcher.dst_port.into_iter().collect(),
+        tcp_flags,
+        icmp_type: None,
+        icmp_code: None,
+        log: false,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
+    });
+    if let Some(iface_name) = in_iface {
+        let iface = model
+            .interfaces
+            .entry(iface_name.clone())
+            .or_insert_with(|| NeutralInterface::new(iface_name));
+        if iface.ingress_ipv6_acl.is_none() {
+            iface.ingress_ipv6_acl = Some(acl_name.to_string());
         }
     }
 }
@@ -2006,7 +2340,7 @@ fn parse_ip_protocol(token: &str) -> Option<IpProtocol> {
         "gre" | "47" => Some(IpProtocol::Gre),
         "esp" | "50" => Some(IpProtocol::Esp),
         "ah" | "51" => Some(IpProtocol::Ah),
-        "icmpv6" | "58" => Some(IpProtocol::Icmpv6),
+        "icmpv6" | "ipv6-icmp" | "58" => Some(IpProtocol::Icmpv6),
         "ospf" | "89" => Some(IpProtocol::Ospf),
         other => other.parse::<u8>().ok().map(IpProtocol::Number),
     }
