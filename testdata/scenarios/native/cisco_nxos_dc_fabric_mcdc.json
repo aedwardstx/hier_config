@@ -1,0 +1,246 @@
+{
+  "schema_version": 2,
+  "name": "cisco_nxos_dc_fabric_mcdc",
+  "description": "2-leaf + 1-spine Cisco NX-OS DC VXLAN/EVPN fabric with VLAN vn-segment, VRF context RD/RT/VNI, NVE1, SVI with HSRP, vPC domain, prefix-list, route-map, OSPF underlay, BGP EVPN + VRF overlay, IPv4 ACL, and MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "nx-leaf1",
+      "platform": "CISCO_NXOS",
+      "config": "hostname nx-leaf1\nvlan 10\n  name TENANT_A_APP\n  vn-segment 10010\nvrf context TENANT_A\n  rd 10.255.0.1:50001\n  address-family ipv4 unicast\n    route-target import 65001:50001\n    route-target export 65001:50001\n  vni 50001\nip access-list LEAF_IN\n  10 permit tcp 10.10.0.0/16 10.10.0.0/16 eq 443\n  20 permit ip any any\nip prefix-list LEAF_LO seq 10 permit 10.255.0.0/24 le 32\nroute-map SPINE_OUT permit 10\n  match ip address prefix-list LEAF_LO\n  set local-preference 200\n  set metric 50\ninterface Ethernet1/1\n  no switchport\n  ip address 10.0.10.1/30\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/2\n  switchport mode access\n  switchport access vlan 10\ninterface Vlan10\n  vrf member TENANT_A\n  hsrp version 2\n  hsrp 10\n    preempt\n    priority 120\n    ip 10.10.1.1\n  ip address 10.10.1.2/24\n  ip access-group LEAF_IN in\ninterface loopback0\n  ip address 10.255.0.1/32\n  ip router ospf 1 area 0.0.0.0\ninterface loopback10\n  vrf member TENANT_A\n  ip address 10.10.20.1/32\ninterface nve1\n  source-interface loopback0\n  member vni 10010\n  member vni 50001 associate-vrf\nvpc domain 10\n  peer-keepalive destination 10.255.0.2\nrouter ospf 1\n  router-id 10.255.0.1\nrouter bgp 65001\n  router-id 10.255.0.1\n  address-family ipv4 unicast\n    network 10.255.0.1/32\n  neighbor 10.255.0.100\n    remote-as 65001\n    update-source loopback0\n    address-family ipv4 unicast\n      route-map SPINE_OUT out\n  vrf TENANT_A\n    address-family ipv4 unicast\n      network 10.10.1.0/24\n      network 10.10.20.1/32\n"
+    },
+    {
+      "name": "nx-leaf2",
+      "platform": "CISCO_NXOS",
+      "config": "hostname nx-leaf2\nvlan 10\n  name TENANT_A_APP\n  vn-segment 10010\nvrf context TENANT_A\n  rd 10.255.0.2:50001\n  address-family ipv4 unicast\n    route-target import 65001:50001\n    route-target export 65001:50001\n  vni 50001\nip access-list LEAF_IN\n  10 permit tcp 10.10.0.0/16 10.10.0.0/16 eq 443\n  20 permit ip any any\nip prefix-list LEAF_LO seq 10 permit 10.255.0.0/24 le 32\nroute-map SPINE_OUT permit 10\n  match ip address prefix-list LEAF_LO\n  set local-preference 200\n  set metric 50\ninterface Ethernet1/1\n  no switchport\n  ip address 10.0.20.1/30\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/2\n  switchport mode access\n  switchport access vlan 10\ninterface Vlan10\n  vrf member TENANT_A\n  hsrp version 2\n  hsrp 10\n    preempt\n    priority 110\n    ip 10.10.2.1\n  ip address 10.10.2.2/24\n  ip access-group LEAF_IN in\ninterface loopback0\n  ip address 10.255.0.2/32\n  ip router ospf 1 area 0.0.0.0\ninterface loopback10\n  vrf member TENANT_A\n  ip address 10.10.20.2/32\ninterface nve1\n  source-interface loopback0\n  member vni 10010\n  member vni 50001 associate-vrf\nvpc domain 10\n  peer-keepalive destination 10.255.0.1\nrouter ospf 1\n  router-id 10.255.0.2\nrouter bgp 65001\n  router-id 10.255.0.2\n  address-family ipv4 unicast\n    network 10.255.0.2/32\n  neighbor 10.255.0.100\n    remote-as 65001\n    update-source loopback0\n    address-family ipv4 unicast\n      route-map SPINE_OUT out\n  vrf TENANT_A\n    address-family ipv4 unicast\n      network 10.10.2.0/24\n      network 10.10.20.2/32\n"
+    },
+    {
+      "name": "nx-spine1",
+      "platform": "CISCO_NXOS",
+      "config": "hostname nx-spine1\ninterface Ethernet1/1\n  no switchport\n  ip address 10.0.10.2/30\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/2\n  no switchport\n  ip address 10.0.20.2/30\n  ip router ospf 1 area 0.0.0.0\ninterface loopback0\n  ip address 10.255.0.100/32\n  ip router ospf 1 area 0.0.0.0\nrouter ospf 1\n  router-id 10.255.0.100\nrouter bgp 65001\n  router-id 10.255.0.100\n  address-family ipv4 unicast\n    network 10.255.0.100/32\n  neighbor 10.255.0.1\n    remote-as 65001\n    update-source loopback0\n    address-family ipv4 unicast\n      route-reflector-client\n  neighbor 10.255.0.2\n    remote-as 65001\n    update-source loopback0\n    address-family ipv4 unicast\n      route-reflector-client\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "nx-leaf1",
+      "iface1": "Ethernet1/1",
+      "node2": "nx-spine1",
+      "iface2": "Ethernet1/1"
+    },
+    {
+      "node1": "nx-leaf2",
+      "iface1": "Ethernet1/1",
+      "node2": "nx-spine1",
+      "iface2": "Ethernet1/2"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["nx-leaf1"],
+        "vrfs": ["default"],
+        "protocols": ["ospf"]
+      },
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          {
+            "node": "nx-leaf1",
+            "network": "10.255.0.2/32",
+            "protocol": "ospf"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["nx-leaf1"],
+        "vrfs": ["TENANT_A"]
+      },
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          {
+            "node": "nx-leaf1",
+            "vrf": "TENANT_A",
+            "network": "10.10.20.2/32"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": ["nx-leaf1", "nx-leaf2", "nx-spine1"]
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "evpn_rib",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "vxlan_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "vxlan_vni_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "evpn_l3_vni_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "mlag_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "vrrp_hsrp_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "prefix_tracer",
+      "params": {
+        "prefix": "10.255.0.2/32",
+        "nodes": ["nx-leaf1"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "nx-leaf1",
+        "start_vrf": "default",
+        "dst_ip": "10.255.0.2/32"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nx-leaf1",
+        "start_vrf": "TENANT_A",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "10.10.20.2",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "checks": [
+          "no_loops",
+          "no_undefined_references",
+          "no_shadowed_filters"
+        ]
+      },
+      "expect": {
+        "passed": true,
+        "passed_count": 3,
+        "failed_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_vrf_rt_mismatch",
+      "condition": "evpn_vrf_route_target_matches",
+      "replace_cli": {
+        "device": "nx-leaf1",
+        "target": "    route-target import 65001:50001",
+        "replacement": "    route-target import 65001:59999"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "nx-leaf1",
+            "start_vrf": "TENANT_A",
+            "src_ip": "10.10.20.1/32",
+            "dst_ip": "10.10.2.2/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "no_route"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_underlay_link_shutdown",
+      "condition": "underlay_spine_link_up",
+      "replace_cli": {
+        "device": "nx-leaf2",
+        "target": "interface Ethernet1/1\n  no switchport\n  ip address 10.0.20.1/30\n  ip router ospf 1 area 0.0.0.0",
+        "replacement": "interface Ethernet1/1\n  no switchport\n  ip address 10.0.20.1/30\n  shutdown\n  ip router ospf 1 area 0.0.0.0"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "nx-leaf1",
+            "start_vrf": "TENANT_A",
+            "src_ip": "10.10.20.1/32",
+            "dst_ip": "10.10.2.2/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "no_route"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
