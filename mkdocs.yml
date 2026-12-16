@@ -148,6 +148,7 @@ nav:
           - Topology Visualization: experimental/roadmap/topology-visualization.md
           - Roadmap & Landscape: experimental/roadmap/roadmap-and-landscape.md
           - Remaining Batfish Parity Backlog: experimental/roadmap/batfish-remaining-parity-backlog.md
+          - Batfish Open Issues Catalog: experimental/roadmap/batfish-open-issues.md
   - Maintainer Guide:
       - Releases: admin/releases.md
       - CI & Infrastructure: admin/infrastructure.md

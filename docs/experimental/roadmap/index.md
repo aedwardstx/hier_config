@@ -65,6 +65,7 @@ By preserving `hier_config_core` untouched:
 | [Phased Adoption Roadmap & Comparable Systems](roadmap-and-landscape.md) | Gated enterprise rollout, KPIs, risk register, and competitive landscape | 5-phase gated roadmap (*Trust → Gate → Resilience → Segmentation → Autonomy*), operational KPIs, risk mitigations, and comparison against commercial, open-source, and hyperscaler twins |
 | [Topology Visualization from `NeutralConfig`](topology-visualization.md) | Semantic, multi-layer, zoomable, and diffable network diagrams derived directly from neutral IR | `VisualGraph` scene IR, 6 semantic lenses (L1/L2 domains, L3 routing, VRF/EVPN, Security/NAT, Cloud, Unknowns/Drift), symmetry folding (`×N` + snowflake pop-out), Cone-of-Influence flow/PR diff subgraphs, Mermaid/DOT/Draw.io/WASM targets |
 | [Remaining Batfish Parity Backlog](batfish-remaining-parity-backlog.md) | Shipped parity status vs. deep long-tail grammar & cloud extensions | Status of shipped `hier_config_cloud` (AWS/Azure/GCP), PAN-OS/SCM/ASA/Check Point/FRR/SONiC/SR OS codecs, BGPv6/OSPFv3/RFC 5549, plus remaining deep edge-case stanzas |
+| [Batfish Open Issues Catalog](batfish-open-issues.md) | Complete triage of all 296 open `batfish/batfish` issues against `hier_config` v4 | Categorized catalog scored by Relevance (`Direct` / `Partial` / `Already Addressed` / `Not Relevant`), Priority (`P0–P2`), and Ease-of-Addressing confidence |
 
 ---
 
