@@ -206,3 +206,24 @@ Instead of generating unverified CLI text directly for a human operator, an MCP-
 2. **Branch & Propose**: Agent forks `agent/ticket-904` and calls `propose_and_verify_change` adding a `ZonePolicyRule` permitting `192.0.2.0/24 -> 198.51.100.0/24` TCP/8443.
 3. **Catch Over-Broad Scope**: `propose_and_verify_change` returns `increased_reachability` witness `192.0.2.99 -> 198.51.100.50:8443`, flagging a `NetworkAuditSuite` violation (`PCI_CARDHOLDER_SUBNET_ISOLATION` on `198.51.100.48/28`).
 4. **Refine & Emit Verified CLI**: Agent narrows `dst_prefixes` to `198.51.100.10/32`, re-runs `propose_and_verify_change`, receives `audit_passed: true` + `shadowed_lines: 0`, and presents the human reviewer with the exact Fortinet FortiOS / Juniper Junos / Cisco IOS remediation commands, rollback script, and mathematical diff certificate.
+
+---
+
+## 6. Virtual Traceroute & Firewall Policy-Placement Awareness (API / UI / MCP)
+
+A recurring operational bottleneck in large multi-firewall enterprises (hybrid cloud + campus + DC + WAN) is answering **"which firewalls, zones, VRFs, and NAT boundaries does traffic from `A` to `B` actually traverse—and where must policy be applied?"** before opening a firewall change ticket.
+
+### Capabilities Across All Three Surfaces
+
+| Surface | Entry Point | Core Workflow |
+|---------|-------------|---------------|
+| **REST / gRPC API** | `POST /v1/branches/{branch}/policy-path` (`PolicyPathService.AnalyzeTrafficPath`) | Accepts `(src, dst, protocol, port, optional L7 URL/FQDN, include_ecmp, include_failover)` and returns the full ordered hop graph, every **enforcement point** encountered (stateful firewalls, L3 ACLs, cloud SGs/NACLs/UDRs, NAT/VIP translations), the exact `(ingress_zone -> egress_zone, VRF, pre-NAT vs. post-NAT 5-tuple)` at each firewall, current verdict (`PERMIT` / `DENY` / `NO_ROUTE` + matching rule/line), and `EpistemicVerdict` confidence. |
+| **Interactive Web UI** | Topology Viewer "Virtual Traceroute & Policy Placement" lens ([Topology Visualization](topology-visualization.md)) | Renders all ECMP and asymmetric return paths overlaid on the `VisualGraph`, highlights every firewall enforcement hop with its zone pair (`trust -> dmz`) and NAT rewrite callouts, flags **shadowed / bypassable** enforcement points (e.g., an ECMP branch or failover path that bypasses a firewall), and lets engineers click any hop to inspect the exact matching rule or preview a proposed `ZonePolicyRule` / ACL change in a forked branch. |
+| **MCP Tool (`hier-config-mcp`)** | `analyze_firewall_policy_placement` | Gives AI agents and ChatOps bots a single structured call that returns the minimal set of firewalls, zones, VRFs, and translated `(src, dst, service)` tuples required to permit or block a requested flow—plus **what-if verification** on an ephemeral `fork()` branch before generating vendor CLI (`FortiOS`, `PAN-OS`, `Junos SRX`, `Cisco ASA/IOS`, AWS SG/NACL, Azure NSG, GCP Firewall). |
+
+### Policy-Placement Intelligence (Beyond Basic Hop-by-Hop Traceroute)
+
+1. **Multi-Path & Failover Completeness:** Traces *all* ECMP paths and optional $N-1$ link/node failover paths so policy isn't applied to only one active firewall in an active-active or dual-hub pair.
+2. **Pre-NAT vs. Post-NAT Address Awareness:** Automatically reports the exact translated source/destination IPs and ports seen at *each* downstream firewall hop (critical when traffic crosses SNAT/DNAT/VIP/Twice-NAT boundaries).
+3. **Asymmetric Return-Path Detection:** Runs bidirectional trace to catch stateful firewalls where forward traffic crosses `FW-A` but return traffic routes through `FW-B` (stateful drop risk).
+4. **Minimal Cut / Choke-Point Recommendation:** Identifies which enforcement points form a complete cut across all forward paths (so operators know whether a single perimeter/hub firewall suffices or multiple distributed firewalls require synchronized rules), while noting any `Conditional` / `Unverifiable` hops from `UnknownsLedger`.
