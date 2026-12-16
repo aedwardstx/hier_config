@@ -41,6 +41,7 @@ use crate::answer::{
     AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue, ColumnIndices,
     ColumnarColumn, ColumnarTable, LazyTableSegmentProvider, RowSchema,
 };
+use crate::unknowns::{EpistemicVerdict, UnknownsLedger, epistemic_verdict_for_traces};
 
 /// Error returned when executing a symbolic or parameterized question fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -650,7 +651,16 @@ impl TracerouteQuestion {
 
     /// Executes the traceroute and formats all branches into a sorted [`AnswerTable`].
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
+        self.execute_with_epistemic(dataplane).0
+    }
+
+    /// Executes the traceroute and returns both the formatted [`AnswerTable`]
+    /// (including a per-branch path-scoped `epistemic_verdict` column) and the
+    /// combined path-scoped [`UnknownsLedger`] across all returned traces.
+    pub fn execute_with_epistemic(&self, dataplane: &Dataplane) -> (AnswerTable, UnknownsLedger) {
         let traces = self.execute_traces(dataplane);
+        let snapshot = dataplane.snapshot();
+        let ledger = UnknownsLedger::for_traces(snapshot, &traces);
         let start_label = format_start_location(&self.start_location);
         let flow_val = flow_to_value(self.flow);
 
@@ -660,21 +670,39 @@ impl TracerouteQuestion {
             AnswerColumn::new("hop_count", AnswerColumnType::Integer),
             AnswerColumn::new("hops", AnswerColumnType::List),
             AnswerColumn::new("flow", AnswerColumnType::Object),
+            AnswerColumn::new("epistemic_verdict", AnswerColumnType::String),
         ];
 
         let rows = traces
             .iter()
             .map(|trace| {
+                let verdict = UnknownsLedger::for_traces(snapshot, std::slice::from_ref(trace))
+                    .verdict
+                    .as_str();
                 AnswerRow::new()
                     .with_value("start_location", start_label.clone())
                     .with_value("disposition", disposition_name(trace.disposition))
                     .with_value("hop_count", trace.hops.len())
                     .with_value("hops", trace_hops_to_value(trace))
                     .with_value("flow", flow_val.clone())
+                    .with_value("epistemic_verdict", verdict)
             })
             .collect();
 
-        AnswerTable::new("traceroute", columns).with_rows(rows)
+        (
+            AnswerTable::new("traceroute", columns).with_rows(rows),
+            ledger,
+        )
+    }
+
+    /// Evaluates the path-scoped [`EpistemicVerdict`] and triggering reasons across
+    /// the devices and interfaces traversed by this traceroute.
+    pub fn epistemic_verdict_for_trace(
+        &self,
+        dataplane: &Dataplane,
+    ) -> (EpistemicVerdict, Vec<String>) {
+        let traces = self.execute_traces(dataplane);
+        epistemic_verdict_for_traces(dataplane.snapshot(), &traces)
     }
 }
 
@@ -880,11 +908,26 @@ impl ReachabilityQuestion {
     ///
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
-    #[allow(clippy::too_many_lines)]
     pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
+        self.execute_with_epistemic(dataplane)
+            .map(|(table, _)| table)
+    }
+
+    /// Executes symbolic reachability over `dataplane` and returns both the sorted
+    /// [`AnswerTable`] (with a per-row path-scoped `epistemic_verdict` column) and
+    /// the combined path-scoped [`UnknownsLedger`] across all witness traces.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    #[allow(clippy::too_many_lines)]
+    pub fn execute_with_epistemic(
+        &self,
+        dataplane: &Dataplane,
+    ) -> Result<(AnswerTable, UnknownsLedger), QuestionError> {
         let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
+        let snapshot = dataplane.snapshot();
         let starts = if self.start_locations.is_empty() {
-            default_start_locations(dataplane.snapshot())
+            default_start_locations(snapshot)
         } else {
             self.start_locations.clone()
         };
@@ -897,6 +940,7 @@ impl ReachabilityQuestion {
             AnswerColumn::new("witness_flow", AnswerColumnType::Object),
             AnswerColumn::new("trace_count", AnswerColumnType::Integer),
             AnswerColumn::new("sample_hops", AnswerColumnType::List),
+            AnswerColumn::new("epistemic_verdict", AnswerColumnType::String),
         ];
 
         // Fast path: unconstrained IPv4, IPv6, or dual-stack destination (`* -> *`)
@@ -910,26 +954,35 @@ impl ReachabilityQuestion {
             let start = &starts[0];
             let start_label = format_start_location(start);
             let mut rows = Vec::new();
+            let mut all_traces = Vec::new();
             for (&disp, &witness) in &witnesses {
                 if !self.actions.is_empty() && !self.actions.contains(&disp) {
                     continue;
                 }
                 let traces = trace_engine.trace(start, witness);
+                let row_verdict = UnknownsLedger::for_traces(snapshot, &traces).verdict;
                 let sample_hops = traces
                     .iter()
                     .find(|t| t.disposition == disp)
                     .or_else(|| traces.first())
                     .map_or(AnswerValue::Null, trace_hops_to_value);
+                let trace_count = traces.len();
+                all_traces.extend(traces);
                 rows.push(
                     AnswerRow::new()
                         .with_value("start_location", start_label.clone())
                         .with_value("disposition", disposition_name(disp))
                         .with_value("witness_flow", flow_to_value(witness))
-                        .with_value("trace_count", traces.len())
-                        .with_value("sample_hops", sample_hops),
+                        .with_value("trace_count", trace_count)
+                        .with_value("sample_hops", sample_hops)
+                        .with_value("epistemic_verdict", row_verdict.as_str()),
                 );
             }
-            return Ok(AnswerTable::new("reachability", columns).with_rows(rows));
+            let ledger = UnknownsLedger::for_traces(snapshot, &all_traces);
+            return Ok((
+                AnswerTable::new("reachability", columns).with_rows(rows),
+                ledger,
+            ));
         }
 
         let max_bdd_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
@@ -942,40 +995,46 @@ impl ReachabilityQuestion {
             1
         };
 
-        let eval_chunk = |chunk: &[StartLocation]| -> Result<Vec<AnswerRow>, QuestionError> {
-            let mut arena = BddArena::with_max_nodes(max_bdd_nodes);
-            let header_bdd = self.headers.encode(&mut arena)?;
-            let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
-            let all_results = sym_engine.reachability_many(&mut arena, chunk, header_bdd)?;
-            let mut local_rows = Vec::with_capacity(chunk.len());
-            for (start, result) in chunk.iter().zip(all_results.iter()) {
-                let start_label = format_start_location(start);
-                for (&disp, &bdd) in result.dispositions() {
-                    if !self.actions.is_empty() && !self.actions.contains(&disp) {
-                        continue;
-                    }
-                    if let Some(witness) = HeaderSpace::sat_flow(&arena, bdd) {
-                        let traces = trace_engine.trace(start, witness);
-                        let sample_hops = traces
-                            .iter()
-                            .find(|t| t.disposition == disp)
-                            .or_else(|| traces.first())
-                            .map_or(AnswerValue::Null, trace_hops_to_value);
-                        local_rows.push(
-                            AnswerRow::new()
-                                .with_value("start_location", start_label.clone())
-                                .with_value("disposition", disposition_name(disp))
-                                .with_value("witness_flow", flow_to_value(witness))
-                                .with_value("trace_count", traces.len())
-                                .with_value("sample_hops", sample_hops),
-                        );
+        let eval_chunk =
+            |chunk: &[StartLocation]| -> Result<(Vec<AnswerRow>, Vec<Trace>), QuestionError> {
+                let mut arena = BddArena::with_max_nodes(max_bdd_nodes);
+                let header_bdd = self.headers.encode(&mut arena)?;
+                let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
+                let all_results = sym_engine.reachability_many(&mut arena, chunk, header_bdd)?;
+                let mut local_rows = Vec::with_capacity(chunk.len());
+                let mut local_traces = Vec::new();
+                for (start, result) in chunk.iter().zip(all_results.iter()) {
+                    let start_label = format_start_location(start);
+                    for (&disp, &bdd) in result.dispositions() {
+                        if !self.actions.is_empty() && !self.actions.contains(&disp) {
+                            continue;
+                        }
+                        if let Some(witness) = HeaderSpace::sat_flow(&arena, bdd) {
+                            let traces = trace_engine.trace(start, witness);
+                            let row_verdict = UnknownsLedger::for_traces(snapshot, &traces).verdict;
+                            let sample_hops = traces
+                                .iter()
+                                .find(|t| t.disposition == disp)
+                                .or_else(|| traces.first())
+                                .map_or(AnswerValue::Null, trace_hops_to_value);
+                            let trace_count = traces.len();
+                            local_traces.extend(traces);
+                            local_rows.push(
+                                AnswerRow::new()
+                                    .with_value("start_location", start_label.clone())
+                                    .with_value("disposition", disposition_name(disp))
+                                    .with_value("witness_flow", flow_to_value(witness))
+                                    .with_value("trace_count", trace_count)
+                                    .with_value("sample_hops", sample_hops)
+                                    .with_value("epistemic_verdict", row_verdict.as_str()),
+                            );
+                        }
                     }
                 }
-            }
-            Ok(local_rows)
-        };
+                Ok((local_rows, local_traces))
+            };
 
-        let rows = if workers <= 1 {
+        let (rows, all_traces) = if workers <= 1 {
             eval_chunk(&starts)?
         } else {
             let chunk_len = starts.len().div_ceil(workers);
@@ -984,18 +1043,24 @@ impl ReachabilityQuestion {
                     .chunks(chunk_len)
                     .map(|chunk| scope.spawn(move || eval_chunk(chunk)))
                     .collect();
-                let mut combined = Vec::with_capacity(starts.len());
+                let mut combined_rows = Vec::with_capacity(starts.len());
+                let mut combined_traces = Vec::new();
                 for handle in handles {
-                    let part = handle
+                    let (part_rows, part_traces) = handle
                         .join()
                         .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
-                    combined.extend(part);
+                    combined_rows.extend(part_rows);
+                    combined_traces.extend(part_traces);
                 }
-                Ok::<Vec<AnswerRow>, QuestionError>(combined)
+                Ok::<(Vec<AnswerRow>, Vec<Trace>), QuestionError>((combined_rows, combined_traces))
             })?
         };
 
-        Ok(AnswerTable::new("reachability", columns).with_rows(rows))
+        let ledger = UnknownsLedger::for_traces(snapshot, &all_traces);
+        Ok((
+            AnswerTable::new("reachability", columns).with_rows(rows),
+            ledger,
+        ))
     }
 
     fn try_factored_witnesses(

@@ -93,7 +93,7 @@ pub use stp::{StpTopologyQuestion, assert_stp_port_state, assert_stp_root_bridge
 pub use unknowns::{
     EpistemicVerdict, FleetUnknownsSummaryQuestion, RankedUnknown, ResidualCategory,
     ResidualImpact, UnknownEntry, UnknownsLedger, UnknownsLedgerQuestion,
-    classify_residual_lineage,
+    classify_residual_lineage, epistemic_verdict_for_devices, epistemic_verdict_for_traces,
 };
 pub use vrrp_and_compat_questions::{
     BgpEdgesQuestion, Layer3EdgesQuestion, OspfEdgesQuestion, TransferBddValidationQuestion,
