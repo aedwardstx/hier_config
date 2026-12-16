@@ -1,0 +1,175 @@
+{
+  "schema_version": 2,
+  "name": "negative_and_malformed_inputs_mcdc",
+  "description": "Intentional fault and negative verification suite validating undefined ACL/route-map references, unused structures, and epistemic verdict downgrades from unmodeled security/routing residuals (conditional -> proven on removal, and proven -> unverifiable on critical unmodeled MPLS/LDP).",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "faulty-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname faulty-r1\ninterface Loopback0\n  ip address 10.1.1.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\n  ip access-group MISSING_EDGE_ACL in\nrouter bgp 65001\n  bgp router-id 10.1.1.1\n  neighbor 10.0.12.2 remote-as 65002\n  neighbor 10.0.12.2 route-map MISSING_IMPORT_RMAP in\n  network 10.1.1.1 mask 255.255.255.255\nip access-list extended UNUSED_LEGACY_ACL\n  permit tcp 10.0.0.0 0.0.0.255 any eq 443\n  deny ip any any\nroute-map UNUSED_EXPORT_RMAP permit 10\n  set local-preference 200\nip inspect name UNMODELED_CBAC_FW tcp\n"
+    },
+    {
+      "name": "peer-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname peer-r2\ninterface Loopback0\n  ip address 10.2.2.2 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.12.2 255.255.255.252\nrouter bgp 65002\n  bgp router-id 10.2.2.2\n  neighbor 10.0.12.1 remote-as 65001\n  network 10.2.2.2 mask 255.255.255.255\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "faulty-r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "peer-r2",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "undefined_references",
+      "params": {},
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          {
+            "node": "faulty-r1",
+            "structure_name": "MISSING_EDGE_ACL"
+          },
+          {
+            "node": "faulty-r1",
+            "structure_name": "MISSING_IMPORT_RMAP"
+          }
+        ]
+      }
+    },
+    {
+      "question": "unused_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          {
+            "node": "faulty-r1",
+            "structure_name": "UNUSED_LEGACY_ACL"
+          },
+          {
+            "node": "faulty-r1",
+            "structure_name": "UNUSED_EXPORT_RMAP"
+          }
+        ]
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "conditional",
+        "contains_lineages": [
+          ["ip inspect name UNMODELED_CBAC_FW tcp"]
+        ]
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "remove_unmodeled_security_stanza_restores_proven",
+      "condition": "no_affecting_residual",
+      "replace_cli": {
+        "device": "faulty-r1",
+        "target": "ip inspect name UNMODELED_CBAC_FW tcp\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "proven"
+          }
+        },
+        {
+          "question": "undefined_references",
+          "params": {},
+          "expect": {
+            "min_rows": 2
+          }
+        },
+        {
+          "question": "unused_structures",
+          "params": {},
+          "expect": {
+            "min_rows": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "remediate_undefined_acl_reference",
+      "condition": "acl_defined",
+      "replace_cli": {
+        "device": "faulty-r1",
+        "target": "  ip access-group MISSING_EDGE_ACL in\n",
+        "replacement": "  ip access-group UNUSED_LEGACY_ACL in\n"
+      },
+      "checks": [
+        {
+          "question": "undefined_references",
+          "params": {},
+          "expect": {
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "faulty-r1",
+                "structure_name": "MISSING_IMPORT_RMAP"
+              }
+            ]
+          }
+        },
+        {
+          "question": "unused_structures",
+          "params": {},
+          "expect": {
+            "row_count": 5,
+            "rows": [
+              {
+                "node": "faulty-r1",
+                "structure_name": "UNUSED_EXPORT_RMAP"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "add_critical_mpls_ldp_downgrades_unverifiable",
+      "condition": "critical_unmodeled_protocol",
+      "replace_cli": {
+        "device": "faulty-r1",
+        "target": "ip inspect name UNMODELED_CBAC_FW tcp\n",
+        "replacement": "mpls ldp router-id Loopback0\n"
+      },
+      "checks": [
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "unverifiable",
+            "contains_lineages": [
+              ["mpls ldp router-id Loopback0"]
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

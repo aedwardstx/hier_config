@@ -1,0 +1,107 @@
+{
+  "checks": [
+    {
+      "expect": {
+        "min_rows": 10,
+        "mode": "subset",
+        "rows": [
+          {
+            "network": "192.0.2.0/26",
+            "node": "r2-eos",
+            "protocol": "static"
+          },
+          {
+            "network": "192.0.2.0/26",
+            "node": "r3-junos",
+            "protocol": "static"
+          },
+          {
+            "network": "192.0.2.129/32",
+            "node": "r2-eos",
+            "protocol": "static"
+          },
+          {
+            "network": "192.0.2.129/32",
+            "node": "r3-junos",
+            "protocol": "static"
+          },
+          {
+            "network": "203.0.113.0/26",
+            "node": "r1-ios",
+            "protocol": "static"
+          },
+          {
+            "network": "203.0.113.0/26",
+            "node": "r2-eos",
+            "protocol": "static"
+          },
+          {
+            "network": "203.0.113.129/32",
+            "node": "r1-ios",
+            "protocol": "static"
+          },
+          {
+            "network": "203.0.113.129/32",
+            "node": "r2-eos",
+            "protocol": "static"
+          },
+          {
+            "network": "203.0.113.192/26",
+            "node": "r1-ios",
+            "protocol": "static"
+          },
+          {
+            "network": "203.0.113.192/26",
+            "node": "r2-eos",
+            "protocol": "static"
+          }
+        ]
+      },
+      "params": {},
+      "question": "routes"
+    }
+  ],
+  "description": "Deterministically converted from Batfish reference fixture 'static_l3_routes'.",
+  "devices": [
+    {
+      "config": "! RANCID-CONTENT-TYPE: cisco\n!\nhostname r1-ios\n!\ninterface Loopback0\n description Router loopback\n ip address 192.0.2.129 255.255.255.255\n!\ninterface GigabitEthernet0/0\n description Access segment to host1\n ip address 192.0.2.1 255.255.255.192\n ipv6 address 2001:db8:1::1/64\n no shutdown\n!\ninterface GigabitEthernet0/1\n description Transit link to r2-eos\n ip address 198.51.100.1 255.255.255.252\n ipv6 address 2001:db8:12::1/64\n no shutdown\n!\nip route 203.0.113.0 255.255.255.192 198.51.100.2\nip route 203.0.113.129 255.255.255.255 198.51.100.2\nip route 203.0.113.192 255.255.255.192 198.51.100.2\nipv6 route 2001:db8:2::/64 2001:db8:12::2\n!\nend\n",
+      "name": "r1-ios",
+      "platform": "CISCO_IOS"
+    },
+    {
+      "config": "! RANCID-CONTENT-TYPE: arista\n!\nhostname r2-eos\n!\ninterface Loopback0\n   description Router loopback\n   ip address 198.51.100.129/32\n!\ninterface Ethernet1\n   description Transit link to r1-ios\n   no switchport\n   ip address 198.51.100.2/30\n   ipv6 address 2001:db8:12::2/64\n   no shutdown\n!\ninterface Ethernet2\n   description Transit link to r3-junos\n   no switchport\n   ip address 198.51.100.5/30\n   ipv6 address 2001:db8:23::1/64\n   no shutdown\n!\nip routing\nipv6 unicast-routing\n!\nip route 192.0.2.0/26 198.51.100.1\nip route 192.0.2.129/32 198.51.100.1\nip route 203.0.113.0/26 198.51.100.6\nip route 203.0.113.129/32 198.51.100.6\nip route 203.0.113.192/26 Null0\nipv6 route 2001:db8:1::/64 2001:db8:12::1\nipv6 route 2001:db8:2::/64 2001:db8:23::2\n!\nend\n",
+      "name": "r2-eos",
+      "platform": "ARISTA_EOS"
+    },
+    {
+      "config": "! RANCID-CONTENT-TYPE: juniper\nset system host-name r3-junos\nset interfaces lo0 unit 0 family inet address 203.0.113.129/32\nset interfaces ge-0/0/0 description \"Transit link to r2-eos\"\nset interfaces ge-0/0/0 unit 0 family inet address 198.51.100.6/30\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:23::2/64\nset interfaces ge-0/0/1 description \"Access segment to host2\"\nset interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/26\nset interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64\nset routing-options static route 192.0.2.0/26 next-hop 198.51.100.5\nset routing-options static route 192.0.2.129/32 next-hop 198.51.100.5\nset routing-options rib inet6.0 static route 2001:db8:1::/64 next-hop 2001:db8:23::1\n",
+      "name": "r3-junos",
+      "platform": "JUNIPER_JUNOS"
+    }
+  ],
+  "hosts": [
+    {
+      "gateway_ipv4": "192.0.2.1",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "192.0.2.10/26"
+      ],
+      "name": "host1"
+    },
+    {
+      "gateway_ipv4": "203.0.113.1",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "203.0.113.10/26"
+      ],
+      "name": "host2"
+    }
+  ],
+  "name": "static_l3_routes",
+  "provenance": {
+    "license": "Apache-2.0",
+    "source": "batfish_ref_converted",
+    "upstream_ref": "testdata/batfish/static_l3_ios_eos_junos/questions/routes.ref"
+  },
+  "schema_version": 1
+}

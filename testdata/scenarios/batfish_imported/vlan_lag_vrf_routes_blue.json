@@ -1,0 +1,49 @@
+{
+  "checks": [
+    {
+      "expect": {
+        "min_rows": 2,
+        "mode": "subset",
+        "rows": [
+          {
+            "network": "192.0.2.0/24",
+            "node": "r2-ios",
+            "protocol": "connected"
+          },
+          {
+            "network": "203.0.113.10/32",
+            "node": "r2-ios",
+            "protocol": "static"
+          }
+        ]
+      },
+      "params": {},
+      "question": "routes"
+    }
+  ],
+  "description": "Deterministically converted from Batfish reference fixture 'vlan_lag_vrf_routes_blue'.",
+  "devices": [
+    {
+      "config": "! RANCID-CONTENT-TYPE: cisco\n!\nhostname r1-ios\n!\nvrf definition BLUE\n address-family ipv4\n exit-address-family\n!\nvrf definition RED\n address-family ipv4\n exit-address-family\n!\ninterface Loopback10\n description BLUE loopback\n vrf forwarding BLUE\n ip address 203.0.113.10 255.255.255.255\n!\ninterface Loopback20\n description RED loopback\n vrf forwarding RED\n ip address 203.0.113.20 255.255.255.255\n!\ninterface Port-channel1\n description Trunk LAG to sw1-eos\n no ip address\n no shutdown\n!\ninterface Port-channel1.10\n description VLAN 10 subinterface in VRF BLUE\n encapsulation dot1Q 10\n vrf forwarding BLUE\n ip address 192.0.2.3 255.255.255.0\n no shutdown\n!\ninterface Port-channel1.20\n description VLAN 20 subinterface in VRF RED\n encapsulation dot1Q 20\n vrf forwarding RED\n ip address 198.51.100.3 255.255.255.0\n no shutdown\n!\ninterface GigabitEthernet0/1\n description LAG member 1 to sw1-eos\n no ip address\n channel-group 1 mode active\n no shutdown\n!\ninterface GigabitEthernet0/2\n description LAG member 2 to sw1-eos\n no ip address\n channel-group 1 mode active\n no shutdown\n!\nend\n",
+      "name": "r1-ios",
+      "platform": "CISCO_IOS"
+    },
+    {
+      "config": "! RANCID-CONTENT-TYPE: cisco\n!\nhostname r2-ios\n!\nvrf definition BLUE\n address-family ipv4\n exit-address-family\n!\nvrf definition RED\n address-family ipv4\n exit-address-family\n!\ninterface GigabitEthernet0/0\n description Access VLAN 10 uplink in VRF BLUE\n vrf forwarding BLUE\n ip address 192.0.2.2 255.255.255.0\n no shutdown\n!\ninterface GigabitEthernet0/1\n description Access VLAN 20 uplink in VRF RED\n vrf forwarding RED\n ip address 198.51.100.2 255.255.255.0\n no shutdown\n!\nip route vrf BLUE 203.0.113.10 255.255.255.255 192.0.2.3\nip route vrf RED 203.0.113.20 255.255.255.255 198.51.100.3\n!\nend\n",
+      "name": "r2-ios",
+      "platform": "CISCO_IOS"
+    },
+    {
+      "config": "! RANCID-CONTENT-TYPE: arista\n!\nhostname sw1-eos\n!\nvlan 10\n   name BLUE_NET\n!\nvlan 20\n   name RED_NET\n!\nvrf instance BLUE\n!\nvrf instance RED\n!\ninterface Port-Channel1\n   description Trunk LAG to r1-ios\n   switchport mode trunk\n   switchport trunk allowed vlan 10,20\n   no shutdown\n!\ninterface Ethernet1\n   description LAG member 1 to r1-ios\n   channel-group 1 mode active\n   no shutdown\n!\ninterface Ethernet2\n   description LAG member 2 to r1-ios\n   channel-group 1 mode active\n   no shutdown\n!\ninterface Ethernet3\n   description Access port VLAN 10 to r2-ios\n   switchport mode access\n   switchport access vlan 10\n   no shutdown\n!\ninterface Ethernet4\n   description Access port VLAN 20 to r2-ios\n   switchport mode access\n   switchport access vlan 20\n   no shutdown\n!\ninterface Vlan10\n   description BLUE SVI\n   vrf BLUE\n   ip address 192.0.2.1/24\n   no shutdown\n!\ninterface Vlan20\n   description RED SVI\n   vrf RED\n   ip address 198.51.100.1/24\n   no shutdown\n!\nip routing vrf BLUE\nip routing vrf RED\n!\nend\n",
+      "name": "sw1-eos",
+      "platform": "ARISTA_EOS"
+    }
+  ],
+  "name": "vlan_lag_vrf_routes_blue",
+  "provenance": {
+    "license": "Apache-2.0",
+    "source": "batfish_ref_converted",
+    "upstream_ref": "testdata/batfish/vlan_lag_vrf/questions/routes_vrf_blue.ref"
+  },
+  "schema_version": 1
+}

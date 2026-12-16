@@ -1,0 +1,587 @@
+{
+  "schema_version": 2,
+  "name": "cloud_hybrid_routing_mcdc",
+  "description": "Hybrid multi-cloud WAN topology linking an on-prem Cisco IOS hub router via eBGP to AWS Direct Connect (10.100.0.0/16), Azure ExpressRoute (10.200.0.0/16), and GCP Cloud Interconnect (10.210.0.0/16), verifying routes, allowed/blocked cloud SG/NSG/firewall reachability, loop-freedom, and single-flip MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "wan-hub",
+      "platform": "CISCO_IOS",
+      "config": "hostname wan-hub\ninterface GigabitEthernet0/0\n  ip address 169.254.100.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 169.254.200.2 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 169.254.210.2 255.255.255.252\ninterface GigabitEthernet0/3\n  ip address 10.10.0.1 255.255.255.0\nrouter bgp 65001\n  bgp router-id 10.10.0.1\n  neighbor 169.254.100.1 remote-as 64512\n  neighbor 169.254.200.1 remote-as 65515\n  neighbor 169.254.210.1 remote-as 64513\n  network 10.10.0.0 mask 255.255.255.0\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "onprem-app",
+      "iface1": "eth0",
+      "node2": "wan-hub",
+      "iface2": "GigabitEthernet0/3"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "onprem-app",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.10.0.10/24"],
+      "gateway_ipv4": "10.10.0.1"
+    }
+  ],
+  "cloud": {
+    "aws_json": {
+      "Vpcs": [
+        {
+          "VpcId": "vpc-aws-prod",
+          "CidrBlock": "10.100.0.0/16"
+        }
+      ],
+      "Subnets": [
+        {
+          "SubnetId": "sub-aws-app",
+          "VpcId": "vpc-aws-prod",
+          "CidrBlock": "10.100.0.0/16"
+        }
+      ],
+      "DirectConnectGateways": [
+        {
+          "DirectConnectGatewayId": "dxgw-prod",
+          "AmazonSideAsn": 64512,
+          "AttachedVpcIds": ["vpc-aws-prod"],
+          "BgpPeers": [
+            {
+              "LocalIp": "169.254.100.1",
+              "PeerIp": "169.254.100.2",
+              "PeerAsn": 65001,
+              "RemoteDevice": "wan-hub",
+              "RemoteInterface": "GigabitEthernet0/0"
+            }
+          ]
+        }
+      ],
+      "NetworkAcls": [
+        {
+          "NetworkAclId": "acl-aws-app",
+          "VpcId": "vpc-aws-prod",
+          "SubnetIds": ["sub-aws-app"],
+          "Entries": [
+            {
+              "RuleNumber": 100,
+              "RuleAction": "allow",
+              "Egress": true,
+              "Protocol": "tcp",
+              "CidrBlock": "10.100.0.0/16",
+              "FromPort": 443,
+              "ToPort": 443
+            },
+            {
+              "RuleNumber": 200,
+              "RuleAction": "deny",
+              "Egress": true,
+              "Protocol": "tcp",
+              "CidrBlock": "10.100.0.0/16",
+              "FromPort": 22,
+              "ToPort": 22
+            }
+          ]
+        }
+      ],
+      "SecurityGroups": [
+        {
+          "GroupId": "sg-aws-app",
+          "VpcId": "vpc-aws-prod",
+          "Ingress": [
+            {
+              "IpProtocol": "tcp",
+              "FromPort": 443,
+              "ToPort": 443,
+              "CidrIp": "10.10.0.0/24"
+            }
+          ],
+          "Egress": [
+            {
+              "IpProtocol": "-1",
+              "CidrIp": "0.0.0.0/0"
+            }
+          ]
+        }
+      ],
+      "Instances": [
+        {
+          "InstanceId": "aws-app-1",
+          "SubnetId": "sub-aws-app",
+          "PrivateIp": "10.100.1.10",
+          "SecurityGroupIds": ["sg-aws-app"]
+        }
+      ]
+    },
+    "azure_json": {
+      "vnets": [
+        {
+          "name": "vnet-az-prod",
+          "addressPrefixes": ["10.200.0.0/16"],
+          "subnets": [
+            {
+              "name": "sub-az-app",
+              "addressPrefix": "10.200.0.0/16",
+              "nsgName": "nsg-az-app"
+            }
+          ]
+        }
+      ],
+      "nsgs": [
+        {
+          "name": "nsg-az-app",
+          "securityRules": [
+            {
+              "name": "allow-onprem-https",
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "10.10.0.0/24",
+              "destinationAddressPrefix": "10.200.0.0/16",
+              "destinationPortRange": "443"
+            },
+            {
+              "name": "allow-to-onprem-in",
+              "priority": 110,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "10.200.0.0/16",
+              "destinationAddressPrefix": "10.10.0.0/24",
+              "destinationPortRange": "*"
+            },
+            {
+              "name": "deny-telnet-in",
+              "priority": 200,
+              "direction": "Inbound",
+              "access": "Deny",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "23"
+            },
+            {
+              "name": "allow-onprem-https-out",
+              "priority": 100,
+              "direction": "Outbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "10.10.0.0/24",
+              "destinationAddressPrefix": "10.200.0.0/16",
+              "destinationPortRange": "443"
+            },
+            {
+              "name": "deny-telnet-out",
+              "priority": 200,
+              "direction": "Outbound",
+              "access": "Deny",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "23"
+            }
+          ]
+        }
+      ],
+      "expressRouteCircuits": [
+        {
+          "name": "er-az-prod",
+          "vnetName": "vnet-az-prod",
+          "localIp": "169.254.200.1",
+          "peerIp": "169.254.200.2",
+          "peerAsn": 65001,
+          "remoteDevice": "wan-hub",
+          "remoteInterface": "GigabitEthernet0/1"
+        }
+      ],
+      "vms": [
+        {
+          "name": "az-app-1",
+          "vnetName": "vnet-az-prod",
+          "subnetName": "sub-az-app",
+          "privateIp": "10.200.1.10"
+        }
+      ]
+    },
+    "gcp_json": {
+      "networks": [
+        {
+          "name": "vpc-gcp-prod",
+          "routingMode": "GLOBAL"
+        }
+      ],
+      "subnetworks": [
+        {
+          "name": "sub-gcp-app",
+          "network": "vpc-gcp-prod",
+          "region": "us-central1",
+          "ipCidrRange": "10.210.0.0/16"
+        }
+      ],
+      "routers": [
+        {
+          "name": "cr-gcp-prod",
+          "network": "vpc-gcp-prod",
+          "region": "us-central1",
+          "asn": 64513,
+          "bgpPeers": [
+            {
+              "name": "interconnect-onprem",
+              "ipAddress": "169.254.210.1",
+              "peerIpAddress": "169.254.210.2",
+              "peerAsn": 65001,
+              "prefixLen": 30,
+              "remoteDevice": "wan-hub",
+              "remoteInterface": "GigabitEthernet0/2"
+            }
+          ]
+        }
+      ],
+      "firewalls": [
+        {
+          "name": "allow-onprem-https",
+          "network": "vpc-gcp-prod",
+          "priority": 1000,
+          "direction": "INGRESS",
+          "sourceRanges": ["10.10.0.0/24"],
+          "targetTags": ["gcp-app"],
+          "allowed": [
+            {
+              "ipProtocol": "tcp",
+              "ports": ["443"]
+            }
+          ]
+        },
+        {
+          "name": "deny-onprem-ssh",
+          "network": "vpc-gcp-prod",
+          "priority": 100,
+          "direction": "INGRESS",
+          "sourceRanges": ["10.10.0.0/24"],
+          "targetTags": ["gcp-app"],
+          "denied": [
+            {
+              "ipProtocol": "tcp",
+              "ports": ["22"]
+            }
+          ]
+        }
+      ],
+      "instances": [
+        {
+          "name": "gcp-app-1",
+          "subnetwork": "sub-gcp-app",
+          "networkIp": "10.210.1.10",
+          "tags": ["gcp-app"]
+        }
+      ]
+    }
+  },
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["wan-hub"],
+        "protocols": ["ebgp"]
+      },
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          {
+            "node": "wan-hub",
+            "network": "10.100.0.0/16",
+            "protocol": "ebgp"
+          },
+          {
+            "node": "wan-hub",
+            "network": "10.200.0.0/16",
+            "protocol": "ebgp"
+          },
+          {
+            "node": "wan-hub",
+            "network": "10.210.0.0/16",
+            "protocol": "ebgp"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "onprem-app",
+        "start_vrf": "default",
+        "src_ip": "10.10.0.10/32",
+        "dst_ip": "10.100.1.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "onprem-app",
+        "start_vrf": "default",
+        "src_ip": "10.10.0.10",
+        "dst_ip": "10.100.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "onprem-app",
+        "start_vrf": "default",
+        "src_ip": "10.10.0.10",
+        "dst_ip": "10.100.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "onprem-app",
+        "start_vrf": "default",
+        "src_ip": "10.10.0.10",
+        "dst_ip": "10.200.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "onprem-app",
+        "start_vrf": "default",
+        "src_ip": "10.10.0.10",
+        "dst_ip": "10.200.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "onprem-app",
+        "start_vrf": "default",
+        "src_ip": "10.10.0.10",
+        "dst_ip": "10.210.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "onprem-app",
+        "start_vrf": "default",
+        "src_ip": "10.10.0.10",
+        "dst_ip": "10.210.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "shutdown_aws_direct_connect",
+      "condition": "aws_dxgw_link_up",
+      "replace_cli": {
+        "device": "wan-hub",
+        "target": "interface GigabitEthernet0/0\n  ip address 169.254.100.2 255.255.255.252",
+        "replacement": "interface GigabitEthernet0/0\n  ip address 169.254.100.2 255.255.255.252\n  shutdown"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "onprem-app",
+            "start_vrf": "default",
+            "src_ip": "10.10.0.10",
+            "dst_ip": "10.100.1.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "no_route"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "onprem-app",
+            "start_vrf": "default",
+            "src_ip": "10.10.0.10",
+            "dst_ip": "10.200.1.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "onprem-app",
+            "start_vrf": "default",
+            "src_ip": "10.10.0.10",
+            "dst_ip": "10.210.1.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "withdraw_onprem_bgp_prefix",
+      "condition": "onprem_prefix_advertised",
+      "replace_cli": {
+        "device": "wan-hub",
+        "target": "  network 10.10.0.0 mask 255.255.255.0\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "aws-app-1",
+            "start_vrf": "default",
+            "src_ip": "10.100.1.10",
+            "dst_ip": "10.10.0.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "no_route"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "az-app-1",
+            "start_vrf": "default",
+            "src_ip": "10.200.1.10",
+            "dst_ip": "10.10.0.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "no_route"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "gcp-app-1",
+            "start_vrf": "default",
+            "src_ip": "10.210.1.10",
+            "dst_ip": "10.10.0.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "no_route"
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "shutdown_gcp_interconnect",
+      "condition": "gcp_interconnect_link_up",
+      "replace_cli": {
+        "device": "wan-hub",
+        "target": "interface GigabitEthernet0/2\n  ip address 169.254.210.2 255.255.255.252",
+        "replacement": "interface GigabitEthernet0/2\n  ip address 169.254.210.2 255.255.255.252\n  shutdown"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "onprem-app",
+            "start_vrf": "default",
+            "src_ip": "10.10.0.10",
+            "dst_ip": "10.210.1.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "no_route"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "onprem-app",
+            "start_vrf": "default",
+            "src_ip": "10.10.0.10",
+            "dst_ip": "10.100.1.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    }
+  ]
+}
