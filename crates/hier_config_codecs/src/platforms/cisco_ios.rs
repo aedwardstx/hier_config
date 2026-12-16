@@ -21,6 +21,7 @@ use crate::stp_codecs::{
 };
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
+use hier_config_ir::eigrp_rip::{EigrpRedistributeEntry, EigrpSeedMetric};
 use hier_config_ir::isis::{
     IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess,
 };
@@ -41,6 +42,7 @@ use hier_config_ir::schema::{
 };
 use hier_config_ir::secret::SecretValue;
 use hier_config_ir::stp::{StpConfig, StpMode};
+use hier_config_ir::vrf_leak::ospf_advanced_key;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -314,6 +316,7 @@ impl PlatformCodec for CiscoIosCodec {
         crate::ipv6_routing_codecs::emit_ios_eos_ospfv3_processes(&mut tree, model, true)?;
         emit_isis_processes(&mut tree, model)?;
         crate::eigrp_rip_codecs::emit_eigrp_and_rip_processes(&mut tree, model, true)?;
+        emit_ios_eigrp_extras(&mut tree, model)?;
         emit_bgp_processes(&mut tree, model)?;
         emit_track_objects(&mut tree, model)?;
         emit_static_routes(&mut tree, model)?;
@@ -2830,6 +2833,7 @@ fn lower_ospf_process(
     for child_id in tree.arena[ospf_id].children.iter() {
         let child = tree.arena[child_id].text.trim();
         if crate::ospf_vrf_codecs::lower_ios_eos_ospf_advanced_child(child, &mut proc, model)
+            || lower_ospf_distance(child, &proc, model)
             || lower_ospf_child(child, &mut proc)
         {
             consumed.mark(child_id);
@@ -2837,6 +2841,49 @@ fn lower_ospf_process(
     }
 
     model.ospf_processes.push(proc);
+}
+
+fn lower_ospf_distance(child: &str, proc: &OspfProcess, model: &mut NeutralConfig) -> bool {
+    let Some(rest) = child.strip_prefix("distance ") else {
+        return false;
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    match tokens.as_slice() {
+        [ad_s] => {
+            if let Ok(ad) = ad_s.parse::<u8>() {
+                let key = ospf_advanced_key(&proc.vrf, &proc.process_id);
+                model.ospf_advanced.entry(key).or_default().admin_distance = Some(ad);
+                return true;
+            }
+            false
+        }
+        ["ospf", clauses @ ..] if !clauses.is_empty() && clauses.len().is_multiple_of(2) => {
+            let mut intra: Option<u8> = None;
+            let mut inter: Option<u8> = None;
+            let mut external: Option<u8> = None;
+            for pair in clauses.as_chunks::<2>().0 {
+                let Ok(ad) = pair[1].parse::<u8>() else {
+                    return false;
+                };
+                match pair[0] {
+                    "intra-area" => intra = Some(ad),
+                    "inter-area" => inter = Some(ad),
+                    "external" => external = Some(ad),
+                    _ => return false,
+                }
+            }
+            let key = ospf_advanced_key(&proc.vrf, &proc.process_id);
+            let adv = model.ospf_advanced.entry(key).or_default();
+            if let Some(int_ad) = intra.or(inter) {
+                adv.admin_distance = Some(int_ad);
+            }
+            if let Some(ext_ad) = external {
+                adv.external_admin_distance = Some(ext_ad);
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 fn lower_ospf_child(child: &str, proc: &mut OspfProcess) -> bool {
@@ -3127,6 +3174,49 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
         proc.multipath_relax = false;
         return true;
     }
+    if child == "bgp bestpath med missing-as-worst" {
+        proc.bestpath_med_missing_as_worst = true;
+        return true;
+    }
+    if child == "no bgp bestpath med missing-as-worst" {
+        proc.bestpath_med_missing_as_worst = false;
+        return true;
+    }
+    if child == "bgp redistribute-internal" {
+        proc.redistribute_internal = true;
+        return true;
+    }
+    if child == "no bgp redistribute-internal" {
+        proc.redistribute_internal = false;
+        return true;
+    }
+    if let Some(limit_s) = child.strip_prefix("bgp maxas-limit ")
+        && let Ok(limit) = limit_s.trim().parse::<u32>()
+    {
+        proc.maxas_limit = Some(limit);
+        return true;
+    }
+    if let Some(lp_s) = child.strip_prefix("bgp default local-preference ")
+        && let Ok(lp) = lp_s.trim().parse::<u32>()
+    {
+        proc.default_local_preference = Some(lp);
+        return true;
+    }
+    if let Some(rest) = child.strip_prefix("distance bgp ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let [ebgp_s, ibgp_s, local_s] = tokens.as_slice()
+            && let (Ok(ebgp), Ok(ibgp), Ok(local)) = (
+                ebgp_s.parse::<u8>(),
+                ibgp_s.parse::<u8>(),
+                local_s.parse::<u8>(),
+            )
+        {
+            proc.distance_ebgp = Some(ebgp);
+            proc.distance_ibgp = Some(ibgp);
+            proc.distance_local = Some(local);
+            return true;
+        }
+    }
     if let Some(rest) = child.strip_prefix("neighbor ") {
         return lower_bgp_neighbor_line(rest, child, proc, refs);
     }
@@ -3207,6 +3297,18 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
             [n_s] => {
                 if let Ok(n) = n_s.parse::<u32>() {
                     proc.maximum_paths = Some(n);
+                    return true;
+                }
+            }
+            ["ebgp", n_s] => {
+                if let Ok(n) = n_s.parse::<u32>() {
+                    proc.maximum_paths_ebgp = Some(n);
+                    return true;
+                }
+            }
+            ["ibgp", n_s] => {
+                if let Ok(n) = n_s.parse::<u32>() {
+                    proc.maximum_paths_ibgp = Some(n);
                     return true;
                 }
             }
@@ -3355,6 +3457,7 @@ fn lower_ios_eigrp_extras(tree: &Tree, model: &mut NeutralConfig, consumed: &mut
                 | ["vrf", vrf] => Some(*vrf),
                 _ => None,
             };
+            let mut refs = Vec::new();
             if let Some(vrf_name) = vrf_override {
                 if let Some(proc) = model
                     .eigrp_processes
@@ -3362,7 +3465,11 @@ fn lower_ios_eigrp_extras(tree: &Tree, model: &mut NeutralConfig, consumed: &mut
                     .find(|p| p.asn == asn && p.vrf == vrf_name)
                 {
                     for gc_id in tree.arena[child_id].children.iter() {
-                        if lower_ios_eigrp_extra_line(tree.arena[gc_id].text.trim(), proc) {
+                        if lower_ios_eigrp_extra_line(
+                            tree.arena[gc_id].text.trim(),
+                            proc,
+                            &mut refs,
+                        ) {
                             consumed.mark(gc_id);
                         }
                     }
@@ -3371,17 +3478,42 @@ fn lower_ios_eigrp_extras(tree: &Tree, model: &mut NeutralConfig, consumed: &mut
                 .eigrp_processes
                 .iter_mut()
                 .find(|p| p.asn == asn && p.vrf == base_vrf)
-                && lower_ios_eigrp_extra_line(child_text, proc)
+                && lower_ios_eigrp_extra_line(child_text, proc, &mut refs)
             {
                 consumed.mark(child_id);
             }
+            model.structure_references.extend(refs);
         }
     }
 }
 
-fn lower_ios_eigrp_extra_line(line: &str, proc: &mut hier_config_ir::EigrpProcess) -> bool {
+fn parse_eigrp_seed_metric(tokens: &[&str]) -> Option<EigrpSeedMetric> {
+    let [bw_s, dly_s, rel_s, ld_s, mtu_s] = tokens else {
+        return None;
+    };
+    Some(EigrpSeedMetric {
+        bandwidth_kbps: bw_s.parse::<u32>().ok()?,
+        delay_tens_usec: dly_s.parse::<u32>().ok()?,
+        reliability: rel_s.parse::<u8>().ok()?,
+        load: ld_s.parse::<u8>().ok()?,
+        mtu: mtu_s.parse::<u16>().ok()?,
+    })
+}
+
+fn lower_ios_eigrp_extra_line(
+    line: &str,
+    proc: &mut hier_config_ir::EigrpProcess,
+    refs: &mut Vec<StructureRef>,
+) -> bool {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     match tokens.as_slice() {
+        ["default-metric", rest @ ..] => {
+            if let Some(metric) = parse_eigrp_seed_metric(rest) {
+                proc.default_metric = Some(metric);
+                return true;
+            }
+            false
+        }
         ["redistribute", "connected", ..] => {
             proc.redistribute_connected = true;
             true
@@ -3390,8 +3522,118 @@ fn lower_ios_eigrp_extra_line(line: &str, proc: &mut hier_config_ir::EigrpProces
             proc.redistribute_static = true;
             true
         }
+        ["redistribute", "bgp", asn_s] => {
+            if asn_s.parse::<u32>().is_ok() {
+                proc.redistribute_bgp = true;
+                return true;
+            }
+            false
+        }
+        ["redistribute", "eigrp", src_asn_s, tail @ ..] => {
+            let Ok(src_asn) = src_asn_s.parse::<u32>() else {
+                return false;
+            };
+            let mut metric = None;
+            let mut route_map = None;
+            let mut idx = 0;
+            while idx < tail.len() {
+                match tail[idx] {
+                    "metric" => {
+                        let Some(slice) = tail.get(idx + 1..idx + 6) else {
+                            return false;
+                        };
+                        let Some(parsed) = parse_eigrp_seed_metric(slice) else {
+                            return false;
+                        };
+                        metric = Some(parsed);
+                        idx += 6;
+                    }
+                    "route-map" => {
+                        let Some(&rm) = tail.get(idx + 1) else {
+                            return false;
+                        };
+                        route_map = Some(rm.to_string());
+                        refs.push(StructureRef {
+                            target: StructureId::new(StructureKind::RoutePolicy, rm),
+                            context: format!(
+                                "router eigrp {} redistribute eigrp {src_asn}",
+                                proc.asn
+                            ),
+                            line_text: Some(line.to_string()),
+                        });
+                        idx += 2;
+                    }
+                    _ => return false,
+                }
+            }
+            proc.add_redistribute_eigrp(src_asn, EigrpRedistributeEntry { metric, route_map });
+            true
+        }
         _ => false,
     }
+}
+
+fn emit_ios_eigrp_extras(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for proc in &model.eigrp_processes {
+        if proc.default_metric.is_none()
+            && !proc.redistribute_bgp
+            && proc.redistribute_eigrp.is_empty()
+        {
+            continue;
+        }
+        let router_id =
+            tree.add_child(tree.root, &format!("router eigrp {}", proc.asn), true, true)?;
+        let parent_id = if proc.vrf == DEFAULT_VRF {
+            router_id
+        } else {
+            tree.add_child(
+                router_id,
+                &format!("address-family ipv4 vrf {}", proc.vrf),
+                true,
+                true,
+            )?
+        };
+        if let Some(m) = proc.default_metric {
+            tree.add_child(
+                parent_id,
+                &format!(
+                    "default-metric {} {} {} {} {}",
+                    m.bandwidth_kbps, m.delay_tens_usec, m.reliability, m.load, m.mtu
+                ),
+                true,
+                true,
+            )?;
+        }
+        if proc.redistribute_bgp {
+            let bgp_asn = model
+                .bgp_processes
+                .iter()
+                .find(|b| b.vrf == proc.vrf)
+                .or_else(|| model.bgp_processes.first())
+                .map_or(proc.asn, |b| b.local_as);
+            tree.add_child(
+                parent_id,
+                &format!("redistribute bgp {bgp_asn}"),
+                true,
+                true,
+            )?;
+        }
+        for (&src_asn, entry) in &proc.redistribute_eigrp {
+            let mut line = format!("redistribute eigrp {src_asn}");
+            if let Some(m) = entry.metric {
+                let _ = write!(
+                    line,
+                    " metric {} {} {} {} {}",
+                    m.bandwidth_kbps, m.delay_tens_usec, m.reliability, m.load, m.mtu
+                );
+            }
+            if let Some(rm) = &entry.route_map {
+                let _ = write!(line, " route-map {rm}");
+            }
+            tree.add_child(parent_id, &line, true, true)?;
+        }
+    }
+    Ok(())
 }
 
 fn lower_bgp_neighbor_line(
@@ -3429,7 +3671,20 @@ fn lower_bgp_neighbor_line(
     apply_bgp_peer_group_tokens(peer_s, &tokens, full_line, proc, refs)
 }
 
-#[allow(clippy::too_many_lines)]
+fn parse_remove_private_as_flags(rest: &[&str]) -> Option<(bool, bool)> {
+    let mut all = false;
+    let mut replace_as = false;
+    for tok in rest {
+        match *tok {
+            "all" => all = true,
+            "replace-as" => replace_as = true,
+            _ => return None,
+        }
+    }
+    Some((all, replace_as))
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn apply_bgp_peer_group_tokens(
     pg_name: &str,
     tokens: &[&str],
@@ -3567,8 +3822,27 @@ fn apply_bgp_peer_group_tokens(
                 false
             }
         }
-        ["remove-private-as" | "remove-private-AS"] => {
-            pg.remove_private_as = true;
+        ["remove-private-as" | "remove-private-AS", rest @ ..] => {
+            if let Some((all, replace_as)) = parse_remove_private_as_flags(rest) {
+                pg.remove_private_as = true;
+                pg.remove_private_as_all |= all;
+                pg.remove_private_as_replace_as |= replace_as;
+                true
+            } else {
+                false
+            }
+        }
+        ["filter-list", list_name, dir @ ("in" | "out")] => {
+            if *dir == "in" {
+                pg.filter_list_in = Some((*list_name).to_string());
+            } else {
+                pg.filter_list_out = Some((*list_name).to_string());
+            }
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::AsPathAccessList, *list_name),
+                context: format!("router bgp {local_as} neighbor {pg_name} filter-list {dir}"),
+                line_text: Some(full_line.to_string()),
+            });
             true
         }
         ["weight", w_s] => {
@@ -3596,7 +3870,7 @@ fn apply_bgp_peer_group_tokens(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn apply_bgp_neighbor_tokens(
     peer_ip: IpAddr,
     tokens: &[&str],
@@ -3731,8 +4005,27 @@ fn apply_bgp_neighbor_tokens(
                 false
             }
         }
-        ["remove-private-as" | "remove-private-AS"] => {
-            nbr.remove_private_as = true;
+        ["remove-private-as" | "remove-private-AS", rest @ ..] => {
+            if let Some((all, replace_as)) = parse_remove_private_as_flags(rest) {
+                nbr.remove_private_as = true;
+                nbr.remove_private_as_all |= all;
+                nbr.remove_private_as_replace_as |= replace_as;
+                true
+            } else {
+                false
+            }
+        }
+        ["filter-list", list_name, dir @ ("in" | "out")] => {
+            if *dir == "in" {
+                nbr.filter_list_in = Some((*list_name).to_string());
+            } else {
+                nbr.filter_list_out = Some((*list_name).to_string());
+            }
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::AsPathAccessList, *list_name),
+                context: format!("router bgp {local_as} neighbor {peer_ip} filter-list {dir}"),
+                line_text: Some(full_line.to_string()),
+            });
             true
         }
         ["weight", w_s] => {
@@ -4186,6 +4479,33 @@ fn emit_ospf_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
         crate::ospf_vrf_codecs::emit_ios_eos_ospf_advanced_children(
             tree, ospf_id, proc, model, true,
         )?;
+        let adv_key = ospf_advanced_key(&proc.vrf, &proc.process_id);
+        if let Some(adv) = model.ospf_advanced.get(&adv_key) {
+            match (adv.admin_distance, adv.external_admin_distance) {
+                (Some(int_ad), Some(ext_ad)) => {
+                    tree.add_child(
+                        ospf_id,
+                        &format!(
+                            "distance ospf intra-area {int_ad} inter-area {int_ad} external {ext_ad}"
+                        ),
+                        true,
+                        true,
+                    )?;
+                }
+                (None, Some(ext_ad)) => {
+                    tree.add_child(
+                        ospf_id,
+                        &format!("distance ospf external {ext_ad}"),
+                        true,
+                        true,
+                    )?;
+                }
+                (Some(int_ad), None) => {
+                    tree.add_child(ospf_id, &format!("distance {int_ad}"), true, true)?;
+                }
+                (None, None) => {}
+            }
+        }
     }
     Ok(())
 }
@@ -4220,11 +4540,10 @@ fn emit_bgp_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
     Ok(())
 }
 
-fn emit_bgp_process_body(
+fn emit_bgp_process_knobs(
     tree: &mut Tree,
     parent_id: NodeId,
     proc: &BgpProcess,
-    default_ospf_id: &str,
 ) -> Result<(), RenderError> {
     if let Some(rid) = proc.router_id {
         tree.add_child(parent_id, &format!("bgp router-id {rid}"), true, true)?;
@@ -4270,6 +4589,45 @@ fn emit_bgp_process_body(
             true,
         )?;
     }
+    if proc.bestpath_med_missing_as_worst {
+        tree.add_child(parent_id, "bgp bestpath med missing-as-worst", true, true)?;
+    }
+    if proc.redistribute_internal {
+        tree.add_child(parent_id, "bgp redistribute-internal", true, true)?;
+    }
+    if let Some(limit) = proc.maxas_limit {
+        tree.add_child(parent_id, &format!("bgp maxas-limit {limit}"), true, true)?;
+    }
+    if let Some(lp) = proc.default_local_preference {
+        tree.add_child(
+            parent_id,
+            &format!("bgp default local-preference {lp}"),
+            true,
+            true,
+        )?;
+    }
+    if proc.distance_ebgp.is_some() || proc.distance_ibgp.is_some() || proc.distance_local.is_some()
+    {
+        let ebgp = proc.distance_ebgp.unwrap_or(20);
+        let ibgp = proc.distance_ibgp.unwrap_or(200);
+        let local = proc.distance_local.unwrap_or(200);
+        tree.add_child(
+            parent_id,
+            &format!("distance bgp {ebgp} {ibgp} {local}"),
+            true,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+fn emit_bgp_process_body(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+    default_ospf_id: &str,
+) -> Result<(), RenderError> {
+    emit_bgp_process_knobs(tree, parent_id, proc)?;
     for pg in proc.peer_groups.values() {
         emit_bgp_peer_group(tree, parent_id, pg)?;
     }
@@ -4307,6 +4665,11 @@ fn emit_bgp_process_body(
     }
     if let Some(mp) = proc.maximum_paths {
         tree.add_child(parent_id, &format!("maximum-paths {mp}"), true, true)?;
+    } else if let Some(mp) = proc.maximum_paths_ebgp {
+        tree.add_child(parent_id, &format!("maximum-paths {mp}"), true, true)?;
+    }
+    if let Some(mp) = proc.maximum_paths_ibgp {
+        tree.add_child(parent_id, &format!("maximum-paths ibgp {mp}"), true, true)?;
     }
     if let Some(mp) = proc.maximum_paths_eibgp {
         tree.add_child(parent_id, &format!("maximum-paths eibgp {mp}"), true, true)?;
@@ -4492,10 +4855,28 @@ fn emit_bgp_peer_group(
             true,
         )?;
     }
-    if pg.remove_private_as {
+    if pg.remove_private_as || pg.remove_private_as_all || pg.remove_private_as_replace_as {
+        let mut line = format!("neighbor {name} remove-private-as");
+        if pg.remove_private_as_all {
+            line.push_str(" all");
+        }
+        if pg.remove_private_as_replace_as {
+            line.push_str(" replace-as");
+        }
+        tree.add_child(parent_id, &line, true, true)?;
+    }
+    if let Some(fl) = &pg.filter_list_in {
         tree.add_child(
             parent_id,
-            &format!("neighbor {name} remove-private-as"),
+            &format!("neighbor {name} filter-list {fl} in"),
+            true,
+            true,
+        )?;
+    }
+    if let Some(fl) = &pg.filter_list_out {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} filter-list {fl} out"),
             true,
             true,
         )?;
@@ -4707,10 +5088,39 @@ fn emit_bgp_neighbor_flags(
             true,
         )?;
     }
-    if nbr.remove_private_as && !pg.is_some_and(|g| g.remove_private_as) {
+    let rpa_any =
+        nbr.remove_private_as || nbr.remove_private_as_all || nbr.remove_private_as_replace_as;
+    let pg_rpa_matches = pg.is_some_and(|g| {
+        g.remove_private_as == nbr.remove_private_as
+            && g.remove_private_as_all == nbr.remove_private_as_all
+            && g.remove_private_as_replace_as == nbr.remove_private_as_replace_as
+    });
+    if rpa_any && !pg_rpa_matches {
+        let mut line = format!("neighbor {ip} remove-private-as");
+        if nbr.remove_private_as_all {
+            line.push_str(" all");
+        }
+        if nbr.remove_private_as_replace_as {
+            line.push_str(" replace-as");
+        }
+        tree.add_child(parent_id, &line, true, true)?;
+    }
+    if let Some(fl) = &nbr.filter_list_in
+        && pg.and_then(|g| g.filter_list_in.as_deref()) != Some(fl.as_str())
+    {
         tree.add_child(
             parent_id,
-            &format!("neighbor {ip} remove-private-as"),
+            &format!("neighbor {ip} filter-list {fl} in"),
+            true,
+            true,
+        )?;
+    }
+    if let Some(fl) = &nbr.filter_list_out
+        && pg.and_then(|g| g.filter_list_out.as_deref()) != Some(fl.as_str())
+    {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} filter-list {fl} out"),
             true,
             true,
         )?;

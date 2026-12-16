@@ -2724,6 +2724,11 @@ fn lower_eos_route_map_child(
     {
         stmt.set_next_hop = Some(nh);
         return true;
+    } else if let Some(rest) = child.strip_prefix("set as-path match all replacement ")
+        && let Ok(asn) = rest.trim().parse::<u32>()
+    {
+        stmt.set_as_path_replace_all = Some(asn);
+        return true;
     } else if let Some(rest) = child.strip_prefix("set as-path prepend ") {
         let asns: Option<Vec<u32>> = rest
             .split_whitespace()
@@ -3197,11 +3202,56 @@ fn lower_eos_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<Struct
         proc.multipath_relax = false;
         return true;
     }
+    if child == "bgp bestpath med missing-as-worst" {
+        proc.bestpath_med_missing_as_worst = true;
+        return true;
+    }
+    if child == "no bgp bestpath med missing-as-worst" {
+        proc.bestpath_med_missing_as_worst = false;
+        return true;
+    }
+    if let Some(lp_s) = child.strip_prefix("bgp default local-preference ")
+        && let Ok(lp) = lp_s.trim().parse::<u32>()
+    {
+        proc.default_local_preference = Some(lp);
+        return true;
+    }
+    if let Some(rest) = child.strip_prefix("distance bgp ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let [ebgp_s, ibgp_s, local_s] = tokens.as_slice()
+            && let (Ok(ebgp), Ok(ibgp), Ok(local)) = (
+                ebgp_s.parse::<u8>(),
+                ibgp_s.parse::<u8>(),
+                local_s.parse::<u8>(),
+            )
+        {
+            proc.distance_ebgp = Some(ebgp);
+            proc.distance_ibgp = Some(ibgp);
+            proc.distance_local = Some(local);
+            return true;
+        }
+    }
     if let Some(rest) = child.strip_prefix("maximum-paths ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
-        if let Some(Ok(n)) = tokens.first().map(|s| s.parse::<u32>()) {
-            proc.maximum_paths = Some(n);
-            return true;
+        match tokens.as_slice() {
+            ["ibgp", n_s, ..] => {
+                if let Ok(n) = n_s.parse::<u32>() {
+                    proc.maximum_paths_ibgp = Some(n);
+                    return true;
+                }
+            }
+            ["eibgp", n_s, ..] => {
+                if let Ok(n) = n_s.parse::<u32>() {
+                    proc.maximum_paths_eibgp = Some(n);
+                    return true;
+                }
+            }
+            _ => {
+                if let Some(Ok(n)) = tokens.first().map(|s| s.parse::<u32>()) {
+                    proc.maximum_paths = Some(n);
+                    return true;
+                }
+            }
         }
     }
     if let Some(rest) = child.strip_prefix("aggregate-address ") {
@@ -3778,6 +3828,7 @@ fn emit_as_path_lists(
 }
 
 #[allow(clippy::cognitive_complexity)]
+#[allow(clippy::too_many_lines)]
 fn emit_route_policies(
     tree: &mut Tree,
     policies: &BTreeMap<String, RoutePolicy>,
@@ -3828,6 +3879,14 @@ fn emit_route_policies(
                     .collect::<Vec<_>>()
                     .join(" ");
                 tree.add_child(rm_id, &format!("set as-path prepend {asns}"), false, false)?;
+            }
+            if let Some(asn) = stmt.set_as_path_replace_all {
+                tree.add_child(
+                    rm_id,
+                    &format!("set as-path match all replacement {asn}"),
+                    false,
+                    false,
+                )?;
             }
             if !stmt.set_communities.is_empty() {
                 tree.add_child(
@@ -4043,8 +4102,44 @@ fn emit_bgp_processes(
                     false,
                 )?;
             }
+            if proc.bestpath_med_missing_as_worst {
+                tree.add_child(parent_id, "bgp bestpath med missing-as-worst", false, false)?;
+            }
+            if let Some(lp) = proc.default_local_preference {
+                tree.add_child(
+                    parent_id,
+                    &format!("bgp default local-preference {lp}"),
+                    false,
+                    false,
+                )?;
+            }
+            if proc.distance_ebgp.is_some()
+                || proc.distance_ibgp.is_some()
+                || proc.distance_local.is_some()
+            {
+                let ebgp = proc.distance_ebgp.unwrap_or(20);
+                let ibgp = proc.distance_ibgp.unwrap_or(200);
+                let local = proc.distance_local.unwrap_or(200);
+                tree.add_child(
+                    parent_id,
+                    &format!("distance bgp {ebgp} {ibgp} {local}"),
+                    false,
+                    false,
+                )?;
+            }
             if let Some(mp) = proc.maximum_paths {
                 tree.add_child(parent_id, &format!("maximum-paths {mp}"), false, false)?;
+            }
+            if let Some(mp) = proc.maximum_paths_ibgp {
+                tree.add_child(parent_id, &format!("maximum-paths ibgp {mp}"), false, false)?;
+            }
+            if let Some(mp) = proc.maximum_paths_eibgp {
+                tree.add_child(
+                    parent_id,
+                    &format!("maximum-paths eibgp {mp}"),
+                    false,
+                    false,
+                )?;
             }
             for agg in &proc.aggregates {
                 let suffix = if agg.summary_only {
