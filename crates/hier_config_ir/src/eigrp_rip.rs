@@ -138,6 +138,7 @@ impl EigrpInterfaceConfig {
 }
 
 /// Vendor-neutral EIGRP routing process configuration (`router eigrp <asn>`).
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EigrpProcess {
     /// VRF owning this EIGRP process (defaults to [`DEFAULT_VRF`]).
@@ -169,6 +170,9 @@ pub struct EigrpProcess {
     /// Whether static routes are redistributed as EIGRP external routes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redistribute_static: bool,
+    /// Whether BGP routes are redistributed as EIGRP external routes (iBGP requires `bgp.redistribute_internal`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_bgp: bool,
     /// Administrative distance for internal EIGRP routes (default `90`).
     #[serde(default = "default_eigrp_internal_ad")]
     pub internal_ad: u8,
@@ -192,6 +196,7 @@ impl EigrpProcess {
             active_interfaces: BTreeSet::new(),
             redistribute_connected: false,
             redistribute_static: false,
+            redistribute_bgp: false,
             internal_ad: DEFAULT_EIGRP_INTERNAL_AD,
             external_ad: DEFAULT_EIGRP_EXTERNAL_AD,
         }

@@ -448,6 +448,12 @@ pub struct RoutePolicyStatement {
     /// Optional negated AS-path regex predicate (`not as-path passes-through ...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_not_as_path_regex: Option<String>,
+    /// Optional AS number replacing every ASN in the route's AS path (`set as-path replace all ...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_as_path_replace_all: Option<u32>,
+    /// Next-hop/egress interface names matched by this statement (`match interface <iface>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_interfaces: Vec<String>,
 }
 
 impl RoutePolicyStatement {
@@ -479,6 +485,8 @@ impl RoutePolicyStatement {
             match_not_prefix_lists: Vec::new(),
             match_not_communities: Vec::new(),
             match_not_as_path_regex: None,
+            set_as_path_replace_all: None,
+            match_interfaces: Vec::new(),
         }
     }
 }
@@ -1394,6 +1402,7 @@ impl NeutralConfig {
                 &proc.redistribute_static_policy,
                 &proc.redistribute_ospf_policy,
                 &proc.redistribute_rip_policy,
+                &proc.redistribute_eigrp_policy,
             ]
             .into_iter()
             .flatten()
@@ -1414,6 +1423,12 @@ impl NeutralConfig {
                     pg.distribute_list_out.as_deref(),
                     &self.ipv6_acls,
                 );
+                for fl in [&pg.filter_list_in, &pg.filter_list_out]
+                    .into_iter()
+                    .flatten()
+                {
+                    enqueue_structure(active, worklist, StructureKind::AsPathAccessList, fl);
+                }
             }
             for nbr in proc.neighbors.values() {
                 seed_bgp_peer_policies(
@@ -1429,6 +1444,12 @@ impl NeutralConfig {
                     nbr.distribute_list_out.as_deref(),
                     &self.ipv6_acls,
                 );
+                for fl in [&nbr.filter_list_in, &nbr.filter_list_out]
+                    .into_iter()
+                    .flatten()
+                {
+                    enqueue_structure(active, worklist, StructureKind::AsPathAccessList, fl);
+                }
             }
             if let Some(v6) = &proc.ipv6_unicast {
                 for nbr in &v6.activated_neighbors {
