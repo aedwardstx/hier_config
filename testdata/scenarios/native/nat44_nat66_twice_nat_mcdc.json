@@ -1,0 +1,258 @@
+{
+  "schema_version": 2,
+  "name": "nat44_nat66_twice_nat_mcdc",
+  "description": "Perimeter Cisco IOS NAT gateway paired with a FortiOS WAN firewall verifying static SNAT, dynamic pool SNAT, twice-NAT (SNAT+DNAT), and ACL/NAT interaction under single-condition MC/DC flips.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "ios-nat-gw",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-nat-gw\nip access-list extended NAT_LAN_ACL\n  10 permit ip 10.10.10.128 0.0.0.127 any\ninterface GigabitEthernet0/0\n  ip address 10.10.10.1 255.255.255.0\ninterface GigabitEthernet0/1\n  ip address 198.51.100.1 255.255.255.0\nip route 203.0.113.0 255.255.255.0 198.51.100.2\nip nat pool WAN_POOL 198.51.100.10 198.51.100.20 netmask 255.255.255.0\nip nat inside source static 10.10.10.50 198.51.100.50\nip nat inside source list NAT_LAN_ACL pool WAN_POOL overload\nip nat outside source static 203.0.113.10 203.0.113.200\n"
+    },
+    {
+      "name": "fgt-wan-fw",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n  set hostname \"fgt-wan-fw\"\nconfig system interface\n  edit \"port1\"\n    set ip 198.51.100.2 255.255.255.0\n  edit \"port2\"\n    set ip 203.0.113.1 255.255.255.0\nconfig firewall address\n  edit \"DMZ-SRV\"\n    set type ipmask\n    set subnet 203.0.113.10 255.255.255.255\n  edit \"LAN-NAT\"\n    set type ipmask\n    set subnet 198.51.100.0 255.255.255.0\nconfig firewall policy\n  edit 1\n    set name \"allow-nat-to-dmz\"\n    set srcintf \"port1\"\n    set dstintf \"port2\"\n    set srcaddr \"LAN-NAT\"\n    set dstaddr \"DMZ-SRV\"\n    set service \"HTTPS\"\n    set action accept\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ios-nat-gw",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "fgt-wan-fw",
+      "iface2": "port1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-nat-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.10.10.50",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-nat-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.10.10.150",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-nat-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.10.10.50",
+        "dst_ip": "203.0.113.200",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-nat-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.10.10.20",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ios-nat-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.10.10.50/32",
+        "dst_ip": "203.0.113.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_remove_static_snat",
+      "condition": "static_snat_present",
+      "replace_cli": {
+        "device": "ios-nat-gw",
+        "target": "ip nat inside source static 10.10.10.50 198.51.100.50\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ios-nat-gw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.10.10.50",
+            "dst_ip": "203.0.113.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ios-nat-gw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.10.10.150",
+            "dst_ip": "203.0.113.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "delivered_to_subnet"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_remove_dynamic_snat",
+      "condition": "dynamic_snat_present",
+      "replace_cli": {
+        "device": "ios-nat-gw",
+        "target": "ip nat inside source list NAT_LAN_ACL pool WAN_POOL overload\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ios-nat-gw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.10.10.150",
+            "dst_ip": "203.0.113.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ios-nat-gw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.10.10.50",
+            "dst_ip": "203.0.113.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "delivered_to_subnet"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_acl_deny_nat_source",
+      "condition": "nat_acl_permits_lan_subnet",
+      "replace_cli": {
+        "device": "ios-nat-gw",
+        "target": "  10 permit ip 10.10.10.128 0.0.0.127 any",
+        "replacement": "  10 deny ip 10.10.10.128 0.0.0.127 any"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ios-nat-gw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.10.10.150",
+            "dst_ip": "203.0.113.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ios-nat-gw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.10.10.150/32",
+            "dst_ip": "203.0.113.10/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "denied_out"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_remove_outside_dnat",
+      "condition": "twice_nat_dnat_present",
+      "replace_cli": {
+        "device": "ios-nat-gw",
+        "target": "ip nat outside source static 203.0.113.10 203.0.113.200\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ios-nat-gw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.10.10.50",
+            "dst_ip": "203.0.113.200",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        }
+      ]
+    }
+  ]
+}
