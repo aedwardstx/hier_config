@@ -1,0 +1,301 @@
+{
+  "schema_version": 2,
+  "name": "eos_junos_forti_deep_features_mcdc",
+  "description": "6-device multi-vendor deep feature-coverage scenario (eos-leaf1, eos-leaf2, junos-hier1 in curly-brace format, junos-set2 in set format, fgt-dc1 multi-VDOM FortiOS, linux-edge1) exercising deep codec paths across arista_eos, juniper_junos, fortinet_fortios, and linux_codecs with MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "eos-leaf1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname eos-leaf1\nvlan 10\n  name TENANT_A_USERS\nvlan 4094\n  name MLAG_PEER\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 4096\nvrf instance TENANT_A\n  rd 10.255.0.1:50001\n  route-target import 65001:50001\n  route-target export 65001:50001\nip routing vrf TENANT_A\nip virtual-router mac-address 00:1c:73:00:00:99\nip prefix-list EOS_PFX_ALL seq 10 permit 10.0.0.0/8 ge 16 le 32\nip prefix-list EOS_PFX_TENANT seq 10 permit 10.10.0.0/16 le 32\nip community-list EOS_GOLD permit 65001:100\nip as-path access-list EOS_AS_PEER permit ^65002$\nroute-map EOS_SUB_RM permit 10\n  set tag 777\nroute-map EOS_DEEP_RM permit 10\n  match ip address prefix-list EOS_PFX_ALL\n  match community EOS_GOLD\n  match as-path EOS_AS_PEER\n  set local-preference 200\n  set metric 40\n  set ip next-hop 10.0.13.1\n  set as-path match all replacement 65001\n  set community 65001:100\n  set origin igp\n  set tag 100\n  sub-route-map EOS_SUB_RM\n  continue 20\nroute-map EOS_DEEP_RM permit 20\n  set as-path prepend 65001\n  set comm-list EOS_GOLD delete\nroute-map EOS_DEEP_RM permit 30\n  set local-preference 150\nip access-list EOS_EDGE_IN\n  10 permit tcp 10.0.0.0/8 any eq 443\n  20 deny tcp any any eq 23\n  30 permit ip any any\nipv6 access-list EOS_EDGE_V6\n  10 permit tcp 2001:db8::/32 any eq 443\n  20 deny tcp any any eq 23\n  30 permit ipv6 any any\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.1/30\n  ipv6 address 2001:db8:0:12::1/64\n  ip ospf area 0\n  ipv6 ospf 1 area 0\n  isis enable CORE\n  isis network point-to-point\ninterface Ethernet2\n  switchport mode trunk\n  switchport trunk allowed vlan 10,4094\ninterface Ethernet3\n  no switchport\n  ip address 10.0.13.1/30\n  ipv6 address 2001:db8:0:13::1/64\n  ip access-group EOS_EDGE_IN in\n  ipv6 access-group EOS_EDGE_V6 in\n  ip ospf area 0\n  isis enable CORE\n  isis network point-to-point\n  ip nat source static 10.10.10.50 198.51.100.50\ninterface Port-Channel10\n  switchport mode access\n  switchport access vlan 10\n  mlag 10\ninterface Vlan10\n  vrf TENANT_A\n  ip address 10.10.10.1/24\n  ip virtual-router address 10.10.10.254\n  vrrp 10 ip 10.10.10.253\n  vrrp 10 priority 120\n  vrrp 10 preempt\ninterface Vlan4094\n  ip address 10.255.255.1/30\ninterface Loopback0\n  ip address 10.255.0.1/32\n  ipv6 address 2001:db8:ff::1/128\n  ip ospf area 0\n  ipv6 ospf 1 area 0\n  isis enable CORE\n  isis passive\ninterface Loopback10\n  vrf TENANT_A\n  ip address 10.10.20.1/32\ninterface Tunnel0\n  ip address 10.200.0.1/30\n  tunnel source 10.255.0.1\n  tunnel destination 10.255.0.2\n  tunnel protection ipsec profile EOS_IPSEC\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT_A vni 50001\nmlag configuration\n  domain-id EOS-MLAG\n  local-interface Vlan4094\n  peer-address 10.255.255.2\n  peer-link Ethernet2\nip route 10.199.0.0/24 Null0\nipv6 route 2001:db8:199::/48 2001:db8:0:13::2\nrouter ospf 1\n  router-id 10.255.0.1\n  redistribute connected\nipv6 router ospf 1\n  router-id 10.255.0.1\nrouter isis CORE\n  net 49.0001.0102.5500.0001.00\n  is-type level-2\nrouter bgp 65001\n  router-id 10.255.0.1\n  maximum-paths 4\n  aggregate-address 10.10.0.0/16 summary-only\n  neighbor EBGP_PG peer group\n  neighbor EBGP_PG send-community\n  neighbor EBGP_PG route-map EOS_DEEP_RM in\n  neighbor 10.255.0.2 remote-as 65001\n  neighbor 10.255.0.2 update-source Loopback0\n  neighbor 10.0.13.2 peer group EBGP_PG\n  neighbor 10.0.13.2 remote-as 65002\n  neighbor 2001:db8:0:13::2 remote-as 65002\n  network 10.255.0.1/32\n  vlan 10\n    rd 10.255.0.1:10010\n    route-target both 65001:10010\n    redistribute learned\n  vrf TENANT_A\n    rd 10.255.0.1:50001\n    route-target export evpn 65001:50001\n    network 10.10.10.0/24\n  address-family ipv6\n    neighbor 2001:db8:0:13::2 activate\n    network 2001:db8:ff::1/128\n"
+    },
+    {
+      "name": "eos-leaf2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname eos-leaf2\nvlan 10\n  name TENANT_A_USERS\nvlan 4094\n  name MLAG_PEER\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 8192\nvrf instance TENANT_A\n  rd 10.255.0.2:50001\n  route-target import 65001:50001\n  route-target export 65001:50001\nip routing vrf TENANT_A\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.2/30\n  ipv6 address 2001:db8:0:12::2/64\n  ip ospf area 0\n  ipv6 ospf 1 area 0\n  isis enable CORE\n  isis network point-to-point\ninterface Ethernet2\n  switchport mode trunk\n  switchport trunk allowed vlan 10,4094\ninterface Port-Channel10\n  switchport mode access\n  switchport access vlan 10\n  mlag 10\ninterface Vlan10\n  vrf TENANT_A\n  ip address 10.10.10.2/24\n  vrrp 10 ip 10.10.10.253\n  vrrp 10 priority 100\n  vrrp 10 preempt\ninterface Vlan4094\n  ip address 10.255.255.2/30\ninterface Loopback0\n  ip address 10.255.0.2/32\n  ipv6 address 2001:db8:ff::2/128\n  ip ospf area 0\n  ipv6 ospf 1 area 0\n  isis enable CORE\n  isis passive\ninterface Loopback10\n  vrf TENANT_A\n  ip address 10.10.20.2/32\ninterface Tunnel0\n  ip address 10.200.0.2/30\n  tunnel source 10.255.0.2\n  tunnel destination 10.255.0.1\n  tunnel protection ipsec profile EOS_IPSEC\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT_A vni 50001\nmlag configuration\n  domain-id EOS-MLAG\n  local-interface Vlan4094\n  peer-address 10.255.255.1\n  peer-link Ethernet2\nrouter ospf 1\n  router-id 10.255.0.2\nipv6 router ospf 1\n  router-id 10.255.0.2\nrouter isis CORE\n  net 49.0001.0102.5500.0002.00\n  is-type level-2\nrouter bgp 65001\n  router-id 10.255.0.2\n  maximum-paths 2\n  neighbor 10.255.0.1 remote-as 65001\n  neighbor 10.255.0.1 update-source Loopback0\n  network 10.255.0.2/32\n  vlan 10\n    rd 10.255.0.2:10010\n    route-target both 65001:10010\n    redistribute learned\n"
+    },
+    {
+      "name": "junos-hier1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "system {\n    host-name junos-hier1;\n}\nvlans {\n    vlan100 {\n        vlan-id 100;\n    }\n}\ninterfaces {\n    ge-0/0/0 {\n        unit 0 {\n            family inet {\n                filter {\n                    input HIER_IN_V4;\n                }\n                address 10.0.13.2/30;\n            }\n            family inet6 {\n                filter {\n                    input HIER_IN_V6;\n                }\n                address 2001:db8:0:13::2/64;\n            }\n            family iso;\n        }\n    }\n    ge-0/0/1 {\n        unit 0 {\n            family inet {\n                address 10.0.34.1/30;\n            }\n            family inet6 {\n                address 2001:db8:0:34::1/64;\n            }\n            family iso;\n        }\n    }\n    ge-0/0/2 {\n        unit 0 {\n            family ethernet-switching {\n                interface-mode access;\n                vlan {\n                    members vlan100;\n                }\n            }\n        }\n    }\n    ae0 {\n        aggregated-ether-options {\n            lacp {\n                active;\n            }\n        }\n        unit 0 {\n            vlan-id 200;\n            family inet {\n                address 10.30.200.1/24;\n            }\n        }\n    }\n    irb {\n        unit 100 {\n            family inet {\n                address 10.30.100.1/24;\n            }\n        }\n    }\n    gr-0/0/0 {\n        unit 0 {\n            tunnel {\n                source 10.255.0.3;\n                destination 10.255.0.4;\n            }\n            family inet {\n                address 10.201.0.1/30;\n            }\n        }\n    }\n    lo0 {\n        unit 0 {\n            family inet {\n                address 10.255.0.3/32;\n            }\n            family inet6 {\n                address 2001:db8:ff::3/128;\n            }\n            family iso {\n                address 49.0001.0102.5500.0003.00;\n            }\n        }\n    }\n}\nrouting-options {\n    router-id 10.255.0.3;\n    autonomous-system 65002;\n    rib-groups {\n        RG_LEAK {\n            import-rib [ inet.0 CORP_VRF.inet.0 ];\n        }\n    }\n    static {\n        route 10.30.99.0/24 discard;\n    }\n    aggregate {\n        route 10.30.0.0/16;\n    }\n    generate {\n        route 0.0.0.0/0;\n    }\n}\nrouting-instances {\n    CORP_VRF {\n        instance-type vrf;\n        interface irb.100;\n        route-distinguisher 65002:100;\n        vrf-target target:65002:100;\n    }\n    SW_INST {\n        instance-type virtual-switch;\n    }\n    VPLS_INST {\n        instance-type vpls;\n    }\n    EVPN_INST {\n        instance-type evpn;\n    }\n}\nprotocols {\n    rstp {\n        bridge-priority 4k;\n    }\n    ospf {\n        area 0.0.0.0 {\n            interface ge-0/0/0.0;\n            interface ge-0/0/1.0;\n            interface lo0.0 {\n                passive;\n            }\n        }\n    }\n    ospf3 {\n        area 0.0.0.0 {\n            interface ge-0/0/0.0;\n            interface ge-0/0/1.0;\n            interface lo0.0 {\n                passive;\n            }\n        }\n    }\n    isis {\n        level 1 disable;\n        interface ge-0/0/0.0 {\n            point-to-point;\n        }\n        interface ge-0/0/1.0 {\n            point-to-point;\n        }\n        interface lo0.0 {\n            passive;\n        }\n    }\n    bgp {\n        group EBGP_PEERS {\n            type external;\n            import HIER_IMP;\n            export HIER_EXP;\n            neighbor 10.0.13.1 {\n                peer-as 65001;\n            }\n            neighbor 10.0.34.2 {\n                peer-as 65003;\n            }\n        }\n    }\n    evpn {\n        encapsulation vxlan;\n    }\n}\npolicy-options {\n    prefix-list HIER_PFX {\n        10.0.0.0/8;\n    }\n    community HIER_COMM members 65002:100;\n    policy-statement HIER_IMP {\n        term allow-all {\n            from {\n                prefix-list HIER_PFX;\n            }\n            then {\n                local-preference 200;\n                community add HIER_COMM;\n                accept;\n            }\n        }\n    }\n    policy-statement HIER_EXP {\n        term exp-all {\n            then accept;\n        }\n    }\n}\nfirewall {\n    family inet {\n        filter HIER_IN_V4 {\n            term allow-https {\n                from {\n                    protocol tcp;\n                    destination-port 443;\n                }\n                then accept;\n            }\n            term deny-telnet {\n                from {\n                    protocol tcp;\n                    destination-port 23;\n                }\n                then discard;\n            }\n            term allow-rest {\n                then accept;\n            }\n        }\n    }\n    family inet6 {\n        filter HIER_IN_V6 {\n            term allow-v6-https {\n                from {\n                    next-header tcp;\n                    destination-port 443;\n                }\n                then accept;\n            }\n            term allow-v6-rest {\n                then accept;\n            }\n        }\n    }\n}\nsecurity {\n    ike {\n        policy ike-hier-pol {\n            mode main;\n        }\n        gateway gw-set2 {\n            ike-policy ike-hier-pol;\n            address 10.255.0.4;\n        }\n    }\n    ipsec {\n        policy ipsec-hier-pol {\n            proposals esp-aes256;\n        }\n        vpn vpn-set2 {\n            ike {\n                gateway gw-set2;\n                ipsec-policy ipsec-hier-pol;\n            }\n        }\n    }\n    zones {\n        security-zone trust {\n            interfaces {\n                ge-0/0/0.0;\n            }\n            address-book {\n                address eos-net 10.10.0.0/16;\n            }\n        }\n        security-zone untrust {\n            interfaces {\n                ge-0/0/1.0;\n            }\n            address-book {\n                address remote-net 10.40.0.0/16;\n            }\n        }\n    }\n    policies {\n        from-zone trust to-zone untrust {\n            policy allow-transit {\n                match {\n                    source-address any;\n                    destination-address any;\n                    application any;\n                }\n                then {\n                    permit;\n                }\n            }\n        }\n    }\n    nat {\n        source {\n            pool hier-snat {\n                address {\n                    198.51.100.30/32;\n                }\n            }\n            rule-set rs-hier-snat {\n                from zone trust;\n                to zone untrust;\n                rule r1 {\n                    match {\n                        source-address 10.30.100.0/24;\n                    }\n                    then {\n                        source-nat {\n                            pool {\n                                hier-snat;\n                            }\n                        }\n                    }\n                }\n            }\n        }\n    }\n}\n"
+    },
+    {
+      "name": "junos-set2",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-set2\nset vlans vlan200 vlan-id 200\nset routing-options router-id 10.255.0.4\nset routing-options autonomous-system 65003\nset routing-options static route 10.40.99.0/24 discard\nset routing-options aggregate route 10.40.0.0/16\nset routing-options generate route 10.41.0.0/16\nset routing-options rib-groups RG_SET import-rib inet.0\nset interfaces ge-0/0/0 unit 0 family inet filter input SET_IN_V4\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.34.2/30\nset interfaces ge-0/0/0 unit 0 family inet6 filter input SET_IN_V6\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:0:34::2/64\nset interfaces ge-0/0/0 unit 0 family iso\nset interfaces ge-0/0/1 unit 0 family inet address 10.0.45.1/30\nset interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:0:45::1/64\nset interfaces ge-0/0/2 unit 0 family ethernet-switching interface-mode access\nset interfaces ge-0/0/2 unit 0 family ethernet-switching vlan members vlan200\nset interfaces ae0 aggregated-ether-options lacp active\nset interfaces ae0 unit 0 vlan-id 200\nset interfaces ae0 unit 0 family inet address 10.40.200.1/24\nset interfaces irb unit 200 family inet address 10.40.200.254/24\nset interfaces gr-0/0/0 unit 0 tunnel source 10.255.0.4\nset interfaces gr-0/0/0 unit 0 tunnel destination 10.255.0.3\nset interfaces gr-0/0/0 unit 0 family inet address 10.201.0.2/30\nset interfaces lo0 unit 0 family inet address 10.255.0.4/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:ff::4/128\nset interfaces lo0 unit 0 family iso address 49.0001.0102.5500.0004.00\nset routing-instances SET_VRF instance-type vrf\nset routing-instances SET_VRF route-distinguisher 65003:200\nset routing-instances SET_VRF vrf-target target:65003:200\nset routing-instances SET_VRF interface irb.200\nset routing-instances SET_VS instance-type virtual-switch\nset routing-instances SET_VPLS instance-type vpls\nset routing-instances SET_EVPN instance-type evpn\nset protocols rstp bridge-priority 8k\nset protocols ospf area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf area 0.0.0.0 interface ge-0/0/1.0\nset protocols ospf area 0.0.0.0 interface lo0.0 passive\nset protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf3 area 0.0.0.0 interface lo0.0 passive\nset protocols isis level 1 disable\nset protocols isis interface ge-0/0/0.0 point-to-point\nset protocols isis interface lo0.0 passive\nset protocols evpn encapsulation vxlan\nset policy-options prefix-list SET_PFX 10.0.0.0/8\nset policy-options community SET_COMM members 65003:100\nset policy-options policy-statement SET_POL term allow from prefix-list SET_PFX\nset policy-options policy-statement SET_POL term allow then accept\nset protocols bgp group EBGP_SET type external\nset protocols bgp group EBGP_SET import SET_POL\nset protocols bgp group EBGP_SET export SET_POL\nset protocols bgp group EBGP_SET neighbor 10.0.34.1 peer-as 65002\nset protocols bgp group EBGP_SET neighbor 10.0.45.2 peer-as 65004\nset firewall family inet filter SET_IN_V4 term allow-https from protocol tcp\nset firewall family inet filter SET_IN_V4 term allow-https from destination-port 443\nset firewall family inet filter SET_IN_V4 term allow-https then accept\nset firewall family inet filter SET_IN_V4 term allow-all then accept\nset firewall family inet6 filter SET_IN_V6 term allow-v6 then accept\nset security zones security-zone core interfaces ge-0/0/0.0\nset security zones security-zone dmz interfaces ge-0/0/1.0\nset security zones security-zone core address-book address core-any 10.0.0.0/8\nset security zones security-zone dmz address-book address dmz-any 10.0.0.0/8\nset security policies from-zone core to-zone dmz policy allow-dmz match source-address core-any\nset security policies from-zone core to-zone dmz policy allow-dmz match destination-address dmz-any\nset security policies from-zone core to-zone dmz policy allow-dmz match application any\nset security policies from-zone core to-zone dmz policy allow-dmz then permit\nset security nat source pool set-snat address 198.51.100.40/32\nset security nat source rule-set rs-set from zone core\nset security nat source rule-set rs-set to zone dmz\nset security nat source rule-set rs-set rule r1 match source-address 10.40.200.0/24\nset security nat source rule-set rs-set rule r1 then source-nat pool set-snat\nset security ike policy ike-set-pol mode main\nset security ike gateway gw-hier1 ike-policy ike-set-pol\nset security ike gateway gw-hier1 address 10.255.0.3\nset security ipsec policy ipsec-set-pol proposals esp-aes256\nset security ipsec vpn vpn-hier1 ike gateway gw-hier1\nset security ipsec vpn vpn-hier1 ike ipsec-policy ipsec-set-pol\n"
+    },
+    {
+      "name": "fgt-dc1",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname \"fgt-dc1\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.0.45.2 255.255.255.252\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:0:45::2/64\n        end\n    next\n    edit \"port2\"\n        set ip 10.0.56.1 255.255.255.252\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:0:56::1/64\n        end\n    next\n    edit \"port3\"\n        set ip 198.51.100.1 255.255.255.0\n        set status up\n    next\n    edit \"vlan300\"\n        set vdom \"tenant1\"\n        set interface \"port2\"\n        set vlanid 300\n        set ip 10.60.1.1 255.255.255.0\n    next\n    edit \"tun-core\"\n        set type tunnel\n        set ip 10.202.0.1 255.255.255.252\n    next\nend\nconfig system zone\n    edit \"CORE_Z\"\n        set interface \"port1\"\n    next\n    edit \"EDGE_Z\"\n        set interface \"port2\"\n    next\n    edit \"WAN_Z\"\n        set interface \"port3\"\n    next\nend\nconfig system sdwan\n    set status enable\n    config zone\n        edit \"virtual-wan-link\"\n        next\n    end\n    config members\n        edit 1\n            set interface \"port1\"\n            set zone \"virtual-wan-link\"\n            set gateway 10.0.45.1\n        next\n        edit 2\n            set interface \"port3\"\n            set zone \"virtual-wan-link\"\n            set gateway 198.51.100.254\n        next\n    end\n    config service\n        edit 1\n            set name \"sdwan-https\"\n            set mode priority\n            set priority-members 1 2\n        next\n    end\nend\nconfig firewall address\n    edit \"all-corp\"\n        set subnet 10.0.0.0 255.0.0.0\n    next\n    edit \"blocked-src\"\n        set subnet 10.10.10.99 255.255.255.255\n    next\n    edit \"linux-srv\"\n        set subnet 10.50.1.0 255.255.255.0\n    next\n    edit \"fqdn-api\"\n        set type fqdn\n        set fqdn \"api.corp.example.com\"\n    next\nend\nconfig firewall address6\n    edit \"corp-v6\"\n        set ip6 2001:db8::/32\n    next\nend\nconfig firewall addrgrp\n    edit \"grp-corp\"\n        set member \"all-corp\"\n    next\nend\nconfig firewall service custom\n    edit \"CUSTOM-HTTPS\"\n        set protocol TCP/UDP/SCTP\n        set tcp-portrange 443\n    next\nend\nconfig firewall vip\n    edit \"vip-edge\"\n        set extip 198.51.100.20\n        set mappedip \"10.50.1.10\"\n        set extintf \"port3\"\n        set portforward enable\n        set protocol tcp\n        set extport 443\n        set mappedport 8443\n    next\nend\nconfig firewall ippool\n    edit \"fgt-snat-pool\"\n        set startip 198.51.100.10\n        set endip 198.51.100.10\n    next\nend\nconfig webfilter urlfilter\n    edit 1\n        config entries\n            edit 1\n                set url \"*.malware.example.com\"\n                set type wildcard\n                set action block\n            next\n            edit 2\n                set url \"api.corp.example.com/v1\"\n                set type simple\n                set action allow\n            next\n        end\n    next\nend\nconfig webfilter profile\n    edit \"wf-corp\"\n        config web\n            set urlfilter-table 1\n        end\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-core-to-edge\"\n        set comments \"Permit corporate traffic to Linux edge except blocked-src\"\n        set srcintf \"CORE_Z\"\n        set dstintf \"EDGE_Z\"\n        set srcaddr \"blocked-src\"\n        set srcaddr-negate enable\n        set dstaddr \"linux-srv\"\n        set service \"HTTPS\"\n        set action accept\n    next\n    edit 2\n        set name \"allow-fqdn-web\"\n        set srcintf \"EDGE_Z\"\n        set dstintf \"WAN_Z\"\n        set srcaddr \"linux-srv\"\n        set dstaddr \"fqdn-api\"\n        set service \"HTTPS\"\n        set webfilter-profile \"wf-corp\"\n        set nat enable\n        set ippool enable\n        set poolname \"fgt-snat-pool\"\n        set action accept\n    next\n    edit 3\n        set name \"allow-isdb-m365\"\n        set srcintf \"EDGE_Z\"\n        set dstintf \"WAN_Z\"\n        set srcaddr \"grp-corp\"\n        set dstaddr \"all\"\n        set internet-service enable\n        set internet-service-name \"Microsoft-Office365\"\n        set action accept\n    next\n    edit 4\n        set name \"disabled-legacy-rule\"\n        set status disable\n        set comments \"Disabled legacy policy\"\n        set srcintf \"CORE_Z\"\n        set dstintf \"EDGE_Z\"\n        set srcaddr \"all-corp\"\n        set dstaddr \"all-corp\"\n        set service \"ALL\"\n        set action deny\n    next\nend\nconfig router prefix-list\n    edit \"FGT_PFX\"\n        config rule\n            edit 1\n                set prefix 10.0.0.0 255.0.0.0\n                set le 32\n            next\n        end\n    next\nend\nconfig router route-map\n    edit \"FGT_RM_IN\"\n        config rule\n            edit 1\n                set match-ip-address \"FGT_PFX\"\n                set set-local-preference 200\n            next\n        end\n    next\nend\nconfig router static\n    edit 1\n        set dst 10.50.1.0 255.255.255.0\n        set gateway 10.0.56.2\n        set device \"port2\"\n    next\n    edit 2\n        set dst 0.0.0.0 0.0.0.0\n        set gateway 198.51.100.254\n        set device \"port3\"\n    next\nend\nconfig router static6\n    edit 1\n        set dst 2001:db8:50::/48\n        set gateway 2001:db8:0:56::2\n        set device \"port2\"\n    next\nend\nconfig router ospf\n    set router-id 10.255.0.5\n    config area\n        edit 0.0.0.0\n        next\n    end\n    config network\n        edit 1\n            set prefix 10.0.45.0 255.255.255.252\n            set area 0.0.0.0\n        next\n    end\n    config redistribute \"connected\"\n        set status enable\n    end\n    config redistribute \"static\"\n        set status enable\n    end\nend\nconfig router bgp\n    set as 65004\n    set router-id 10.255.0.5\n    config neighbor\n        edit \"10.0.45.1\"\n            set remote-as 65003\n            set route-map-in \"FGT_RM_IN\"\n        next\n    end\n    config network\n        edit 1\n            set prefix 10.50.1.0 255.255.255.0\n        next\n    end\nend\nconfig vpn ipsec phase1-interface\n    edit \"tun-core\"\n        set interface \"port1\"\n        set remote-gw 10.255.0.4\n        set psksecret \"fgt-shared-secret\"\n    next\nend\nconfig vpn ipsec phase2-interface\n    edit \"tun-core-p2\"\n        set phase1name \"tun-core\"\n        set src-subnet 10.50.1.0 255.255.255.0\n        set dst-subnet 10.40.0.0 255.255.0.0\n    next\nend\nconfig vdom\n    edit \"tenant1\"\n        config firewall address\n            edit \"tenant1-net\"\n                set subnet 10.60.1.0 255.255.255.0\n            next\n        end\n        config router static\n            edit 1\n                set dst 10.60.2.0 255.255.255.0\n                set gateway 10.60.1.254\n                set device \"vlan300\"\n            next\n        end\n    next\nend\n"
+    },
+    {
+      "name": "linux-edge1",
+      "platform": "LINUX",
+      "config": "ip link add dev vrf-app type vrf table 100\nip link set dev eth2 master vrf-app\nip link set dev eth0 mtu 9000 up\nip link set dev eth1 up\nip addr add 10.0.56.2/30 dev eth0\nip addr add 2001:db8:0:56::2/64 dev eth0\nip addr add 10.50.1.1/24 dev eth1\nip addr add 2001:db8:50:1::1/64 dev eth1\nip addr add 10.250.0.1/24 dev eth2\nip route add default via 10.0.56.1 dev eth0\nip route add blackhole 198.18.0.0/15\nip -6 route add default via 2001:db8:0:56::1 dev eth0\nip rule add pref 100 from 10.50.1.0/24 lookup 100\n# Generated by iptables-save\n*mangle\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -i eth0 -p tcp --dport 443 -j MARK --set-mark 0x10\nCOMMIT\n*nat\n:PREROUTING ACCEPT [0:0]\n:POSTROUTING ACCEPT [0:0]\n-A POSTROUTING -s 10.50.1.0/24 -o eth0 -j SNAT --to-source 10.0.56.2\n-A PREROUTING -i eth0 -p tcp --dport 8443 -j DNAT --to-destination 10.50.1.10:443\nCOMMIT\n*filter\n:FORWARD DROP [0:0]\n-A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n-A FORWARD -i eth0 -p tcp --dport 443 -j ACCEPT\n-A FORWARD -i eth0 -p tcp --dport 23 -j DROP\nCOMMIT\n# Generated by ip6tables-save\n*filter\n:FORWARD DROP [0:0]\n-A FORWARD -p tcp --dport 443 -j ACCEPT\n-A FORWARD -p tcp --dport 23 -j DROP\nCOMMIT\ntable inet filter {\n  chain forward {\n    type filter hook forward priority 0;\n    tcp dport 443 accept\n    tcp dport 23 drop\n  }\n}\ntc qdisc add dev eth0 root handle 1: htb default 20\ntc class add dev eth0 parent 1: classid 1:1 htb rate 1gbit ceil 1gbit\ntc class add dev eth0 parent 1:1 classid 1:10 htb rate 200mbit ceil 500mbit prio 1\ntc class add dev eth0 parent 1:1 classid 1:20 htb rate 100mbit ceil 1gbit prio 2\ntc qdisc add dev eth0 parent 1:10 handle 10: fq_codel\ntc filter add dev eth0 parent 1: protocol ip pref 10 flower ip_proto tcp dst_port 443 flowid 1:10\ntc filter add dev eth0 parent 1: protocol ip pref 20 u32 match ip dst 10.50.1.0/24 flowid 1:20\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "eos-leaf1",
+      "iface1": "Ethernet1",
+      "node2": "eos-leaf2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "eos-leaf1",
+      "iface1": "Ethernet2",
+      "node2": "eos-leaf2",
+      "iface2": "Ethernet2"
+    },
+    {
+      "node1": "eos-leaf1",
+      "iface1": "Ethernet3",
+      "node2": "junos-hier1",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "junos-hier1",
+      "iface1": "ge-0/0/1.0",
+      "node2": "junos-set2",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "junos-set2",
+      "iface1": "ge-0/0/1.0",
+      "node2": "fgt-dc1",
+      "iface2": "port1"
+    },
+    {
+      "node1": "fgt-dc1",
+      "iface1": "port2",
+      "node2": "linux-edge1",
+      "iface2": "eth0"
+    }
+  ],
+  "fqdn_resolutions": {
+    "api.corp.example.com": [
+      "203.0.113.50/32"
+    ]
+  },
+  "isdb_resolutions": {
+    "Microsoft-Office365": [
+      {
+        "prefix": "192.0.2.0/24",
+        "protocol": "tcp",
+        "dst_port": [443, 443]
+      }
+    ]
+  },
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["eos-leaf1"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 5,
+        "rows": [
+          {
+            "node": "eos-leaf1",
+            "network": "10.255.0.2/32"
+          },
+          {
+            "node": "eos-leaf1",
+            "network": "10.255.0.3/32"
+          },
+          {
+            "node": "eos-leaf1",
+            "network": "10.50.1.0/24"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": ["eos-leaf1", "junos-hier1", "junos-set2"]
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "evpn_rib",
+      "params": {
+        "nodes": ["eos-leaf1"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "vxlan_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "ipsec_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "node": "fgt-dc1"
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": {},
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "stp_topology",
+      "params": {
+        "vlans": [10]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "mlag_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "vrrp_hsrp_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": ["eos-leaf1", "junos-hier1", "fgt-dc1"]
+      },
+      "expect": {
+        "max_rows": 20
+      }
+    },
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 20
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "eos-leaf1",
+        "start_vrf": "default",
+        "src_ip": "10.255.0.1/32",
+        "dst_ip": "10.50.1.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "eos-leaf1",
+        "start_vrf": "default",
+        "src_ip": "10.255.0.1",
+        "dst_ip": "10.50.1.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_fgt_core_to_edge_deny",
+      "condition": "fortios_core_to_edge_policy_permits_https",
+      "replace_cli": {
+        "device": "fgt-dc1",
+        "target": "        set name \"allow-core-to-edge\"\n        set comments \"Permit corporate traffic to Linux edge except blocked-src\"\n        set srcintf \"CORE_Z\"\n        set dstintf \"EDGE_Z\"\n        set srcaddr \"blocked-src\"\n        set srcaddr-negate enable\n        set dstaddr \"linux-srv\"\n        set service \"HTTPS\"\n        set action accept",
+        "replacement": "        set name \"allow-core-to-edge\"\n        set comments \"Permit corporate traffic to Linux edge except blocked-src\"\n        set srcintf \"CORE_Z\"\n        set dstintf \"EDGE_Z\"\n        set srcaddr \"blocked-src\"\n        set srcaddr-negate enable\n        set dstaddr \"linux-srv\"\n        set service \"HTTPS\"\n        set action deny"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "eos-leaf1",
+            "start_vrf": "default",
+            "src_ip": "10.255.0.1",
+            "dst_ip": "10.50.1.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_eos_vrf_rt_mismatch",
+      "condition": "eos_evpn_vrf_route_target_matches",
+      "replace_cli": {
+        "device": "eos-leaf1",
+        "target": "  route-target import 65001:50001",
+        "replacement": "  route-target import 65001:59999"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "eos-leaf1",
+            "start_vrf": "TENANT_A",
+            "dst_ip": "10.10.20.2/32"
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "no_route"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
