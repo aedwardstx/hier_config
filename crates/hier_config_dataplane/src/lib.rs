@@ -47,6 +47,7 @@ pub mod rib;
 pub mod route_arena;
 pub mod symbolic;
 pub mod traceroute;
+pub mod vpn_route;
 pub mod vrf_leak;
 
 pub use acl::{
@@ -146,6 +147,7 @@ pub use traceroute::{
     BidirectionalTraceResult, FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation, Trace, TraceHop,
     TraceHopStep, TracerouteEngine,
 };
+pub use vpn_route::{PackedVpnBgpEntry, PackedVpnTable, RouteDistinguisher, RouteTarget};
 pub use vrf_leak::has_vrf_leaking;
 
 pub(crate) fn parallel_worker_count(item_count: usize) -> usize {

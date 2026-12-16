@@ -5243,6 +5243,7 @@ impl CompactBucket {
 struct DirectVrfRib {
     vrf: String,
     routes: FxHashMap<IpPrefix, CompactBucket>,
+    sorted_routes: Vec<(IpPrefix, CompactBucket)>,
     v4_len_mask: u64,
     v6_len_mask: [u64; 3],
     ifaces: Vec<String>,
@@ -5259,6 +5260,7 @@ impl DirectVrfRib {
         Self {
             vrf,
             routes: FxHashMap::default(),
+            sorted_routes: Vec::new(),
             v4_len_mask: 0,
             v6_len_mask: [0; 3],
             ifaces: Vec::new(),
@@ -6262,8 +6264,53 @@ fn build_initial_device_direct_ribs(config: &NeutralConfig) -> BTreeMap<String, 
     populate_direct_static(config, &mut vrfs);
     for rib in vrfs.values_mut() {
         rib.finalize_and_resolve();
+        rib.pre_sort_for_packing();
     }
     vrfs
+}
+
+impl DirectVrfRib {
+    fn pre_sort_for_packing(&mut self) {
+        let raw: Vec<(IpPrefix, CompactBucket)> =
+            std::mem::take(&mut self.routes).into_iter().collect();
+        if raw.len() >= 256 {
+            let mut v4_keyed: Vec<(u64, u32)> = Vec::with_capacity(raw.len());
+            let mut v6_indices: Vec<usize> = Vec::new();
+            for (idx, (p, _)) in raw.iter().enumerate() {
+                match *p {
+                    IpPrefix::V4(v4) => {
+                        let key =
+                            (u64::from(v4.addr().to_bits()) << 8) | u64::from(v4.prefix_len());
+                        #[allow(clippy::cast_possible_truncation)]
+                        v4_keyed.push((key, idx as u32));
+                    }
+                    IpPrefix::V6(_) => v6_indices.push(idx),
+                }
+            }
+            hier_config_simd::radix_sort_u64_with_u32_simd(&mut v4_keyed);
+            if v6_indices.len() > 1 {
+                v6_indices.sort_unstable_by_key(|&idx| raw[idx].0);
+            }
+            let mut slots: Vec<Option<(IpPrefix, CompactBucket)>> =
+                raw.into_iter().map(Some).collect();
+            let mut ordered = Vec::with_capacity(slots.len());
+            for (_, idx) in v4_keyed {
+                if let Some(entry) = slots[idx as usize].take() {
+                    ordered.push(entry);
+                }
+            }
+            for idx in v6_indices {
+                if let Some(entry) = slots[idx].take() {
+                    ordered.push(entry);
+                }
+            }
+            self.sorted_routes = ordered;
+        } else {
+            let mut ordered = raw;
+            ordered.sort_unstable_by_key(|(p, _)| *p);
+            self.sorted_routes = ordered;
+        }
+    }
 }
 
 fn build_device_direct_ribs(
@@ -6311,6 +6358,7 @@ fn build_device_direct_ribs(
 
     for rib in vrfs.values_mut() {
         rib.finalize_and_resolve();
+        rib.pre_sort_for_packing();
     }
     vrfs
 }
@@ -6495,35 +6543,14 @@ impl<'a> DirectPackState<'a> {
 }
 
 fn pack_direct_vrf_rib(
-    direct: DirectVrfRib,
+    mut direct: DirectVrfRib,
     route_arena: &mut RouteArena,
     rib_cache: &mut SharedRibCache,
 ) -> PackedVrfRib {
-    let mut sorted_entries: Vec<(IpPrefix, &CompactBucket)> =
-        direct.routes.iter().map(|(&p, b)| (p, b)).collect();
-    if sorted_entries.len() >= 256 && direct.v6_len_mask == [0; 3] {
-        let mut keyed: Vec<(u64, u32)> = sorted_entries
-            .iter()
-            .enumerate()
-            .map(|(idx, &(p, _))| {
-                let key = match p {
-                    IpPrefix::V4(v4) => {
-                        (u64::from(v4.addr().to_bits()) << 8) | u64::from(v4.prefix_len())
-                    }
-                    IpPrefix::V6(_) => u64::MAX,
-                };
-                #[allow(clippy::cast_possible_truncation)]
-                (key, idx as u32)
-            })
-            .collect();
-        hier_config_simd::radix_sort_u64_with_u32_simd(&mut keyed);
-        sorted_entries = keyed
-            .into_iter()
-            .map(|(_, idx)| sorted_entries[idx as usize])
-            .collect();
-    } else {
-        sorted_entries.sort_unstable_by_key(|(p, _)| *p);
+    if direct.sorted_routes.is_empty() && !direct.routes.is_empty() {
+        direct.pre_sort_for_packing();
     }
+    let sorted_entries = &direct.sorted_routes;
 
     let mut state = DirectPackState::new(&direct);
     let mut remote_entries = Vec::with_capacity(sorted_entries.len());
@@ -6531,7 +6558,7 @@ fn pack_direct_vrf_rib(
 
     let static_prefix_count = sorted_entries
         .iter()
-        .filter(|&&(_, b)| !b.is_connected() && b.is_static())
+        .filter(|(_, b)| !b.is_connected() && b.is_static())
         .count();
     let statics_are_local = static_prefix_count <= crate::route_arena::MAX_LOCAL_STATIC_ENTRIES;
     let is_local =
@@ -6539,19 +6566,19 @@ fn pack_direct_vrf_rib(
 
     // Pass 1: remote prefixes in sorted IpPrefix order, preserving
     // identical ordinal assignment for SharedRibCache structural sharing.
-    for &(prefix, bucket) in &sorted_entries {
+    for (prefix, bucket) in sorted_entries {
         if is_local(bucket) {
             continue;
         }
-        state.pack_bucket(prefix, bucket, route_arena, &mut remote_entries);
+        state.pack_bucket(*prefix, bucket, route_arena, &mut remote_entries);
     }
 
     // Pass 2: local (Connected and device-local Static) prefixes in sorted IpPrefix order.
-    for &(prefix, bucket) in &sorted_entries {
+    for (prefix, bucket) in sorted_entries {
         if !is_local(bucket) {
             continue;
         }
-        state.pack_bucket(prefix, bucket, route_arena, &mut local_entries);
+        state.pack_bucket(*prefix, bucket, route_arena, &mut local_entries);
     }
 
     let DirectPackState {

@@ -1564,7 +1564,37 @@ impl PackedVrfRib {
             );
         }
 
-        remote_entries.sort_unstable();
+        if remote_entries.len() >= 256 {
+            let mut keyed: Vec<(u64, u32)> = remote_entries
+                .iter()
+                .enumerate()
+                .map(|(idx, e)| {
+                    let key = (u64::from(e.prefix.0) << 32) | u64::from(e.nh_group.0);
+                    #[allow(clippy::cast_possible_truncation)]
+                    (key, idx as u32)
+                })
+                .collect();
+            hier_config_simd::radix_sort_u64_with_u32_simd(&mut keyed);
+            let mut ordered: Vec<PackedRibEntry> = keyed
+                .into_iter()
+                .map(|(_, idx)| remote_entries[idx as usize])
+                .collect();
+            // Fix up any rare ties sharing the same (prefix, nh_group) to preserve exact Ord.
+            let mut i = 1usize;
+            while i < ordered.len() {
+                if ordered[i] < ordered[i - 1] {
+                    let mut j = i;
+                    while j > 0 && ordered[j] < ordered[j - 1] {
+                        ordered.swap(j - 1, j);
+                        j -= 1;
+                    }
+                }
+                i += 1;
+            }
+            remote_entries = ordered;
+        } else {
+            remote_entries.sort_unstable();
+        }
         local_entries.sort_unstable();
         Self {
             vrf: rib.vrf().to_string(),
@@ -1591,7 +1621,37 @@ impl PackedVrfRib {
         next_vrfs: Vec<String>,
         metric_tag_overflow: Vec<(u32, Option<u32>)>,
     ) -> Self {
-        remote_entries.sort_unstable();
+        if remote_entries.len() >= 256 {
+            let mut keyed: Vec<(u64, u32)> = remote_entries
+                .iter()
+                .enumerate()
+                .map(|(idx, e)| {
+                    let key = (u64::from(e.prefix.0) << 32) | u64::from(e.nh_group.0);
+                    #[allow(clippy::cast_possible_truncation)]
+                    (key, idx as u32)
+                })
+                .collect();
+            hier_config_simd::radix_sort_u64_with_u32_simd(&mut keyed);
+            let mut ordered: Vec<PackedRibEntry> = keyed
+                .into_iter()
+                .map(|(_, idx)| remote_entries[idx as usize])
+                .collect();
+            // Fix up any rare ties sharing the same (prefix, nh_group) to preserve exact Ord.
+            let mut i = 1usize;
+            while i < ordered.len() {
+                if ordered[i] < ordered[i - 1] {
+                    let mut j = i;
+                    while j > 0 && ordered[j] < ordered[j - 1] {
+                        ordered.swap(j - 1, j);
+                        j -= 1;
+                    }
+                }
+                i += 1;
+            }
+            remote_entries = ordered;
+        } else {
+            remote_entries.sort_unstable();
+        }
         local_entries.sort_unstable();
         Self {
             vrf,

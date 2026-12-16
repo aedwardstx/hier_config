@@ -879,6 +879,7 @@ impl ReachabilityQuestion {
     ///
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    #[allow(clippy::too_many_lines)]
     pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
         let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
         let starts = if self.start_locations.is_empty() {
@@ -930,37 +931,68 @@ impl ReachabilityQuestion {
             return Ok(AnswerTable::new("reachability", columns).with_rows(rows));
         }
 
-        let mut arena =
-            BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
-        let header_bdd = self.headers.encode(&mut arena)?;
-        let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
+        let max_bdd_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
+        let workers = if starts.len() >= 16 {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(starts.len() / 8)
+                .max(1)
+        } else {
+            1
+        };
 
-        let mut rows = Vec::new();
-        let all_results = sym_engine.reachability_many(&mut arena, &starts, header_bdd)?;
-        for (start, result) in starts.iter().zip(all_results.iter()) {
-            let start_label = format_start_location(start);
-            for (&disp, &bdd) in result.dispositions() {
-                if !self.actions.is_empty() && !self.actions.contains(&disp) {
-                    continue;
-                }
-                if let Some(witness) = HeaderSpace::sat_flow(&arena, bdd) {
-                    let traces = trace_engine.trace(start, witness);
-                    let sample_hops = traces
-                        .iter()
-                        .find(|t| t.disposition == disp)
-                        .or_else(|| traces.first())
-                        .map_or(AnswerValue::Null, trace_hops_to_value);
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("start_location", start_label.clone())
-                            .with_value("disposition", disposition_name(disp))
-                            .with_value("witness_flow", flow_to_value(witness))
-                            .with_value("trace_count", traces.len())
-                            .with_value("sample_hops", sample_hops),
-                    );
+        let eval_chunk = |chunk: &[StartLocation]| -> Result<Vec<AnswerRow>, QuestionError> {
+            let mut arena = BddArena::with_max_nodes(max_bdd_nodes);
+            let header_bdd = self.headers.encode(&mut arena)?;
+            let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
+            let all_results = sym_engine.reachability_many(&mut arena, chunk, header_bdd)?;
+            let mut local_rows = Vec::with_capacity(chunk.len());
+            for (start, result) in chunk.iter().zip(all_results.iter()) {
+                let start_label = format_start_location(start);
+                for (&disp, &bdd) in result.dispositions() {
+                    if !self.actions.is_empty() && !self.actions.contains(&disp) {
+                        continue;
+                    }
+                    if let Some(witness) = HeaderSpace::sat_flow(&arena, bdd) {
+                        let traces = trace_engine.trace(start, witness);
+                        let sample_hops = traces
+                            .iter()
+                            .find(|t| t.disposition == disp)
+                            .or_else(|| traces.first())
+                            .map_or(AnswerValue::Null, trace_hops_to_value);
+                        local_rows.push(
+                            AnswerRow::new()
+                                .with_value("start_location", start_label.clone())
+                                .with_value("disposition", disposition_name(disp))
+                                .with_value("witness_flow", flow_to_value(witness))
+                                .with_value("trace_count", traces.len())
+                                .with_value("sample_hops", sample_hops),
+                        );
+                    }
                 }
             }
-        }
+            Ok(local_rows)
+        };
+
+        let rows = if workers <= 1 {
+            eval_chunk(&starts)?
+        } else {
+            let chunk_len = starts.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = starts
+                    .chunks(chunk_len)
+                    .map(|chunk| scope.spawn(move || eval_chunk(chunk)))
+                    .collect();
+                let mut combined = Vec::with_capacity(starts.len());
+                for handle in handles {
+                    let part = handle
+                        .join()
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                    combined.extend(part);
+                }
+                Ok::<Vec<AnswerRow>, QuestionError>(combined)
+            })?
+        };
 
         Ok(AnswerTable::new("reachability", columns).with_rows(rows))
     }
@@ -1814,7 +1846,7 @@ impl RoutesQuestion {
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
         const LAZY_THRESHOLD_ROWS: usize = 2_048;
         const LAZY_CHUNK_TARGET_ROWS: usize = 200_000;
-        const LAZY_CHUNK_MAX_VRFS: usize = 32;
+        const LAZY_CHUNK_MAX_VRFS: usize = 1;
         const ROUTES_SCHEMA_COLS: &[&str] = &[
             "admin_distance",
             "metric",
@@ -1860,6 +1892,8 @@ impl RoutesQuestion {
         let schema = RowSchema::from_sorted_static(ROUTES_SCHEMA_COLS);
 
         let mut vrf_entries: Vec<PackedVrfChunkEntry<'_>> = Vec::new();
+        let mut shared_count_cache: HashMap<(usize, usize), usize, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
         let mut total_rows = 0usize;
         'collect: for (node_name, vrf_ribs) in dataplane.packed_ribs() {
             if !matches_filter_list(&self.nodes, node_name) {
@@ -1869,8 +1903,13 @@ impl RoutesQuestion {
                 if !matches_filter_list(&self.vrfs, vrf_name) {
                     continue;
                 }
-                let count =
-                    count_packed_rib_rows(packed_rib, arena, target_prefix_id, &self.protocols);
+                let count = count_packed_rib_rows(
+                    packed_rib,
+                    arena,
+                    target_prefix_id,
+                    &self.protocols,
+                    &mut shared_count_cache,
+                );
                 if count > 0 {
                     vrf_entries.push((node_name.as_str(), vrf_name.as_str(), packed_rib, count));
                     total_rows += count;
@@ -2009,6 +2048,7 @@ fn count_packed_rib_rows(
     arena: &RouteArena,
     target_prefix_id: Option<PrefixId>,
     protocols: &[RouteProtocol],
+    shared_count_cache: &mut HashMap<(usize, usize), usize, FastBuildHasher>,
 ) -> usize {
     let neighbors_len = packed_rib.neighbors().len();
     let count_entry = |entry: &PackedRibEntry| -> usize {
@@ -2034,14 +2074,24 @@ fn count_packed_rib_rows(
     };
 
     if let Some(pid) = target_prefix_id {
-        packed_rib
+        return packed_rib
             .lookup_prefix_id(pid)
             .iter()
             .map(count_entry)
-            .sum()
-    } else {
-        packed_rib.iter().map(count_entry).sum()
+            .sum();
     }
+
+    if protocols.is_empty() && packed_rib.shadowed_remote().is_empty() {
+        let shared = packed_rib.shared_remote();
+        let key = (shared.as_ptr() as usize, neighbors_len);
+        let shared_rows = *shared_count_cache
+            .entry(key)
+            .or_insert_with(|| shared.iter().map(count_entry).sum());
+        let local_rows: usize = packed_rib.local_entries().iter().map(count_entry).sum();
+        return shared_rows + local_rows;
+    }
+
+    packed_rib.iter().map(count_entry).sum()
 }
 
 struct PackedRoutesSegmentProvider {
