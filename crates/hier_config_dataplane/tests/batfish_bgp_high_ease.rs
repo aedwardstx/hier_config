@@ -10,11 +10,12 @@ use hier_config_dataplane::{Dataplane, RouteProtocol};
 use hier_config_ir::{
     AclAction, AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpNeighbor, BgpOrigin,
     BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, DEFAULT_VRF, EigrpNetwork,
-    EigrpProcess, IpPrefix, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
-    OspfAdvancedConfig, OspfArea, OspfExternalMetricType, OspfNetwork, OspfProcess,
-    OspfRedistributePolicy, OspfRedistributeSource, ResidualConfig, RoutePolicy, RoutePolicyAction,
-    RoutePolicyContext, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
-    evaluate_route_policy, ospf_advanced_key,
+    EigrpProcess, EigrpRedistributeEntry, EigrpSeedMetric, IpPrefix, Ipv4Prefix, NeutralConfig,
+    NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfAdvancedConfig, OspfArea,
+    OspfExternalMetricType, OspfNetwork, OspfProcess, OspfRedistributePolicy,
+    OspfRedistributeSource, ResidualConfig, RoutePolicy, RoutePolicyAction, RoutePolicyContext,
+    RoutePolicyStatement, StaticRoute, StaticRouteNextHop, evaluate_route_policy,
+    ospf_advanced_key,
 };
 use hier_config_topology::{ExternalBgpAnnouncement, NetworkSnapshot};
 
@@ -127,6 +128,164 @@ fn bgp_rejects_routes_whose_next_hop_is_local_active_interface_ip() {
     assert!(
         r2_bgp.is_none_or(|t| !t.contains_key(&ip_pfx("198.51.100.0/24"))),
         "external announcement with NEXT_HOP matching r2's local interface IP must be rejected"
+    );
+}
+
+#[test]
+fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
+    let add_vrf_iface = |dev: &mut NeutralDeviceConfig, name: &str, vrf: &str, cidr: &str| {
+        let mut iface = NeutralInterface::new(name);
+        iface.vrf = Some(vrf.to_string());
+        iface.ipv4_addresses.push(v4_pfx(cidr));
+        dev.model.interfaces.insert(name.to_string(), iface);
+    };
+
+    // r1 (AS 65001) peers with r2 (AS 65002) inside VRF_A over 10.10.0.0/30.
+    //   - 198.51.100.0/24: normal NEXT_HOP 10.10.0.1 (matches r2's VRF_B Loopback20 IP, NOT VRF_A)
+    //   - 198.51.101.0/24: rewritten NEXT_HOP 10.99.99.1 (matches r2's VRF_A Loopback10 IP)
+    let mut r1 = make_device("r1");
+    r1.model.vrfs.insert(
+        "VRF_A".to_string(),
+        NeutralVrf {
+            name: "VRF_A".to_string(),
+            ..NeutralVrf::default()
+        },
+    );
+    add_vrf_iface(&mut r1, "GigabitEthernet0/0", "VRF_A", "10.10.0.1/30");
+    add_vrf_iface(&mut r1, "Loopback1", "VRF_A", "198.51.100.1/24");
+    add_vrf_iface(&mut r1, "Loopback2", "VRF_A", "198.51.101.1/24");
+    r1.model.prefix_lists.insert(
+        "PL_SAME_VRF_NH".to_string(),
+        hier_config_ir::PrefixList {
+            name: "PL_SAME_VRF_NH".to_string(),
+            entries: vec![hier_config_ir::PrefixListEntry {
+                sequence: Some(10),
+                action: AclAction::Permit,
+                prefix: ip_pfx("198.51.101.0/24"),
+                min_prefix_len: None,
+                max_prefix_len: None,
+            }],
+        },
+    );
+    r1.model.route_policies.insert(
+        "EXPORT_VRF_A".to_string(),
+        RoutePolicy {
+            name: "EXPORT_VRF_A".to_string(),
+            statements: vec![
+                RoutePolicyStatement {
+                    match_prefix_lists: vec!["PL_SAME_VRF_NH".to_string()],
+                    set_next_hop: Some(ip4(10, 99, 99, 1)),
+                    ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
+                },
+                RoutePolicyStatement::new(RoutePolicyAction::Permit),
+            ],
+        },
+    );
+    let mut bgp1 = BgpProcess::new(65_001);
+    bgp1.vrf = "VRF_A".to_string();
+    bgp1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
+    bgp1.networks.push(ip_pfx("198.51.100.0/24"));
+    bgp1.networks.push(ip_pfx("198.51.101.0/24"));
+    let mut n12 = make_neighbor(ip4(10, 10, 0, 2), 65_002);
+    n12.export_policy = Some("EXPORT_VRF_A".to_string());
+    bgp1.neighbors.insert(ip4(10, 10, 0, 2), n12);
+    r1.model.bgp_processes.push(bgp1);
+
+    // r2 has VRF_A (peering VRF) and VRF_B (unrelated VRF with overlapping RFC 1918 IPs).
+    let mut r2 = make_device("r2");
+    r2.model.vrfs.insert(
+        "VRF_A".to_string(),
+        NeutralVrf {
+            name: "VRF_A".to_string(),
+            ..NeutralVrf::default()
+        },
+    );
+    r2.model.vrfs.insert(
+        "VRF_B".to_string(),
+        NeutralVrf {
+            name: "VRF_B".to_string(),
+            ..NeutralVrf::default()
+        },
+    );
+    add_vrf_iface(&mut r2, "GigabitEthernet0/0", "VRF_A", "10.10.0.2/30");
+    add_vrf_iface(&mut r2, "Loopback10", "VRF_A", "10.99.99.1/32");
+    // Overlapping IPs owned by VRF_B must NOT cause false NEXT_HOP rejections in VRF_A.
+    add_vrf_iface(&mut r2, "Loopback20", "VRF_B", "10.10.0.1/32");
+    add_vrf_iface(&mut r2, "Loopback21", "VRF_B", "192.168.50.1/32");
+    r2.model.static_routes.push(StaticRoute {
+        vrf: "VRF_A".to_string(),
+        prefix: ip_pfx("192.168.50.1/32"),
+        next_hop: StaticRouteNextHop::Ip {
+            address: ip4(10, 10, 0, 1),
+        },
+        admin_distance: None,
+        tag: None,
+        track_id: None,
+    });
+    let mut bgp2 = BgpProcess::new(65_002);
+    bgp2.vrf = "VRF_A".to_string();
+    bgp2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
+    bgp2.neighbors
+        .insert(ip4(10, 10, 0, 1), make_neighbor(ip4(10, 10, 0, 1), 65_001));
+    r2.model.bgp_processes.push(bgp2);
+
+    let snap = NetworkSnapshot::new()
+        .with_device("r1", r1)
+        .with_device("r2", r2)
+        // External announcement in VRF_A whose next_hop matches VRF_B's Loopback21 IP -> ACCEPTED
+        .with_external_bgp_announcement(ExternalBgpAnnouncement {
+            dst_node: "r2".to_string(),
+            dst_vrf: "VRF_A".to_string(),
+            network: ip_pfx("198.51.102.0/24"),
+            next_hop_ip: ip4(192, 168, 50, 1),
+            src_ip: Some(ip4(10, 10, 0, 1)),
+            as_path: vec![65_001],
+            local_preference: 100,
+            med: 0,
+            origin: BgpOrigin::Igp,
+            communities: BTreeSet::new(),
+            tag: None,
+            originator_ip: Ipv4Addr::new(1, 1, 1, 1),
+            is_ebgp: true,
+        })
+        // External announcement in VRF_A whose next_hop matches VRF_A's Loopback10 IP -> REJECTED
+        .with_external_bgp_announcement(ExternalBgpAnnouncement {
+            dst_node: "r2".to_string(),
+            dst_vrf: "VRF_A".to_string(),
+            network: ip_pfx("198.51.103.0/24"),
+            next_hop_ip: ip4(10, 99, 99, 1),
+            src_ip: Some(ip4(10, 10, 0, 1)),
+            as_path: vec![65_001],
+            local_preference: 100,
+            med: 0,
+            origin: BgpOrigin::Igp,
+            communities: BTreeSet::new(),
+            tag: None,
+            originator_ip: Ipv4Addr::new(1, 1, 1, 1),
+            is_ebgp: true,
+        });
+
+    let dp = Dataplane::from_snapshot(&snap);
+    let r2_bgp = dp.bgp_routes("r2", "VRF_A").expect("r2 VRF_A bgp rib");
+
+    // (a) Same-VRF local active interface IP NEXT_HOP must be rejected.
+    assert!(
+        !r2_bgp.contains_key(&ip_pfx("198.51.101.0/24")),
+        "peer route with NEXT_HOP matching same-VRF Loopback10 IP must be rejected"
+    );
+    assert!(
+        !r2_bgp.contains_key(&ip_pfx("198.51.103.0/24")),
+        "external announcement with NEXT_HOP matching same-VRF Loopback10 IP must be rejected"
+    );
+
+    // (b) Different-VRF interface with the same IP must NOT reject the BGP route in VRF_A.
+    assert!(
+        r2_bgp.contains_key(&ip_pfx("198.51.100.0/24")),
+        "peer route with NEXT_HOP overlapping only VRF_B Loopback20 IP must be accepted in VRF_A"
+    );
+    assert!(
+        r2_bgp.contains_key(&ip_pfx("198.51.102.0/24")),
+        "external announcement with NEXT_HOP overlapping only VRF_B Loopback21 IP must be accepted in VRF_A"
     );
 }
 
@@ -1427,4 +1586,208 @@ fn new_ir_fields_are_serde_backward_compatible() {
 
     let eigrp: EigrpProcess = serde_json::from_str(r#"{"asn": 100}"#).expect("eigrp deser");
     assert!(!eigrp.redistribute_bgp);
+}
+
+#[test]
+fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
+    let run = |redistribute_internal: bool| {
+        // Topology:
+        //   r_ext  (AS 65002) --eBGP--> r_mid (AS 65001, EIGRP 10/20/100) --EIGRP 100--> r_eigrp
+        //   r_ibgp (AS 65001) --iBGP--> r_mid
+        //   r_as10 (EIGRP 10) --------> r_mid
+        //   r_as20 (EIGRP 20) --------> r_mid
+        let mut r_ext = make_device("r_ext");
+        add_iface(&mut r_ext, "GigabitEthernet0/0", "10.0.1.2/30");
+        add_iface(&mut r_ext, "Loopback0", "198.51.100.1/24");
+        let mut b_ext = BgpProcess::new(65_002);
+        b_ext.router_id = Some(Ipv4Addr::new(10, 0, 0, 1));
+        b_ext.networks.push(ip_pfx("198.51.100.0/24"));
+        b_ext
+            .neighbors
+            .insert(ip4(10, 0, 1, 1), make_neighbor(ip4(10, 0, 1, 1), 65_001));
+        r_ext.model.bgp_processes.push(b_ext);
+
+        let mut r_ibgp = make_device("r_ibgp");
+        add_iface(&mut r_ibgp, "GigabitEthernet0/0", "10.0.2.2/30");
+        add_iface(&mut r_ibgp, "Loopback0", "198.51.101.1/24");
+        let mut b_ibgp = BgpProcess::new(65_001);
+        b_ibgp.router_id = Some(Ipv4Addr::new(10, 0, 0, 2));
+        b_ibgp.networks.push(ip_pfx("198.51.101.0/24"));
+        b_ibgp
+            .neighbors
+            .insert(ip4(10, 0, 2, 1), make_neighbor(ip4(10, 0, 2, 1), 65_001));
+        r_ibgp.model.bgp_processes.push(b_ibgp);
+
+        let mut r_as10 = make_device("r_as10");
+        add_iface(&mut r_as10, "GigabitEthernet0/0", "10.0.10.2/30");
+        add_iface(&mut r_as10, "Loopback0", "172.16.10.1/24");
+        let mut e10_leaf = EigrpProcess::new(10);
+        e10_leaf
+            .networks
+            .push(EigrpNetwork::new(v4_pfx("10.0.10.0/30")));
+        e10_leaf
+            .networks
+            .push(EigrpNetwork::new(v4_pfx("172.16.10.0/24")));
+        r_as10.model.eigrp_processes.push(e10_leaf);
+
+        let mut r_as20 = make_device("r_as20");
+        add_iface(&mut r_as20, "GigabitEthernet0/0", "10.0.20.2/30");
+        add_iface(&mut r_as20, "Loopback0", "172.16.20.1/24");
+        let mut e20_leaf = EigrpProcess::new(20);
+        e20_leaf
+            .networks
+            .push(EigrpNetwork::new(v4_pfx("10.0.20.0/30")));
+        e20_leaf
+            .networks
+            .push(EigrpNetwork::new(v4_pfx("172.16.20.0/24")));
+        r_as20.model.eigrp_processes.push(e20_leaf);
+
+        let mut r_mid = make_device("r_mid");
+        add_iface(&mut r_mid, "GigabitEthernet0/0", "10.0.1.1/30");
+        add_iface(&mut r_mid, "GigabitEthernet0/1", "10.0.2.1/30");
+        add_iface(&mut r_mid, "GigabitEthernet0/2", "10.0.3.1/30");
+        add_iface(&mut r_mid, "GigabitEthernet0/3", "10.0.10.1/30");
+        add_iface(&mut r_mid, "GigabitEthernet0/4", "10.0.20.1/30");
+
+        let mut b_mid = BgpProcess::new(65_001);
+        b_mid.router_id = Some(Ipv4Addr::new(10, 0, 0, 3));
+        b_mid.redistribute_internal = redistribute_internal;
+        b_mid
+            .neighbors
+            .insert(ip4(10, 0, 1, 2), make_neighbor(ip4(10, 0, 1, 2), 65_002));
+        b_mid
+            .neighbors
+            .insert(ip4(10, 0, 2, 2), make_neighbor(ip4(10, 0, 2, 2), 65_001));
+        r_mid.model.bgp_processes.push(b_mid);
+
+        let mut e10_mid = EigrpProcess::new(10);
+        e10_mid
+            .networks
+            .push(EigrpNetwork::new(v4_pfx("10.0.10.0/30")));
+        r_mid.model.eigrp_processes.push(e10_mid);
+
+        let mut e20_mid = EigrpProcess::new(20);
+        e20_mid
+            .networks
+            .push(EigrpNetwork::new(v4_pfx("10.0.20.0/30")));
+        r_mid.model.eigrp_processes.push(e20_mid);
+
+        let default_seed = EigrpSeedMetric {
+            bandwidth_kbps: 10_000,
+            delay_tens_usec: 100,
+            ..EigrpSeedMetric::default()
+        };
+        let explicit_as20_seed = EigrpSeedMetric {
+            bandwidth_kbps: 100_000,
+            delay_tens_usec: 10,
+            ..EigrpSeedMetric::default()
+        };
+        let mut e100_mid = EigrpProcess::new(100);
+        e100_mid
+            .networks
+            .push(EigrpNetwork::new(v4_pfx("10.0.3.0/30")));
+        e100_mid.default_metric = Some(default_seed);
+        // Configure multiple distinct redistribute_eigrp source ASNs (with & without explicit metric)
+        // alongside redistribute_bgp = true.
+        e100_mid.add_redistribute_eigrp(10, EigrpRedistributeEntry::default());
+        e100_mid.add_redistribute_eigrp(
+            20,
+            EigrpRedistributeEntry {
+                metric: Some(explicit_as20_seed),
+                route_map: Some("RM_AS20".to_string()),
+            },
+        );
+        e100_mid.add_redistribute_eigrp(30, EigrpRedistributeEntry::default());
+        e100_mid.redistribute_bgp = true;
+
+        // Verify distinct redistribute_eigrp ASNs and redistribute_bgp coexist without clobbering
+        // and survive JSON round-trip.
+        let round_tripped: EigrpProcess =
+            serde_json::from_str(&serde_json::to_string(&e100_mid).expect("serialize eigrp"))
+                .expect("deserialize eigrp");
+        assert!(round_tripped.redistribute_bgp);
+        assert_eq!(round_tripped.redistribute_eigrp.len(), 3);
+        assert_eq!(
+            round_tripped.effective_seed_metric(round_tripped.redistribute_eigrp[&10].metric),
+            default_seed,
+            "AS 10 without explicit seed metric must fall back to process default_metric"
+        );
+        assert_eq!(
+            round_tripped.effective_seed_metric(round_tripped.redistribute_eigrp[&20].metric),
+            explicit_as20_seed,
+            "AS 20 with explicit seed metric must preserve its explicit metric"
+        );
+        assert_eq!(
+            round_tripped.redistribute_eigrp[&20].route_map.as_deref(),
+            Some("RM_AS20")
+        );
+        assert_eq!(
+            round_tripped.effective_seed_metric(round_tripped.redistribute_eigrp[&30].metric),
+            default_seed
+        );
+        r_mid.model.eigrp_processes.push(e100_mid);
+
+        let mut r_eigrp = make_device("r_eigrp");
+        add_iface(&mut r_eigrp, "GigabitEthernet0/0", "10.0.3.2/30");
+        add_iface(&mut r_eigrp, "Loopback0", "172.16.100.1/24");
+        let mut e100_leaf = EigrpProcess::new(100);
+        e100_leaf
+            .networks
+            .push(EigrpNetwork::new(v4_pfx("10.0.3.0/30")));
+        e100_leaf
+            .networks
+            .push(EigrpNetwork::new(v4_pfx("172.16.100.0/24")));
+        r_eigrp.model.eigrp_processes.push(e100_leaf);
+
+        let snap = NetworkSnapshot::new()
+            .with_device("r_ext", r_ext)
+            .with_device("r_ibgp", r_ibgp)
+            .with_device("r_as10", r_as10)
+            .with_device("r_as20", r_as20)
+            .with_device("r_mid", r_mid)
+            .with_device("r_eigrp", r_eigrp);
+        Dataplane::from_snapshot(&snap)
+    };
+
+    // Case 1: bgp.redistribute_internal = false
+    let dp_off = run(false);
+    let mid_rib_off = dp_off.vrf_rib("r_mid", DEFAULT_VRF).expect("r_mid rib");
+    for expected in [
+        "172.16.10.0/24",
+        "172.16.20.0/24",
+        "172.16.100.0/24",
+        "198.51.100.0/24",
+        "198.51.101.0/24",
+    ] {
+        assert!(
+            mid_rib_off
+                .routes_for_prefix(ip_pfx(expected))
+                .is_some_and(|r| !r.is_empty()),
+            "r_mid must install {expected} without clobbering sibling EIGRP/BGP routes"
+        );
+    }
+
+    let leaf_rib_off = dp_off.vrf_rib("r_eigrp", DEFAULT_VRF).expect("r_eigrp rib");
+    let ebgp_ext = leaf_rib_off
+        .routes_for_prefix(ip_pfx("198.51.100.0/24"))
+        .expect("eBGP route redistributed into EIGRP 100");
+    assert_eq!(ebgp_ext[0].protocol, RouteProtocol::EigrpExternal);
+    assert_eq!(ebgp_ext[0].admin_distance, 170);
+    assert!(
+        leaf_rib_off
+            .routes_for_prefix(ip_pfx("198.51.101.0/24"))
+            .is_none_or(<[_]>::is_empty),
+        "iBGP route must stay blocked when bgp.redistribute_internal is false"
+    );
+
+    // Case 2: bgp.redistribute_internal = true
+    let dp_on = run(true);
+    let leaf_rib_on = dp_on.vrf_rib("r_eigrp", DEFAULT_VRF).expect("r_eigrp rib");
+    for pfx in ["198.51.100.0/24", "198.51.101.0/24"] {
+        let routes = leaf_rib_on
+            .routes_for_prefix(ip_pfx(pfx))
+            .expect("BGP route redistributed into EIGRP 100");
+        assert_eq!(routes[0].protocol, RouteProtocol::EigrpExternal);
+        assert_eq!(routes[0].admin_distance, 170);
+    }
 }
