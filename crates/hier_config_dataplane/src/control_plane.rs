@@ -593,6 +593,7 @@ fn count_packed_rib_routes(packed_ribs: &PackedRibMap, route_arena: &RouteArena)
 }
 
 enum EvaluatedDeviceRibs {
+    PrePacked(BTreeMap<String, PackedVrfRib>),
     Direct(BTreeMap<String, DirectVrfRib>),
     Fallback(BTreeMap<String, VrfRib>),
 }
@@ -624,9 +625,13 @@ fn evaluate_device_iteration(
 
     if can_use_direct {
         let direct_ribs = build_device_direct_ribs(device_name, model, flags, tables, route_arena);
+        let updated_ribs = match try_pack_device_direct_vrfs_readonly(&direct_ribs, route_arena) {
+            Some(packed_vrfs) => EvaluatedDeviceRibs::PrePacked(packed_vrfs),
+            None => EvaluatedDeviceRibs::Direct(direct_ribs),
+        };
         return DeviceApplyOutcome {
             device_name: device_name.to_string(),
-            updated_ribs: EvaluatedDeviceRibs::Direct(direct_ribs),
+            updated_ribs,
             leak_update: None,
             any_protocol_changed,
         };
@@ -858,6 +863,12 @@ fn apply_device_iteration(
             }
 
             let new_packed_vrfs = match outcome.updated_ribs {
+                EvaluatedDeviceRibs::PrePacked(mut packed_vrfs) => {
+                    for packed in packed_vrfs.values_mut() {
+                        rib_cache.intern_rib(packed);
+                    }
+                    packed_vrfs
+                }
                 EvaluatedDeviceRibs::Direct(direct_vrfs) => {
                     pack_device_direct_vrfs(direct_vrfs, route_arena, rib_cache)
                 }
@@ -961,6 +972,12 @@ fn compute_initial_packed_ribs(
         };
         for (device_name, device_ribs) in batch_ribs {
             let packed_vrfs = match device_ribs {
+                EvaluatedDeviceRibs::PrePacked(mut packed_vrfs) => {
+                    for packed in packed_vrfs.values_mut() {
+                        rib_cache.intern_rib(packed);
+                    }
+                    packed_vrfs
+                }
                 EvaluatedDeviceRibs::Direct(direct_vrfs) => {
                     pack_device_direct_vrfs(direct_vrfs, &mut route_arena, &mut rib_cache)
                 }
@@ -6466,7 +6483,10 @@ impl<'a> DirectPackState<'a> {
         match bucket {
             CompactBucket::One(route) => {
                 let nh = self.remap_next_hop(route.next_hop);
-                let nh_group = arena.next_hop_groups.intern(vec![nh]);
+                let nh_group = arena
+                    .next_hop_groups
+                    .lookup(std::slice::from_ref(&nh))
+                    .unwrap_or_else(|| arena.next_hop_groups.intern(vec![nh]));
                 let metric_slot = PackedVrfRib::encode_metric_tag(
                     route.metric,
                     route.tag,
@@ -6540,6 +6560,173 @@ impl<'a> DirectPackState<'a> {
             }
         }
     }
+
+    fn try_pack_bucket_readonly(
+        &mut self,
+        prefix: IpPrefix,
+        bucket: &CompactBucket,
+        arena: &RouteArena,
+        out: &mut Vec<PackedRibEntry>,
+    ) -> bool {
+        let Some(prefix_id) = arena.prefixes.lookup(prefix) else {
+            return false;
+        };
+        match bucket {
+            CompactBucket::One(route) => {
+                let nh = self.remap_next_hop(route.next_hop);
+                let Some(nh_group) = arena.next_hop_groups.lookup(std::slice::from_ref(&nh)) else {
+                    return false;
+                };
+                let metric_slot = PackedVrfRib::encode_metric_tag(
+                    route.metric,
+                    route.tag,
+                    &mut self.overflow,
+                    &mut self.overflow_map,
+                );
+                out.push(PackedRibEntry {
+                    prefix: prefix_id,
+                    nh_group,
+                    proto_ad: PackedRibEntry::pack_proto_ad(route.protocol, route.admin_distance),
+                    metric_slot,
+                });
+            }
+            CompactBucket::Many(routes) => {
+                let first = &routes[0];
+                let uniform_meta = routes.iter().all(|r| {
+                    r.protocol == first.protocol
+                        && r.admin_distance == first.admin_distance
+                        && r.metric == first.metric
+                        && r.tag == first.tag
+                });
+                if uniform_meta {
+                    let mut nhs = Vec::with_capacity(routes.len());
+                    for r in routes {
+                        nhs.push(self.remap_next_hop(r.next_hop));
+                    }
+                    nhs.sort_unstable();
+                    nhs.dedup();
+                    let Some(nh_group) = arena.next_hop_groups.lookup(&nhs) else {
+                        return false;
+                    };
+                    let metric_slot = PackedVrfRib::encode_metric_tag(
+                        first.metric,
+                        first.tag,
+                        &mut self.overflow,
+                        &mut self.overflow_map,
+                    );
+                    out.push(PackedRibEntry {
+                        prefix: prefix_id,
+                        nh_group,
+                        proto_ad: PackedRibEntry::pack_proto_ad(
+                            first.protocol,
+                            first.admin_distance,
+                        ),
+                        metric_slot,
+                    });
+                } else {
+                    let mut by_meta: BTreeMap<
+                        (RouteProtocol, u8, u32, Option<u32>),
+                        Vec<CompactNextHop>,
+                    > = BTreeMap::new();
+                    for r in routes {
+                        let nh = self.remap_next_hop(r.next_hop);
+                        by_meta
+                            .entry((r.protocol, r.admin_distance, r.metric, r.tag))
+                            .or_default()
+                            .push(nh);
+                    }
+                    for ((proto, ad, metric, tag), mut nhs) in by_meta {
+                        nhs.sort_unstable();
+                        nhs.dedup();
+                        let Some(nh_group) = arena.next_hop_groups.lookup(&nhs) else {
+                            return false;
+                        };
+                        let metric_slot = PackedVrfRib::encode_metric_tag(
+                            metric,
+                            tag,
+                            &mut self.overflow,
+                            &mut self.overflow_map,
+                        );
+                        out.push(PackedRibEntry {
+                            prefix: prefix_id,
+                            nh_group,
+                            proto_ad: PackedRibEntry::pack_proto_ad(proto, ad),
+                            metric_slot,
+                        });
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn try_pack_direct_vrf_rib_readonly(
+    direct: &DirectVrfRib,
+    route_arena: &RouteArena,
+) -> Option<PackedVrfRib> {
+    if direct.sorted_routes.is_empty() && !direct.routes.is_empty() {
+        return None;
+    }
+    let sorted_entries = &direct.sorted_routes;
+    let mut state = DirectPackState::new(direct);
+    let mut remote_entries = Vec::with_capacity(sorted_entries.len());
+    let mut local_entries = Vec::new();
+
+    let static_prefix_count = sorted_entries
+        .iter()
+        .filter(|(_, b)| !b.is_connected() && b.is_static())
+        .count();
+    let statics_are_local = static_prefix_count <= crate::route_arena::MAX_LOCAL_STATIC_ENTRIES;
+    let is_local =
+        |bucket: &CompactBucket| bucket.is_connected() || (statics_are_local && bucket.is_static());
+
+    for (prefix, bucket) in sorted_entries {
+        if is_local(bucket) {
+            continue;
+        }
+        if !state.try_pack_bucket_readonly(*prefix, bucket, route_arena, &mut remote_entries) {
+            return None;
+        }
+    }
+    for (prefix, bucket) in sorted_entries {
+        if !is_local(bucket) {
+            continue;
+        }
+        if !state.try_pack_bucket_readonly(*prefix, bucket, route_arena, &mut local_entries) {
+            return None;
+        }
+    }
+
+    let DirectPackState {
+        ifaces,
+        neighbors,
+        next_vrfs,
+        overflow,
+        ..
+    } = state;
+
+    Some(PackedVrfRib::from_parts(
+        direct.vrf.clone(),
+        remote_entries,
+        local_entries,
+        ifaces,
+        neighbors,
+        next_vrfs,
+        overflow,
+    ))
+}
+
+fn try_pack_device_direct_vrfs_readonly(
+    direct_vrfs: &BTreeMap<String, DirectVrfRib>,
+    route_arena: &RouteArena,
+) -> Option<BTreeMap<String, PackedVrfRib>> {
+    let mut packed_vrfs = BTreeMap::new();
+    for (vrf, direct) in direct_vrfs {
+        let packed = try_pack_direct_vrf_rib_readonly(direct, route_arena)?;
+        packed_vrfs.insert(vrf.clone(), packed);
+    }
+    Some(packed_vrfs)
 }
 
 fn pack_direct_vrf_rib(
