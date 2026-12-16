@@ -22,18 +22,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use hier_config_cloud::{
     load_aws_json_into_snapshot, load_azure_json_into_snapshot, load_gcp_json_into_snapshot,
 };
 use hier_config_codecs::{
     emit_a10_slb, emit_f5_bigip_lb, emit_haproxy_lb, emit_linux_network_config, emit_palo_alto_set,
-    lower_tree_with_opts, parse_a10_slb, parse_checkpoint_config, parse_cisco_asa_config,
-    parse_f5_bigip_lb, parse_f5_tmsh_config, parse_fastpath_config, parse_frr_cumulus_sonic_config,
+    flatten_fortimanager_all, flatten_panorama_all, lower_tree_with_opts, parse_a10_slb,
+    parse_checkpoint_config, parse_cisco_asa_config, parse_f5_bigip_lb, parse_f5_tmsh_config,
+    parse_fastpath_config, parse_fortimanager_adom_json, parse_frr_cumulus_sonic_config,
     parse_haproxy_lb, parse_linux_network_config, parse_mrv_config, parse_nokia_sros_config,
-    parse_palo_alto_config, render_tree,
+    parse_palo_alto_config, parse_panorama_export_json, render_tree,
 };
-use hier_config_core::{Platform, Tree, WorkflowRemediation};
+use hier_config_core::{
+    Platform, Tree, WorkflowRemediation, config_view, from_dump, from_json, from_xml, to_json,
+    to_xml,
+};
 use hier_config_dataplane::{
     BddArena, BgpRouteConstraints, Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix,
     Ipv6Prefix as HsIpv6Prefix, L7FlowContext, PortRange as HsPortRange, RouteProtocol,
@@ -41,7 +46,7 @@ use hier_config_dataplane::{
     set_test_parallel_threshold,
 };
 use hier_config_ir::{
-    AclAction, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, IsisLevel, LinkSlaMetrics,
+    AclAction, AclStore, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, IsisLevel, LinkSlaMetrics,
     LoweringMode, LoweringOptions, NeutralConfig, NeutralDeviceConfig, PortRange, RenderMode,
     RoutePolicyAction, RoutePolicyContext,
 };
@@ -102,6 +107,8 @@ struct DeclarativeScenario {
     #[serde(default)]
     cloud: Option<ScenarioCloud>,
     #[serde(default)]
+    firewall_manager: Option<ScenarioFirewallManager>,
+    #[serde(default)]
     external_bgp_announcements: Vec<ExternalBgpAnnouncement>,
     #[serde(default)]
     operational_facts: Option<OperationalFactBundle>,
@@ -141,6 +148,8 @@ struct ScenarioDevice {
     config: Option<String>,
     #[serde(default)]
     config_file: Option<String>,
+    #[serde(default)]
+    render_targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -160,6 +169,15 @@ struct ScenarioCloud {
     azure_json: Option<serde_json::Value>,
     #[serde(default)]
     gcp_json: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(clippy::struct_field_names)]
+struct ScenarioFirewallManager {
+    #[serde(default)]
+    panorama_json: Option<serde_json::Value>,
+    #[serde(default)]
+    fortimanager_json: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -406,10 +424,18 @@ fn parse_verdict(raw: &str) -> EpistemicVerdict {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedDevice {
+    name: String,
+    platform: DevicePlatform,
+    text: String,
+    render_targets: Vec<String>,
+}
+
 fn resolve_device_configs(
     scenario_path: &Path,
     scenario: &DeclarativeScenario,
-) -> Vec<(String, DevicePlatform, String)> {
+) -> Vec<ResolvedDevice> {
     let base_dir = scenario_path.parent().unwrap_or_else(|| Path::new("."));
     scenario
         .devices
@@ -433,7 +459,12 @@ fn resolve_device_configs(
                     scenario.name, dev.name
                 ),
             };
-            (dev.name.clone(), platform, text)
+            ResolvedDevice {
+                name: dev.name.clone(),
+                platform,
+                text,
+                render_targets: dev.render_targets.clone(),
+            }
         })
         .collect()
 }
@@ -520,11 +551,205 @@ fn parse_standalone_device(
     NeutralDeviceConfig::from_model(model)
 }
 
+/// Exercises `Tree::dump()` / `from_dump()` round-trip and platform `ConfigView`
+/// accessors on a parsed core `Tree`.
+fn exercise_tree_view_and_dump(label: &str, dev_name: &str, tree: &Tree) {
+    let dump = tree.dump();
+    let reloaded = from_dump(tree.driver.clone(), &dump).unwrap_or_else(|err| {
+        panic!("scenario '{label}': from_dump failed for '{dev_name}': {err}")
+    });
+    assert_eq!(
+        reloaded.dump_simple(false),
+        tree.dump_simple(false),
+        "scenario '{label}': dump/from_dump round-trip mismatch for '{dev_name}'"
+    );
+
+    if let Some(view) = config_view(tree) {
+        let _ = view.hostname();
+        let _ = view.ipv4_default_gw();
+        let _ = view.interface_names();
+        let _ = view.interface_names_mentioned();
+        let _ = view.vlan_ids();
+        let _ = view.vlans();
+        let _ = view.location();
+        let _ = view.module_numbers();
+        let _ = view.stack_members();
+        let _ = view.bundle_interface_views();
+        for iface in view.interface_views() {
+            let _ = iface.name();
+            let _ = iface.description();
+            let _ = iface.enabled();
+            let _ = iface.ipv4_interface();
+            let _ = iface.ipv4_interfaces();
+            let _ = iface.is_loopback();
+            let _ = iface.is_subinterface();
+            let _ = iface.is_svi();
+            let _ = iface.vrf();
+            let _ = iface.is_bundle();
+            let _ = iface.bundle_id();
+            let _ = iface.bundle_name();
+            let _ = iface.bundle_member_interfaces();
+            let _ = iface.dot1q_mode();
+            let _ = iface.native_vlan();
+            let _ = iface.tagged_vlans();
+            let _ = iface.tagged_all();
+            let _ = iface.has_nac();
+            let _ = iface.is_physical();
+            let _ = iface.duplex();
+            let _ = iface.speed();
+            let _ = iface.poe();
+        }
+    }
+}
+
+/// Verifies `WorkflowRemediation`, `Tree::future()`, `Tree::unified_diff()`,
+/// and structured format renderers on a modified `Platform` device.
+fn verify_perturbation_workflow(
+    label: &str,
+    dev_name: &str,
+    platform: Platform,
+    base_text: &str,
+    pert_text: &str,
+) {
+    let base_tree = Tree::from_str(platform, base_text).unwrap_or_else(|err| {
+        panic!("scenario '{label}': base Tree::from_str failed for '{dev_name}': {err}")
+    });
+    let pert_tree = Tree::from_str(platform, pert_text).unwrap_or_else(|err| {
+        panic!("scenario '{label}': pert Tree::from_str failed for '{dev_name}': {err}")
+    });
+    let workflow =
+        WorkflowRemediation::new(base_tree.clone(), pert_tree.clone()).unwrap_or_else(|err| {
+            panic!("scenario '{label}': WorkflowRemediation::new failed for '{dev_name}': {err}")
+        });
+    let rem = workflow.remediation_config().unwrap_or_else(|err| {
+        panic!("scenario '{label}': remediation_config failed for '{dev_name}': {err}")
+    });
+    let rollback = workflow.rollback_config().unwrap_or_else(|err| {
+        panic!("scenario '{label}': rollback_config failed for '{dev_name}': {err}")
+    });
+    let future = base_tree.future(rem, true).unwrap_or_else(|err| {
+        panic!("scenario '{label}': future(remediation) failed for '{dev_name}': {err}")
+    });
+    let _diff = future.unified_diff(&pert_tree);
+    let _rolled_back = future.future(rollback, true).unwrap_or_else(|err| {
+        panic!("scenario '{label}': future(rollback) failed for '{dev_name}': {err}")
+    });
+    let _rem_text = workflow.remediation_text(&[], &[]).unwrap_or_else(|err| {
+        panic!("scenario '{label}': remediation_text failed for '{dev_name}': {err}")
+    });
+    let _roll_text = workflow.rollback_text(&[], &[]).unwrap_or_else(|err| {
+        panic!("scenario '{label}': rollback_text failed for '{dev_name}': {err}")
+    });
+    let _ = workflow.remediation_netconf_xml(None);
+    let _ = workflow.remediation_gnmi(None);
+
+    let json_text = to_json(&base_tree, Some(2));
+    let _ = from_json(base_tree.driver.clone(), &json_text, None);
+    if let Ok(xml_text) = to_xml(&base_tree) {
+        let _ = from_xml(base_tree.driver.clone(), &xml_text, None);
+    }
+}
+
+fn verify_ipv4_acl_intern(
+    label: &str,
+    dev_name: &str,
+    store: &mut AclStore,
+    acl: &hier_config_ir::IpAccessList,
+) {
+    let c1 = store.intern_ipv4(acl);
+    let c2 = store.intern_ipv4(acl);
+    assert!(
+        Arc::ptr_eq(&c1, &c2),
+        "scenario '{label}': AclStore::intern_ipv4 not deterministic for '{dev_name}' ACL '{}'",
+        acl.name
+    );
+    let c3 = store.intern_arc_ipv4(&c1);
+    assert!(
+        Arc::ptr_eq(&c1, &c3),
+        "scenario '{label}': AclStore::intern_arc_ipv4 not deterministic for '{dev_name}' ACL '{}'",
+        acl.name
+    );
+    assert_eq!(
+        c1.to_ip_access_list(),
+        *acl,
+        "scenario '{label}': CanonicalIpv4Acl round-trip mismatch for '{dev_name}' ACL '{}'",
+        acl.name
+    );
+    let matcher = c1.to_soa_matcher();
+    assert_eq!(matcher.len(), acl.lines.len());
+    let _ = matcher.first_match(
+        Ipv4Addr::new(10, 0, 0, 1).to_bits(),
+        Ipv4Addr::new(10, 0, 1, 1).to_bits(),
+        6,
+        54321,
+        443,
+    );
+}
+
+fn verify_ipv6_acl_intern(
+    label: &str,
+    dev_name: &str,
+    store: &mut AclStore,
+    acl: &hier_config_ir::Ipv6AccessList,
+) {
+    let c1 = store.intern_ipv6(acl);
+    let c2 = store.intern_ipv6(acl);
+    assert!(
+        Arc::ptr_eq(&c1, &c2),
+        "scenario '{label}': AclStore::intern_ipv6 not deterministic for '{dev_name}' ACL '{}'",
+        acl.name
+    );
+    let c3 = store.intern_arc_ipv6(&c1);
+    assert!(
+        Arc::ptr_eq(&c1, &c3),
+        "scenario '{label}': AclStore::intern_arc_ipv6 not deterministic for '{dev_name}' ACL '{}'",
+        acl.name
+    );
+    assert_eq!(
+        c1.to_ipv6_access_list(),
+        *acl,
+        "scenario '{label}': CanonicalIpv6Acl round-trip mismatch for '{dev_name}' ACL '{}'",
+        acl.name
+    );
+}
+
+/// Verifies deterministic `AclStore` interning, canonical reconstruction, and
+/// `SoaIpv4AclMatcher` compilation across all ACLs in `snapshot`.
+fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot) {
+    let mut store = AclStore::new();
+    let mut v4_seen = 0usize;
+    let mut v6_seen = 0usize;
+
+    for (dev_name, dev_cfg) in snapshot.devices() {
+        for acl in dev_cfg.model.ipv4_acls.values() {
+            v4_seen += 1;
+            verify_ipv4_acl_intern(label, dev_name, &mut store, acl);
+        }
+        for acl in dev_cfg.model.ipv6_acls.values() {
+            v6_seen += 1;
+            verify_ipv6_acl_intern(label, dev_name, &mut store, acl);
+        }
+    }
+
+    assert_eq!(
+        store.unique_count(),
+        store.unique_ipv4_count() + store.unique_ipv6_count()
+    );
+    if v4_seen > 0 {
+        assert!(store.unique_ipv4_count() > 0);
+        assert!(store.total_interned_bytes() > 0);
+    }
+    if v6_seen > 0 {
+        assert!(store.unique_ipv6_count() > 0);
+    }
+    let _ = store.unique_line_count();
+}
+
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn build_snapshot_from_resolved(
     label: &str,
     scenario: &DeclarativeScenario,
-    devices: &[(String, DevicePlatform, String)],
+    devices: &[ResolvedDevice],
     layer1_edges: &[ScenarioLayer1Edge],
     lowering_mode: LoweringMode,
     require_identical_emit: bool,
@@ -534,12 +759,17 @@ fn build_snapshot_from_resolved(
         mode: lowering_mode,
     };
 
-    for (dev_name, dev_platform, text) in devices {
-        let neutral = match *dev_platform {
+    for dev in devices {
+        let dev_name = dev.name.as_str();
+        let text = dev.text.as_str();
+        let neutral = match dev.platform {
             DevicePlatform::Core(platform) => {
                 let tree = Tree::from_str(platform, text).unwrap_or_else(|err| {
                     panic!("scenario '{label}': parse failed for '{dev_name}': {err}")
                 });
+                if lowering_mode == LoweringMode::Full {
+                    exercise_tree_view_and_dump(label, dev_name, &tree);
+                }
                 let lowered = lower_tree_with_opts(&tree, opts).unwrap_or_else(|err| {
                     panic!("scenario '{label}': lower failed for '{dev_name}': {err}")
                 });
@@ -568,6 +798,22 @@ fn build_snapshot_from_resolved(
                                         "scenario '{label}': same-vendor AuditDropResidual render failed for '{dev_name}': {err}"
                                     )
                                 });
+                    }
+                    for target_raw in &dev.render_targets {
+                        let DevicePlatform::Core(target_platform) = parse_platform(target_raw)
+                        else {
+                            panic!(
+                                "scenario '{label}': render_target '{target_raw}' on '{dev_name}' must be a core Platform"
+                            );
+                        };
+                        let rendered =
+                            render_tree(&lowered, target_platform, RenderMode::AuditDropResidual)
+                                .unwrap_or_else(|err| {
+                                    panic!(
+                                        "scenario '{label}': cross-vendor render from '{dev_name}' to '{target_raw}' failed: {err}"
+                                    )
+                                });
+                        let _ = rendered.tree.dump_simple(false);
                     }
                 }
                 lowered
@@ -626,6 +872,33 @@ fn build_snapshot_from_resolved(
             let raw = serde_json::to_string(gcp).expect("serialize gcp_json");
             load_gcp_json_into_snapshot(&mut snapshot, &raw)
                 .unwrap_or_else(|err| panic!("scenario '{label}': load_gcp_json failed: {err}"));
+        }
+    }
+
+    if let Some(fwm) = &scenario.firewall_manager {
+        if let Some(panorama) = &fwm.panorama_json {
+            let raw = serde_json::to_string(panorama).expect("serialize panorama_json");
+            let export = parse_panorama_export_json(&raw).unwrap_or_else(|err| {
+                panic!("scenario '{label}': parse_panorama_export_json failed: {err}")
+            });
+            let flattened = flatten_panorama_all(&export).unwrap_or_else(|err| {
+                panic!("scenario '{label}': flatten_panorama_all failed: {err}")
+            });
+            for (dev_name, cfg) in flattened {
+                snapshot = snapshot.with_device(dev_name, cfg);
+            }
+        }
+        if let Some(fmg) = &fwm.fortimanager_json {
+            let raw = serde_json::to_string(fmg).expect("serialize fortimanager_json");
+            let adom = parse_fortimanager_adom_json(&raw).unwrap_or_else(|err| {
+                panic!("scenario '{label}': parse_fortimanager_adom_json failed: {err}")
+            });
+            let flattened = flatten_fortimanager_all(&adom).unwrap_or_else(|err| {
+                panic!("scenario '{label}': flatten_fortimanager_all failed: {err}")
+            });
+            for (dev_name, cfg) in flattened {
+                snapshot = snapshot.with_device(dev_name, cfg);
+            }
         }
     }
 
@@ -698,13 +971,10 @@ fn build_snapshot_from_resolved(
 
 fn apply_perturbation(
     scenario_name: &str,
-    base_devices: &[(String, DevicePlatform, String)],
+    base_devices: &[ResolvedDevice],
     base_edges: &[ScenarioLayer1Edge],
     pert: &ScenarioPerturbation,
-) -> (
-    Vec<(String, DevicePlatform, String)>,
-    Vec<ScenarioLayer1Edge>,
-) {
+) -> (Vec<ResolvedDevice>, Vec<ScenarioLayer1Edge>) {
     let mut devices = base_devices.to_vec();
     let mut replacements: Vec<&CliReplacement> = Vec::new();
     if let Some(single) = &pert.replace_cli {
@@ -713,20 +983,21 @@ fn apply_perturbation(
     replacements.extend(pert.replace_clis.iter());
 
     for rep in replacements {
-        let Some((_, _, text)) = devices.iter_mut().find(|(name, _, _)| name == &rep.device) else {
+        let Some(dev) = devices.iter_mut().find(|d| d.name == rep.device) else {
             panic!(
                 "scenario '{scenario_name}' perturbation '{}': unknown device '{}'",
                 pert.id, rep.device
             );
         };
         assert!(
-            text.contains(&rep.target),
-            "scenario '{scenario_name}' perturbation '{}': target {:?} not found in device '{}' config:\n{text}",
+            dev.text.contains(&rep.target),
+            "scenario '{scenario_name}' perturbation '{}': target {:?} not found in device '{}' config:\n{}",
             pert.id,
             rep.target,
-            rep.device
+            rep.device,
+            dev.text
         );
-        *text = text.replacen(&rep.target, &rep.replacement, 1);
+        dev.text = dev.text.replacen(&rep.target, &rep.replacement, 1);
     }
 
     let mut edges = base_edges.to_vec();
@@ -765,12 +1036,30 @@ fn table_to_maps(table: &AnswerTable) -> Vec<BTreeMap<String, serde_json::Value>
         .collect()
 }
 
+fn exercise_answer_table_helpers(scenario_name: &str, question: &str, table: &AnswerTable) {
+    if table.is_empty() {
+        return;
+    }
+    let json = table.to_json().unwrap_or_else(|err| {
+        panic!("scenario '{scenario_name}' [{question}]: AnswerTable::to_json failed: {err}")
+    });
+    assert_ne!(json, "");
+    let json_val = table.to_json_value().unwrap_or_else(|err| {
+        panic!("scenario '{scenario_name}' [{question}]: AnswerTable::to_json_value failed: {err}")
+    });
+    assert!(json_val.is_object());
+    assert_ne!(table.columns(), []);
+    assert_eq!(table.rows().len(), table.len());
+    assert_eq!(table.iter().count(), table.len());
+}
+
 fn assert_table_expectation(
     scenario_name: &str,
     question: &str,
     table: &AnswerTable,
     expect: &CheckExpectation,
 ) {
+    exercise_answer_table_helpers(scenario_name, question, table);
     let actual_rows = table_to_maps(table);
     if let Some(expected_count) = expect.row_count {
         assert_eq!(
@@ -2677,7 +2966,7 @@ fn collect_scenario_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn run_state_with_multiplier(
     label: &str,
     scenario: &DeclarativeScenario,
-    devices: &[(String, DevicePlatform, String)],
+    devices: &[ResolvedDevice],
     edges: &[ScenarioLayer1Edge],
     checks: &[ScenarioCheck],
     require_identical_emit: bool,
@@ -2695,6 +2984,9 @@ fn run_state_with_multiplier(
     );
     let ref_dataplane = Dataplane::from_snapshot(&ref_snapshot);
     let is_v2 = scenario.schema_version >= 2;
+    if is_v2 {
+        verify_snapshot_acl_store(label, &ref_snapshot);
+    }
 
     // Invariants 2 & 3: explicit checks + concrete<->symbolic witness replay.
     for check in checks {
@@ -2805,6 +3097,21 @@ fn run_all_native_declarative_json_scenarios() {
             let (pert_devices, pert_edges) =
                 apply_perturbation(&scenario.name, &base_devices, &scenario.layer1_edges, pert);
             let pert_label = format!("{}::{}", scenario.name, pert.id);
+            if scenario.schema_version >= 2 {
+                for (base_dev, pert_dev) in base_devices.iter().zip(pert_devices.iter()) {
+                    if base_dev.text != pert_dev.text
+                        && let DevicePlatform::Core(platform) = pert_dev.platform
+                    {
+                        verify_perturbation_workflow(
+                            &pert_label,
+                            &pert_dev.name,
+                            platform,
+                            &base_dev.text,
+                            &pert_dev.text,
+                        );
+                    }
+                }
+            }
             let pert_emit = pert.require_identical_neutral_emit.unwrap_or(base_emit);
             let _ = run_state_with_multiplier(
                 &pert_label,
@@ -2871,4 +3178,91 @@ fn extended_platform_parsing_and_ipv6_header_constraints() {
     let mut arena = BddArena::new();
     let bdd = h.encode(&mut arena).expect("encode ipv6 header constraint");
     assert_ne!(bdd, BddArena::FALSE);
+}
+
+#[test]
+fn firewall_manager_and_render_targets_schema_hooks() {
+    let raw = serde_json::json!({
+        "schema_version": 2,
+        "name": "fwm_and_render_targets_smoke",
+        "devices": [
+            {
+                "name": "r1",
+                "platform": "CISCO_IOS",
+                "config": "hostname r1\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n no shutdown\n",
+                "render_targets": ["ARISTA_EOS", "JUNIPER_JUNOS"]
+            }
+        ],
+        "firewall_manager": {
+            "panorama_json": {
+                "device_groups": {
+                    "Shared": {
+                        "addresses": [
+                            { "name": "corp-net", "ip_netmask": "10.10.0.0/16" }
+                        ],
+                        "pre_rules": [
+                            {
+                                "name": "allow-https",
+                                "from_zones": ["trust"],
+                                "to_zones": ["untrust"],
+                                "source_addresses": ["corp-net"],
+                                "destination_addresses": ["any"],
+                                "services": ["tcp/443"],
+                                "action": "allow"
+                            }
+                        ]
+                    }
+                },
+                "devices": {
+                    "pan-fw1": {
+                        "device_group": "Shared",
+                        "zones": ["trust", "untrust"]
+                    }
+                }
+            },
+            "fortimanager_json": {
+                "name": "root",
+                "addresses": [
+                    { "name": "branch-net", "subnet": "10.20.0.0/16" }
+                ],
+                "policy_packages": {
+                    "BranchPkg": {
+                        "policies": [
+                            {
+                                "name": "branch-allow",
+                                "srcintf": ["lan"],
+                                "dstintf": ["wan"],
+                                "srcaddr": ["branch-net"],
+                                "dstaddr": ["all"],
+                                "service": ["HTTPS"],
+                                "action": "accept"
+                            }
+                        ]
+                    }
+                },
+                "devices": {
+                    "fgt-fw1": {
+                        "policy_package": "BranchPkg",
+                        "zones": ["lan", "wan"]
+                    }
+                }
+            }
+        },
+        "checks": []
+    });
+    let scenario: DeclarativeScenario =
+        serde_json::from_value(raw).expect("parse DeclarativeScenario with firewall_manager");
+    let resolved = resolve_device_configs(Path::new("."), &scenario);
+    let snapshot = build_snapshot_from_resolved(
+        &scenario.name,
+        &scenario,
+        &resolved,
+        &scenario.layer1_edges,
+        LoweringMode::Full,
+        false,
+    );
+    assert!(snapshot.devices().contains_key("r1"));
+    assert!(snapshot.devices().contains_key("pan-fw1"));
+    assert!(snapshot.devices().contains_key("fgt-fw1"));
+    verify_snapshot_acl_store(&scenario.name, &snapshot);
 }
