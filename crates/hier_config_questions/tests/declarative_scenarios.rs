@@ -28,12 +28,13 @@ use hier_config_cloud::{
     load_aws_json_into_snapshot, load_azure_json_into_snapshot, load_gcp_json_into_snapshot,
 };
 use hier_config_codecs::{
-    emit_a10_slb, emit_f5_bigip_lb, emit_haproxy_lb, emit_linux_network_config, emit_palo_alto_set,
-    flatten_fortimanager_all, flatten_panorama_all, lower_tree_with_opts, parse_a10_slb,
-    parse_checkpoint_config, parse_cisco_asa_config, parse_f5_bigip_lb, parse_f5_tmsh_config,
-    parse_fastpath_config, parse_fortimanager_adom_json, parse_frr_cumulus_sonic_config,
-    parse_haproxy_lb, parse_linux_network_config, parse_mrv_config, parse_nokia_sros_config,
-    parse_palo_alto_config, parse_panorama_export_json, render_tree,
+    detect_platform_override, emit_a10_slb, emit_f5_bigip_lb, emit_haproxy_lb,
+    emit_linux_network_config, emit_palo_alto_set, flatten_fortimanager_all, flatten_panorama_all,
+    lower_tree_with_opts, parse_a10_slb, parse_checkpoint_config, parse_cisco_asa_config,
+    parse_f5_bigip_lb, parse_f5_tmsh_config, parse_fastpath_config, parse_fortimanager_adom_json,
+    parse_frr_cumulus_sonic_config, parse_haproxy_lb, parse_linux_network_config, parse_mrv_config,
+    parse_nokia_sros_config, parse_palo_alto_config, parse_panorama_export_json,
+    preprocess_config_text, render_tree,
 };
 use hier_config_core::{
     Platform, Tree, WorkflowRemediation, config_view, from_dump, from_json, from_xml, to_json,
@@ -48,7 +49,7 @@ use hier_config_dataplane::{
 use hier_config_ir::{
     AclAction, AclStore, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, IsisLevel, LinkSlaMetrics,
     LoweringMode, LoweringOptions, NeutralConfig, NeutralDeviceConfig, PortRange, RenderMode,
-    RoutePolicyAction, RoutePolicyContext,
+    RoutePolicyAction, RoutePolicyContext, SdWanOverlayConfig, TransparentBridgeChain,
 };
 use hier_config_questions::{
     A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion, AdjacencyProtocol,
@@ -70,20 +71,26 @@ use hier_config_questions::{
     NodePropertiesQuestion, OspfAreaConfigurationQuestion, OspfEdgesQuestion,
     OspfInterfaceConfigurationQuestion, OspfProcessConfigurationQuestion,
     OspfSessionCompatibilityQuestion, OutliersQuestion, ParseWarningQuestion, PrefixTracerQuestion,
-    ReachabilityQuestion, ReferencedStructuresQuestion, ResolveInterfaceSpecifierQuestion,
-    ResolveIpSpecifierQuestion, ResolveNodeSpecifierQuestion, RoutePolicyDirection, RoutesQuestion,
-    SdWanPathsQuestion, SearchFiltersQuestion, SearchRoutePoliciesQuestion,
-    SnmpCommunityClientsQuestion, StpTopologyQuestion, SubnetMultipathConsistencyQuestion,
-    SwitchedVlanPropertiesQuestion, TestFiltersQuestion, TestRoutePoliciesQuestion,
+    ReachabilityQuestion, ReferencedStructuresQuestion, ResolveFilterSpecifierQuestion,
+    ResolveInterfaceSpecifierQuestion, ResolveIpSpecifierQuestion,
+    ResolveIpsOfLocationSpecifierQuestion, ResolveLocationSpecifierQuestion,
+    ResolveNodeSpecifierQuestion, RoutePolicyDirection, RoutesQuestion, SdWanPathsQuestion,
+    SearchFiltersQuestion, SearchRoutePoliciesQuestion, SnmpCommunityClientsQuestion,
+    StpTopologyQuestion, SubnetMultipathConsistencyQuestion, SwitchedVlanPropertiesQuestion,
+    TestFiltersQuestion, TestRoutePoliciesQuestion, TracerouteQuestion,
     TransferBddValidationQuestion, UndefinedReferencesQuestion, UniqueIpAssignmentsQuestion,
     UnknownsLedger, UnusedStructuresQuestion, UserProvidedLayer1EdgesQuestion,
     ViConversionStatusQuestion, ViConversionWarningQuestion, ViModelQuestion,
     VirtualServersQuestion, VrrpHsrpPropertiesQuestion, VrrpPropertiesQuestion, VxlanEdgesQuestion,
-    VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
+    VxlanVniPropertiesQuestion, ZonePoliciesQuestion, assert_all_flows_accepted,
+    assert_no_flows_accepted, assert_no_shadowed_filter_lines, assert_qos_class,
+    assert_stateful_bidirectional_reachability, assert_stp_port_state, assert_stp_root_bridge,
+    assert_traffic_traverses_nfv, assert_vip_reaches_backends, assert_zero_undefined_references,
 };
 use hier_config_topology::{
     ExternalBgpAnnouncement, HostEndpoint, IsdbServiceEndpoint, Layer1Edge, Layer1Topology,
-    NetworkSnapshot, NodeInterface, OperationalFactBundle,
+    NetworkSnapshot, NodeInterface, OperationalFactBundle, StpPortRole,
+    apply_isp_configuration_json,
 };
 use serde::Deserialize;
 
@@ -108,6 +115,8 @@ struct DeclarativeScenario {
     cloud: Option<ScenarioCloud>,
     #[serde(default)]
     firewall_manager: Option<ScenarioFirewallManager>,
+    #[serde(default)]
+    isp_configuration: Option<serde_json::Value>,
     #[serde(default)]
     external_bgp_announcements: Vec<ExternalBgpAnnouncement>,
     #[serde(default)]
@@ -150,6 +159,10 @@ struct ScenarioDevice {
     config_file: Option<String>,
     #[serde(default)]
     render_targets: Vec<String>,
+    #[serde(default)]
+    transparent_bridges: Vec<serde_json::Value>,
+    #[serde(default)]
+    sdwan_overlay: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -430,6 +443,8 @@ struct ResolvedDevice {
     platform: DevicePlatform,
     text: String,
     render_targets: Vec<String>,
+    transparent_bridges: Vec<TransparentBridgeChain>,
+    sdwan_overlay: Option<SdWanOverlayConfig>,
 }
 
 fn resolve_device_configs(
@@ -459,11 +474,33 @@ fn resolve_device_configs(
                     scenario.name, dev.name
                 ),
             };
+            let transparent_bridges: Vec<TransparentBridgeChain> = dev
+                .transparent_bridges
+                .iter()
+                .map(|v| {
+                    serde_json::from_value(v.clone()).unwrap_or_else(|err| {
+                        panic!(
+                            "scenario '{}': invalid transparent_bridges entry on '{}': {err}",
+                            scenario.name, dev.name
+                        )
+                    })
+                })
+                .collect();
+            let sdwan_overlay: Option<SdWanOverlayConfig> = dev.sdwan_overlay.as_ref().map(|v| {
+                serde_json::from_value(v.clone()).unwrap_or_else(|err| {
+                    panic!(
+                        "scenario '{}': invalid sdwan_overlay on '{}': {err}",
+                        scenario.name, dev.name
+                    )
+                })
+            });
             ResolvedDevice {
                 name: dev.name.clone(),
                 platform,
                 text,
                 render_targets: dev.render_targets.clone(),
+                transparent_bridges,
+                sdwan_overlay,
             }
         })
         .collect()
@@ -762,11 +799,26 @@ fn build_snapshot_from_resolved(
     for dev in devices {
         let dev_name = dev.name.as_str();
         let text = dev.text.as_str();
-        let neutral = match dev.platform {
+        let mut neutral = match dev.platform {
             DevicePlatform::Core(platform) => {
-                let tree = Tree::from_str(platform, text).unwrap_or_else(|err| {
-                    panic!("scenario '{label}': parse failed for '{dev_name}': {err}")
-                });
+                let effective_platform =
+                    if lowering_mode == LoweringMode::Full && !require_identical_emit {
+                        detect_platform_override(platform, text)
+                    } else {
+                        platform
+                    };
+                let preprocessed;
+                let effective_text =
+                    if lowering_mode == LoweringMode::Full && !require_identical_emit {
+                        preprocessed = preprocess_config_text(effective_platform, text);
+                        preprocessed.as_str()
+                    } else {
+                        text
+                    };
+                let tree =
+                    Tree::from_str(effective_platform, effective_text).unwrap_or_else(|err| {
+                        panic!("scenario '{label}': parse failed for '{dev_name}': {err}")
+                    });
                 if lowering_mode == LoweringMode::Full {
                     exercise_tree_view_and_dump(label, dev_name, &tree);
                 }
@@ -776,28 +828,37 @@ fn build_snapshot_from_resolved(
                 if lowering_mode == LoweringMode::Full {
                     if require_identical_emit {
                         verify_strict_neutral_identical_emit(
-                            label, dev_name, platform, text, &tree, &lowered,
+                            label,
+                            dev_name,
+                            effective_platform,
+                            effective_text,
+                            &tree,
+                            &lowered,
                         );
                     } else if scenario.schema_version >= 2 {
-                        let rendered_strict = render_tree(&lowered, platform, RenderMode::Strict)
-                            .unwrap_or_else(|err| {
-                                panic!(
-                                    "scenario '{label}': same-vendor Strict render failed for '{dev_name}': {err}"
-                                )
-                            });
-                        if !normalize_cli_lines(text).is_empty() {
+                        let rendered_strict =
+                            render_tree(&lowered, effective_platform, RenderMode::Strict)
+                                .unwrap_or_else(|err| {
+                                    panic!(
+                                        "scenario '{label}': same-vendor Strict render failed for '{dev_name}': {err}"
+                                    )
+                                });
+                        if !normalize_cli_lines(effective_text).is_empty() {
                             assert!(
                                 !rendered_strict.tree.dump_simple(false).is_empty(),
                                 "scenario '{label}': same-vendor Strict render produced empty output for '{dev_name}'"
                             );
                         }
-                        let _rendered_audit =
-                            render_tree(&lowered, platform, RenderMode::AuditDropResidual)
-                                .unwrap_or_else(|err| {
-                                    panic!(
-                                        "scenario '{label}': same-vendor AuditDropResidual render failed for '{dev_name}': {err}"
-                                    )
-                                });
+                        let _rendered_audit = render_tree(
+                            &lowered,
+                            effective_platform,
+                            RenderMode::AuditDropResidual,
+                        )
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "scenario '{label}': same-vendor AuditDropResidual render failed for '{dev_name}': {err}"
+                            )
+                        });
                     }
                     for target_raw in &dev.render_targets {
                         let DevicePlatform::Core(target_platform) = parse_platform(target_raw)
@@ -843,6 +904,15 @@ fn build_snapshot_from_resolved(
                 neutral
             }
         };
+        if !dev.transparent_bridges.is_empty() {
+            neutral
+                .model
+                .transparent_bridges
+                .extend(dev.transparent_bridges.iter().cloned());
+        }
+        if let Some(sdwan) = &dev.sdwan_overlay {
+            neutral.model.sdwan_overlay = Some(sdwan.clone());
+        }
         snapshot = snapshot.with_device(dev_name, neutral);
     }
 
@@ -900,6 +970,13 @@ fn build_snapshot_from_resolved(
                 snapshot = snapshot.with_device(dev_name, cfg);
             }
         }
+    }
+
+    if let Some(isp_json) = &scenario.isp_configuration {
+        let raw = serde_json::to_string(isp_json).expect("serialize isp_configuration");
+        let _summary = apply_isp_configuration_json(&mut snapshot, &raw).unwrap_or_else(|err| {
+            panic!("scenario '{label}': apply_isp_configuration_json failed: {err}")
+        });
     }
 
     for announcement in &scenario.external_bgp_announcements {
@@ -1040,6 +1117,7 @@ fn exercise_answer_table_helpers(scenario_name: &str, question: &str, table: &An
     if table.is_empty() {
         return;
     }
+    assert_ne!(table.question(), "");
     let json = table.to_json().unwrap_or_else(|err| {
         panic!("scenario '{scenario_name}' [{question}]: AnswerTable::to_json failed: {err}")
     });
@@ -1051,6 +1129,22 @@ fn exercise_answer_table_helpers(scenario_name: &str, question: &str, table: &An
     assert_ne!(table.columns(), []);
     assert_eq!(table.rows().len(), table.len());
     assert_eq!(table.iter().count(), table.len());
+    if let Some(first_row) = table.row_at(0) {
+        assert!(!first_row.is_empty());
+        assert_ne!(first_row.len(), 0);
+        for col in table.columns() {
+            if let Some(val) = first_row.get(&col.name) {
+                let _ = val.to_string();
+                let _ = val.is_null();
+                let _ = val.as_bool();
+                let _ = val.as_u64();
+                let _ = val.as_i64();
+                let _ = val.as_str();
+                let _ = val.as_list();
+                let _ = val.as_map();
+            }
+        }
+    }
 }
 
 fn assert_table_expectation(
@@ -1786,7 +1880,22 @@ fn run_overlay_security_check(
                 .and_then(|v| v.as_str())
                 .expect("linux_tc_qos requires interface");
             let flow = parse_flow_from_params(p);
-            LinuxTcQosQuestion::new(node, interface, flow).execute(dataplane)
+            let mut q = LinuxTcQosQuestion::new(node, interface, flow);
+            if let Some(dscp) = p
+                .get("dscp")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u8::try_from(n).ok())
+            {
+                q = q.with_dscp(dscp);
+            }
+            if let Some(fwmark) = p
+                .get("fwmark")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+            {
+                q = q.with_fwmark(fwmark);
+            }
+            q.execute(dataplane)
         }
         "compare_filters" => {
             let mut q = CompareFiltersQuestion::new();
@@ -2560,6 +2669,39 @@ fn run_introspection_audit_check(
                 .execute(snapshot)
                 .expect("resolve_ip_specifier execute")
         }
+        "resolve_filter_specifier" => {
+            let spec = p
+                .get("filters")
+                .or_else(|| p.get("specifier"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("/.*/");
+            let mut q = ResolveFilterSpecifierQuestion::new(spec);
+            if let Some(node_spec) = p.get("nodes").and_then(|v| v.as_str()) {
+                q = q.with_nodes(node_spec);
+            }
+            q.execute(snapshot)
+                .expect("resolve_filter_specifier execute")
+        }
+        "resolve_location_specifier" => {
+            let spec = p
+                .get("locations")
+                .or_else(|| p.get("specifier"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("/.*/");
+            ResolveLocationSpecifierQuestion::new(spec)
+                .execute(snapshot)
+                .expect("resolve_location_specifier execute")
+        }
+        "resolve_ips_of_location_specifier" => {
+            let spec = p
+                .get("locations")
+                .or_else(|| p.get("specifier"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("/.*/");
+            ResolveIpsOfLocationSpecifierQuestion::new(spec)
+                .execute(snapshot)
+                .expect("resolve_ips_of_location_specifier execute")
+        }
         "init_issues" => {
             let mut q = InitIssuesQuestion::new();
             if !nodes.is_empty() {
@@ -2639,6 +2781,171 @@ fn run_introspection_audit_check(
     true
 }
 
+fn parse_stp_port_role(raw: &str) -> StpPortRole {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "root" => StpPortRole::Root,
+        "designated" => StpPortRole::Designated,
+        "blocked" => StpPortRole::Blocked,
+        other => panic!("unsupported StpPortRole '{other}'"),
+    }
+}
+
+fn build_flow_assertion_table(dataplane: &Dataplane, p: &serde_json::Value) -> AnswerTable {
+    if p.get("source_question").and_then(|v| v.as_str()) == Some("traceroute") {
+        let start = parse_start_location(p);
+        let flow = parse_flow_from_params(p);
+        return TracerouteQuestion::new(start, flow).execute(dataplane);
+    }
+    let headers = parse_header_constraint(p);
+    let mut q = ReachabilityQuestion::new().with_headers(headers);
+    if p.get("start_node").is_some() {
+        q = q.with_start_location(parse_start_location(p));
+    }
+    q.execute(dataplane)
+        .expect("reachability execute for assertion")
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn run_assertion_check(
+    scenario_name: &str,
+    snapshot: &NetworkSnapshot,
+    dataplane: &Dataplane,
+    p: &serde_json::Value,
+    expect: &CheckExpectation,
+) {
+    let kind = p
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .expect("assertions check requires params.kind");
+    let result = match kind.trim().to_ascii_lowercase().as_str() {
+        "all_flows_accepted" => {
+            let table = build_flow_assertion_table(dataplane, p);
+            assert_all_flows_accepted(&table)
+        }
+        "no_flows_accepted" => {
+            let table = build_flow_assertion_table(dataplane, p);
+            assert_no_flows_accepted(&table)
+        }
+        "no_shadowed_filter_lines" => {
+            let mut q = FilterLineReachabilityQuestion::new();
+            let nodes = param_str_list(p, "nodes");
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            let table = q
+                .execute(snapshot)
+                .expect("filter_line_reachability execute for assertion");
+            assert_no_shadowed_filter_lines(&table)
+        }
+        "zero_undefined_references" => {
+            let table = UndefinedReferencesQuestion::new().execute(snapshot);
+            assert_zero_undefined_references(&table)
+        }
+        "traffic_traverses_nfv" => {
+            let start = parse_start_location(p);
+            let flow = parse_flow_from_params(p);
+            let nfv_node = p
+                .get("nfv_node")
+                .and_then(|v| v.as_str())
+                .expect("traffic_traverses_nfv requires nfv_node");
+            assert_traffic_traverses_nfv(dataplane, &start, flow, nfv_node)
+        }
+        "stp_root_bridge" => {
+            let vlan = p
+                .get("vlan")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok())
+                .expect("stp_root_bridge requires vlan");
+            let expected_root = p
+                .get("expected_root")
+                .or_else(|| p.get("root_bridge"))
+                .and_then(|v| v.as_str())
+                .expect("stp_root_bridge requires expected_root");
+            let table = StpTopologyQuestion::new().execute_on_dataplane(dataplane);
+            assert_stp_root_bridge(&table, vlan, expected_root)
+        }
+        "stp_port_state" => {
+            let vlan = p
+                .get("vlan")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok())
+                .expect("stp_port_state requires vlan");
+            let node = p
+                .get("node")
+                .and_then(|v| v.as_str())
+                .expect("stp_port_state requires node");
+            let interface = p
+                .get("interface")
+                .and_then(|v| v.as_str())
+                .expect("stp_port_state requires interface");
+            let role_raw = p
+                .get("expected_role")
+                .or_else(|| p.get("role"))
+                .and_then(|v| v.as_str())
+                .expect("stp_port_state requires expected_role");
+            let table = StpTopologyQuestion::new().execute_on_dataplane(dataplane);
+            assert_stp_port_state(&table, vlan, node, interface, parse_stp_port_role(role_raw))
+        }
+        "stateful_bidirectional_reachability" => {
+            let start = parse_start_location(p);
+            let flow = parse_flow_from_params(p);
+            assert_stateful_bidirectional_reachability(dataplane, &start, flow)
+        }
+        "vip_reaches_backends" => {
+            let start = parse_start_location(p);
+            let flow = parse_flow_from_params(p);
+            let expected_backends = param_ip_list(p, "expected_backends");
+            assert_vip_reaches_backends(dataplane, &start, flow, &expected_backends)
+        }
+        "qos_class" => {
+            let node = p
+                .get("node")
+                .and_then(|v| v.as_str())
+                .expect("qos_class requires node");
+            let interface = p
+                .get("interface")
+                .and_then(|v| v.as_str())
+                .expect("qos_class requires interface");
+            let flow = parse_flow_from_params(p);
+            let mut q = LinuxTcQosQuestion::new(node, interface, flow);
+            if let Some(dscp) = p
+                .get("dscp")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u8::try_from(n).ok())
+            {
+                q = q.with_dscp(dscp);
+            }
+            if let Some(fwmark) = p
+                .get("fwmark")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+            {
+                q = q.with_fwmark(fwmark);
+            }
+            let table = q.execute(dataplane);
+            let expected_class = p.get("expected_class").and_then(|v| v.as_str());
+            let max_priority = p
+                .get("max_priority")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            let min_rate_bps = p
+                .get("min_rate_bps")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            assert_qos_class(&table, expected_class, max_priority, min_rate_bps)
+        }
+        other => panic!("scenario '{scenario_name}' [assertions]: unsupported kind '{other}'"),
+    };
+    let expected_passed = expect.passed.unwrap_or(true);
+    let _formatted = format!("{result}");
+    assert_eq!(result.is_passed(), result.passed);
+    assert_eq!(result.is_failed(), !result.passed);
+    assert_eq!(
+        result.passed, expected_passed,
+        "scenario '{scenario_name}' [assertions:{kind}]: expected passed={expected_passed}, got {result}"
+    );
+}
+
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn run_check(
     scenario_name: &str,
@@ -2681,6 +2988,60 @@ fn run_check(
             }
             let table = q.execute(dataplane);
             assert_table_expectation(scenario_name, "bgp_rib", &table, &check.expect);
+        }
+        "assertions" => {
+            run_assertion_check(scenario_name, snapshot, dataplane, p, &check.expect);
+        }
+        "layer1_edges" => {
+            let mut q = EdgesQuestion::new(EdgeType::Layer1);
+            let nodes = param_str_list(p, "nodes");
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            if let Some(limit) = p
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                q = q.with_limit(limit);
+            }
+            let table = q.execute_dataplane(dataplane);
+            assert_table_expectation(scenario_name, "layer1_edges", &table, &check.expect);
+        }
+        "layer2_edges" => {
+            let mut q = EdgesQuestion::new(EdgeType::Layer2);
+            let nodes = param_str_list(p, "nodes");
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            if let Some(summary) = p.get("summary").and_then(serde_json::Value::as_bool) {
+                q = q.with_summary(summary);
+            }
+            if let Some(limit) = p
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                q = q.with_limit(limit);
+            }
+            let table = q.execute_dataplane(dataplane);
+            assert_table_expectation(scenario_name, "layer2_edges", &table, &check.expect);
+        }
+        "layer2_summary_edges" => {
+            let mut q = EdgesQuestion::new(EdgeType::Layer2).with_summary(true);
+            let nodes = param_str_list(p, "nodes");
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            if let Some(limit) = p
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                q = q.with_limit(limit);
+            }
+            let table = q.execute_dataplane(dataplane);
+            assert_table_expectation(scenario_name, "layer2_summary_edges", &table, &check.expect);
         }
         "layer3_edges" => {
             let table = EdgesQuestion::new(EdgeType::Layer3).execute(snapshot);
@@ -2815,6 +3176,60 @@ fn run_check(
                     );
                 }
             }
+        }
+        "reachability_epistemic" => {
+            let start = parse_start_location(p);
+            let headers = parse_header_constraint(p);
+            let mut q = ReachabilityQuestion::new()
+                .with_start_location(start)
+                .with_headers(headers);
+            if let Some(max_hops) = p
+                .get("max_hops")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                q = q.with_max_hops(max_hops);
+            }
+            let (table, ledger) = q
+                .execute_with_epistemic(dataplane)
+                .expect("reachability_epistemic execute");
+            if let Some(exp_verdict) = &check.expect.verdict {
+                assert_eq!(
+                    ledger.verdict,
+                    parse_verdict(exp_verdict),
+                    "scenario '{scenario_name}' [reachability_epistemic]: verdict mismatch; entries={:?}",
+                    ledger.entries
+                );
+            }
+            assert_table_expectation(
+                scenario_name,
+                "reachability_epistemic",
+                &table,
+                &check.expect,
+            );
+        }
+        "traceroute_question" => {
+            let start = parse_start_location(p);
+            let flow = parse_flow_from_params(p);
+            let mut q = TracerouteQuestion::new(start, flow);
+            if let Some(max_hops) = p
+                .get("max_hops")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                q = q.with_max_hops(max_hops);
+            }
+            let (table, ledger) = q.execute_with_epistemic(dataplane);
+            let _verdict_info = q.epistemic_verdict_for_trace(dataplane);
+            if let Some(exp_verdict) = &check.expect.verdict {
+                assert_eq!(
+                    ledger.verdict,
+                    parse_verdict(exp_verdict),
+                    "scenario '{scenario_name}' [traceroute_question]: verdict mismatch; entries={:?}",
+                    ledger.entries
+                );
+            }
+            assert_table_expectation(scenario_name, "traceroute_question", &table, &check.expect);
         }
         "traceroute" => {
             let start = parse_start_location(p);
@@ -3265,4 +3680,138 @@ fn firewall_manager_and_render_targets_schema_hooks() {
     assert!(snapshot.devices().contains_key("pan-fw1"));
     assert!(snapshot.devices().contains_key("fgt-fw1"));
     verify_snapshot_acl_store(&scenario.name, &snapshot);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn isp_nfv_sdwan_assertions_and_epistemic_schema_hooks() {
+    let raw = serde_json::json!({
+        "schema_version": 2,
+        "name": "isp_nfv_sdwan_assertions_smoke",
+        "require_identical_neutral_emit": false,
+        "devices": [
+            {
+                "name": "r1",
+                "platform": "CISCO_IOS",
+                "config": "hostname r1\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.252\n no shutdown\ninterface Loopback0\n ip address 192.0.2.1 255.255.255.255\n no shutdown\nrouter bgp 65001\n neighbor 10.0.0.2 remote-as 65500\n",
+                "transparent_bridges": [
+                    {
+                        "name": "inline-fw",
+                        "ingress_iface": "GigabitEthernet0/1",
+                        "egress_iface": "GigabitEthernet0/2",
+                        "fail_open": true
+                    }
+                ],
+                "sdwan_overlay": {
+                    "system_ip": "192.0.2.1",
+                    "site_id": 1,
+                    "topology_mode": { "mode": "full_mesh" },
+                    "tlocs": [
+                        {
+                            "interface": "GigabitEthernet0/0",
+                            "color": "mpls",
+                            "encapsulation": "ipsec"
+                        }
+                    ]
+                }
+            }
+        ],
+        "isp_configuration": {
+            "borderInterfaces": [
+                {
+                    "borderInterface": {
+                        "hostname": "r1",
+                        "interface": "GigabitEthernet0/0"
+                    }
+                }
+            ]
+        },
+        "checks": [
+            {
+                "question": "resolve_filter_specifier",
+                "params": { "filters": "/.*/" },
+                "expect": { "row_count": 0 }
+            },
+            {
+                "question": "resolve_location_specifier",
+                "params": { "locations": "r1" },
+                "expect": { "min_rows": 1 }
+            },
+            {
+                "question": "resolve_ips_of_location_specifier",
+                "params": { "locations": "r1" },
+                "expect": { "min_rows": 1 }
+            },
+            {
+                "question": "layer1_edges",
+                "params": { "limit": 10 },
+                "expect": { "min_rows": 1 }
+            },
+            {
+                "question": "layer2_edges",
+                "params": { "limit": 10 },
+                "expect": { "min_rows": 0 }
+            },
+            {
+                "question": "layer2_summary_edges",
+                "params": { "limit": 10 },
+                "expect": { "min_rows": 0 }
+            },
+            {
+                "question": "traceroute_question",
+                "params": {
+                    "start_node": "r1",
+                    "src_ip": "192.0.2.1",
+                    "dst_ip": "10.0.0.2"
+                },
+                "expect": { "min_rows": 1 }
+            },
+            {
+                "question": "reachability_epistemic",
+                "params": {
+                    "start_node": "r1",
+                    "dst_ip": "10.0.0.2/32"
+                },
+                "expect": { "min_rows": 1 }
+            },
+            {
+                "question": "assertions",
+                "params": {
+                    "kind": "all_flows_accepted",
+                    "start_node": "r1",
+                    "dst_ip": "10.0.0.2/32"
+                },
+                "expect": { "passed": true }
+            },
+            {
+                "question": "assertions",
+                "params": { "kind": "no_shadowed_filter_lines" },
+                "expect": { "passed": true }
+            },
+            {
+                "question": "assertions",
+                "params": { "kind": "zero_undefined_references" },
+                "expect": { "passed": true }
+            }
+        ]
+    });
+    let scenario: DeclarativeScenario =
+        serde_json::from_value(raw).expect("parse DeclarativeScenario with new schema hooks");
+    let resolved = resolve_device_configs(Path::new("."), &scenario);
+    let snapshot = build_snapshot_from_resolved(
+        &scenario.name,
+        &scenario,
+        &resolved,
+        &scenario.layer1_edges,
+        LoweringMode::Full,
+        false,
+    );
+    assert!(snapshot.devices().contains_key("r1"));
+    assert!(snapshot.devices().contains_key("isp_65500"));
+    assert_eq!(snapshot.devices()["r1"].model.transparent_bridges.len(), 1);
+    assert!(snapshot.devices()["r1"].model.sdwan_overlay.is_some());
+    let dp = Dataplane::from_snapshot(&snapshot);
+    for check in &scenario.checks {
+        run_check(&scenario.name, &snapshot, &dp, check, false);
+    }
 }
