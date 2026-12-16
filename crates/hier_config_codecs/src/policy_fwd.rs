@@ -583,6 +583,41 @@ where
         return true;
     }
 
+    if is_inside && tokens[4] == "route-map" && tokens.len() >= 8 {
+        let rm_name = tokens[5];
+        let target_kind = tokens[6];
+        let target_val = tokens[7];
+        let (vrf, overload) = parse_nat_tail(&tokens[8..]);
+        let (pool_name, interface) = match target_kind {
+            "pool" => (Some(target_val.to_string()), None),
+            "interface" => (None, Some(canonicalize_iface(target_val))),
+            _ => return false,
+        };
+        let rule_name = format!("nat_inside_route_map:{rm_name}:{rule_idx}");
+        model.structure_references.push(StructureRef {
+            target: StructureId::new(StructureKind::RoutePolicy, rm_name),
+            context: format!("nat_rule {rule_name}"),
+            line_text: Some(text.to_string()),
+        });
+        model.nat_rules.push(NatRule {
+            name: rule_name,
+            direction: NatDirection::Source,
+            kind: NatKind::DynamicPool,
+            match_acl: None,
+            match_prefix: None,
+            translated_prefix: None,
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name,
+            interface,
+            vrf,
+            overload,
+        });
+        consumed.mark(node_id);
+        return true;
+    }
+
     false
 }
 
@@ -743,13 +778,26 @@ fn emit_nat_rules(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
                 }
             }
             (NatDirection::Source, NatKind::DynamicPool) => {
-                let Some(acl) = &rule.match_acl else {
-                    continue;
-                };
-                if let Some(pool) = &rule.pool_name {
-                    format!("ip nat inside source list {acl} pool {pool}")
-                } else if let Some(iface) = &rule.interface {
-                    format!("ip nat inside source list {acl} interface {iface}")
+                if let Some(acl) = &rule.match_acl {
+                    if let Some(pool) = &rule.pool_name {
+                        format!("ip nat inside source list {acl} pool {pool}")
+                    } else if let Some(iface) = &rule.interface {
+                        format!("ip nat inside source list {acl} interface {iface}")
+                    } else {
+                        continue;
+                    }
+                } else if let Some(rm_name) = rule
+                    .name
+                    .strip_prefix("nat_inside_route_map:")
+                    .and_then(|s| s.rsplit_once(':').map(|(rm, _)| rm))
+                {
+                    if let Some(pool) = &rule.pool_name {
+                        format!("ip nat inside source route-map {rm_name} pool {pool}")
+                    } else if let Some(iface) = &rule.interface {
+                        format!("ip nat inside source route-map {rm_name} interface {iface}")
+                    } else {
+                        continue;
+                    }
                 } else {
                     continue;
                 }

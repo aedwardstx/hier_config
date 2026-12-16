@@ -1197,10 +1197,22 @@ fn lower_ipv4_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
         DEFAULT_VRF.to_string()
     };
 
-    let Ok(prefix) = tokens[idx].parse::<Ipv4Prefix>() else {
+    let prefix = if let Ok(p) = tokens[idx].parse::<Ipv4Prefix>() {
+        idx += 1;
+        p
+    } else if idx + 1 < tokens.len()
+        && let (Ok(net), Ok(mask)) = (
+            tokens[idx].parse::<Ipv4Addr>(),
+            tokens[idx + 1].parse::<Ipv4Addr>(),
+        )
+        && let Some(plen) = mask_to_prefix_len(mask)
+        && let Ok(p) = Ipv4Prefix::new(net, plen)
+    {
+        idx += 2;
+        p
+    } else {
         return false;
     };
-    idx += 1;
     if idx >= tokens.len() {
         return false;
     }
@@ -1214,8 +1226,7 @@ fn lower_ipv4_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
             address: IpAddr::V4(ip),
         }
     } else {
-        let iface = canonicalize_eos_interface_name(tokens[idx]);
-        idx += 1;
+        let iface = parse_eos_route_interface(&tokens, &mut idx);
         if idx < tokens.len()
             && let Ok(ip) = tokens[idx].parse::<Ipv4Addr>()
         {
@@ -1285,8 +1296,7 @@ fn lower_ipv6_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
             address: IpAddr::V6(ip),
         }
     } else {
-        let iface = canonicalize_eos_interface_name(tokens[idx]);
-        idx += 1;
+        let iface = parse_eos_route_interface(&tokens, &mut idx);
         if idx < tokens.len()
             && let Ok(ip) = tokens[idx].parse::<Ipv6Addr>()
         {
@@ -1323,6 +1333,39 @@ fn lower_ipv6_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
     true
 }
 
+fn parse_eos_route_interface(tokens: &[&str], idx: &mut usize) -> String {
+    let first = tokens[*idx];
+    *idx += 1;
+    let is_split_prefix = matches!(
+        first.to_ascii_lowercase().as_str(),
+        "ethernet"
+            | "eth"
+            | "et"
+            | "management"
+            | "mgmt"
+            | "ma"
+            | "port-channel"
+            | "po"
+            | "vlan"
+            | "vl"
+            | "loopback"
+            | "lo"
+            | "tunnel"
+            | "tu"
+            | "vxlan"
+    );
+    if is_split_prefix
+        && *idx < tokens.len()
+        && tokens[*idx].starts_with(|c: char| c.is_ascii_digit())
+        && tokens[*idx].parse::<IpAddr>().is_err()
+    {
+        let combined = format!("{first}{}", tokens[*idx]);
+        *idx += 1;
+        return canonicalize_eos_interface_name(&combined);
+    }
+    canonicalize_eos_interface_name(first)
+}
+
 fn parse_route_suffix(tokens: &[&str]) -> Option<(Option<u8>, Option<u32>, Option<u32>)> {
     let mut admin_distance = None;
     let mut tag = None;
@@ -1336,6 +1379,9 @@ fn parse_route_suffix(tokens: &[&str]) -> Option<(Option<u8>, Option<u32>, Optio
         } else if tokens[i] == "track" {
             let val = tokens.get(i + 1)?.parse::<u32>().ok()?;
             track_id = Some(val);
+            i += 2;
+        } else if tokens[i] == "name" {
+            let _label = tokens.get(i + 1)?;
             i += 2;
         } else if let Ok(ad) = tokens[i].parse::<u8>()
             && admin_distance.is_none()
@@ -1644,6 +1690,27 @@ fn parse_acl_tail_options(tokens: &[&str]) -> Option<AclTailOptions> {
             "log" => {
                 log = true;
                 i += 1;
+            }
+            "tracked" => {
+                i += 1;
+            }
+            "ttl" | "hop-limit" => {
+                let op = *tokens.get(i + 1)?;
+                match op {
+                    "eq" | "neq" | "gt" | "lt" => {
+                        let _val = tokens.get(i + 2)?.parse::<u8>().ok()?;
+                        i += 3;
+                    }
+                    "range" => {
+                        let lo = tokens.get(i + 2)?.parse::<u8>().ok()?;
+                        let hi = tokens.get(i + 3)?.parse::<u8>().ok()?;
+                        if lo > hi {
+                            return None;
+                        }
+                        i += 4;
+                    }
+                    _ => return None,
+                }
             }
             "syn" => {
                 tcp_bits |= TcpFlags::SYN;

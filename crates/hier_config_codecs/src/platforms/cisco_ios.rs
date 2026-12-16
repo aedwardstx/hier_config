@@ -1244,6 +1244,9 @@ fn parse_ipv4_static_route(text: &str) -> Option<StaticRoute> {
     idx += 2;
 
     let target = *tokens.get(idx)?;
+    if target.eq_ignore_ascii_case("permanent") {
+        return None;
+    }
     idx += 1;
     let next_hop = if target.eq_ignore_ascii_case("null0") {
         StaticRouteNextHop::Discard
@@ -1294,6 +1297,9 @@ fn parse_ipv6_static_route(text: &str) -> Option<StaticRoute> {
     idx += 1;
 
     let target = *tokens.get(idx)?;
+    if target.eq_ignore_ascii_case("permanent") {
+        return None;
+    }
     idx += 1;
     let next_hop = if target.eq_ignore_ascii_case("null0") {
         StaticRouteNextHop::Discard
@@ -1347,6 +1353,8 @@ fn parse_route_options(tokens: &[&str]) -> Option<(Option<u8>, Option<u32>, Opti
             }
             track_id = Some(val);
             idx += 2;
+        } else if tokens[idx].eq_ignore_ascii_case("permanent") {
+            idx += 1;
         } else if let Ok(dist) = tokens[idx].parse::<u8>() {
             if admin_distance.is_some() {
                 return None;
@@ -4952,6 +4960,15 @@ fn lower_isis_process(
         let child = tree.arena[child_id].text.trim();
         if lower_isis_child(child, &mut proc, model) {
             consumed.mark(child_id);
+        } else if child.starts_with("address-family ") {
+            for grand_id in tree.arena[child_id].children.iter() {
+                let grand = tree.arena[grand_id].text.trim();
+                if grand.starts_with("redistribute ") {
+                    record_isis_route_map_refs(grand, &proc.tag, "redistribute", model);
+                } else if grand.starts_with("fast-reroute per-prefix ") {
+                    record_isis_route_map_refs(grand, &proc.tag, "fast-reroute", model);
+                }
+            }
         }
     }
 
@@ -5002,14 +5019,37 @@ fn lower_isis_child(child: &str, proc: &mut IsisProcess, model: &mut NeutralConf
         }
     }
     if child == "redistribute connected" || child.starts_with("redistribute connected ") {
+        record_isis_route_map_refs(child, &proc.tag, "redistribute", model);
         proc.redistribute_connected = true;
         return true;
     }
     if child == "redistribute static" || child.starts_with("redistribute static ") {
+        record_isis_route_map_refs(child, &proc.tag, "redistribute", model);
         proc.redistribute_static = true;
         return true;
     }
+    if child.starts_with("redistribute ") {
+        record_isis_route_map_refs(child, &proc.tag, "redistribute", model);
+        return false;
+    }
+    if child.starts_with("fast-reroute per-prefix ") {
+        record_isis_route_map_refs(child, &proc.tag, "fast-reroute", model);
+        return false;
+    }
     false
+}
+
+fn record_isis_route_map_refs(line: &str, proc_tag: &str, ctx: &str, model: &mut NeutralConfig) {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if pair[0] == "route-map" && !pair[1].is_empty() {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, pair[1]),
+                context: format!("router isis {proc_tag} {ctx}"),
+                line_text: Some(line.to_string()),
+            });
+        }
+    }
 }
 
 fn emit_interface_isis(

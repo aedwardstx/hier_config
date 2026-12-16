@@ -411,6 +411,8 @@ fn lower_xr_root_node(
         lower_xr_as_path_set(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("community-set ") {
         lower_xr_community_set(tree, child_id, rest.trim(), model, consumed);
+    } else if let Some(rest) = text.strip_prefix("extcommunity-set ") {
+        lower_xr_extcommunity_set(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("route-policy ") {
         lower_xr_route_policy(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("router bgp ") {
@@ -1569,42 +1571,61 @@ fn lower_xr_prefix_set(
         let Some(child) = tree.get(cid) else {
             continue;
         };
-        let line = child.text.trim().trim_end_matches(',');
-        if line == "end-set" {
+        let raw_line = child.text.split('#').next().unwrap_or("").trim();
+        if raw_line.is_empty() || raw_line == "end-set" {
             consumed.mark(cid);
             continue;
         }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        let Some(prefix) = tokens.first().and_then(|s| s.parse::<IpPrefix>().ok()) else {
-            all_ok = false;
-            continue;
-        };
-        let mut min_len = None;
-        let mut max_len = None;
-        let mut idx = 1;
-        while idx < tokens.len() {
-            match tokens.get(idx).copied() {
-                Some("ge") => {
-                    min_len = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok());
-                    idx += 2;
-                }
-                Some("le") => {
-                    max_len = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok());
-                    idx += 2;
-                }
-                _ => {
-                    idx += 1;
+        let mut line_ok = true;
+        let mut parsed_any = false;
+        for part in raw_line.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let tokens: Vec<&str> = item.split_whitespace().collect();
+            let Some(prefix) = tokens.first().and_then(|s| s.parse::<IpPrefix>().ok()) else {
+                line_ok = false;
+                continue;
+            };
+            let mut min_len = None;
+            let mut max_len = None;
+            let mut idx = 1;
+            while idx < tokens.len() {
+                match tokens.get(idx).copied() {
+                    Some("ge") => {
+                        min_len = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok());
+                        idx += 2;
+                    }
+                    Some("le") => {
+                        max_len = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok());
+                        idx += 2;
+                    }
+                    Some("eq") => {
+                        let exact = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok());
+                        min_len = exact;
+                        max_len = exact;
+                        idx += 2;
+                    }
+                    _ => {
+                        idx += 1;
+                    }
                 }
             }
+            entries.push(PrefixListEntry {
+                sequence: None,
+                action: AclAction::Permit,
+                prefix,
+                min_prefix_len: min_len,
+                max_prefix_len: max_len,
+            });
+            parsed_any = true;
         }
-        entries.push(PrefixListEntry {
-            sequence: None,
-            action: AclAction::Permit,
-            prefix,
-            min_prefix_len: min_len,
-            max_prefix_len: max_len,
-        });
-        consumed.mark(cid);
+        if line_ok && parsed_any {
+            consumed.mark(cid);
+        } else {
+            all_ok = false;
+        }
     }
     if all_ok {
         consumed.mark(node_id);
@@ -1792,23 +1813,119 @@ fn lower_xr_community_set(
     );
 }
 
+fn lower_xr_extcommunity_set(
+    tree: &Tree,
+    node_id: NodeId,
+    rest: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (kind, name) = match tokens.as_slice() {
+        [kind, name] if matches!(*kind, "rt" | "soo" | "opaque" | "cost" | "bandwidth") => {
+            (*kind, *name)
+        }
+        _ => return,
+    };
+    let mut entries = Vec::new();
+    let mut expanded = false;
+    let mut all_ok = true;
+    for cid in tree.arena[node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let raw_line = child.text.split('#').next().unwrap_or("").trim();
+        let line = raw_line.trim_end_matches(',').trim();
+        if line.is_empty() || line == "end-set" {
+            consumed.mark(cid);
+            continue;
+        }
+        if let Some(regex_rest) = line
+            .strip_prefix("ios-regex ")
+            .or_else(|| line.strip_prefix("dfa-regex "))
+        {
+            let pat = regex_rest
+                .trim()
+                .trim_matches('\'')
+                .trim_matches('"')
+                .to_string();
+            if !pat.is_empty() {
+                expanded = true;
+                entries.push(CommunityListEntry {
+                    action: AclAction::Permit,
+                    communities: vec![pat],
+                });
+                consumed.mark(cid);
+                continue;
+            }
+            all_ok = false;
+            continue;
+        }
+        let comms: Vec<String> = line
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("{kind}:{t}"))
+            .collect();
+        if comms.is_empty() {
+            all_ok = false;
+            continue;
+        }
+        entries.push(CommunityListEntry {
+            action: AclAction::Permit,
+            communities: comms,
+        });
+        consumed.mark(cid);
+    }
+    if all_ok {
+        consumed.mark(node_id);
+    }
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::CommunityList, name));
+    consumed.record_definition(
+        StructureId::new(StructureKind::CommunityList, name),
+        node_id,
+    );
+    model.community_lists.insert(
+        name.to_string(),
+        CommunityList {
+            name: name.to_string(),
+            expanded,
+            entries,
+        },
+    );
+}
+
 fn emit_xr_community_sets(
     tree: &mut Tree,
     lists: &BTreeMap<String, CommunityList>,
 ) -> Result<(), RenderError> {
     for cl in lists.values() {
-        let header_id = tree.add_child(
-            tree.root,
-            &format!("community-set {}", cl.name),
-            false,
-            false,
-        )?;
+        let is_rt_extcomm = !cl.expanded
+            && !cl.entries.is_empty()
+            && cl.entries.iter().all(|e| {
+                !e.communities.is_empty() && e.communities.iter().all(|c| c.starts_with("rt:"))
+            });
+        let header = if is_rt_extcomm {
+            format!("extcommunity-set rt {}", cl.name)
+        } else {
+            format!("community-set {}", cl.name)
+        };
+        let header_id = tree.add_child(tree.root, &header, false, false)?;
         for entry in &cl.entries {
             if entry.communities.is_empty() {
                 continue;
             }
             let line = if cl.expanded {
                 format!("ios-regex '{}'", entry.communities.join(" "))
+            } else if is_rt_extcomm {
+                entry
+                    .communities
+                    .iter()
+                    .map(|c| c.strip_prefix("rt:").unwrap_or(c.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             } else {
                 entry.communities.join(" ")
             };
@@ -1843,6 +1960,30 @@ fn lower_xr_route_policy(
     }
     if all_ok {
         consumed.mark(node_id);
+    }
+    for stmt in &statements {
+        for pl in stmt
+            .match_prefix_lists
+            .iter()
+            .chain(&stmt.match_not_prefix_lists)
+        {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::PrefixList, pl),
+                context: format!("route-policy {name}"),
+                line_text: None,
+            });
+        }
+        for cl in stmt
+            .match_communities
+            .iter()
+            .chain(&stmt.match_not_communities)
+        {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::CommunityList, cl),
+                context: format!("route-policy {name}"),
+                line_text: None,
+            });
+        }
     }
     model
         .defined_structures
@@ -1954,11 +2095,19 @@ fn lower_xr_rpl_branch_children(
 }
 
 fn parse_rpl_condition(cond: &str, stmt: &mut RoutePolicyStatement) -> bool {
-    let clauses: Vec<&str> = cond.split(" and ").map(str::trim).collect();
+    let mut trimmed = cond.trim();
+    while trimmed.starts_with('(') && trimmed.ends_with(')') {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+    let clauses: Vec<&str> = trimmed.split(" and ").map(str::trim).collect();
     if clauses.is_empty() {
         return false;
     }
     for clause in clauses {
+        let mut clause = clause;
+        while clause.starts_with('(') && clause.ends_with(')') {
+            clause = clause[1..clause.len() - 1].trim();
+        }
         let (negated, inner) = clause
             .strip_prefix("not ")
             .map_or((false, clause), |rest| (true, rest.trim()));
@@ -1969,7 +2118,11 @@ fn parse_rpl_condition(cond: &str, stmt: &mut RoutePolicyStatement) -> bool {
             } else {
                 stmt.match_prefix_lists.push(set_name.to_string());
             }
-        } else if let Some(cl_name) = inner.strip_prefix("community matches-any ") {
+        } else if let Some(cl_name) = inner
+            .strip_prefix("community matches-any ")
+            .or_else(|| inner.strip_prefix("extcommunity rt matches-any "))
+            .or_else(|| inner.strip_prefix("extcommunity rt matches-every "))
+        {
             let cl_name = cl_name.trim();
             if negated {
                 stmt.match_not_communities.push(cl_name.to_string());
@@ -2270,7 +2423,16 @@ fn lower_xr_bgp(
             proc.multipath_relax = true;
             consumed.mark(cid);
         } else if line == "address-family ipv4 unicast" || line == "address-family ipv6 unicast" {
-            if lower_xr_bgp_af(tree, cid, &mut proc, consumed) {
+            if lower_xr_bgp_af(tree, cid, &mut proc, model, consumed) {
+                consumed.mark(cid);
+            } else {
+                all_ok = false;
+            }
+        } else if let Some(vrf_name) = line.strip_prefix("vrf ")
+            && !vrf_name.trim().is_empty()
+            && !vrf_name.trim().contains(char::is_whitespace)
+        {
+            if lower_xr_bgp_vrf_stanza(tree, cid, local_as, vrf_name.trim(), model, consumed) {
                 consumed.mark(cid);
             } else {
                 all_ok = false;
@@ -2302,10 +2464,79 @@ fn lower_xr_bgp(
     model.bgp_processes.push(proc);
 }
 
+fn lower_xr_bgp_vrf_stanza(
+    tree: &Tree,
+    vrf_id: NodeId,
+    local_as: u32,
+    vrf_name: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let mut vrf_proc = BgpProcess::new(local_as);
+    vrf_proc.vrf = vrf_name.to_string();
+    model.structure_references.push(StructureRef {
+        target: StructureId::new(StructureKind::Vrf, vrf_name),
+        context: format!("router bgp {local_as} vrf"),
+        line_text: Some(format!("vrf {vrf_name}")),
+    });
+
+    let mut vrf_ok = true;
+    for cid in tree.arena[vrf_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let line = child.text.trim();
+        if let Some(rid_s) = line.strip_prefix("bgp router-id ")
+            && let Ok(rid) = rid_s.trim().parse::<Ipv4Addr>()
+        {
+            vrf_proc.router_id = Some(rid);
+            consumed.mark(cid);
+        } else if let Some(rd_s) = line.strip_prefix("rd ") {
+            let rd = rd_s.trim();
+            if !rd.is_empty()
+                && let Some(vrf) = model.vrfs.get_mut(vrf_name)
+            {
+                vrf.route_distinguisher = Some(rd.to_string());
+                consumed.mark(cid);
+            } else {
+                vrf_ok = false;
+            }
+        } else if line == "address-family ipv4 unicast" || line == "address-family ipv6 unicast" {
+            if lower_xr_bgp_af(tree, cid, &mut vrf_proc, model, consumed) {
+                consumed.mark(cid);
+            } else {
+                vrf_ok = false;
+            }
+        } else if let Some(pg_name) = line.strip_prefix("neighbor-group ")
+            && !pg_name.trim().is_empty()
+            && !pg_name.trim().contains(char::is_whitespace)
+        {
+            if lower_xr_bgp_peer_group_stanza(tree, cid, pg_name.trim(), &mut vrf_proc, consumed) {
+                consumed.mark(cid);
+            } else {
+                vrf_ok = false;
+            }
+        } else if let Some(ip_s) = line.strip_prefix("neighbor ")
+            && let Ok(peer_ip) = ip_s.trim().parse::<IpAddr>()
+        {
+            if lower_xr_bgp_neighbor_stanza(tree, cid, peer_ip, &mut vrf_proc, consumed) {
+                consumed.mark(cid);
+            } else {
+                vrf_ok = false;
+            }
+        } else {
+            vrf_ok = false;
+        }
+    }
+    model.bgp_processes.push(vrf_proc);
+    vrf_ok
+}
+
 fn lower_xr_bgp_af(
     tree: &Tree,
     af_id: NodeId,
     proc: &mut BgpProcess,
+    model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let mut af_ok = true;
@@ -2329,8 +2560,30 @@ fn lower_xr_bgp_af(
         } else if af_line == "redistribute connected" {
             proc.redistribute_connected = true;
             consumed.mark(af_cid);
+        } else if let Some(rp_name) = af_line.strip_prefix("redistribute connected route-policy ")
+            && !rp_name.trim().is_empty()
+            && !rp_name.trim().contains(char::is_whitespace)
+        {
+            proc.redistribute_connected = true;
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, rp_name.trim()),
+                context: format!("router bgp {} vrf {} redistribute", proc.local_as, proc.vrf),
+                line_text: Some(af_line.to_string()),
+            });
+            consumed.mark(af_cid);
         } else if af_line == "redistribute static" {
             proc.redistribute_static = true;
+            consumed.mark(af_cid);
+        } else if let Some(rp_name) = af_line.strip_prefix("redistribute static route-policy ")
+            && !rp_name.trim().is_empty()
+            && !rp_name.trim().contains(char::is_whitespace)
+        {
+            proc.redistribute_static = true;
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, rp_name.trim()),
+                context: format!("router bgp {} vrf {} redistribute", proc.local_as, proc.vrf),
+                line_text: Some(af_line.to_string()),
+            });
             consumed.mark(af_cid);
         } else {
             af_ok = false;
@@ -2609,17 +2862,76 @@ fn lower_xr_bgp_neighbor_line(
     false
 }
 
+fn emit_xr_bgp_af_body(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+    always_emit: bool,
+) -> Result<(), RenderError> {
+    let has_af_content = proc.maximum_paths.is_some()
+        || !proc.networks.is_empty()
+        || proc.redistribute_connected
+        || proc.redistribute_static;
+    if !always_emit && !has_af_content {
+        return Ok(());
+    }
+    let af_id = tree.add_child(parent_id, "address-family ipv4 unicast", false, false)?;
+    if let Some(mp) = proc.maximum_paths {
+        tree.add_child(af_id, &format!("maximum-paths ebgp {mp}"), false, false)?;
+    }
+    for net in &proc.networks {
+        tree.add_child(af_id, &format!("network {net}"), false, false)?;
+    }
+    if proc.redistribute_connected {
+        tree.add_child(af_id, "redistribute connected", false, false)?;
+    }
+    if proc.redistribute_static {
+        tree.add_child(af_id, "redistribute static", false, false)?;
+    }
+    Ok(())
+}
+
+fn emit_xr_bgp_vrf_process(
+    tree: &mut Tree,
+    bgp_nodes: &mut BTreeMap<u32, NodeId>,
+    proc: &BgpProcess,
+) -> Result<(), RenderError> {
+    let bgp_id = if let Some(&id) = bgp_nodes.get(&proc.local_as) {
+        id
+    } else {
+        let id = tree.add_child(
+            tree.root,
+            &format!("router bgp {}", proc.local_as),
+            false,
+            false,
+        )?;
+        bgp_nodes.insert(proc.local_as, id);
+        id
+    };
+    let vrf_id = tree.add_child(bgp_id, &format!("vrf {}", proc.vrf), false, false)?;
+    if let Some(rid) = proc.router_id {
+        tree.add_child(vrf_id, &format!("bgp router-id {rid}"), false, false)?;
+    }
+    emit_xr_bgp_af_body(tree, vrf_id, proc, false)?;
+    for pg in proc.peer_groups.values() {
+        emit_xr_bgp_peer_group(tree, vrf_id, pg)?;
+    }
+    for nbr in proc.neighbors.values() {
+        emit_xr_bgp_neighbor(tree, vrf_id, nbr)?;
+    }
+    Ok(())
+}
+
 fn emit_xr_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), RenderError> {
-    for proc in procs {
-        if proc.vrf != DEFAULT_VRF {
-            continue;
-        }
+    let mut bgp_nodes: BTreeMap<u32, NodeId> = BTreeMap::new();
+    for proc in procs.iter().filter(|p| p.vrf == DEFAULT_VRF) {
         let bgp_id = tree.add_child(
             tree.root,
             &format!("router bgp {}", proc.local_as),
             false,
             false,
         )?;
+        bgp_nodes.insert(proc.local_as, bgp_id);
         if let Some(rid) = proc.router_id {
             tree.add_child(bgp_id, &format!("bgp router-id {rid}"), false, false)?;
         }
@@ -2640,25 +2952,16 @@ fn emit_xr_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), Re
         if proc.multipath_relax {
             tree.add_child(bgp_id, "bgp bestpath as-path multipath-relax", false, false)?;
         }
-        let af_id = tree.add_child(bgp_id, "address-family ipv4 unicast", false, false)?;
-        if let Some(mp) = proc.maximum_paths {
-            tree.add_child(af_id, &format!("maximum-paths ebgp {mp}"), false, false)?;
-        }
-        for net in &proc.networks {
-            tree.add_child(af_id, &format!("network {net}"), false, false)?;
-        }
-        if proc.redistribute_connected {
-            tree.add_child(af_id, "redistribute connected", false, false)?;
-        }
-        if proc.redistribute_static {
-            tree.add_child(af_id, "redistribute static", false, false)?;
-        }
+        emit_xr_bgp_af_body(tree, bgp_id, proc, true)?;
         for pg in proc.peer_groups.values() {
             emit_xr_bgp_peer_group(tree, bgp_id, pg)?;
         }
         for nbr in proc.neighbors.values() {
             emit_xr_bgp_neighbor(tree, bgp_id, nbr)?;
         }
+    }
+    for proc in procs.iter().filter(|p| p.vrf != DEFAULT_VRF) {
+        emit_xr_bgp_vrf_process(tree, &mut bgp_nodes, proc)?;
     }
     Ok(())
 }
