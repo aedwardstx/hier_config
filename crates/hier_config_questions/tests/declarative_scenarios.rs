@@ -27,6 +27,7 @@ use hier_config_cloud::{
     load_aws_json_into_snapshot, load_azure_json_into_snapshot, load_gcp_json_into_snapshot,
 };
 use hier_config_codecs::{
+    emit_a10_slb, emit_f5_bigip_lb, emit_haproxy_lb, emit_linux_network_config, emit_palo_alto_set,
     lower_tree_with_opts, parse_a10_slb, parse_checkpoint_config, parse_cisco_asa_config,
     parse_f5_bigip_lb, parse_f5_tmsh_config, parse_fastpath_config, parse_frr_cumulus_sonic_config,
     parse_haproxy_lb, parse_linux_network_config, parse_mrv_config, parse_nokia_sros_config,
@@ -40,35 +41,40 @@ use hier_config_dataplane::{
     set_test_parallel_threshold,
 };
 use hier_config_ir::{
-    AclAction, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, LinkSlaMetrics, LoweringMode,
-    LoweringOptions, NeutralConfig, NeutralDeviceConfig, PortRange, RenderMode, RoutePolicyAction,
-    RoutePolicyContext,
+    AclAction, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, IsisLevel, LinkSlaMetrics,
+    LoweringMode, LoweringOptions, NeutralConfig, NeutralDeviceConfig, PortRange, RenderMode,
+    RoutePolicyAction, RoutePolicyContext,
 };
 use hier_config_questions::{
-    A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion, AnswerColumn,
-    AnswerColumnType, AnswerRow, AnswerTable, AnswerValue, BgpEdgesQuestion,
+    A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion, AdjacencyProtocol,
+    AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue, BgpEdgesQuestion,
     BgpPeerConfigurationQuestion, BgpProcessConfigurationQuestion, BgpRibQuestion,
     BgpSessionCompatibilityQuestion, BgpSessionStatusQuestion, BidirectionalReachabilityQuestion,
-    BidirectionalTracerouteQuestion, CompareFiltersQuestion, CompareRoutePoliciesQuestion,
-    CompareSameNameQuestion, DefinedStructuresQuestion, DetectLoopsQuestion, EdgeType,
-    EdgesQuestion, EigrpEdgesQuestion, EpistemicVerdict, EvpnL3VniPropertiesQuestion,
-    EvpnRibQuestion, F5BigipVipConfigurationQuestion, FileParseStatusQuestion,
-    FilterLineReachabilityQuestion, FindMatchingFilterLinesQuestion, FleetUnknownsSummaryQuestion,
-    HeaderConstraint, InterfaceMtuQuestion, InterfacePropertiesQuestion, IpOwnersQuestion,
+    BidirectionalTracerouteQuestion, CompareFiltersQuestion, ComparePeerGroupPoliciesQuestion,
+    CompareRoutePoliciesQuestion, CompareSameNameQuestion, DefinedStructuresQuestion,
+    DetectLoopsQuestion, DifferentialReachabilityQuestion, DifferentialRoutesQuestion, EdgeType,
+    EdgesQuestion, EigrpEdgesQuestion, EndpointSelector, EpistemicVerdict,
+    EvpnL3VniPropertiesQuestion, EvpnRibQuestion, F5BigipVipConfigurationQuestion,
+    FileParseStatusQuestion, FilterLineReachabilityQuestion, FilterTableQuestion,
+    FindMatchingFilterLinesQuestion, FleetUnknownsSummaryQuestion, HeaderConstraint,
+    InitIssuesQuestion, InterfaceMtuQuestion, InterfacePropertiesQuestion, IpOwnersQuestion,
     IpsecEdgesQuestion, IpsecSessionStatusQuestion, IsisEdgesQuestion,
-    IsisSessionCompatibilityQuestion, LinuxTcQosQuestion, LpmRoutesQuestion,
-    MlagPropertiesQuestion, MtuComparator, MultipathConsistencyQuestion, NamedStructuresQuestion,
-    NatRulesQuestion, NetworkAuditSuite, NfvChainsQuestion, NodePropertiesQuestion,
-    OspfAreaConfigurationQuestion, OspfEdgesQuestion, OspfInterfaceConfigurationQuestion,
-    OspfProcessConfigurationQuestion, OspfSessionCompatibilityQuestion, OutliersQuestion,
-    PrefixTracerQuestion, ReachabilityQuestion, ReferencedStructuresQuestion,
-    ResolveInterfaceSpecifierQuestion, ResolveIpSpecifierQuestion, ResolveNodeSpecifierQuestion,
-    RoutePolicyDirection, RoutesQuestion, SdWanPathsQuestion, SearchFiltersQuestion,
-    SearchRoutePoliciesQuestion, SnmpCommunityClientsQuestion, StpTopologyQuestion,
+    IsisSessionCompatibilityQuestion, LinuxTcQosQuestion, LoopbackMultipathConsistencyQuestion,
+    LpmRoutesQuestion, MlagPropertiesQuestion, MtuComparator, MultipathConsistencyQuestion,
+    NamedStructuresQuestion, NatRulesQuestion, NetworkAuditSuite, NfvChainsQuestion,
+    NodePropertiesQuestion, OspfAreaConfigurationQuestion, OspfEdgesQuestion,
+    OspfInterfaceConfigurationQuestion, OspfProcessConfigurationQuestion,
+    OspfSessionCompatibilityQuestion, OutliersQuestion, ParseWarningQuestion, PrefixTracerQuestion,
+    ReachabilityQuestion, ReferencedStructuresQuestion, ResolveInterfaceSpecifierQuestion,
+    ResolveIpSpecifierQuestion, ResolveNodeSpecifierQuestion, RoutePolicyDirection, RoutesQuestion,
+    SdWanPathsQuestion, SearchFiltersQuestion, SearchRoutePoliciesQuestion,
+    SnmpCommunityClientsQuestion, StpTopologyQuestion, SubnetMultipathConsistencyQuestion,
     SwitchedVlanPropertiesQuestion, TestFiltersQuestion, TestRoutePoliciesQuestion,
-    UndefinedReferencesQuestion, UniqueIpAssignmentsQuestion, UnknownsLedger,
-    UnusedStructuresQuestion, VirtualServersQuestion, VrrpHsrpPropertiesQuestion,
-    VxlanEdgesQuestion, VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
+    TransferBddValidationQuestion, UndefinedReferencesQuestion, UniqueIpAssignmentsQuestion,
+    UnknownsLedger, UnusedStructuresQuestion, UserProvidedLayer1EdgesQuestion,
+    ViConversionStatusQuestion, ViConversionWarningQuestion, ViModelQuestion,
+    VirtualServersQuestion, VrrpHsrpPropertiesQuestion, VrrpPropertiesQuestion, VxlanEdgesQuestion,
+    VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
 };
 use hier_config_topology::{
     ExternalBgpAnnouncement, HostEndpoint, IsdbServiceEndpoint, Layer1Edge, Layer1Topology,
@@ -537,14 +543,59 @@ fn build_snapshot_from_resolved(
                 let lowered = lower_tree_with_opts(&tree, opts).unwrap_or_else(|err| {
                     panic!("scenario '{label}': lower failed for '{dev_name}': {err}")
                 });
-                if require_identical_emit && lowering_mode == LoweringMode::Full {
-                    verify_strict_neutral_identical_emit(
-                        label, dev_name, platform, text, &tree, &lowered,
-                    );
+                if lowering_mode == LoweringMode::Full {
+                    if require_identical_emit {
+                        verify_strict_neutral_identical_emit(
+                            label, dev_name, platform, text, &tree, &lowered,
+                        );
+                    } else if scenario.schema_version >= 2 {
+                        let rendered_strict = render_tree(&lowered, platform, RenderMode::Strict)
+                            .unwrap_or_else(|err| {
+                                panic!(
+                                    "scenario '{label}': same-vendor Strict render failed for '{dev_name}': {err}"
+                                )
+                            });
+                        if !normalize_cli_lines(text).is_empty() {
+                            assert!(
+                                !rendered_strict.tree.dump_simple(false).is_empty(),
+                                "scenario '{label}': same-vendor Strict render produced empty output for '{dev_name}'"
+                            );
+                        }
+                        let _rendered_audit =
+                            render_tree(&lowered, platform, RenderMode::AuditDropResidual)
+                                .unwrap_or_else(|err| {
+                                    panic!(
+                                        "scenario '{label}': same-vendor AuditDropResidual render failed for '{dev_name}': {err}"
+                                    )
+                                });
+                    }
                 }
                 lowered
             }
-            standalone => parse_standalone_device(label, dev_name, standalone, text),
+            standalone => {
+                let neutral = parse_standalone_device(label, dev_name, standalone, text);
+                if lowering_mode == LoweringMode::Full && scenario.schema_version >= 2 {
+                    match standalone {
+                        DevicePlatform::PaloAlto => {
+                            let _ = emit_palo_alto_set(&neutral.model);
+                        }
+                        DevicePlatform::F5Bigip | DevicePlatform::F5Tmsh => {
+                            let _ = emit_f5_bigip_lb(&neutral.model);
+                        }
+                        DevicePlatform::A10Acos => {
+                            let _ = emit_a10_slb(&neutral.model);
+                        }
+                        DevicePlatform::HaProxy => {
+                            let _ = emit_haproxy_lb(&neutral.model);
+                        }
+                        DevicePlatform::Linux => {
+                            let _ = emit_linux_network_config(&neutral.model);
+                        }
+                        _ => {}
+                    }
+                }
+                neutral
+            }
         };
         snapshot = snapshot.with_device(dev_name, neutral);
     }
@@ -1039,6 +1090,47 @@ fn run_routing_check(
             }
             q.execute(snapshot)
         }
+        "compare_peer_group_policies" => {
+            let peer_group_a = p
+                .get("peer_group_a")
+                .and_then(|v| v.as_str())
+                .expect("compare_peer_group_policies requires peer_group_a");
+            let peer_group_b = p
+                .get("peer_group_b")
+                .and_then(|v| v.as_str())
+                .expect("compare_peer_group_policies requires peer_group_b");
+            let dir = parse_route_policy_direction(
+                p.get("direction").and_then(|v| v.as_str()).unwrap_or("in"),
+            );
+            let mut q = ComparePeerGroupPoliciesQuestion::new(peer_group_a, peer_group_b, dir);
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            if let Some(input) = parse_bgp_route_constraints(p, "input_constraints") {
+                q = q.with_input_constraints(input);
+            }
+            q.execute(snapshot)
+        }
+        "transfer_bdd_validation" => {
+            let mut q = TransferBddValidationQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            let policies = param_str_list(p, "policies");
+            if !policies.is_empty() {
+                q = q.with_policies(policies);
+            }
+            if let Some(retain) = p
+                .get("retain_all_paths")
+                .and_then(serde_json::Value::as_bool)
+            {
+                q = q.with_retain_all_paths(retain);
+            }
+            if let Some(seed) = p.get("seed").and_then(serde_json::Value::as_u64) {
+                q = q.with_seed(seed);
+            }
+            q.execute(snapshot)
+        }
         "test_route_policies" => {
             let ctx = parse_route_policy_context(p);
             let dir = parse_route_policy_direction(
@@ -1272,6 +1364,27 @@ fn run_overlay_security_check(
             }
             q.execute(dataplane)
         }
+        "vrrp_properties" => {
+            let mut q = VrrpPropertiesQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            let interfaces = param_str_list(p, "interfaces");
+            if !interfaces.is_empty() {
+                q = q.with_interfaces(interfaces);
+            }
+            let virtual_addresses = param_ip_list(p, "virtual_addresses");
+            if !virtual_addresses.is_empty() {
+                q = q.with_virtual_addresses(virtual_addresses);
+            }
+            if let Some(exclude_shut) = p
+                .get("exclude_shut_interfaces")
+                .and_then(serde_json::Value::as_bool)
+            {
+                q = q.with_exclude_shut_interfaces(exclude_shut);
+            }
+            q.execute(snapshot)
+        }
         "ipsec_edges" => {
             let mut q = IpsecEdgesQuestion::new();
             if !nodes.is_empty() {
@@ -1436,6 +1549,64 @@ fn run_overlay_security_check(
                 .execute(dataplane)
                 .expect("bidirectional_reachability execute")
         }
+        "loopback_multipath_consistency" => {
+            let mut q = LoopbackMultipathConsistencyQuestion::new();
+            if p.get("start_node").is_some() {
+                q = q.with_start_location(parse_start_location(p));
+            }
+            let target_nodes = {
+                let t = param_str_list(p, "target_nodes");
+                if t.is_empty() { nodes } else { t }
+            };
+            if !target_nodes.is_empty() {
+                q = q.with_target_nodes(target_nodes);
+            }
+            if let Some(max_hops) = p
+                .get("max_hops")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                q = q.with_max_hops(max_hops);
+            }
+            if let Some(max_bdd) = p
+                .get("max_bdd_nodes")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                q = q.with_max_bdd_nodes(max_bdd);
+            }
+            q.execute(dataplane)
+                .expect("loopback_multipath_consistency execute")
+        }
+        "subnet_multipath_consistency" => {
+            let mut q = SubnetMultipathConsistencyQuestion::new();
+            if p.get("start_node").is_some() {
+                q = q.with_start_location(parse_start_location(p));
+            }
+            let target_nodes = {
+                let t = param_str_list(p, "target_nodes");
+                if t.is_empty() { nodes } else { t }
+            };
+            if !target_nodes.is_empty() {
+                q = q.with_target_nodes(target_nodes);
+            }
+            if let Some(max_hops) = p
+                .get("max_hops")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                q = q.with_max_hops(max_hops);
+            }
+            if let Some(max_bdd) = p
+                .get("max_bdd_nodes")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                q = q.with_max_bdd_nodes(max_bdd);
+            }
+            q.execute(dataplane)
+                .expect("subnet_multipath_consistency execute")
+        }
         _ => return false,
     };
     assert_table_expectation(scenario_name, &check.question, &table, &check.expect);
@@ -1487,6 +1658,59 @@ fn run_modeling_coverage_check(
     assert_table_expectation(scenario_name, "modeling_coverage", &table, expect);
 }
 
+fn parse_endpoint_selector(val: &serde_json::Value) -> EndpointSelector {
+    if let Some(s) = val.as_str() {
+        return s
+            .parse::<IpPrefix>()
+            .map_or_else(|_| EndpointSelector::device(s), EndpointSelector::network);
+    }
+    if let Ok(sel) = serde_json::from_value::<EndpointSelector>(val.clone()) {
+        return sel;
+    }
+    if let Some(cidr) = val
+        .get("network")
+        .or_else(|| val.get("cidr"))
+        .and_then(|v| v.as_str())
+    {
+        return EndpointSelector::parse_network(cidr)
+            .unwrap_or_else(|err| panic!("invalid EndpointSelector network '{cidr}': {err}"));
+    }
+    if let Some(dev) = val
+        .get("device")
+        .or_else(|| val.get("node"))
+        .and_then(|v| v.as_str())
+    {
+        if let Some(iface) = val.get("interface").and_then(|v| v.as_str()) {
+            return EndpointSelector::interface(dev, iface);
+        }
+        if let Some(vrf) = val.get("vrf").and_then(|v| v.as_str()) {
+            return EndpointSelector::device_vrf(dev, vrf);
+        }
+        return EndpointSelector::device(dev);
+    }
+    panic!("invalid EndpointSelector JSON: {val}");
+}
+
+fn parse_adjacency_protocol(raw: &str) -> AdjacencyProtocol {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bgp" => AdjacencyProtocol::Bgp,
+        "ospf" => AdjacencyProtocol::Ospf,
+        "isis" => AdjacencyProtocol::Isis,
+        "l3" => AdjacencyProtocol::L3,
+        other => panic!("unsupported AdjacencyProtocol '{other}'"),
+    }
+}
+
+fn parse_isis_level(raw: &str) -> IsisLevel {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "level1" | "l1" | "level_1" => IsisLevel::Level1,
+        "level2" | "l2" | "level_2" => IsisLevel::Level2,
+        "level1_2" | "l1_l2" | "l12" | "level_1_2" => IsisLevel::Level1_2,
+        other => panic!("unsupported IsisLevel '{other}'"),
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn run_audit_suite_check(
     scenario_name: &str,
     snapshot: &NetworkSnapshot,
@@ -1495,7 +1719,25 @@ fn run_audit_suite_check(
     expect: &CheckExpectation,
 ) {
     let mut suite = NetworkAuditSuite::new();
+    if let Some(max_hops) = params
+        .get("max_hops")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+    {
+        suite = suite.with_max_hops(max_hops);
+    }
+    if let Some(max_bdd) = params
+        .get("max_bdd_nodes")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+    {
+        suite = suite.with_max_bdd_nodes(max_bdd);
+    }
+
     let mut check_unused_structures = false;
+    let mut check_bgp_sessions_compatible = false;
+    let mut check_ospf_sessions_compatible = false;
+
     for name in param_str_list(params, "checks") {
         match name.trim().to_ascii_lowercase().as_str() {
             "no_loops" | "no_forwarding_loops" => {
@@ -1510,13 +1752,201 @@ fn run_audit_suite_check(
             "no_unused_structures" => {
                 check_unused_structures = true;
             }
+            "bgp_sessions_compatible" => {
+                check_bgp_sessions_compatible = true;
+            }
+            "ospf_sessions_compatible" => {
+                check_ospf_sessions_compatible = true;
+            }
             other => {
                 panic!("scenario '{scenario_name}' [audit_suite]: unsupported check '{other}'")
             }
         }
     }
 
+    if let Some(assertions) = params.get("assertions").and_then(|v| v.as_array()) {
+        for (idx, item) in assertions.iter().enumerate() {
+            let kind = item
+                .get("type")
+                .and_then(|v| v.as_str())
+                .expect("audit_suite assertion requires 'type'");
+            let default_name = format!("{kind}_{idx}");
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&default_name);
+            let headers = item.get("headers").map(parse_header_constraint);
+            match kind.trim().to_ascii_lowercase().as_str() {
+                "network_can_reach" | "require_reachability" => {
+                    let src = parse_endpoint_selector(
+                        item.get("src")
+                            .expect("require_reachability assertion requires 'src'"),
+                    );
+                    let dst = parse_endpoint_selector(
+                        item.get("dst")
+                            .expect("require_reachability assertion requires 'dst'"),
+                    );
+                    let require_all = item
+                        .get("require_all_headers")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    suite = suite.assert_network_can_reach(name, src, dst, headers, require_all);
+                }
+                "network_cannot_reach" | "forbid_reachability" => {
+                    let src = parse_endpoint_selector(
+                        item.get("src")
+                            .expect("forbid_reachability assertion requires 'src'"),
+                    );
+                    let dst = parse_endpoint_selector(
+                        item.get("dst")
+                            .expect("forbid_reachability assertion requires 'dst'"),
+                    );
+                    suite = suite.assert_network_cannot_reach(name, src, dst, headers);
+                }
+                "require_vrf_isolation" => {
+                    let node_a = item
+                        .get("node_a")
+                        .or_else(|| item.get("device_a"))
+                        .and_then(|v| v.as_str())
+                        .expect("require_vrf_isolation requires node_a/device_a");
+                    let vrf_a = item
+                        .get("vrf_a")
+                        .and_then(|v| v.as_str())
+                        .expect("require_vrf_isolation requires vrf_a");
+                    let node_b = item
+                        .get("node_b")
+                        .or_else(|| item.get("device_b"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(node_a);
+                    let vrf_b = item
+                        .get("vrf_b")
+                        .and_then(|v| v.as_str())
+                        .expect("require_vrf_isolation requires vrf_b");
+                    suite = suite.assert_network_cannot_reach(
+                        name,
+                        EndpointSelector::device_vrf(node_a, vrf_a),
+                        EndpointSelector::device_vrf(node_b, vrf_b),
+                        headers,
+                    );
+                }
+                "bgp_adjacency" => {
+                    let a = item
+                        .get("device_a")
+                        .and_then(|v| v.as_str())
+                        .expect("bgp_adjacency requires device_a");
+                    let b = item
+                        .get("device_b")
+                        .and_then(|v| v.as_str())
+                        .expect("bgp_adjacency requires device_b");
+                    let as_pair = item.get("expected_as_pair").and_then(|v| {
+                        let arr = v.as_array()?;
+                        let a_as = u32::try_from(arr.first()?.as_u64()?).ok()?;
+                        let b_as = u32::try_from(arr.get(1)?.as_u64()?).ok()?;
+                        Some((a_as, b_as))
+                    });
+                    suite = suite.assert_bgp_adjacency(name, a, b, as_pair);
+                }
+                "ospf_adjacency" => {
+                    let a = item
+                        .get("device_a")
+                        .and_then(|v| v.as_str())
+                        .expect("ospf_adjacency requires device_a");
+                    let b = item
+                        .get("device_b")
+                        .and_then(|v| v.as_str())
+                        .expect("ospf_adjacency requires device_b");
+                    let area = item
+                        .get("expected_area")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok());
+                    suite = suite.assert_ospf_adjacency(name, a, b, area);
+                }
+                "isis_adjacency" => {
+                    let a = item
+                        .get("device_a")
+                        .and_then(|v| v.as_str())
+                        .expect("isis_adjacency requires device_a");
+                    let b = item
+                        .get("device_b")
+                        .and_then(|v| v.as_str())
+                        .expect("isis_adjacency requires device_b");
+                    let level = item
+                        .get("expected_level")
+                        .and_then(|v| v.as_str())
+                        .map(parse_isis_level);
+                    suite = suite.assert_isis_adjacency(name, a, b, level);
+                }
+                "l3_adjacency" => {
+                    let a = item
+                        .get("device_a")
+                        .and_then(|v| v.as_str())
+                        .expect("l3_adjacency requires device_a");
+                    let b = item
+                        .get("device_b")
+                        .and_then(|v| v.as_str())
+                        .expect("l3_adjacency requires device_b");
+                    suite = suite.assert_l3_adjacency(name, a, b);
+                }
+                "no_protocol_adjacency" => {
+                    let proto = parse_adjacency_protocol(
+                        item.get("protocol")
+                            .and_then(|v| v.as_str())
+                            .expect("no_protocol_adjacency requires protocol"),
+                    );
+                    let a = item
+                        .get("device_a")
+                        .and_then(|v| v.as_str())
+                        .expect("no_protocol_adjacency requires device_a");
+                    let b = item
+                        .get("device_b")
+                        .and_then(|v| v.as_str())
+                        .expect("no_protocol_adjacency requires device_b");
+                    suite = suite.assert_no_protocol_adjacency(name, proto, a, b);
+                }
+                "multipath_consistency" => {
+                    let src = parse_endpoint_selector(
+                        item.get("src")
+                            .expect("multipath_consistency assertion requires 'src'"),
+                    );
+                    let dst = parse_endpoint_selector(
+                        item.get("dst")
+                            .expect("multipath_consistency assertion requires 'dst'"),
+                    );
+                    suite = suite.assert_multipath_consistency(name, src, dst, headers);
+                }
+                "no_loops" | "no_forwarding_loops" => {
+                    suite = suite.assert_no_forwarding_loops(name);
+                }
+                "no_shadowed_filters" | "no_shadowed_acls" => {
+                    suite = suite.assert_no_shadowed_acls(name);
+                }
+                "no_undefined_references" | "zero_undefined_references" => {
+                    suite = suite.assert_zero_undefined_references(name);
+                }
+                other => {
+                    panic!(
+                        "scenario '{scenario_name}' [audit_suite]: unsupported assertion type '{other}'"
+                    )
+                }
+            }
+        }
+    }
+
     let report = suite.evaluate(snapshot, dataplane);
+    // Exercise AuditReport / AuditFinding formatting and JSON serialization paths.
+    let display_text = format!("{report}");
+    assert_ne!(display_text, "");
+    let json_pretty = report.to_json().expect("AuditReport::to_json");
+    assert_ne!(json_pretty, "");
+    let json_compact = serde_json::to_string(&report).expect("serde_json::to_string(AuditReport)");
+    assert_ne!(json_compact, "");
+    let _ = report.all_passed();
+    for finding in &report.findings {
+        let finding_json = finding.to_json().expect("AuditFinding::to_json");
+        assert_ne!(finding_json, "");
+        assert!(report.finding(&finding.name).is_some());
+    }
+
     let mut passed_count = report.passed_count;
     let mut failed_count = report.failed_count;
     let mut rows: Vec<AnswerRow> = report
@@ -1545,6 +1975,62 @@ fn run_audit_suite_check(
                 .with_value(
                     "summary",
                     format!("{} unused structures found", unused.len()),
+                ),
+        );
+    }
+
+    if check_bgp_sessions_compatible {
+        let bgp_compat = BgpSessionCompatibilityQuestion::new().execute(dataplane);
+        let incompatible = bgp_compat
+            .rows()
+            .iter()
+            .filter(|r| {
+                r.get("configured_status")
+                    .and_then(AnswerValue::as_str)
+                    .is_some_and(|s| s != "UNIQUE_MATCH")
+            })
+            .count();
+        let bgp_passed = incompatible == 0;
+        if bgp_passed {
+            passed_count += 1;
+        } else {
+            failed_count += 1;
+        }
+        rows.push(
+            AnswerRow::new()
+                .with_value("name", "bgp_sessions_compatible")
+                .with_value("passed", bgp_passed)
+                .with_value(
+                    "summary",
+                    format!("{incompatible} incompatible BGP sessions found"),
+                ),
+        );
+    }
+
+    if check_ospf_sessions_compatible {
+        let ospf_compat = OspfSessionCompatibilityQuestion::new().execute(dataplane);
+        let incompatible = ospf_compat
+            .rows()
+            .iter()
+            .filter(|r| {
+                r.get("session_status")
+                    .and_then(AnswerValue::as_str)
+                    .is_some_and(|s| s != "UNIQUE_MATCH")
+            })
+            .count();
+        let ospf_passed = incompatible == 0;
+        if ospf_passed {
+            passed_count += 1;
+        } else {
+            failed_count += 1;
+        }
+        rows.push(
+            AnswerRow::new()
+                .with_value("name", "ospf_sessions_compatible")
+                .with_value("passed", ospf_passed)
+                .with_value(
+                    "summary",
+                    format!("{incompatible} incompatible OSPF sessions found"),
                 ),
         );
     }
@@ -1784,6 +2270,79 @@ fn run_introspection_audit_check(
             ResolveIpSpecifierQuestion::new(spec)
                 .execute(snapshot)
                 .expect("resolve_ip_specifier execute")
+        }
+        "init_issues" => {
+            let mut q = InitIssuesQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(snapshot)
+        }
+        "parse_warning" => {
+            let mut q = ParseWarningQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(snapshot)
+        }
+        "vi_conversion_status" => {
+            let mut q = ViConversionStatusQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(snapshot)
+        }
+        "vi_conversion_warning" => {
+            let mut q = ViConversionWarningQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(snapshot)
+        }
+        "user_provided_layer1_edges" => {
+            let mut q = UserProvidedLayer1EdgesQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(snapshot)
+        }
+        "vi_model" => {
+            let mut q = ViModelQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(snapshot)
+        }
+        "filter_table" => {
+            let source_q = p
+                .get("source_question")
+                .and_then(|v| v.as_str())
+                .unwrap_or("node_properties");
+            let source_table = match source_q {
+                "routes" => RoutesQuestion::new().execute(dataplane),
+                "bgp_rib" => BgpRibQuestion::new().execute(dataplane),
+                "interface_properties" => InterfacePropertiesQuestion::new().execute(snapshot),
+                "defined_structures" => DefinedStructuresQuestion::new().execute(snapshot),
+                "ip_owners" => IpOwnersQuestion::new().execute(dataplane),
+                "vi_model" => ViModelQuestion::new().execute(snapshot),
+                "node_properties" => NodePropertiesQuestion::new().execute(snapshot),
+                other => panic!(
+                    "scenario '{scenario_name}' [filter_table]: unsupported source_question '{other}'"
+                ),
+            };
+            let mut q = FilterTableQuestion::new();
+            let cols = param_str_list(p, "columns");
+            if !cols.is_empty() {
+                q = q.with_columns(cols);
+            }
+            if let Some(expr) = p
+                .get("filter")
+                .or_else(|| p.get("filter_expr"))
+                .and_then(|v| v.as_str())
+            {
+                q = q.with_filter(expr);
+            }
+            q.execute(&source_table).expect("filter_table execute")
         }
         _ => return false,
     };
@@ -2164,7 +2723,8 @@ fn run_state_with_multiplier(
             );
         }
 
-        // Invariant 5: Incremental fork_with_snapshot() <-> cold Dataplane equivalence.
+        // Invariant 5: Incremental fork_with_snapshot() <-> cold Dataplane equivalence
+        // + Differential route & reachability questions against base dataplane.
         if let Some(base_dp) = base_dataplane_for_fork {
             let forked_dp = base_dp.fork_with_snapshot(&ref_snapshot);
             for check in checks {
@@ -2175,6 +2735,19 @@ fn run_state_with_multiplier(
                     check,
                     false,
                 );
+            }
+
+            let _diff_routes = DifferentialRoutesQuestion::new().execute(&ref_dataplane, base_dp);
+            for check in checks {
+                if check.question == "reachability" {
+                    let start = parse_start_location(&check.params);
+                    let headers = parse_header_constraint(&check.params);
+                    let _diff_reach = DifferentialReachabilityQuestion::new()
+                        .with_start_location(start)
+                        .with_headers(headers)
+                        .execute(base_dp, &ref_dataplane)
+                        .expect("differential_reachability execute");
+                }
             }
         }
     }
