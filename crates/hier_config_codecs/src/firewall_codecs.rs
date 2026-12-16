@@ -202,6 +202,9 @@ pub fn canonicalize_fortios_system_zone(
                     || sub_text == "next"
                     || sub_text == "end"
                     || sub_text == "set status enable"
+                    || sub_text == "set srcaddr-negate disable"
+                    || sub_text == "set dstaddr-negate disable"
+                    || sub_text == "set service-negate disable"
                 {
                     continue;
                 }
@@ -253,6 +256,9 @@ pub fn canonicalize_fortios_firewall_policy(
                     || sub_text == "next"
                     || sub_text == "end"
                     || sub_text == "set status enable"
+                    || sub_text == "set srcaddr-negate disable"
+                    || sub_text == "set dstaddr-negate disable"
+                    || sub_text == "set service-negate disable"
                 {
                     continue;
                 }
@@ -284,6 +290,67 @@ fn canonicalize_fortios_policy_leaf(text: &str) -> String {
     text.to_string()
 }
 
+fn scope_fortios_vdom_name(vdom: Option<&str>, name: &str) -> String {
+    match vdom {
+        Some(v) if !v.is_empty() => format!("{v}::{name}"),
+        _ => name.to_string(),
+    }
+}
+
+/// Collects `(section_node_id, optional_vdom_name)` pairs across both flat
+/// (`config vdom` + sibling `edit <vdom>`) and nested (`config vdom` -> `edit <vdom>` -> `config ...`)
+/// `FortiOS` configurations.
+fn collect_fortios_vdom_sections(tree: &Tree) -> Vec<(NodeId, Option<String>)> {
+    let mut sections = Vec::new();
+    let mut current_flat_vdom: Option<String> = None;
+
+    for child_id in tree.arena[tree.root].children.iter() {
+        let Some(node) = tree.get(child_id) else {
+            continue;
+        };
+        let text = node.text.trim();
+        if text == "config global" {
+            current_flat_vdom = None;
+            for sub_id in tree.arena[child_id].children.iter() {
+                sections.push((sub_id, None));
+            }
+            continue;
+        }
+        if text == "config vdom" {
+            let mut has_nested_edits = false;
+            for edit_id in tree.arena[child_id].children.iter() {
+                let Some(edit_node) = tree.get(edit_id) else {
+                    continue;
+                };
+                if let Some(rest) = edit_node.text.trim().strip_prefix("edit ") {
+                    has_nested_edits = true;
+                    let vdom_name = strip_quotes(rest).to_string();
+                    if vdom_name.is_empty() {
+                        continue;
+                    }
+                    for sub_id in tree.arena[edit_id].children.iter() {
+                        sections.push((sub_id, Some(vdom_name.clone())));
+                    }
+                }
+            }
+            if !has_nested_edits {
+                current_flat_vdom = None;
+            }
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("edit ") {
+            let vdom_name = strip_quotes(rest).to_string();
+            if !vdom_name.is_empty() {
+                current_flat_vdom = Some(vdom_name);
+            }
+            continue;
+        }
+        sections.push((child_id, current_flat_vdom.clone()));
+    }
+
+    sections
+}
+
 /// Lowers `FortiOS` `config system zone`, `config firewall address`, and
 /// `config firewall policy` stanzas into `model`.
 pub fn lower_fortios_firewall(
@@ -291,18 +358,18 @@ pub fn lower_fortios_firewall(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let root_children: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
+    let sections = collect_fortios_vdom_sections(tree);
     let mut address_book: BTreeMap<String, IpPrefix> = BTreeMap::new();
     let mut urlfilter_tables: BTreeMap<u32, Vec<WebfilterUrlEntry>> = BTreeMap::new();
 
-    for &child_id in &root_children {
+    for &(child_id, ref vdom) in &sections {
         let Some(node) = tree.get(child_id) else {
             continue;
         };
         match node.text.trim() {
             "config system zone" => lower_fortios_zones(tree, child_id, model, consumed),
             "config firewall address" => {
-                collect_fortios_addresses(tree, child_id, &mut address_book);
+                collect_fortios_addresses(tree, child_id, vdom.as_deref(), &mut address_book);
             }
             "config webfilter urlfilter" => {
                 lower_fortios_webfilter_urlfilter(tree, child_id, &mut urlfilter_tables, consumed);
@@ -311,7 +378,7 @@ pub fn lower_fortios_firewall(
         }
     }
 
-    for &child_id in &root_children {
+    for &(child_id, _) in &sections {
         let Some(node) = tree.get(child_id) else {
             continue;
         };
@@ -320,12 +387,19 @@ pub fn lower_fortios_firewall(
         }
     }
 
-    for child_id in root_children {
+    for &(child_id, ref vdom) in &sections {
         let Some(node) = tree.get(child_id) else {
             continue;
         };
         if node.text.trim() == "config firewall policy" {
-            lower_fortios_policies(tree, child_id, &address_book, model, consumed);
+            lower_fortios_policies(
+                tree,
+                child_id,
+                vdom.as_deref(),
+                &address_book,
+                model,
+                consumed,
+            );
         }
     }
 }
@@ -501,6 +575,7 @@ fn lower_fortios_webfilter_profiles(
 fn collect_fortios_addresses(
     tree: &Tree,
     section_id: NodeId,
+    vdom: Option<&str>,
     address_book: &mut BTreeMap<String, IpPrefix>,
 ) {
     for edit_id in tree.arena[section_id].children.iter() {
@@ -510,7 +585,7 @@ fn collect_fortios_addresses(
         let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
             continue;
         };
-        let name = strip_quotes(rest).to_string();
+        let name = scope_fortios_vdom_name(vdom, strip_quotes(rest));
         for leaf_id in tree.arena[edit_id].children.iter() {
             let Some(leaf) = tree.get(leaf_id) else {
                 continue;
@@ -584,6 +659,7 @@ fn lower_fortios_zones(
 fn lower_fortios_policies(
     tree: &Tree,
     section_id: NodeId,
+    vdom: Option<&str>,
     address_book: &BTreeMap<String, IpPrefix>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
@@ -606,7 +682,7 @@ fn lower_fortios_policies(
             if !child.is_leaf() {
                 continue;
             }
-            if lower_fortios_policy_leaf(child.text.trim(), address_book, model, &mut rule) {
+            if lower_fortios_policy_leaf(child.text.trim(), vdom, address_book, model, &mut rule) {
                 matched_ids.push(child_id);
             }
         }
@@ -626,6 +702,7 @@ fn lower_fortios_policies(
 
 fn lower_fortios_policy_leaf(
     text: &str,
+    vdom: Option<&str>,
     address_book: &BTreeMap<String, IpPrefix>,
     model: &mut NeutralConfig,
     rule: &mut ZonePolicyRule,
@@ -648,6 +725,7 @@ fn lower_fortios_policy_leaf(
     if let Some(rest) = text.strip_prefix("set srcaddr ") {
         collect_fortios_policy_addrs(
             rest,
+            vdom,
             address_book,
             &mut rule.src_prefixes,
             &mut rule.src_object_groups,
@@ -657,6 +735,7 @@ fn lower_fortios_policy_leaf(
     if let Some(rest) = text.strip_prefix("set dstaddr ") {
         collect_fortios_policy_addrs(
             rest,
+            vdom,
             address_book,
             &mut rule.dst_prefixes,
             &mut rule.dst_object_groups,
@@ -741,11 +820,51 @@ fn lower_fortios_policy_flags(text: &str, rule: &mut ZonePolicyRule) -> bool {
             _ => false,
         };
     }
+    if let Some(rest) = text.strip_prefix("set srcaddr-negate ") {
+        return match rest.trim() {
+            "enable" => {
+                rule.negate_src_addresses = true;
+                true
+            }
+            "disable" => {
+                rule.negate_src_addresses = false;
+                true
+            }
+            _ => false,
+        };
+    }
+    if let Some(rest) = text.strip_prefix("set dstaddr-negate ") {
+        return match rest.trim() {
+            "enable" => {
+                rule.negate_dst_addresses = true;
+                true
+            }
+            "disable" => {
+                rule.negate_dst_addresses = false;
+                true
+            }
+            _ => false,
+        };
+    }
+    if let Some(rest) = text.strip_prefix("set service-negate ") {
+        return match rest.trim() {
+            "enable" => {
+                rule.negate_services = true;
+                true
+            }
+            "disable" => {
+                rule.negate_services = false;
+                true
+            }
+            _ => false,
+        };
+    }
     false
 }
 
 fn collect_fortios_policy_addrs(
     rest: &str,
+    vdom: Option<&str>,
     address_book: &BTreeMap<String, IpPrefix>,
     target_prefixes: &mut Vec<IpPrefix>,
     target_groups: &mut SharedStrSet,
@@ -754,13 +873,19 @@ fn collect_fortios_policy_addrs(
         if tok.eq_ignore_ascii_case("all") {
             continue;
         }
-        if let Some(pfx) = address_book.get(&tok).copied() {
+        let scoped = scope_fortios_vdom_name(vdom, &tok);
+        if let Some(pfx) = address_book.get(&scoped).copied() {
+            target_prefixes.push(pfx);
+            target_groups.insert(scoped);
+        } else if vdom.is_some()
+            && let Some(pfx) = address_book.get(&tok).copied()
+        {
             target_prefixes.push(pfx);
             target_groups.insert(tok);
         } else if let Some(pfx) = parse_ip_prefix_token(&tok) {
             target_prefixes.push(pfx);
         } else {
-            target_groups.insert(tok);
+            target_groups.insert(scoped);
         }
     }
 }
@@ -826,87 +951,106 @@ pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(
     if !model.zone_policies.is_empty() {
         let section = tree.add_child(tree.root, "config firewall policy", false, false)?;
         for (idx, rule) in model.zone_policies.iter().enumerate() {
-            let edit = tree.add_child(section, &format!("edit {}", idx + 1), false, false)?;
-            tree.add_child(edit, &format!("set name \"{}\"", rule.name), false, false)?;
-
-            let src_line = if rule.src_zones.is_empty() {
-                "set srcintf \"any\"".to_string()
-            } else {
-                let refs: Vec<&str> = rule.src_zones.iter().collect();
-                format!("set srcintf {}", format_quoted_list(refs))
-            };
-            tree.add_child(edit, &src_line, false, false)?;
-
-            let dst_line = if rule.dst_zones.is_empty() {
-                "set dstintf \"any\"".to_string()
-            } else {
-                let refs: Vec<&str> = rule.dst_zones.iter().collect();
-                format!("set dstintf {}", format_quoted_list(refs))
-            };
-            tree.add_child(edit, &dst_line, false, false)?;
-
-            let src_addr_line = format!(
-                "set srcaddr {}",
-                format_fortios_policy_addrs(&rule.src_object_groups, &rule.src_prefixes)
-            );
-            tree.add_child(edit, &src_addr_line, false, false)?;
-
-            let dst_addr_line = format!(
-                "set dstaddr {}",
-                format_fortios_policy_addrs(&rule.dst_object_groups, &rule.dst_prefixes)
-            );
-            tree.add_child(edit, &dst_addr_line, false, false)?;
-
-            let services = format_zone_policy_services(rule);
-            let svc_refs: Vec<&str> = services.iter().map(String::as_str).collect();
-            tree.add_child(
-                edit,
-                &format!("set service {}", format_quoted_list(svc_refs)),
-                false,
-                false,
-            )?;
-
-            if !rule.internet_services.is_empty() {
-                tree.add_child(edit, "set internet-service enable", false, false)?;
-                let isdb_refs: Vec<&str> = rule.internet_services.iter().collect();
-                tree.add_child(
-                    edit,
-                    &format!(
-                        "set internet-service-name {}",
-                        format_quoted_list(isdb_refs)
-                    ),
-                    false,
-                    false,
-                )?;
-            }
-
-            if let Some(profile) = &rule.webfilter_profile {
-                tree.add_child(
-                    edit,
-                    &format!("set webfilter-profile \"{profile}\""),
-                    false,
-                    false,
-                )?;
-            }
-
-            let action_str = match rule.action {
-                AclAction::Permit => "accept",
-                AclAction::Deny => "deny",
-            };
-            tree.add_child(edit, &format!("set action {action_str}"), false, false)?;
-
-            if !rule.enabled {
-                tree.add_child(edit, "set status disable", false, false)?;
-            }
-
-            if rule.log {
-                tree.add_child(edit, "set logtraffic all", false, false)?;
-            }
+            emit_fortios_policy_rule(tree, section, idx, rule)?;
         }
     }
 
     emit_fortios_webfilter(tree, model)?;
 
+    Ok(())
+}
+
+fn emit_fortios_policy_rule(
+    tree: &mut Tree,
+    section: NodeId,
+    idx: usize,
+    rule: &ZonePolicyRule,
+) -> Result<(), RenderError> {
+    let edit = tree.add_child(section, &format!("edit {}", idx + 1), false, false)?;
+    tree.add_child(edit, &format!("set name \"{}\"", rule.name), false, false)?;
+
+    let src_line = if rule.src_zones.is_empty() {
+        "set srcintf \"any\"".to_string()
+    } else {
+        let refs: Vec<&str> = rule.src_zones.iter().collect();
+        format!("set srcintf {}", format_quoted_list(refs))
+    };
+    tree.add_child(edit, &src_line, false, false)?;
+
+    let dst_line = if rule.dst_zones.is_empty() {
+        "set dstintf \"any\"".to_string()
+    } else {
+        let refs: Vec<&str> = rule.dst_zones.iter().collect();
+        format!("set dstintf {}", format_quoted_list(refs))
+    };
+    tree.add_child(edit, &dst_line, false, false)?;
+
+    let src_addr_line = format!(
+        "set srcaddr {}",
+        format_fortios_policy_addrs(&rule.src_object_groups, &rule.src_prefixes)
+    );
+    tree.add_child(edit, &src_addr_line, false, false)?;
+    if rule.negate_src_addresses {
+        tree.add_child(edit, "set srcaddr-negate enable", false, false)?;
+    }
+
+    let dst_addr_line = format!(
+        "set dstaddr {}",
+        format_fortios_policy_addrs(&rule.dst_object_groups, &rule.dst_prefixes)
+    );
+    tree.add_child(edit, &dst_addr_line, false, false)?;
+    if rule.negate_dst_addresses {
+        tree.add_child(edit, "set dstaddr-negate enable", false, false)?;
+    }
+
+    let services = format_zone_policy_services(rule);
+    let svc_refs: Vec<&str> = services.iter().map(String::as_str).collect();
+    tree.add_child(
+        edit,
+        &format!("set service {}", format_quoted_list(svc_refs)),
+        false,
+        false,
+    )?;
+    if rule.negate_services {
+        tree.add_child(edit, "set service-negate enable", false, false)?;
+    }
+
+    if !rule.internet_services.is_empty() {
+        tree.add_child(edit, "set internet-service enable", false, false)?;
+        let isdb_refs: Vec<&str> = rule.internet_services.iter().collect();
+        tree.add_child(
+            edit,
+            &format!(
+                "set internet-service-name {}",
+                format_quoted_list(isdb_refs)
+            ),
+            false,
+            false,
+        )?;
+    }
+
+    if let Some(profile) = &rule.webfilter_profile {
+        tree.add_child(
+            edit,
+            &format!("set webfilter-profile \"{profile}\""),
+            false,
+            false,
+        )?;
+    }
+
+    let action_str = match rule.action {
+        AclAction::Permit => "accept",
+        AclAction::Deny => "deny",
+    };
+    tree.add_child(edit, &format!("set action {action_str}"), false, false)?;
+
+    if !rule.enabled {
+        tree.add_child(edit, "set status disable", false, false)?;
+    }
+
+    if rule.log {
+        tree.add_child(edit, "set logtraffic all", false, false)?;
+    }
     Ok(())
 }
 

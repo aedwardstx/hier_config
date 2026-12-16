@@ -59,6 +59,7 @@ impl SecurityZone {
 /// `ip_protocols`, `dst_ports`, `applications`) act as wildcards matching any value
 /// for that dimension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(clippy::struct_excessive_bools)]
 pub struct ZonePolicyRule {
     /// Policy rule identifier or name.
     pub name: String,
@@ -97,6 +98,18 @@ pub struct ZonePolicyRule {
     /// (e.g. `FortiOS` `set webfilter-profile "corporate-web"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webfilter_profile: Option<String>,
+    /// Whether the source address selector (`src_prefixes` / `src_object_groups`) is negated
+    /// (e.g. `FortiOS` `set srcaddr-negate enable`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub negate_src_addresses: bool,
+    /// Whether the destination address selector (`dst_prefixes` / `dst_object_groups`) is negated
+    /// (e.g. `FortiOS` `set dstaddr-negate enable`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub negate_dst_addresses: bool,
+    /// Whether the service/application selector (`ip_protocols`, `dst_ports`, `applications`)
+    /// is negated (e.g. `FortiOS` `set service-negate enable`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub negate_services: bool,
     /// Permit or deny decision when this rule matches.
     pub action: AclAction,
     /// Administrative status (`true` = enabled, `false` = disabled e.g. `set status disable`).
@@ -126,6 +139,9 @@ impl ZonePolicyRule {
             dst_object_groups: SharedStrSet::new(),
             internet_services: SharedStrSet::new(),
             webfilter_profile: None,
+            negate_src_addresses: false,
+            negate_dst_addresses: false,
+            negate_services: false,
             action,
             enabled: true,
             stateful: true,
@@ -207,6 +223,27 @@ impl ZonePolicyRule {
     #[must_use]
     pub fn with_webfilter_profile(mut self, profile: impl Into<String>) -> Self {
         self.webfilter_profile = Some(profile.into());
+        self
+    }
+
+    /// Sets whether the source address selector is negated (`srcaddr-negate`).
+    #[must_use]
+    pub const fn with_negate_src_addresses(mut self, negate: bool) -> Self {
+        self.negate_src_addresses = negate;
+        self
+    }
+
+    /// Sets whether the destination address selector is negated (`dstaddr-negate`).
+    #[must_use]
+    pub const fn with_negate_dst_addresses(mut self, negate: bool) -> Self {
+        self.negate_dst_addresses = negate;
+        self
+    }
+
+    /// Sets whether the service/application selector is negated (`service-negate`).
+    #[must_use]
+    pub const fn with_negate_services(mut self, negate: bool) -> Self {
+        self.negate_services = negate;
         self
     }
 

@@ -57,51 +57,7 @@ impl PlatformCodec for FortinetFortiosCodec {
             }
 
             let new_parent = out.add_child(out.root, text, false, false)?;
-            match text {
-                "config system global" => {
-                    canonicalize_system_global(tree, child_id, &mut out, new_parent)?;
-                }
-                "config system interface" => {
-                    canonicalize_system_interface(tree, child_id, &mut out, new_parent)?;
-                }
-                "config router static" => {
-                    canonicalize_router_static(tree, child_id, &mut out, new_parent, false)?;
-                }
-                "config router static6" => {
-                    canonicalize_router_static(tree, child_id, &mut out, new_parent, true)?;
-                }
-                "config firewall address" => {
-                    canonicalize_firewall_address(tree, child_id, &mut out, new_parent)?;
-                }
-                "config firewall addrgrp" | "config firewall service group" => {
-                    canonicalize_firewall_addrgrp(tree, child_id, &mut out, new_parent)?;
-                }
-                "config firewall vip" => {
-                    canonicalize_firewall_vip(tree, child_id, &mut out, new_parent)?;
-                }
-                "config firewall ippool" => {
-                    canonicalize_firewall_ippool(tree, child_id, &mut out, new_parent)?;
-                }
-                "config router bgp" => {
-                    canonicalize_router_bgp(tree, child_id, &mut out, new_parent)?;
-                }
-                "config router ospf" => {
-                    canonicalize_router_ospf(tree, child_id, &mut out, new_parent)?;
-                }
-                "config system zone" => {
-                    crate::firewall_codecs::canonicalize_fortios_system_zone(
-                        tree, child_id, &mut out, new_parent,
-                    )?;
-                }
-                "config firewall policy" => {
-                    crate::firewall_codecs::canonicalize_fortios_firewall_policy(
-                        tree, child_id, &mut out, new_parent,
-                    )?;
-                }
-                _ => {
-                    copy_children_strip_delimiters(tree, child_id, &mut out, new_parent)?;
-                }
-            }
+            canonicalize_fortios_section(tree, child_id, text, &mut out, new_parent)?;
         }
 
         Ok(out)
@@ -118,52 +74,61 @@ impl PlatformCodec for FortinetFortiosCodec {
             .iter()
             .collect();
 
+        let mut current_flat_vdom: Option<String> = None;
         for child_id in root_children {
             let Some(node) = canonical_tree.get(child_id) else {
                 continue;
             };
-            match node.text.trim() {
-                "config system global" => {
-                    lower_system_global(canonical_tree, child_id, &mut model, consumed);
+            let text = node.text.trim();
+            if text == "config global" {
+                current_flat_vdom = None;
+                for sub_id in canonical_tree.arena[child_id].children.iter() {
+                    lower_fortios_section(canonical_tree, sub_id, None, &mut model, consumed);
                 }
-                "config system interface" => {
-                    lower_system_interface(canonical_tree, child_id, &mut model, consumed);
-                }
-                "config router static" => {
-                    lower_router_static(canonical_tree, child_id, false, &mut model, consumed);
-                }
-                "config router static6" => {
-                    lower_router_static(canonical_tree, child_id, true, &mut model, consumed);
-                }
-                "config firewall address" => {
-                    lower_firewall_address(canonical_tree, child_id, &mut model, consumed);
-                }
-                "config firewall wildcard-fqdn custom" => {
-                    lower_firewall_wildcard_fqdn(canonical_tree, child_id, &mut model, consumed);
-                }
-                "config firewall addrgrp" => {
-                    lower_firewall_addrgrp(canonical_tree, child_id, &mut model, consumed);
-                }
-                "config firewall service group" => {
-                    lower_firewall_service_group(canonical_tree, child_id, &mut model, consumed);
-                }
-                "config application list" => {
-                    lower_application_list(canonical_tree, child_id, &mut model, consumed);
-                }
-                "config firewall vip" => {
-                    lower_firewall_vip(canonical_tree, child_id, &mut model, consumed);
-                }
-                "config firewall ippool" => {
-                    lower_firewall_ippool(canonical_tree, child_id, &mut model, consumed);
-                }
-                "config router bgp" => {
-                    lower_router_bgp(canonical_tree, child_id, &mut model, consumed);
-                }
-                "config router ospf" => {
-                    lower_router_ospf(canonical_tree, child_id, &mut model, consumed);
-                }
-                _ => {}
+                continue;
             }
+            if text == "config vdom" {
+                let mut has_nested_edits = false;
+                for edit_id in canonical_tree.arena[child_id].children.iter() {
+                    let Some(edit_node) = canonical_tree.get(edit_id) else {
+                        continue;
+                    };
+                    if let Some(rest) = edit_node.text.trim().strip_prefix("edit ") {
+                        has_nested_edits = true;
+                        let vdom_name = strip_quotes(rest).to_string();
+                        if vdom_name.is_empty() {
+                            continue;
+                        }
+                        for sub_id in canonical_tree.arena[edit_id].children.iter() {
+                            lower_fortios_section(
+                                canonical_tree,
+                                sub_id,
+                                Some(&vdom_name),
+                                &mut model,
+                                consumed,
+                            );
+                        }
+                    }
+                }
+                if !has_nested_edits {
+                    current_flat_vdom = None;
+                }
+                continue;
+            }
+            if let Some(rest) = text.strip_prefix("edit ") {
+                let vdom_name = strip_quotes(rest).to_string();
+                if !vdom_name.is_empty() {
+                    current_flat_vdom = Some(vdom_name);
+                }
+                continue;
+            }
+            lower_fortios_section(
+                canonical_tree,
+                child_id,
+                current_flat_vdom.as_deref(),
+                &mut model,
+                consumed,
+            );
         }
 
         crate::firewall_codecs::lower_fortios_firewall(canonical_tree, &mut model, consumed);
@@ -205,6 +170,167 @@ impl PlatformCodec for FortinetFortiosCodec {
 // ---------------------------------------------------------------------------
 // Canonicalization helpers
 // ---------------------------------------------------------------------------
+
+fn scope_vdom_name(vdom: Option<&str>, name: &str) -> String {
+    match vdom {
+        Some(v) if !v.is_empty() => format!("{v}::{name}"),
+        _ => name.to_string(),
+    }
+}
+
+fn canonicalize_fortios_section(
+    tree: &Tree,
+    child_id: NodeId,
+    text: &str,
+    out: &mut Tree,
+    new_parent: NodeId,
+) -> Result<(), LowerError> {
+    match text {
+        "config global" => {
+            for sub_id in tree.arena[child_id].children.iter() {
+                let Some(sub) = tree.get(sub_id) else {
+                    continue;
+                };
+                let sub_text = sub.text.trim();
+                if sub_text.is_empty() || sub_text == "end" || sub_text == "next" {
+                    continue;
+                }
+                let sub_parent = out.add_child(new_parent, sub_text, false, false)?;
+                canonicalize_fortios_section(tree, sub_id, sub_text, out, sub_parent)?;
+            }
+        }
+        "config vdom" => {
+            for edit_id in tree.arena[child_id].children.iter() {
+                let Some(edit_node) = tree.get(edit_id) else {
+                    continue;
+                };
+                let edit_text = edit_node.text.trim();
+                if edit_text.is_empty() || edit_text == "end" || edit_text == "next" {
+                    continue;
+                }
+                if let Some(rest) = edit_text.strip_prefix("edit ") {
+                    let vdom_name = strip_quotes(rest);
+                    let edit_out =
+                        out.add_child(new_parent, &format!("edit \"{vdom_name}\""), false, false)?;
+                    for sub_id in tree.arena[edit_id].children.iter() {
+                        let Some(sub) = tree.get(sub_id) else {
+                            continue;
+                        };
+                        let sub_text = sub.text.trim();
+                        if sub_text.is_empty() || sub_text == "end" || sub_text == "next" {
+                            continue;
+                        }
+                        let sub_parent = out.add_child(edit_out, sub_text, false, false)?;
+                        canonicalize_fortios_section(tree, sub_id, sub_text, out, sub_parent)?;
+                    }
+                } else {
+                    let sub_out = out.add_child(new_parent, edit_text, false, false)?;
+                    if edit_node.is_branch() {
+                        copy_children_strip_delimiters(tree, edit_id, out, sub_out)?;
+                    }
+                }
+            }
+        }
+        "config system global" => {
+            canonicalize_system_global(tree, child_id, out, new_parent)?;
+        }
+        "config system interface" => {
+            canonicalize_system_interface(tree, child_id, out, new_parent)?;
+        }
+        "config router static" => {
+            canonicalize_router_static(tree, child_id, out, new_parent, false)?;
+        }
+        "config router static6" => {
+            canonicalize_router_static(tree, child_id, out, new_parent, true)?;
+        }
+        "config firewall address" => {
+            canonicalize_firewall_address(tree, child_id, out, new_parent)?;
+        }
+        "config firewall addrgrp" | "config firewall service group" => {
+            canonicalize_firewall_addrgrp(tree, child_id, out, new_parent)?;
+        }
+        "config firewall vip" => {
+            canonicalize_firewall_vip(tree, child_id, out, new_parent)?;
+        }
+        "config firewall ippool" => {
+            canonicalize_firewall_ippool(tree, child_id, out, new_parent)?;
+        }
+        "config router bgp" => {
+            canonicalize_router_bgp(tree, child_id, out, new_parent)?;
+        }
+        "config router ospf" => {
+            canonicalize_router_ospf(tree, child_id, out, new_parent)?;
+        }
+        "config system zone" => {
+            crate::firewall_codecs::canonicalize_fortios_system_zone(
+                tree, child_id, out, new_parent,
+            )?;
+        }
+        "config firewall policy" => {
+            crate::firewall_codecs::canonicalize_fortios_firewall_policy(
+                tree, child_id, out, new_parent,
+            )?;
+        }
+        _ => {
+            copy_children_strip_delimiters(tree, child_id, out, new_parent)?;
+        }
+    }
+    Ok(())
+}
+
+fn lower_fortios_section(
+    canonical_tree: &Tree,
+    child_id: NodeId,
+    vdom: Option<&str>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let Some(node) = canonical_tree.get(child_id) else {
+        return;
+    };
+    match node.text.trim() {
+        "config system global" => {
+            lower_system_global(canonical_tree, child_id, model, consumed);
+        }
+        "config system interface" => {
+            lower_system_interface(canonical_tree, child_id, model, consumed);
+        }
+        "config router static" => {
+            lower_router_static(canonical_tree, child_id, false, model, consumed);
+        }
+        "config router static6" => {
+            lower_router_static(canonical_tree, child_id, true, model, consumed);
+        }
+        "config firewall address" => {
+            lower_firewall_address(canonical_tree, child_id, vdom, model, consumed);
+        }
+        "config firewall wildcard-fqdn custom" => {
+            lower_firewall_wildcard_fqdn(canonical_tree, child_id, vdom, model, consumed);
+        }
+        "config firewall addrgrp" => {
+            lower_firewall_addrgrp(canonical_tree, child_id, vdom, model, consumed);
+        }
+        "config firewall service group" => {
+            lower_firewall_service_group(canonical_tree, child_id, model, consumed);
+        }
+        "config application list" => {
+            lower_application_list(canonical_tree, child_id, model, consumed);
+        }
+        "config firewall vip" => {
+            lower_firewall_vip(canonical_tree, child_id, model, consumed);
+        }
+        "config firewall ippool" => {
+            lower_firewall_ippool(canonical_tree, child_id, model, consumed);
+        }
+        "config router bgp" => {
+            lower_router_bgp(canonical_tree, child_id, model, consumed);
+        }
+        "config router ospf" => {
+            lower_router_ospf(canonical_tree, child_id, model, consumed);
+        }
+        _ => {}
+    }
+}
 
 fn strip_quotes(s: &str) -> &str {
     let trimmed = s.trim();
@@ -328,7 +454,40 @@ fn canonicalize_interface_edit_children(
         };
         let new_id = dest.add_child(dst_parent, &canonical, false, false)?;
         if node.is_branch() {
-            copy_children_strip_delimiters(source, child_id, dest, new_id)?;
+            if text == "config ipv6" {
+                canonicalize_interface_ipv6_block(source, child_id, dest, new_id)?;
+            } else {
+                copy_children_strip_delimiters(source, child_id, dest, new_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_interface_ipv6_block(
+    source: &Tree,
+    src_parent: NodeId,
+    dest: &mut Tree,
+    dst_parent: NodeId,
+) -> Result<(), LowerError> {
+    for sub_id in source.arena[src_parent].children.iter() {
+        let Some(sub) = source.get(sub_id) else {
+            continue;
+        };
+        let sub_text = sub.text.trim();
+        if sub_text.is_empty() || sub_text == "next" || sub_text == "end" {
+            continue;
+        }
+        let canonical = if let Some(rest) = sub_text.strip_prefix("set ip6-address ")
+            && let Ok(v6) = strip_quotes(rest).parse::<Ipv6Prefix>()
+        {
+            format!("set ip6-address {v6}")
+        } else {
+            sub_text.to_string()
+        };
+        let new_id = dest.add_child(dst_parent, &canonical, false, false)?;
+        if sub.is_branch() {
+            copy_children_strip_delimiters(source, sub_id, dest, new_id)?;
         }
     }
     Ok(())
@@ -929,10 +1088,14 @@ fn lower_system_interface(
             let Some(child) = tree.get(child_id) else {
                 continue;
             };
+            let text = child.text.trim();
+            if text == "config ipv6" {
+                lower_interface_ipv6(tree, child_id, iface, consumed);
+                continue;
+            }
             if !child.is_leaf() {
                 continue;
             }
-            let text = child.text.trim();
             if let Some(m_rest) = text.strip_prefix("set member ") {
                 let members = split_quoted_tokens(m_rest);
                 if !members.is_empty() {
@@ -959,6 +1122,64 @@ fn lower_system_interface(
             });
         }
         model.structure_references.extend(refs);
+    }
+}
+
+fn lower_interface_ipv6(
+    tree: &Tree,
+    ipv6_node_id: NodeId,
+    iface: &mut NeutralInterface,
+    consumed: &mut ConsumedNodes,
+) {
+    let children: Vec<NodeId> = tree.arena[ipv6_node_id].children.iter().collect();
+    if children.is_empty() {
+        consumed.mark(ipv6_node_id);
+        return;
+    }
+    for sub_id in children {
+        let Some(sub) = tree.get(sub_id) else {
+            continue;
+        };
+        let text = sub.text.trim();
+        if sub.is_leaf() {
+            if let Some(rest) = text.strip_prefix("set ip6-address ")
+                && let Ok(v6) = strip_quotes(rest).parse::<Ipv6Prefix>()
+            {
+                let is_unset = v6.addr().is_unspecified() && v6.prefix_len() == 0;
+                if !is_unset && !iface.ipv6_addresses.contains(&v6) {
+                    iface.ipv6_addresses.push(v6);
+                }
+                consumed.mark(sub_id);
+            }
+        } else if text == "config ip6-extra-addr" {
+            for edit_id in tree.arena[sub_id].children.iter() {
+                let Some(edit_node) = tree.get(edit_id) else {
+                    continue;
+                };
+                if let Some(rest) = edit_node.text.trim().strip_prefix("edit ") {
+                    if let Ok(v6) = strip_quotes(rest).parse::<Ipv6Prefix>() {
+                        if !iface.ipv6_addresses.contains(&v6) {
+                            iface.ipv6_addresses.push(v6);
+                        }
+                        consumed.mark(edit_id);
+                        continue;
+                    }
+                    for leaf_id in tree.arena[edit_id].children.iter() {
+                        let Some(leaf) = tree.get(leaf_id) else {
+                            continue;
+                        };
+                        if let Some(pfx_rest) = leaf.text.trim().strip_prefix("set prefix ")
+                            && let Ok(v6) = strip_quotes(pfx_rest).parse::<Ipv6Prefix>()
+                        {
+                            if !iface.ipv6_addresses.contains(&v6) {
+                                iface.ipv6_addresses.push(v6);
+                            }
+                            consumed.mark(leaf_id);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1144,6 +1365,7 @@ fn lower_router_static(
 fn lower_firewall_address(
     tree: &Tree,
     node_id: NodeId,
+    vdom: Option<&str>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -1154,10 +1376,11 @@ fn lower_firewall_address(
         let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
             continue;
         };
-        let name = strip_quotes(rest).to_string();
-        if name.is_empty() {
+        let raw_name = strip_quotes(rest);
+        if raw_name.is_empty() {
             continue;
         }
+        let name = scope_vdom_name(vdom, raw_name);
         consumed.record_definition(
             StructureId::new(StructureKind::NetworkObjectGroup, &name),
             edit_id,
@@ -1226,6 +1449,7 @@ fn lower_firewall_address(
 fn lower_firewall_wildcard_fqdn(
     tree: &Tree,
     node_id: NodeId,
+    vdom: Option<&str>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -1236,10 +1460,11 @@ fn lower_firewall_wildcard_fqdn(
         let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
             continue;
         };
-        let name = strip_quotes(rest).to_string();
-        if name.is_empty() {
+        let raw_name = strip_quotes(rest);
+        if raw_name.is_empty() {
             continue;
         }
+        let name = scope_vdom_name(vdom, raw_name);
         consumed.record_definition(
             StructureId::new(StructureKind::NetworkObjectGroup, &name),
             edit_id,
@@ -1277,6 +1502,7 @@ fn lower_firewall_wildcard_fqdn(
 fn lower_firewall_addrgrp(
     tree: &Tree,
     node_id: NodeId,
+    vdom: Option<&str>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -1287,10 +1513,11 @@ fn lower_firewall_addrgrp(
         let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
             continue;
         };
-        let name = strip_quotes(rest).to_string();
-        if name.is_empty() {
+        let raw_name = strip_quotes(rest);
+        if raw_name.is_empty() {
             continue;
         }
+        let name = scope_vdom_name(vdom, raw_name);
         consumed.record_definition(
             StructureId::new(StructureKind::NetworkObjectGroup, &name),
             edit_id,
@@ -1316,7 +1543,10 @@ fn lower_firewall_addrgrp(
                 continue;
             }
             if let Some(m_rest) = child.text.trim().strip_prefix("set member ") {
-                let members = split_quoted_tokens(m_rest);
+                let members: Vec<String> = split_quoted_tokens(m_rest)
+                    .into_iter()
+                    .map(|m| scope_vdom_name(vdom, &m))
+                    .collect();
                 if !members.is_empty() {
                     group.nested_groups.extend(members);
                     consumed.mark(child_id);
@@ -2566,6 +2796,7 @@ fn emit_interfaces(
                 false,
             )?;
         }
+        emit_interface_ipv6(tree, edit, &iface.ipv6_addresses)?;
         if let Some(desc) = &iface.description {
             tree.add_child(edit, &format!("set description \"{desc}\""), false, false)?;
         }
@@ -2574,6 +2805,34 @@ fn emit_interfaces(
         }
         if !iface.enabled {
             tree.add_child(edit, "set status down", false, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_interface_ipv6(
+    tree: &mut Tree,
+    edit: NodeId,
+    ipv6_addresses: &[Ipv6Prefix],
+) -> Result<(), RenderError> {
+    if ipv6_addresses.is_empty() {
+        return Ok(());
+    }
+    let ipv6_sec = tree.add_child(edit, "config ipv6", false, false)?;
+    if let Some(primary) = ipv6_addresses.first() {
+        tree.add_child(
+            ipv6_sec,
+            &format!("set ip6-address {primary}"),
+            false,
+            false,
+        )?;
+    }
+    if ipv6_addresses.len() > 1 {
+        let extra_sec = tree.add_child(ipv6_sec, "config ip6-extra-addr", false, false)?;
+        for (idx, extra) in ipv6_addresses.iter().skip(1).enumerate() {
+            let extra_edit =
+                tree.add_child(extra_sec, &format!("edit {}", idx + 1), false, false)?;
+            tree.add_child(extra_edit, &format!("set prefix {extra}"), false, false)?;
         }
     }
     Ok(())

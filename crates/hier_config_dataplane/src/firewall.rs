@@ -366,7 +366,10 @@ pub fn zone_rule_matches_flow(rule: &ZonePolicyRule, flow: Flow) -> bool {
 }
 
 fn is_simd_ipv4_zone_rule(rule: &ZonePolicyRule, flow_is_tcp_or_udp: bool) -> bool {
-    rule.applications.is_empty()
+    !rule.negate_src_addresses
+        && !rule.negate_dst_addresses
+        && !rule.negate_services
+        && rule.applications.is_empty()
         && rule.src_object_groups.is_empty()
         && rule.dst_object_groups.is_empty()
         && rule.internet_services.is_empty()
@@ -520,9 +523,12 @@ pub fn zone_rule_matches_flow_with_context(
                     .into_iter()
                     .any(|pfx| ip_prefix_contains(pfx, flow.src_ip))
             });
-        if !direct_match && !group_match {
+        let matched = direct_match || group_match;
+        if rule.negate_src_addresses == matched {
             return false;
         }
+    } else if rule.negate_src_addresses {
+        return false;
     }
 
     if !rule.dst_prefixes.is_empty() || !rule.dst_object_groups.is_empty() {
@@ -536,9 +542,12 @@ pub fn zone_rule_matches_flow_with_context(
                     .into_iter()
                     .any(|pfx| ip_prefix_contains(pfx, flow.dst_ip))
             });
-        if !direct_match && !group_match {
+        let matched = direct_match || group_match;
+        if rule.negate_dst_addresses == matched {
             return false;
         }
+    } else if rule.negate_dst_addresses {
+        return false;
     }
 
     if !rule.internet_services.is_empty() {
@@ -553,32 +562,25 @@ pub fn zone_rule_matches_flow_with_context(
         }
     }
 
-    if !rule.ip_protocols.is_empty()
-        && !rule
+    let proto_ok = rule.ip_protocols.is_empty()
+        || rule
             .ip_protocols
             .iter()
-            .any(|proto| protocol_matches(*proto, flow.ip_protocol))
-    {
-        return false;
+            .any(|proto| protocol_matches(*proto, flow.ip_protocol));
+    let port_ok = rule.dst_ports.is_empty()
+        || (matches!(flow.ip_protocol, 6 | 17)
+            && rule.dst_ports.iter().any(|r| r.contains(flow.dst_port)));
+    let app_ok = rule.applications.is_empty()
+        || rule.applications.iter().any(|app| {
+            let mut visited = BTreeSet::new();
+            application_or_group_matches_flow(app, flow, &config.application_groups, &mut visited)
+        });
+    let service_matched = proto_ok && port_ok && app_ok;
+    if rule.negate_services {
+        !service_matched
+    } else {
+        service_matched
     }
-
-    if !rule.dst_ports.is_empty() {
-        if !matches!(flow.ip_protocol, 6 | 17) {
-            return false;
-        }
-        if !rule.dst_ports.iter().any(|r| r.contains(flow.dst_port)) {
-            return false;
-        }
-    }
-
-    if rule.applications.is_empty() {
-        return true;
-    }
-
-    rule.applications.iter().any(|app| {
-        let mut visited = BTreeSet::new();
-        application_or_group_matches_flow(app, flow, &config.application_groups, &mut visited)
-    })
 }
 
 const fn isdb_endpoint_matches_flow(ep: &IsdbServiceEndpoint, flow: Flow) -> bool {
@@ -604,50 +606,49 @@ pub fn zone_rule_matches_flow_with_groups(
     flow: Flow,
     application_groups: &BTreeMap<String, ApplicationGroup>,
 ) -> bool {
-    if !rule.src_prefixes.is_empty()
-        && !rule
+    if !rule.src_prefixes.is_empty() {
+        let matched = rule
             .src_prefixes
             .iter()
-            .any(|pfx| ip_prefix_contains(*pfx, flow.src_ip))
-    {
+            .any(|pfx| ip_prefix_contains(*pfx, flow.src_ip));
+        if rule.negate_src_addresses == matched {
+            return false;
+        }
+    } else if rule.src_object_groups.is_empty() && rule.negate_src_addresses {
         return false;
     }
 
-    if !rule.dst_prefixes.is_empty()
-        && !rule
+    if !rule.dst_prefixes.is_empty() {
+        let matched = rule
             .dst_prefixes
             .iter()
-            .any(|pfx| ip_prefix_contains(*pfx, flow.dst_ip))
-    {
+            .any(|pfx| ip_prefix_contains(*pfx, flow.dst_ip));
+        if rule.negate_dst_addresses == matched {
+            return false;
+        }
+    } else if rule.dst_object_groups.is_empty() && rule.negate_dst_addresses {
         return false;
     }
 
-    if !rule.ip_protocols.is_empty()
-        && !rule
+    let proto_ok = rule.ip_protocols.is_empty()
+        || rule
             .ip_protocols
             .iter()
-            .any(|proto| protocol_matches(*proto, flow.ip_protocol))
-    {
-        return false;
+            .any(|proto| protocol_matches(*proto, flow.ip_protocol));
+    let port_ok = rule.dst_ports.is_empty()
+        || (matches!(flow.ip_protocol, 6 | 17)
+            && rule.dst_ports.iter().any(|r| r.contains(flow.dst_port)));
+    let app_ok = rule.applications.is_empty()
+        || rule.applications.iter().any(|app| {
+            let mut visited = BTreeSet::new();
+            application_or_group_matches_flow(app, flow, application_groups, &mut visited)
+        });
+    let service_matched = proto_ok && port_ok && app_ok;
+    if rule.negate_services {
+        !service_matched
+    } else {
+        service_matched
     }
-
-    if !rule.dst_ports.is_empty() {
-        if !matches!(flow.ip_protocol, 6 | 17) {
-            return false;
-        }
-        if !rule.dst_ports.iter().any(|r| r.contains(flow.dst_port)) {
-            return false;
-        }
-    }
-
-    if rule.applications.is_empty() {
-        return true;
-    }
-
-    rule.applications.iter().any(|app| {
-        let mut visited = BTreeSet::new();
-        application_or_group_matches_flow(app, flow, application_groups, &mut visited)
-    })
 }
 
 /// Recursively expands `name` against `application_groups` into leaf application
@@ -888,7 +889,7 @@ fn encode_zone_rule_bdd(
     let mut acc = BddId::TRUE;
 
     if !rule.src_prefixes.is_empty() || !rule.src_object_groups.is_empty() {
-        let disj = encode_zone_prefix_set(
+        let mut disj = encode_zone_prefix_set(
             arena,
             &rule.src_prefixes,
             &rule.src_object_groups,
@@ -896,11 +897,16 @@ fn encode_zone_rule_bdd(
             resolutions,
             true,
         )?;
+        if rule.negate_src_addresses {
+            disj = arena.diff(BddId::TRUE, disj)?;
+        }
         acc = arena.and(acc, disj)?;
+    } else if rule.negate_src_addresses {
+        return Ok(BddId::FALSE);
     }
 
     if !rule.dst_prefixes.is_empty() || !rule.dst_object_groups.is_empty() {
-        let disj = encode_zone_prefix_set(
+        let mut disj = encode_zone_prefix_set(
             arena,
             &rule.dst_prefixes,
             &rule.dst_object_groups,
@@ -908,7 +914,12 @@ fn encode_zone_rule_bdd(
             resolutions,
             false,
         )?;
+        if rule.negate_dst_addresses {
+            disj = arena.diff(BddId::TRUE, disj)?;
+        }
         acc = arena.and(acc, disj)?;
+    } else if rule.negate_dst_addresses {
+        return Ok(BddId::FALSE);
     }
 
     if !rule.internet_services.is_empty() {
@@ -916,30 +927,36 @@ fn encode_zone_rule_bdd(
         acc = arena.and(acc, disj)?;
     }
 
+    let mut service_bdd = BddId::TRUE;
     if !rule.ip_protocols.is_empty() {
         let mut disj = BddId::FALSE;
         for &proto in &rule.ip_protocols {
             let bdd = encode_ip_protocol(arena, proto)?;
             disj = arena.or(disj, bdd)?;
         }
-        acc = arena.and(acc, disj)?;
+        service_bdd = arena.and(service_bdd, disj)?;
     }
 
     if !rule.dst_ports.is_empty() {
         let l4 = encode_tcp_or_udp(arena)?;
-        acc = arena.and(acc, l4)?;
+        service_bdd = arena.and(service_bdd, l4)?;
         let mut disj = BddId::FALSE;
         for &range in &rule.dst_ports {
             let bdd = encode_dst_ir_port_range(arena, range)?;
             disj = arena.or(disj, bdd)?;
         }
-        acc = arena.and(acc, disj)?;
+        service_bdd = arena.and(service_bdd, disj)?;
     }
 
     if !rule.applications.is_empty() {
         let disj = encode_zone_applications(arena, &rule.applications, config)?;
-        acc = arena.and(acc, disj)?;
+        service_bdd = arena.and(service_bdd, disj)?;
     }
+
+    if rule.negate_services {
+        service_bdd = arena.diff(BddId::TRUE, service_bdd)?;
+    }
+    acc = arena.and(acc, service_bdd)?;
 
     Ok(acc)
 }
@@ -1466,5 +1483,136 @@ mod tests {
                 .expect("dmz")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn zone_policy_negate_src_dst_and_service_concrete_and_bdd_agree() {
+        let mut cfg = NeutralConfig::new();
+        cfg.security_zones.insert(
+            "TRUST".to_string(),
+            SecurityZone::new("TRUST").with_interface("port1"),
+        );
+        cfg.security_zones.insert(
+            "UNTRUST".to_string(),
+            SecurityZone::new("UNTRUST").with_interface("port2"),
+        );
+
+        // Add 8 dummy non-matching rules first so policies.len() >= 8 exercises the SIMD path
+        // and verifies negated rules bypass the SIMD fast path cleanly.
+        for i in 0..8u8 {
+            cfg.zone_policies.push(Arc::new(
+                ZonePolicyRule::new(format!("dummy-{i}"), AclAction::Deny)
+                    .with_src_zone("TRUST")
+                    .with_dst_zone("UNTRUST")
+                    .with_src_prefix(
+                        format!("203.0.113.{}/32", i + 1)
+                            .parse()
+                            .expect("dummy prefix"),
+                    ),
+            ));
+        }
+
+        // Permit traffic where:
+        //   src NOT in 10.0.1.0/24
+        //   dst NOT in 198.51.100.0/24
+        //   service NOT HTTPS (tcp/443)
+        cfg.zone_policies.push(Arc::new(
+            ZonePolicyRule::new("allow-negated", AclAction::Permit)
+                .with_src_zone("TRUST")
+                .with_dst_zone("UNTRUST")
+                .with_src_prefix("10.0.1.0/24".parse().expect("src"))
+                .with_negate_src_addresses(true)
+                .with_dst_prefix("198.51.100.0/24".parse().expect("dst"))
+                .with_negate_dst_addresses(true)
+                .with_application("HTTPS")
+                .with_negate_services(true),
+        ));
+
+        let mut arena = BddArena::new();
+        let compiled =
+            compile_zone_policy_to_bdds(&mut arena, &cfg, "TRUST", "UNTRUST").expect("bdd");
+
+        let mk_flow = |src: Ipv4Addr, dst: Ipv4Addr, proto: u8, dport: u16| Flow {
+            src_ip: IpAddr::V4(src),
+            dst_ip: IpAddr::V4(dst),
+            ip_protocol: proto,
+            src_port: 50000,
+            dst_port: dport,
+            icmp_type: 0,
+            icmp_code: 0,
+            tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
+        };
+
+        let cases = [
+            // All three negated predicates satisfied -> PERMIT
+            (
+                mk_flow(
+                    Ipv4Addr::new(10, 0, 2, 10),
+                    Ipv4Addr::new(192, 0, 2, 50),
+                    6,
+                    80,
+                ),
+                AclAction::Permit,
+                "outside src, outside dst, non-https tcp/80",
+            ),
+            // UDP/53 also not HTTPS -> PERMIT
+            (
+                mk_flow(
+                    Ipv4Addr::new(10, 0, 2, 10),
+                    Ipv4Addr::new(192, 0, 2, 50),
+                    17,
+                    53,
+                ),
+                AclAction::Permit,
+                "outside src, outside dst, udp/53",
+            ),
+            // Src in 10.0.1.0/24 -> fails negate_src -> DENY
+            (
+                mk_flow(
+                    Ipv4Addr::new(10, 0, 1, 10),
+                    Ipv4Addr::new(192, 0, 2, 50),
+                    6,
+                    80,
+                ),
+                AclAction::Deny,
+                "inside negated src",
+            ),
+            // Dst in 198.51.100.0/24 -> fails negate_dst -> DENY
+            (
+                mk_flow(
+                    Ipv4Addr::new(10, 0, 2, 10),
+                    Ipv4Addr::new(198, 51, 100, 50),
+                    6,
+                    80,
+                ),
+                AclAction::Deny,
+                "inside negated dst",
+            ),
+            // Service is HTTPS (tcp/443) -> fails negate_services -> DENY
+            (
+                mk_flow(
+                    Ipv4Addr::new(10, 0, 2, 10),
+                    Ipv4Addr::new(192, 0, 2, 50),
+                    6,
+                    443,
+                ),
+                AclAction::Deny,
+                "matches negated service HTTPS",
+            ),
+        ];
+
+        for (flow, expected, label) in cases {
+            let decision =
+                evaluate_zone_transition("fw1", &cfg, Some("port1"), "port2", flow, None)
+                    .expect("decision");
+            assert_eq!(decision.action, expected, "concrete mismatch for {label}");
+
+            let bdd_perm = HeaderSpace::eval_flow(&arena, compiled.permit_bdd, flow);
+            assert_eq!(
+                bdd_perm,
+                expected == AclAction::Permit,
+                "BDD mismatch for {label}"
+            );
+        }
     }
 }
