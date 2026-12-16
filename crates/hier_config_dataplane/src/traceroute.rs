@@ -984,6 +984,22 @@ impl<'a> TracerouteEngine<'a> {
 
         match action {
             FibAction::Accept => {
+                if let Some((acl_name, res)) =
+                    self.eval_junos_protect_re_filter(node, vrf, ingress_iface, flow)
+                {
+                    if res.action == AclAction::Deny {
+                        steps.push(TraceHopStep::DeniedByIngressAcl {
+                            acl_name,
+                            matched_line: res.matched_line,
+                        });
+                        push_terminal(results, hops, node, vrf, steps, FlowDisposition::DeniedIn);
+                        return;
+                    }
+                    steps.push(TraceHopStep::PermittedByIngressAcl {
+                        acl_name,
+                        matched_line: res.matched_line,
+                    });
+                }
                 steps.push(TraceHopStep::Accepted {
                     vrf: vrf.to_string(),
                 });
@@ -1635,6 +1651,38 @@ impl<'a> TracerouteEngine<'a> {
         flow
     }
 
+    /// Evaluates Junos `lo0` / `lo0.<unit>` input firewall filter (protect-RE) for
+    /// control-plane / device-destined traffic (`FibAction::Accept`) (#2764).
+    fn eval_junos_protect_re_filter(
+        &self,
+        node: &str,
+        vrf: &str,
+        ingress_iface: Option<&str>,
+        flow: Flow,
+    ) -> Option<(String, FilterResult)> {
+        let device = self.dataplane.snapshot().device(node)?;
+        let lo_iface = device.model.interfaces.values().find(|iface| {
+            if !iface.enabled {
+                return false;
+            }
+            if iface.name != "lo0" && !iface.name.starts_with("lo0.") {
+                return false;
+            }
+            if ingress_iface == Some(iface.name.as_str()) {
+                return false;
+            }
+            if iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+                return false;
+            }
+            if flow.dst_ip.is_ipv4() {
+                iface.ingress_ipv4_acl.is_some()
+            } else {
+                iface.ingress_ipv6_acl.is_some()
+            }
+        })?;
+        self.eval_interface_acl(node, &lo_iface.name, true, flow)
+    }
+
     fn eval_interface_acl(
         &self,
         node: &str,
@@ -1741,4 +1789,116 @@ fn push_terminal(
         disposition,
         hops: branch_hops,
     });
+}
+
+#[cfg(test)]
+mod junos_protect_re_tests {
+    use super::*;
+    use hier_config_ir::{
+        AclLine, IpProtocol, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
+        PortRange,
+    };
+    use hier_config_topology::NetworkSnapshot;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn test_junos_2764_lo0_protect_re_filter_on_accepted_traffic() {
+        let mut model = NeutralConfig::new();
+        let mut ge0 = NeutralInterface::new("ge-0/0/0.0");
+        ge0.ipv4_addresses
+            .push("10.0.0.1/30".parse::<Ipv4Prefix>().unwrap());
+        model.interfaces.insert("ge-0/0/0.0".to_string(), ge0);
+
+        let mut lo0 = NeutralInterface::new("lo0.0");
+        lo0.ipv4_addresses
+            .push("192.0.2.1/32".parse::<Ipv4Prefix>().unwrap());
+        lo0.ingress_ipv4_acl = Some("PROTECT_RE".to_string());
+        model.interfaces.insert("lo0.0".to_string(), lo0);
+
+        model.ipv4_acls.insert(
+            "PROTECT_RE".to_string(),
+            IpAccessList {
+                name: "PROTECT_RE".to_string(),
+                lines: vec![
+                    AclLine {
+                        name: Some("ALLOW_SSH".to_string()),
+                        sequence: None,
+                        action: AclAction::Permit,
+                        protocol: IpProtocol::Tcp,
+                        src_prefix: None,
+                        dst_prefix: None,
+                        src_ports: Vec::new(),
+                        dst_ports: vec![PortRange::single(22)],
+                        tcp_flags: None,
+                        icmp_type: None,
+                        icmp_code: None,
+                        log: false,
+                        src_object_group: None,
+                        dst_object_group: None,
+                        service_object_group: None,
+                    },
+                    AclLine {
+                        name: Some("DENY_ALL".to_string()),
+                        sequence: None,
+                        action: AclAction::Deny,
+                        protocol: IpProtocol::Any,
+                        src_prefix: None,
+                        dst_prefix: None,
+                        src_ports: Vec::new(),
+                        dst_ports: Vec::new(),
+                        tcp_flags: None,
+                        icmp_type: None,
+                        icmp_code: None,
+                        log: false,
+                        src_object_group: None,
+                        dst_object_group: None,
+                        service_object_group: None,
+                    },
+                ],
+            },
+        );
+
+        let snapshot =
+            NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(model));
+        let dp = Dataplane::from_snapshot(&snapshot);
+        let engine = TracerouteEngine::new(&dp);
+
+        // Telnet to device's ge-0/0/0.0 IP must be blocked by lo0.0 PROTECT_RE filter.
+        let telnet_flow = Flow {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            ip_protocol: 6,
+            src_port: 45000,
+            dst_port: 23,
+            icmp_type: 0,
+            icmp_code: 0,
+            tcp_flags: TcpFlags::default(),
+        };
+        let denied = engine.trace(&StartLocation::interface("r1", "ge-0/0/0.0"), telnet_flow);
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].disposition, FlowDisposition::DeniedIn);
+        assert!(denied[0].hops[0].steps.iter().any(|s| matches!(
+            s,
+            TraceHopStep::DeniedByIngressAcl { acl_name, .. } if acl_name == "PROTECT_RE"
+        )));
+
+        // SSH to device's lo0.0 IP must be permitted by PROTECT_RE and Accepted.
+        let ssh_flow = Flow {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            ip_protocol: 6,
+            src_port: 45001,
+            dst_port: 22,
+            icmp_type: 0,
+            icmp_code: 0,
+            tcp_flags: TcpFlags::default(),
+        };
+        let allowed = engine.trace(&StartLocation::interface("r1", "ge-0/0/0.0"), ssh_flow);
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].disposition, FlowDisposition::Accepted);
+        assert!(allowed[0].hops[0].steps.iter().any(|s| matches!(
+            s,
+            TraceHopStep::PermittedByIngressAcl { acl_name, .. } if acl_name == "PROTECT_RE"
+        )));
+    }
 }
