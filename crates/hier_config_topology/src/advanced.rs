@@ -627,21 +627,19 @@ pub struct TunnelEdge {
     pub vrf: String,
 }
 
-/// Synthesizes directed GRE/IPsec [`TunnelEdge`]s across all enabled tunnel
-/// interfaces in `snapshot`.
-#[must_use]
-pub fn synthesize_tunnel_edges(snapshot: &NetworkSnapshot) -> Vec<TunnelEdge> {
-    struct TunnelEndpoint<'a> {
-        endpoint: NodeInterface,
-        vrf: String,
-        source_ip: IpAddr,
-        destination_ip: IpAddr,
-        tunnel_key: Option<u32>,
-        is_ipsec: bool,
-        ipsec_profile: Option<String>,
-        pre_shared_key: Option<&'a hier_config_ir::SecretValue>,
-    }
+struct TunnelEndpoint<'a> {
+    endpoint: NodeInterface,
+    vrf: String,
+    source_ip: IpAddr,
+    destination_ip: Option<IpAddr>,
+    tunnel_key: Option<u32>,
+    is_ipsec: bool,
+    ipsec_profile: Option<String>,
+    pre_shared_key: Option<&'a hier_config_ir::SecretValue>,
+    overlay_subnets: Vec<IpPrefix>,
+}
 
+fn collect_tunnel_endpoints(snapshot: &NetworkSnapshot) -> Vec<TunnelEndpoint<'_>> {
     let mut endpoints = Vec::new();
     for (device_name, device) in snapshot.devices() {
         for iface in device.model.interfaces.values() {
@@ -651,79 +649,175 @@ pub fn synthesize_tunnel_edges(snapshot: &NetworkSnapshot) -> Vec<TunnelEdge> {
             let Some(tun) = &iface.tunnel else {
                 continue;
             };
-            let (Some(src), Some(dst)) = (tun.source_ip, tun.destination_ip) else {
+            let Some(src) = tun.source_ip else {
                 continue;
             };
-            if !device_owns_ip(snapshot, device_name, src) {
+            if src.is_unspecified() || !device_owns_ip(snapshot, device_name, src) {
                 continue;
             }
+            // Treat `None` (multipoint GRE/DMVPN) and unspecified `0.0.0.0` / `::`
+            // (wildcard `IKEv2` keyring) uniformly as dynamic/wildcard destinations.
+            let destination_ip = tun.destination_ip.filter(|ip| !ip.is_unspecified());
+            let overlay_subnets = if destination_ip.is_none() {
+                collect_overlay_peering_subnets(iface)
+            } else {
+                Vec::new()
+            };
             endpoints.push(TunnelEndpoint {
                 endpoint: NodeInterface::new(device_name.clone(), iface.name.clone()),
                 vrf: iface.vrf.as_deref().unwrap_or(DEFAULT_VRF).to_string(),
                 source_ip: src,
-                destination_ip: dst,
+                destination_ip,
                 tunnel_key: tun.tunnel_key,
                 is_ipsec: tun.is_ipsec(),
                 ipsec_profile: tun.ipsec_profile.clone(),
                 pre_shared_key: tun.pre_shared_key.as_ref(),
+                overlay_subnets,
             });
         }
     }
+    endpoints
+}
 
-    let mut by_src_dst: HashMap<(IpAddr, IpAddr), Vec<usize>> =
+fn collect_overlay_peering_subnets(iface: &NeutralInterface) -> Vec<IpPrefix> {
+    let mut subnets = Vec::new();
+    for &p in &iface.ipv4_addresses {
+        if is_valid_ipv4_peering_address(p) {
+            subnets.push(IpPrefix::V4(p.canonical()));
+        }
+    }
+    for &p in &iface.ipv6_addresses {
+        if is_valid_ipv6_peering_address(p) {
+            subnets.push(IpPrefix::V6(p.canonical()));
+        }
+    }
+    subnets
+}
+
+fn tunnels_compatible(a: &TunnelEndpoint<'_>, b: &TunnelEndpoint<'_>) -> bool {
+    a.endpoint.node != b.endpoint.node
+        && a.source_ip != b.source_ip
+        && a.source_ip.is_ipv4() == b.source_ip.is_ipv4()
+        && a.tunnel_key == b.tunnel_key
+        && a.is_ipsec == b.is_ipsec
+        && a.pre_shared_key == b.pre_shared_key
+}
+
+fn insert_tunnel_pair(
+    edges: &mut BTreeSet<TunnelEdge>,
+    a: &TunnelEndpoint<'_>,
+    b: &TunnelEndpoint<'_>,
+) {
+    edges.insert(TunnelEdge {
+        node1: a.endpoint.clone(),
+        node2: b.endpoint.clone(),
+        source_ip: a.source_ip,
+        destination_ip: b.source_ip,
+        tunnel_key: a.tunnel_key,
+        is_ipsec: a.is_ipsec,
+        ipsec_profile: a.ipsec_profile.clone(),
+        vrf: a.vrf.clone(),
+    });
+    edges.insert(TunnelEdge {
+        node1: b.endpoint.clone(),
+        node2: a.endpoint.clone(),
+        source_ip: b.source_ip,
+        destination_ip: a.source_ip,
+        tunnel_key: b.tunnel_key,
+        is_ipsec: b.is_ipsec,
+        ipsec_profile: b.ipsec_profile.clone(),
+        vrf: b.vrf.clone(),
+    });
+}
+
+fn pair_wildcard_tunnel_endpoints(
+    endpoints: &[TunnelEndpoint<'_>],
+    p2p_by_dst: &HashMap<IpAddr, Vec<usize>>,
+    wildcard_by_overlay: &HashMap<(String, IpPrefix), Vec<usize>>,
+    edges: &mut BTreeSet<TunnelEdge>,
+) {
+    // Multipoint / wildcard hub <-> Point-to-point spoke pairs.
+    for a in endpoints.iter().filter(|ep| ep.destination_ip.is_none()) {
+        if let Some(spokes) = p2p_by_dst.get(&a.source_ip) {
+            for &idx_b in spokes {
+                let b = &endpoints[idx_b];
+                if tunnels_compatible(a, b) {
+                    insert_tunnel_pair(edges, a, b);
+                }
+            }
+        }
+    }
+
+    // Multipoint / wildcard <-> Multipoint / wildcard pairs sharing VRF & overlay subnet.
+    for group in wildcard_by_overlay.values() {
+        for (pos, &idx_a) in group.iter().enumerate() {
+            let a = &endpoints[idx_a];
+            for &idx_b in &group[pos + 1..] {
+                let b = &endpoints[idx_b];
+                if tunnels_compatible(a, b) {
+                    insert_tunnel_pair(edges, a, b);
+                }
+            }
+        }
+    }
+}
+
+/// Synthesizes directed GRE/IPsec [`TunnelEdge`]s across all enabled tunnel
+/// interfaces in `snapshot`.
+///
+/// Handles both point-to-point GRE/IPsec tunnels and multipoint GRE / DMVPN
+/// tunnels (`destination_ip: None`) as well as wildcard `0.0.0.0` / `::` `IKEv2`
+/// keyring peer addresses gracefully without panicking:
+/// - Point-to-point endpoints peer when their `(source_ip, destination_ip)`
+///   pairs are reciprocals.
+/// - Multipoint / wildcard endpoints peer with point-to-point spokes targeting
+///   their `source_ip`, and with other multipoint / wildcard endpoints that
+///   share the same VRF and overlay peering subnet.
+/// - Tunnels with missing, unspecified, or unowned `source_ip` are skipped
+///   safely.
+#[must_use]
+pub fn synthesize_tunnel_edges(snapshot: &NetworkSnapshot) -> Vec<TunnelEdge> {
+    let endpoints = collect_tunnel_endpoints(snapshot);
+
+    let mut p2p_by_src_dst: HashMap<(IpAddr, IpAddr), Vec<usize>> =
         HashMap::with_capacity(endpoints.len());
+    let mut p2p_by_dst: HashMap<IpAddr, Vec<usize>> = HashMap::new();
+    let mut wildcard_by_overlay: HashMap<(String, IpPrefix), Vec<usize>> = HashMap::new();
+
     for (idx, ep) in endpoints.iter().enumerate() {
-        by_src_dst
-            .entry((ep.source_ip, ep.destination_ip))
-            .or_default()
-            .push(idx);
+        if let Some(dst) = ep.destination_ip {
+            p2p_by_src_dst
+                .entry((ep.source_ip, dst))
+                .or_default()
+                .push(idx);
+            p2p_by_dst.entry(dst).or_default().push(idx);
+        } else {
+            for &pfx in &ep.overlay_subnets {
+                wildcard_by_overlay
+                    .entry((ep.vrf.clone(), pfx))
+                    .or_default()
+                    .push(idx);
+            }
+        }
     }
 
     let mut edges = BTreeSet::new();
+
+    // Point-to-point <-> Point-to-point reciprocal pairs.
     for (idx_a, a) in endpoints.iter().enumerate() {
-        let Some(peers) = by_src_dst.get(&(a.destination_ip, a.source_ip)) else {
-            continue;
-        };
-        for &idx_b in peers {
-            if idx_b <= idx_a {
-                continue;
+        if let Some(a_dst) = a.destination_ip
+            && let Some(peers) = p2p_by_src_dst.get(&(a_dst, a.source_ip))
+        {
+            for &idx_b in peers.iter().filter(|&&idx_b| idx_b > idx_a) {
+                let b = &endpoints[idx_b];
+                if tunnels_compatible(a, b) {
+                    insert_tunnel_pair(&mut edges, a, b);
+                }
             }
-            let b = &endpoints[idx_b];
-            if a.endpoint.node == b.endpoint.node {
-                continue;
-            }
-            if a.tunnel_key != b.tunnel_key {
-                continue;
-            }
-            // Matching IPsec auth presence and PSK (when present).
-            if a.is_ipsec != b.is_ipsec {
-                continue;
-            }
-            if a.pre_shared_key != b.pre_shared_key {
-                continue;
-            }
-            edges.insert(TunnelEdge {
-                node1: a.endpoint.clone(),
-                node2: b.endpoint.clone(),
-                source_ip: a.source_ip,
-                destination_ip: a.destination_ip,
-                tunnel_key: a.tunnel_key,
-                is_ipsec: a.is_ipsec,
-                ipsec_profile: a.ipsec_profile.clone(),
-                vrf: a.vrf.clone(),
-            });
-            edges.insert(TunnelEdge {
-                node1: b.endpoint.clone(),
-                node2: a.endpoint.clone(),
-                source_ip: b.source_ip,
-                destination_ip: b.destination_ip,
-                tunnel_key: b.tunnel_key,
-                is_ipsec: b.is_ipsec,
-                ipsec_profile: b.ipsec_profile.clone(),
-                vrf: b.vrf.clone(),
-            });
         }
     }
+
+    pair_wildcard_tunnel_endpoints(&endpoints, &p2p_by_dst, &wildcard_by_overlay, &mut edges);
 
     edges.into_iter().collect()
 }

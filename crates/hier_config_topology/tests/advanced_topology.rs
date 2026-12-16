@@ -404,3 +404,187 @@ fn vxlan_l2_and_l3_vni_overlay_edges_respect_rts_and_flood_lists() {
         2
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn multipoint_gre_dmvpn_tunnels_synthesize_edges_without_explicit_destination() {
+    // DMVPN Hub: multipoint GRE (destination_ip = None) with IPsec protection.
+    let mut hub = NeutralConfig::new();
+    hub.interfaces.insert(
+        "Loopback0".to_string(),
+        routed_iface("Loopback0", "192.0.2.1/32"),
+    );
+    let mut hub_tun = routed_iface("Tunnel0", "10.255.0.1/24");
+    hub_tun.tunnel = Some(TunnelConfig {
+        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+        destination_ip: None,
+        tunnel_key: Some(100),
+        ipsec_profile: Some("DMVPN-PROF".to_string()),
+        pre_shared_key: Some(SecretValue::new("dmvpn-psk")),
+    });
+    hub.interfaces.insert("Tunnel0".to_string(), hub_tun);
+
+    // Phase 1 P2P Spoke pointing explicitly to Hub's underlay source IP.
+    let mut spoke1 = NeutralConfig::new();
+    spoke1.interfaces.insert(
+        "Loopback0".to_string(),
+        routed_iface("Loopback0", "192.0.2.2/32"),
+    );
+    let mut s1_tun = routed_iface("Tunnel0", "10.255.0.2/24");
+    s1_tun.tunnel = Some(TunnelConfig {
+        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
+        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+        tunnel_key: Some(100),
+        ipsec_profile: Some("DMVPN-PROF".to_string()),
+        pre_shared_key: Some(SecretValue::new("dmvpn-psk")),
+    });
+    spoke1.interfaces.insert("Tunnel0".to_string(), s1_tun);
+
+    // Phase 2/3 Multipoint Spoke (destination_ip = None) sharing overlay subnet 10.255.0.0/24.
+    let mut spoke2 = NeutralConfig::new();
+    spoke2.interfaces.insert(
+        "Loopback0".to_string(),
+        routed_iface("Loopback0", "192.0.2.3/32"),
+    );
+    let mut s2_tun = routed_iface("Tunnel0", "10.255.0.3/24");
+    s2_tun.tunnel = Some(TunnelConfig {
+        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))),
+        destination_ip: None,
+        tunnel_key: Some(100),
+        ipsec_profile: Some("DMVPN-PROF".to_string()),
+        pre_shared_key: Some(SecretValue::new("dmvpn-psk")),
+    });
+    spoke2.interfaces.insert("Tunnel0".to_string(), s2_tun);
+
+    // Misconfigured multipoint spoke with mismatched PSK must NOT peer.
+    let mut spoke_bad = NeutralConfig::new();
+    spoke_bad.interfaces.insert(
+        "Loopback0".to_string(),
+        routed_iface("Loopback0", "192.0.2.4/32"),
+    );
+    let mut s_bad_tun = routed_iface("Tunnel0", "10.255.0.4/24");
+    s_bad_tun.tunnel = Some(TunnelConfig {
+        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4))),
+        destination_ip: None,
+        tunnel_key: Some(100),
+        ipsec_profile: Some("DMVPN-PROF".to_string()),
+        pre_shared_key: Some(SecretValue::new("wrong-psk")),
+    });
+    spoke_bad
+        .interfaces
+        .insert("Tunnel0".to_string(), s_bad_tun);
+
+    let snapshot = NetworkSnapshot::new()
+        .with_device("hub", NeutralDeviceConfig::from_model(hub))
+        .with_device("spoke1", NeutralDeviceConfig::from_model(spoke1))
+        .with_device("spoke2", NeutralDeviceConfig::from_model(spoke2))
+        .with_device("spoke-bad", NeutralDeviceConfig::from_model(spoke_bad));
+
+    let tunnel_edges = synthesize_tunnel_edges(&snapshot);
+    // hub <-> spoke1 (2 directed) + hub <-> spoke2 (2 directed) = 4 directed edges.
+    assert_eq!(tunnel_edges.len(), 4, "got edges: {tunnel_edges:?}");
+    assert!(tunnel_edges.iter().all(|e| {
+        e.is_ipsec
+            && e.tunnel_key == Some(100)
+            && !e.source_ip.is_unspecified()
+            && !e.destination_ip.is_unspecified()
+    }));
+
+    let topo = snapshot.synthesize();
+    assert!(topo.layer3.contains_endpoints(
+        &NodeInterface::new("hub", "Tunnel0"),
+        &NodeInterface::new("spoke1", "Tunnel0"),
+    ));
+    assert!(topo.layer3.contains_endpoints(
+        &NodeInterface::new("hub", "Tunnel0"),
+        &NodeInterface::new("spoke2", "Tunnel0"),
+    ));
+    assert!(!topo.layer3.contains_endpoints(
+        &NodeInterface::new("hub", "Tunnel0"),
+        &NodeInterface::new("spoke-bad", "Tunnel0"),
+    ));
+}
+
+#[test]
+fn wildcard_zero_ikev2_keyring_and_incomplete_tunnels_handled_gracefully() {
+    // Hub configured with wildcard 0.0.0.0 IKEv2 keyring peer address.
+    let mut hub = NeutralConfig::new();
+    hub.interfaces.insert(
+        "Loopback0".to_string(),
+        routed_iface("Loopback0", "198.51.100.1/32"),
+    );
+    let mut hub_tun = routed_iface("Tunnel0", "10.200.0.1/24");
+    hub_tun.tunnel = Some(TunnelConfig {
+        source_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
+        destination_ip: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        tunnel_key: None,
+        ipsec_profile: Some("IKEV2-WILD".to_string()),
+        pre_shared_key: Some(SecretValue::new("wild-psk")),
+    });
+    hub.interfaces.insert("Tunnel0".to_string(), hub_tun);
+
+    // Spoke peering with the wildcard hub.
+    let mut spoke = NeutralConfig::new();
+    spoke.interfaces.insert(
+        "Loopback0".to_string(),
+        routed_iface("Loopback0", "198.51.100.2/32"),
+    );
+    let mut spoke_tun = routed_iface("Tunnel0", "10.200.0.2/24");
+    spoke_tun.tunnel = Some(TunnelConfig {
+        source_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2))),
+        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
+        tunnel_key: None,
+        ipsec_profile: Some("IKEV2-WILD".to_string()),
+        pre_shared_key: Some(SecretValue::new("wild-psk")),
+    });
+    spoke.interfaces.insert("Tunnel0".to_string(), spoke_tun);
+
+    // Router with unspecified 0.0.0.0 source and missing source tunnels must not panic.
+    let mut incomplete = NeutralConfig::new();
+    let mut t_zero_src = routed_iface("Tunnel0", "10.200.0.3/24");
+    t_zero_src.tunnel = Some(TunnelConfig {
+        source_ip: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        destination_ip: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        tunnel_key: None,
+        ipsec_profile: Some("IKEV2-WILD".to_string()),
+        pre_shared_key: Some(SecretValue::new("wild-psk")),
+    });
+    incomplete
+        .interfaces
+        .insert("Tunnel0".to_string(), t_zero_src);
+    let mut t_no_src = routed_iface("Tunnel1", "10.200.0.4/24");
+    t_no_src.tunnel = Some(TunnelConfig {
+        source_ip: None,
+        destination_ip: None,
+        tunnel_key: None,
+        ipsec_profile: None,
+        pre_shared_key: None,
+    });
+    incomplete
+        .interfaces
+        .insert("Tunnel1".to_string(), t_no_src);
+
+    let snapshot = NetworkSnapshot::new()
+        .with_device("hub", NeutralDeviceConfig::from_model(hub))
+        .with_device("spoke", NeutralDeviceConfig::from_model(spoke))
+        .with_device("incomplete", NeutralDeviceConfig::from_model(incomplete));
+
+    let tunnel_edges = synthesize_tunnel_edges(&snapshot);
+    assert_eq!(tunnel_edges.len(), 2, "got edges: {tunnel_edges:?}");
+    assert!(tunnel_edges.iter().all(|e| {
+        e.is_ipsec
+            && !e.source_ip.is_unspecified()
+            && !e.destination_ip.is_unspecified()
+            && (e.node1.node == "hub" || e.node1.node == "spoke")
+    }));
+
+    let topo = snapshot.synthesize();
+    assert!(topo.layer3.contains_endpoints(
+        &NodeInterface::new("hub", "Tunnel0"),
+        &NodeInterface::new("spoke", "Tunnel0"),
+    ));
+    assert!(!topo.layer3.contains_endpoints(
+        &NodeInterface::new("hub", "Tunnel0"),
+        &NodeInterface::new("incomplete", "Tunnel0"),
+    ));
+}

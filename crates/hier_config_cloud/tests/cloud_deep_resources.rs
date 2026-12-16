@@ -934,3 +934,312 @@ fn azure_express_route_circuit_ebgp_hybrid_reachability() {
             .any(|h| h.node == "er-gw-prod-er")
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn aws_dxgw_tgw_association_allowed_prefixes_unidirectional() {
+    let aws_json = r#"{
+        "Vpcs": [
+            { "VpcId": "vpc-allowed",    "CidrBlock": "10.10.0.0/16" },
+            { "VpcId": "vpc-restricted", "CidrBlock": "10.20.0.0/16" }
+        ],
+        "Subnets": [
+            { "SubnetId": "sub-allowed",    "VpcId": "vpc-allowed",    "CidrBlock": "10.10.1.0/24" },
+            { "SubnetId": "sub-restricted", "VpcId": "vpc-restricted", "CidrBlock": "10.20.1.0/24" }
+        ],
+        "TransitGateways": [
+            {
+                "TransitGatewayId": "tgw-hub",
+                "AttachedVpcIds": ["vpc-allowed", "vpc-restricted"]
+            }
+        ],
+        "RouteTables": [
+            {
+                "RouteTableId": "rt-allowed",
+                "VpcId": "vpc-allowed",
+                "Routes": [
+                    { "DestinationCidrBlock": "172.16.0.0/12", "TransitGatewayId": "tgw-hub" }
+                ]
+            },
+            {
+                "RouteTableId": "rt-restricted",
+                "VpcId": "vpc-restricted",
+                "Routes": [
+                    { "DestinationCidrBlock": "172.16.0.0/12", "TransitGatewayId": "tgw-hub" }
+                ]
+            }
+        ],
+        "DirectConnectGateways": [
+            {
+                "DirectConnectGatewayId": "dxgw-corp",
+                "AmazonSideAsn": 64512,
+                "BgpPeers": [
+                    {
+                        "LocalIp": "169.254.30.1",
+                        "PeerIp": "169.254.30.2",
+                        "PeerAsn": 65001,
+                        "RemoteDevice": "onprem-edge",
+                        "RemoteInterface": "GigabitEthernet0/0"
+                    }
+                ]
+            }
+        ],
+        "DirectConnectGatewayAssociations": [
+            {
+                "DirectConnectGatewayId": "dxgw-corp",
+                "AssociatedGatewayId": "tgw-hub",
+                "AllowedPrefixes": ["10.10.0.0/16"]
+            }
+        ],
+        "Instances": [
+            { "InstanceId": "i-allowed",    "SubnetId": "sub-allowed",    "PrivateIp": "10.10.1.10" },
+            { "InstanceId": "i-restricted", "SubnetId": "sub-restricted", "PrivateIp": "10.20.1.10" }
+        ]
+    }"#;
+
+    // On-prem border router advertising 172.25.0.0/24 (outside AllowedPrefixes).
+    let mut onprem = NeutralConfig::new();
+    onprem.hostname = Some("onprem-edge".to_string());
+    let mut gi0 = NeutralInterface::new("GigabitEthernet0/0");
+    gi0.ipv4_addresses
+        .push("169.254.30.2/30".parse().expect("p2p"));
+    onprem
+        .interfaces
+        .insert("GigabitEthernet0/0".to_string(), gi0);
+    let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
+    gi1.ipv4_addresses
+        .push("172.25.0.1/24".parse().expect("lan"));
+    onprem
+        .interfaces
+        .insert("GigabitEthernet0/1".to_string(), gi1);
+
+    let mut onprem_bgp = BgpProcess::new(65_001);
+    onprem_bgp.router_id = Some(Ipv4Addr::new(169, 254, 30, 2));
+    onprem_bgp
+        .networks
+        .push(IpPrefix::V4("172.25.0.0/24".parse().expect("onprem net")));
+    let mut dxgw_nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(169, 254, 30, 1)));
+    dxgw_nbr.remote_as = Some(64_512);
+    onprem_bgp
+        .neighbors
+        .insert(IpAddr::V4(Ipv4Addr::new(169, 254, 30, 1)), dxgw_nbr);
+    onprem.bgp_processes.push(onprem_bgp);
+
+    let mut onprem_host =
+        HostEndpoint::new("onprem-srv", "eth0").with_ipv4("172.25.0.10/24".parse().expect("host"));
+    onprem_host.gateway_ipv4 = Some(Ipv4Addr::new(172, 25, 0, 1));
+
+    let mut l1 = Layer1Topology::new();
+    l1.add_edge(Layer1Edge::new(
+        NodeInterface::new("onprem-srv", "eth0"),
+        NodeInterface::new("onprem-edge", "GigabitEthernet0/1"),
+    ));
+
+    let mut snap = NetworkSnapshot::new()
+        .with_device("onprem-edge", NeutralDeviceConfig::from_model(onprem))
+        .with_host(onprem_host)
+        .with_layer1(l1);
+    load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
+
+    let dp = Dataplane::from_snapshot(&snap);
+    let engine = TracerouteEngine::new(&dp);
+
+    // 1. On-prem prefix 172.25.0.0/24 (outside AllowedPrefixes) MUST propagate into TGW RIB.
+    let onprem_pfx: IpPrefix = "172.25.0.0/24".parse().expect("prefix");
+    assert!(
+        dp.vrf_rib("tgw-hub", "default")
+            .and_then(|rib| rib.routes_for_prefix(onprem_pfx))
+            .is_some_and(|routes| !routes.is_empty()),
+        "on-prem prefix outside AllowedPrefixes must still propagate into TGW"
+    );
+
+    // Both VPCs can reach on-prem through TGW -> DXGW -> onprem-edge.
+    let allowed_to_onprem = engine.trace(
+        &StartLocation::node_vrf("i-allowed", "default"),
+        tcp(
+            Ipv4Addr::new(10, 10, 1, 10),
+            Ipv4Addr::new(172, 25, 0, 10),
+            5432,
+        ),
+    );
+    assert_eq!(allowed_to_onprem[0].disposition, FlowDisposition::Accepted);
+    assert!(
+        allowed_to_onprem[0]
+            .hops
+            .iter()
+            .any(|h| h.node == "tgw-hub")
+    );
+    assert!(
+        allowed_to_onprem[0]
+            .hops
+            .iter()
+            .any(|h| h.node == "dxgw-corp")
+    );
+
+    let restricted_to_onprem = engine.trace(
+        &StartLocation::node_vrf("i-restricted", "default"),
+        tcp(
+            Ipv4Addr::new(10, 20, 1, 10),
+            Ipv4Addr::new(172, 25, 0, 10),
+            5432,
+        ),
+    );
+    assert_eq!(
+        restricted_to_onprem[0].disposition,
+        FlowDisposition::Accepted
+    );
+
+    // 2. TGW -> on-prem advertisements MUST respect AllowedPrefixes:
+    //    10.10.0.0/16 is advertised to on-prem; 10.20.0.0/16 is filtered out.
+    let allowed_vpc_pfx: IpPrefix = "10.10.0.0/16".parse().expect("prefix");
+    let restricted_vpc_pfx: IpPrefix = "10.20.0.0/16".parse().expect("prefix");
+    assert!(
+        dp.vrf_rib("onprem-edge", "default")
+            .and_then(|rib| rib.routes_for_prefix(allowed_vpc_pfx))
+            .is_some_and(|routes| !routes.is_empty()),
+        "AllowedPrefixes CIDR 10.10.0.0/16 must be advertised to on-prem"
+    );
+    assert!(
+        dp.vrf_rib("onprem-edge", "default")
+            .and_then(|rib| rib.routes_for_prefix(restricted_vpc_pfx))
+            .is_none_or(<[_]>::is_empty),
+        "non-allowed CIDR 10.20.0.0/16 must NOT be advertised to on-prem"
+    );
+
+    let onprem_to_allowed = engine.trace(
+        &StartLocation::node_vrf("onprem-srv", "default"),
+        tcp(
+            Ipv4Addr::new(172, 25, 0, 10),
+            Ipv4Addr::new(10, 10, 1, 10),
+            443,
+        ),
+    );
+    assert_eq!(onprem_to_allowed[0].disposition, FlowDisposition::Accepted);
+
+    let onprem_to_restricted = engine.trace(
+        &StartLocation::node_vrf("onprem-srv", "default"),
+        tcp(
+            Ipv4Addr::new(172, 25, 0, 10),
+            Ipv4Addr::new(10, 20, 1, 10),
+            443,
+        ),
+    );
+    assert_eq!(
+        onprem_to_restricted[0].disposition,
+        FlowDisposition::NoRoute
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn aws_vpc_route_table_network_interface_eni_target() {
+    let aws_json = r#"{
+        "Vpcs": [
+            { "VpcId": "vpc-nat", "CidrBlock": "10.50.0.0/16" }
+        ],
+        "Subnets": [
+            { "SubnetId": "sub-private", "VpcId": "vpc-nat", "CidrBlock": "10.50.1.0/24" },
+            { "SubnetId": "sub-public",  "VpcId": "vpc-nat", "CidrBlock": "10.50.2.0/24" }
+        ],
+        "InternetGateways": [
+            { "InternetGatewayId": "igw-nat", "VpcIds": ["vpc-nat"] }
+        ],
+        "NetworkInterfaces": [
+            {
+                "NetworkInterfaceId": "eni-nat-01",
+                "SubnetId": "sub-public",
+                "PrivateIpAddress": "10.50.2.10",
+                "InstanceId": "i-nat"
+            },
+            {
+                "NetworkInterfaceId": "eni-appliance-02",
+                "SubnetId": "sub-public",
+                "PrivateIp": "10.50.2.20"
+            }
+        ],
+        "RouteTables": [
+            {
+                "RouteTableId": "rt-private",
+                "VpcId": "vpc-nat",
+                "SubnetIds": ["sub-private"],
+                "Routes": [
+                    { "DestinationCidrBlock": "198.51.100.0/24", "NetworkInterfaceId": "eni-appliance-02" },
+                    { "DestinationCidrBlock": "0.0.0.0/0", "NetworkInterfaceId": "eni-nat-01" }
+                ]
+            },
+            {
+                "RouteTableId": "rt-public",
+                "VpcId": "vpc-nat",
+                "SubnetIds": ["sub-public"],
+                "Routes": [
+                    { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-nat" }
+                ]
+            }
+        ],
+        "Instances": [
+            { "InstanceId": "i-app", "SubnetId": "sub-private", "PrivateIp": "10.50.1.10" },
+            { "InstanceId": "i-nat", "SubnetId": "sub-public",  "PrivateIp": "10.50.2.10" }
+        ]
+    }"#;
+
+    let mut snap = NetworkSnapshot::new();
+    load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
+    let dp = Dataplane::from_snapshot(&snap);
+    let engine = TracerouteEngine::new(&dp);
+
+    // 1. Default route via ENI attached to NAT instance i-nat routes cleanly through i-nat -> igw-nat.
+    let via_nat_eni = engine.trace(
+        &StartLocation::node_vrf("i-app", "default"),
+        tcp(Ipv4Addr::new(10, 50, 1, 10), Ipv4Addr::new(8, 8, 8, 8), 443),
+    );
+    assert_ne!(
+        via_nat_eni[0].disposition,
+        FlowDisposition::Loop,
+        "ENI route must not loop: {via_nat_eni:?}"
+    );
+    assert!(
+        via_nat_eni[0].hops.iter().any(|h| h.node == "i-nat"),
+        "expected traffic to route through NAT instance ENI i-nat, got hops: {:?}",
+        via_nat_eni[0]
+            .hops
+            .iter()
+            .map(|h| h.node.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        via_nat_eni[0].hops.iter().any(|h| h.node == "igw-nat"),
+        "expected NAT instance egress to reach igw-nat, got hops: {:?}",
+        via_nat_eni[0]
+            .hops
+            .iter()
+            .map(|h| h.node.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Specific route via standalone ENI eni-appliance-02 routes through eni-appliance-02 -> igw-nat.
+    let via_standalone_eni = engine.trace(
+        &StartLocation::node_vrf("i-app", "default"),
+        tcp(
+            Ipv4Addr::new(10, 50, 1, 10),
+            Ipv4Addr::new(198, 51, 100, 5),
+            443,
+        ),
+    );
+    assert_ne!(
+        via_standalone_eni[0].disposition,
+        FlowDisposition::Loop,
+        "standalone ENI route must not loop: {via_standalone_eni:?}"
+    );
+    assert!(
+        via_standalone_eni[0]
+            .hops
+            .iter()
+            .any(|h| h.node == "eni-appliance-02"),
+        "expected traffic to route through standalone ENI eni-appliance-02, got hops: {:?}",
+        via_standalone_eni[0]
+            .hops
+            .iter()
+            .map(|h| h.node.as_str())
+            .collect::<Vec<_>>()
+    );
+}

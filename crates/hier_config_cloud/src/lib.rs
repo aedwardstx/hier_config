@@ -22,11 +22,12 @@ pub mod gcp;
 
 pub use aws::{
     AwsClientVpnAuthRule, AwsClientVpnEndpoint, AwsClientVpnRoute, AwsDirectConnectBgpPeer,
-    AwsDirectConnectGateway, AwsInstance, AwsInternetGateway, AwsLoadBalancer, AwsNatGateway,
-    AwsNetworkAcl, AwsNetworkAclEntry, AwsNetworkFirewall, AwsNetworkFirewallRule, AwsRoute,
-    AwsRouteTable, AwsSecurityGroup, AwsSecurityGroupRule, AwsSnapshot, AwsSubnet,
-    AwsTransitGateway, AwsTransitGatewayRoute, AwsTransitGatewayRouteTable, AwsVpc, AwsVpcEndpoint,
-    AwsVpcPeering, load_aws_json_into_snapshot, lower_aws_into_snapshot, parse_aws_snapshot_json,
+    AwsDirectConnectGateway, AwsDirectConnectGatewayAssociation, AwsInstance, AwsInternetGateway,
+    AwsLoadBalancer, AwsNatGateway, AwsNetworkAcl, AwsNetworkAclEntry, AwsNetworkFirewall,
+    AwsNetworkFirewallRule, AwsNetworkInterface, AwsRoute, AwsRouteTable, AwsSecurityGroup,
+    AwsSecurityGroupRule, AwsSnapshot, AwsSubnet, AwsTransitGateway, AwsTransitGatewayRoute,
+    AwsTransitGatewayRouteTable, AwsVpc, AwsVpcEndpoint, AwsVpcPeering,
+    load_aws_json_into_snapshot, lower_aws_into_snapshot, parse_aws_snapshot_json,
 };
 pub use azure::{
     AzureApplicationGateway, AzureExpressRouteCircuit, AzureFirewall, AzureFirewallRule, AzureNsg,
