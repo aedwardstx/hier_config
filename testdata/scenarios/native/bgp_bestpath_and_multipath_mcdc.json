@@ -1,0 +1,570 @@
+{
+  "schema_version": 2,
+  "name": "bgp_bestpath_and_multipath_mcdc",
+  "description": "Dual-ISP WAN edge with dual iBGP core peers (Cisco IOS) verifying single-flip MC/DC perturbations for LocalPref preference, AS-path length preference, MED missing-as-worst, and independent eBGP vs iBGP maximum-paths.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "wan-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname wan-r1\nroute-map IN_ISP2 permit 10\n  set local-preference 100\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.0.13.1 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.0.14.1 255.255.255.252\ninterface GigabitEthernet0/3\n  ip address 10.0.15.1 255.255.255.252\ninterface Loopback0\n  ip address 10.1.0.1 255.255.255.255\nrouter bgp 65001\n  bgp router-id 10.1.0.1\n  neighbor 10.0.12.2 remote-as 65002\n  neighbor 10.0.13.2 remote-as 65002\n  neighbor 10.0.13.2 route-map IN_ISP2 in\n  neighbor 10.0.14.2 remote-as 65001\n  neighbor 10.0.15.2 remote-as 65001\n  network 10.1.0.1 mask 255.255.255.255\n  maximum-paths ibgp 1\n"
+    },
+    {
+      "name": "isp-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname isp-1\nroute-map OUT_WAN permit 10\ninterface GigabitEthernet0/0\n  ip address 10.0.12.2 255.255.255.252\ninterface Loopback0\n  ip address 10.2.0.1 255.255.255.255\ninterface Loopback1\n  ip address 198.51.100.1 255.255.255.255\ninterface Loopback2\n  ip address 203.0.113.1 255.255.255.255\nrouter bgp 65002\n  bgp router-id 10.2.0.1\n  neighbor 10.0.12.1 remote-as 65001\n  neighbor 10.0.12.1 route-map OUT_WAN out\n  network 198.51.100.1 mask 255.255.255.255\n  network 203.0.113.1 mask 255.255.255.255\n"
+    },
+    {
+      "name": "isp-2",
+      "platform": "CISCO_IOS",
+      "config": "hostname isp-2\nip prefix-list MED_PREFIX seq 10 permit 203.0.113.1/32\nroute-map OUT_WAN permit 10\n  match ip address prefix-list MED_PREFIX\n  set metric 50\nroute-map OUT_WAN permit 20\ninterface GigabitEthernet0/0\n  ip address 10.0.13.2 255.255.255.252\ninterface Loopback0\n  ip address 10.2.0.2 255.255.255.255\ninterface Loopback1\n  ip address 198.51.100.1 255.255.255.255\ninterface Loopback2\n  ip address 203.0.113.1 255.255.255.255\nrouter bgp 65002\n  bgp router-id 10.2.0.2\n  neighbor 10.0.13.1 remote-as 65001\n  neighbor 10.0.13.1 route-map OUT_WAN out\n  network 198.51.100.1 mask 255.255.255.255\n  network 203.0.113.1 mask 255.255.255.255\n"
+    },
+    {
+      "name": "core-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname core-1\ninterface GigabitEthernet0/0\n  ip address 10.0.14.2 255.255.255.252\ninterface Loopback0\n  ip address 10.1.0.2 255.255.255.255\ninterface Loopback1\n  ip address 10.99.0.1 255.255.255.255\nrouter bgp 65001\n  bgp router-id 10.1.0.2\n  neighbor 10.0.14.1 remote-as 65001\n  network 10.99.0.1 mask 255.255.255.255\n"
+    },
+    {
+      "name": "core-2",
+      "platform": "CISCO_IOS",
+      "config": "hostname core-2\ninterface GigabitEthernet0/0\n  ip address 10.0.15.2 255.255.255.252\ninterface Loopback0\n  ip address 10.1.0.3 255.255.255.255\ninterface Loopback1\n  ip address 10.99.0.1 255.255.255.255\nrouter bgp 65001\n  bgp router-id 10.1.0.3\n  neighbor 10.0.15.1 remote-as 65001\n  network 10.99.0.1 mask 255.255.255.255\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "wan-r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "isp-1",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "wan-r1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "isp-2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "wan-r1",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "core-1",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "wan-r1",
+      "iface1": "GigabitEthernet0/3",
+      "node2": "core-2",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": {
+        "row_count": 8,
+        "rows": [
+          {
+            "node": "wan-r1",
+            "remote_node": "isp-1",
+            "session_type": "ebgp",
+            "status": "UNIQUE_MATCH",
+            "reason": "compatible"
+          },
+          {
+            "node": "wan-r1",
+            "remote_node": "isp-2",
+            "session_type": "ebgp",
+            "status": "UNIQUE_MATCH",
+            "reason": "compatible"
+          },
+          {
+            "node": "wan-r1",
+            "remote_node": "core-1",
+            "session_type": "ibgp",
+            "status": "UNIQUE_MATCH",
+            "reason": "compatible"
+          },
+          {
+            "node": "wan-r1",
+            "remote_node": "core-2",
+            "session_type": "ibgp",
+            "status": "UNIQUE_MATCH",
+            "reason": "compatible"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["wan-r1"],
+        "protocols": ["ebgp"]
+      },
+      "expect": {
+        "row_count": 2,
+        "rows": [
+          {
+            "node": "wan-r1",
+            "network": "198.51.100.1/32",
+            "protocol": "ebgp",
+            "next_hop_ip": "10.0.12.2"
+          },
+          {
+            "node": "wan-r1",
+            "network": "203.0.113.1/32",
+            "protocol": "ebgp",
+            "next_hop_ip": "10.0.12.2"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["wan-r1"],
+        "protocols": ["ibgp"]
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          {
+            "node": "wan-r1",
+            "network": "10.99.0.1/32",
+            "protocol": "ibgp",
+            "next_hop_ip": "10.0.14.2"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": ["wan-r1"]
+      },
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          {
+            "node": "wan-r1",
+            "network": "198.51.100.1/32",
+            "status": "BEST",
+            "next_hop_ip": "10.0.12.2",
+            "local_preference": 100
+          },
+          {
+            "node": "wan-r1",
+            "network": "203.0.113.1/32",
+            "status": "BEST",
+            "next_hop_ip": "10.0.12.2",
+            "med": 0
+          },
+          {
+            "node": "wan-r1",
+            "network": "10.99.0.1/32",
+            "status": "BEST",
+            "next_hop_ip": "10.0.14.2"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "wan-r1",
+        "start_vrf": "default",
+        "dst_ip": "198.51.100.1/32"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "wan-r1",
+        "start_vrf": "default",
+        "src_ip": "10.1.0.1",
+        "dst_ip": "203.0.113.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_local_pref_prefers_isp2",
+      "condition": "higher_local_preference_wins",
+      "replace_cli": {
+        "device": "wan-r1",
+        "target": "  set local-preference 100",
+        "replacement": "  set local-preference 200"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["wan-r1"],
+            "protocols": ["ebgp"]
+          },
+          "expect": {
+            "row_count": 2,
+            "rows": [
+              {
+                "node": "wan-r1",
+                "network": "198.51.100.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.13.2"
+              },
+              {
+                "node": "wan-r1",
+                "network": "203.0.113.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.13.2"
+              }
+            ]
+          }
+        },
+        {
+          "question": "bgp_rib",
+          "params": {
+            "nodes": ["wan-r1"]
+          },
+          "expect": {
+            "min_rows": 2,
+            "rows": [
+              {
+                "node": "wan-r1",
+                "network": "198.51.100.1/32",
+                "status": "BEST",
+                "next_hop_ip": "10.0.13.2",
+                "local_preference": 200
+              },
+              {
+                "node": "wan-r1",
+                "network": "203.0.113.1/32",
+                "status": "BEST",
+                "next_hop_ip": "10.0.13.2",
+                "local_preference": 200
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "proven"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_as_path_length_prefers_isp2",
+      "condition": "shorter_as_path_wins",
+      "replace_cli": {
+        "device": "isp-1",
+        "target": "route-map OUT_WAN permit 10\n",
+        "replacement": "route-map OUT_WAN permit 10\n  set as-path prepend 65002 65002\n"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["wan-r1"],
+            "protocols": ["ebgp"]
+          },
+          "expect": {
+            "row_count": 2,
+            "rows": [
+              {
+                "node": "wan-r1",
+                "network": "198.51.100.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.13.2"
+              },
+              {
+                "node": "wan-r1",
+                "network": "203.0.113.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.13.2"
+              }
+            ]
+          }
+        },
+        {
+          "question": "bgp_rib",
+          "params": {
+            "nodes": ["wan-r1"]
+          },
+          "expect": {
+            "min_rows": 2,
+            "rows": [
+              {
+                "node": "wan-r1",
+                "network": "198.51.100.1/32",
+                "status": "BEST",
+                "next_hop_ip": "10.0.13.2",
+                "as_path": [65002]
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "proven"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_med_missing_as_worst",
+      "condition": "med_missing_as_worst_flips_bestpath",
+      "replace_cli": {
+        "device": "wan-r1",
+        "target": "  bgp router-id 10.1.0.1\n",
+        "replacement": "  bgp router-id 10.1.0.1\n  bgp bestpath med missing-as-worst\n"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["wan-r1"],
+            "protocols": ["ebgp"]
+          },
+          "expect": {
+            "row_count": 2,
+            "rows": [
+              {
+                "node": "wan-r1",
+                "network": "198.51.100.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.12.2"
+              },
+              {
+                "node": "wan-r1",
+                "network": "203.0.113.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.13.2"
+              }
+            ]
+          }
+        },
+        {
+          "question": "bgp_rib",
+          "params": {
+            "nodes": ["wan-r1"]
+          },
+          "expect": {
+            "min_rows": 2,
+            "rows": [
+              {
+                "node": "wan-r1",
+                "network": "203.0.113.1/32",
+                "status": "BEST",
+                "next_hop_ip": "10.0.13.2",
+                "med": 50
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "proven"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_ebgp_maximum_paths",
+      "condition": "ebgp_multipath_enabled_independently",
+      "replace_cli": {
+        "device": "wan-r1",
+        "target": "  network 10.1.0.1 mask 255.255.255.255\n",
+        "replacement": "  network 10.1.0.1 mask 255.255.255.255\n  maximum-paths 2\n"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["wan-r1"],
+            "protocols": ["ebgp"]
+          },
+          "expect": {
+            "row_count": 3,
+            "rows": [
+              {
+                "node": "wan-r1",
+                "network": "198.51.100.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.12.2"
+              },
+              {
+                "node": "wan-r1",
+                "network": "198.51.100.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.13.2"
+              },
+              {
+                "node": "wan-r1",
+                "network": "203.0.113.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.12.2"
+              }
+            ]
+          }
+        },
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["wan-r1"],
+            "protocols": ["ibgp"]
+          },
+          "expect": {
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "wan-r1",
+                "network": "10.99.0.1/32",
+                "protocol": "ibgp",
+                "next_hop_ip": "10.0.14.2"
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "proven"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_ibgp_maximum_paths",
+      "condition": "ibgp_multipath_enabled_independently",
+      "replace_cli": {
+        "device": "wan-r1",
+        "target": "  maximum-paths ibgp 1\n",
+        "replacement": "  maximum-paths ibgp 2\n"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["wan-r1"],
+            "protocols": ["ibgp"]
+          },
+          "expect": {
+            "row_count": 2,
+            "rows": [
+              {
+                "node": "wan-r1",
+                "network": "10.99.0.1/32",
+                "protocol": "ibgp",
+                "next_hop_ip": "10.0.14.2"
+              },
+              {
+                "node": "wan-r1",
+                "network": "10.99.0.1/32",
+                "protocol": "ibgp",
+                "next_hop_ip": "10.0.15.2"
+              }
+            ]
+          }
+        },
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["wan-r1"],
+            "protocols": ["ebgp"]
+          },
+          "expect": {
+            "row_count": 2,
+            "rows": [
+              {
+                "node": "wan-r1",
+                "network": "198.51.100.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.12.2"
+              },
+              {
+                "node": "wan-r1",
+                "network": "203.0.113.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.12.2"
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "proven"
+          }
+        }
+      ]
+    }
+  ]
+}

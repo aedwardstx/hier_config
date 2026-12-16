@@ -1,0 +1,473 @@
+{
+  "schema_version": 2,
+  "name": "bgp_session_mcdc",
+  "description": "Dual-homed WAN edge (Cisco IOS + Arista EOS) verifying single-flip MC/DC perturbations for BGP session compatibility: ASN mismatch, peer IP mismatch, neighbor shutdown, and MD5 password mismatch.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "wan-edge-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname wan-edge-1\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.0.13.1 255.255.255.252\ninterface Loopback0\n  ip address 10.1.0.1 255.255.255.255\nrouter bgp 65001\n  bgp router-id 10.1.0.1\n  neighbor 10.0.12.2 remote-as 65002\n  neighbor 10.0.12.2 password bgp-md5-key-a\n  neighbor 10.0.13.2 remote-as 65003\n  neighbor 10.0.13.2 password bgp-md5-key-b\n  network 10.1.0.1 mask 255.255.255.255\n"
+    },
+    {
+      "name": "isp-a",
+      "platform": "ARISTA_EOS",
+      "config": "hostname isp-a\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.2/30\ninterface Loopback0\n  ip address 198.51.100.1/32\nrouter bgp 65002\n  router-id 198.51.100.1\n  neighbor 10.0.12.1 remote-as 65001\n  neighbor 10.0.12.1 password bgp-md5-key-a\n  network 198.51.100.1/32\n"
+    },
+    {
+      "name": "isp-b",
+      "platform": "ARISTA_EOS",
+      "config": "hostname isp-b\ninterface Ethernet1\n  no switchport\n  ip address 10.0.13.2/30\ninterface Loopback0\n  ip address 203.0.113.1/32\nrouter bgp 65003\n  router-id 203.0.113.1\n  neighbor 10.0.13.1 remote-as 65001\n  neighbor 10.0.13.1 password bgp-md5-key-b\n  network 203.0.113.1/32\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "wan-edge-1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "isp-a",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "wan-edge-1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "isp-b",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": {
+        "row_count": 4,
+        "rows": [
+          {
+            "node": "wan-edge-1",
+            "local_as": 65001,
+            "remote_node": "isp-a",
+            "remote_as": 65002,
+            "remote_ip": "10.0.12.2",
+            "session_type": "ebgp",
+            "status": "UNIQUE_MATCH",
+            "reason": "compatible"
+          },
+          {
+            "node": "isp-a",
+            "local_as": 65002,
+            "remote_node": "wan-edge-1",
+            "remote_as": 65001,
+            "remote_ip": "10.0.12.1",
+            "session_type": "ebgp",
+            "status": "UNIQUE_MATCH",
+            "reason": "compatible"
+          },
+          {
+            "node": "wan-edge-1",
+            "local_as": 65001,
+            "remote_node": "isp-b",
+            "remote_as": 65003,
+            "remote_ip": "10.0.13.2",
+            "session_type": "ebgp",
+            "status": "UNIQUE_MATCH",
+            "reason": "compatible"
+          },
+          {
+            "node": "isp-b",
+            "local_as": 65003,
+            "remote_node": "wan-edge-1",
+            "remote_as": 65001,
+            "remote_ip": "10.0.13.1",
+            "session_type": "ebgp",
+            "status": "UNIQUE_MATCH",
+            "reason": "compatible"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["wan-edge-1"],
+        "protocols": ["ebgp"]
+      },
+      "expect": {
+        "row_count": 2,
+        "rows": [
+          {
+            "node": "wan-edge-1",
+            "network": "198.51.100.1/32",
+            "protocol": "ebgp",
+            "next_hop_ip": "10.0.12.2"
+          },
+          {
+            "node": "wan-edge-1",
+            "network": "203.0.113.1/32",
+            "protocol": "ebgp",
+            "next_hop_ip": "10.0.13.2"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": ["wan-edge-1"]
+      },
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          {
+            "node": "wan-edge-1",
+            "network": "198.51.100.1/32",
+            "status": "BEST",
+            "protocol": "ebgp",
+            "next_hop_ip": "10.0.12.2"
+          },
+          {
+            "node": "wan-edge-1",
+            "network": "203.0.113.1/32",
+            "status": "BEST",
+            "protocol": "ebgp",
+            "next_hop_ip": "10.0.13.2"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "wan-edge-1",
+        "start_vrf": "default",
+        "dst_ip": "198.51.100.1/32"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "wan-edge-1",
+        "start_vrf": "default",
+        "src_ip": "10.1.0.1",
+        "dst_ip": "198.51.100.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_asn_mismatch",
+      "condition": "remote_as_matches_peer_local_as",
+      "replace_cli": {
+        "device": "wan-edge-1",
+        "target": "  neighbor 10.0.12.2 remote-as 65002",
+        "replacement": "  neighbor 10.0.12.2 remote-as 65099"
+      },
+      "checks": [
+        {
+          "question": "bgp_session_compatibility",
+          "params": {},
+          "expect": {
+            "row_count": 4,
+            "rows": [
+              {
+                "node": "wan-edge-1",
+                "remote_ip": "10.0.12.2",
+                "status": "INCOMPATIBLE",
+                "reason": "remote AS mismatch"
+              },
+              {
+                "node": "isp-a",
+                "remote_ip": "10.0.12.1",
+                "status": "INCOMPATIBLE",
+                "reason": "remote peer expects different local AS"
+              },
+              {
+                "node": "wan-edge-1",
+                "remote_ip": "10.0.13.2",
+                "status": "UNIQUE_MATCH",
+                "reason": "compatible"
+              }
+            ]
+          }
+        },
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["wan-edge-1"],
+            "protocols": ["ebgp"]
+          },
+          "expect": {
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "wan-edge-1",
+                "network": "203.0.113.1/32",
+                "protocol": "ebgp",
+                "next_hop_ip": "10.0.13.2"
+              }
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "wan-edge-1",
+            "start_vrf": "default",
+            "src_ip": "10.1.0.1",
+            "dst_ip": "198.51.100.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "no_route"
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "proven"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_peer_ip_mismatch",
+      "condition": "reciprocal_neighbor_ip_configured",
+      "replace_cli": {
+        "device": "isp-a",
+        "target": "  neighbor 10.0.12.1 remote-as 65001\n  neighbor 10.0.12.1 password bgp-md5-key-a",
+        "replacement": "  neighbor 10.0.12.5 remote-as 65001\n  neighbor 10.0.12.5 password bgp-md5-key-a"
+      },
+      "checks": [
+        {
+          "question": "bgp_session_compatibility",
+          "params": {},
+          "expect": {
+            "row_count": 4,
+            "rows": [
+              {
+                "node": "wan-edge-1",
+                "remote_ip": "10.0.12.2",
+                "status": "INCOMPATIBLE",
+                "reason": "remote peer missing reciprocal neighbor configuration"
+              },
+              {
+                "node": "isp-a",
+                "remote_ip": "10.0.12.5",
+                "status": "INCOMPATIBLE",
+                "reason": "peer IP not found on any device in VRF"
+              },
+              {
+                "node": "wan-edge-1",
+                "remote_ip": "10.0.13.2",
+                "status": "UNIQUE_MATCH",
+                "reason": "compatible"
+              }
+            ]
+          }
+        },
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["wan-edge-1"],
+            "protocols": ["ebgp"]
+          },
+          "expect": {
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "wan-edge-1",
+                "network": "203.0.113.1/32",
+                "protocol": "ebgp"
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "proven"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_neighbor_shutdown",
+      "condition": "neighbor_admin_enabled",
+      "replace_cli": {
+        "device": "wan-edge-1",
+        "target": "  neighbor 10.0.12.2 password bgp-md5-key-a",
+        "replacement": "  neighbor 10.0.12.2 password bgp-md5-key-a\n  neighbor 10.0.12.2 shutdown"
+      },
+      "checks": [
+        {
+          "question": "bgp_session_compatibility",
+          "params": {},
+          "expect": {
+            "row_count": 4,
+            "rows": [
+              {
+                "node": "wan-edge-1",
+                "remote_ip": "10.0.12.2",
+                "status": "INCOMPATIBLE",
+                "reason": "local neighbor is administratively shutdown"
+              },
+              {
+                "node": "isp-a",
+                "remote_ip": "10.0.12.1",
+                "status": "INCOMPATIBLE",
+                "reason": "remote neighbor is administratively shutdown"
+              },
+              {
+                "node": "wan-edge-1",
+                "remote_ip": "10.0.13.2",
+                "status": "UNIQUE_MATCH",
+                "reason": "compatible"
+              }
+            ]
+          }
+        },
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["wan-edge-1"],
+            "protocols": ["ebgp"]
+          },
+          "expect": {
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "wan-edge-1",
+                "network": "203.0.113.1/32",
+                "protocol": "ebgp"
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "proven"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_md5_password_mismatch",
+      "condition": "md5_password_matches",
+      "replace_cli": {
+        "device": "isp-a",
+        "target": "  neighbor 10.0.12.1 password bgp-md5-key-a",
+        "replacement": "  neighbor 10.0.12.1 password bgp-md5-wrong"
+      },
+      "checks": [
+        {
+          "question": "bgp_session_compatibility",
+          "params": {},
+          "expect": {
+            "row_count": 4,
+            "rows": [
+              {
+                "node": "wan-edge-1",
+                "remote_ip": "10.0.12.2",
+                "status": "INCOMPATIBLE",
+                "reason": "BGP password value mismatch"
+              },
+              {
+                "node": "isp-a",
+                "remote_ip": "10.0.12.1",
+                "status": "INCOMPATIBLE",
+                "reason": "BGP password value mismatch"
+              },
+              {
+                "node": "wan-edge-1",
+                "remote_ip": "10.0.13.2",
+                "status": "UNIQUE_MATCH",
+                "reason": "compatible"
+              }
+            ]
+          }
+        },
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["wan-edge-1"],
+            "protocols": ["ebgp"]
+          },
+          "expect": {
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "wan-edge-1",
+                "network": "203.0.113.1/32",
+                "protocol": "ebgp"
+              }
+            ]
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "proven"
+          }
+        }
+      ]
+    }
+  ]
+}
