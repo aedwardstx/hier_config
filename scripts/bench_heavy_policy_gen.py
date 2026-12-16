@@ -103,28 +103,33 @@ def _write_heavy_spines(configs_dir: pathlib.Path) -> int:
 def _write_heavy_edges(configs_dir: pathlib.Path) -> int:
     total_lines = 0
     for edge_idx in range(1, 17):
+        # 8 distinct ACL/object-group variants across 16 edges (50% unique entropy)
+        # so BDD compilation cannot collapse all edges into a single cached template.
+        variant = (edge_idx - 1) % 8
         lines = [
             f"hostname heavy-edge-{edge_idx:02d}",
             "object-group network OG_DC",
             " 10.1.0.0 255.255.0.0",
-            " 10.2.0.0 255.255.0.0",
+            f" 10.{2 + variant}.0.0 255.255.0.0",
             "object-group network OG_BRANCH",
-            " 10.3.0.0 255.255.0.0",
-            " 10.4.0.0 255.255.0.0",
+            f" 10.{10 + variant}.0.0 255.255.0.0",
+            f" 10.{20 + variant}.0.0 255.255.0.0",
             "object-group network OG_CORP_ALL",
             " group-object OG_DC",
             " group-object OG_BRANCH",
+            f"object-group network OG_ORPHAN_LEGACY_{variant}",
+            f" 198.51.{100 + variant}.0 255.255.255.0",
             "object-group service OG_WEB",
             " tcp eq 443",
             " tcp eq 80",
             "ip access-list extended HEAVY_IN",
             " permit tcp object-group OG_CORP_ALL any eq 443",
-            " permit tcp 10.255.0.0 0.0.255.255 any eq 443",
+            f" permit tcp 10.{240 + variant}.0.0 0.0.255.255 any eq 443",
         ]
         lines.extend(
-            f" permit {'tcp' if r_i % 2 == 0 else 'udp'} "
-            f"172.{16 + (r_i // 250)}.{(r_i % 250) + 1}.0 0.0.0.255 "
-            f"any eq {10000 + (r_i % 2000)}"
+            f" permit {'tcp' if (r_i + variant) % 2 == 0 else 'udp'} "
+            f"172.{16 + ((r_i + variant * 31) // 250)}.{((r_i + variant * 31) % 250) + 1}.0 0.0.0.255 "
+            f"any eq {10000 + ((r_i + variant * 17) % 2000)}"
             for r_i in range(1, 1997)
         )
         lines.extend(

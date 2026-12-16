@@ -26,10 +26,11 @@ use hier_config_questions::{
     NatRulesQuestion, NfvChainsQuestion, NodePropertiesQuestion, OspfSessionCompatibilityQuestion,
     OutliersQuestion, PrefixTracerQuestion, ReachabilityQuestion, ReferencedStructuresQuestion,
     ResolveInterfaceSpecifierQuestion, ResolveNodeSpecifierQuestion, RoutesQuestion,
-    SdWanPathsQuestion, SearchRoutePoliciesQuestion, StpTopologyQuestion, TestFiltersQuestion,
-    TracerouteQuestion, UndefinedReferencesQuestion, UnknownsLedger, UnknownsLedgerQuestion,
-    UnusedStructuresQuestion, VirtualServersQuestion, VrrpHsrpPropertiesQuestion,
-    VxlanEdgesQuestion, VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
+    SdWanPathsQuestion, SearchFiltersQuestion, SearchRoutePoliciesQuestion, StpTopologyQuestion,
+    TestFiltersQuestion, TracerouteQuestion, UndefinedReferencesQuestion, UnknownsLedger,
+    UnknownsLedgerQuestion, UnusedStructuresQuestion, VirtualServersQuestion,
+    VrrpHsrpPropertiesQuestion, VxlanEdgesQuestion, VxlanVniPropertiesQuestion,
+    ZonePoliciesQuestion,
 };
 use hier_config_topology::{
     DeviceSource, HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
@@ -1782,6 +1783,120 @@ impl PyNetworkSnapshot {
             CompareFiltersQuestion::pair(filter_a, filter_b).with_nodes(vec![node.to_owned()]);
         let table = py
             .detach(move || question.execute_same_snapshot(&snapshot))
+            .map_err(question_err_to_py)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Eagerly converges the control plane and compiles forwarding tables (FIBs)
+    /// for this snapshot, caching the resulting dataplane for subsequent queries.
+    fn converge_dataplane(&self, py: Python<'_>) -> PyResult<()> {
+        let _ = self.dataplane(py)?;
+        Ok(())
+    }
+
+    /// Compares matching IPv4 ACLs in `candidate` against this reference snapshot
+    /// via symbolic BDD equivalence.
+    #[pyo3(signature = (candidate, *, nodes = None, filters = None, max_bdd_nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn differential_compare_filters(
+        &self,
+        py: Python<'_>,
+        candidate: &Self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] filters: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_bdd_nodes: Option<usize>,
+    ) -> PyResult<PyAnswerTable> {
+        let reference = self.snapshot_clone()?;
+        let current = candidate.snapshot_clone()?;
+        let mut question = CompareFiltersQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        if let Some(f) = filters {
+            question = question.with_filters(f);
+        }
+        if let Some(limit) = max_bdd_nodes {
+            question = question.with_max_bdd_nodes(limit);
+        }
+        let table = py
+            .detach(move || question.execute_differential(&current, &reference))
+            .map_err(question_err_to_py)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Searches ACLs across this snapshot for concrete flows matching `action`
+    /// (`"permit"` or `"deny"`) within the supplied header space via symbolic BDD analysis.
+    #[pyo3(signature = (
+        action = "permit",
+        *,
+        nodes = None,
+        filters = None,
+        src_ips = None,
+        dst_ips = None,
+        ip_protocols = None,
+        src_ports = None,
+        dst_ports = None,
+        max_bdd_nodes = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn search_filters(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] action: &str,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] filters: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] src_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] dst_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] ip_protocols: Option<
+            Vec<u8>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] src_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] dst_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_bdd_nodes: Option<usize>,
+    ) -> PyResult<PyAnswerTable> {
+        let parsed_action = parse_acl_action(action)?;
+        let snapshot = if let Some(ref flist) = filters {
+            let refs: Vec<&str> = flist.iter().map(String::as_str).collect();
+            self.snapshot_with_hydrated_structures(
+                py,
+                nodes.as_deref(),
+                &refs,
+                &[StructureKind::Ipv4Acl, StructureKind::Ipv6Acl],
+            )?
+        } else {
+            self.snapshot_clone()?
+        };
+        let headers =
+            build_header_constraint(src_ips, dst_ips, ip_protocols, src_ports, dst_ports, None)?;
+        let mut question = SearchFiltersQuestion::new(parsed_action).with_headers(headers);
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        if let Some(f) = filters {
+            question = question.with_filters(f);
+        }
+        if let Some(limit) = max_bdd_nodes {
+            question = question.with_max_bdd_nodes(limit);
+        }
+        let table = py
+            .detach(move || question.execute(&snapshot))
             .map_err(question_err_to_py)?;
         Ok(PyAnswerTable::from_table(table))
     }

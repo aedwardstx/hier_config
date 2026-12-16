@@ -1,0 +1,637 @@
+{
+  "batfish_version": "v2026.08.27",
+  "recorded_date": "2026-12-16",
+  "scale_50": {
+    "cold_total_s": 9.537562,
+    "warm_p50_total_s": 5.396246,
+    "cold_stages_s": {
+      "load_and_lower": 3.284038,
+      "layer3Edges": 0.869556,
+      "dataplane_converge": 0.270262,
+      "routes_spine01": 0.123575,
+      "routes_all": 0.599629,
+      "bgpSessionCompatibility": 0.123843,
+      "ospfSessionCompatibility": 0.115739,
+      "filterLineReachability": 0.271925,
+      "testFilters": 0.285942,
+      "searchFilters": 0.12622,
+      "unusedStructures": 0.115637,
+      "undefinedReferences": 0.119403,
+      "traceroute": 0.279551,
+      "bidirectionalTraceroute": 0.115492,
+      "reachability_single_src": 0.2741,
+      "reachability_all_sources": 0.327963,
+      "reachability_any_dst": 0.279212,
+      "multipathConsistency": 0.274891,
+      "searchRoutePolicies": 0.273367,
+      "compareRoutePolicies": 0.117282,
+      "detectLoops": 0.114901,
+      "differentialReachability_fork": 1.057369,
+      "compareFilters_fork": 0.117315,
+      "routes_all_materialized": null,
+      "traceroute_v6": null,
+      "reachability_v6": null,
+      "concurrent_1000q": null
+    },
+    "warm_stages_s": {
+      "load_and_lower": 0.562323,
+      "layer3Edges": 0.500152,
+      "dataplane_converge": 0.266002,
+      "routes_spine01": 0.118364,
+      "routes_all": 0.349626,
+      "bgpSessionCompatibility": 0.119147,
+      "ospfSessionCompatibility": 0.117293,
+      "filterLineReachability": 0.114447,
+      "testFilters": 0.276936,
+      "searchFilters": 0.118418,
+      "unusedStructures": 0.114255,
+      "undefinedReferences": 0.118976,
+      "traceroute": 0.114006,
+      "bidirectionalTraceroute": 0.116599,
+      "reachability_single_src": 0.115655,
+      "reachability_all_sources": 0.307411,
+      "reachability_any_dst": 0.193935,
+      "multipathConsistency": 0.2661,
+      "searchRoutePolicies": 0.112197,
+      "compareRoutePolicies": 0.11705,
+      "detectLoops": 0.11315,
+      "differentialReachability_fork": 1.048131,
+      "compareFilters_fork": 0.115762,
+      "routes_all_materialized": null,
+      "traceroute_v6": null,
+      "reachability_v6": null,
+      "concurrent_1000q": null
+    },
+    "counts": [
+      [
+        "bgp_compat",
+        96
+      ],
+      [
+        "bidir_traceroute_rows",
+        1
+      ],
+      [
+        "compare_filters_rows",
+        20
+      ],
+      [
+        "compare_rp_rows",
+        1
+      ],
+      [
+        "diff_reachability_rows",
+        1
+      ],
+      [
+        "l3_edges",
+        100
+      ],
+      [
+        "loops",
+        0
+      ],
+      [
+        "multipath_rows",
+        0
+      ],
+      [
+        "ospf_compat",
+        100
+      ],
+      [
+        "reachability_all_rows",
+        198
+      ],
+      [
+        "reachability_any_dst_rows",
+        1
+      ],
+      [
+        "reachability_single_rows",
+        1
+      ],
+      [
+        "routes",
+        6358
+      ],
+      [
+        "routes_spine01",
+        167
+      ],
+      [
+        "search_filters_rows",
+        48
+      ],
+      [
+        "search_rp_rows",
+        1
+      ],
+      [
+        "shadowed_acl_lines",
+        3
+      ],
+      [
+        "test_filters_rows",
+        48
+      ],
+      [
+        "traceroute_rows",
+        1
+      ],
+      [
+        "undefined_references_rows",
+        0
+      ],
+      [
+        "unused_structures_rows",
+        26
+      ]
+    ],
+    "resources": {
+      "max_rss_bytes": 5660737536,
+      "peak_footprint_bytes": 6195518184,
+      "instructions_retired": 562735169467
+    }
+  },
+  "scale_200": {
+    "cold_total_s": 20.875621,
+    "warm_p50_total_s": 16.780645,
+    "cold_stages_s": {
+      "load_and_lower": 3.442317,
+      "layer3Edges": 2.154936,
+      "dataplane_converge": 0.892985,
+      "routes_spine01": 0.1334,
+      "routes_all": 5.51537,
+      "bgpSessionCompatibility": 0.281382,
+      "ospfSessionCompatibility": 0.124663,
+      "filterLineReachability": 0.267518,
+      "testFilters": 0.858962,
+      "searchFilters": 0.280949,
+      "unusedStructures": 0.275899,
+      "undefinedReferences": 0.115468,
+      "traceroute": 0.27262,
+      "bidirectionalTraceroute": 0.127914,
+      "reachability_single_src": 0.504426,
+      "reachability_all_sources": 0.681801,
+      "reachability_any_dst": 0.269467,
+      "multipathConsistency": 0.83747,
+      "searchRoutePolicies": 0.285388,
+      "compareRoutePolicies": 0.117725,
+      "detectLoops": 0.273521,
+      "differentialReachability_fork": 2.885243,
+      "compareFilters_fork": 0.27498,
+      "routes_all_materialized": null,
+      "traceroute_v6": null,
+      "reachability_v6": null,
+      "concurrent_1000q": null
+    },
+    "warm_stages_s": {
+      "load_and_lower": 1.548771,
+      "layer3Edges": 0.858453,
+      "dataplane_converge": 0.841718,
+      "routes_spine01": 0.119722,
+      "routes_all": 5.389723,
+      "bgpSessionCompatibility": 0.126577,
+      "ospfSessionCompatibility": 0.123714,
+      "filterLineReachability": 0.112619,
+      "testFilters": 1.364661,
+      "searchFilters": 0.272278,
+      "unusedStructures": 0.118938,
+      "undefinedReferences": 0.274273,
+      "traceroute": 0.11736,
+      "bidirectionalTraceroute": 0.118385,
+      "reachability_single_src": 0.270799,
+      "reachability_all_sources": 0.686627,
+      "reachability_any_dst": 0.270128,
+      "multipathConsistency": 0.501715,
+      "searchRoutePolicies": 0.112987,
+      "compareRoutePolicies": 0.113712,
+      "detectLoops": 0.274904,
+      "differentialReachability_fork": 2.891001,
+      "compareFilters_fork": 0.270144,
+      "routes_all_materialized": null,
+      "traceroute_v6": null,
+      "reachability_v6": null,
+      "concurrent_1000q": null
+    },
+    "counts": [
+      [
+        "bgp_compat",
+        388
+      ],
+      [
+        "bidir_traceroute_rows",
+        1
+      ],
+      [
+        "compare_filters_rows",
+        20
+      ],
+      [
+        "compare_rp_rows",
+        1
+      ],
+      [
+        "diff_reachability_rows",
+        1
+      ],
+      [
+        "l3_edges",
+        400
+      ],
+      [
+        "loops",
+        0
+      ],
+      [
+        "multipath_rows",
+        0
+      ],
+      [
+        "ospf_compat",
+        400
+      ],
+      [
+        "reachability_all_rows",
+        794
+      ],
+      [
+        "reachability_any_dst_rows",
+        1
+      ],
+      [
+        "reachability_single_rows",
+        1
+      ],
+      [
+        "routes",
+        92660
+      ],
+      [
+        "routes_spine01",
+        521
+      ],
+      [
+        "search_filters_rows",
+        194
+      ],
+      [
+        "search_rp_rows",
+        1
+      ],
+      [
+        "shadowed_acl_lines",
+        3
+      ],
+      [
+        "test_filters_rows",
+        194
+      ],
+      [
+        "traceroute_rows",
+        1
+      ],
+      [
+        "undefined_references_rows",
+        0
+      ],
+      [
+        "unused_structures_rows",
+        102
+      ]
+    ],
+    "resources": {
+      "max_rss_bytes": 8170291200,
+      "peak_footprint_bytes": 11752400136,
+      "instructions_retired": 992633270155
+    }
+  },
+  "scale_500": {
+    "cold_total_s": 74.994346,
+    "warm_p50_total_s": 68.404656,
+    "cold_stages_s": {
+      "load_and_lower": 4.791129,
+      "layer3Edges": 7.280755,
+      "dataplane_converge": 4.135584,
+      "routes_spine01": 0.299791,
+      "routes_all": 34.363352,
+      "bgpSessionCompatibility": 0.145212,
+      "ospfSessionCompatibility": 0.286747,
+      "filterLineReachability": 0.272018,
+      "testFilters": 3.157693,
+      "searchFilters": 0.877765,
+      "unusedStructures": 0.2755,
+      "undefinedReferences": 0.118731,
+      "traceroute": 0.281763,
+      "bidirectionalTraceroute": 0.120646,
+      "reachability_single_src": 1.357749,
+      "reachability_all_sources": 2.12052,
+      "reachability_any_dst": 0.84464,
+      "multipathConsistency": 2.124832,
+      "searchRoutePolicies": 0.125544,
+      "compareRoutePolicies": 0.117144,
+      "detectLoops": 1.355773,
+      "differentialReachability_fork": 9.689847,
+      "compareFilters_fork": 0.850355,
+      "routes_all_materialized": null,
+      "traceroute_v6": null,
+      "reachability_v6": null,
+      "concurrent_1000q": null
+    },
+    "warm_stages_s": {
+      "load_and_lower": 3.675102,
+      "layer3Edges": 5.207459,
+      "dataplane_converge": 4.366972,
+      "routes_spine01": 0.136821,
+      "routes_all": 34.012201,
+      "bgpSessionCompatibility": 0.138269,
+      "ospfSessionCompatibility": 0.283977,
+      "filterLineReachability": 0.356864,
+      "testFilters": 2.140868,
+      "searchFilters": 0.863882,
+      "unusedStructures": 0.115313,
+      "undefinedReferences": 0.11263,
+      "traceroute": 0.118477,
+      "bidirectionalTraceroute": 0.113475,
+      "reachability_single_src": 0.840483,
+      "reachability_all_sources": 1.923196,
+      "reachability_any_dst": 0.835103,
+      "multipathConsistency": 2.132801,
+      "searchRoutePolicies": 0.124012,
+      "compareRoutePolicies": 0.113303,
+      "detectLoops": 1.352182,
+      "differentialReachability_fork": 8.597072,
+      "compareFilters_fork": 0.843013,
+      "routes_all_materialized": null,
+      "traceroute_v6": null,
+      "reachability_v6": null,
+      "concurrent_1000q": null
+    },
+    "counts": [
+      [
+        "bgp_compat",
+        968
+      ],
+      [
+        "bidir_traceroute_rows",
+        1
+      ],
+      [
+        "compare_filters_rows",
+        20
+      ],
+      [
+        "compare_rp_rows",
+        1
+      ],
+      [
+        "diff_reachability_rows",
+        1
+      ],
+      [
+        "l3_edges",
+        1000
+      ],
+      [
+        "loops",
+        0
+      ],
+      [
+        "multipath_rows",
+        0
+      ],
+      [
+        "ospf_compat",
+        1000
+      ],
+      [
+        "reachability_all_rows",
+        1984
+      ],
+      [
+        "reachability_any_dst_rows",
+        1
+      ],
+      [
+        "reachability_single_rows",
+        1
+      ],
+      [
+        "routes",
+        567636
+      ],
+      [
+        "routes_spine01",
+        1188
+      ],
+      [
+        "search_filters_rows",
+        484
+      ],
+      [
+        "search_rp_rows",
+        1
+      ],
+      [
+        "shadowed_acl_lines",
+        3
+      ],
+      [
+        "test_filters_rows",
+        484
+      ],
+      [
+        "traceroute_rows",
+        1
+      ],
+      [
+        "undefined_references_rows",
+        0
+      ],
+      [
+        "unused_structures_rows",
+        256
+      ]
+    ],
+    "resources": {
+      "max_rss_bytes": 11246141440,
+      "peak_footprint_bytes": 18020234680,
+      "instructions_retired": 2626885054803
+    }
+  },
+  "heavy_policy": {
+    "cold_total_s": 9.680804,
+    "warm_p50_total_s": 6.606023,
+    "cold_stages_s": {
+      "load_and_lower": 6.308693,
+      "dataplane_converge": 0.502032,
+      "routes": 0.319045,
+      "filterLineReachability": 0.548024,
+      "testFilters": 0.280852,
+      "searchFilters": 0.517153,
+      "reachability": 0.282589,
+      "searchRoutePolicies": 0.129813,
+      "compareRoutePolicies": 0.12463,
+      "multipathConsistency": 0.276705,
+      "unusedStructures": 0.270329,
+      "undefinedReferences": 0.120883
+    },
+    "warm_stages_s": {
+      "load_and_lower": 4.171565,
+      "dataplane_converge": 0.111288,
+      "routes": 0.124492,
+      "filterLineReachability": 0.272914,
+      "testFilters": 0.118882,
+      "searchFilters": 0.497689,
+      "reachability": 0.271586,
+      "searchRoutePolicies": 0.117389,
+      "compareRoutePolicies": 0.115063,
+      "multipathConsistency": 0.272248,
+      "unusedStructures": 0.11509,
+      "undefinedReferences": 0.116689
+    },
+    "counts": [
+      [
+        "compare_rp_rows",
+        15
+      ],
+      [
+        "multipath_rows",
+        0
+      ],
+      [
+        "reachability_rows",
+        1
+      ],
+      [
+        "routes",
+        884
+      ],
+      [
+        "search_filters_rows",
+        32
+      ],
+      [
+        "search_rp_rows",
+        1
+      ],
+      [
+        "shadowed_acl_lines",
+        8
+      ],
+      [
+        "test_filters_rows",
+        32
+      ],
+      [
+        "undefined_references_rows",
+        0
+      ],
+      [
+        "unused_structures_rows",
+        68
+      ]
+    ],
+    "resources": {
+      "max_rss_bytes": 9060745216,
+      "peak_footprint_bytes": 9040141632,
+      "instructions_retired": 1571776494051
+    }
+  },
+  "enterprise_100": {
+    "cold_total_s": 9.246996,
+    "warm_p50_total_s": 5.728748,
+    "cold_stages_s": {
+      "load_and_lower": 5.35375,
+      "dataplane_converge": 0.860465,
+      "routes": 0.63567,
+      "bgpSessionCompatibility": 0.124166,
+      "filterLineReachability": 0.521466,
+      "testFilters": 0.285512,
+      "searchFilters": 0.278564,
+      "unusedStructures": 0.121338,
+      "undefinedReferences": 0.120022,
+      "reachability": 0.281503,
+      "bidirectionalTraceroute": 0.120405,
+      "multipathConsistency": 0.273743,
+      "detectLoops": 0.269342,
+      "searchRoutePolicies": null,
+      "compareRoutePolicies": null,
+      "natRules_dnat": null,
+      "zonePolicies": null,
+      "vrrpHsrpProperties": null
+    },
+    "warm_stages_s": {
+      "load_and_lower": 3.254092,
+      "dataplane_converge": 0.26654,
+      "routes": 0.577085,
+      "bgpSessionCompatibility": 0.121447,
+      "filterLineReachability": 0.118912,
+      "testFilters": 0.276678,
+      "searchFilters": 0.120224,
+      "unusedStructures": 0.112411,
+      "undefinedReferences": 0.11412,
+      "reachability": 0.271183,
+      "bidirectionalTraceroute": 0.118079,
+      "multipathConsistency": 0.265218,
+      "detectLoops": 0.112499,
+      "searchRoutePolicies": null,
+      "compareRoutePolicies": null,
+      "natRules_dnat": null,
+      "zonePolicies": null,
+      "vrrpHsrpProperties": null
+    },
+    "counts": [
+      [
+        "bgp_compat",
+        154
+      ],
+      [
+        "bidir_traceroute_rows",
+        1
+      ],
+      [
+        "loops",
+        0
+      ],
+      [
+        "multipath_rows",
+        0
+      ],
+      [
+        "reachability_rows",
+        0
+      ],
+      [
+        "routes",
+        6300
+      ],
+      [
+        "search_filters_rows",
+        0
+      ],
+      [
+        "shadowed_acl_lines",
+        22
+      ],
+      [
+        "test_filters_rows",
+        46
+      ],
+      [
+        "undefined_references_rows",
+        244
+      ],
+      [
+        "unused_structures_rows",
+        8
+      ]
+    ],
+    "resources": {
+      "max_rss_bytes": 8777809920,
+      "peak_footprint_bytes": 8757255416,
+      "instructions_retired": 519948348179
+    }
+  }
+}

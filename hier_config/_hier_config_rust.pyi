@@ -1359,6 +1359,40 @@ class NetworkSnapshot:
         r"""
         Compares two IPv4 ACLs (`filter_a` vs `filter_b`) on `node` via symbolic BDD equivalence.
         """
+    def converge_dataplane(self) -> None:
+        r"""
+        Eagerly converges the control plane and compiles forwarding tables (FIBs)
+        for this snapshot, caching the resulting dataplane for subsequent queries.
+        """
+    def differential_compare_filters(
+        self,
+        candidate: NetworkSnapshot,
+        *,
+        nodes: list[str] | None = None,
+        filters: list[str] | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Compares matching IPv4 ACLs in `candidate` against this reference snapshot
+        via symbolic BDD equivalence.
+        """
+    def search_filters(
+        self,
+        action: str = "permit",
+        *,
+        nodes: list[str] | None = None,
+        filters: list[str] | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Searches ACLs across this snapshot for concrete flows matching `action`
+        (`"permit"` or `"deny"`) within the supplied header space via symbolic BDD analysis.
+        """
     def find_matching_filter_lines(
         self,
         node: str | None = None,

@@ -33,12 +33,13 @@ use hier_config_ir::{
     ServiceObjectGroup,
 };
 use hier_config_questions::{
-    BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion, CompareRoutePoliciesQuestion,
-    DetectLoopsQuestion, DifferentialReachabilityQuestion, EdgeType, EdgesQuestion,
-    FilterLineReachabilityQuestion, HeaderConstraint, MultipathConsistencyQuestion,
+    BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion, CompareFiltersQuestion,
+    CompareRoutePoliciesQuestion, DetectLoopsQuestion, DifferentialReachabilityQuestion, EdgeType,
+    EdgesQuestion, FilterLineReachabilityQuestion, HeaderConstraint, MultipathConsistencyQuestion,
     NatRulesQuestion, OspfSessionCompatibilityQuestion, ReachabilityQuestion, RoutesQuestion,
-    SearchRoutePoliciesQuestion, TestFiltersQuestion, TracerouteQuestion,
-    VrrpHsrpPropertiesQuestion, ZonePoliciesQuestion,
+    SearchFiltersQuestion, SearchRoutePoliciesQuestion, TestFiltersQuestion, TracerouteQuestion,
+    UndefinedReferencesQuestion, UnusedStructuresQuestion, VrrpHsrpPropertiesQuestion,
+    ZonePoliciesQuestion,
 };
 use serde::{Deserialize, Serialize};
 
@@ -91,8 +92,8 @@ type RunOutcome = (
     BTreeMap<String, serde_json::Value>,
 );
 
-fn round4(secs: f64) -> f64 {
-    (secs * 10_000.0).round() / 10_000.0
+fn round6(secs: f64) -> f64 {
+    (secs * 1_000_000.0).round() / 1_000_000.0
 }
 
 fn median(mut vals: Vec<f64>) -> f64 {
@@ -166,7 +167,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
     let snapshot = loaded.snapshot;
     stages.insert(
         "load_and_lower".to_owned(),
-        round4(t0.elapsed().as_secs_f64()),
+        round6(t0.elapsed().as_secs_f64()),
     );
     counts.insert("devices".to_owned(), snapshot.devices().len().into());
 
@@ -174,7 +175,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
     let dp = Dataplane::from_snapshot(&snapshot);
     stages.insert(
         "dataplane_converge".to_owned(),
-        round4(dp_start.elapsed().as_secs_f64()),
+        round6(dp_start.elapsed().as_secs_f64()),
     );
     let mem = dp.memory_stats();
     counts.insert(
@@ -186,7 +187,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
     let routes_n = RoutesQuestion::new().execute(&dp).len();
     stages.insert(
         "routes".to_owned(),
-        round4(routes_start.elapsed().as_secs_f64()),
+        round6(routes_start.elapsed().as_secs_f64()),
     );
     counts.insert("routes".to_owned(), routes_n.into());
 
@@ -194,7 +195,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
     let bgp_compat = BgpSessionCompatibilityQuestion::new().execute(&dp).len();
     stages.insert(
         "bgpSessionCompatibility".to_owned(),
-        round4(bgp_start.elapsed().as_secs_f64()),
+        round6(bgp_start.elapsed().as_secs_f64()),
     );
     counts.insert("bgp_compat".to_owned(), bgp_compat.into());
 
@@ -206,7 +207,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
         .len();
     stages.insert(
         "filterLineReachability".to_owned(),
-        round4(flr_start.elapsed().as_secs_f64()),
+        round6(flr_start.elapsed().as_secs_f64()),
     );
     counts.insert("shadowed_acl_lines".to_owned(), shadowed.into());
 
@@ -226,9 +227,43 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
     let tf_rows = TestFiltersQuestion::new(flow).execute(&snapshot).len();
     stages.insert(
         "testFilters".to_owned(),
-        round4(tf_start.elapsed().as_secs_f64()),
+        round6(tf_start.elapsed().as_secs_f64()),
     );
     counts.insert("test_filters_rows".to_owned(), tf_rows.into());
+
+    let sf_start = Instant::now();
+    let sf_rows = SearchFiltersQuestion::new(AclAction::Permit)
+        .with_headers(
+            HeaderConstraint::any()
+                .with_src_ipv4(parse_hs_v4_prefix(&meta.start_src_prefix)?)
+                .with_ip_protocol(6)
+                .with_dst_port(PortRange::single(443)),
+        )
+        .with_max_bdd_nodes(8_000_000)
+        .execute(&snapshot)
+        .map_err(|e| format!("archetype searchFilters: {e}"))?
+        .len();
+    stages.insert(
+        "searchFilters".to_owned(),
+        round6(sf_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("search_filters_rows".to_owned(), sf_rows.into());
+
+    let unused_start = Instant::now();
+    let unused_rows = UnusedStructuresQuestion::new().execute(&snapshot).len();
+    stages.insert(
+        "unusedStructures".to_owned(),
+        round6(unused_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("unused_structures_rows".to_owned(), unused_rows.into());
+
+    let undef_start = Instant::now();
+    let undef_rows = UndefinedReferencesQuestion::new().execute(&snapshot).len();
+    stages.insert(
+        "undefinedReferences".to_owned(),
+        round6(undef_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("undefined_references_rows".to_owned(), undef_rows.into());
 
     let reach_start = Instant::now();
     let headers = HeaderConstraint::any()
@@ -248,7 +283,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
         .len();
     stages.insert(
         "reachability".to_owned(),
-        round4(reach_start.elapsed().as_secs_f64()),
+        round6(reach_start.elapsed().as_secs_f64()),
     );
     counts.insert("reachability_rows".to_owned(), reach_rows.into());
 
@@ -283,7 +318,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
         .len();
         stages.insert(
             "searchRoutePolicies".to_owned(),
-            round4(srp_start.elapsed().as_secs_f64()),
+            round6(srp_start.elapsed().as_secs_f64()),
         );
         counts.insert("search_rp_rows".to_owned(), srp_rows.into());
 
@@ -294,7 +329,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
             .len();
         stages.insert(
             "compareRoutePolicies".to_owned(),
-            round4(crp_start.elapsed().as_secs_f64()),
+            round6(crp_start.elapsed().as_secs_f64()),
         );
         counts.insert("compare_rp_rows".to_owned(), crp_rows.into());
     }
@@ -306,7 +341,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
         .len();
     stages.insert(
         "natRules_dnat".to_owned(),
-        round4(nat_start.elapsed().as_secs_f64()),
+        round6(nat_start.elapsed().as_secs_f64()),
     );
     counts.insert("dnat_rows".to_owned(), dnat_rows.into());
 
@@ -314,7 +349,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
     let zp_rows = ZonePoliciesQuestion::new().execute(&snapshot).len();
     stages.insert(
         "zonePolicies".to_owned(),
-        round4(zp_start.elapsed().as_secs_f64()),
+        round6(zp_start.elapsed().as_secs_f64()),
     );
     counts.insert("zone_policy_rows".to_owned(), zp_rows.into());
 
@@ -322,7 +357,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
     let fhrp_rows = VrrpHsrpPropertiesQuestion::new().execute(&dp).len();
     stages.insert(
         "vrrpHsrpProperties".to_owned(),
-        round4(fhrp_start.elapsed().as_secs_f64()),
+        round6(fhrp_start.elapsed().as_secs_f64()),
     );
     counts.insert("fhrp_rows".to_owned(), fhrp_rows.into());
 
@@ -345,7 +380,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
     .len();
     stages.insert(
         "bidirectionalTraceroute".to_owned(),
-        round4(bidir_start.elapsed().as_secs_f64()),
+        round6(bidir_start.elapsed().as_secs_f64()),
     );
     counts.insert("bidir_traceroute_rows".to_owned(), bidir_rows.into());
 
@@ -357,7 +392,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
         .len();
     stages.insert(
         "multipathConsistency".to_owned(),
-        round4(mp_start.elapsed().as_secs_f64()),
+        round6(mp_start.elapsed().as_secs_f64()),
     );
     counts.insert("multipath_rows".to_owned(), mp_rows.into());
 
@@ -368,11 +403,11 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
         .len();
     stages.insert(
         "detectLoops".to_owned(),
-        round4(loops_start.elapsed().as_secs_f64()),
+        round6(loops_start.elapsed().as_secs_f64()),
     );
     counts.insert("loops".to_owned(), loops.into());
 
-    Ok((round4(t0.elapsed().as_secs_f64()), stages, counts))
+    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -386,7 +421,7 @@ fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
     let snapshot = loaded.snapshot;
     stages.insert(
         "load_and_lower".to_owned(),
-        round4(t0.elapsed().as_secs_f64()),
+        round6(t0.elapsed().as_secs_f64()),
     );
     counts.insert("devices".to_owned(), snapshot.devices().len().into());
 
@@ -394,14 +429,14 @@ fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
     let dp = Dataplane::from_snapshot(&snapshot);
     stages.insert(
         "dataplane_converge".to_owned(),
-        round4(dp_start.elapsed().as_secs_f64()),
+        round6(dp_start.elapsed().as_secs_f64()),
     );
 
     let routes_start = Instant::now();
     let routes_n = RoutesQuestion::new().execute(&dp).len();
     stages.insert(
         "routes".to_owned(),
-        round4(routes_start.elapsed().as_secs_f64()),
+        round6(routes_start.elapsed().as_secs_f64()),
     );
     counts.insert("routes".to_owned(), routes_n.into());
 
@@ -413,7 +448,7 @@ fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
         .len();
     stages.insert(
         "filterLineReachability".to_owned(),
-        round4(flr_start.elapsed().as_secs_f64()),
+        round6(flr_start.elapsed().as_secs_f64()),
     );
     counts.insert("shadowed_acl_lines".to_owned(), shadowed.into());
 
@@ -431,7 +466,7 @@ fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
     let tf_rows = TestFiltersQuestion::new(flow).execute(&snapshot).len();
     stages.insert(
         "testFilters".to_owned(),
-        round4(tf_start.elapsed().as_secs_f64()),
+        round6(tf_start.elapsed().as_secs_f64()),
     );
     counts.insert("test_filters_rows".to_owned(), tf_rows.into());
 
@@ -453,7 +488,7 @@ fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
         .len();
     stages.insert(
         "reachability".to_owned(),
-        round4(reach_start.elapsed().as_secs_f64()),
+        round6(reach_start.elapsed().as_secs_f64()),
     );
     counts.insert("reachability_rows".to_owned(), reach_rows.into());
 
@@ -469,7 +504,7 @@ fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
     .len();
     stages.insert(
         "searchRoutePolicies".to_owned(),
-        round4(srp_start.elapsed().as_secs_f64()),
+        round6(srp_start.elapsed().as_secs_f64()),
     );
     counts.insert("search_rp_rows".to_owned(), srp_rows.into());
 
@@ -480,7 +515,7 @@ fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
         .len();
     stages.insert(
         "compareRoutePolicies".to_owned(),
-        round4(crp_start.elapsed().as_secs_f64()),
+        round6(crp_start.elapsed().as_secs_f64()),
     );
     counts.insert("compare_rp_rows".to_owned(), crp_rows.into());
 
@@ -491,14 +526,48 @@ fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
         .len();
     stages.insert(
         "multipathConsistency".to_owned(),
-        round4(mp_start.elapsed().as_secs_f64()),
+        round6(mp_start.elapsed().as_secs_f64()),
     );
     counts.insert("multipath_rows".to_owned(), mp_rows.into());
 
-    Ok((round4(t0.elapsed().as_secs_f64()), stages, counts))
+    let sf_start = Instant::now();
+    let sf_rows = SearchFiltersQuestion::new(AclAction::Permit)
+        .with_headers(
+            HeaderConstraint::any()
+                .with_src_ipv4(parse_hs_v4_prefix("10.1.0.0/16")?)
+                .with_ip_protocol(6)
+                .with_dst_port(PortRange::single(443)),
+        )
+        .with_max_bdd_nodes(8_000_000)
+        .execute(&snapshot)
+        .map_err(|e| format!("heavy searchFilters: {e}"))?
+        .len();
+    stages.insert(
+        "searchFilters".to_owned(),
+        round6(sf_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("search_filters_rows".to_owned(), sf_rows.into());
+
+    let unused_start = Instant::now();
+    let unused_rows = UnusedStructuresQuestion::new().execute(&snapshot).len();
+    stages.insert(
+        "unusedStructures".to_owned(),
+        round6(unused_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("unused_structures_rows".to_owned(), unused_rows.into());
+
+    let undef_start = Instant::now();
+    let undef_rows = UndefinedReferencesQuestion::new().execute(&snapshot).len();
+    stages.insert(
+        "undefinedReferences".to_owned(),
+        round6(undef_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("undefined_references_rows".to_owned(), undef_rows.into());
+
+    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn run_scale_once(
     dir: &Path,
     stop_after: Option<&str>,
@@ -514,11 +583,11 @@ fn run_scale_once(
     let snapshot = loaded.snapshot;
     stages.insert(
         "load_and_lower".to_owned(),
-        round4(t0.elapsed().as_secs_f64()),
+        round6(t0.elapsed().as_secs_f64()),
     );
     counts.insert("devices".to_owned(), snapshot.devices().len().into());
     if stop_after == Some("load_and_lower") {
-        return Ok((round4(t0.elapsed().as_secs_f64()), stages, counts));
+        return Ok((round6(t0.elapsed().as_secs_f64()), stages, counts));
     }
 
     let l3_start = Instant::now();
@@ -527,7 +596,7 @@ fn run_scale_once(
         .len();
     stages.insert(
         "layer3Edges".to_owned(),
-        round4(l3_start.elapsed().as_secs_f64()),
+        round6(l3_start.elapsed().as_secs_f64()),
     );
     counts.insert("l3_edges".to_owned(), l3_edges.into());
 
@@ -539,7 +608,7 @@ fn run_scale_once(
     };
     stages.insert(
         "dataplane_converge".to_owned(),
-        round4(dp_start.elapsed().as_secs_f64()),
+        round6(dp_start.elapsed().as_secs_f64()),
     );
     let mem = dp.memory_stats();
     counts.insert(
@@ -552,7 +621,7 @@ fn run_scale_once(
     );
     counts.insert("route_arena_bytes".to_owned(), mem.arena_bytes.into());
     if stop_after == Some("dataplane_converge") {
-        return Ok((round4(t0.elapsed().as_secs_f64()), stages, counts));
+        return Ok((round6(t0.elapsed().as_secs_f64()), stages, counts));
     }
 
     let spine_routes_start = Instant::now();
@@ -561,14 +630,14 @@ fn run_scale_once(
         .execute(&dp);
     let routes_spine01 = spine_routes_tbl.len();
     let mut exercised_rows = 0usize;
-    for row in spine_routes_tbl.iter() {
+    for row in &spine_routes_tbl {
         if row.get("network").is_some() {
             exercised_rows += 1;
         }
     }
     stages.insert(
         "routes_spine01".to_owned(),
-        round4(spine_routes_start.elapsed().as_secs_f64()),
+        round6(spine_routes_start.elapsed().as_secs_f64()),
     );
     counts.insert("routes_spine01".to_owned(), routes_spine01.into());
 
@@ -590,9 +659,26 @@ fn run_scale_once(
     }
     stages.insert(
         "routes_all".to_owned(),
-        round4(routes_start.elapsed().as_secs_f64()),
+        round6(routes_start.elapsed().as_secs_f64()),
     );
     counts.insert("routes".to_owned(), routes_n.into());
+    if snapshot.devices().len() <= 500 {
+        let mat_start = Instant::now();
+        let mut materialized = 0usize;
+        for row in &routes_tbl {
+            if row.get("network").is_some() {
+                materialized += 1;
+            }
+        }
+        stages.insert(
+            "routes_all_materialized".to_owned(),
+            round6(mat_start.elapsed().as_secs_f64()),
+        );
+        counts.insert(
+            "routes_all_materialized_rows".to_owned(),
+            materialized.into(),
+        );
+    }
     counts.insert("exercised_route_rows".to_owned(), exercised_rows.into());
     let mut ipv4_fib_entries = 0usize;
     let mut ipv6_fib_entries = 0usize;
@@ -607,14 +693,14 @@ fn run_scale_once(
     counts.insert("ipv4_fib_entries".to_owned(), ipv4_fib_entries.into());
     counts.insert("ipv6_fib_entries".to_owned(), ipv6_fib_entries.into());
     if stop_after == Some("routes_all") {
-        return Ok((round4(t0.elapsed().as_secs_f64()), stages, counts));
+        return Ok((round6(t0.elapsed().as_secs_f64()), stages, counts));
     }
 
     let bgp_start = Instant::now();
     let bgp_compat = BgpSessionCompatibilityQuestion::new().execute(&dp).len();
     stages.insert(
         "bgpSessionCompatibility".to_owned(),
-        round4(bgp_start.elapsed().as_secs_f64()),
+        round6(bgp_start.elapsed().as_secs_f64()),
     );
     counts.insert("bgp_compat".to_owned(), bgp_compat.into());
 
@@ -622,7 +708,7 @@ fn run_scale_once(
     let ospf_compat = OspfSessionCompatibilityQuestion::new().execute(&dp).len();
     stages.insert(
         "ospfSessionCompatibility".to_owned(),
-        round4(ospf_start.elapsed().as_secs_f64()),
+        round6(ospf_start.elapsed().as_secs_f64()),
     );
     counts.insert("ospf_compat".to_owned(), ospf_compat.into());
 
@@ -634,7 +720,7 @@ fn run_scale_once(
         .len();
     stages.insert(
         "filterLineReachability".to_owned(),
-        round4(flr_start.elapsed().as_secs_f64()),
+        round6(flr_start.elapsed().as_secs_f64()),
     );
     counts.insert("shadowed_acl_lines".to_owned(), shadowed.into());
 
@@ -655,9 +741,43 @@ fn run_scale_once(
     let tf_rows = TestFiltersQuestion::new(flow).execute(&snapshot).len();
     stages.insert(
         "testFilters".to_owned(),
-        round4(filter_test_start.elapsed().as_secs_f64()),
+        round6(filter_test_start.elapsed().as_secs_f64()),
     );
     counts.insert("test_filters_rows".to_owned(), tf_rows.into());
+
+    let sf_start = Instant::now();
+    let sf_rows = SearchFiltersQuestion::new(AclAction::Permit)
+        .with_headers(
+            HeaderConstraint::any()
+                .with_src_ipv4(parse_hs_v4_prefix(&meta.start_src_prefix)?)
+                .with_ip_protocol(6)
+                .with_dst_port(PortRange::single(443)),
+        )
+        .with_max_bdd_nodes(8_000_000)
+        .execute(&snapshot)
+        .map_err(|e| format!("scale searchFilters: {e}"))?
+        .len();
+    stages.insert(
+        "searchFilters".to_owned(),
+        round6(sf_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("search_filters_rows".to_owned(), sf_rows.into());
+
+    let unused_start = Instant::now();
+    let unused_rows = UnusedStructuresQuestion::new().execute(&snapshot).len();
+    stages.insert(
+        "unusedStructures".to_owned(),
+        round6(unused_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("unused_structures_rows".to_owned(), unused_rows.into());
+
+    let undef_start = Instant::now();
+    let undef_rows = UndefinedReferencesQuestion::new().execute(&snapshot).len();
+    stages.insert(
+        "undefinedReferences".to_owned(),
+        round6(undef_start.elapsed().as_secs_f64()),
+    );
+    counts.insert("undefined_references_rows".to_owned(), undef_rows.into());
 
     let trace_start = Instant::now();
     let start = StartLocation::node_vrf(&meta.start_edge, DEFAULT_VRF);
@@ -667,7 +787,7 @@ fn run_scale_once(
         .len();
     stages.insert(
         "traceroute".to_owned(),
-        round4(trace_start.elapsed().as_secs_f64()),
+        round6(trace_start.elapsed().as_secs_f64()),
     );
     counts.insert(
         "traceroute_disp".to_owned(),
@@ -687,7 +807,7 @@ fn run_scale_once(
         .len();
     stages.insert(
         "bidirectionalTraceroute".to_owned(),
-        round4(bi_start.elapsed().as_secs_f64()),
+        round6(bi_start.elapsed().as_secs_f64()),
     );
     counts.insert("bidir_traceroute_rows".to_owned(), bidir_rows.into());
 
@@ -717,7 +837,7 @@ fn run_scale_once(
         .len();
     stages.insert(
         "reachability_single_src".to_owned(),
-        round4(r1_start.elapsed().as_secs_f64()),
+        round6(r1_start.elapsed().as_secs_f64()),
     );
     counts.insert("reachability_single_rows".to_owned(), r1_rows.into());
 
@@ -736,7 +856,7 @@ fn run_scale_once(
         .len();
     stages.insert(
         "reachability_all_sources".to_owned(),
-        round4(rall_start.elapsed().as_secs_f64()),
+        round6(rall_start.elapsed().as_secs_f64()),
     );
     counts.insert("reachability_all_rows".to_owned(), rall_rows.into());
 
@@ -755,7 +875,7 @@ fn run_scale_once(
     {
         stages.insert(
             "reachability_any_dst".to_owned(),
-            round4(rany_start.elapsed().as_secs_f64()),
+            round6(rany_start.elapsed().as_secs_f64()),
         );
         counts.insert("reachability_any_dst_rows".to_owned(), tbl.len().into());
     } else {
@@ -791,7 +911,7 @@ fn run_scale_once(
             .len();
         stages.insert(
             "traceroute_v6".to_owned(),
-            round4(tv6_start.elapsed().as_secs_f64()),
+            round6(tv6_start.elapsed().as_secs_f64()),
         );
         counts.insert(
             "traceroute_v6_disp".to_owned(),
@@ -832,7 +952,7 @@ fn run_scale_once(
             .len();
         stages.insert(
             "reachability_v6".to_owned(),
-            round4(rv6_start.elapsed().as_secs_f64()),
+            round6(rv6_start.elapsed().as_secs_f64()),
         );
         counts.insert("reachability_v6_rows".to_owned(), rv6_rows.into());
     }
@@ -845,7 +965,7 @@ fn run_scale_once(
         .len();
     stages.insert(
         "multipathConsistency".to_owned(),
-        round4(mp_start.elapsed().as_secs_f64()),
+        round6(mp_start.elapsed().as_secs_f64()),
     );
     counts.insert("multipath_rows".to_owned(), mp_rows.into());
 
@@ -861,7 +981,7 @@ fn run_scale_once(
     .len();
     stages.insert(
         "searchRoutePolicies".to_owned(),
-        round4(srp_start.elapsed().as_secs_f64()),
+        round6(srp_start.elapsed().as_secs_f64()),
     );
     counts.insert("search_rp_rows".to_owned(), srp_rows.into());
 
@@ -872,7 +992,7 @@ fn run_scale_once(
         .len();
     stages.insert(
         "compareRoutePolicies".to_owned(),
-        round4(crp_start.elapsed().as_secs_f64()),
+        round6(crp_start.elapsed().as_secs_f64()),
     );
     counts.insert("compare_rp_rows".to_owned(), crp_rows.into());
 
@@ -883,7 +1003,7 @@ fn run_scale_once(
         .len();
     stages.insert(
         "detectLoops".to_owned(),
-        round4(loops_start.elapsed().as_secs_f64()),
+        round6(loops_start.elapsed().as_secs_f64()),
     );
     counts.insert("loops".to_owned(), loops.into());
 
@@ -891,25 +1011,115 @@ fn run_scale_once(
     if delta_dir.exists() {
         let diff_start = Instant::now();
         let delta_loaded = snap_loader.load(&delta_dir).map_err(|e| e.to_string())?;
-        let mut forked = snapshot;
+        let mut forked = snapshot.clone();
         for (name, dev) in delta_loaded.snapshot.devices() {
             forked = forked.with_device(name.clone(), dev.clone());
         }
         let cand_dp = dp.fork_with_snapshot(&forked);
         let diff_rows = DifferentialReachabilityQuestion::new()
-            .with_start_location(start)
+            .with_start_location(start.clone())
             .with_headers(single_headers)
             .execute(&dp, &cand_dp)
             .map_err(|e| format!("differentialReachability_fork: {e}"))?
             .len();
         stages.insert(
             "differentialReachability_fork".to_owned(),
-            round4(diff_start.elapsed().as_secs_f64()),
+            round6(diff_start.elapsed().as_secs_f64()),
         );
         counts.insert("diff_reachability_rows".to_owned(), diff_rows.into());
+
+        let cf_start = Instant::now();
+        let delta_nodes: Vec<String> = delta_loaded.snapshot.devices().keys().cloned().collect();
+        let cf_rows = CompareFiltersQuestion::new()
+            .with_nodes(delta_nodes)
+            .with_max_bdd_nodes(8_000_000)
+            .execute_differential(&forked, &snapshot)
+            .map_err(|e| format!("compareFilters_fork: {e}"))?
+            .len();
+        stages.insert(
+            "compareFilters_fork".to_owned(),
+            round6(cf_start.elapsed().as_secs_f64()),
+        );
+        counts.insert("compare_filters_rows".to_owned(), cf_rows.into());
     }
 
-    Ok((round4(t0.elapsed().as_secs_f64()), stages, counts))
+    if snapshot.devices().len() == 500 && !lazy_fibs {
+        run_concurrent_read_bench(&dp, &snapshot, &start, flow, &mut stages, &mut counts);
+    }
+
+    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
+}
+
+fn run_concurrent_read_bench(
+    dp: &Dataplane,
+    snapshot: &hier_config_topology::NetworkSnapshot,
+    start: &StartLocation,
+    flow: Flow,
+    stages: &mut BTreeMap<String, f64>,
+    counts: &mut BTreeMap<String, serde_json::Value>,
+) {
+    const TOTAL_QUERIES: usize = 1_000;
+    let threads = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, 8);
+    let per_thread = TOTAL_QUERIES / threads;
+    let conc_start = Instant::now();
+    let mut latencies_us: Vec<u64> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let count = if tid + 1 == threads {
+                TOTAL_QUERIES - per_thread * (threads - 1)
+            } else {
+                per_thread
+            };
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(count);
+                for i in 0..count {
+                    let q0 = Instant::now();
+                    match (tid + i) % 3 {
+                        0 => {
+                            let _ = dp.traceroute(start, flow).len();
+                        }
+                        1 => {
+                            let _ = TestFiltersQuestion::new(flow)
+                                .with_nodes(vec!["dc-leaf-0001".to_owned()])
+                                .execute(snapshot)
+                                .len();
+                        }
+                        _ => {
+                            let _ = RoutesQuestion::new()
+                                .with_nodes(vec!["spine-01".to_owned()])
+                                .execute(dp)
+                                .len();
+                        }
+                    }
+                    local.push(u64::try_from(q0.elapsed().as_micros()).unwrap_or(u64::MAX));
+                }
+                local
+            }));
+        }
+        let mut all = Vec::with_capacity(TOTAL_QUERIES);
+        for h in handles {
+            if let Ok(mut v) = h.join() {
+                all.append(&mut v);
+            }
+        }
+        all
+    });
+    let elapsed = conc_start.elapsed();
+    let conc_secs = elapsed.as_secs_f64();
+    latencies_us.sort_unstable();
+    let p99_idx = (latencies_us.len() * 99) / 100;
+    let p99_us = latencies_us
+        .get(p99_idx.min(latencies_us.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(0);
+    let elapsed_us = elapsed.as_micros().max(1);
+    let qps = u64::try_from((TOTAL_QUERIES as u128 * 1_000_000) / elapsed_us).unwrap_or(u64::MAX);
+    stages.insert("concurrent_1000q".to_owned(), round6(conc_secs));
+    counts.insert("concurrent_qps".to_owned(), qps.into());
+    counts.insert("concurrent_p99_us".to_owned(), p99_us.into());
+    counts.insert("concurrent_threads".to_owned(), threads.into());
 }
 
 fn mixed_dfz_prefix(k: usize) -> Result<IpPrefix, String> {
@@ -1043,7 +1253,7 @@ fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutco
     ingestor.flush();
     stages.insert(
         "bmp_ingest".to_owned(),
-        round4(ingest_start.elapsed().as_secs_f64()),
+        round6(ingest_start.elapsed().as_secs_f64()),
     );
 
     // Exercise 1,000 Adj-RIB-In lookups across peers and mixed prefix lengths.
@@ -1064,7 +1274,7 @@ fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutco
     }
     stages.insert(
         "bmp_adj_rib_in_queries".to_owned(),
-        round4(query_start.elapsed().as_secs_f64()),
+        round6(query_start.elapsed().as_secs_f64()),
     );
 
     // Exercise BmpOracleDiff::compare against a 5,000-prefix modeled Loc-RIB slice.
@@ -1078,7 +1288,7 @@ fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutco
     let oracle_diff = BmpOracleDiff::compare(&modeled_slice, &live_rib);
     stages.insert(
         "bmp_oracle_diff".to_owned(),
-        round4(diff_start.elapsed().as_secs_f64()),
+        round6(diff_start.elapsed().as_secs_f64()),
     );
 
     let stats = ingestor.memory_stats();
@@ -1100,7 +1310,7 @@ fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutco
         oracle_diff.matched_prefixes.into(),
     );
 
-    Ok((round4(t0.elapsed().as_secs_f64()), stages, counts))
+    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1163,7 +1373,7 @@ fn run_acl_scale_once() -> Result<RunOutcome, String> {
     }
     stages.insert(
         "acl_intern_250m_lines".to_owned(),
-        round4(intern_start.elapsed().as_secs_f64()),
+        round6(intern_start.elapsed().as_secs_f64()),
     );
     counts.insert(
         "deployed_acl_lines".to_owned(),
@@ -1243,14 +1453,14 @@ fn run_acl_scale_once() -> Result<RunOutcome, String> {
     let compiled = fdd.compile_ipv4_acl_with_config(&cfg, &og_acl);
     stages.insert(
         "og_100m_fdd_compile".to_owned(),
-        round4(og_start.elapsed().as_secs_f64()),
+        round6(og_start.elapsed().as_secs_f64()),
     );
     counts.insert(
         "og_100m_permit_non_empty".to_owned(),
         (!compiled.permit.is_false()).into(),
     );
 
-    Ok((round4(t0.elapsed().as_secs_f64()), stages, counts))
+    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
 }
 
 fn main() -> ExitCode {
@@ -1326,11 +1536,11 @@ fn main() -> ExitCode {
     let (cold_total_s, cold_stages_s, counts) = runs[0].clone();
     let (warm_p50_total_s, warm_p50_stages_s) = if runs.len() > 1 {
         let warm = &runs[1..];
-        let total = round4(median(warm.iter().map(|r| r.0).collect()));
+        let total = round6(median(warm.iter().map(|r| r.0).collect()));
         let mut stage_meds = BTreeMap::new();
         for key in cold_stages_s.keys() {
             let vals: Vec<f64> = warm.iter().filter_map(|r| r.1.get(key).copied()).collect();
-            stage_meds.insert(key.clone(), round4(median(vals)));
+            stage_meds.insert(key.clone(), round6(median(vals)));
         }
         (Some(total), Some(stage_meds))
     } else {
