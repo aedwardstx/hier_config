@@ -3159,6 +3159,36 @@ fn seed_abr_default_routes(
     }
 }
 
+fn ospf_redistribute_policy_for_protocol(
+    config: &NeutralConfig,
+    ospf: &OspfProcess,
+    adv: Option<&OspfAdvancedConfig>,
+    protocol: RouteProtocol,
+) -> Option<OspfRedistributePolicy> {
+    match protocol {
+        RouteProtocol::Connected => {
+            effective_redistribute_policy(ospf, adv, OspfRedistributeSource::Connected)
+        }
+        RouteProtocol::Static => {
+            effective_redistribute_policy(ospf, adv, OspfRedistributeSource::Static)
+        }
+        RouteProtocol::Ebgp => {
+            effective_redistribute_policy(ospf, adv, OspfRedistributeSource::Bgp)
+        }
+        RouteProtocol::Ibgp => {
+            if crate::control_plane::bgp_allows_redistribute_internal(config, &ospf.vrf) {
+                effective_redistribute_policy(ospf, adv, OspfRedistributeSource::Bgp)
+            } else {
+                None
+            }
+        }
+        RouteProtocol::EigrpInternal | RouteProtocol::EigrpExternal => {
+            adv.and_then(|a| a.redistribute_eigrp.values().find(|p| p.enabled).cloned())
+        }
+        _ => None,
+    }
+}
+
 fn seed_redistributed_routes(
     config: &NeutralConfig,
     ospf: &OspfProcess,
@@ -3189,22 +3219,8 @@ fn seed_redistributed_routes(
         if route.prefix == default_prefix {
             continue;
         }
-        let policy = match route.protocol {
-            RouteProtocol::Connected => {
-                effective_redistribute_policy(ospf, adv, OspfRedistributeSource::Connected)
-            }
-            RouteProtocol::Static => {
-                effective_redistribute_policy(ospf, adv, OspfRedistributeSource::Static)
-            }
-            RouteProtocol::Ebgp | RouteProtocol::Ibgp => {
-                effective_redistribute_policy(ospf, adv, OspfRedistributeSource::Bgp)
-            }
-            RouteProtocol::EigrpInternal | RouteProtocol::EigrpExternal => {
-                adv.and_then(|a| a.redistribute_eigrp.values().find(|p| p.enabled).cloned())
-            }
-            _ => None,
-        };
-        let Some(policy) = policy else {
+        let Some(policy) = ospf_redistribute_policy_for_protocol(config, ospf, adv, route.protocol)
+        else {
             continue;
         };
 

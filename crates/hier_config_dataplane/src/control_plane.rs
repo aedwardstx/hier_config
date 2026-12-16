@@ -6826,7 +6826,7 @@ fn populate_direct_ospf(
             };
             let route = CompactRoute {
                 protocol,
-                admin_distance: OSPF_ADMIN_DISTANCE,
+                admin_distance: view.admin_distance_for(protocol),
                 metric: cost,
                 next_hop: compact_nh,
                 tag: None,
@@ -7743,7 +7743,11 @@ fn precompute_stub_remote_templates(
                         || p.distance_ebgp.is_some()
                         || p.distance_ibgp.is_some()
                         || p.distance_local.is_some())
-            }) {
+            }) || model
+                .ospf_advanced
+                .get(vrf)
+                .is_some_and(|o| o.admin_distance.is_some() || o.external_admin_distance.is_some())
+            {
                 return;
             }
             let bgp_key = (device_name.to_string(), vrf.to_string());
@@ -8012,7 +8016,11 @@ fn try_build_device_stub_template_ribs(
     };
     if model.bgp_processes.iter().any(|p| {
         p.distance_ebgp.is_some() || p.distance_ibgp.is_some() || p.distance_local.is_some()
-    }) {
+    }) || model
+        .ospf_advanced
+        .values()
+        .any(|o| o.admin_distance.is_some() || o.external_admin_distance.is_some())
+    {
         return None;
     }
 

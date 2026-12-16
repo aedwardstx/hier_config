@@ -4824,10 +4824,8 @@ fn finalize_junos_global_policies(
             }
         }
         rule.applications = builder.applications.iter().cloned().collect();
-        // Coordinator hookup (#1237): once `ZonePolicyRule` gains `negate_src_addresses` /
-        // `negate_dst_addresses` from `bf-fortios-linux`, set:
-        //   rule.negate_src_addresses = builder.negate_src_addresses;
-        //   rule.negate_dst_addresses = builder.negate_dst_addresses;
+        rule.negate_src_addresses = builder.negate_src_addresses;
+        rule.negate_dst_addresses = builder.negate_dst_addresses;
         model
             .defined_structures
             .insert(StructureId::new(StructureKind::FirewallPolicy, policy_name));
@@ -4835,14 +4833,35 @@ fn finalize_junos_global_policies(
     }
 }
 
-const fn apply_junos_srx_address_exclusions(
+fn apply_junos_srx_address_exclusions(
     exclusions: &BTreeMap<(String, String, String), (bool, bool)>,
     model: &mut NeutralConfig,
 ) {
-    // Coordinator hookup (#1237): once `ZonePolicyRule` gains `negate_src_addresses` /
-    // `negate_dst_addresses` from `bf-fortios-linux`, iterate `model.zone_policies` and set:
-    //   let rule = Arc::make_mut(rule_arc);
-    //   rule.negate_src_addresses = neg_src;
-    //   rule.negate_dst_addresses = neg_dst;
-    let _ = (exclusions, model);
+    if exclusions.is_empty() {
+        return;
+    }
+    for rule_arc in &mut model.zone_policies {
+        let mut neg_src = rule_arc.negate_src_addresses;
+        let mut neg_dst = rule_arc.negate_dst_addresses;
+        for ((from_zone, to_zone, policy_name), &(excl_src, excl_dst)) in exclusions {
+            if rule_arc.name != *policy_name {
+                continue;
+            }
+            let src_match = from_zone == "any"
+                || rule_arc.src_zones.is_empty()
+                || rule_arc.src_zones.contains(from_zone);
+            let dst_match = to_zone == "any"
+                || rule_arc.dst_zones.is_empty()
+                || rule_arc.dst_zones.contains(to_zone);
+            if src_match && dst_match {
+                neg_src |= excl_src;
+                neg_dst |= excl_dst;
+            }
+        }
+        if neg_src != rule_arc.negate_src_addresses || neg_dst != rule_arc.negate_dst_addresses {
+            let rule = Arc::make_mut(rule_arc);
+            rule.negate_src_addresses = neg_src;
+            rule.negate_dst_addresses = neg_dst;
+        }
+    }
 }

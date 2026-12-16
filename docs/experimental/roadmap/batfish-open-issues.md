@@ -1,6 +1,8 @@
 # Batfish Open Issues Catalog & Relevance Assessment
 
 > **Snapshot:** All **296 open issues** (pull requests excluded) fetched from [`batfish/batfish`](https://github.com/batfish/batfish/issues) on **2026-12-16**, triaged against `hier_config` v4's experimental Rust IR, codec, cloud, topology, dataplane, and verification stack.
+>
+> **Implementation Status (2026-12-16):** All **68** `Direct` + (`P0` or `P1`) + `High`-ease issues below have been implemented and regression-tested inside `hier_config` (`batfish_bgp_high_ease`, `batfish_igp_session_high_ease`, `batfish_junos_high_ease`, `batfish_fortios_linux_high_ease`, `batfish_cisco_eos_high_ease`, `cloud_deep_resources`, and `advanced_topology`).
 
 Each issue is distilled to a concise reviewer summary (without retaining full GitHub issue bodies) and scored across three axes:
 
