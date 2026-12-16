@@ -30,6 +30,7 @@ use crate::routing_sessions::{
     BgpSessionCompatibilityQuestion, BgpSessionStatus, OspfSessionCompatibilityQuestion,
     OspfSessionStatus,
 };
+use crate::unknowns::{EpistemicVerdict, UnknownsLedger};
 
 const SUCCESS_DISPOSITIONS: [FlowDisposition; 3] = [
     FlowDisposition::Accepted,
@@ -317,6 +318,8 @@ pub struct AuditFinding {
     /// Optional concrete hop-by-hop trace for `witness_flow`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub witness_trace: Option<Trace>,
+    /// Path-scoped or assertion-scoped epistemic confidence verdict.
+    pub epistemic_verdict: EpistemicVerdict,
 }
 
 impl AuditFinding {
@@ -327,6 +330,7 @@ impl AuditFinding {
             summary: summary.into(),
             witness_flow: None,
             witness_trace: None,
+            epistemic_verdict: EpistemicVerdict::Proven,
         }
     }
 
@@ -342,6 +346,7 @@ impl AuditFinding {
             summary: summary.into(),
             witness_flow: flow,
             witness_trace: trace,
+            epistemic_verdict: EpistemicVerdict::Proven,
         }
     }
 
@@ -352,6 +357,7 @@ impl AuditFinding {
             summary: summary.into(),
             witness_flow: None,
             witness_trace: None,
+            epistemic_verdict: EpistemicVerdict::Proven,
         }
     }
 
@@ -367,7 +373,13 @@ impl AuditFinding {
             summary: summary.into(),
             witness_flow: flow,
             witness_trace: trace,
+            epistemic_verdict: EpistemicVerdict::Proven,
         }
+    }
+
+    const fn with_epistemic_verdict(mut self, verdict: EpistemicVerdict) -> Self {
+        self.epistemic_verdict = verdict;
+        self
     }
 
     /// Serializes this finding to pretty-printed JSON.
@@ -402,6 +414,8 @@ pub struct AuditReport {
     pub passed_count: usize,
     /// Count of failing assertions.
     pub failed_count: usize,
+    /// Worst-case epistemic confidence verdict across all findings in this report.
+    pub epistemic_verdict: EpistemicVerdict,
     /// Ordered per-assertion findings.
     pub findings: Vec<AuditFinding>,
 }
@@ -410,9 +424,15 @@ impl AuditReport {
     fn from_findings(findings: Vec<AuditFinding>) -> Self {
         let passed_count = findings.iter().filter(|f| f.passed).count();
         let failed_count = findings.len() - passed_count;
+        let epistemic_verdict = findings
+            .iter()
+            .map(|f| f.epistemic_verdict)
+            .max()
+            .unwrap_or(EpistemicVerdict::Proven);
         Self {
             passed_count,
             failed_count,
+            epistemic_verdict,
             findings,
         }
     }
@@ -750,33 +770,46 @@ impl NetworkAuditSuite {
                 device_a,
                 device_b,
                 expected_as_pair,
-            } => eval_bgp_adjacency(name, device_a, device_b, *expected_as_pair, dataplane),
+            } => eval_bgp_adjacency(name, device_a, device_b, *expected_as_pair, dataplane)
+                .with_epistemic_verdict(verdict_for_pair(snapshot, device_a, device_b)),
             NetworkAssertion::OspfAdjacency {
                 device_a,
                 device_b,
                 expected_area,
-            } => eval_ospf_adjacency(name, device_a, device_b, *expected_area, dataplane),
+            } => eval_ospf_adjacency(name, device_a, device_b, *expected_area, dataplane)
+                .with_epistemic_verdict(verdict_for_pair(snapshot, device_a, device_b)),
             NetworkAssertion::IsisAdjacency {
                 device_a,
                 device_b,
                 expected_level,
-            } => eval_isis_adjacency(name, device_a, device_b, *expected_level, dataplane),
+            } => eval_isis_adjacency(name, device_a, device_b, *expected_level, dataplane)
+                .with_epistemic_verdict(verdict_for_pair(snapshot, device_a, device_b)),
             NetworkAssertion::L3Adjacency { device_a, device_b } => {
                 eval_l3_adjacency(name, device_a, device_b, dataplane)
+                    .with_epistemic_verdict(verdict_for_pair(snapshot, device_a, device_b))
             }
             NetworkAssertion::NoProtocolAdjacency {
                 protocol,
                 device_a,
                 device_b,
-            } => eval_no_protocol_adjacency(name, *protocol, device_a, device_b, dataplane),
+            } => eval_no_protocol_adjacency(name, *protocol, device_a, device_b, dataplane)
+                .with_epistemic_verdict(verdict_for_pair(snapshot, device_a, device_b)),
             NetworkAssertion::NoForwardingLoops => {
-                self.eval_no_forwarding_loops(name, snapshot, dataplane)
+                let finding = self.eval_no_forwarding_loops(name, snapshot, dataplane);
+                let verdict = finding.witness_trace.as_ref().map_or_else(
+                    || UnknownsLedger::for_snapshot(snapshot).verdict,
+                    |t| UnknownsLedger::for_traces(snapshot, std::slice::from_ref(t)).verdict,
+                );
+                finding.with_epistemic_verdict(verdict)
             }
             NetworkAssertion::MultipathConsistency { src, dst, headers } => self
                 .eval_multipath_consistency(name, src, dst, headers.as_ref(), snapshot, dataplane),
-            NetworkAssertion::NoShadowedAcls => self.eval_no_shadowed_acls(name, snapshot),
+            NetworkAssertion::NoShadowedAcls => self
+                .eval_no_shadowed_acls(name, snapshot)
+                .with_epistemic_verdict(UnknownsLedger::for_snapshot(snapshot).verdict),
             NetworkAssertion::ZeroUndefinedReferences => {
                 eval_zero_undefined_references(name, snapshot)
+                    .with_epistemic_verdict(UnknownsLedger::for_snapshot(snapshot).verdict)
             }
             NetworkAssertion::NoConnectivityRegression { protected_flows } => {
                 self.eval_no_regression(name, protected_flows, dataplane, dataplane)
@@ -831,7 +864,7 @@ impl NetworkAuditSuite {
         let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
         let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
 
-        if require_all_headers {
+        let finding = if require_all_headers {
             eval_can_reach_all_headers(
                 name,
                 src,
@@ -853,7 +886,8 @@ impl NetworkAuditSuite {
                 sym_engine,
                 trace_engine,
             )
-        }
+        };
+        attach_trace_or_starts_verdict(snapshot, finding, &starts)
     }
 
     fn eval_cannot_reach(
@@ -901,6 +935,7 @@ impl NetworkAuditSuite {
         let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
         let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
 
+        let mut sample_traces = Vec::new();
         for start in &starts {
             let res = match sym_engine.reachability(&mut arena, start, query_bdd) {
                 Ok(r) => r,
@@ -921,7 +956,7 @@ impl NetworkAuditSuite {
                 let disp = trace
                     .as_ref()
                     .map_or("reachable", |t| disposition_name(t.disposition));
-                return AuditFinding::fail_with_witness(
+                let finding = AuditFinding::fail_with_witness(
                     name,
                     format!(
                         "isolation violated: traffic from '{}' ({src}) reached '{dst}' with disposition '{disp}'",
@@ -930,9 +965,14 @@ impl NetworkAuditSuite {
                     witness,
                     trace,
                 );
+                return attach_trace_or_starts_verdict(snapshot, finding, &starts);
+            }
+            if let Some(sample_flow) = HeaderSpace::sat_flow(&arena, query_bdd) {
+                sample_traces.extend(trace_engine.trace(start, sample_flow));
             }
         }
 
+        let verdict = verdict_for_traces_or_starts(snapshot, &sample_traces, &starts);
         AuditFinding::pass(
             name,
             format!(
@@ -940,6 +980,7 @@ impl NetworkAuditSuite {
                 starts.len()
             ),
         )
+        .with_epistemic_verdict(verdict)
     }
 
     fn eval_no_forwarding_loops(
@@ -1034,6 +1075,7 @@ impl NetworkAuditSuite {
         let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
         let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
 
+        let mut sample_traces = Vec::new();
         for start in &starts {
             let res = match sym_engine.reachability(&mut arena, start, query_bdd) {
                 Ok(r) => r,
@@ -1050,6 +1092,7 @@ impl NetworkAuditSuite {
                     .iter()
                     .map(|t| disposition_name(t.disposition))
                     .collect();
+                let verdict = verdict_for_traces_or_starts(snapshot, &traces, &starts);
                 let failing_trace = traces.into_iter().find(|t| !t.disposition.is_successful());
                 return AuditFinding::fail_with_witness(
                     name,
@@ -1060,10 +1103,15 @@ impl NetworkAuditSuite {
                     ),
                     witness,
                     failing_trace,
-                );
+                )
+                .with_epistemic_verdict(verdict);
+            }
+            if let Some(sample_flow) = HeaderSpace::sat_flow(&arena, query_bdd) {
+                sample_traces.extend(trace_engine.trace(start, sample_flow));
             }
         }
 
+        let verdict = verdict_for_traces_or_starts(snapshot, &sample_traces, &starts);
         AuditFinding::pass(
             name,
             format!(
@@ -1071,6 +1119,7 @@ impl NetworkAuditSuite {
                 starts.len()
             ),
         )
+        .with_epistemic_verdict(verdict)
     }
 
     fn eval_no_shadowed_acls(&self, name: &str, snapshot: &NetworkSnapshot) -> AuditFinding {
@@ -1117,6 +1166,9 @@ impl NetworkAuditSuite {
         let mut arena = BddArena::with_max_nodes(self.effective_max_bdd_nodes());
         let max_hops = self.effective_max_hops();
         let cand_trace = TracerouteEngine::new(candidate_dp).with_max_hops(max_hops);
+        let cand_snap = candidate_dp.snapshot();
+        let mut sample_traces = Vec::new();
+        let mut all_starts = Vec::new();
 
         for (src, dst, headers) in protected_flows {
             let starts = src.resolve_start_locations(reference_dp.snapshot());
@@ -1128,6 +1180,7 @@ impl NetworkAuditSuite {
                     ),
                 );
             }
+            all_starts.extend(starts.iter().cloned());
             let dst_prefixes = dst.resolve_dst_prefixes(reference_dp.snapshot());
             if dst_prefixes.is_empty() {
                 return AuditFinding::fail(
@@ -1177,7 +1230,7 @@ impl NetworkAuditSuite {
                     let disp = trace
                         .as_ref()
                         .map_or("unreachable", |t| disposition_name(t.disposition));
-                    return AuditFinding::fail_with_witness(
+                    let finding = AuditFinding::fail_with_witness(
                         name,
                         format!(
                             "connectivity regression from '{}' ({src}) to '{dst}': candidate disposition is '{disp}'",
@@ -1186,10 +1239,15 @@ impl NetworkAuditSuite {
                         witness,
                         trace,
                     );
+                    return attach_trace_or_starts_verdict(cand_snap, finding, &starts);
+                }
+                if let Some(sample_flow) = HeaderSpace::sat_flow(&arena, query_bdd) {
+                    sample_traces.extend(cand_trace.trace(start, sample_flow));
                 }
             }
         }
 
+        let verdict = verdict_for_traces_or_starts(cand_snap, &sample_traces, &all_starts);
         AuditFinding::pass(
             name,
             format!(
@@ -1197,7 +1255,57 @@ impl NetworkAuditSuite {
                 protected_flows.len()
             ),
         )
+        .with_epistemic_verdict(verdict)
     }
+}
+
+fn start_location_devices(starts: &[StartLocation]) -> BTreeSet<String> {
+    starts
+        .iter()
+        .map(|s| match s {
+            StartLocation::NodeVrf { node, .. } | StartLocation::Interface { node, .. } => {
+                node.clone()
+            }
+        })
+        .collect()
+}
+
+fn verdict_for_pair(
+    snapshot: &NetworkSnapshot,
+    device_a: &str,
+    device_b: &str,
+) -> EpistemicVerdict {
+    let devices = BTreeSet::from([device_a.to_owned(), device_b.to_owned()]);
+    UnknownsLedger::for_devices(snapshot, &devices).verdict
+}
+
+fn verdict_for_traces_or_starts(
+    snapshot: &NetworkSnapshot,
+    traces: &[Trace],
+    starts: &[StartLocation],
+) -> EpistemicVerdict {
+    if traces.is_empty() {
+        let devices = start_location_devices(starts);
+        if devices.is_empty() {
+            EpistemicVerdict::Proven
+        } else {
+            UnknownsLedger::for_devices(snapshot, &devices).verdict
+        }
+    } else {
+        UnknownsLedger::for_traces(snapshot, traces).verdict
+    }
+}
+
+fn attach_trace_or_starts_verdict(
+    snapshot: &NetworkSnapshot,
+    finding: AuditFinding,
+    starts: &[StartLocation],
+) -> AuditFinding {
+    let verdict = finding.witness_trace.as_ref().map_or_else(
+        || verdict_for_traces_or_starts(snapshot, &[], starts),
+        |t| UnknownsLedger::for_traces(snapshot, std::slice::from_ref(t)).verdict,
+    );
+    finding.with_epistemic_verdict(verdict)
 }
 
 #[allow(clippy::too_many_arguments)]

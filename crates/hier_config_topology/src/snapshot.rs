@@ -280,6 +280,44 @@ impl DeviceSource {
     }
 }
 
+/// Per-device IR modeling coverage metrics derived from a [`NeutralDeviceConfig`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceModelingCoverage {
+    /// Canonical device hostname in [`NetworkSnapshot`].
+    pub device: String,
+    /// Platform name (e.g. `"CISCO_IOS"`, `"ARISTA_EOS"`, or `"GENERIC"`).
+    pub platform: String,
+    /// Total non-empty, non-comment configuration lines (raw source or estimated).
+    pub total_lines: usize,
+    /// Count of non-empty, non-comment unmodeled residual lines.
+    pub residual_lines: usize,
+    /// Count of modeled configuration lines (`<= total_lines`).
+    pub modeled_lines: usize,
+    /// Modeling coverage percentage in `0.0..=100.0` (`100.0` when `residual_lines == 0`).
+    pub coverage_pct: f64,
+    /// Top normalized 2-token unmodeled command prefixes ranked by descending frequency.
+    pub top_residual_prefixes: Vec<(String, usize)>,
+}
+
+/// Fleet-wide IR modeling coverage summary returned by [`NetworkSnapshot::modeling_coverage`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelingCoverageSummary {
+    /// Total number of devices evaluated in the snapshot.
+    pub device_count: usize,
+    /// Aggregate total lines across all devices.
+    pub total_lines: usize,
+    /// Aggregate residual lines across all devices.
+    pub residual_lines: usize,
+    /// Aggregate modeled lines across all devices.
+    pub modeled_lines: usize,
+    /// Fleet-wide modeling coverage percentage in `0.0..=100.0` (`100.0` when `residual_lines == 0`).
+    pub fleet_coverage_pct: f64,
+    /// Per-device modeling coverage breakdown in deterministic hostname order.
+    pub devices: Vec<DeviceModelingCoverage>,
+    /// Top normalized 2-token unmodeled command prefixes across the fleet ranked by frequency.
+    pub top_residual_prefixes: Vec<(String, usize)>,
+}
+
 /// Resolved Internet Service Database (ISDB) / `SaaS` service endpoint tuple
 /// supplied offline to a [`NetworkSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1073,6 +1111,270 @@ impl NetworkSnapshot {
             stp,
         }
     }
+
+    /// Computes per-device and fleet-wide IR modeling coverage metrics for this snapshot.
+    ///
+    /// Residual lines are counted from each device's non-dormant residual leaf
+    /// commands (skipping blank and comment lines), and normalized 2-token
+    /// command prefixes (e.g., `"router bgp"`, `"ip nat"`) are ranked by
+    /// descending frequency. When a readable [`DeviceSource`] backing file is
+    /// registered for a device and contains at least as many non-empty,
+    /// non-comment lines as `residual_lines`, its line count is used for
+    /// `total_lines`; otherwise `total_lines` falls back cleanly to
+    /// `estimated_modeled_lines + residual_lines`.
+    #[must_use]
+    pub fn modeling_coverage(&self) -> ModelingCoverageSummary {
+        const TOP_PREFIX_LIMIT: usize = 10;
+
+        let mut devices_out = Vec::with_capacity(self.devices().len());
+        let mut fleet_total_lines = 0usize;
+        let mut fleet_residual_lines = 0usize;
+        let mut fleet_modeled_lines = 0usize;
+        let mut fleet_prefix_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+        for (device_name, device) in self.devices() {
+            let platform = device
+                .residual
+                .source_platform
+                .or_else(|| self.device_source(device_name).map(|src| src.platform))
+                .map_or_else(|| "GENERIC".to_string(), |p| p.as_str().to_string());
+
+            let mut residual_lines = 0usize;
+            let mut device_prefix_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+            for node_id in device.residual.tree.descendants(device.residual.tree.root) {
+                let Some(node) = device.residual.tree.get(node_id) else {
+                    continue;
+                };
+                if !node.is_leaf() || device.residual.is_dormant_lineage(node_id) {
+                    continue;
+                }
+                let trimmed = node.text.trim();
+                if is_empty_or_comment_line(trimmed) {
+                    continue;
+                }
+                residual_lines += 1;
+                let path = device.residual.tree.path(node_id);
+                if let Some(prefix) = extract_residual_prefix(&path) {
+                    *device_prefix_counts.entry(prefix.clone()).or_insert(0) += 1;
+                    *fleet_prefix_counts.entry(prefix).or_insert(0) += 1;
+                }
+            }
+
+            let raw_total = self
+                .device_source(device_name)
+                .and_then(|src| std::fs::read_to_string(&src.file_path).ok())
+                .map(|text| count_meaningful_lines(&text))
+                .filter(|&count| count >= residual_lines);
+
+            let (total_lines, modeled_lines) = if let Some(raw_lines) = raw_total {
+                (raw_lines, raw_lines - residual_lines)
+            } else {
+                let modeled_estimate = estimate_modeled_lines(&device.model);
+                (modeled_estimate + residual_lines, modeled_estimate)
+            };
+
+            let coverage_pct = compute_coverage_pct(modeled_lines, total_lines, residual_lines);
+            let top_residual_prefixes = rank_top_prefixes(device_prefix_counts, TOP_PREFIX_LIMIT);
+
+            fleet_total_lines += total_lines;
+            fleet_residual_lines += residual_lines;
+            fleet_modeled_lines += modeled_lines;
+
+            devices_out.push(DeviceModelingCoverage {
+                device: device_name.clone(),
+                platform,
+                total_lines,
+                residual_lines,
+                modeled_lines,
+                coverage_pct,
+                top_residual_prefixes,
+            });
+        }
+
+        let fleet_coverage_pct =
+            compute_coverage_pct(fleet_modeled_lines, fleet_total_lines, fleet_residual_lines);
+        let top_residual_prefixes = rank_top_prefixes(fleet_prefix_counts, TOP_PREFIX_LIMIT);
+
+        ModelingCoverageSummary {
+            device_count: devices_out.len(),
+            total_lines: fleet_total_lines,
+            residual_lines: fleet_residual_lines,
+            modeled_lines: fleet_modeled_lines,
+            fleet_coverage_pct,
+            devices: devices_out,
+            top_residual_prefixes,
+        }
+    }
+}
+
+fn is_empty_or_comment_line(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with('!')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("--")
+}
+
+fn count_meaningful_lines(text: &str) -> usize {
+    text.lines()
+        .filter(|line| !is_empty_or_comment_line(line.trim()))
+        .count()
+}
+
+fn normalized_two_token_prefix(line: &str) -> Option<String> {
+    let mut tokens = line.split_whitespace();
+    let first = tokens.next()?.to_ascii_lowercase();
+    if let Some(second) = tokens.next() {
+        Some(format!("{first} {}", second.to_ascii_lowercase()))
+    } else {
+        Some(first)
+    }
+}
+
+fn extract_residual_prefix(path: &[String]) -> Option<String> {
+    let first = path.first()?.trim();
+    let leaf = path.last()?.trim();
+    let first_lower = first.to_ascii_lowercase();
+    let target = if path.len() > 1
+        && !(first_lower.starts_with("interface ")
+            || first_lower.starts_with("interfaces ")
+            || first_lower.starts_with("set interfaces "))
+    {
+        first
+    } else {
+        leaf
+    };
+    normalized_two_token_prefix(target)
+}
+
+fn rank_top_prefixes(counts: BTreeMap<String, usize>, limit: usize) -> Vec<(String, usize)> {
+    let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(limit);
+    ranked
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn compute_coverage_pct(modeled_lines: usize, total_lines: usize, residual_lines: usize) -> f64 {
+    if residual_lines == 0 || total_lines == 0 {
+        100.0
+    } else {
+        ((modeled_lines as f64) / (total_lines as f64) * 100.0).clamp(0.0, 100.0)
+    }
+}
+
+fn estimate_interface_lines(iface: &NeutralInterface) -> usize {
+    1 + usize::from(iface.description.is_some())
+        + usize::from(!iface.enabled)
+        + usize::from(iface.vrf.is_some())
+        + usize::from(iface.mtu.is_some())
+        + iface.ipv4_addresses.len()
+        + iface.ipv6_addresses.len()
+        + usize::from(iface.switchport_mode.is_some())
+        + usize::from(iface.access_vlan.is_some())
+        + usize::from(iface.native_vlan.is_some())
+        + usize::from(!iface.allowed_vlans.is_empty())
+        + usize::from(iface.bundle_id.is_some())
+        + usize::from(iface.ingress_ipv4_acl.is_some())
+        + usize::from(iface.egress_ipv4_acl.is_some())
+        + usize::from(iface.ingress_ipv6_acl.is_some())
+        + usize::from(iface.egress_ipv6_acl.is_some())
+        + usize::from(iface.isis.is_some())
+        + usize::from(iface.eigrp.is_some())
+        + iface.fhrp_groups.len()
+        + usize::from(iface.tunnel.is_some())
+        + usize::from(iface.pbr_policy.is_some())
+        + usize::from(iface.stp.is_some())
+        + usize::from(iface.ospfv3.is_some())
+        + usize::from(iface.nac_policy.is_some())
+}
+
+fn estimate_modeled_lines(model: &NeutralConfig) -> usize {
+    let mut count = usize::from(model.hostname.is_some())
+        + usize::from(model.ip_forwarding.is_some())
+        + usize::from(model.stp.is_some())
+        + model.vrfs.len()
+        + model.vlans.len();
+
+    count += model
+        .interfaces
+        .values()
+        .map(estimate_interface_lines)
+        .sum::<usize>();
+
+    count += model
+        .ipv4_acls
+        .values()
+        .map(|a| 1 + a.lines.len())
+        .sum::<usize>();
+    count += model
+        .ipv6_acls
+        .values()
+        .map(|a| 1 + a.lines.len())
+        .sum::<usize>();
+    count += model.network_object_groups.len();
+    count += model.service_object_groups.len();
+    count += model.nat_pools.len();
+    count += model.nat_rules.len();
+    count += model
+        .pbr_policies
+        .values()
+        .map(|p| 1 + p.entries.len())
+        .sum::<usize>();
+    count += model
+        .prefix_lists
+        .values()
+        .map(|p| 1 + p.entries.len())
+        .sum::<usize>();
+    count += model
+        .community_lists
+        .values()
+        .map(|c| 1 + c.entries.len())
+        .sum::<usize>();
+    count += model
+        .as_path_lists
+        .values()
+        .map(|a| 1 + a.entries.len())
+        .sum::<usize>();
+    count += model
+        .route_policies
+        .values()
+        .map(|r| 1 + r.statements.len())
+        .sum::<usize>();
+    count += model
+        .ospf_processes
+        .iter()
+        .map(|p| 1 + p.networks.len() + p.areas.len())
+        .sum::<usize>();
+    count += model.ospfv3_processes.len();
+    count += model.isis_processes.len();
+    count += model
+        .eigrp_processes
+        .iter()
+        .map(|p| 1 + p.networks.len())
+        .sum::<usize>();
+    count += model
+        .rip_processes
+        .iter()
+        .map(|p| 1 + p.networks.len())
+        .sum::<usize>();
+    count += model
+        .bgp_processes
+        .iter()
+        .map(|p| 1 + p.neighbors.len() + p.networks.len() + p.aggregates.len())
+        .sum::<usize>();
+    count += model.static_routes.len();
+    count += model.track_objects.len();
+    count += model.vxlan_vnis.len();
+    count += usize::from(model.mlag.is_some());
+    count += model.security_zones.len();
+    count += model.zone_policies.len();
+    count += model.lb_pools.len();
+    count += model.virtual_servers.len();
+    count += model.aaa_login_lists.len();
+    count += model.snmp_communities.len();
+    count
 }
 
 fn short_hostname(name: &str) -> &str {

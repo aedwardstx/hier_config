@@ -26,10 +26,13 @@ use serde::{Deserialize, Serialize};
 use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
 
 /// Epistemic confidence level attached to a verification answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EpistemicVerdict {
     /// Zero affecting or critical unmodeled residual commands in scope.
+    #[default]
     Proven,
     /// Answer holds under modeled semantics; affecting residual commands exist in scope.
     Conditional,
@@ -170,10 +173,30 @@ impl UnknownsLedger {
         Self::build(snapshot, &devices, None, false)
     }
 
+    /// Builds an [`UnknownsLedger`] scoped to a single `device` in `snapshot`.
+    #[must_use]
+    pub fn from_device(snapshot: &NetworkSnapshot, device: &str) -> Self {
+        let mut devices = BTreeSet::new();
+        devices.insert(device.to_owned());
+        Self::build(snapshot, &devices, None, false)
+    }
+
     /// Builds an [`UnknownsLedger`] scoped to a specific set of `devices` in `snapshot`.
     #[must_use]
     pub fn for_devices(snapshot: &NetworkSnapshot, devices: &BTreeSet<String>) -> Self {
         Self::build(snapshot, devices, None, false)
+    }
+
+    /// Returns concise human-readable reasons for all non-benign (`Affecting` or
+    /// `Critical`) entries in this ledger that caused a downgrade from
+    /// [`EpistemicVerdict::Proven`].
+    #[must_use]
+    pub fn triggering_reasons(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| e.impact != ResidualImpact::Benign)
+            .map(|e| format!("{} ({}): {}", e.device, e.impact, e.lineage.join(" > ")))
+            .collect()
     }
 
     /// Builds a path-scoped [`UnknownsLedger`] from the devices and interfaces
@@ -375,6 +398,37 @@ impl UnknownsLedger {
 
         table
     }
+}
+
+/// Computes the worst-case [`EpistemicVerdict`] and triggering non-benign
+/// residual reasons across `devices` in `snapshot`.
+#[must_use]
+pub fn epistemic_verdict_for_devices(
+    snapshot: &NetworkSnapshot,
+    devices: &BTreeSet<String>,
+) -> (EpistemicVerdict, Vec<String>) {
+    let mut worst = EpistemicVerdict::Proven;
+    let mut reasons = Vec::new();
+    for device in devices {
+        let ledger = UnknownsLedger::from_device(snapshot, device);
+        if ledger.verdict > worst {
+            worst = ledger.verdict;
+        }
+        reasons.extend(ledger.triggering_reasons());
+    }
+    (worst, reasons)
+}
+
+/// Computes the path-scoped [`EpistemicVerdict`] and triggering non-benign
+/// residual reasons across the devices and interfaces traversed by `traces`.
+#[must_use]
+pub fn epistemic_verdict_for_traces(
+    snapshot: &NetworkSnapshot,
+    traces: &[Trace],
+) -> (EpistemicVerdict, Vec<String>) {
+    let ledger = UnknownsLedger::for_traces(snapshot, traces);
+    let reasons = ledger.triggering_reasons();
+    (ledger.verdict, reasons)
 }
 
 /// Aggregated fleet-wide unknown pattern ranked by blast radius (affected device count).
