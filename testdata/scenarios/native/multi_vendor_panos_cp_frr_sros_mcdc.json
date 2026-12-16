@@ -1,0 +1,251 @@
+{
+  "schema_version": 2,
+  "name": "multi_vendor_panos_cp_frr_sros_mcdc",
+  "description": "Heterogeneous perimeter, data-center, and carrier lab combining standalone codecs: Palo Alto PAN-OS (flat set zones, interfaces, address objects, application-group, security rules, source/destination NAT, static routes), Check Point (Gaia CLI and Management JSON), FRR (frr.conf interfaces, OSPF, BGP, static routes), Cumulus NCLU (interfaces, bond, VLAN, VRF, VXLAN/EVPN, BGP), SONiC (config_db.json), Nokia SR OS (interfaces, static routes, BGP, ip-filter), Broadcom FASTPATH, and MRV OptiSwitch, with a PAN-OS zone-policy MC/DC perturbation.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "panos-fw",
+      "platform": "PALO_ALTO",
+      "config": "set deviceconfig system hostname panos-fw\nset network interface ethernet ethernet1/1 layer3 ip 10.60.1.1/24\nset network interface ethernet ethernet1/2 layer3 ip 10.60.2.1/24\nset vsys vsys1 zone TRUST network layer3 [ ethernet1/1 ]\nset vsys vsys1 zone DMZ network layer3 [ ethernet1/2 ]\nset vsys vsys1 address CORP_NET ip-netmask 10.60.1.0/24\nset vsys vsys1 address DC_WEB ip-netmask 10.60.20.1/32\nset vsys vsys1 application-group WEB_APPS members [ ssl web-browsing ]\nset vsys vsys1 rulebase security rules allow-web from [ TRUST ]\nset vsys vsys1 rulebase security rules allow-web to [ DMZ ]\nset vsys vsys1 rulebase security rules allow-web source [ CORP_NET ]\nset vsys vsys1 rulebase security rules allow-web destination [ DC_WEB ]\nset vsys vsys1 rulebase security rules allow-web application [ WEB_APPS ]\nset vsys vsys1 rulebase security rules allow-web service [ service-https service-http ]\nset vsys vsys1 rulebase security rules allow-web action allow\nset vsys vsys1 rulebase security rules deny-all from [ TRUST ]\nset vsys vsys1 rulebase security rules deny-all to [ DMZ ]\nset vsys vsys1 rulebase security rules deny-all source [ any ]\nset vsys vsys1 rulebase security rules deny-all destination [ any ]\nset vsys vsys1 rulebase security rules deny-all action deny\nset vsys vsys1 rulebase security rules old-rule from [ TRUST ]\nset vsys vsys1 rulebase security rules old-rule to [ DMZ ]\nset vsys vsys1 rulebase security rules old-rule action allow\nset vsys vsys1 rulebase security rules old-rule disabled yes\nset vsys vsys1 rulebase nat rules snat-corp from [ TRUST ]\nset vsys vsys1 rulebase nat rules snat-corp to [ DMZ ]\nset vsys vsys1 rulebase nat rules snat-corp source [ CORP_NET ]\nset vsys vsys1 rulebase nat rules snat-corp source-translation dynamic-ip-and-port translated-address 10.60.2.100\nset vsys vsys1 rulebase nat rules dnat-web from [ DMZ ]\nset vsys vsys1 rulebase nat rules dnat-web to [ TRUST ]\nset vsys vsys1 rulebase nat rules dnat-web destination [ 10.60.2.200/32 ]\nset vsys vsys1 rulebase nat rules dnat-web destination-translation translated-address 10.60.1.50\nset network virtual-router default routing-table ip static-route to-dc destination 10.60.10.0/24\nset network virtual-router default routing-table ip static-route to-dc nexthop ip-address 10.60.2.2\nset network virtual-router default routing-table ip static-route to-dc admin-dist 10\nset network virtual-router default routing-table ip static-route to-sonic destination 10.60.20.0/24\nset network virtual-router default routing-table ip static-route to-sonic interface ethernet1/2\nset network virtual-router default routing-table ip static-route to-sonic nexthop ip-address 10.60.2.2\n"
+    },
+    {
+      "name": "panos-branch",
+      "platform": "PALO_ALTO",
+      "config": "config {\n  devices {\n    localhost.localdomain {\n      deviceconfig {\n        system {\n          hostname panos-branch;\n        }\n      }\n      network {\n        interface {\n          ethernet {\n            ethernet1/1 {\n              layer3 {\n                ip 10.60.50.1/24;\n              }\n            }\n          }\n        }\n      }\n      vsys {\n        vsys1 {\n          zone {\n            BRANCH_TRUST {\n              network {\n                layer3 [ ethernet1/1 ];\n              }\n            }\n          }\n        }\n      }\n    }\n  }\n}\n"
+    },
+    {
+      "name": "panos-scm",
+      "platform": "PALO_ALTO",
+      "config": "{\"planned_values\": {\"root_module\": {\"resources\": [{\"type\": \"scm_address_object\", \"values\": {\"name\": \"BRANCH_NET\", \"ip_netmask\": \"10.60.50.0/24\"}}, {\"type\": \"scm_security_rule\", \"values\": {\"name\": \"scm-allow-https\", \"from\": [\"BRANCH_TRUST\"], \"to\": [\"DMZ\"], \"source\": [\"BRANCH_NET\"], \"destination\": [\"any\"], \"application\": [\"ssl\"], \"service\": [\"service-https\"], \"action\": \"allow\"}}, {\"type\": \"scm_security_rule\", \"values\": {\"name\": \"scm-deny-all\", \"from\": [\"BRANCH_TRUST\"], \"to\": [\"DMZ\"], \"source\": [\"any\"], \"destination\": [\"any\"], \"service\": [\"service-http\"], \"action\": \"deny\"}}]}}}"
+    },
+    {
+      "name": "cp-gaia",
+      "platform": "CHECKPOINT",
+      "config": "set hostname cp-gaia\nset interface eth0 ipv4-address 10.60.1.2 mask-length 24\nset interface eth1 ipv4-address 10.60.11.1 mask-length 24\nset static-route 10.60.0.0/16 nexthop gateway address 10.60.1.1 on\n"
+    },
+    {
+      "name": "cp-mgmt",
+      "platform": "CHECKPOINT",
+      "config": "{\"name\": \"cp-mgmt\", \"objects\": [{\"uid\": \"u-corp\", \"name\": \"CORP_LAN\", \"subnet4\": \"10.60.11.0\", \"mask-length4\": 24}, {\"uid\": \"u-app\", \"name\": \"DC_APP\", \"ipv4-address\": \"10.60.10.1\"}], \"access-rules\": [{\"name\": \"allow-dc-app\", \"source\": [\"u-corp\"], \"destination\": [\"u-app\"], \"action\": \"accept\"}, {\"name\": \"drop-default\", \"source\": [], \"destination\": [], \"action\": \"drop\"}]}"
+    },
+    {
+      "name": "frr-spine",
+      "platform": "FRR",
+      "config": "hostname frr-spine\n!\ninterface eth0\n ip address 10.60.2.2/24\n no shutdown\n!\ninterface eth1\n ip address 10.60.3.1/30\n!\ninterface eth2\n ip address 10.60.4.1/30\n!\ninterface eth3\n ip address 10.60.5.1/30\n!\ninterface eth4\n ip address 10.60.6.1/30\n!\ninterface eth5\n ip address 10.60.7.1/30\n!\ninterface eth9\n shutdown\n!\ninterface lo\n ip address 10.255.60.1/32\n!\nip route 10.60.1.0/24 10.60.2.1 10\nip route 10.60.10.0/24 10.60.3.2\nip route 10.60.20.0/24 10.60.4.2\n!\nrouter ospf\n network 10.60.3.0/30 area 0.0.0.0\n!\nrouter bgp 65600\n bgp router-id 10.255.60.1\n neighbor 10.60.3.2 remote-as 65601\n neighbor 10.60.4.2 remote-as 65602\n neighbor 10.60.5.2 remote-as 65603\n network 10.60.2.0/24\n network 10.255.60.1/32\n!\n"
+    },
+    {
+      "name": "cumulus-leaf",
+      "platform": "CUMULUS",
+      "config": "net add hostname cumulus-leaf\nnet add interface swp1 ip address 10.60.3.2/30\nnet add loopback lo ip address 10.255.60.2/32\nnet add bond bond0 bond slaves swp2,swp3\nnet add vrf tenant1 vni 104001\nnet add vlan 100 ip address 10.60.10.1/24\nnet add vlan 100 vrf tenant1\nnet add vxlan vni100 vxlan id 10100\nnet add vxlan vni4001 vxlan id 104001\nnet add vxlan vni100 bridge access 100\nnet add vxlan vni4001 bridge access 4001\nnet add vxlan vni100,4001 vxlan local-tunnelip 10.255.60.2\nnet add bgp autonomous-system 65601\nnet add bgp router-id 10.255.60.2\nnet add bgp neighbor 10.60.3.1 remote-as 65600\nnet add bgp ipv4 unicast network 10.60.10.0/24\nnet add bgp l2vpn evpn neighbor 10.60.3.1 activate\nnet add bgp vrf tenant1 autonomous-system 65601\nnet add bgp vrf tenant1 l2vpn evpn advertise ipv4 unicast\nnet add routing route 10.60.100.0/24 10.60.3.1\n"
+    },
+    {
+      "name": "sonic-leaf",
+      "platform": "SONIC",
+      "config": "{\"DEVICE_METADATA\": {\"localhost\": {\"hostname\": \"sonic-leaf\", \"bgp_asn\": \"65602\"}}, \"INTERFACE\": {\"Ethernet0|10.60.4.2/30\": {}}, \"LOOPBACK_INTERFACE\": {\"Loopback0|10.255.60.3/32\": {}}, \"VLAN\": {\"Vlan200\": {}}, \"VLAN_INTERFACE\": {\"Vlan200|10.60.20.1/24\": {}}, \"BGP_NEIGHBOR\": {\"10.60.4.1\": {\"asn\": \"65600\"}}, \"STATIC_ROUTE\": {\"10.60.200.0/24\": {\"nexthop\": \"10.60.4.1\"}}}"
+    },
+    {
+      "name": "sros-pe",
+      "platform": "NOKIA_SROS",
+      "config": "configure system name \"sros-pe\"\nconfigure router\n  autonomous-system 65603\n  interface \"to-spine\"\n    address 10.60.5.2/30\n    no shutdown\n  exit\n  interface \"to-cust\"\n    address 10.60.30.1/24\n    no shutdown\n  exit\n  interface \"spare\"\n    shutdown\n  exit\n  static-route-entry 10.60.31.0/24\n    next-hop 10.60.5.1\n  exit\n  bgp\n    neighbor 10.60.5.1\n      peer-as 65600\n    exit\n  exit\nconfigure filter\n  ip-filter 100\n    entry 10\n      action forward\n    exit\n    entry 20\n      action drop\n    exit\n  exit\n"
+    },
+    {
+      "name": "fastpath-sw",
+      "platform": "FASTPATH",
+      "config": "hostname \"fastpath-sw\"\nip routing\nvlan 10,20\ninterface 0/1\n ip address 10.60.6.2 255.255.255.252\n no shutdown\nexit\ninterface 0/2\n shutdown\nexit\nip route 10.60.0.0 255.255.0.0 10.60.6.1 10\n"
+    },
+    {
+      "name": "mrv-agg",
+      "platform": "MRV",
+      "config": "hostname \"mrv-agg\"\nip routing\nvlan 30,40\ninterface 1/1\n ip address 10.60.7.2 255.255.255.252\n no shutdown\nexit\nip route 10.60.0.0 255.255.0.0 10.60.7.1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "cp-gaia",
+      "iface1": "eth0",
+      "node2": "panos-fw",
+      "iface2": "ethernet1/1"
+    },
+    {
+      "node1": "panos-fw",
+      "iface1": "ethernet1/2",
+      "node2": "frr-spine",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "frr-spine",
+      "iface1": "eth1",
+      "node2": "cumulus-leaf",
+      "iface2": "swp1"
+    },
+    {
+      "node1": "frr-spine",
+      "iface1": "eth2",
+      "node2": "sonic-leaf",
+      "iface2": "Ethernet0"
+    },
+    {
+      "node1": "frr-spine",
+      "iface1": "eth3",
+      "node2": "sros-pe",
+      "iface2": "to-spine"
+    },
+    {
+      "node1": "frr-spine",
+      "iface1": "eth4",
+      "node2": "fastpath-sw",
+      "iface2": "0/1"
+    },
+    {
+      "node1": "frr-spine",
+      "iface1": "eth5",
+      "node2": "mrv-agg",
+      "iface2": "1/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "row_count": 11,
+        "rows": [
+          { "node": "panos-fw" },
+          { "node": "panos-branch" },
+          { "node": "panos-scm" },
+          { "node": "cp-gaia" },
+          { "node": "cp-mgmt" },
+          { "node": "frr-spine" },
+          { "node": "cumulus-leaf" },
+          { "node": "sonic-leaf" },
+          { "node": "sros-pe" },
+          { "node": "fastpath-sw" },
+          { "node": "mrv-agg" }
+        ]
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 18
+      }
+    },
+    {
+      "question": "ip_owners",
+      "params": {},
+      "expect": {
+        "min_rows": 15
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {},
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          { "node": "panos-fw", "rule_name": "allow-web", "action": "permit" },
+          { "node": "cp-mgmt", "rule_name": "allow-dc-app", "action": "permit" }
+        ]
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": { "nodes": ["panos-fw"] },
+      "expect": {
+        "row_count": 2,
+        "rows": [
+          { "node": "panos-fw", "name": "snat-corp" },
+          { "node": "panos-fw", "name": "dnat-web" }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": { "nodes": ["frr-spine", "cumulus-leaf", "sonic-leaf", "sros-pe"] },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["panos-fw"], "vrf": "default" },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          { "node": "panos-fw", "network": "10.60.10.0/24", "protocol": "static" }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["sros-pe"], "vrf": "default" },
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          { "node": "sros-pe", "network": "10.60.31.0/24", "protocol": "static" }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "cp-gaia",
+        "start_vrf": "default",
+        "src_ip": "10.60.1.2",
+        "dst_ip": "10.60.20.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "cp-gaia",
+        "start_vrf": "default",
+        "src_ip": "10.60.1.2",
+        "dst_ip": "10.60.20.1",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_panos_allow_web_to_deny",
+      "condition": "panos_allow_web_action_allow",
+      "replace_cli": {
+        "device": "panos-fw",
+        "target": "set vsys vsys1 rulebase security rules allow-web action allow",
+        "replacement": "set vsys vsys1 rulebase security rules allow-web action deny"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "cp-gaia",
+            "start_vrf": "default",
+            "src_ip": "10.60.1.2",
+            "dst_ip": "10.60.20.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        }
+      ]
+    }
+  ]
+}
