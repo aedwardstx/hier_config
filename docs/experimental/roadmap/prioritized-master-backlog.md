@@ -1,6 +1,6 @@
 # Master Prioritized Ideation Backlog
 
-This document provides a **single, unified, prioritized view of every architectural idea** across the `docs/roadmap/`, `docs/architecture/`, and `docs/verification/` documentation suite, calibrated against **what is already implemented and verified today** in `hier_config` v4 (`hier_config.experimental`).
+This document provides a **single, unified, prioritized view of every architectural idea** across the `docs/experimental/roadmap/`, `docs/experimental/architecture/`, and `docs/experimental/verification/` documentation suite, calibrated against **what is already implemented and verified today** in `hier_config` v4 (`hier_config.experimental`).
 
 ---
 

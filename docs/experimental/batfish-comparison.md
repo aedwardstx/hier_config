@@ -89,13 +89,13 @@ An honest attribution separates **three distinct factors**:
 3. **Real Extra Work Batfish Performs Today:**
    - **Full ANTLR4 ASTs:** Batfish parses nearly every vendor CLI clause into complete ASTs with exhaustive line-level `ParseWarning`s; `hier_config` parses lightweight indentation trees and preserves unmodeled lines verbatim in `ResidualConfig` (surfaced through `UnknownsLedger`).
    - **Eager All-Interface `ForwardingAnalysis`:** Batfish precomputes exact `deliveredToSubnet` / `exitsNetwork` / `neighborUnreachable` / `arpReplies` BDDs for every interface upfront; `hier_config` evaluates forwarding dispositions lazily along traversed hops and compiles destination-constrained / `RelativeVrfFib` BDDs on demand.
-   - **On-Disk Snapshot Persistence:** Batfish persists compiled snapshots to disk for multi-user serving; `hier_config` currently operates in-memory (see [Topology Branching & Storage](../roadmap/branching-and-storage.md) for the planned `BLAKE3` Merkle store).
+   - **On-Disk Snapshot Persistence:** Batfish persists compiled snapshots to disk for multi-user serving; `hier_config` currently operates in-memory (see [Topology Branching & Storage](roadmap/branching-and-storage.md) for the planned `BLAKE3` Merkle store).
 
 ---
 
 ## 4. When to Choose Which
 
 - **Choose `hier_config` v4** when you want **sub-second in-process CI/CD & AI-agent verification loops**, **closed-loop vendor CLI remediation and rollback generation**, tight memory footprints (`1.76 GiB` at 2,500 devices / `14M` routes; `4.94 GiB` at 5,000 devices / `56M` routes), **GCP + deep AWS + deep Azure** hybrid modeling, **Panorama & FortiManager inheritance flattening**, **EVPN Type-5 VTEP underlay encapsulation**, **STP / L2 boundary / NFV / SD-WAN / Linux `tc` QoS** modeling, or embeddable Rust/Python tooling with zero JVM or container runtime.
-- **Choose Batfish (or pair it as a differential oracle)** when you require **exhaustive ANTLR4 line-level `ParseWarning`s**, **deep NGFW NAT permutations** (Cisco ASA Twice-NAT manual ordering, Junos SRX multi-pool NAT rulesets, FortiOS `vip`/`ippool` port-forwarding — roadmap **#6**), **OSPF virtual links & multi-ABR LSA Type-3/4/5/7 corner cases** (roadmap **#7**), or a **built-in persistent multi-user snapshot server** today (roadmap **#8**, see [Topology Branching & Storage](../roadmap/branching-and-storage.md)).
+- **Choose Batfish (or pair it as a differential oracle)** when you require **exhaustive ANTLR4 line-level `ParseWarning`s**, **deep NGFW NAT permutations** (Cisco ASA Twice-NAT manual ordering, Junos SRX multi-pool NAT rulesets, FortiOS `vip`/`ippool` port-forwarding — roadmap **#6**), **OSPF virtual links & multi-ABR LSA Type-3/4/5/7 corner cases** (roadmap **#7**), or a **built-in persistent multi-user snapshot server** today (roadmap **#8**, see [Topology Branching & Storage](roadmap/branching-and-storage.md)).
 
-See [Remaining Batfish Parity Backlog](../roadmap/batfish-remaining-parity-backlog.md) for the ranked list of remaining parity items and their current status.
+See [Remaining Batfish Parity Backlog](roadmap/batfish-remaining-parity-backlog.md) for the ranked list of remaining parity items and their current status.

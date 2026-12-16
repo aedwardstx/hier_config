@@ -3,7 +3,7 @@
 !!! warning "Experimental Preview API (`hier_config.experimental`)"
     `NeutralConfig` and `UnmodeledResidualError` live under `hier_config.experimental` and emit a one-time `HierConfigExperimentalWarning` (`FutureWarning` subclass) on first import. Silence via `HIER_CONFIG_SILENCE_EXPERIMENTAL=1` or `warnings.filterwarnings("ignore", category=HierConfigExperimentalWarning)`.
 
-`NeutralConfig` is a bidirectional, vendor-neutral intermediate representation (IR) of a network device configuration, backed by the pure-data `hier_config_ir` schema crate and the vendor lowering/rendering codecs in `hier_config_codecs`. Unlike [Config Views](config-views.md) — which provide a read-only facade over an `HConfig` tree — `NeutralConfig` lowers vendor CLI syntax into typed neutral structures *and* renders back into a target vendor `HConfig`.
+`NeutralConfig` is a bidirectional, vendor-neutral intermediate representation (IR) of a network device configuration, backed by the pure-data `hier_config_ir` schema crate and the vendor lowering/rendering codecs in `hier_config_codecs`. Unlike [Config Views](../user/config-views.md) — which provide a read-only facade over an `HConfig` tree — `NeutralConfig` lowers vendor CLI syntax into typed neutral structures *and* renders back into a target vendor `HConfig`.
 
 Commands that are not yet modeled in the neutral IR are never silently discarded. Instead, they are preserved in an attached `residual_config` (`HConfig`) tree under their canonical parent stanzas.
 

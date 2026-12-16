@@ -67,4 +67,4 @@
 
 - [Memory & Data Structures](memory-and-data-structures.md) — `RouteArena`, `DirectVrfRib`, `SharedFibCache`, `AclStore`, `FleetPolicyStore`, `CompactEvpnTables`, `LoweringMode::ActiveOnly`, cold SoA `BmpStore`, and `hier_config_simd`.
 - [3-Layer Symbolic Dataplane Engine](symbolic-engine-architecture.md) — packed 16-byte complement-edge `BddArena` with mark-and-sweep GC, dual-stack factored `DEC × Policy-AP` propagation with `HybridBitSet` and `BranchPredicateOverlay`, 7-level interval `FddArena`, and pure-Rust `minesweeper`.
-- [Core Tree Engine (`hier_config_core`)](../dev/architecture.md) — arena tree internals, driver rule evaluation, PyO3 handle lifecycle, and `.pyi` stub generation.
+- [Core Tree Engine (`hier_config_core`)](../../dev/architecture.md) — arena tree internals, driver rule evaluation, PyO3 handle lifecycle, and `.pyi` stub generation.

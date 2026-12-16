@@ -3,7 +3,7 @@
 //!
 //! All storage is 100% pure in-memory safe Rust (zero filesystem writes, zero `unsafe`).
 //! Optional cold on-disk `Adj-RIB-In` segment spilling is tracked as a future roadmap item
-//! in `docs/roadmap/million-device-scale.md`.
+//! in `docs/experimental/roadmap/million-device-scale.md`.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;

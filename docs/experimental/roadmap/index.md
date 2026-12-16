@@ -83,6 +83,6 @@ The architecture and verification pillars reinforce one another as a single clos
 
 For documentation on features already shipped in this repository today, see:
 
-- [Vendor-Neutral Configs](../user/vendor-neutral-configs.md) — `NeutralConfig`, `ResidualConfig`, lossless same-vendor round-tripping, and strict/audit cross-vendor rendering across all 14 `Platform` variants.
-- [Network Analysis](../user/network-analysis.md) — `NetworkSnapshot`, L1/L2/L3/VXLAN/EVPN topology synthesis, OSPF/IS-IS/BGP control-plane convergence, concrete `traceroute()`, symbolic ROBDD `reachability()`, `NetworkAuditSuite`, and `WorkflowRemediation.differential_reachability()`.
-- [Architecture](../dev/architecture.md) — Internal design of `hier_config_core`, driver rules, PyO3 bindings, and `.pyi` stub generation.
+- [Vendor-Neutral Configs](../vendor-neutral-configs.md) — `NeutralConfig`, `ResidualConfig`, lossless same-vendor round-tripping, and strict/audit cross-vendor rendering across all 14 `Platform` variants.
+- [Network Analysis](../network-analysis.md) — `NetworkSnapshot`, L1/L2/L3/VXLAN/EVPN topology synthesis, OSPF/IS-IS/BGP control-plane convergence, concrete `traceroute()`, symbolic ROBDD `reachability()`, `NetworkAuditSuite`, and `WorkflowRemediation.differential_reachability()`.
+- [Architecture](../../dev/architecture.md) — Internal design of `hier_config_core`, driver rules, PyO3 bindings, and `.pyi` stub generation.
