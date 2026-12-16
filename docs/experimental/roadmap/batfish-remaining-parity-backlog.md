@@ -47,7 +47,30 @@ Lower-priority vendor-specific sub-features or legacy Batfish test harnesses out
 
 ---
 
-## 4. Recommended Next Follow-Up Order
+## 4. Batfish `.ref` Re-Import & Overlay Diff Workflow
+
+Because `scripts/convert_batfish_ref.py` is strictly deterministic and byte-idempotent (canonical key order, no timestamps or host paths), re-importing upstream Batfish `.ref` fixtures can use a clean **generated-plus-overlay** workflow without hand-editing generated JSON:
+
+1. **Separate generated vs. native directories:**
+   - Put converted Batfish fixtures in `testdata/scenarios/batfish_imported/` (100% auto-generated, never hand-edited).
+   - Keep hand-authored native `hier_config` scenarios in `testdata/scenarios/native/`.
+2. **Use sidecar override files instead of editing imported JSON:**
+   - Whenever `hier_config` intentionally diverges from an upstream Batfish `.ref` (for example, where `hier_config` fixes an open Batfish bug from [Batfish Open Issues Catalog](batfish-open-issues.md)), store a small sidecar file at `testdata/scenarios/batfish_overrides/<name>.override.json`:
+     ```json
+     {
+       "reason": "hier_config rejects BGP routes whose NEXT_HOP matches a local active interface IP (RFC 4271)",
+       "batfish_issue": "#10574",
+       "patch": []
+     }
+     ```
+   - Apply the override deterministically via RFC 6902 JSON Patch or JSON Merge Patch inside `scripts/convert_batfish_ref.py` (or in the Rust declarative scenario runner at load time).
+3. **Pin upstream provenance in a manifest:**
+   - Write `testdata/scenarios/batfish_imported/manifest.json` recording the upstream Batfish commit SHA and the SHA-256 hash of each source `.ref` file.
+   - On every future re-import from Batfish, `git diff testdata/scenarios/batfish_imported/` shows *only* genuine upstream Batfish test changes, while all `hier_config`-specific overrides stay cleanly isolated and automatically re-applied.
+
+---
+
+## 5. Recommended Next Follow-Up Order
 
 See the [Master Prioritized Ideation Backlog](prioritized-master-backlog.md) for how these items rank alongside memory optimization, operational grounding, and resiliency verification:
 
