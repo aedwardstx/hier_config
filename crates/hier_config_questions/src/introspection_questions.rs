@@ -1604,6 +1604,7 @@ impl BgpPeerConfigurationQuestion {
             AnswerColumn::new("ebgp_multihop", AnswerColumnType::Integer),
             AnswerColumn::new("enabled", AnswerColumnType::Boolean),
             AnswerColumn::new("has_password", AnswerColumnType::Boolean),
+            AnswerColumn::new("address_families", AnswerColumnType::List),
         ];
 
         let mut rows = Vec::new();
@@ -1644,6 +1645,7 @@ fn build_bgp_peer_row(
     for pol in &nbr.export_policy_chain {
         export_policies.push(AnswerValue::String(pol.clone()));
     }
+    let address_families = bgp_peer_address_families(model, bgp, nbr);
     AnswerRow::new()
         .with_value("node", node)
         .with_value("vrf", bgp.vrf.as_str())
@@ -1660,6 +1662,44 @@ fn build_bgp_peer_row(
         .with_value("ebgp_multihop", nbr.ebgp_multihop)
         .with_value("enabled", nbr.enabled)
         .with_value("has_password", nbr.password.is_some())
+        .with_value("address_families", AnswerValue::List(address_families))
+}
+
+fn bgp_peer_address_families(
+    model: &NeutralConfig,
+    bgp: &BgpProcess,
+    nbr: &BgpNeighbor,
+) -> Vec<AnswerValue> {
+    let mut afs = Vec::new();
+    let ipv4_enabled = nbr.peer_ip.is_ipv4() && nbr.activated != Some(false);
+    if ipv4_enabled {
+        afs.push(AnswerValue::String("IPv4".to_string()));
+    }
+    let ipv6_enabled = (nbr.peer_ip.is_ipv6() && nbr.activated != Some(false))
+        || matches!(
+            nbr.peer_ip,
+            IpAddr::V6(v6)
+                if bgp
+                    .ipv6_unicast
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.neighbor(v6).is_some())
+        );
+    if ipv6_enabled {
+        afs.push(AnswerValue::String("IPv6".to_string()));
+    }
+    let evpn_enabled = bgp.vrf == DEFAULT_VRF
+        && (!model.vxlan_vnis.is_empty() || !model.local_evpn_type2_routes.is_empty());
+    if evpn_enabled {
+        afs.push(AnswerValue::String("EVPN".to_string()));
+    }
+    let vpnv4_enabled = bgp.vrf == DEFAULT_VRF
+        && model.vrf_leak_configs.values().any(|cfg| {
+            !cfg.import_route_targets.is_empty() || !cfg.export_route_targets.is_empty()
+        });
+    if vpnv4_enabled {
+        afs.push(AnswerValue::String("VPNv4".to_string()));
+    }
+    afs
 }
 
 /// Batfish-analogous `bgpSessionStatus` question evaluating live BGP session
@@ -1824,7 +1864,11 @@ impl OspfProcessConfigurationQuestion {
                         .with_value("node", node.as_str())
                         .with_value("vrf", ospf.vrf.as_str())
                         .with_value("process_id", ospf.process_id.as_str())
-                        .with_value("router_id", ospf.router_id.map(|ip| ip.to_string()))
+                        .with_value(
+                            "router_id",
+                            hier_config_ir::infer_ospf_router_id(&device.model, ospf)
+                                .map(|ip| ip.to_string()),
+                        )
                         .with_value("areas", areas)
                         .with_value("passive_interface_default", ospf.passive_interface_default)
                         .with_value("redistribute_connected", ospf.redistribute_connected)

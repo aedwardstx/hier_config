@@ -5,7 +5,7 @@
 //! EIGRP/link metrics ([`EigrpInterfaceConfig`]), and RIPv1/v2 processes
 //! ([`RipProcess`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
@@ -137,6 +137,53 @@ impl EigrpInterfaceConfig {
     }
 }
 
+/// Default EIGRP reliability component (`255` = 100% reliable).
+pub const DEFAULT_EIGRP_RELIABILITY: u8 = 255;
+
+/// Default EIGRP load component (`1` = minimum load).
+pub const DEFAULT_EIGRP_LOAD: u8 = 1;
+
+/// Default EIGRP MTU component (`1500` bytes).
+pub const DEFAULT_EIGRP_MTU: u16 = 1500;
+
+/// EIGRP 5-tuple seed metric (`default-metric <bw> <delay> <rel> <load> <mtu>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EigrpSeedMetric {
+    /// Seed bandwidth in kbps.
+    pub bandwidth_kbps: u32,
+    /// Seed delay in tens of microseconds.
+    pub delay_tens_usec: u32,
+    /// Link reliability (`1..=255`).
+    pub reliability: u8,
+    /// Effective link load (`1..=255`).
+    pub load: u8,
+    /// Maximum transmission unit in bytes.
+    pub mtu: u16,
+}
+
+impl Default for EigrpSeedMetric {
+    fn default() -> Self {
+        Self {
+            bandwidth_kbps: DEFAULT_EIGRP_BANDWIDTH_KBPS,
+            delay_tens_usec: DEFAULT_EIGRP_DELAY_TENS_USEC,
+            reliability: DEFAULT_EIGRP_RELIABILITY,
+            load: DEFAULT_EIGRP_LOAD,
+            mtu: DEFAULT_EIGRP_MTU,
+        }
+    }
+}
+
+/// Per-source-AS EIGRP redistribution configuration (`redistribute eigrp <asn> [metric ...] [route-map <rm>]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EigrpRedistributeEntry {
+    /// Optional explicit seed metric; falls back to process `default_metric` or RFC 7868 default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<EigrpSeedMetric>,
+    /// Optional route-map filtering redistributed routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_map: Option<String>,
+}
+
 /// Vendor-neutral EIGRP routing process configuration (`router eigrp <asn>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EigrpProcess {
@@ -169,6 +216,13 @@ pub struct EigrpProcess {
     /// Whether static routes are redistributed as EIGRP external routes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redistribute_static: bool,
+    /// Optional process-level `default-metric` seed used when redistribution omits an explicit metric.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_metric: Option<EigrpSeedMetric>,
+    /// Multiple distinct EIGRP source ASes redistributed into this process, keyed by source ASN
+    /// so redistributing several EIGRP ASes simultaneously never overwrites earlier entries.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub redistribute_eigrp: BTreeMap<u32, EigrpRedistributeEntry>,
     /// Administrative distance for internal EIGRP routes (default `90`).
     #[serde(default = "default_eigrp_internal_ad")]
     pub internal_ad: u8,
@@ -192,9 +246,24 @@ impl EigrpProcess {
             active_interfaces: BTreeSet::new(),
             redistribute_connected: false,
             redistribute_static: false,
+            default_metric: None,
+            redistribute_eigrp: BTreeMap::new(),
             internal_ad: DEFAULT_EIGRP_INTERNAL_AD,
             external_ad: DEFAULT_EIGRP_EXTERNAL_AD,
         }
+    }
+
+    /// Resolves the effective [`EigrpSeedMetric`] for a redistributed route when
+    /// an explicit clause metric may be omitted (`explicit -> default_metric -> Default`).
+    #[must_use]
+    pub fn effective_seed_metric(&self, explicit: Option<EigrpSeedMetric>) -> EigrpSeedMetric {
+        explicit.or(self.default_metric).unwrap_or_default()
+    }
+
+    /// Registers redistribution from another EIGRP autonomous system without overwriting
+    /// entries for other distinct AS numbers.
+    pub fn add_redistribute_eigrp(&mut self, source_asn: u32, entry: EigrpRedistributeEntry) {
+        self.redistribute_eigrp.insert(source_asn, entry);
     }
 
     /// Returns `true` if `iface_name` is passive for this EIGRP process.

@@ -46,8 +46,9 @@ pub use codec::{
 };
 pub use eigrp_rip::{
     DEFAULT_EIGRP_BANDWIDTH_KBPS, DEFAULT_EIGRP_DELAY_TENS_USEC, DEFAULT_EIGRP_EXTERNAL_AD,
-    DEFAULT_EIGRP_INTERNAL_AD, DEFAULT_RIP_ADMIN_DISTANCE, DEFAULT_RIP_VERSION,
-    EigrpInterfaceConfig, EigrpKValues, EigrpNetwork, EigrpProcess, RipProcess,
+    DEFAULT_EIGRP_INTERNAL_AD, DEFAULT_EIGRP_LOAD, DEFAULT_EIGRP_MTU, DEFAULT_EIGRP_RELIABILITY,
+    DEFAULT_RIP_ADMIN_DISTANCE, DEFAULT_RIP_VERSION, EigrpInterfaceConfig, EigrpKValues,
+    EigrpNetwork, EigrpProcess, EigrpRedistributeEntry, EigrpSeedMetric, RipProcess,
     ipv4_prefix_contains,
 };
 pub use evpn::{
@@ -106,7 +107,9 @@ pub use stp::{
     StpConfig, StpInterfaceConfig, StpMode,
 };
 pub use vrf_leak::{
-    CrossVrfRouteProvenance, OspfAdvancedConfig, OspfAreaType, OspfDefaultOriginate,
-    OspfExternalMetricType, OspfNetworkType, OspfRedistributePolicy, OspfRedistributeSource,
-    RibGroup, VrfLeakConfig, VrfLeakMechanism, is_loopback_interface_name, ospf_advanced_key,
+    CrossVrfRouteProvenance, DEFAULT_OSPF_ADMIN_DISTANCE, DEFAULT_OSPF_HELLO_INTERVAL_SECS,
+    DEFAULT_OSPF_NBMA_HELLO_INTERVAL_SECS, DEFAULT_OSPF_PRIORITY, OspfAdvancedConfig, OspfAreaType,
+    OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType, OspfRedistributePolicy,
+    OspfRedistributeSource, RibGroup, VrfLeakConfig, VrfLeakMechanism, infer_ospf_router_id,
+    is_loopback_interface_name, ospf_advanced_key,
 };

@@ -5,10 +5,23 @@
 //! modular and conflict-free across concurrent protocol work.
 
 use crate::primitives::{IpPrefix, Ipv4Prefix};
-use crate::routing::OspfArea;
+use crate::routing::{OspfArea, OspfProcess};
+use crate::schema::{DEFAULT_VRF, NeutralConfig, SwitchportMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
+
+/// Default OSPF administrative distance (Cisco IOS / Batfish standard).
+pub const DEFAULT_OSPF_ADMIN_DISTANCE: u8 = 110;
+
+/// Default OSPF interface priority for DR/BDR election (RFC 2328).
+pub const DEFAULT_OSPF_PRIORITY: u8 = 1;
+
+/// Default OSPF hello interval in seconds for Broadcast / Point-to-Point links.
+pub const DEFAULT_OSPF_HELLO_INTERVAL_SECS: u16 = 10;
+
+/// Default OSPF hello interval in seconds for Non-Broadcast Multi-Access (NBMA) links.
+pub const DEFAULT_OSPF_NBMA_HELLO_INTERVAL_SECS: u16 = 30;
 
 /// OSPF area type governing Type-3 inter-area and Type-5/7 external LSA flooding.
 #[derive(
@@ -168,9 +181,28 @@ pub struct OspfAreaRange {
     /// When `true`, suppresses Type-3 summary advertisement (`not-advertise`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_advertise: bool,
-    /// Optional explicit summary cost (`cost <n>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional explicit summary cost / override metric (`cost <n>` / `override-metric <n>`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "override_metric"
+    )]
     pub cost: Option<u32>,
+}
+
+impl OspfAreaRange {
+    /// Returns this [`OspfAreaRange`] with an explicit Type-3 summary `override_metric`.
+    #[must_use]
+    pub const fn with_override_metric(mut self, metric: u32) -> Self {
+        self.cost = Some(metric);
+        self
+    }
+
+    /// Returns the configured Type-3 summary override metric (`cost`), if any.
+    #[must_use]
+    pub const fn override_metric(&self) -> Option<u32> {
+        self.cost
+    }
 }
 
 /// Advanced OSPF configuration extending [`crate::routing::OspfProcess`].
@@ -191,12 +223,42 @@ pub struct OspfAdvancedConfig {
     /// Whether `max-metric router-lsa` (RFC 3137 stub-router / 65535 transit cost) is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub max_metric_router_lsa: bool,
+    /// Process-level default seed metric (`default-metric <n>`) for redistributed routes
+    /// when a per-source `metric` override is omitted (defaults to `20`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_metric: Option<u32>,
+    /// Optional administrative distance override for intra-area and inter-area OSPF routes
+    /// (Cisco `distance <ad>`, Junos `preference`; defaults to `110`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_distance: Option<u8>,
+    /// Optional administrative distance override for external OSPF E1/E2 routes
+    /// (Junos `external-preference`, Cisco `distance ospf external <ad>`).
+    /// Falls back to `admin_distance`, then `110`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_admin_distance: Option<u8>,
     /// Per-source redistribution policies (connected / static / bgp).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub redistribute_policies: BTreeMap<OspfRedistributeSource, OspfRedistributePolicy>,
+    /// Multi-AS EIGRP redistribution policies keyed by source EIGRP autonomous system number
+    /// so multiple distinct `redistribute eigrp <asn>` statements coexist without overwriting.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub redistribute_eigrp: BTreeMap<u32, OspfRedistributePolicy>,
     /// Per-interface OSPF network type overrides keyed by canonical interface name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ospf_network_type: BTreeMap<String, OspfNetworkType>,
+    /// Interfaces explicitly configured as OSPF Non-Broadcast Multi-Access (NBMA).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ospf_non_broadcast_interfaces: BTreeSet<String>,
+    /// Per-interface OSPF DR election priority (`ip ospf priority <0..=255>`, default `1`).
+    /// Priority `0` makes the router ineligible to become DR or BDR on Broadcast/NBMA links.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ospf_priority: BTreeMap<String, u8>,
+    /// Per-interface OSPF hello interval overrides in seconds (`ip ospf hello-interval <s>`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ospf_hello_interval: BTreeMap<String, u16>,
+    /// Per-interface OSPF dead interval overrides in seconds (`ip ospf dead-interval <s>`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ospf_dead_interval: BTreeMap<String, u16>,
     /// `OSPFv2` virtual links configured on this process (`area <transit> virtual-link <rid>`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub virtual_links: Vec<OspfVirtualLink>,
@@ -214,8 +276,16 @@ impl OspfAdvancedConfig {
             && self.nssa_default_originate.is_empty()
             && self.default_information_originate.is_none()
             && !self.max_metric_router_lsa
+            && self.default_metric.is_none()
+            && self.admin_distance.is_none()
+            && self.external_admin_distance.is_none()
             && self.redistribute_policies.is_empty()
+            && self.redistribute_eigrp.is_empty()
             && self.ospf_network_type.is_empty()
+            && self.ospf_non_broadcast_interfaces.is_empty()
+            && self.ospf_priority.is_empty()
+            && self.ospf_hello_interval.is_empty()
+            && self.ospf_dead_interval.is_empty()
             && self.virtual_links.is_empty()
             && self.area_ranges.is_empty()
     }
@@ -261,6 +331,113 @@ impl OspfAdvancedConfig {
             .get(&source)
             .and_then(|p| p.route_map.as_deref())
     }
+
+    /// Returns the effective OSPF DR election priority for `iface_name` (default `1`).
+    #[must_use]
+    pub fn effective_priority(&self, iface_name: &str) -> u8 {
+        self.ospf_priority
+            .get(iface_name)
+            .copied()
+            .unwrap_or(DEFAULT_OSPF_PRIORITY)
+    }
+
+    /// Returns `true` if `iface_name` is configured as an OSPF NBMA interface.
+    #[must_use]
+    pub fn is_non_broadcast(&self, iface_name: &str) -> bool {
+        self.ospf_non_broadcast_interfaces.contains(iface_name)
+    }
+
+    /// Returns `true` if `iface_name` participates in OSPF DR/BDR election
+    /// (Broadcast or NBMA network types).
+    #[must_use]
+    pub fn uses_dr_election(&self, iface_name: &str) -> bool {
+        self.is_non_broadcast(iface_name)
+            || self.effective_network_type(iface_name) == OspfNetworkType::Broadcast
+    }
+
+    /// Returns the effective OSPF hello interval in seconds for `iface_name`
+    /// (`30` for NBMA, `10` for Broadcast/Point-to-Point when unconfigured).
+    #[must_use]
+    pub fn effective_hello_interval(&self, iface_name: &str) -> u16 {
+        if let Some(&hello) = self.ospf_hello_interval.get(iface_name) {
+            return hello;
+        }
+        if self.is_non_broadcast(iface_name) {
+            DEFAULT_OSPF_NBMA_HELLO_INTERVAL_SECS
+        } else {
+            DEFAULT_OSPF_HELLO_INTERVAL_SECS
+        }
+    }
+
+    /// Returns the effective OSPF dead interval in seconds for `iface_name`
+    /// (defaults to `4 * effective_hello_interval`).
+    #[must_use]
+    pub fn effective_dead_interval(&self, iface_name: &str) -> u16 {
+        self.ospf_dead_interval
+            .get(iface_name)
+            .copied()
+            .unwrap_or_else(|| self.effective_hello_interval(iface_name).saturating_mul(4))
+    }
+
+    /// Returns the effective administrative distance for intra-area and inter-area OSPF routes.
+    #[must_use]
+    pub const fn effective_internal_ad(&self) -> u8 {
+        match self.admin_distance {
+            Some(ad) => ad,
+            None => DEFAULT_OSPF_ADMIN_DISTANCE,
+        }
+    }
+
+    /// Returns the effective administrative distance for external OSPF E1/E2 routes.
+    #[must_use]
+    pub const fn effective_external_ad(&self) -> u8 {
+        match self.external_admin_distance {
+            Some(ad) => ad,
+            None => self.effective_internal_ad(),
+        }
+    }
+}
+
+/// Infers the effective `OSPFv2` router ID for `ospf` on `model` following
+/// cross-platform RFC 2328 / Cisco IOS / IOS-XR / EOS / Junos rules:
+///
+/// 1. Explicit `ospf.router_id` if configured and non-zero (`!= 0.0.0.0`).
+/// 2. Highest non-zero IPv4 address on any active L3 loopback interface in `ospf.vrf`.
+/// 3. Highest non-zero IPv4 address on any active L3 non-loopback interface in `ospf.vrf`.
+#[must_use]
+pub fn infer_ospf_router_id(model: &NeutralConfig, ospf: &OspfProcess) -> Option<Ipv4Addr> {
+    if let Some(rid) = ospf.router_id
+        && !rid.is_unspecified()
+    {
+        return Some(rid);
+    }
+    let mut best_loopback: Option<Ipv4Addr> = None;
+    let mut best_non_loopback: Option<Ipv4Addr> = None;
+    for iface in model.interfaces.values() {
+        if !iface.enabled
+            || iface.bundle_id.is_some()
+            || matches!(
+                iface.switchport_mode,
+                Some(SwitchportMode::Access | SwitchportMode::Trunk)
+            )
+            || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != ospf.vrf
+        {
+            continue;
+        }
+        let is_lo = is_loopback_interface_name(&iface.name);
+        for addr in &iface.ipv4_addresses {
+            let ip = addr.addr();
+            if ip.is_unspecified() {
+                continue;
+            }
+            if is_lo {
+                best_loopback = Some(best_loopback.map_or(ip, |cur| cur.max(ip)));
+            } else {
+                best_non_loopback = Some(best_non_loopback.map_or(ip, |cur| cur.max(ip)));
+            }
+        }
+    }
+    best_loopback.or(best_non_loopback)
 }
 
 /// Per-VRF BGP Route-Target leaking policy (`import`/`export` RTs + optional route-maps).
