@@ -1,0 +1,398 @@
+{
+  "schema_version": 2,
+  "name": "c92_w2_openconfig_sros_linux_tail_mcdc",
+  "description": "Tail MC/DC scenario closing uncovered parser/emitter/edge branches across openconfig_codecs, linux_codecs, firewall_manager, sros_and_legacy_codecs, and frr_cumulus_codecs.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "oc-rich-1",
+      "platform": "OPENCONFIG",
+      "render_targets": [
+        "ARUBA_AOSCX",
+        "HP_PROCURVE",
+        "HP_COMWARE5",
+        "VYOS",
+        "NOKIA_SRL",
+        "RUCKUS_FASTIRON"
+      ],
+      "config": "{\n  \"openconfig-system:system\": {\n    \"config\": {\n      \"hostname\": \"oc-rich-1\"\n    },\n    \"dns\": {\n      \"servers\": {\n        \"server\": [\n          {\n            \"address\": \"1.1.1.1\",\n            \"config\": {\n              \"address\": \"1.1.1.1\"\n            }\n          },\n          {\n            \"address\": \"1.1.1.1\",\n            \"config\": {\n              \"address\": \"1.1.1.1\"\n            }\n          },\n          {\n            \"config\": {}\n          }\n        ]\n      }\n    },\n    \"ntp\": {\n      \"servers\": {\n        \"server\": [\n          {\n            \"address\": \"192.0.2.123\",\n            \"config\": {\n              \"address\": \"192.0.2.123\"\n            }\n          },\n          {\n            \"address\": \"192.0.2.123\",\n            \"config\": {\n              \"address\": \"192.0.2.123\"\n            }\n          },\n          {\n            \"config\": {}\n          }\n        ]\n      }\n    }\n  },\n  \"openconfig-vlan:vlans\": {\n    \"vlan\": [\n      null,\n      {\n        \"vlan-id\": \"10\",\n        \"config\": {\n          \"vlan-id\": \"10\",\n          \"name\": \"USERS\",\n          \"status\": \"ACTIVE\"\n        }\n      },\n      {\n        \"vlan-id\": 20,\n        \"config\": {\n          \"vlan-id\": 20,\n          \"name\": \"SERVERS\",\n          \"status\": \"ACTIVE\"\n        }\n      },\n      {\n        \"vlan-id\": 30,\n        \"config\": {\n          \"vlan-id\": 30,\n          \"status\": \"ACTIVE\"\n        }\n      },\n      {\n        \"vlan-id\": 99,\n        \"config\": {\n          \"vlan-id\": 99,\n          \"name\": \"LEGACY\",\n          \"status\": \"SUSPENDED\"\n        }\n      }\n    ]\n  },\n  \"openconfig-interfaces:interfaces\": {\n    \"interface\": [\n      null,\n      {\n        \"name\": \".10\",\n        \"config\": {\n          \"name\": \".10\",\n          \"type\": \"iana-if-type:ethernetCsmacd\",\n          \"enabled\": true\n        }\n      },\n      {\n        \"name\": \"Ethernet9.0\",\n        \"config\": {\n          \"name\": \"Ethernet9.0\",\n          \"type\": \"iana-if-type:ethernetCsmacd\",\n          \"enabled\": true\n        }\n      },\n      {\n        \"name\": \"Loopback0\",\n        \"config\": {\n          \"name\": \"Loopback0\",\n          \"type\": \"iana-if-type:softwareLoopback\",\n          \"enabled\": true\n        },\n        \"subinterfaces\": {\n          \"subinterface\": [\n            {\n              \"index\": 0,\n              \"openconfig-if-ip:ipv4\": {\n                \"addresses\": {\n                  \"address\": [\n                    null,\n                    {\n                      \"ip\": \"10.255.0.1\",\n                      \"config\": {\n                        \"ip\": \"10.255.0.1\",\n                        \"prefix-length\": 32\n                      }\n                    },\n                    {\n                      \"ip\": \"10.255.0.1\",\n                      \"config\": {\n                        \"ip\": \"10.255.0.1\",\n                        \"prefix-length\": 32\n                      }\n                    }\n                  ]\n                }\n              },\n              \"openconfig-if-ip:ipv6\": {\n                \"addresses\": {\n                  \"address\": [\n                    null,\n                    {\n                      \"ip\": \"2001:db8:ff::1\",\n                      \"config\": {\n                        \"ip\": \"2001:db8:ff::1\",\n                        \"prefix-length\": 128\n                      }\n                    },\n                    {\n                      \"ip\": \"2001:db8:ff::1\",\n                      \"config\": {\n                        \"ip\": \"2001:db8:ff::1\",\n                        \"prefix-length\": 128\n                      }\n                    }\n                  ]\n                }\n              }\n            }\n          ]\n        }\n      },\n      {\n        \"name\": \"Ethernet1\",\n        \"config\": {\n          \"name\": \"Ethernet1\",\n          \"type\": \"iana-if-type:ethernetCsmacd\",\n          \"description\": \"Uplink with ipv4 MTU fallback\",\n          \"enabled\": true\n        },\n        \"subinterfaces\": {\n          \"subinterface\": [\n            null,\n            {\n              \"index\": 0,\n              \"openconfig-if-ip:ipv4\": {\n                \"config\": {\n                  \"mtu\": 1400\n                },\n                \"addresses\": {\n                  \"address\": [\n                    {\n                      \"ip\": \"10.0.0.1\",\n                      \"config\": {\n                        \"ip\": \"10.0.0.1\",\n                        \"prefix-length\": 30\n                      }\n                    }\n                  ]\n                }\n              },\n              \"openconfig-if-ip:ipv6\": {\n                \"addresses\": {\n                  \"address\": [\n                    {\n                      \"ip\": \"2001:db8:1::1\",\n                      \"config\": {\n                        \"ip\": \"2001:db8:1::1\",\n                        \"prefix-length\": 64\n                      }\n                    }\n                  ]\n                }\n              }\n            },\n            {\n              \"index\": 100,\n              \"config\": {\n                \"index\": 100,\n                \"description\": \"Tenant-A\",\n                \"enabled\": true\n              },\n              \"openconfig-vlan:vlan\": {\n                \"match\": {\n                  \"single-tagged\": {\n                    \"config\": {\n                      \"vlan-id\": 100\n                    }\n                  }\n                }\n              },\n              \"openconfig-if-ip:ipv4\": {\n                \"addresses\": {\n                  \"address\": [\n                    {\n                      \"ip\": \"10.100.0.1\",\n                      \"config\": {\n                        \"ip\": \"10.100.0.1\",\n                        \"prefix-length\": 24\n                      }\n                    }\n                  ]\n                }\n              }\n            },\n            {\n              \"index\": 200,\n              \"config\": {\n                \"index\": 200,\n                \"enabled\": false\n              },\n              \"openconfig-vlan:vlan\": {\n                \"config\": {\n                  \"vlan-id\": 200\n                }\n              },\n              \"openconfig-if-ip:ipv4\": {\n                \"addresses\": {\n                  \"address\": [\n                    {\n                      \"ip\": \"10.200.0.1/24\",\n                      \"config\": {\n                        \"ip\": \"10.200.0.1/24\"\n                      }\n                    }\n                  ]\n                }\n              },\n              \"openconfig-if-ip:ipv6\": {\n                \"addresses\": {\n                  \"address\": [\n                    {\n                      \"ip\": \"2001:db8:200::1/64\",\n                      \"config\": {\n                        \"ip\": \"2001:db8:200::1/64\"\n                      }\n                    }\n                  ]\n                }\n              }\n            },\n            {\n              \"index\": 201,\n              \"config\": {\n                \"index\": 201,\n                \"enabled\": true\n              },\n              \"openconfig-if-ip:ipv6\": {\n                \"addresses\": {\n                  \"address\": [\n                    {\n                      \"ip\": \"2001:db8:201::1\",\n                      \"config\": {\n                        \"ip\": \"2001:db8:201::1\",\n                        \"prefix-length\": 64\n                      }\n                    }\n                  ]\n                }\n              }\n            }\n          ]\n        }\n      },\n      {\n        \"name\": \"Ethernet2\",\n        \"config\": {\n          \"name\": \"Ethernet2\",\n          \"type\": \"iana-if-type:ethernetCsmacd\",\n          \"enabled\": true\n        },\n        \"openconfig-if-ethernet:ethernet\": {\n          \"config\": {\n            \"openconfig-if-aggregate:aggregate-id\": \"Port-Channel1\"\n          }\n        }\n      },\n      {\n        \"name\": \"Ethernet3\",\n        \"config\": {\n          \"name\": \"Ethernet3\",\n          \"type\": \"iana-if-type:ethernetCsmacd\",\n          \"mtu\": \"1500\",\n          \"enabled\": true\n        },\n        \"openconfig-if-ethernet:ethernet\": {\n          \"openconfig-vlan:switched-vlan\": {\n            \"config\": {\n              \"interface-mode\": \"HYBRID\",\n              \"access-vlan\": 10\n            }\n          }\n        }\n      },\n      {\n        \"name\": \"Port-Channel1\",\n        \"config\": {\n          \"name\": \"Port-Channel1\",\n          \"type\": \"iana-if-type:ieee8023adLag\",\n          \"enabled\": true\n        },\n        \"openconfig-if-aggregate:aggregation\": {\n          \"openconfig-vlan:switched-vlan\": {\n            \"config\": {\n              \"interface-mode\": \"TRUNK\",\n              \"native-vlan\": 10,\n              \"trunk-vlans\": [\n                null,\n                10,\n                \"30\",\n                \"40..42\"\n              ]\n            }\n          }\n        }\n      },\n      {\n        \"name\": \"Vlan10\",\n        \"config\": {\n          \"name\": \"Vlan10\",\n          \"type\": \"iana-if-type:l3ipvlan\",\n          \"enabled\": true\n        },\n        \"openconfig-vlan:routed-vlan\": {\n          \"openconfig-if-ip:ipv4\": {\n            \"addresses\": {\n              \"address\": [\n                {\n                  \"ip\": \"10.10.0.1\",\n                  \"config\": {\n                    \"ip\": \"10.10.0.1\",\n                    \"prefix-length\": 24\n                  }\n                }\n              ]\n            }\n          }\n        }\n      }\n    ]\n  },\n  \"openconfig-network-instance:network-instances\": {\n    \"network-instance\": [\n      null,\n      {\n        \"name\": \"default\",\n        \"config\": {\n          \"name\": \"default\",\n          \"type\": \"openconfig-network-instance-types:DEFAULT_INSTANCE\"\n        },\n        \"vlans\": {\n          \"vlan\": [\n            {\n              \"vlan-id\": 50,\n              \"config\": {\n                \"vlan-id\": 50\n              }\n            }\n          ]\n        },\n        \"protocols\": {\n          \"protocol\": [\n            null,\n            {\n              \"identifier\": \"STATIC\",\n              \"name\": \"EMPTY_S\"\n            },\n            {\n              \"identifier\": \"BGP\",\n              \"name\": \"EMPTY_B\"\n            },\n            {\n              \"identifier\": \"OSPF\",\n              \"name\": \"EMPTY_O\"\n            },\n            {\n              \"identifier\": \"CUSTOM\",\n              \"name\": \"EMPTY_C\"\n            },\n            {\n              \"identifier\": \"CUSTOM\",\n              \"name\": \"DEFAULT\",\n              \"static-routes\": {\n                \"static\": [\n                  null,\n                  {\n                    \"prefix\": \"198.51.100.0/24\",\n                    \"config\": {\n                      \"prefix\": \"198.51.100.0/24\"\n                    },\n                    \"next-hops\": {\n                      \"next-hop\": [\n                        null,\n                        {\n                          \"index\": \"0\",\n                          \"config\": {\n                            \"index\": \"0\",\n                            \"next-hop\": \"openconfig-local-routing:LOCAL_LINK\"\n                          },\n                          \"interface-ref\": {\n                            \"config\": {\n                              \"interface\": \"Ethernet1\"\n                            }\n                          }\n                        }\n                      ]\n                    }\n                  },\n                  {\n                    \"prefix\": \"198.51.101.0/24\",\n                    \"config\": {\n                      \"prefix\": \"198.51.101.0/24\"\n                    },\n                    \"next-hops\": {\n                      \"next-hop\": [\n                        {\n                          \"index\": \"0\",\n                          \"config\": {\n                            \"index\": \"0\"\n                          },\n                          \"interface-ref\": {\n                            \"config\": {\n                              \"interface\": \"Ethernet1\"\n                            }\n                          }\n                        }\n                      ]\n                    }\n                  },\n                  {\n                    \"prefix\": \"192.0.2.0/24\",\n                    \"config\": {\n                      \"prefix\": \"192.0.2.0/24\"\n                    },\n                    \"next-hops\": {\n                      \"next-hop\": [\n                        {\n                          \"index\": \"0\",\n                          \"config\": {\n                            \"index\": \"0\",\n                            \"next-hop\": \"openconfig-local-routing:DROP\"\n                          }\n                        }\n                      ]\n                    }\n                  },\n                  {\n                    \"prefix\": \"203.0.113.0/24\",\n                    \"config\": {\n                      \"prefix\": \"203.0.113.0/24\"\n                    }\n                  },\n                  {\n                    \"prefix\": \"203.0.114.0/24\",\n                    \"config\": {\n                      \"prefix\": \"203.0.114.0/24\"\n                    },\n                    \"next-hops\": {}\n                  }\n                ]\n              },\n              \"bgp\": {\n                \"global\": {\n                  \"config\": {\n                    \"as\": 65001,\n                    \"router-id\": \"10.255.0.1\"\n                  },\n                  \"confederation\": {\n                    \"config\": {\n                      \"identifier\": 65000,\n                      \"member-as\": [\n                        \"65010\",\n                        65020,\n                        \"bad\"\n                      ]\n                    }\n                  },\n                  \"default-route-distance\": {\n                    \"config\": {\n                      \"external-route-distance\": 20,\n                      \"internal-route-distance\": 200\n                    }\n                  },\n                  \"afi-safis\": {\n                    \"afi-safi\": [\n                      {},\n                      {\n                        \"afi-safi-name\": \"openconfig-bgp-types:IPV4_UNICAST\",\n                        \"use-multiple-paths\": {\n                          \"ebgp\": {\n                            \"config\": {\n                              \"maximum-paths\": 4,\n                              \"allow-multiple-as\": true\n                            }\n                          },\n                          \"ibgp\": {\n                            \"config\": {\n                              \"maximum-paths\": 2\n                            }\n                          }\n                        }\n                      }\n                    ]\n                  }\n                },\n                \"peer-groups\": {\n                  \"peer-group\": [\n                    null,\n                    {\n                      \"peer-group-name\": \"RR_CLIENTS\",\n                      \"config\": {\n                        \"peer-group-name\": \"RR_CLIENTS\",\n                        \"peer-as\": 65001,\n                        \"local-as\": 65100,\n                        \"description\": \"Route reflector clients\",\n                        \"send-community\": \"NONE\",\n                        \"remove-private-as\": \"openconfig-bgp-types:PRIVATE_AS_REMOVE\"\n                      },\n                      \"transport\": {\n                        \"config\": {\n                          \"local-address\": \"10.255.0.1\"\n                        }\n                      },\n                      \"ebgp-multihop\": {\n                        \"config\": {\n                          \"multihop-ttl\": 2\n                        }\n                      },\n                      \"route-reflector\": {\n                        \"config\": {\n                          \"route-reflector-client\": true\n                        }\n                      },\n                      \"afi-safis\": {\n                        \"afi-safi\": [\n                          null,\n                          {\n                            \"afi-safi-name\": \"openconfig-bgp-types:IPV4_UNICAST\",\n                            \"config\": {\n                              \"afi-safi-name\": \"openconfig-bgp-types:IPV4_UNICAST\",\n                              \"enabled\": true\n                            },\n                            \"apply-policy\": {\n                              \"config\": {\n                                \"import-policy\": [\n                                  \"POL_IN\",\n                                  \"SUB_POL\"\n                                ],\n                                \"export-policy\": [\n                                  \"POL_OUT\",\n                                  \"SUB_POL\"\n                                ]\n                              }\n                            },\n                            \"ipv4-unicast\": {\n                              \"config\": {\n                                \"send-default-route\": true\n                              }\n                            }\n                          }\n                        ]\n                      }\n                    },\n                    {\n                      \"peer-group-name\": \"MIN_PG\",\n                      \"config\": {\n                        \"peer-group-name\": \"MIN_PG\"\n                      },\n                      \"afi-safis\": {\n                        \"afi-safi\": [\n                          {\n                            \"afi-safi-name\": \"IPV4_UNICAST\",\n                            \"ipv4-unicast\": {\n                              \"config\": {\n                                \"send-default-route\": false\n                              }\n                            }\n                          }\n                        ]\n                      }\n                    }\n                  ]\n                },\n                \"neighbors\": {\n                  \"neighbor\": [\n                    null,\n                    {\n                      \"neighbor-address\": \"10.0.0.2\",\n                      \"config\": {\n                        \"neighbor-address\": \"10.0.0.2\",\n                        \"peer-as\": 65002,\n                        \"local-as\": 65100,\n                        \"description\": \"peer-v4\",\n                        \"send-community\": \"NONE\",\n                        \"enabled\": true\n                      },\n                      \"transport\": {\n                        \"config\": {\n                          \"local-address\": \"10.255.0.1\"\n                        }\n                      },\n                      \"route-reflector\": {\n                        \"config\": {\n                          \"route-reflector-client\": true\n                        }\n                      },\n                      \"afi-safis\": {\n                        \"afi-safi\": [\n                          null,\n                          {\n                            \"afi-safi-name\": \"openconfig-bgp-types:IPV4_UNICAST\",\n                            \"config\": {\n                              \"afi-safi-name\": \"openconfig-bgp-types:IPV4_UNICAST\"\n                            },\n                            \"ipv4-unicast\": {\n                              \"config\": {\n                                \"send-default-route\": true\n                              }\n                            }\n                          }\n                        ]\n                      }\n                    },\n                    {\n                      \"neighbor-address\": \"2001:db8:1::2\",\n                      \"config\": {\n                        \"neighbor-address\": \"2001:db8:1::2\",\n                        \"peer-as\": 65002,\n                        \"enabled\": true\n                      },\n                      \"afi-safis\": {\n                        \"afi-safi\": [\n                          {\n                            \"afi-safi-name\": \"openconfig-bgp-types:IPV6_UNICAST\",\n                            \"config\": {\n                              \"afi-safi-name\": \"openconfig-bgp-types:IPV6_UNICAST\",\n                              \"enabled\": true\n                            },\n                            \"apply-policy\": {\n                              \"config\": {\n                                \"import-policy\": [\n                                  \"POL_IN\"\n                                ],\n                                \"export-policy\": [\n                                  \"POL_OUT\"\n                                ]\n                              }\n                            }\n                          }\n                        ]\n                      }\n                    },\n                    {\n                      \"neighbor-address\": \"2001:db8:1::3\",\n                      \"config\": {\n                        \"neighbor-address\": \"2001:db8:1::3\"\n                      },\n                      \"afi-safis\": {\n                        \"afi-safi\": [\n                          {\n                            \"afi-safi-name\": \"IPV6_UNICAST\",\n                            \"config\": {\n                              \"afi-safi-name\": \"IPV6_UNICAST\",\n                              \"enabled\": true\n                            }\n                          }\n                        ]\n                      }\n                    },\n                    {\n                      \"neighbor-address\": \"10.0.0.6\",\n                      \"config\": {\n                        \"neighbor-address\": \"10.0.0.6\"\n                      }\n                    },\n                    {\n                      \"neighbor-address\": \"10.0.0.10\",\n                      \"config\": {\n                        \"neighbor-address\": \"10.0.0.10\",\n                        \"peer-as\": 65004,\n                        \"enabled\": true\n                      },\n                      \"afi-safis\": {}\n                    }\n                  ]\n                }\n              },\n              \"ospfv2\": {\n                \"global\": {\n                  \"config\": {\n                    \"router-id\": \"10.255.0.1\"\n                  }\n                },\n                \"areas\": {\n                  \"area\": [\n                    null,\n                    {\n                      \"identifier\": \"0.0.0.0\",\n                      \"interfaces\": {\n                        \"interface\": [\n                          null,\n                          {},\n                          {\n                            \"id\": \"Ethernet1\",\n                            \"config\": {\n                              \"id\": \"Ethernet1\",\n                              \"metric\": 10\n                            }\n                          }\n                        ]\n                      }\n                    },\n                    {\n                      \"identifier\": \"0.0.0.1\",\n                      \"config\": {\n                        \"identifier\": \"0.0.0.1\",\n                        \"stub\": true\n                      }\n                    },\n                    {\n                      \"identifier\": \"0.0.0.2\",\n                      \"config\": {\n                        \"identifier\": \"0.0.0.2\",\n                        \"nssa\": true\n                      }\n                    }\n                  ]\n                }\n              }\n            }\n          ]\n        }\n      },\n      {\n        \"name\": \"TENANT_A\",\n        \"config\": {\n          \"name\": \"TENANT_A\",\n          \"type\": \"openconfig-network-instance-types:L3VRF\",\n          \"description\": \"Tenant A VRF\",\n          \"route-distinguisher\": \"65001:100\",\n          \"import-route-target\": \"65001:100\",\n          \"export-route-target\": [\n            \"65001:200\",\n            \"65001:201\"\n          ]\n        },\n        \"interfaces\": {\n          \"interface\": [\n            null,\n            {},\n            {\n              \"id\": \"Ethernet88\",\n              \"config\": {\n                \"id\": \"Ethernet88\"\n              }\n            },\n            {\n              \"id\": \"Ethernet1.100\",\n              \"config\": {\n                \"id\": \"Ethernet1.100\",\n                \"interface\": \"Ethernet1\",\n                \"subinterface\": 100\n              }\n            }\n          ]\n        },\n        \"protocols\": {\n          \"protocol\": [\n            {\n              \"identifier\": \"BGP\",\n              \"name\": \"BGP\",\n              \"bgp\": {\n                \"global\": {\n                  \"config\": {\n                    \"as\": 65099\n                  },\n                  \"confederation\": {\n                    \"config\": {\n                      \"identifier\": 65090\n                    }\n                  },\n                  \"use-multiple-paths\": {\n                    \"ebgp\": {\n                      \"config\": {\n                        \"maximum-paths\": 2,\n                        \"allow-multiple-as\": false\n                      }\n                    }\n                  },\n                  \"default-route-distance\": {\n                    \"config\": {\n                      \"external-route-distance\": 25\n                    }\n                  }\n                }\n              }\n            },\n            {\n              \"identifier\": \"OSPF\",\n              \"name\": \"2\",\n              \"ospfv2\": {}\n            }\n          ]\n        }\n      },\n      {\n        \"name\": \"TENANT_B\",\n        \"config\": {\n          \"name\": \"TENANT_B\",\n          \"type\": \"openconfig-network-instance-types:L3VRF\",\n          \"export-route-target\": 123\n        },\n        \"interfaces\": {},\n        \"protocols\": {\n          \"protocol\": [\n            {\n              \"identifier\": \"BGP\",\n              \"name\": \"BGP\",\n              \"bgp\": {\n                \"global\": {\n                  \"config\": {\n                    \"as\": 65098\n                  },\n                  \"confederation\": {\n                    \"config\": {\n                      \"member-as\": [\n                        65097\n                      ]\n                    }\n                  },\n                  \"use-multiple-paths\": {\n                    \"ibgp\": {\n                      \"config\": {\n                        \"maximum-paths\": 3\n                      }\n                    }\n                  },\n                  \"default-route-distance\": {\n                    \"config\": {\n                      \"internal-route-distance\": 190\n                    }\n                  }\n                }\n              }\n            }\n          ]\n        }\n      }\n    ]\n  },\n  \"openconfig-acl:acl\": {\n    \"acl-sets\": {\n      \"acl-set\": [\n        null,\n        {\n          \"name\": \"ACL_V4_FULL\",\n          \"type\": \"openconfig-acl:ACL_IPV4\",\n          \"acl-entries\": {\n            \"acl-entry\": [\n              null,\n              {\n                \"sequence-id\": 10,\n                \"config\": {\n                  \"sequence-id\": 10,\n                  \"description\": \"all-tcp-flags\"\n                },\n                \"ipv4\": {\n                  \"config\": {\n                    \"source-address\": \"10.0.0.0/8\",\n                    \"destination-address\": \"10.255.0.1/32\",\n                    \"protocol\": \"openconfig-packet-match-types:IP_TCP\"\n                  }\n                },\n                \"transport\": {\n                  \"config\": {\n                    \"source-port\": \"ANY\",\n                    \"destination-port\": \"8080\",\n                    \"tcp-flags\": [\n                      \"TCP_FIN\",\n                      \"TCP_SYN\",\n                      \"TCP_RST\",\n                      \"TCP_PSH\",\n                      \"TCP_ACK\",\n                      \"TCP_URG\",\n                      \"TCP_ECE\",\n                      \"TCP_CWR\",\n                      \"UNKNOWN_FLAG\"\n                    ]\n                  }\n                },\n                \"actions\": {\n                  \"config\": {\n                    \"forwarding-action\": \"ACCEPT\"\n                  }\n                }\n              },\n              {\n                \"sequence-id\": 20,\n                \"config\": {\n                  \"sequence-id\": 20\n                },\n                \"ipv4\": {\n                  \"config\": {\n                    \"protocol\": null\n                  }\n                },\n                \"transport\": {\n                  \"config\": {\n                    \"source-port\": null,\n                    \"tcp-flags\": [\n                      \"UNKNOWN_ONLY\"\n                    ]\n                  }\n                },\n                \"actions\": {\n                  \"config\": {\n                    \"forwarding-action\": \"DROP\"\n                  }\n                }\n              },\n              {\n                \"sequence-id\": 25,\n                \"config\": {\n                  \"sequence-id\": 25\n                },\n                \"ipv4\": {\n                  \"config\": {\n                    \"protocol\": \"ANY\"\n                  }\n                },\n                \"actions\": {\n                  \"config\": {\n                    \"forwarding-action\": \"ACCEPT\"\n                  }\n                }\n              },\n              {\n                \"sequence-id\": 30,\n                \"config\": {\n                  \"sequence-id\": 30,\n                  \"description\": \"icmp-echo\"\n                },\n                \"ipv4\": {\n                  \"config\": {\n                    \"protocol\": \"openconfig-packet-match-types:IP_ICMP\"\n                  }\n                },\n                \"icmp\": {\n                  \"config\": {\n                    \"type\": 8,\n                    \"code\": 0\n                  }\n                },\n                \"actions\": {\n                  \"config\": {\n                    \"forwarding-action\": \"ACCEPT\"\n                  }\n                }\n              },\n              {\n                \"sequence-id\": 31,\n                \"config\": {\n                  \"sequence-id\": 31\n                },\n                \"ipv4\": {\n                  \"config\": {\n                    \"protocol\": \"openconfig-packet-match-types:IP_ICMP\"\n                  }\n                },\n                \"icmp\": {\n                  \"config\": {\n                    \"type\": 8\n                  }\n                },\n                \"actions\": {\n                  \"config\": {\n                    \"forwarding-action\": \"ACCEPT\"\n                  }\n                }\n              },\n              {\n                \"sequence-id\": 32,\n                \"config\": {\n                  \"sequence-id\": 32\n                },\n                \"ipv4\": {\n                  \"config\": {\n                    \"protocol\": \"openconfig-packet-match-types:IP_ICMP\"\n                  }\n                },\n                \"icmp\": {\n                  \"config\": {\n                    \"code\": 3\n                  }\n                },\n                \"actions\": {\n                  \"config\": {\n                    \"forwarding-action\": \"DROP\"\n                  }\n                }\n              },\n              {\n                \"sequence-id\": 33,\n                \"config\": {\n                  \"sequence-id\": 33\n                },\n                \"ipv4\": {\n                  \"config\": {\n                    \"protocol\": \"openconfig-packet-match-types:IP_TCP\"\n                  }\n                },\n                \"transport\": {\n                  \"config\": {\n                    \"tcp-flags\": [\n                      \"TCP_ECE\"\n                    ]\n                  }\n                },\n                \"actions\": {\n                  \"config\": {\n                    \"forwarding-action\": \"ACCEPT\"\n                  }\n                }\n              }\n            ]\n          }\n        },\n        {\n          \"name\": \"ACL_V6_FULL\",\n          \"type\": \"openconfig-acl:ACL_IPV6\",\n          \"acl-entries\": {\n            \"acl-entry\": [\n              null,\n              {\n                \"sequence-id\": 10,\n                \"config\": {\n                  \"sequence-id\": 10,\n                  \"description\": \"allow-v6-tcp\"\n                },\n                \"ipv6\": {\n                  \"config\": {\n                    \"source-address\": \"2001:db8::/32\",\n                    \"destination-address\": \"2001:db8:ff::1/128\",\n                    \"protocol\": \"openconfig-packet-match-types:IP_TCP\"\n                  }\n                },\n                \"actions\": {\n                  \"config\": {\n                    \"forwarding-action\": \"ACCEPT\"\n                  }\n                }\n              },\n              {\n                \"sequence-id\": 20,\n                \"config\": {\n                  \"sequence-id\": 20\n                },\n                \"ipv6\": {\n                  \"config\": {}\n                },\n                \"actions\": {\n                  \"config\": {\n                    \"forwarding-action\": \"DROP\"\n                  }\n                }\n              }\n            ]\n          }\n        }\n      ]\n    },\n    \"interfaces\": {\n      \"interface\": [\n        null,\n        {},\n        {\n          \"id\": \"Ethernet77\",\n          \"ingress-acl-sets\": {\n            \"ingress-acl-set\": [\n              null,\n              {\n                \"set-name\": \"ACL_V4_FULL\",\n                \"type\": \"openconfig-acl:ACL_IPV4\"\n              },\n              {\n                \"set-name\": \"ACL_V6_FULL\",\n                \"type\": \"openconfig-acl:ACL_IPV6\"\n              }\n            ]\n          },\n          \"egress-acl-sets\": {\n            \"egress-acl-set\": [\n              null,\n              {\n                \"set-name\": \"ACL_V4_FULL\",\n                \"type\": \"openconfig-acl:ACL_IPV4\"\n              },\n              {\n                \"set-name\": \"ACL_V6_FULL\",\n                \"type\": \"openconfig-acl:ACL_IPV6\"\n              }\n            ]\n          }\n        },\n        {\n          \"id\": \"Ethernet78\",\n          \"egress-acl-sets\": {\n            \"egress-acl-set\": [\n              {\n                \"set-name\": \"ACL_V4_FULL\",\n                \"type\": \"openconfig-acl:ACL_IPV4\"\n              }\n            ]\n          }\n        },\n        {\n          \"id\": \"Ethernet1.100\",\n          \"ingress-acl-sets\": {\n            \"ingress-acl-set\": [\n              {\n                \"set-name\": \"ACL_V4_FULL\",\n                \"type\": \"openconfig-acl:ACL_IPV4\"\n              }\n            ]\n          }\n        },\n        {\n          \"id\": \"Ethernet1\",\n          \"ingress-acl-sets\": {},\n          \"egress-acl-sets\": {}\n        }\n      ]\n    }\n  },\n  \"openconfig-routing-policy:routing-policy\": {\n    \"defined-sets\": {\n      \"prefix-sets\": {\n        \"prefix-set\": [\n          null,\n          {\n            \"name\": \"PFX_A\",\n            \"config\": {\n              \"name\": \"PFX_A\"\n            },\n            \"prefixes\": {\n              \"prefix\": [\n                null,\n                {\n                  \"ip-prefix\": \"10.0.0.0/8\",\n                  \"masklength-range\": \"16..32\"\n                },\n                {\n                  \"ip-prefix\": \"192.168.0.0/16\",\n                  \"masklength-range\": \"exact\"\n                },\n                {\n                  \"ip-prefix\": \"172.16.0.0/12\"\n                }\n              ]\n            }\n          }\n        ]\n      },\n      \"openconfig-bgp-policy:bgp-defined-sets\": {\n        \"community-sets\": {\n          \"community-set\": [\n            null,\n            {},\n            {\n              \"community-set-name\": \"COMM_A\",\n              \"config\": {\n                \"community-set-name\": \"COMM_A\",\n                \"community-member\": [\n                  \"65001:100\"\n                ]\n              }\n            }\n          ]\n        },\n        \"as-path-sets\": {\n          \"as-path-set\": [\n            null,\n            {},\n            {\n              \"as-path-set-name\": \"AS_A\",\n              \"config\": {\n                \"as-path-set-name\": \"AS_A\",\n                \"as-path-set-member\": [\n                  \"^65002_\"\n                ]\n              }\n            }\n          ]\n        }\n      }\n    },\n    \"policy-definitions\": {\n      \"policy-definition\": [\n        null,\n        {\n          \"name\": \"SUB_POL\",\n          \"statements\": {\n            \"statement\": [\n              null,\n              {},\n              {\n                \"name\": \"default-permit\"\n              }\n            ]\n          }\n        },\n        {\n          \"name\": \"POL_IN\",\n          \"statements\": {\n            \"statement\": [\n              {\n                \"name\": \"s1\",\n                \"conditions\": {\n                  \"config\": {\n                    \"call-policy\": \"SUB_POL\"\n                  },\n                  \"match-prefix-set\": {\n                    \"config\": {\n                      \"prefix-set\": \"PFX_A\",\n                      \"match-set-options\": \"INVERT\"\n                    }\n                  },\n                  \"match-interface\": {\n                    \"config\": {\n                      \"interface\": \"Ethernet1\"\n                    }\n                  },\n                  \"openconfig-bgp-policy:bgp-conditions\": {\n                    \"match-community-set\": {\n                      \"config\": {\n                        \"community-set\": \"COMM_A\"\n                      }\n                    },\n                    \"match-as-path-set\": {\n                      \"config\": {\n                        \"as-path-set\": \"AS_A\"\n                      }\n                    }\n                  }\n                },\n                \"actions\": {\n                  \"config\": {\n                    \"policy-result\": \"ACCEPT_ROUTE\"\n                  },\n                  \"openconfig-bgp-policy:bgp-actions\": {\n                    \"config\": {\n                      \"set-route-origin\": \"UNKNOWN_ORIG\"\n                    },\n                    \"set-community\": {\n                      \"config\": {\n                        \"options\": \"REMOVE\"\n                      },\n                      \"inline\": {\n                        \"config\": {\n                          \"communities\": [\n                            \"65001:999\"\n                          ]\n                        }\n                      }\n                    }\n                  }\n                }\n              },\n              {\n                \"name\": \"s2\",\n                \"actions\": {\n                  \"config\": {\n                    \"policy-result\": \"ACCEPT_ROUTE\"\n                  },\n                  \"openconfig-bgp-policy:bgp-actions\": {\n                    \"config\": {\n                      \"set-route-origin\": \"EGP\"\n                    },\n                    \"set-community\": {\n                      \"config\": {\n                        \"options\": \"REPLACE\"\n                      },\n                      \"inline\": {\n                        \"config\": {\n                          \"communities\": [\n                            \"65001:300\"\n                          ]\n                        }\n                      }\n                    }\n                  }\n                }\n              },\n              {\n                \"name\": \"s3\",\n                \"actions\": {\n                  \"config\": {\n                    \"policy-result\": \"REJECT_ROUTE\"\n                  },\n                  \"openconfig-bgp-policy:bgp-actions\": {\n                    \"config\": {\n                      \"set-route-origin\": \"INCOMPLETE\"\n                    }\n                  }\n                }\n              }\n            ]\n          }\n        },\n        {\n          \"name\": \"POL_OUT\",\n          \"statements\": {\n            \"statement\": [\n              {\n                \"name\": \"allow-all\",\n                \"actions\": {\n                  \"config\": {\n                    \"policy-result\": \"ACCEPT_ROUTE\"\n                  }\n                }\n              }\n            ]\n          }\n        }\n      ]\n    }\n  }\n}"
+    },
+    {
+      "name": "oc-empty-2",
+      "platform": "OPENCONFIG",
+      "config": "{\n  \"system\": {\n    \"config\": {}\n  },\n  \"vlans\": {},\n  \"interfaces\": {},\n  \"network-instances\": {},\n  \"acl\": {}\n}"
+    },
+    {
+      "name": "oc-empty-static-3",
+      "platform": "OPENCONFIG",
+      "config": "{\n  \"system\": {\n    \"config\": {\n      \"hostname\": \"oc-empty-static-3\"\n    }\n  },\n  \"network-instances\": {\n    \"network-instance\": [\n      {\n        \"name\": \"default\",\n        \"config\": {\n          \"name\": \"default\",\n          \"type\": \"DEFAULT_INSTANCE\"\n        },\n        \"protocols\": {\n          \"protocol\": [\n            {\n              \"identifier\": \"STATIC\",\n              \"name\": \"DEFAULT\",\n              \"static-routes\": {}\n            }\n          ]\n        }\n      }\n    ]\n  },\n  \"acl\": {\n    \"acl-sets\": {\n      \"acl-set\": [\n        {\n          \"name\": \"ORPHAN_ACL\",\n          \"type\": \"ACL_IPV4\",\n          \"acl-entries\": {\n            \"acl-entry\": [\n              {\n                \"sequence-id\": 10,\n                \"actions\": {\n                  \"config\": {\n                    \"forwarding-action\": \"ACCEPT\"\n                  }\n                }\n              }\n            ]\n          }\n        }\n      ]\n    }\n  },\n  \"routing-policy\": {\n    \"policy-definitions\": {\n      \"policy-definition\": [\n        {\n          \"name\": \"ONLY_POL\",\n          \"statements\": {\n            \"statement\": [\n              {\n                \"actions\": {\n                  \"config\": {\n                    \"policy-result\": \"ACCEPT_ROUTE\"\n                  }\n                }\n              }\n            ]\n          }\n        }\n      ]\n    }\n  }\n}"
+    },
+    {
+      "name": "oc-sets-only-4",
+      "platform": "OPENCONFIG",
+      "config": "{\n  \"system\": {\n    \"config\": {\n      \"hostname\": \"oc-sets-only-4\"\n    }\n  },\n  \"acl\": {\n    \"interfaces\": {\n      \"interface\": [\n        {\n          \"id\": \"Ethernet1\",\n          \"ingress-acl-sets\": {\n            \"ingress-acl-set\": [\n              {\n                \"set-name\": \"MISSING_ACL\",\n                \"type\": \"ACL_IPV4\"\n              }\n            ]\n          }\n        }\n      ]\n    }\n  },\n  \"routing-policy\": {\n    \"defined-sets\": {\n      \"bgp-defined-sets\": {\n        \"community-sets\": {\n          \"community-set\": [\n            {\n              \"community-set-name\": \"ONLY_COMM\",\n              \"config\": {\n                \"community-set-name\": \"ONLY_COMM\",\n                \"community-member\": [\n                  \"65001:1\"\n                ]\n              }\n            }\n          ]\n        }\n      }\n    }\n  }\n}"
+    },
+    {
+      "name": "linux-tail-1",
+      "platform": "LINUX",
+      "config": "unknown_top_cmd arg1\nip\nip netns add NS1\nip link add dev eth0 type dummy\nip link add dev eth2 type dummy master vrf1\nip addr add 10.1.0.1/24 dev eth0\nip addr add 10.1.0.1/24 dev eth0\nip addr add 2001:db8:1::1/64 dev eth0\nip addr add 2001:db8:1::1/64 dev eth0\nip route add 10.9.0.0/24 via 10.1.0.254 dev eth0 metric 500\nip rule add pref 100 from 10.1.0.0/24 unknown_rule_tok lookup 100\nipset create UNK_TYPE foo:bar\nipset create SRC6 hash:net family inet6\nipset add SRC6 2001:db8:a::/48\nipset add SRC6 2001:db8:a::/48\nipset add SRC6 not-an-ip\nipset create DST6 hash:net family inet6\nipset add DST6 2001:db8:b::/48\nipset create NEST list:set\nipset add NEST SRC6\nipset add NEST SRC6\nipset add ONLY_NAME\nipset flush\n# Generated by ip6tables-save v1.8.7\n*filter\n-A\n-A INPUT -i eth9 -s 2001:db8:a::/48 -d 2001:db8:b::/48 -j ACCEPT\n-A UNKNOWN_CHAIN -j ACCEPT\nCOMMIT\n# Generated by iptables-save v1.8.7\n*filter\n-A INPUT -i eth0 -m conntrack --ctstate ESTABLISHED,ESTABLISHED -m set --match-set SRC6 both --unknown-flag foo -j ACCEPT\nCOMMIT\n*mangle\n-A PREROUTING -s 10.1.0.0/24 -d 10.2.0.0/24 -m dscp --dscp 46 -m mark --mark 0x5 -j MARK --set-mark 0x10\n-A PREROUTING -s 10.1.0.0/24 -j DSCP --set-dscp 46\n-A PREROUTING -s 10.1.0.0/24 -j ACCEPT\nCOMMIT\n*nat\n-A PREROUTING -i eth0 -p icmp -d 198.51.100.1 -j DNAT --to-destination 10.1.0.10\n-A PREROUTING -i eth0 -p 132 -d 198.51.100.2 -j DNAT --to-destination 10.1.0.11\n-A PREROUTING -i eth0 -p tcp -d 198.51.100.4 -j DNAT\n-A POSTROUTING -o eth0 -p tcp -s 10.1.0.0/24 -j SNAT\n-A OUTPUT -p tcp -d 198.51.100.3 -j ACCEPT\nCOMMIT\ntable inet filter {\n    set NFT_S1 {\n        type ipv4_addr\n        elements = { 10.1.1.1, not_an_ip }\n    }\n    chain NFT_C1 {\n        type filter hook input priority 0; policy accept;\n        meta l4proto tcp ct state { established, established } ip saddr 10.1.1.1 ip daddr 10.2.2.2 ip protocol tcp ip bogus 1 tcp sport 1234 tcp bogus 1 accept\n        ct state\n        tcp dport\n    }\n}\nnft add rule ip\nnft add rule ip filter input meta unknown_tok accept\ntc\ntc qdisc add dev eth0 root handle 1: htb default 10\ntc qdisc add dev eth2 root htb\ntc class add dev eth0 parent 1: classid 1:10 htb rate 100mbit ceil 200mbit\ntc class add dev eth0 parent 1: classid 1:20 htb rate 50mbit\ntc filter add dev eth0 protocol ip parent 1: handle 0x10 fw flowid 1:10\ntc filter add dev eth0 protocol ip parent 1: fw flowid\ntc filter add dev eth0 protocol ip parent 1: pref 5 u32 match ether src 00:11:22:33:44:55 match ip tos 0xb8 0xfc match ip bogus_field 1 2 action bogus_act action mirred egress redirect dev eth0 flowid 1:10\ntc filter add dev eth0 protocol ip parent 1: pref 6 flower src_ip 10.1.0.0/24 dst_ip 10.2.0.0/24 ip_tos 0xb8/0xfc action police rate 10mbit burst 10k conform-exceed drop extra_tok\ntc filter add dev eth0 protocol ip parent 1: pref 7 u32 match ip dport 80 0xffff action\n"
+    },
+    {
+      "name": "linux-nft-json-2",
+      "platform": "LINUX",
+      "config": "{\n  \"nftables\": [\n    {\n      \"table\": {\n        \"family\": \"inet\",\n        \"name\": \"ignored\"\n      }\n    },\n    {\n      \"set\": {\n        \"name\": \"EMPTY_SET\"\n      }\n    },\n    {\n      \"set\": {\n        \"elem\": [\n          \"10.0.0.1\"\n        ]\n      }\n    },\n    {\n      \"set\": {\n        \"name\": \"JSON_V6_SET\",\n        \"elem\": [\n          {\n            \"prefix\": {\n              \"addr\": \"2001:db8:c::\",\n              \"len\": 48\n            }\n          },\n          {\n            \"prefix\": {\n              \"addr\": \"10.50.0.0\",\n              \"len\": 16\n            }\n          },\n          12345\n        ]\n      }\n    },\n    {\n      \"chain\": {\n        \"family\": \"inet\",\n        \"table\": \"filter\",\n        \"name\": \"input\",\n        \"policy\": \"drop\"\n      }\n    },\n    {\n      \"chain\": {\n        \"family\": \"inet\",\n        \"table\": \"filter\",\n        \"name\": \"output\",\n        \"policy\": \"accept\"\n      }\n    },\n    {\n      \"rule\": {\n        \"expr\": []\n      }\n    },\n    {\n      \"rule\": {\n        \"chain\": \"input\"\n      }\n    },\n    {\n      \"rule\": {\n        \"family\": \"inet\",\n        \"chain\": \"input\",\n        \"expr\": [\n          {\n            \"match\": {\n              \"right\": \"x\"\n            }\n          },\n          {\n            \"match\": {\n              \"left\": \"x\"\n            }\n          },\n          {\n            \"match\": {\n              \"left\": {\n                \"meta\": {\n                  \"key\": \"iifname\"\n                }\n              },\n              \"right\": \"eth0\"\n            }\n          },\n          {\n            \"match\": {\n              \"left\": {\n                \"meta\": {\n                  \"key\": \"l4proto\"\n                }\n              },\n              \"right\": 6\n            }\n          },\n          {\n            \"match\": {\n              \"left\": {\n                \"meta\": {\n                  \"key\": \"l4proto\"\n                }\n              },\n              \"right\": null\n            }\n          },\n          {\n            \"match\": {\n              \"left\": {\n                \"meta\": {\n                  \"key\": \"mark\"\n                }\n              },\n              \"right\": 7\n            }\n          },\n          {\n            \"match\": {\n              \"left\": {\n                \"meta\": {\n                  \"key\": \"mark\"\n                }\n              },\n              \"right\": \"bad\"\n            }\n          },\n          {\n            \"match\": {\n              \"left\": {\n                \"meta\": {\n                  \"key\": \"unknown_meta\"\n                }\n              },\n              \"right\": 1\n            }\n          },\n          {\n            \"match\": {\n              \"left\": {\n                \"ct\": {\n                  \"key\": \"state\"\n                }\n              },\n              \"right\": [\n                123,\n                \"established\",\n                \"established\",\n                \"related\"\n              ]\n            }\n          },\n          {\n            \"match\": {\n              \"left\": {\n                \"payload\": {\n                  \"protocol\": \"ip\",\n                  \"field\": \"protocol\"\n                }\n              },\n              \"right\": \"tcp\"\n            }\n          },\n          {\n            \"match\": {\n              \"left\": {\n                \"payload\": {\n                  \"protocol\": \"ip\",\n                  \"field\": \"protocol\"\n                }\n              },\n              \"right\": 123\n            }\n          },\n          {\n            \"mangle\": {\n              \"key\": {\n                \"meta\": {\n                  \"key\": \"other\"\n                }\n              },\n              \"value\": 1\n            }\n          },\n          {\n            \"match\": {\n              \"left\": {\n                \"payload\": {\n                  \"protocol\": \"tcp\",\n                  \"field\": \"sport\"\n                }\n              },\n              \"right\": {\n                \"set\": [\n                  1024,\n                  {\n                    \"range\": [\n                      2000,\n                      2010\n                    ]\n                  }\n                ]\n              }\n            }\n          },\n          {\n            \"match\": {\n              \"left\": {\n                \"payload\": {\n                  \"protocol\": \"eth\",\n                  \"field\": \"type\"\n                }\n              },\n              \"right\": 2048\n            }\n          },\n          {\n            \"mangle\": {\n              \"key\": {\n                \"meta\": {\n                  \"key\": \"mark\"\n                }\n              },\n              \"value\": 9\n            }\n          },\n          {\n            \"accept\": null\n          }\n        ]\n      }\n    },\n    {\n      \"rule\": {\n        \"family\": \"ip\",\n        \"chain\": \"prerouting\",\n        \"expr\": [\n          {\n            \"match\": {\n              \"left\": {\n                \"payload\": {\n                  \"protocol\": \"ip\",\n                  \"field\": \"daddr\"\n                }\n              },\n              \"right\": \"198.51.100.5\"\n            }\n          },\n          {\n            \"dnat\": {\n              \"addr\": \"10.1.0.5\",\n              \"port\": 8443\n            }\n          },\n          {\n            \"dnat\": {}\n          },\n          {\n            \"snat\": {}\n          }\n        ]\n      }\n    },\n    {\n      \"rule\": {\n        \"family\": \"ip\",\n        \"chain\": \"postrouting\",\n        \"expr\": [\n          {\n            \"match\": {\n              \"left\": {\n                \"payload\": {\n                  \"protocol\": \"ip\",\n                  \"field\": \"saddr\"\n                }\n              },\n              \"right\": \"10.1.0.0/24\"\n            }\n          },\n          {\n            \"snat\": {\n              \"addr\": \"198.51.100.6\",\n              \"port\": 40000\n            }\n          }\n        ]\n      }\n    }\n  ]\n}"
+    },
+    {
+      "name": "linux-nft-null-3",
+      "platform": "LINUX",
+      "config": "{\"nftables\": null}"
+    },
+    {
+      "name": "sros-mdcli-1",
+      "platform": "NOKIA_SROS",
+      "config": "configure {\n    system {\n        name \"sros-mdcli-1\"\n    }\n    router \"Base\" {\n        interface \"to-core\" {\n            address 10.1.1.1/30\n            address 10.1.1.1/30\n            address 2001:db8:1::1/64\n            address 2001:db8:1::1/64\n            address not-an-ip\n            ip-mtu bad\n            ip-mtu 9000\n            unknown-if-block {\n                a b\n            }\n        }\n        bgp {\n            unknown-bgp-cmd 1\n            router-id bad_rid\n            autonomous-system bad_as\n            family vpn-ipv4 vpn-ipv6\n            group \"IBGP\" {\n                type internal\n                peer-as 65001\n                peer-as bad_as\n                local-address bad_ip\n                unknown-group-cmd 123\n                neighbor 10.255.0.2 {\n                    peer-as 65001\n                    peer-as bad_as\n                    local-address 10.255.0.1\n                    local-address bad_ip\n                    unknown-nbr-cmd 456\n                }\n                neighbor 10.255.0.3\n            }\n            neighbor 10.255.0.4\n            neighbor bad_ip\n        }\n        autonomous-system 65001\n        router-id 10.255.0.1\n        unknown-router-block {\n            foo bar\n        }\n        static-route-entry 198.51.100.0/24 {\n            black-hole {\n                preference 10\n                preference bad\n                tag 42\n                tag bad\n                lsp \"LSP-BH\" {\n                    x y\n                }\n                unknown-sub {\n                    a b\n                }\n            }\n        }\n        static-route-entry 198.51.101.0/24 {\n            indirect 10.255.0.2 {\n                lsp \"LSP-IND\" {\n                    unknown-lsp-sub {\n                        e f\n                    }\n                }\n                unknown-ind {\n                    c d\n                }\n            }\n        }\n        static-route-entry 198.51.103.0/24 {\n            next-hop 10.1.1.2 {\n                lsp \"LSP-NH\" {\n                    x y\n                }\n            }\n        }\n        static-route-entry 198.51.102.0/24 {\n            unknown-rt-stmt 1\n        }\n        ospf 0 {\n            router-id 10.255.0.1\n            unknown-ospf-stmt 1\n            area 0.0.0.0 {\n                stub\n                unknown-area-stmt 1\n                interface \"to-core\" {\n                    passive\n                    metric 15\n                    unknown-ospf-if-line 1\n                    unknown-ospf-if-block {\n                        x y\n                    }\n                }\n            }\n            area 0.0.0.1 {\n                nssa\n            }\n        }\n        ospf 0 {\n            area 0.0.0.2 {\n                stub\n            }\n        }\n        ldp {\n            interface-parameters {\n                interface \"to-core\" {\n                    ipv4 {\n                        admin-state enable\n                    }\n                }\n                interface \"flat-ldp-if\"\n                unknown-ldp-line 1\n                unknown-ldp-block {\n                    z 1\n                }\n            }\n        }\n    }\n    service {\n        vpls\n        ies 10 {\n            interface \"ies-if-1\" {\n                address 10.10.10.1/24\n                vpls \"VPLS-100\"\n            }\n            interface \"ies-if-2\" {\n                address 10.10.20.1/24\n                vpls \"MISSING-VPLS\"\n            }\n            unknown-ies-block {\n                k v\n            }\n        }\n        vpls 100 {\n            service-name \"VPLS-100\"\n            admin-state enable\n            unknown-vpls-block {\n                k v\n            }\n        }\n        vpls 101 {\n            admin-state enable\n        }\n        vpls 50000 {\n            admin-state enable\n        }\n        vprn 200 {\n            service-name \"TENANT-200\"\n            vrf-target export import bogus\n            router-id 10.200.0.1\n            auto-bind-tunnel {\n                resolution disabled\n                unknown-abt-block {\n                    a b\n                }\n            }\n            bgp {\n                group \"CUST\" {\n                    peer-as 65200\n                }\n            }\n            autonomous-system 65001\n            interface \"cust-if\" {\n                address 10.200.1.1/24\n            }\n            static-route-entry 10.200.99.0/24 {\n                next-hop 10.200.1.2 {\n                    admin-state enable\n                }\n            }\n            ospf 0 {\n                area 0.0.0.0 {\n                    interface \"cust-if\" {\n                        metric 5\n                    }\n                }\n            }\n            unknown-vprn-block {\n                k v\n            }\n        }\n        unknown-service-block {\n            k v\n        }\n    }\n    filter {\n        ip-filter \"EDGE-IN\" {\n            entry 10 {\n                action forward\n                unknown-entry-line 1\n                unknown-entry-block {\n                    k v\n                }\n            }\n            unknown-ipf-line 1\n            unknown-ipf-block {\n                k v\n            }\n        }\n        ip-filter \"FLAT-IN\"\n        unknown-filter-line 1\n        unknown-filter-block {\n            k v\n        }\n    }\n}\n"
+    },
+    {
+      "name": "sros-rid-ospf-2",
+      "platform": "NOKIA_SROS",
+      "config": "configure\n    system\n        name \"sros-rid-ospf\"\n    exit\n    router Base\n        ospf 0\n            router-id 10.254.0.2\n            area 0.0.0.0\n                interface \"eth1\"\n                exit\n            exit\n        exit\n    exit\nexit\n"
+    },
+    {
+      "name": "sros-rid-bgp-3",
+      "platform": "NOKIA_SROS",
+      "config": "configure\n    system\n        name \"sros-rid-bgp\"\n    exit\n    router Base\n        bgp\n            router-id 10.254.0.3\n            group \"G1\"\n                peer-as 65009\n            exit\n        exit\n    exit\nexit\n"
+    },
+    {
+      "name": "sros-inline-4",
+      "platform": "NOKIA_SROS",
+      "config": "configure service vpls 102 {\n    admin-state enable\n}\nconfigure unknown-top {\n    a b\n}\n"
+    },
+    {
+      "name": "fp-tail-1",
+      "platform": "FASTPATH",
+      "config": "! Fastpath tail test\n# Comment line\n\nhostname fp-tail-1\nvlan database\nvlan 10,20\nexit\ninterface 0/1\nip address 10.40.0.1 255.255.255.0\nip address 10.40.0.1 255.255.255.0\nip address 10.40.0.2 255.0.255.0\nno shutdown\nexit\nip route 10.41.0.0 255.255.255.0 10.40.0.254\nip route 10.41.1.0 255.0.255.0 10.40.0.254\n"
+    },
+    {
+      "name": "mrv-tail-1",
+      "platform": "MRV",
+      "config": "! MRV tail test\n# Comment line\n\nhostname mrv-tail-1\nvlan 30\ninterface eth1\nip address 10.42.0.1/24\nno shutdown\nunknown-mrv-if-line\nexit\n"
+    },
+    {
+      "name": "cumulus-nclu-tail-1",
+      "platform": "CUMULUS",
+      "config": "# Comment line ignored by NCLU\nnet add\nnet add unknown-top-cmd 1\nnet add hostname cumulus-nclu-tail\nnet add loopback lo ip address 10.250.0.1/32\nnet add loopback lo ip address 10.250.0.1/32\nnet add vlan 10 ip address 10.250.10.1/24\nnet add vlan 10 ip address 10.250.10.1/24\nnet add vlan 10 pim\nnet add vrf VRF_L3 vni 10010\nnet add vxlan vni10010 vxlan id 10010\nnet add vxlan vni10010 vxlan local-tunnelip 10.250.0.1\nnet add vxlan vni20020 vxlan id 20020\nnet add vxlan vni_noid vxlan local-tunnelip 10.250.0.1\nnet add interface , ip address 10.250.99.1/30\nnet add interface swp1-2,eth1 ip address 10.250.1.1/30\nnet add interface swp1 ip address 2001:db8:250::1/64\nnet add interface swp1 ip address 2001:db8:250::1/64\nnet add interface swp1 ip address bad-ip\nnet add interface peerlink evpn mh uplink\nnet add interface peerlink evpn mh es-sys-mac zzzz\nnet add interface peerlink evpn mh unknown-attr 1\nnet add interface swp1 pim sm extra-arg\nnet add pim register-accept-list PIM_ACL\nnet add pim unknown-pim-cmd 1\nnet add interface swp1 alias uplink-desc\nnet add interface swp1 unknown-if-attr\nnet add bgp\nnet add bgp vrf\nnet add bgp router-id 10.250.0.1\nnet add bgp autonomous-system 65301\nnet add bgp neighbor swp1 interface peer-group SPINES\nnet add bgp neighbor SPINES remote-as 65300\nnet add bgp neighbor NEW_PG remote-as 65399\nnet add bgp neighbor 10.250.1.2 peer-group SPINES\nnet add bgp neighbor 10.250.1.9 peer-group NEW_PG2\nnet add bgp network 10.250.0.1/32\nnet add bgp network 10.250.0.1/32\nnet add bgp ipv4 unicast network 10.250.10.0/24\nnet add bgp ipv4 unicast network 10.250.10.0/24\nnet add bgp l2vpn evpn neighbor 10.250.1.2 activate\nnet add bgp l2vpn evpn neighbor 10.250.1.99 activate\nnet add bgp l2vpn evpn unknown-evpn-cmd 1\nnet add bgp unknown-bgp-cmd 1\n"
+    },
+    {
+      "name": "frr-tail-1",
+      "platform": "FRR",
+      "config": "frr defaults traditional\nhostname frr-tail-1\n!\n  indented-in-none-section\nvrf TENANT1\n ip route 10.60.0.0/24 10.60.1.1\n exit-vrf\n!\nip route 10.61.0.0/24\nip route not-a-prefix 10.60.1.1\nip route 10.62.0.0/24 200\nip route 10.63.0.0/24 10.60.1.1 vrf TENANT2\ninterface eth0\n ip address 10.60.1.2/24\n ip address 10.60.1.2/24\n ip address 2001:db8:60::1/64\n ip address 2001:db8:60::1/64\n ipv6 address 2001:db8:60::2/64\n ipv6 address 2001:db8:60::2/64\n no shutdown\n!\nrouter bgp 65401\n bgp router-id 10.60.0.1\n no bgp bestpath as-path multipath-relax\n bgp bestpath as-path multipath-relax\n network 10.60.1.0/24\n network 10.60.1.0/24\n redistribute unknown\n neighbor eth0 interface peer-group UNSEEN_PG1\n neighbor 10.60.1.9 peer-group UNSEEN_PG2\n neighbor UNSEEN_PG3 remote-as 65499\n neighbor PG1 peer-group\n neighbor PG1 remote-as 65402\n neighbor PG1 remote-as bad_asn\n neighbor PG1 unknown-pg-attr 1\n neighbor 10.60.1.1 remote-as 65402\n neighbor 10.60.1.1 remote-as bad_asn\n neighbor 10.60.1.1 unknown-nbr-attr 1\n!\nrouter ospf\n network 10.60.1.0/24 area 0\n!\nroute-map SHORT\nroute-map BAD_ACT bogus 10\nroute-map RM1 permit 10\n set metric 50\n unknown-rm-line 1\n!\nbgp community-list SHORT\nbgp community-list standard BAD_CL bogus 65401:1\nbgp community-list standard CL1 permit 65401:1\n!\n"
+    },
+    {
+      "name": "sonic-tail-1",
+      "platform": "SONIC",
+      "config": "{\n  \"DEVICE_METADATA\": {\n    \"localhost\": {\n      \"bgp_asn\": \"not_an_asn\"\n    }\n  },\n  \"INTERFACE\": {\n    \"Ethernet0|10.70.0.1/30\": {},\n    \"Ethernet0|not_a_prefix\": {}\n  },\n  \"VLAN\": {\n    \"Vlan100\": {},\n    \"VlanBad\": {}\n  },\n  \"BGP_NEIGHBOR\": {\n    \"10.70.0.2\": {\n      \"asn\": \"65502\"\n    },\n    \"bad-ip\": {\n      \"asn\": \"65503\"\n    }\n  },\n  \"STATIC_ROUTE\": {\n    \"10.71.0.0/24\": {\n      \"nexthop\": \"10.70.0.2\"\n    },\n    \"bad-pfx\": {\n      \"nexthop\": \"10.70.0.2\"\n    }\n  }\n}"
+    }
+  ],
+  "firewall_manager": {
+    "panorama_json": {
+      "device_groups": [
+        {
+          "name": "Shared",
+          "addresses": [
+            {
+              "name": "WEB_SRV",
+              "ip_netmask": "10.80.0.10/32"
+            },
+            {
+              "name": "BAD_ADDR",
+              "ip_netmask": "not-an-ip"
+            }
+          ],
+          "address_groups": [
+            {
+              "name": "GRP_A",
+              "members": [
+                "any",
+                "WEB_SRV",
+                "WEB_SRV",
+                "GRP_B",
+                "10.80.0.20"
+              ]
+            },
+            {
+              "name": "GRP_B",
+              "members": [
+                "GRP_A"
+              ]
+            }
+          ],
+          "application_groups": {
+            "APP_A": [
+              "APP_B",
+              "ssl",
+              "ssl"
+            ],
+            "APP_B": [
+              "APP_A"
+            ],
+            "APP_EMPTY": 123
+          },
+          "services": [
+            {
+              "name": "SVC_ANY",
+              "protocol": "any",
+              "dst_ports": "any, 80, 80, 8000-8010"
+            }
+          ],
+          "pre_rules": [
+            {
+              "name": "shared-pre-allow",
+              "from_zones": "trust",
+              "to_zones": "untrust",
+              "source": [
+                "GRP_A"
+              ],
+              "destination": [
+                "10.80.0.20"
+              ],
+              "service": [
+                "SVC_ANY"
+              ],
+              "application": [
+                "APP_A"
+              ],
+              "action": "allow",
+              "enabled": "disabled"
+            }
+          ],
+          "post_rules": [
+            {
+              "name": "shared-post-deny",
+              "from_zones": [
+                "trust"
+              ],
+              "to_zones": [
+                "untrust"
+              ],
+              "source": [
+                "any"
+              ],
+              "destination": [
+                "any"
+              ],
+              "service": [
+                "any"
+              ],
+              "application": [
+                "any"
+              ],
+              "action": "deny"
+            }
+          ]
+        },
+        {
+          "name": "BRANCH_DG",
+          "addresses": {
+            "BR_NET": {
+              "ip_netmask": "10.81.0.0/24"
+            }
+          },
+          "application_groups": [
+            {
+              "name": "BR_APP",
+              "members": [
+                "web-browsing"
+              ]
+            }
+          ],
+          "pre_rules": [
+            {
+              "name": "branch-allow",
+              "from_zones": [
+                "trust"
+              ],
+              "to_zones": [
+                "untrust"
+              ],
+              "source": [
+                "WEB_SRV"
+              ],
+              "destination": [
+                "any"
+              ],
+              "service": [
+                "SVC_ANY"
+              ],
+              "application": [
+                "APP_A"
+              ],
+              "action": "allow"
+            }
+          ],
+          "post_rules": [
+            {
+              "name": "branch-post-log",
+              "from_zones": [
+                "trust"
+              ],
+              "to_zones": [
+                "untrust"
+              ],
+              "source": [
+                "any"
+              ],
+              "destination": [
+                "any"
+              ],
+              "service": [
+                "any"
+              ],
+              "application": [
+                "any"
+              ],
+              "action": "deny"
+            }
+          ]
+        }
+      ],
+      "devices": [
+        {
+          "name": "pan-fw-tail-1",
+          "device_group": "BRANCH_DG",
+          "base_config": {},
+          "interfaces": [
+            {
+              "name": "ethernet1/1",
+              "ipv4": "10.80.0.1/24",
+              "zone": "trust"
+            },
+            {
+              "name": "ethernet1/2",
+              "ipv4": "198.51.100.1/24",
+              "zone": "untrust"
+            }
+          ],
+          "static_routes": [
+            {
+              "prefix": "10.99.99.1",
+              "next_hop": "198.51.100.254"
+            },
+            {
+              "prefix": "10.99.99.2/32",
+              "next_hop": ""
+            }
+          ]
+        }
+      ]
+    },
+    "fortimanager_json": {
+      "adom": "root",
+      "addresses": [
+        {
+          "name": "CORP_NET",
+          "subnet": "10.85.0.0/24"
+        }
+      ],
+      "policy_packages": [
+        {
+          "name": "PKG_TAIL",
+          "policies": [
+            {
+              "id": 101,
+              "name": "",
+              "srcintf": [
+                "lan_map",
+                "lan_map",
+                "unmapped_zone"
+              ],
+              "dstintf": [
+                "wan_map"
+              ],
+              "srcaddr": [
+                "CORP_NET",
+                "CORP_NET",
+                "10.85.1.1"
+              ],
+              "dstaddr": [
+                "all"
+              ],
+              "service": [
+                "ALL"
+              ],
+              "action": "accept"
+            }
+          ]
+        }
+      ],
+      "devices": [
+        {
+          "name": "fmg-fw-tail-1",
+          "policy_package": "PKG_TAIL",
+          "interfaces": [
+            {
+              "name": "port1",
+              "ipv4": "10.85.0.1/24",
+              "zone": "lan"
+            },
+            {
+              "name": "port2",
+              "ipv4": "198.51.100.10/24",
+              "zone": "wan"
+            }
+          ],
+          "zone_mappings": {
+            "lan_map": [
+              "lan",
+              "any"
+            ],
+            "wan_map": "wan",
+            "ignored_map": 999
+          },
+          "dynamic_mappings": {
+            "CORP_NET": [
+              "10.85.0.0/24"
+            ],
+            "DYN_ONLY": "10.86.0.0/24"
+          }
+        }
+      ]
+    }
+  },
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "oc-rich-1"
+        ],
+        "prefix": "10.255.0.1/32"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_filters_checked",
+      "params": {
+        "nodes": [
+          "oc-rich-1"
+        ],
+        "filters": [
+          "ACL_V4_FULL"
+        ],
+        "src_ip": "10.0.0.2",
+        "dst_ip": "10.255.0.1",
+        "ip_protocol": "icmp",
+        "src_port": 0,
+        "dst_port": 0
+      },
+      "expect": {
+        "row_count": 1
+      }
+    }
+  ]
+}
