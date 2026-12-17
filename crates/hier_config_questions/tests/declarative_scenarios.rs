@@ -19,13 +19,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -724,17 +723,13 @@ fn exercise_tree_view_and_dump(label: &str, dev_name: &str, tree: &Tree) {
 
 /// Verifies `WorkflowRemediation`, `Tree::future()`, `Tree::unified_diff()`,
 /// and structured format renderers on a modified `Platform` device.
-#[allow(clippy::too_many_lines)]
-fn verify_perturbation_workflow(
+fn verify_perturbation_workflow_diff(
     label: &str,
     dev_name: &str,
     platform: Platform,
-    base_text: &str,
+    base_tree: &Tree,
     pert_text: &str,
 ) {
-    let base_tree = Tree::from_str(platform, base_text).unwrap_or_else(|err| {
-        panic!("scenario '{label}': base Tree::from_str failed for '{dev_name}': {err}")
-    });
     let pert_tree = Tree::from_str(platform, pert_text).unwrap_or_else(|err| {
         panic!("scenario '{label}': pert Tree::from_str failed for '{dev_name}': {err}")
     });
@@ -763,8 +758,19 @@ fn verify_perturbation_workflow(
     });
     let _ = workflow.remediation_netconf_xml(None);
     let _ = workflow.remediation_gnmi(None);
+}
 
-    let json_text = to_json(&base_tree, Some(2));
+/// Exercises JSON/XML round-trips, callbacks, tagging, and child manipulation
+/// once per modified base `Platform` device in a scenario.
+#[allow(clippy::too_many_lines)]
+fn verify_base_device_workflow(
+    label: &str,
+    dev_name: &str,
+    platform: Platform,
+    base_text: &str,
+    base_tree: &Tree,
+) {
+    let json_text = to_json(base_tree, Some(2));
     let _ = from_json(base_tree.driver.clone(), &json_text, None);
     let _ = detect_structured_format(&json_text);
     let _ = config_from_text(platform, base_text);
@@ -842,7 +848,7 @@ fn verify_perturbation_workflow(
         xml_roundtrip.dump_simple(false),
         xml_tree.dump_simple(false)
     );
-    let _ = to_xml(&base_tree);
+    let _ = to_xml(base_tree);
 }
 
 fn verify_ipv4_acl_intern(
@@ -1171,6 +1177,8 @@ struct BaseDeviceCache<'a> {
     base_require_identical_emit: bool,
 }
 
+type CachedTrees = Vec<Option<(Platform, Tree)>>;
+
 fn build_snapshot_from_resolved(
     label: &str,
     scenario: &DeclarativeScenario,
@@ -1187,11 +1195,17 @@ fn build_snapshot_from_resolved(
         lowering_mode,
         require_identical_emit,
         None,
+        None,
+        false,
     )
     .0
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::too_many_arguments
+)]
 fn build_snapshot_with_cache(
     label: &str,
     scenario: &DeclarativeScenario,
@@ -1200,9 +1214,16 @@ fn build_snapshot_with_cache(
     lowering_mode: LoweringMode,
     require_identical_emit: bool,
     cache: Option<&BaseDeviceCache<'_>>,
-) -> (NetworkSnapshot, Vec<NeutralDeviceConfig>) {
+    cached_trees: Option<&[Option<(Platform, Tree)>]>,
+    collect_trees: bool,
+) -> (NetworkSnapshot, Vec<NeutralDeviceConfig>, CachedTrees) {
     let mut snapshot = NetworkSnapshot::new();
     let mut lowered_neutrals = Vec::with_capacity(devices.len());
+    let mut parsed_trees: Vec<Option<(Platform, Tree)>> = if collect_trees {
+        Vec::with_capacity(devices.len())
+    } else {
+        Vec::new()
+    };
     let opts = LoweringOptions {
         mode: lowering_mode,
     };
@@ -1220,88 +1241,108 @@ fn build_snapshot_with_cache(
             && let Some(cached) = base_cache.neutrals.get(idx)
         {
             lowered_neutrals.push(cached.clone());
+            if collect_trees {
+                parsed_trees.push(None);
+            }
             snapshot = snapshot.with_device(dev_name, cached.clone());
             continue;
         }
+        let mut collected_tree: Option<(Platform, Tree)> = None;
         let mut neutral = match dev.platform {
             DevicePlatform::Core(platform) => {
-                let effective_platform =
-                    if lowering_mode == LoweringMode::Full && !require_identical_emit {
-                        detect_platform_override(platform, text)
-                    } else {
-                        platform
-                    };
-                let preprocessed;
-                let effective_text =
-                    if lowering_mode == LoweringMode::Full && !require_identical_emit {
-                        preprocessed = preprocess_config_text(effective_platform, text);
-                        preprocessed.as_str()
-                    } else {
-                        text
-                    };
-                let tree =
-                    Tree::from_str(effective_platform, effective_text).unwrap_or_else(|err| {
-                        panic!("scenario '{label}': parse failed for '{dev_name}': {err}")
-                    });
-                if lowering_mode == LoweringMode::Full {
-                    exercise_tree_view_and_dump(label, dev_name, &tree);
-                }
-                let lowered = lower_tree_with_opts(&tree, opts).unwrap_or_else(|err| {
-                    panic!("scenario '{label}': lower failed for '{dev_name}': {err}")
-                });
-                if lowering_mode == LoweringMode::Full {
-                    if require_identical_emit {
-                        verify_strict_neutral_identical_emit(
-                            label,
-                            dev_name,
-                            effective_platform,
-                            effective_text,
-                            &tree,
-                            &lowered,
-                        );
-                    } else if scenario.schema_version >= 2 {
-                        let rendered_strict =
-                            render_tree(&lowered, effective_platform, RenderMode::Strict)
-                                .unwrap_or_else(|err| {
-                                    panic!(
-                                        "scenario '{label}': same-vendor Strict render failed for '{dev_name}': {err}"
-                                    )
-                                });
-                        if !normalize_cli_lines(effective_text).is_empty() {
-                            assert!(
-                                !rendered_strict.tree.dump_simple(false).is_empty(),
-                                "scenario '{label}': same-vendor Strict render produced empty output for '{dev_name}'"
-                            );
-                        }
-                        let _rendered_audit = render_tree(
-                            &lowered,
-                            effective_platform,
-                            RenderMode::AuditDropResidual,
-                        )
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "scenario '{label}': same-vendor AuditDropResidual render failed for '{dev_name}': {err}"
-                            )
-                        });
-                    }
-                    for target_raw in &dev.render_targets {
-                        let DevicePlatform::Core(target_platform) = parse_platform(target_raw)
-                        else {
-                            panic!(
-                                "scenario '{label}': render_target '{target_raw}' on '{dev_name}' must be a core Platform"
-                            );
+                if lowering_mode == LoweringMode::ActiveOnly
+                    && let Some(Some((cached_plat, cached_tree))) =
+                        cached_trees.and_then(|trees| trees.get(idx))
+                    && *cached_plat == platform
+                {
+                    lower_tree_with_opts(cached_tree, opts).unwrap_or_else(|err| {
+                        panic!("scenario '{label}': lower failed for '{dev_name}': {err}")
+                    })
+                } else {
+                    let effective_platform =
+                        if lowering_mode == LoweringMode::Full && !require_identical_emit {
+                            detect_platform_override(platform, text)
+                        } else {
+                            platform
                         };
-                        let rendered =
-                            render_tree(&lowered, target_platform, RenderMode::AuditDropResidual)
-                                .unwrap_or_else(|err| {
-                                    panic!(
-                                        "scenario '{label}': cross-vendor render from '{dev_name}' to '{target_raw}' failed: {err}"
-                                    )
-                                });
-                        let _ = rendered.tree.dump_simple(false);
+                    let preprocessed;
+                    let effective_text =
+                        if lowering_mode == LoweringMode::Full && !require_identical_emit {
+                            preprocessed = preprocess_config_text(effective_platform, text);
+                            preprocessed.as_str()
+                        } else {
+                            text
+                        };
+                    let tree =
+                        Tree::from_str(effective_platform, effective_text).unwrap_or_else(|err| {
+                            panic!("scenario '{label}': parse failed for '{dev_name}': {err}")
+                        });
+                    if lowering_mode == LoweringMode::Full {
+                        exercise_tree_view_and_dump(label, dev_name, &tree);
                     }
+                    let lowered = lower_tree_with_opts(&tree, opts).unwrap_or_else(|err| {
+                        panic!("scenario '{label}': lower failed for '{dev_name}': {err}")
+                    });
+                    if lowering_mode == LoweringMode::Full {
+                        if require_identical_emit {
+                            verify_strict_neutral_identical_emit(
+                                label,
+                                dev_name,
+                                effective_platform,
+                                effective_text,
+                                &tree,
+                                &lowered,
+                            );
+                        } else if scenario.schema_version >= 2 {
+                            let rendered_strict =
+                                render_tree(&lowered, effective_platform, RenderMode::Strict)
+                                    .unwrap_or_else(|err| {
+                                        panic!(
+                                            "scenario '{label}': same-vendor Strict render failed for '{dev_name}': {err}"
+                                        )
+                                    });
+                            if !normalize_cli_lines(effective_text).is_empty() {
+                                assert!(
+                                    !rendered_strict.tree.dump_simple(false).is_empty(),
+                                    "scenario '{label}': same-vendor Strict render produced empty output for '{dev_name}'"
+                                );
+                            }
+                            let _rendered_audit = render_tree(
+                                &lowered,
+                                effective_platform,
+                                RenderMode::AuditDropResidual,
+                            )
+                            .unwrap_or_else(|err| {
+                                panic!(
+                                    "scenario '{label}': same-vendor AuditDropResidual render failed for '{dev_name}': {err}"
+                                )
+                            });
+                        }
+                        for target_raw in &dev.render_targets {
+                            let DevicePlatform::Core(target_platform) = parse_platform(target_raw)
+                            else {
+                                panic!(
+                                    "scenario '{label}': render_target '{target_raw}' on '{dev_name}' must be a core Platform"
+                                );
+                            };
+                            let rendered = render_tree(
+                                &lowered,
+                                target_platform,
+                                RenderMode::AuditDropResidual,
+                            )
+                            .unwrap_or_else(|err| {
+                                panic!(
+                                    "scenario '{label}': cross-vendor render from '{dev_name}' to '{target_raw}' failed: {err}"
+                                )
+                            });
+                            let _ = rendered.tree.dump_simple(false);
+                        }
+                    }
+                    if collect_trees && effective_platform == platform && effective_text == text {
+                        collected_tree = Some((platform, tree));
+                    }
+                    lowered
                 }
-                lowered
             }
             standalone => {
                 let neutral = parse_standalone_device(label, dev_name, standalone, text);
@@ -1376,6 +1417,9 @@ fn build_snapshot_with_cache(
             neutral.model.sdwan_overlay = Some(sdwan.clone());
         }
         lowered_neutrals.push(neutral.clone());
+        if collect_trees {
+            parsed_trees.push(collected_tree);
+        }
         snapshot = snapshot.with_device(dev_name, neutral);
     }
 
@@ -1506,7 +1550,7 @@ fn build_snapshot_with_cache(
         snapshot.apply_fact_bundle(facts);
     }
 
-    (snapshot, lowered_neutrals)
+    (snapshot, lowered_neutrals, parsed_trees)
 }
 
 fn apply_perturbation(
@@ -11729,19 +11773,28 @@ fn scenario_lpt_priority(path: &Path) -> u64 {
         "dataplane_nat_pbr_fw_cloud_deep_mcdc" => 7_000_000,
         "dataplane_nat_bdd_ap_fw_w3_mcdc" => 6_000_000,
         "clos_scale_fast_paths_mcdc" => 5_000_000,
-        "dataplane_ctrl_fib_rib_arena_mcdc" => 4_000_000,
+        "dataplane_ctrl_fib_rib_arena_mcdc" => 4_500_000,
+        "c92_w2_runner_deep_surface_mcdc" => 4_000_000,
+        "core_remediation_formats_views_mcdc" => 3_500_000,
+        "questions_answer_analysis_vrrp_deep_mcdc" => 3_200_000,
         "c92_w2_control_plane_minesweeper_mcdc" => 3_000_000,
         _ => fs::metadata(path).map_or(0, |m| m.len()),
     }
+}
+
+fn build_dataplane_arc(snapshot: &Arc<NetworkSnapshot>, lazy_fibs: bool) -> Dataplane {
+    let topology = Arc::new(snapshot.synthesize());
+    Dataplane::from_snapshot_arc_with_topology(Arc::clone(snapshot), topology, lazy_fibs)
 }
 
 struct PreparedScenario {
     scenario: DeclarativeScenario,
     base_devices: Vec<ResolvedDevice>,
     base_emit: bool,
-    base_ref_snapshot: NetworkSnapshot,
+    base_ref_snapshot: Arc<NetworkSnapshot>,
     base_ref_neutrals: Vec<NeutralDeviceConfig>,
-    base_fast_snapshot: Option<NetworkSnapshot>,
+    base_ref_trees: Vec<Option<(Platform, Tree)>>,
+    base_fast_snapshot: Option<Arc<NetworkSnapshot>>,
     base_fast_neutrals: Vec<NeutralDeviceConfig>,
     base_fast_dp: Option<Dataplane>,
     base_dp: Dataplane,
@@ -11749,18 +11802,191 @@ struct PreparedScenario {
 }
 
 enum WorkItem {
+    PrepareScenario {
+        scen_idx: usize,
+    },
     EngineInvariants,
-    BaseRefVerify { scen_idx: usize },
-    BaseRefCheck { scen_idx: usize, check_idx: usize },
-    BaseRefChecksAll { scen_idx: usize },
-    BaseFastCheck { scen_idx: usize, check_idx: usize },
-    BaseFastChecksAll { scen_idx: usize },
-    PertWorkflow { scen_idx: usize, pert_idx: usize },
-    PertRefAndFork { scen_idx: usize, pert_idx: usize },
-    PertFast { scen_idx: usize, pert_idx: usize },
+    BaseRefVerify {
+        scen_idx: usize,
+    },
+    BaseDeviceWorkflow {
+        scen_idx: usize,
+        dev_idx: usize,
+    },
+    BaseRefCheck {
+        scen_idx: usize,
+        check_idx: usize,
+    },
+    BaseRefChecksAll {
+        scen_idx: usize,
+    },
+    BaseFastCheck {
+        scen_idx: usize,
+        check_idx: usize,
+    },
+    BaseFastChecksAll {
+        scen_idx: usize,
+    },
+    PertWorkflow {
+        scen_idx: usize,
+        pert_idx: usize,
+    },
+    PertRefAndFork {
+        scen_idx: usize,
+        pert_idx: usize,
+    },
+    PertForkAndDiff {
+        scen_idx: usize,
+        pert_idx: usize,
+        ref_snapshot: Arc<NetworkSnapshot>,
+        ref_dataplane: Arc<Dataplane>,
+    },
+    PertFast {
+        scen_idx: usize,
+        pert_idx: usize,
+    },
 }
 
-fn prepare_scenario(path: &Path, defer_fast_dp: bool) -> PreparedScenario {
+struct ScheduledWork {
+    priority: u64,
+    seq: usize,
+    item: WorkItem,
+}
+
+impl PartialEq for ScheduledWork {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority == other.priority && self.seq == other.seq
+    }
+}
+
+impl Eq for ScheduledWork {}
+
+impl PartialOrd for ScheduledWork {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScheduledWork {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct WorkQueueState {
+    heap: BinaryHeap<ScheduledWork>,
+    in_flight: usize,
+    next_seq: usize,
+    panicked: bool,
+}
+
+struct WorkQueue {
+    state: Mutex<WorkQueueState>,
+    cvar: Condvar,
+}
+
+impl WorkQueue {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(WorkQueueState {
+                heap: BinaryHeap::new(),
+                in_flight: 0,
+                next_seq: 0,
+                panicked: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn push_many(&self, items: impl IntoIterator<Item = (u64, WorkItem)>) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pushed = false;
+        for (priority, item) in items {
+            let seq = g.next_seq;
+            g.next_seq += 1;
+            g.heap.push(ScheduledWork {
+                priority,
+                seq,
+                item,
+            });
+            pushed = true;
+        }
+        if pushed {
+            self.cvar.notify_all();
+        }
+    }
+
+    fn pop(&self) -> Option<WorkItem> {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if g.panicked {
+                return None;
+            }
+            if let Some(work) = g.heap.pop() {
+                g.in_flight += 1;
+                return Some(work.item);
+            }
+            if g.in_flight == 0 {
+                return None;
+            }
+            g = self
+                .cvar
+                .wait(g)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn finish_one(&self, panicked: bool) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.in_flight = g.in_flight.saturating_sub(1);
+        if panicked {
+            g.panicked = true;
+            self.cvar.notify_all();
+        } else if g.in_flight == 0 && g.heap.is_empty() {
+            self.cvar.notify_all();
+        }
+    }
+}
+
+struct InFlightGuard<'a> {
+    queue: &'a WorkQueue,
+    active: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    const fn new(queue: &'a WorkQueue) -> Self {
+        Self {
+            queue,
+            active: true,
+        }
+    }
+
+    fn complete(mut self) {
+        self.active = false;
+        self.queue.finish_one(false);
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.queue.finish_one(true);
+        }
+    }
+}
+
+fn prepare_scenario(path: &Path) -> PreparedScenario {
     let raw = fs::read_to_string(path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
     let scenario: DeclarativeScenario = serde_json::from_str(&raw)
@@ -11775,9 +12001,10 @@ fn prepare_scenario(path: &Path, defer_fast_dp: bool) -> PreparedScenario {
     let base_devices = resolve_device_configs(path, &scenario);
     let base_emit = scenario.require_identical_emit_default();
     let is_v2 = scenario.schema_version >= 2;
+    let collect_trees = is_v2;
 
     let t_ref_snap = Instant::now();
-    let (base_ref_snapshot, base_ref_neutrals) = build_snapshot_with_cache(
+    let (base_ref_snapshot, base_ref_neutrals, base_ref_trees) = build_snapshot_with_cache(
         &scenario.name,
         &scenario,
         &base_devices,
@@ -11785,12 +12012,15 @@ fn prepare_scenario(path: &Path, defer_fast_dp: bool) -> PreparedScenario {
         LoweringMode::Full,
         base_emit,
         None,
+        None,
+        collect_trees,
     );
     prof_phase("1_ref_snapshot", t_ref_snap.elapsed());
+    let base_ref_snapshot = Arc::new(base_ref_snapshot);
 
     let (base_fast_snapshot, base_fast_neutrals, base_fast_dp) = if is_v2 {
         let t_fast_snap = Instant::now();
-        let (snap, neutrals) = build_snapshot_with_cache(
+        let (snap, neutrals, _) = build_snapshot_with_cache(
             &format!("{}[fast]", scenario.name),
             &scenario,
             &base_devices,
@@ -11798,23 +12028,21 @@ fn prepare_scenario(path: &Path, defer_fast_dp: bool) -> PreparedScenario {
             LoweringMode::ActiveOnly,
             false,
             None,
+            Some(&base_ref_trees),
+            false,
         );
         prof_phase("5_fast_snapshot", t_fast_snap.elapsed());
-        let fast_dp = if defer_fast_dp {
-            None
-        } else {
-            let t_fast_dp = Instant::now();
-            let dp = Dataplane::from_snapshot_lazy(&snap);
-            prof_phase("6_fast_dataplane", t_fast_dp.elapsed());
-            Some(dp)
-        };
-        (Some(snap), neutrals, fast_dp)
+        let snap = Arc::new(snap);
+        let t_fast_dp = Instant::now();
+        let dp = build_dataplane_arc(&snap, true);
+        prof_phase("6_fast_dataplane", t_fast_dp.elapsed());
+        (Some(snap), neutrals, Some(dp))
     } else {
         (None, Vec::new(), None)
     };
 
     let t_ref_dp = Instant::now();
-    let base_dp = Dataplane::from_snapshot(&base_ref_snapshot);
+    let base_dp = build_dataplane_arc(&base_ref_snapshot, false);
     prof_phase("2_ref_dataplane", t_ref_dp.elapsed());
 
     PreparedScenario {
@@ -11823,12 +12051,108 @@ fn prepare_scenario(path: &Path, defer_fast_dp: bool) -> PreparedScenario {
         base_emit,
         base_ref_snapshot,
         base_ref_neutrals,
+        base_ref_trees,
         base_fast_snapshot,
         base_fast_neutrals,
         base_fast_dp,
         base_dp,
         priority: scenario_lpt_priority(path),
     }
+}
+
+fn collect_modified_core_devices(ps: &PreparedScenario) -> BTreeSet<usize> {
+    let mut modified_core_devs = BTreeSet::new();
+    for pert in &ps.scenario.perturbations {
+        for rep in pert.replace_cli.iter().chain(pert.replace_clis.iter()) {
+            if let Some(dev_idx) = ps
+                .base_devices
+                .iter()
+                .position(|d| d.name == rep.device && matches!(d.platform, DevicePlatform::Core(_)))
+            {
+                modified_core_devs.insert(dev_idx);
+            }
+        }
+    }
+    modified_core_devs
+}
+
+fn build_scenario_work_items(scen_idx: usize, ps: &PreparedScenario) -> Vec<(u64, WorkItem)> {
+    let mut work: Vec<(u64, WorkItem)> = Vec::new();
+    let base_prio = ps.priority;
+    let is_v2 = ps.scenario.schema_version >= 2;
+    let is_heavy = base_prio >= 3_000_000 || ps.scenario.checks.len() >= 15;
+    let boost = if is_heavy { 15_000_000 } else { 0 };
+
+    if is_v2 {
+        work.push((boost + base_prio + 50, WorkItem::BaseRefVerify { scen_idx }));
+    }
+    if is_heavy {
+        for (check_idx, check) in ps.scenario.checks.iter().enumerate() {
+            let q = check.question.as_str();
+            let bonus = if is_self_contained_check(q) {
+                2_000
+            } else if q == "reachability" {
+                500
+            } else {
+                100
+            };
+            work.push((
+                boost + base_prio + bonus,
+                WorkItem::BaseRefCheck {
+                    scen_idx,
+                    check_idx,
+                },
+            ));
+            if is_v2 && !is_self_contained_check(q) {
+                work.push((
+                    boost + base_prio + bonus.saturating_sub(50),
+                    WorkItem::BaseFastCheck {
+                        scen_idx,
+                        check_idx,
+                    },
+                ));
+            }
+        }
+    } else {
+        work.push((
+            boost + base_prio + 100,
+            WorkItem::BaseRefChecksAll { scen_idx },
+        ));
+        if is_v2 {
+            work.push((
+                boost + base_prio + 90,
+                WorkItem::BaseFastChecksAll { scen_idx },
+            ));
+        }
+    }
+
+    if is_v2 && !ps.scenario.perturbations.is_empty() {
+        for dev_idx in collect_modified_core_devices(ps) {
+            work.push((
+                boost + base_prio + 30,
+                WorkItem::BaseDeviceWorkflow { scen_idx, dev_idx },
+            ));
+        }
+    }
+
+    for pert_idx in 0..ps.scenario.perturbations.len() {
+        if is_v2 {
+            work.push((
+                boost + base_prio + 20,
+                WorkItem::PertWorkflow { scen_idx, pert_idx },
+            ));
+            work.push((
+                boost + base_prio + 300,
+                WorkItem::PertFast { scen_idx, pert_idx },
+            ));
+        }
+        work.push((
+            boost + base_prio + 600,
+            WorkItem::PertRefAndFork { scen_idx, pert_idx },
+        ));
+    }
+
+    work
 }
 
 #[derive(Clone, Copy)]
@@ -11864,16 +12188,59 @@ fn run_single_check_profiled(
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
-    match *item {
+fn is_parallel_threshold_path(p: &Path) -> bool {
+    matches!(
+        p.file_stem().and_then(|s| s.to_str()),
+        Some("clos_scale_fast_paths_mcdc")
+    )
+}
+
+fn with_base_tree(
+    ps: &PreparedScenario,
+    dev_idx: usize,
+    platform: Platform,
+    label: &str,
+    dev_name: &str,
+    base_text: &str,
+    f: impl FnOnce(&Tree),
+) {
+    if let Some(Some((p, tree))) = ps.base_ref_trees.get(dev_idx)
+        && *p == platform
+    {
+        f(tree);
+    } else {
+        let owned = Tree::from_str(platform, base_text).unwrap_or_else(|err| {
+            panic!("scenario '{label}': base Tree::from_str failed for '{dev_name}': {err}")
+        });
+        f(&owned);
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn execute_work_item(
+    files: &[PathBuf],
+    prepared_slots: &[OnceLock<PreparedScenario>],
+    queue: &WorkQueue,
+    item: WorkItem,
+) {
+    match item {
+        WorkItem::PrepareScenario { scen_idx } => {
+            let path = &files[scen_idx];
+            let ps = prepare_scenario(path);
+            let items = build_scenario_work_items(scen_idx, &ps);
+            assert!(
+                prepared_slots[scen_idx].set(ps).is_ok(),
+                "scenario {scen_idx} prepared twice"
+            );
+            queue.push_many(items);
+        }
         WorkItem::EngineInvariants => {
             let t_eng = Instant::now();
             verify_engine_invariants();
             prof_phase("12_engine_invariants", t_eng.elapsed());
         }
         WorkItem::BaseRefVerify { scen_idx } => {
-            let ps = &prepared[scen_idx];
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
             if ps.scenario.schema_version >= 2 {
                 let t_acl = Instant::now();
                 verify_snapshot_acl_store(&ps.scenario.name, &ps.base_ref_snapshot);
@@ -11887,11 +12254,36 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
                 prof_phase("3b_verify_dp_ir_engines", t_ir.elapsed());
             }
         }
+        WorkItem::BaseDeviceWorkflow { scen_idx, dev_idx } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            let base_dev = &ps.base_devices[dev_idx];
+            if let DevicePlatform::Core(platform) = base_dev.platform {
+                let t_wf = Instant::now();
+                with_base_tree(
+                    ps,
+                    dev_idx,
+                    platform,
+                    &ps.scenario.name,
+                    &base_dev.name,
+                    &base_dev.text,
+                    |base_tree| {
+                        verify_base_device_workflow(
+                            &ps.scenario.name,
+                            &base_dev.name,
+                            platform,
+                            &base_dev.text,
+                            base_tree,
+                        );
+                    },
+                );
+                prof_phase("11_pert_workflow", t_wf.elapsed());
+            }
+        }
         WorkItem::BaseRefCheck {
             scen_idx,
             check_idx,
         } => {
-            let ps = &prepared[scen_idx];
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
             let is_v2 = ps.scenario.schema_version >= 2;
             run_single_check_profiled(
                 &ps.scenario.name,
@@ -11904,7 +12296,7 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
             );
         }
         WorkItem::BaseRefChecksAll { scen_idx } => {
-            let ps = &prepared[scen_idx];
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
             let is_v2 = ps.scenario.schema_version >= 2;
             for check in &ps.scenario.checks {
                 run_single_check_profiled(
@@ -11922,7 +12314,7 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
             scen_idx,
             check_idx,
         } => {
-            let ps = &prepared[scen_idx];
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
             let (Some(fast_snapshot), Some(fast_dataplane)) =
                 (&ps.base_fast_snapshot, &ps.base_fast_dp)
             else {
@@ -11938,7 +12330,7 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
             );
         }
         WorkItem::BaseFastChecksAll { scen_idx } => {
-            let ps = &prepared[scen_idx];
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
             let (Some(fast_snapshot), Some(fast_dataplane)) =
                 (&ps.base_fast_snapshot, &ps.base_fast_dp)
             else {
@@ -11956,7 +12348,7 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
             }
         }
         WorkItem::PertWorkflow { scen_idx, pert_idx } => {
-            let ps = &prepared[scen_idx];
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
             if ps.scenario.schema_version < 2 {
                 return;
             }
@@ -11969,23 +12361,35 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
             );
             let pert_label = format!("{}::{}", ps.scenario.name, pert.id);
             let t_wf = Instant::now();
-            for (base_dev, pert_dev) in ps.base_devices.iter().zip(pert_devices.iter()) {
+            for (dev_idx, (base_dev, pert_dev)) in
+                ps.base_devices.iter().zip(pert_devices.iter()).enumerate()
+            {
                 if base_dev.text != pert_dev.text
                     && let DevicePlatform::Core(platform) = pert_dev.platform
                 {
-                    verify_perturbation_workflow(
+                    with_base_tree(
+                        ps,
+                        dev_idx,
+                        platform,
                         &pert_label,
                         &pert_dev.name,
-                        platform,
                         &base_dev.text,
-                        &pert_dev.text,
+                        |base_tree| {
+                            verify_perturbation_workflow_diff(
+                                &pert_label,
+                                &pert_dev.name,
+                                platform,
+                                base_tree,
+                                &pert_dev.text,
+                            );
+                        },
                     );
                 }
             }
             prof_phase("11_pert_workflow", t_wf.elapsed());
         }
         WorkItem::PertRefAndFork { scen_idx, pert_idx } => {
-            let ps = &prepared[scen_idx];
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
             let pert = &ps.scenario.perturbations[pert_idx];
             let (pert_devices, pert_edges) = apply_perturbation(
                 &ps.scenario.name,
@@ -12003,7 +12407,7 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
             };
 
             let t_snap = Instant::now();
-            let (ref_snapshot, _) = build_snapshot_with_cache(
+            let (ref_snapshot, _, _) = build_snapshot_with_cache(
                 &pert_label,
                 &ps.scenario,
                 &pert_devices,
@@ -12011,13 +12415,27 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
                 LoweringMode::Full,
                 pert_emit,
                 Some(&cache),
+                None,
+                false,
             );
             prof_phase("1_ref_snapshot", t_snap.elapsed());
+            let ref_snapshot = Arc::new(ref_snapshot);
             let t_dp = Instant::now();
-            let ref_dataplane = Dataplane::from_snapshot(&ref_snapshot);
+            let ref_dataplane = Arc::new(build_dataplane_arc(&ref_snapshot, false));
             prof_phase("2_ref_dataplane", t_dp.elapsed());
 
             if is_v2 {
+                let is_heavy = ps.priority >= 3_000_000 || ps.scenario.checks.len() >= 15;
+                let boost = if is_heavy { 15_000_000 } else { 0 };
+                queue.push_many([(
+                    boost + ps.priority + 700,
+                    WorkItem::PertForkAndDiff {
+                        scen_idx,
+                        pert_idx,
+                        ref_snapshot: Arc::clone(&ref_snapshot),
+                        ref_dataplane: Arc::clone(&ref_dataplane),
+                    },
+                )]);
                 let t_acl = Instant::now();
                 verify_snapshot_acl_store(&pert_label, &ref_snapshot);
                 prof_phase("3a_verify_acl_store", t_acl.elapsed());
@@ -12037,41 +12455,48 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
                     },
                 );
             }
-
-            if is_v2 {
-                let fork_label = format!("{pert_label}[fork]");
-                let t_fork = Instant::now();
-                let forked_dp = ps.base_dp.fork_with_snapshot(&ref_snapshot);
-                prof_phase("8_fork_dataplane", t_fork.elapsed());
-                for check in &pert.checks {
-                    run_single_check_profiled(
-                        &fork_label,
-                        &ref_snapshot,
-                        &forked_dp,
-                        check,
-                        CheckRunKind::Fork,
-                    );
-                }
-
-                let t_diff = Instant::now();
-                let _diff_routes =
-                    DifferentialRoutesQuestion::new().execute(&ref_dataplane, &ps.base_dp);
-                for check in &pert.checks {
-                    if check.question == "reachability" {
-                        let start = parse_start_location(&check.params);
-                        let headers = parse_header_constraint(&check.params);
-                        let _diff_reach = DifferentialReachabilityQuestion::new()
-                            .with_start_location(start)
-                            .with_headers(headers)
-                            .execute(&ps.base_dp, &ref_dataplane)
-                            .expect("differential_reachability execute");
-                    }
-                }
-                prof_phase("10_diff_routes_reach", t_diff.elapsed());
+        }
+        WorkItem::PertForkAndDiff {
+            scen_idx,
+            pert_idx,
+            ref_snapshot,
+            ref_dataplane,
+        } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            let pert = &ps.scenario.perturbations[pert_idx];
+            let pert_label = format!("{}::{}", ps.scenario.name, pert.id);
+            let fork_label = format!("{pert_label}[fork]");
+            let t_fork = Instant::now();
+            let forked_dp = ps.base_dp.fork_with_snapshot(&ref_snapshot);
+            prof_phase("8_fork_dataplane", t_fork.elapsed());
+            for check in &pert.checks {
+                run_single_check_profiled(
+                    &fork_label,
+                    &ref_snapshot,
+                    &forked_dp,
+                    check,
+                    CheckRunKind::Fork,
+                );
             }
+
+            let t_diff = Instant::now();
+            let _diff_routes =
+                DifferentialRoutesQuestion::new().execute(&ref_dataplane, &ps.base_dp);
+            for check in &pert.checks {
+                if check.question == "reachability" {
+                    let start = parse_start_location(&check.params);
+                    let headers = parse_header_constraint(&check.params);
+                    let _diff_reach = DifferentialReachabilityQuestion::new()
+                        .with_start_location(start)
+                        .with_headers(headers)
+                        .execute(&ps.base_dp, &ref_dataplane)
+                        .expect("differential_reachability execute");
+                }
+            }
+            prof_phase("10_diff_routes_reach", t_diff.elapsed());
         }
         WorkItem::PertFast { scen_idx, pert_idx } => {
-            let ps = &prepared[scen_idx];
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
             if ps.scenario.schema_version < 2 {
                 return;
             }
@@ -12089,7 +12514,7 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
                 base_require_identical_emit: false,
             };
             let t_fast_snap = Instant::now();
-            let (fast_snapshot, _) = build_snapshot_with_cache(
+            let (fast_snapshot, _, _) = build_snapshot_with_cache(
                 &pert_label,
                 &ps.scenario,
                 &pert_devices,
@@ -12097,10 +12522,13 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
                 LoweringMode::ActiveOnly,
                 false,
                 Some(&cache),
+                None,
+                false,
             );
             prof_phase("5_fast_snapshot", t_fast_snap.elapsed());
+            let fast_snapshot = Arc::new(fast_snapshot);
             let t_fast_dp = Instant::now();
-            let fast_dataplane = Dataplane::from_snapshot_lazy(&fast_snapshot);
+            let fast_dataplane = build_dataplane_arc(&fast_snapshot, true);
             prof_phase("6_fast_dataplane", t_fast_dp.elapsed());
             for check in &pert.checks {
                 run_single_check_profiled(
@@ -12115,78 +12543,13 @@ fn execute_work_item(prepared: &[PreparedScenario], item: &WorkItem) {
     }
 }
 
-fn build_work_queue(prepared: &[PreparedScenario]) -> Vec<(u64, WorkItem)> {
-    let mut work: Vec<(u64, WorkItem)> = Vec::new();
-    work.push((1_000, WorkItem::EngineInvariants));
-
-    for (scen_idx, ps) in prepared.iter().enumerate() {
-        let base_prio = ps.priority;
-        let is_v2 = ps.scenario.schema_version >= 2;
-        let is_heavy = base_prio >= 3_000_000 || ps.scenario.checks.len() >= 15;
-
-        if is_v2 {
-            work.push((base_prio + 50, WorkItem::BaseRefVerify { scen_idx }));
-        }
-        if is_heavy {
-            for (check_idx, check) in ps.scenario.checks.iter().enumerate() {
-                let q = check.question.as_str();
-                let bonus = if q == "reachability" || is_self_contained_check(q) {
-                    500
-                } else {
-                    100
-                };
-                work.push((
-                    base_prio + bonus,
-                    WorkItem::BaseRefCheck {
-                        scen_idx,
-                        check_idx,
-                    },
-                ));
-                if is_v2 && !is_self_contained_check(q) {
-                    work.push((
-                        base_prio + bonus.saturating_sub(50),
-                        WorkItem::BaseFastCheck {
-                            scen_idx,
-                            check_idx,
-                        },
-                    ));
-                }
-            }
-        } else {
-            work.push((base_prio + 100, WorkItem::BaseRefChecksAll { scen_idx }));
-            if is_v2 {
-                work.push((base_prio + 90, WorkItem::BaseFastChecksAll { scen_idx }));
-            }
-        }
-
-        for pert_idx in 0..ps.scenario.perturbations.len() {
-            if is_v2 {
-                work.push((
-                    base_prio + 20,
-                    WorkItem::PertWorkflow { scen_idx, pert_idx },
-                ));
-                work.push((base_prio + 300, WorkItem::PertFast { scen_idx, pert_idx }));
-            }
-            work.push((
-                base_prio + 600,
-                WorkItem::PertRefAndFork { scen_idx, pert_idx },
-            ));
-        }
-    }
-
-    work.sort_by_key(|a| std::cmp::Reverse(a.0));
-    work
-}
-
-fn print_scenario_profile(phase1_dur: Duration, defer_dur: Duration, phase2_dur: Duration) {
+fn print_scenario_profile(total_wall: Duration) {
     let Some(p) = profiler() else {
         return;
     };
     eprintln!(
-        "\n=== SCENARIO PROFILE: WALL PHASES ===\n  phase1_prepare: {:.1} ms | parallel_threshold_dp: {:.1} ms | phase2_work: {:.1} ms",
-        phase1_dur.as_secs_f64() * 1000.0,
-        defer_dur.as_secs_f64() * 1000.0,
-        phase2_dur.as_secs_f64() * 1000.0,
+        "\n=== SCENARIO PROFILE: WALL ===\n  unified_pipeline: {:.1} ms",
+        total_wall.as_secs_f64() * 1000.0,
     );
     let g = p.lock().expect("prof");
     eprintln!("\n=== SCENARIO PROFILE: PHASES ===");
@@ -12705,78 +13068,51 @@ fn run_all_native_declarative_json_scenarios() {
         .map_or(4, std::num::NonZeroUsize::get)
         .min(files.len());
 
-    // Phase 1: Prepare all base snapshots & base dataplanes in parallel (LPT order,
-    // exactly `workers` threads, zero nested thread oversubscription).
-    let is_parallel_threshold_path = |p: &Path| {
-        matches!(
-            p.file_stem().and_then(|s| s.to_str()),
-            Some("clos_scale_fast_paths_mcdc" | "dataplane_control_fib_minesweeper_deep_mcdc")
-        )
-    };
-    let phase1_t0 = Instant::now();
-    let prepared_slots: Vec<Mutex<Option<PreparedScenario>>> =
-        (0..files.len()).map(|_| Mutex::new(None)).collect();
-    let next_prep = AtomicUsize::new(0);
+    // Unified pipelined priority work queue: heaviest scenarios prepare at t=0
+    // and immediately enqueue their Phase 2 checks/perturbations so all worker
+    // threads stay saturated with zero serial barriers between phases.
+    let total_t0 = Instant::now();
+    let prepared_slots: Vec<OnceLock<PreparedScenario>> =
+        (0..files.len()).map(|_| OnceLock::new()).collect();
+    let queue = WorkQueue::new();
+    let mut initial_work: Vec<(u64, WorkItem)> = Vec::with_capacity(files.len() + 1);
+    initial_work.push((1_000, WorkItem::EngineInvariants));
+    for (scen_idx, path) in files.iter().enumerate() {
+        let prio = 10_000_000 + scenario_lpt_priority(path);
+        initial_work.push((prio, WorkItem::PrepareScenario { scen_idx }));
+    }
+    queue.push_many(initial_work);
+
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
-                loop {
-                    let idx = next_prep.fetch_add(1, Ordering::Relaxed);
-                    if idx >= files.len() {
-                        break;
-                    }
-                    let defer_fast = is_parallel_threshold_path(&files[idx]);
-                    let ps = prepare_scenario(&files[idx], defer_fast);
-                    *prepared_slots[idx].lock().expect("prep slot") = Some(ps);
+                while let Some(item) = queue.pop() {
+                    let guard = InFlightGuard::new(&queue);
+                    execute_work_item(&files, &prepared_slots, &queue, item);
+                    guard.complete();
                 }
             });
         }
     });
-    let phase1_dur = phase1_t0.elapsed();
-    let mut prepared: Vec<PreparedScenario> = prepared_slots
-        .into_iter()
-        .map(|slot| slot.into_inner().expect("prep slot").expect("prepared"))
-        .collect();
+    let total_wall = total_t0.elapsed();
 
-    // Build deferred fast dataplanes with `TEST_PARALLEL_THRESHOLD=2` cleanly without
-    // competing against outer scenario workers (exercising all parallel worker
-    // branches in `hier_config_dataplane` with zero thread oversubscription).
-    let defer_t0 = Instant::now();
+    // Exercise parallel worker branches in `hier_config_dataplane` cleanly with
+    // `TEST_PARALLEL_THRESHOLD=2` and zero competing outer scenario threads.
     {
         let _guard = ParallelThresholdGuard::set(2);
-        for ps in &mut prepared {
-            if ps.base_fast_dp.is_none()
+        for (idx, path) in files.iter().enumerate() {
+            if is_parallel_threshold_path(path)
+                && let Some(ps) = prepared_slots[idx].get()
                 && let Some(snap) = &ps.base_fast_snapshot
             {
                 let t0 = Instant::now();
-                ps.base_fast_dp = Some(Dataplane::from_snapshot_lazy(snap));
+                let _dp = Dataplane::from_snapshot_lazy(snap);
                 prof_phase("6_fast_dataplane", t0.elapsed());
             }
         }
     }
-    let defer_dur = defer_t0.elapsed();
 
-    // Phase 2: Flatten all remaining independent work items across all scenarios
-    // (heaviest scenarios & perturbations first) and drain with `workers` threads.
-    let work = build_work_queue(&prepared);
-    let phase2_t0 = Instant::now();
-    let next_work = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
-                loop {
-                    let idx = next_work.fetch_add(1, Ordering::Relaxed);
-                    if idx >= work.len() {
-                        break;
-                    }
-                    execute_work_item(&prepared, &work[idx].1);
-                }
-            });
-        }
-    });
-    let phase2_dur = phase2_t0.elapsed();
-
-    print_scenario_profile(phase1_dur, defer_dur, phase2_dur);
+    print_scenario_profile(total_wall);
 }
 
 #[test]
