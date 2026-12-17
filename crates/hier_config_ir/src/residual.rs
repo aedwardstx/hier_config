@@ -165,8 +165,17 @@ impl ResidualConfig {
     }
 
     /// Creates an empty [`ResidualConfig`] tagged with `platform`.
+    ///
+    /// Uses a lightweight empty `Driver` (`DriverRules::default()`) instead of
+    /// cloning the full `~28.5 KiB` stock ruleset, keeping memory overhead near
+    /// zero for thousands of devices loaded with `retain_residual = false`.
     pub fn empty_for_platform(platform: Platform) -> Self {
-        let driver = (*Driver::cached_for_platform(platform)).clone();
+        let driver = Driver {
+            platform,
+            rules: DriverRules::default(),
+            negation_prefix: "no ".to_string(),
+            declaration_prefix: String::new(),
+        };
         Self {
             source_platform: Some(platform),
             tree: Tree::new(driver),

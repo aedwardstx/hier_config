@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use hier_config_ir::routing::evaluate_redistribution_policy_with_interface;
@@ -1098,65 +1099,65 @@ pub(crate) fn compute_initial_packed_ribs(
         .map(|(name, dev)| (name, &dev.model))
         .collect();
 
-    for batch in devices.chunks(RIB_CHUNK_SIZE) {
-        let workers = crate::parallel_worker_count(batch.len());
-        let batch_ribs: Vec<(String, EvaluatedDeviceRibs)> = if workers <= 1 {
-            batch
-                .iter()
-                .map(|&(device_name, model)| {
-                    (
-                        device_name.clone(),
-                        evaluate_initial_device_ribs(model, tracks),
-                    )
-                })
-                .collect()
-        } else {
-            let sub_chunk = batch.len().div_ceil(workers);
-            std::thread::scope(|s| {
-                let handles: Vec<_> = batch
-                    .chunks(sub_chunk)
-                    .map(|chunk| {
-                        s.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|&(device_name, model)| {
-                                    (
-                                        device_name.clone(),
-                                        evaluate_initial_device_ribs(model, tracks),
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                let mut results = Vec::with_capacity(batch.len());
-                for h in handles {
-                    results.extend(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+    let workers = crate::parallel_worker_count(devices.len());
+    let mut pack_one = |device_name: String, device_ribs: EvaluatedDeviceRibs| {
+        let packed_vrfs = match device_ribs {
+            EvaluatedDeviceRibs::AlreadyInterned(packed) => packed,
+            EvaluatedDeviceRibs::PrePacked(prepacked) => {
+                let mut packed_vrfs = BTreeMap::new();
+                for (vrf, (mut packed, hash, samples)) in prepacked {
+                    rib_cache.intern_rib_with_fingerprint(&mut packed, hash, samples);
+                    packed_vrfs.insert(vrf, packed);
                 }
-                results
-            })
+                packed_vrfs
+            }
+            EvaluatedDeviceRibs::Direct(direct_vrfs) => {
+                let cache_opt = (snapshot.devices().len() >= 64).then_some(&mut rib_cache);
+                pack_device_direct_vrfs_opt(direct_vrfs, &mut route_arena, cache_opt)
+            }
+            EvaluatedDeviceRibs::Fallback(vrf_ribs) => {
+                pack_device_vrfs(&vrf_ribs, &mut route_arena, &mut rib_cache)
+            }
         };
-        for (device_name, device_ribs) in batch_ribs {
-            let packed_vrfs = match device_ribs {
-                EvaluatedDeviceRibs::AlreadyInterned(packed) => packed,
-                EvaluatedDeviceRibs::PrePacked(prepacked) => {
-                    let mut packed_vrfs = BTreeMap::new();
-                    for (vrf, (mut packed, hash, samples)) in prepacked {
-                        rib_cache.intern_rib_with_fingerprint(&mut packed, hash, samples);
-                        packed_vrfs.insert(vrf, packed);
-                    }
-                    packed_vrfs
-                }
-                EvaluatedDeviceRibs::Direct(direct_vrfs) => {
-                    let cache_opt = (snapshot.devices().len() >= 64).then_some(&mut rib_cache);
-                    pack_device_direct_vrfs_opt(direct_vrfs, &mut route_arena, cache_opt)
-                }
-                EvaluatedDeviceRibs::Fallback(vrf_ribs) => {
-                    pack_device_vrfs(&vrf_ribs, &mut route_arena, &mut rib_cache)
-                }
-            };
-            packed_ribs.insert(device_name, packed_vrfs);
+        packed_ribs.insert(device_name, packed_vrfs);
+    };
+
+    if workers <= 1 {
+        for &(device_name, model) in &devices {
+            pack_one(
+                device_name.clone(),
+                evaluate_initial_device_ribs(model, tracks),
+            );
         }
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let devices_ref = devices.as_slice();
+        std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(String, EvaluatedDeviceRibs)>(
+                workers.saturating_mul(2),
+            );
+            for _ in 0..workers {
+                let tx_w = tx.clone();
+                let next_ref = &next_idx;
+                s.spawn(move || {
+                    loop {
+                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= devices_ref.len() {
+                            break;
+                        }
+                        let (device_name, model) = devices_ref[i];
+                        let ribs = evaluate_initial_device_ribs(model, tracks);
+                        if tx_w.send((device_name.clone(), ribs)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            for (device_name, device_ribs) in rx {
+                pack_one(device_name, device_ribs);
+            }
+        });
     }
 
     for (host_name, host) in snapshot.hosts() {
@@ -2851,6 +2852,7 @@ pub(crate) fn compute_single_vrf_bgp_backup_rib(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_bgp_batch(
     batch: &[usize],
+    workers: usize,
     bctx: &BgpPrecomputedContext,
     snapshot: &NetworkSnapshot,
     packed_ribs: &PackedRibMap,
@@ -2859,7 +2861,7 @@ fn evaluate_bgp_batch(
     prev_bgp_all: &PackedBgpTableMap,
     peer_export_cache: Option<&PeerExportCache>,
 ) -> Vec<BgpProcessOutcome> {
-    let workers = crate::parallel_worker_count(batch.len());
+    let workers = workers.min(batch.len());
     if workers <= 1 {
         let mut nh_cache = BgpNhResolutionCache::new();
         let mut attr_cache = BgpAttrCache::new();
@@ -2881,31 +2883,37 @@ fn evaluate_bgp_batch(
             })
             .collect();
     }
-    let sub_chunk = batch.len().div_ceil(workers);
+    let next_pos = AtomicUsize::new(0);
     std::thread::scope(|s| {
-        let handles: Vec<_> = batch
-            .chunks(sub_chunk)
-            .map(|chunk| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next_ref = &next_pos;
                 s.spawn(move || {
                     let mut nh_cache = BgpNhResolutionCache::new();
                     let mut attr_cache = BgpAttrCache::new();
-                    chunk
-                        .iter()
-                        .filter_map(|&idx| {
-                            evaluate_bgp_process(
-                                &bctx.processes[idx],
-                                bctx,
-                                snapshot,
-                                packed_ribs,
-                                route_arena,
-                                prev_bgp,
-                                prev_bgp_all,
-                                peer_export_cache,
-                                &mut nh_cache,
-                                &mut attr_cache,
-                            )
-                        })
-                        .collect::<Vec<_>>()
+                    let mut local = Vec::new();
+                    loop {
+                        let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if pos >= batch.len() {
+                            break;
+                        }
+                        let idx = batch[pos];
+                        if let Some(outcome) = evaluate_bgp_process(
+                            &bctx.processes[idx],
+                            bctx,
+                            snapshot,
+                            packed_ribs,
+                            route_arena,
+                            prev_bgp,
+                            prev_bgp_all,
+                            peer_export_cache,
+                            &mut nh_cache,
+                            &mut attr_cache,
+                        ) {
+                            local.push(outcome);
+                        }
+                    }
+                    local
                 })
             })
             .collect();
@@ -3126,9 +3134,12 @@ fn step_bgp_tables_dirty(
     let mut next_mp_overrides: Vec<(NodeVrfKey, Option<PackedBgpTable>)> = Vec::new();
     let mut next_all_overrides: Vec<(NodeVrfKey, Option<PackedBgpTable>)> = Vec::new();
 
-    for batch in dirty_indices.chunks(BGP_CHUNK_SIZE) {
+    let workers = crate::parallel_worker_count(dirty_indices.len());
+    let bgp_batch_size = workers.saturating_mul(2).clamp(16, BGP_CHUNK_SIZE);
+    for batch in dirty_indices.chunks(bgp_batch_size) {
         let outcomes = evaluate_bgp_batch(
             batch,
+            workers,
             bctx,
             snapshot,
             packed_ribs,
@@ -6125,12 +6136,18 @@ fn evaluate_cached_bgp_advertisement_with_import(
             return None;
         }
     }
+    if let Some(dl) = &nbr.distribute_list_in
+        && !distribute_list_permits(device_model, dl, prefix)
+    {
+        return None;
+    }
+    let has_import_policy = nbr.import_policy.is_some() || !nbr.import_policy_chain.is_empty();
     let mut ctx = RoutePolicyContext {
         prefix,
         local_preference: cached.local_preference,
         metric: cached.med,
         as_path: cached.exported_attrs.as_path.to_vec(),
-        communities: if cached.exported_attrs.communities.is_empty() {
+        communities: if !has_import_policy || cached.exported_attrs.communities.is_empty() {
             BTreeSet::new()
         } else {
             (*cached.exported_attrs.communities).clone()
@@ -6169,29 +6186,31 @@ fn evaluate_cached_bgp_advertisement_with_import(
     }
     ctx.next_hop = Some(advertised_nh);
 
-    if let Some(dl) = &nbr.distribute_list_in
-        && !distribute_list_permits(device_model, dl, prefix)
-    {
-        return None;
-    }
     if let Some(fl) = &nbr.filter_list_in
         && !filter_list_permits(device_model, fl, &ctx.as_path)
     {
         return None;
     }
 
-    let nh_iface = nh_cache.resolve_egress_iface(local_rib, route_arena, advertised_nh);
-    if !apply_neighbor_policy(
-        device_model,
-        nbr.import_policy.as_deref(),
-        &nbr.import_policy_chain,
-        &mut ctx,
-        nh_iface,
-    ) {
-        return None;
+    if has_import_policy {
+        let nh_iface = nh_cache.resolve_egress_iface(local_rib, route_arena, advertised_nh);
+        if !apply_neighbor_policy(
+            device_model,
+            nbr.import_policy.as_deref(),
+            &nbr.import_policy_chain,
+            &mut ctx,
+            nh_iface,
+        ) {
+            return None;
+        }
     }
+    let effective_communities = if has_import_policy {
+        &ctx.communities
+    } else {
+        cached.exported_attrs.communities.as_ref()
+    };
     if session_kind == BgpSessionKind::ExternalEbgp
-        && has_graceful_shutdown_community(&ctx.communities)
+        && has_graceful_shutdown_community(effective_communities)
     {
         ctx.local_preference = 0;
     }
@@ -6213,7 +6232,15 @@ fn evaluate_cached_bgp_advertisement_with_import(
         nh_cache,
     )?;
 
-    let attrs = attr_cache.intern_owned(ctx.as_path, confed_as_path, ctx.communities);
+    let attrs = if has_import_policy {
+        attr_cache.intern_owned(ctx.as_path, confed_as_path, ctx.communities)
+    } else {
+        attr_cache.intern(
+            ctx.as_path,
+            confed_as_path,
+            Arc::clone(&cached.exported_attrs.communities),
+        )
+    };
 
     Some(ConvBgpRoute {
         prefix,
@@ -6588,13 +6615,17 @@ pub(crate) fn longest_prefix_match_packed<'a>(
                     count += 1;
                 }
                 let masked = hier_config_simd::mask_ipv4_prefix_lengths_simd(ip_bits, lens);
+                let ids = route_arena.prefixes.lookup_v4_batch8(masked, lens, count);
                 for idx in 0..count {
-                    let prefix = IpPrefix::V4(
-                        Ipv4Prefix::new(Ipv4Addr::from_bits(masked[idx]), lens[idx])
-                            .unwrap_or_else(|_| unreachable!()),
-                    );
-                    let hits = packed.lookup_prefix(prefix, route_arena);
+                    let Some(prefix_id) = ids[idx] else {
+                        continue;
+                    };
+                    let hits = packed.lookup_prefix_id(prefix_id);
                     if !hits.is_empty() {
+                        let prefix = IpPrefix::V4(
+                            Ipv4Prefix::new(Ipv4Addr::from_bits(masked[idx]), lens[idx])
+                                .unwrap_or_else(|_| unreachable!()),
+                        );
                         return Some((prefix, hits));
                     }
                 }

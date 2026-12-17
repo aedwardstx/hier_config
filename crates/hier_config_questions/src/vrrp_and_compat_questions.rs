@@ -636,7 +636,7 @@ impl BgpEdgesQuestion {
     /// Compiles a [`Dataplane`] from `snapshot` and executes `bgpEdges`.
     #[must_use]
     pub fn execute_snapshot(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let dataplane = Dataplane::from_snapshot(snapshot);
+        let dataplane = Dataplane::from_snapshot_lazy(snapshot);
         self.execute(&dataplane)
     }
 }
@@ -748,7 +748,7 @@ impl OspfEdgesQuestion {
     /// Compiles a [`Dataplane`] from `snapshot` and executes `ospfEdges`.
     #[must_use]
     pub fn execute_snapshot(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let dataplane = Dataplane::from_snapshot(snapshot);
+        let dataplane = Dataplane::from_snapshot_lazy(snapshot);
         self.execute(&dataplane)
     }
 }

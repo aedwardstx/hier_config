@@ -142,6 +142,22 @@
       "expect": {
         "min_rows": 1
       }
+    },
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "fgt-fw2",
+        "start_interface": "port1",
+        "src_ip": "203.0.113.50",
+        "dst_ip": "198.51.100.10",
+        "ip_protocol": "tcp",
+        "src_port": 51234,
+        "dst_port": 443,
+        "bidirectional": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
     }
   ]
 }

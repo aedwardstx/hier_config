@@ -934,6 +934,17 @@ impl NeutralConfig {
         self.shrink_interfaces_and_acls();
         self.shrink_routing_and_policies();
         self.shrink_firewall_and_services();
+        self.structure_references.shrink_to_fit();
+    }
+
+    /// Drops raw `line_text` strings from [`Self::structure_references`] to
+    /// reduce steady-state memory footprint when `retain_residual = false`,
+    /// preserving `target` and `context` so hygiene queries stay accurate.
+    pub fn strip_structure_ref_line_text(&mut self) {
+        for r in &mut self.structure_references {
+            r.line_text = None;
+        }
+        self.structure_references.shrink_to_fit();
     }
 
     fn shrink_interfaces_and_acls(&mut self) {

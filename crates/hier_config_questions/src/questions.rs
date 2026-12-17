@@ -1340,8 +1340,8 @@ impl DifferentialReachabilityQuestion {
         reference: &NetworkSnapshot,
         candidate: &NetworkSnapshot,
     ) -> Result<AnswerTable, QuestionError> {
-        let ref_dp = Dataplane::from_snapshot(reference);
-        let cand_dp = Dataplane::from_snapshot(candidate);
+        let ref_dp = Dataplane::from_snapshot_lazy(reference);
+        let cand_dp = Dataplane::from_snapshot_lazy(candidate);
         self.execute(&ref_dp, &cand_dp)
     }
 

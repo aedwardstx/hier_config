@@ -8384,4 +8384,60 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     .with_ignore_filters(true)
     .execute(&dp);
     assert!(!empty_pp.to_answer_table().is_empty());
+
+    // Exercise Tier 0 scale optimizations: strip_structure_ref_line_text,
+    // ResidualConfig::empty_for_platform zero-rules driver, parallel initial RIB
+    // streaming + parallel BGP AtomicUsize work-stealing (>= 64 devices).
+    let mut ref_cfg = NeutralConfig::new();
+    ref_cfg.structure_references.push(hier_config_ir::StructureRef {
+        target: hier_config_ir::StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"),
+        context: "interface Gi0/0".to_string(),
+        line_text: Some("ip access-group EDGE_IN in".to_string()),
+    });
+    ref_cfg.strip_structure_ref_line_text();
+    assert!(ref_cfg.structure_references[0].line_text.is_none());
+
+    let mut par_snap = NetworkSnapshot::new();
+    for idx in 0u8..68 {
+        let mut m = NeutralConfig::new();
+        let mut lo = hier_config_ir::NeutralInterface::new("Loopback0");
+        lo.ipv4_addresses
+            .push(Ipv4Prefix::new(Ipv4Addr::new(10, 200, 0, idx + 1), 32).expect("lo"));
+        m.interfaces.insert("Loopback0".to_string(), lo);
+        let mut eth = hier_config_ir::NeutralInterface::new("GigabitEthernet0/0");
+        eth.ipv4_addresses
+            .push(Ipv4Prefix::new(Ipv4Addr::new(10, 201, 0, idx + 1), 24).expect("eth"));
+        m.interfaces.insert("GigabitEthernet0/0".to_string(), eth);
+        let mut bgp = hier_config_ir::BgpProcess::new(65000 + u32::from(idx));
+        bgp.networks.push(IpPrefix::V4(
+            Ipv4Prefix::new(Ipv4Addr::new(10, 200, 0, idx + 1), 32).expect("net"),
+        ));
+        if idx > 0 {
+            let mut nbr =
+                hier_config_ir::BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 201, 0, 1)));
+            nbr.remote_as = Some(65000);
+            bgp.neighbors.insert(nbr.peer_ip, nbr);
+        } else {
+            for peer_idx in 1u8..68 {
+                let mut nbr = hier_config_ir::BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(
+                    10,
+                    201,
+                    0,
+                    peer_idx + 1,
+                )));
+                nbr.remote_as = Some(65000 + u32::from(peer_idx));
+                bgp.neighbors.insert(nbr.peer_ip, nbr);
+            }
+        }
+        m.bgp_processes.push(bgp);
+        par_snap = par_snap.with_device(
+            format!("par-r{idx}"),
+            NeutralDeviceConfig::new(
+                m,
+                hier_config_ir::ResidualConfig::empty_for_platform(Platform::CiscoIos),
+            ),
+        );
+    }
+    let par_dp = Dataplane::from_snapshot_lazy(&par_snap);
+    assert!(par_dp.ribs().contains_key("par-r0"));
 }

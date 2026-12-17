@@ -147,8 +147,10 @@ fn parse_and_lower_single(
         hier_config_ir::lower_tree_with_codec_opts(&tree, codec, lower_opts)
             .map_err(|err| err.to_string())
     } else {
-        let model = hier_config_ir::lower_tree_model_only_with_codec_opts(tree, codec, lower_opts)
-            .map_err(|err| err.to_string())?;
+        let mut model =
+            hier_config_ir::lower_tree_model_only_with_codec_opts(tree, codec, lower_opts)
+                .map_err(|err| err.to_string())?;
+        model.strip_structure_ref_line_text();
         Ok(NeutralDeviceConfig::new(
             model,
             ResidualConfig::empty_for_platform(effective_platform),
@@ -178,6 +180,8 @@ fn load_batch_parallel_inner(
         order.sort_by_cached_key(|&idx| {
             std::cmp::Reverse(std::fs::metadata(&work[idx].2).map_or(0, |m| m.len()))
         });
+    } else {
+        order.sort_by_cached_key(|&idx| std::cmp::Reverse(work[idx].2.len()));
     }
 
     let next_pos = AtomicUsize::new(0);

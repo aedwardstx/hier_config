@@ -672,6 +672,45 @@
       "expect": {
         "min_rows": 1
       }
+    },
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.9.20",
+        "ip_protocol": "tcp",
+        "src_port": 51001,
+        "dst_port": 80,
+        "bidirectional": false
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "10.70.1.50",
+        "dst_ip": "203.0.114.10",
+        "ip_protocol": "tcp",
+        "src_port": 51003,
+        "dst_port": 443,
+        "bidirectional": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resiliency_issues",
+      "params": {
+        "min_bandwidth_bps": 10000000000
+      },
+      "expect": {
+        "min_rows": 1
+      }
     }
   ],
   "perturbations": [

@@ -1,0 +1,370 @@
+{
+  "schema_version": 2,
+  "name": "parallel_fleet_convergence_mcdc",
+  "description": "66-device dual-homed hub-and-spoke eBGP scenario exercising parallel initial RIB streaming, parallel BGP AtomicUsize work-stealing, and SharedRibCache interning.",
+  "provenance": {
+    "source": "native_tier0_scale",
+    "target_features": [
+      "parallel_rib_streaming",
+      "parallel_bgp_convergence",
+      "shared_rib_cache"
+    ]
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "hub-0",
+      "platform": "cisco_ios",
+      "config": "hostname hub-0\ninterface Loopback0\n ip address 10.200.0.1 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.1 255.255.255.0\nrouter bgp 65000\n bgp router-id 10.200.0.1\n network 10.200.0.1 mask 255.255.255.255\n neighbor 10.201.0.3 remote-as 65002\n neighbor 10.201.0.4 remote-as 65003\n neighbor 10.201.0.5 remote-as 65004\n neighbor 10.201.0.6 remote-as 65005\n neighbor 10.201.0.7 remote-as 65006\n neighbor 10.201.0.8 remote-as 65007\n neighbor 10.201.0.9 remote-as 65008\n neighbor 10.201.0.10 remote-as 65009\n neighbor 10.201.0.11 remote-as 65010\n neighbor 10.201.0.12 remote-as 65011\n neighbor 10.201.0.13 remote-as 65012\n neighbor 10.201.0.14 remote-as 65013\n neighbor 10.201.0.15 remote-as 65014\n neighbor 10.201.0.16 remote-as 65015\n neighbor 10.201.0.17 remote-as 65016\n neighbor 10.201.0.18 remote-as 65017\n neighbor 10.201.0.19 remote-as 65018\n neighbor 10.201.0.20 remote-as 65019\n neighbor 10.201.0.21 remote-as 65020\n neighbor 10.201.0.22 remote-as 65021\n neighbor 10.201.0.23 remote-as 65022\n neighbor 10.201.0.24 remote-as 65023\n neighbor 10.201.0.25 remote-as 65024\n neighbor 10.201.0.26 remote-as 65025\n neighbor 10.201.0.27 remote-as 65026\n neighbor 10.201.0.28 remote-as 65027\n neighbor 10.201.0.29 remote-as 65028\n neighbor 10.201.0.30 remote-as 65029\n neighbor 10.201.0.31 remote-as 65030\n neighbor 10.201.0.32 remote-as 65031\n neighbor 10.201.0.33 remote-as 65032\n neighbor 10.201.0.34 remote-as 65033\n neighbor 10.201.0.35 remote-as 65034\n neighbor 10.201.0.36 remote-as 65035\n neighbor 10.201.0.37 remote-as 65036\n neighbor 10.201.0.38 remote-as 65037\n neighbor 10.201.0.39 remote-as 65038\n neighbor 10.201.0.40 remote-as 65039\n neighbor 10.201.0.41 remote-as 65040\n neighbor 10.201.0.42 remote-as 65041\n neighbor 10.201.0.43 remote-as 65042\n neighbor 10.201.0.44 remote-as 65043\n neighbor 10.201.0.45 remote-as 65044\n neighbor 10.201.0.46 remote-as 65045\n neighbor 10.201.0.47 remote-as 65046\n neighbor 10.201.0.48 remote-as 65047\n neighbor 10.201.0.49 remote-as 65048\n neighbor 10.201.0.50 remote-as 65049\n neighbor 10.201.0.51 remote-as 65050\n neighbor 10.201.0.52 remote-as 65051\n neighbor 10.201.0.53 remote-as 65052\n neighbor 10.201.0.54 remote-as 65053\n neighbor 10.201.0.55 remote-as 65054\n neighbor 10.201.0.56 remote-as 65055\n neighbor 10.201.0.57 remote-as 65056\n neighbor 10.201.0.58 remote-as 65057\n neighbor 10.201.0.59 remote-as 65058\n neighbor 10.201.0.60 remote-as 65059\n neighbor 10.201.0.61 remote-as 65060\n neighbor 10.201.0.62 remote-as 65061\n neighbor 10.201.0.63 remote-as 65062\n neighbor 10.201.0.64 remote-as 65063\n neighbor 10.201.0.65 remote-as 65064\n neighbor 10.201.0.66 remote-as 65065\n"
+    },
+    {
+      "name": "hub-1",
+      "platform": "cisco_ios",
+      "config": "hostname hub-1\ninterface Loopback0\n ip address 10.200.0.2 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.2 255.255.255.0\nrouter bgp 65001\n bgp router-id 10.200.0.2\n network 10.200.0.2 mask 255.255.255.255\n neighbor 10.201.0.3 remote-as 65002\n neighbor 10.201.0.4 remote-as 65003\n neighbor 10.201.0.5 remote-as 65004\n neighbor 10.201.0.6 remote-as 65005\n neighbor 10.201.0.7 remote-as 65006\n neighbor 10.201.0.8 remote-as 65007\n neighbor 10.201.0.9 remote-as 65008\n neighbor 10.201.0.10 remote-as 65009\n neighbor 10.201.0.11 remote-as 65010\n neighbor 10.201.0.12 remote-as 65011\n neighbor 10.201.0.13 remote-as 65012\n neighbor 10.201.0.14 remote-as 65013\n neighbor 10.201.0.15 remote-as 65014\n neighbor 10.201.0.16 remote-as 65015\n neighbor 10.201.0.17 remote-as 65016\n neighbor 10.201.0.18 remote-as 65017\n neighbor 10.201.0.19 remote-as 65018\n neighbor 10.201.0.20 remote-as 65019\n neighbor 10.201.0.21 remote-as 65020\n neighbor 10.201.0.22 remote-as 65021\n neighbor 10.201.0.23 remote-as 65022\n neighbor 10.201.0.24 remote-as 65023\n neighbor 10.201.0.25 remote-as 65024\n neighbor 10.201.0.26 remote-as 65025\n neighbor 10.201.0.27 remote-as 65026\n neighbor 10.201.0.28 remote-as 65027\n neighbor 10.201.0.29 remote-as 65028\n neighbor 10.201.0.30 remote-as 65029\n neighbor 10.201.0.31 remote-as 65030\n neighbor 10.201.0.32 remote-as 65031\n neighbor 10.201.0.33 remote-as 65032\n neighbor 10.201.0.34 remote-as 65033\n neighbor 10.201.0.35 remote-as 65034\n neighbor 10.201.0.36 remote-as 65035\n neighbor 10.201.0.37 remote-as 65036\n neighbor 10.201.0.38 remote-as 65037\n neighbor 10.201.0.39 remote-as 65038\n neighbor 10.201.0.40 remote-as 65039\n neighbor 10.201.0.41 remote-as 65040\n neighbor 10.201.0.42 remote-as 65041\n neighbor 10.201.0.43 remote-as 65042\n neighbor 10.201.0.44 remote-as 65043\n neighbor 10.201.0.45 remote-as 65044\n neighbor 10.201.0.46 remote-as 65045\n neighbor 10.201.0.47 remote-as 65046\n neighbor 10.201.0.48 remote-as 65047\n neighbor 10.201.0.49 remote-as 65048\n neighbor 10.201.0.50 remote-as 65049\n neighbor 10.201.0.51 remote-as 65050\n neighbor 10.201.0.52 remote-as 65051\n neighbor 10.201.0.53 remote-as 65052\n neighbor 10.201.0.54 remote-as 65053\n neighbor 10.201.0.55 remote-as 65054\n neighbor 10.201.0.56 remote-as 65055\n neighbor 10.201.0.57 remote-as 65056\n neighbor 10.201.0.58 remote-as 65057\n neighbor 10.201.0.59 remote-as 65058\n neighbor 10.201.0.60 remote-as 65059\n neighbor 10.201.0.61 remote-as 65060\n neighbor 10.201.0.62 remote-as 65061\n neighbor 10.201.0.63 remote-as 65062\n neighbor 10.201.0.64 remote-as 65063\n neighbor 10.201.0.65 remote-as 65064\n neighbor 10.201.0.66 remote-as 65065\n"
+    },
+    {
+      "name": "spoke-0",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-0\ninterface Loopback0\n ip address 10.200.0.3 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.3 255.255.255.0\nrouter bgp 65002\n bgp router-id 10.200.0.3\n network 10.200.0.3 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-1",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-1\ninterface Loopback0\n ip address 10.200.0.4 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.4 255.255.255.0\nrouter bgp 65003\n bgp router-id 10.200.0.4\n network 10.200.0.4 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-2",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-2\ninterface Loopback0\n ip address 10.200.0.5 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.5 255.255.255.0\nrouter bgp 65004\n bgp router-id 10.200.0.5\n network 10.200.0.5 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-3",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-3\ninterface Loopback0\n ip address 10.200.0.6 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.6 255.255.255.0\nrouter bgp 65005\n bgp router-id 10.200.0.6\n network 10.200.0.6 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-4",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-4\ninterface Loopback0\n ip address 10.200.0.7 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.7 255.255.255.0\nrouter bgp 65006\n bgp router-id 10.200.0.7\n network 10.200.0.7 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-5",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-5\ninterface Loopback0\n ip address 10.200.0.8 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.8 255.255.255.0\nrouter bgp 65007\n bgp router-id 10.200.0.8\n network 10.200.0.8 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-6",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-6\ninterface Loopback0\n ip address 10.200.0.9 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.9 255.255.255.0\nrouter bgp 65008\n bgp router-id 10.200.0.9\n network 10.200.0.9 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-7",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-7\ninterface Loopback0\n ip address 10.200.0.10 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.10 255.255.255.0\nrouter bgp 65009\n bgp router-id 10.200.0.10\n network 10.200.0.10 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-8",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-8\ninterface Loopback0\n ip address 10.200.0.11 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.11 255.255.255.0\nrouter bgp 65010\n bgp router-id 10.200.0.11\n network 10.200.0.11 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-9",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-9\ninterface Loopback0\n ip address 10.200.0.12 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.12 255.255.255.0\nrouter bgp 65011\n bgp router-id 10.200.0.12\n network 10.200.0.12 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-10",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-10\ninterface Loopback0\n ip address 10.200.0.13 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.13 255.255.255.0\nrouter bgp 65012\n bgp router-id 10.200.0.13\n network 10.200.0.13 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-11",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-11\ninterface Loopback0\n ip address 10.200.0.14 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.14 255.255.255.0\nrouter bgp 65013\n bgp router-id 10.200.0.14\n network 10.200.0.14 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-12",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-12\ninterface Loopback0\n ip address 10.200.0.15 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.15 255.255.255.0\nrouter bgp 65014\n bgp router-id 10.200.0.15\n network 10.200.0.15 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-13",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-13\ninterface Loopback0\n ip address 10.200.0.16 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.16 255.255.255.0\nrouter bgp 65015\n bgp router-id 10.200.0.16\n network 10.200.0.16 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-14",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-14\ninterface Loopback0\n ip address 10.200.0.17 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.17 255.255.255.0\nrouter bgp 65016\n bgp router-id 10.200.0.17\n network 10.200.0.17 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-15",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-15\ninterface Loopback0\n ip address 10.200.0.18 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.18 255.255.255.0\nrouter bgp 65017\n bgp router-id 10.200.0.18\n network 10.200.0.18 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-16",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-16\ninterface Loopback0\n ip address 10.200.0.19 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.19 255.255.255.0\nrouter bgp 65018\n bgp router-id 10.200.0.19\n network 10.200.0.19 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-17",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-17\ninterface Loopback0\n ip address 10.200.0.20 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.20 255.255.255.0\nrouter bgp 65019\n bgp router-id 10.200.0.20\n network 10.200.0.20 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-18",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-18\ninterface Loopback0\n ip address 10.200.0.21 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.21 255.255.255.0\nrouter bgp 65020\n bgp router-id 10.200.0.21\n network 10.200.0.21 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-19",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-19\ninterface Loopback0\n ip address 10.200.0.22 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.22 255.255.255.0\nrouter bgp 65021\n bgp router-id 10.200.0.22\n network 10.200.0.22 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-20",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-20\ninterface Loopback0\n ip address 10.200.0.23 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.23 255.255.255.0\nrouter bgp 65022\n bgp router-id 10.200.0.23\n network 10.200.0.23 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-21",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-21\ninterface Loopback0\n ip address 10.200.0.24 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.24 255.255.255.0\nrouter bgp 65023\n bgp router-id 10.200.0.24\n network 10.200.0.24 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-22",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-22\ninterface Loopback0\n ip address 10.200.0.25 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.25 255.255.255.0\nrouter bgp 65024\n bgp router-id 10.200.0.25\n network 10.200.0.25 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-23",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-23\ninterface Loopback0\n ip address 10.200.0.26 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.26 255.255.255.0\nrouter bgp 65025\n bgp router-id 10.200.0.26\n network 10.200.0.26 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-24",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-24\ninterface Loopback0\n ip address 10.200.0.27 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.27 255.255.255.0\nrouter bgp 65026\n bgp router-id 10.200.0.27\n network 10.200.0.27 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-25",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-25\ninterface Loopback0\n ip address 10.200.0.28 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.28 255.255.255.0\nrouter bgp 65027\n bgp router-id 10.200.0.28\n network 10.200.0.28 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-26",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-26\ninterface Loopback0\n ip address 10.200.0.29 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.29 255.255.255.0\nrouter bgp 65028\n bgp router-id 10.200.0.29\n network 10.200.0.29 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-27",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-27\ninterface Loopback0\n ip address 10.200.0.30 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.30 255.255.255.0\nrouter bgp 65029\n bgp router-id 10.200.0.30\n network 10.200.0.30 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-28",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-28\ninterface Loopback0\n ip address 10.200.0.31 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.31 255.255.255.0\nrouter bgp 65030\n bgp router-id 10.200.0.31\n network 10.200.0.31 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-29",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-29\ninterface Loopback0\n ip address 10.200.0.32 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.32 255.255.255.0\nrouter bgp 65031\n bgp router-id 10.200.0.32\n network 10.200.0.32 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-30",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-30\ninterface Loopback0\n ip address 10.200.0.33 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.33 255.255.255.0\nrouter bgp 65032\n bgp router-id 10.200.0.33\n network 10.200.0.33 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-31",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-31\ninterface Loopback0\n ip address 10.200.0.34 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.34 255.255.255.0\nrouter bgp 65033\n bgp router-id 10.200.0.34\n network 10.200.0.34 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-32",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-32\ninterface Loopback0\n ip address 10.200.0.35 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.35 255.255.255.0\nrouter bgp 65034\n bgp router-id 10.200.0.35\n network 10.200.0.35 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-33",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-33\ninterface Loopback0\n ip address 10.200.0.36 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.36 255.255.255.0\nrouter bgp 65035\n bgp router-id 10.200.0.36\n network 10.200.0.36 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-34",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-34\ninterface Loopback0\n ip address 10.200.0.37 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.37 255.255.255.0\nrouter bgp 65036\n bgp router-id 10.200.0.37\n network 10.200.0.37 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-35",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-35\ninterface Loopback0\n ip address 10.200.0.38 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.38 255.255.255.0\nrouter bgp 65037\n bgp router-id 10.200.0.38\n network 10.200.0.38 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-36",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-36\ninterface Loopback0\n ip address 10.200.0.39 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.39 255.255.255.0\nrouter bgp 65038\n bgp router-id 10.200.0.39\n network 10.200.0.39 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-37",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-37\ninterface Loopback0\n ip address 10.200.0.40 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.40 255.255.255.0\nrouter bgp 65039\n bgp router-id 10.200.0.40\n network 10.200.0.40 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-38",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-38\ninterface Loopback0\n ip address 10.200.0.41 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.41 255.255.255.0\nrouter bgp 65040\n bgp router-id 10.200.0.41\n network 10.200.0.41 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-39",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-39\ninterface Loopback0\n ip address 10.200.0.42 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.42 255.255.255.0\nrouter bgp 65041\n bgp router-id 10.200.0.42\n network 10.200.0.42 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-40",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-40\ninterface Loopback0\n ip address 10.200.0.43 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.43 255.255.255.0\nrouter bgp 65042\n bgp router-id 10.200.0.43\n network 10.200.0.43 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-41",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-41\ninterface Loopback0\n ip address 10.200.0.44 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.44 255.255.255.0\nrouter bgp 65043\n bgp router-id 10.200.0.44\n network 10.200.0.44 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-42",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-42\ninterface Loopback0\n ip address 10.200.0.45 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.45 255.255.255.0\nrouter bgp 65044\n bgp router-id 10.200.0.45\n network 10.200.0.45 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-43",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-43\ninterface Loopback0\n ip address 10.200.0.46 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.46 255.255.255.0\nrouter bgp 65045\n bgp router-id 10.200.0.46\n network 10.200.0.46 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-44",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-44\ninterface Loopback0\n ip address 10.200.0.47 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.47 255.255.255.0\nrouter bgp 65046\n bgp router-id 10.200.0.47\n network 10.200.0.47 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-45",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-45\ninterface Loopback0\n ip address 10.200.0.48 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.48 255.255.255.0\nrouter bgp 65047\n bgp router-id 10.200.0.48\n network 10.200.0.48 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-46",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-46\ninterface Loopback0\n ip address 10.200.0.49 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.49 255.255.255.0\nrouter bgp 65048\n bgp router-id 10.200.0.49\n network 10.200.0.49 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-47",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-47\ninterface Loopback0\n ip address 10.200.0.50 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.50 255.255.255.0\nrouter bgp 65049\n bgp router-id 10.200.0.50\n network 10.200.0.50 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-48",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-48\ninterface Loopback0\n ip address 10.200.0.51 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.51 255.255.255.0\nrouter bgp 65050\n bgp router-id 10.200.0.51\n network 10.200.0.51 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-49",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-49\ninterface Loopback0\n ip address 10.200.0.52 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.52 255.255.255.0\nrouter bgp 65051\n bgp router-id 10.200.0.52\n network 10.200.0.52 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-50",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-50\ninterface Loopback0\n ip address 10.200.0.53 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.53 255.255.255.0\nrouter bgp 65052\n bgp router-id 10.200.0.53\n network 10.200.0.53 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-51",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-51\ninterface Loopback0\n ip address 10.200.0.54 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.54 255.255.255.0\nrouter bgp 65053\n bgp router-id 10.200.0.54\n network 10.200.0.54 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-52",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-52\ninterface Loopback0\n ip address 10.200.0.55 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.55 255.255.255.0\nrouter bgp 65054\n bgp router-id 10.200.0.55\n network 10.200.0.55 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-53",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-53\ninterface Loopback0\n ip address 10.200.0.56 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.56 255.255.255.0\nrouter bgp 65055\n bgp router-id 10.200.0.56\n network 10.200.0.56 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-54",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-54\ninterface Loopback0\n ip address 10.200.0.57 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.57 255.255.255.0\nrouter bgp 65056\n bgp router-id 10.200.0.57\n network 10.200.0.57 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-55",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-55\ninterface Loopback0\n ip address 10.200.0.58 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.58 255.255.255.0\nrouter bgp 65057\n bgp router-id 10.200.0.58\n network 10.200.0.58 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-56",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-56\ninterface Loopback0\n ip address 10.200.0.59 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.59 255.255.255.0\nrouter bgp 65058\n bgp router-id 10.200.0.59\n network 10.200.0.59 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-57",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-57\ninterface Loopback0\n ip address 10.200.0.60 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.60 255.255.255.0\nrouter bgp 65059\n bgp router-id 10.200.0.60\n network 10.200.0.60 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-58",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-58\ninterface Loopback0\n ip address 10.200.0.61 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.61 255.255.255.0\nrouter bgp 65060\n bgp router-id 10.200.0.61\n network 10.200.0.61 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-59",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-59\ninterface Loopback0\n ip address 10.200.0.62 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.62 255.255.255.0\nrouter bgp 65061\n bgp router-id 10.200.0.62\n network 10.200.0.62 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-60",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-60\ninterface Loopback0\n ip address 10.200.0.63 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.63 255.255.255.0\nrouter bgp 65062\n bgp router-id 10.200.0.63\n network 10.200.0.63 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-61",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-61\ninterface Loopback0\n ip address 10.200.0.64 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.64 255.255.255.0\nrouter bgp 65063\n bgp router-id 10.200.0.64\n network 10.200.0.64 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-62",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-62\ninterface Loopback0\n ip address 10.200.0.65 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.65 255.255.255.0\nrouter bgp 65064\n bgp router-id 10.200.0.65\n network 10.200.0.65 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    },
+    {
+      "name": "spoke-63",
+      "platform": "cisco_ios",
+      "config": "hostname spoke-63\ninterface Loopback0\n ip address 10.200.0.66 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.201.0.66 255.255.255.0\nrouter bgp 65065\n bgp router-id 10.200.0.66\n network 10.200.0.66 mask 255.255.255.255\n neighbor 10.201.0.1 remote-as 65000\n neighbor 10.201.0.2 remote-as 65001\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "hub-0"
+        ]
+      },
+      "expect": {
+        "min_rows": 66
+      }
+    },
+    {
+      "question": "bgp_session_status",
+      "params": {
+        "nodes": [
+          "hub-0"
+        ]
+      },
+      "expect": {
+        "min_rows": 64
+      }
+    }
+  ]
+}

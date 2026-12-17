@@ -57,18 +57,6 @@
       "iface2": "port1"
     }
   ],
-  "hosts": [
-    {
-      "name": "app-host-1",
-      "ipv4": ["10.1.0.10/24"],
-      "gateway": "10.1.0.1"
-    },
-    {
-      "name": "dmz-web-1",
-      "ipv4": ["172.16.10.50/24"],
-      "gateway": "172.16.10.1"
-    }
-  ],
   "devices": [
     {
       "name": "site01-rtr",
@@ -93,12 +81,12 @@
     {
       "name": "core-1",
       "platform": "cisco_ios",
-      "config": "hostname core-1\ninterface Loopback0\n ip address 10.255.0.1 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.10.1.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/1\n ip address 10.10.2.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/2\n ip address 10.10.3.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/3\n ip address 10.10.4.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/4\n ip address 10.20.0.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/5\n ip address 10.20.1.1 255.255.255.252\n bandwidth 100000\nip route 10.1.0.0 255.255.255.0 10.10.1.2\nip route 172.16.10.0 255.255.255.0 10.20.0.2\nip route 172.16.10.0 255.255.255.0 10.20.1.2\nip route 198.18.0.0 255.255.255.0 10.20.0.2\nrouter bgp 65000\n bgp router-id 10.255.0.1\n neighbor 10.10.1.2 remote-as 65101\n neighbor 10.10.1.2 password MISMATCH_KEY\n neighbor 10.10.2.2 remote-as 65102\n neighbor 10.10.3.2 remote-as 65103\n neighbor 10.10.4.2 remote-as 65104\n"
+      "config": "hostname core-1\nip access-list extended CORE_IN\n deny tcp any any eq 23\n permit ip any any\ninterface Loopback0\n ip address 10.255.0.1 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.10.1.1 255.255.255.252\n ip access-group CORE_IN in\n bandwidth 10000000\ninterface GigabitEthernet0/1\n ip address 10.10.2.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/2\n ip address 10.10.3.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/3\n ip address 10.10.4.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/4\n ip address 10.20.0.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/5\n ip address 10.20.1.1 255.255.255.252\n bandwidth 100000\nip route 10.1.0.0 255.255.255.0 10.10.1.2\nip route 172.16.10.0 255.255.255.0 10.20.0.2\nip route 172.16.10.0 255.255.255.0 10.20.1.2\nip route 198.18.0.0 255.255.255.0 10.20.0.2\nrouter bgp 65000\n bgp router-id 10.255.0.1\n neighbor 10.10.1.2 remote-as 65101\n neighbor 10.10.1.2 password MISMATCH_KEY\n neighbor 10.10.2.2 remote-as 65102\n neighbor 10.10.3.2 remote-as 65103\n neighbor 10.10.4.2 remote-as 65104\n"
     },
     {
       "name": "fw-edge-1",
       "platform": "fortinet_fortios",
-      "config": "config system global\n    set hostname \"fw-edge-1\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.20.0.2 255.255.255.252\n    next\n    edit \"port2\"\n        set ip 172.16.10.1 255.255.255.0\n    next\nend\nconfig system zone\n    edit \"INSIDE\"\n        set interface \"port1\"\n    next\n    edit \"DMZ\"\n        set interface \"port2\"\n    next\nend\nconfig firewall vip\n    edit \"WEB_VIP\"\n        set extip 198.18.0.10\n        set mappedip 172.16.10.50\n        set extintf \"port1\"\n        set portforward enable\n        set protocol tcp\n        set extport 443\n        set mappedport 8443\n    next\nend\nconfig firewall ippool\n    edit \"SNAT_POOL\"\n        set startip 172.16.10.200\n        set endip 172.16.10.200\n    next\nend\nconfig router static\n    edit 1\n        set dst 10.0.0.0 255.0.0.0\n        set gateway 10.20.0.1\n        set device \"port1\"\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-https-dmz\"\n        set srcintf \"INSIDE\"\n        set dstintf \"DMZ\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set action accept\n        set service \"HTTPS\"\n        set nat enable\n        set poolname \"SNAT_POOL\"\n    next\n    edit 2\n        set name \"deny-telnet\"\n        set srcintf \"INSIDE\"\n        set dstintf \"DMZ\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set action deny\n        set service \"TELNET\"\n    next\nend\n"
+      "config": "config system global\n    set hostname \"fw-edge-1\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.20.0.2 255.255.255.252\n    next\n    edit \"port2\"\n        set ip 172.16.10.1 255.255.255.0\n    next\nend\nconfig system zone\n    edit \"INSIDE\"\n        set interface \"port1\"\n    next\n    edit \"DMZ\"\n        set interface \"port2\"\n    next\nend\nconfig firewall vip\n    edit \"WEB_VIP\"\n        set extip 198.18.0.10\n        set mappedip 172.16.10.50\n        set extintf \"port1\"\n        set portforward enable\n        set protocol tcp\n        set extport 443\n        set mappedport 443\n    next\nend\nconfig firewall ippool\n    edit \"SNAT_POOL\"\n        set startip 172.16.10.200\n        set endip 172.16.10.200\n    next\nend\nconfig router static\n    edit 1\n        set dst 10.0.0.0 255.0.0.0\n        set gateway 10.20.0.1\n        set device \"port1\"\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"deny-telnet\"\n        set srcintf \"INSIDE\"\n        set dstintf \"DMZ\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set action deny\n        set service \"TELNET\"\n    next\n    edit 2\n        set name \"allow-https-dmz\"\n        set srcintf \"INSIDE\"\n        set dstintf \"DMZ\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set action accept\n        set service \"HTTPS\"\n        set nat enable\n        set poolname \"SNAT_POOL\"\n    next\nend\n"
     },
     {
       "name": "fw-edge-2",
@@ -357,6 +345,26 @@
       },
       "expect": {
         "row_count": 0
+      }
+    },
+    {
+      "question": "route_leak_simulation",
+      "params": {
+        "target_node": "core-1",
+        "vrf": "CORP",
+        "scenario": "rfc1918"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "resiliency_issues",
+      "params": {
+        "min_bandwidth_bps": 10000000000
+      },
+      "expect": {
+        "min_rows": 1
       }
     }
   ]

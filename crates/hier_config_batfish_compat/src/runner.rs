@@ -321,7 +321,7 @@ impl BatfishSnapshotCache {
             return Ok(Arc::clone(existing));
         }
         let snap = loader.load(&canonical)?;
-        let dataplane = Dataplane::from_snapshot(&snap.snapshot);
+        let dataplane = Dataplane::from_snapshot_lazy(&snap.snapshot);
         let entry = Arc::new((snap, dataplane));
         self.entries.insert(canonical, Arc::clone(&entry));
         Ok(entry)
@@ -695,7 +695,7 @@ impl BatfishRefTestRunner {
         testrig_name: &str,
     ) -> Result<Vec<CaseResult>, RefTestError> {
         let loaded = self.loader.load(testrig_dir)?;
-        let dataplane = Dataplane::from_snapshot(&loaded.snapshot);
+        let dataplane = Dataplane::from_snapshot_lazy(&loaded.snapshot);
         let questions_dir = loaded.root.join("questions");
         if !questions_dir.is_dir() {
             return Ok(Vec::new());

@@ -47,6 +47,44 @@
         "dst_port": 443
       },
       "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "edge-v6",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.92.12.2",
+        "dst_ip": "10.92.99.1",
+        "ip_protocol": "tcp",
+        "src_port": 51000,
+        "dst_port": 443,
+        "bidirectional": true
+      },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "edge-v6",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "203.0.113.99",
+        "dst_ip": "10.92.99.1",
+        "ip_protocol": "tcp",
+        "src_port": 51001,
+        "dst_port": 443,
+        "bidirectional": false
+      },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "resiliency_issues",
+      "params": {},
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "site_symmetry",
+      "params": { "site_delimiter": "" },
+      "expect": { "row_count": 2 }
     }
   ],
   "perturbations": [

@@ -309,21 +309,32 @@ impl BddArena {
         self.gc_gen
     }
 
+    #[inline]
+    fn for_each_occupied_slot(ctrl: &[u64], slots: &[u32], mut f: impl FnMut(u32)) {
+        let (pairs, rem) = ctrl.as_chunks::<2>();
+        debug_assert!(rem.is_empty(), "BddArena ctrl word count must be even");
+        for (pair_idx, &[w0, w1]) in pairs.iter().enumerate() {
+            let mut group = [0u8; 16];
+            group[..8].copy_from_slice(&w0.to_le_bytes());
+            group[8..].copy_from_slice(&w1.to_le_bytes());
+            let mut occ = !hier_config_simd::probe_empty_group16_simd(&group);
+            let base = pair_idx << 4;
+            while occ != 0 {
+                let offset = occ.trailing_zeros() as usize;
+                occ &= occ - 1;
+                f(slots[base + offset]);
+            }
+        }
+    }
+
     fn mark_reachable_slots(&mut self, pinned_prefix: usize, roots: &[BddId], epoch: u16) {
         let mut stack: Vec<u32> = Vec::with_capacity(roots.len().saturating_mul(2));
         if pinned_prefix > 1 {
-            for (g, &w) in self.ctrl.iter().enumerate() {
-                let mut occ = (!w) & CTRL_EMPTY_WORD;
-                let base = g << 3;
-                while occ != 0 {
-                    let offset = (occ.trailing_zeros() >> 3) as usize;
-                    occ &= occ - 1;
-                    let slot = self.slots[base + offset];
-                    if (slot as usize) < pinned_prefix {
-                        stack.push(slot);
-                    }
+            Self::for_each_occupied_slot(&self.ctrl, &self.slots, |slot| {
+                if (slot as usize) < pinned_prefix {
+                    stack.push(slot);
                 }
-            }
+            });
         }
         for &root in roots {
             if !root.is_terminal() {
@@ -1131,18 +1142,12 @@ impl BddArena {
         let new_slots_len = self.slots.len().saturating_mul(2);
         let mut new_ctrl = vec![CTRL_EMPTY_WORD; new_slots_len >> 3];
         let mut new_slots = vec![EMPTY_SLOT; new_slots_len];
-        for (g, &w) in self.ctrl.iter().enumerate() {
-            let mut occ = (!w) & CTRL_EMPTY_WORD;
-            let base = g << 3;
-            while occ != 0 {
-                let offset = (occ.trailing_zeros() >> 3) as usize;
-                occ &= occ - 1;
-                let slot = self.slots[base + offset];
-                let node = self.nodes[slot as usize];
-                let hash = hash_node(node.var, node.low, node.high);
-                Self::insert_unique_slot(&mut new_ctrl, &mut new_slots, hash, slot);
-            }
-        }
+        let nodes = &self.nodes;
+        Self::for_each_occupied_slot(&self.ctrl, &self.slots, |slot| {
+            let node = nodes[slot as usize];
+            let hash = hash_node(node.var, node.low, node.high);
+            Self::insert_unique_slot(&mut new_ctrl, &mut new_slots, hash, slot);
+        });
         self.ctrl = new_ctrl;
         self.slots = new_slots;
     }

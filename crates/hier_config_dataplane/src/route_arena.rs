@@ -398,10 +398,10 @@ impl PrefixArena {
         self.len() == 0
     }
 
-    /// Looks up an existing [`PrefixId`] for `prefix` without inserting.
+    /// Looks up an already-canonicalized [`IpPrefix`] without re-masking.
+    #[inline]
     #[must_use]
-    pub fn lookup(&self, prefix: IpPrefix) -> Option<PrefixId> {
-        let canon = canonical_prefix(prefix);
+    pub fn lookup_canonical(&self, canon: IpPrefix) -> Option<PrefixId> {
         let mut cursor = Some(self);
         while let Some(layer) = cursor {
             if let Some(&id) = layer.index.get(&canon) {
@@ -410,6 +410,34 @@ impl PrefixArena {
             cursor = layer.parent.as_deref();
         }
         None
+    }
+
+    /// Looks up an existing [`PrefixId`] for `prefix` without inserting.
+    #[must_use]
+    pub fn lookup(&self, prefix: IpPrefix) -> Option<PrefixId> {
+        self.lookup_canonical(canonical_prefix(prefix))
+    }
+
+    /// Batch-looks up up to 8 already-masked IPv4 prefixes produced by
+    /// `hier_config_simd::mask_ipv4_prefix_lengths_simd`.
+    #[inline]
+    #[must_use]
+    pub fn lookup_v4_batch8(
+        &self,
+        masked_ips: [u32; 8],
+        lens: [u8; 8],
+        count: usize,
+    ) -> [Option<PrefixId>; 8] {
+        let mut out = [None; 8];
+        let n = count.min(8);
+        for i in 0..n {
+            let prefix = IpPrefix::V4(
+                hier_config_ir::Ipv4Prefix::new(Ipv4Addr::from_bits(masked_ips[i]), lens[i])
+                    .unwrap_or_else(|_| unreachable!()),
+            );
+            out[i] = self.lookup_canonical(prefix);
+        }
+        out
     }
 
     /// Interns `prefix` (canonicalized) and returns its stable [`PrefixId`].
