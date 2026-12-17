@@ -1791,25 +1791,27 @@ fn lower_routing_options_tokens(
             _ => {}
         }
     }
-    let (prefix, tail) = match rest {
+    let (effective_vrf, prefix, tail) = match rest {
         ["static", "route", prefix_str, tail @ ..] => {
             let Ok(v4) = prefix_str.parse::<Ipv4Prefix>() else {
                 return false;
             };
-            (IpPrefix::V4(v4), tail)
+            (vrf_name.to_string(), IpPrefix::V4(v4), tail)
         }
-        ["rib", rib_name, "static", "route", prefix_str, tail @ ..]
-            if rib_name.ends_with("inet6.0") =>
-        {
-            let Ok(v6) = prefix_str.parse::<Ipv6Prefix>() else {
+        ["rib", rib_name, "static", "route", prefix_str, tail @ ..] => {
+            let Ok(pfx) = prefix_str.parse::<IpPrefix>() else {
                 return false;
             };
-            (IpPrefix::V6(v6), tail)
+            let (rib_vrf, _is_non_default) = resolve_junos_rib_table(vrf_name, rib_name);
+            if rib_vrf != DEFAULT_VRF {
+                ensure_vrf(model, &rib_vrf);
+            }
+            (rib_vrf, pfx, tail)
         }
         _ => return false,
     };
 
-    let key = (vrf_name.to_string(), prefix);
+    let key = (effective_vrf, prefix);
     if !state.routes.contains_key(&key) {
         state.route_order.push(key.clone());
     }
@@ -3195,9 +3197,26 @@ fn emit_global_static_routes(tree: &mut Tree, routes: &[StaticRoute]) -> Result<
     Ok(())
 }
 
+fn emit_vrf_static_routes(
+    tree: &mut Tree,
+    vrf_name: &str,
+    static_routes: &[StaticRoute],
+) -> Result<(), RenderError> {
+    for route in static_routes {
+        if route.vrf == vrf_name {
+            emit_single_static_route(tree, Some(vrf_name), route)?;
+        }
+    }
+    Ok(())
+}
+
 fn emit_routing_instances(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for vrf in model.vrfs.values() {
         let name = &vrf.name;
+        if is_junos_non_default_rib_name(name) {
+            emit_vrf_static_routes(tree, name, &model.static_routes)?;
+            continue;
+        }
         tree.add_child(
             tree.root,
             &format!("set routing-instances {name} instance-type virtual-router"),
@@ -3265,11 +3284,7 @@ fn emit_routing_instances(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
                 )?;
             }
         }
-        for route in &model.static_routes {
-            if route.vrf == *name {
-                emit_single_static_route(tree, Some(name), route)?;
-            }
-        }
+        emit_vrf_static_routes(tree, name, &model.static_routes)?;
     }
     Ok(())
 }
@@ -3329,6 +3344,9 @@ fn emit_single_static_route(
         (None, IpPrefix::V4(p)) => format!("set routing-options static route {p}"),
         (None, IpPrefix::V6(p)) => {
             format!("set routing-options rib inet6.0 static route {p}")
+        }
+        (Some(rib), p) if is_junos_non_default_rib_name(rib) => {
+            format!("set routing-options rib {rib} static route {p}")
         }
         (Some(v), IpPrefix::V4(p)) => {
             format!("set routing-instances {v} routing-options static route {p}")
@@ -4655,7 +4673,7 @@ fn emit_routing_options_globals(tree: &mut Tree, model: &NeutralConfig) -> Resul
             )?;
         }
     }
-    crate::ospf_vrf_codecs::emit_junos_rib_groups(tree, model)?;
+    emit_junos_rib_groups_local(tree, model)?;
     crate::aaa_snmp_codecs::emit_junos_aaa_snmp(tree, model)?;
     Ok(())
 }
@@ -5678,6 +5696,111 @@ fn normalize_junos_master_rib(rib: &str) -> &str {
     }
 }
 
+/// Returns `true` if `name` is a Junos non-default RIB table name such as
+/// `inet.2`, `inet6.2`, `VRF.inet.123`, `VRF.inet6.123`, or `mpls.0` (#3050).
+#[must_use]
+pub fn is_junos_non_default_rib_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if matches!(trimmed, "mpls.0" | "iso.0" | "inetflow.0" | "inet6flow.0") {
+        return true;
+    }
+    let suffix = trimmed
+        .strip_prefix("inet.")
+        .or_else(|| trimmed.strip_prefix("inet6."))
+        .or_else(|| {
+            trimmed
+                .rsplit_once(".inet.")
+                .filter(|(prefix, _)| !prefix.is_empty())
+                .map(|(_, num)| num)
+        })
+        .or_else(|| {
+            trimmed
+                .rsplit_once(".inet6.")
+                .filter(|(prefix, _)| !prefix.is_empty())
+                .map(|(_, num)| num)
+        });
+    suffix
+        .is_some_and(|num| !num.is_empty() && num != "0" && num.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn resolve_junos_rib_table(context_vrf: &str, rib_name: &str) -> (String, bool) {
+    let norm = normalize_junos_master_rib(rib_name.trim());
+    if norm == "inet.0" || norm == "inet6.0" {
+        return (context_vrf.to_string(), false);
+    }
+    if let Some(prefix_vrf) = norm
+        .strip_suffix(".inet.0")
+        .or_else(|| norm.strip_suffix(".inet6.0"))
+        && !prefix_vrf.is_empty()
+    {
+        return (prefix_vrf.to_string(), false);
+    }
+    if context_vrf != DEFAULT_VRF && !norm.starts_with(&format!("{context_vrf}.")) {
+        return (format!("{context_vrf}.{norm}"), true);
+    }
+    (norm.to_string(), true)
+}
+
+fn vrf_to_junos_rib_name_preserving_non_default(vrf: &str) -> String {
+    if vrf == DEFAULT_VRF {
+        "inet.0".to_string()
+    } else if is_junos_non_default_rib_name(vrf) {
+        vrf.to_string()
+    } else {
+        format!("{vrf}.inet.0")
+    }
+}
+
+fn emit_junos_rib_groups_local(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for rg in model.rib_groups.values() {
+        if let Some(src) = &rg.source_vrf {
+            let exp_rib = vrf_to_junos_rib_name_preserving_non_default(src);
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set routing-options rib-groups {} export-rib {exp_rib}",
+                    rg.name
+                ),
+                false,
+                false,
+            )?;
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set routing-options rib-groups {} import-rib {exp_rib}",
+                    rg.name
+                ),
+                false,
+                false,
+            )?;
+        }
+        for target in &rg.target_vrfs {
+            let imp_rib = vrf_to_junos_rib_name_preserving_non_default(target);
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set routing-options rib-groups {} import-rib {imp_rib}",
+                    rg.name
+                ),
+                false,
+                false,
+            )?;
+        }
+        if let Some(pol) = &rg.import_policy {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set routing-options rib-groups {} import-policy {pol}",
+                    rg.name
+                ),
+                false,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn lower_junos_rib_groups_defensive(
     rest: &[&str],
     line_text: &str,
@@ -5711,6 +5834,9 @@ fn lower_junos_rib_groups_defensive(
         }
         ["rib-groups", name, "export-rib", rib] => {
             let norm = normalize_junos_master_rib(rib);
+            if is_junos_non_default_rib_name(norm) {
+                ensure_vrf(model, norm);
+            }
             let normalized = ["rib-groups", *name, "export-rib", norm];
             crate::ospf_vrf_codecs::lower_junos_rib_group_tokens(&normalized, line_text, model)
         }
@@ -5722,7 +5848,11 @@ fn lower_junos_rib_groups_defensive(
             for &tok in ribs {
                 let cleaned = tok.trim_matches(|c| c == '[' || c == ']');
                 if !cleaned.is_empty() {
-                    normalized.push(normalize_junos_master_rib(cleaned));
+                    let norm = normalize_junos_master_rib(cleaned);
+                    if is_junos_non_default_rib_name(norm) {
+                        ensure_vrf(model, norm);
+                    }
+                    normalized.push(norm);
                 }
             }
             if normalized.len() == 3 {
