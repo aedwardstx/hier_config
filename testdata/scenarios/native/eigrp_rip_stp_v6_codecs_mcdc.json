@@ -1,0 +1,302 @@
+{
+  "schema_version": 2,
+  "name": "eigrp_rip_stp_v6_codecs_mcdc",
+  "description": "Multi-vendor (Cisco IOS, Cisco NX-OS, Arista EOS, Cisco IOS-XR, Juniper Junos, Aruba AOS-CX, HP ProCurve) scenario exercising eigrp_rip_codecs, stp_codecs, ipv6_routing_codecs, and ospf_vrf_codecs with EIGRP/RIP/OSPF/OSPFv3/MP-BGP IPv6/STP/VRF-leaking and 2 single-flip MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-r1\nipv6 unicast-routing\nvlan 10\n  name USERS\nvlan 20\n  name MGMT\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10,20 priority 4096\nvrf definition CORP\n  rd 65001:100\n  address-family ipv4\n    route-target import 65001:100\n    route-target export 65001:100\n  import map VRF-IMP\n  export map VRF-EXP\nroute-map VRF-IMP permit 10\nroute-map VRF-EXP permit 10\nroute-map RM-V6-IN permit 10\nroute-map RM-V6-OUT permit 10\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/0\n  description EIGRP and OSPFv3 to nxos-r2\n  bandwidth 1000000\n  delay 10\n  ip address 10.1.12.1 255.255.255.252\n  ip router eigrp 100\n  ipv6 address 2001:db8:12::1/64\n  ipv6 ospf 1 area 0\n  ipv6 ospf cost 10\ninterface GigabitEthernet0/1\n  description RIP OSPF OSPFv3 to eos-r3\n  ip address 10.1.13.1 255.255.255.252\n  ip ospf network point-to-point\n  ip ospf hello-interval 5\n  ip ospf dead-interval 20\n  ipv6 address 2001:db8:13::1/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/2\n  description eBGP v4 and v6 to xr-r4\n  ip address 10.1.14.1 255.255.255.252\n  ipv6 address 2001:db8:14::1/64\ninterface GigabitEthernet0/3\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20\n  spanning-tree cost 4\n  spanning-tree port-priority 64\n  spanning-tree guard root\ninterface GigabitEthernet0/4\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20\n  spanning-tree cost 4\ninterface GigabitEthernet0/5\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20\ninterface Vlan10\n  ip address 10.10.10.1 255.255.255.0\n  ipv6 address 2001:db8:10::1/64\nrouter eigrp 100\n  eigrp router-id 10.255.0.1\n  metric weights 0 1 0 1 0 0\n  network 10.1.12.0 0.0.0.3\n  network 10.255.0.1 0.0.0.0\n  passive-interface default\n  no passive-interface GigabitEthernet0/0\n  redistribute connected\n  redistribute static\n  distance eigrp 90 170\n  address-family ipv4 vrf CORP\n    network 10.199.1.0 0.0.0.255\n    redistribute connected\nrouter rip\n  version 2\n  network 10.1.13.0\n  passive-interface default\n  no passive-interface GigabitEthernet0/1\n  redistribute connected\n  redistribute static\n  distance 120\nrouter ospf 1\n  router-id 10.255.0.1\n  network 10.1.13.0 0.0.0.3 area 0\n  network 10.255.0.1 0.0.0.0 area 0\n  area 1 stub no-summary\n  area 2 nssa no-redistribution default-information-originate\n  area 0 range 10.255.0.0 255.255.255.0\n  default-information originate always metric 10 metric-type 1\n  max-metric router-lsa\n  redistribute static subnets metric 20 metric-type 1\nipv6 router ospf 1\n  router-id 10.255.0.1\n  passive-interface Loopback0\n  area 1 stub\n  redistribute connected\n  redistribute static\nrouter bgp 65001\n  bgp router-id 10.255.0.1\n  neighbor 10.1.14.2 remote-as 65004\n  neighbor 2001:db8:14::2 remote-as 65004\n  network 10.255.0.1 mask 255.255.255.255\n  network 10.10.10.0 mask 255.255.255.0\n  address-family ipv6 unicast\n    network 2001:db8:100::/48\n    network 2001:db8:ff::1/128\n    neighbor 2001:db8:14::2 activate\n    neighbor 2001:db8:14::2 next-hop-self\n    neighbor 2001:db8:14::2 route-map RM-V6-IN in\n    neighbor 2001:db8:14::2 route-map RM-V6-OUT out\n    redistribute connected\n    redistribute static\n  exit-address-family\nip route 10.99.1.0 255.255.255.0 Null0\nipv6 route 2001:db8:100::/48 Null0\nipv6 route 2001:db8:400::/48 2001:db8:14::2\n"
+    },
+    {
+      "name": "nxos-r2",
+      "platform": "CISCO_NXOS",
+      "config": "hostname nxos-r2\nvlan 10\n  name USERS\nvlan 20\n  name MGMT\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 8192\nroute-map RM-V6-IN permit 10\nroute-map RM-V6-OUT permit 10\ninterface loopback0\n  ip address 10.255.0.2/32\n  ipv6 address 2001:db8:ff::2/128\n  ipv6 router ospfv3 1 area 0.0.0.0\n  ospfv3 passive-interface\ninterface Ethernet1/1\n  no switchport\n  bandwidth 1000000\n  delay 10\n  ip address 10.1.12.2/30\n  ip router eigrp 100\n  ipv6 address 2001:db8:12::2/64\n  ipv6 router ospfv3 1 area 0.0.0.0\n  ospfv3 cost 10\ninterface Ethernet1/2\n  switchport\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20\n  spanning-tree cost 4\ninterface Ethernet1/3\n  switchport\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20\n  spanning-tree cost 4\ninterface Ethernet1/4\n  switchport\n  switchport mode access\n  switchport access vlan 10\n  spanning-tree port type edge\n  spanning-tree bpduguard enable\ninterface Vlan10\n  ip address 10.10.10.2/24\n  ipv6 address 2001:db8:10::2/64\nrouter eigrp 100\n  eigrp router-id 10.255.0.2\n  network 10.1.12.0/30\n  network 10.255.0.2/32\n  redistribute connected\nrouter ospfv3 1\n  router-id 10.255.0.2\n  redistribute direct\n  redistribute static\nrouter bgp 65002\n  router-id 10.255.0.2\n  address-family ipv6 unicast\n    network 2001:db8:200::/48\n    redistribute direct\n  neighbor 2001:db8:12::1 remote-as 65001\n    address-family ipv6 unicast\n      route-map RM-V6-IN in\n      route-map RM-V6-OUT out\n      next-hop-self\nip route 10.40.0.0/24 10.1.12.1\nipv6 route 2001:db8:400::/48 2001:db8:12::1\n"
+    },
+    {
+      "name": "eos-r3",
+      "platform": "ARISTA_EOS",
+      "config": "hostname eos-r3\nvlan 10\n  name USERS\nvlan 20\n  name MGMT\nspanning-tree mode mst\nspanning-tree priority 16384\nspanning-tree vlan 10 priority 16384\nvrf instance CORP\ninterface Loopback0\n  ip address 10.255.0.3/32\n  ipv6 address 2001:db8:ff::3/128\n  ipv6 ospf 1 area 0\ninterface Ethernet1\n  no switchport\n  ip address 10.1.13.2/30\n  ip ospf network point-to-point\n  ipv6 address 2001:db8:13::2/64\n  ipv6 ospf 1 area 0\ninterface Ethernet2\n  no switchport\n  ip address 10.1.35.1/30\n  ip ospf network point-to-point\n  ipv6 address 2001:db8:35::1/64\n  ipv6 ospf 1 area 0\ninterface Ethernet3\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20\n  spanning-tree cost 4\ninterface Ethernet4\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20\n  spanning-tree cost 4\ninterface Vlan10\n  ip address 10.10.10.3/24\n  ipv6 address 2001:db8:10::3/64\nrouter rip\n  version 2\n  network 10.1.13.0/30\n  redistribute connected\nrouter ospf 1\n  router-id 10.255.0.3\n  network 10.1.13.0/30 area 0\n  network 10.1.35.0/30 area 0\n  network 10.255.0.3/32 area 0\n  area 0 range 10.255.0.3/32\n  default-information originate metric 15\n  redistribute bgp metric 50 metric-type 1\nipv6 router ospf 1\n  router-id 10.255.0.3\n  redistribute connected\nrouter bgp 65003\n  router-id 10.255.0.3\n  neighbor 10.1.35.2 remote-as 65005\n  neighbor 2001:db8:35::2 remote-as 65005\n  network 10.255.0.3/32\n  address-family ipv6 unicast\n    network 2001:db8:300::/48\n    neighbor 2001:db8:35::2 activate\n    neighbor 2001:db8:35::2 next-hop-self\n  vrf CORP\n    route-target import ipv4 65001:100\n    route-target export ipv4 65001:100\n    route-target both 65003:300\nip route 10.40.0.0/24 10.1.13.1\nipv6 route 2001:db8:400::/48 2001:db8:13::1\n"
+    },
+    {
+      "name": "xr-r4",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-r4\nvrf CORP\n  address-family ipv4 unicast\n    import route-target\n      65001:100\n    export route-target\n      65001:100\n    import route-policy RP-VRF-IN\n    export route-policy RP-VRF-OUT\nroute-policy RP-VRF-IN\n  pass\nend-policy\nroute-policy RP-VRF-OUT\n  pass\nend-policy\nroute-policy PASS-ALL\n  pass\nend-policy\ninterface Loopback0\n  ipv4 address 10.40.0.1 255.255.255.0\n  ipv6 address 2001:db8:400::1/48\ninterface GigabitEthernet0/0/0/0\n  ipv4 address 10.1.14.2 255.255.255.252\n  ipv6 address 2001:db8:14::2/64\nrouter static\n  address-family ipv4 unicast\n    10.1.12.0/30 10.1.14.1\n    10.1.13.0/30 10.1.14.1\n    10.255.0.0/24 10.1.14.1\n  address-family ipv6 unicast\n    2001:db8:12::/64 2001:db8:14::1\n    2001:db8:13::/64 2001:db8:14::1\n    2001:db8:ff::/64 2001:db8:14::1\nrouter bgp 65004\n  bgp router-id 10.255.0.4\n  address-family ipv4 unicast\n    network 10.40.0.0/24\n  address-family ipv6 unicast\n    network 2001:db8:400::/48\n  neighbor 10.1.14.1\n    remote-as 65001\n    address-family ipv4 unicast\n      route-policy PASS-ALL in\n      route-policy PASS-ALL out\n  neighbor 2001:db8:14::1\n    remote-as 65001\n    address-family ipv6 unicast\n      route-policy PASS-ALL in\n      route-policy PASS-ALL out\n"
+    },
+    {
+      "name": "junos-r5",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-r5\nset interfaces lo0 unit 0 family inet address 10.255.0.5/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:ff::5/128\nset interfaces ge-0/0/0 unit 0 family inet address 10.1.35.2/30\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:35::2/64\nset interfaces ge-0/0/1 unit 0 family ethernet-switching\nset interfaces ge-0/0/2 unit 0 family ethernet-switching\nset routing-options router-id 10.255.0.5\nset routing-options autonomous-system 65005\nset routing-options static route 10.50.0.0/24 discard\nset routing-options static route 10.40.0.0/24 next-hop 10.1.35.1\nset routing-options rib inet6.0 static route 2001:db8:400::/48 next-hop 2001:db8:35::1\nset routing-options rib-groups RG-LEAK export-rib inet.0\nset routing-options rib-groups RG-LEAK import-rib [ inet.0 CORP.inet.0 ]\nset routing-options rib-groups RG-LEAK import-policy POL-LEAK\nset policy-options policy-statement POL-LEAK term 1 then accept\nset routing-instances CORP instance-type vrf\nset routing-instances CORP vrf-target target:65001:100\nset protocols rstp bridge-priority 8k\nset protocols vstp vlan 10 bridge-priority 12k\nset protocols rstp interface ge-0/0/1 cost 2000\nset protocols rstp interface ge-0/0/1 priority 128\nset protocols rstp interface ge-0/0/1 no-root-port\nset protocols rstp interface ge-0/0/2 edge\nset protocols layer2-control bpdu-block interface ge-0/0/2\nset protocols ospf area 0.0.0.0 interface ge-0/0/0.0 interface-type p2p\nset protocols ospf area 0.0.0.0 interface lo0.0 passive\nset protocols ospf area 0.0.0.1 stub no-summaries\nset protocols ospf area 0.0.0.2 nssa default-lsa default-metric 10\nset protocols ospf area 0.0.0.0 area-range 10.50.0.0/24\nset protocols ospf overload\nset protocols ospf3 router-id 10.255.0.5\nset protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 metric 10\nset protocols ospf3 area 0.0.0.0 interface lo0.0 passive\nset protocols ospf3 area 0.0.0.1 stub\nset protocols bgp group V4-PEERS type external\nset protocols bgp group V4-PEERS peer-as 65003\nset protocols bgp group V4-PEERS neighbor 10.1.35.1\nset protocols bgp group V6-PEERS type external\nset protocols bgp group V6-PEERS peer-as 65003\nset protocols bgp group V6-PEERS family inet6 unicast\nset protocols bgp group V6-PEERS neighbor 2001:db8:35::1\n"
+    },
+    {
+      "name": "aruba-sw6",
+      "platform": "ARUBA_AOSCX",
+      "config": "hostname aruba-sw6\nvlan 10\n  name USERS\nvlan 20\n  name MGMT\nspanning-tree\nspanning-tree priority 24576\nspanning-tree vlan 10 priority 24576\ninterface 1/1/1\n  no routing\n  vlan trunk native 10\n  vlan trunk allowed 10,20\ninterface 1/1/2\n  no routing\n  vlan trunk native 10\n  vlan trunk allowed 10,20\ninterface vlan10\n  ip address 10.10.10.6/24\n  ipv6 address 2001:db8:10::6/64\nip route 0.0.0.0/0 10.10.10.1\nipv6 route ::/0 2001:db8:10::1\n"
+    },
+    {
+      "name": "procurve-sw7",
+      "platform": "HP_PROCURVE",
+      "config": "hostname \"procurve-sw7\"\nip routing\nspanning-tree\nspanning-tree force-version rstp-operation\nspanning-tree priority 8\nspanning-tree 2 admin-edge-port\nspanning-tree 2 bpdu-protection\nvlan 10\n  name \"USERS\"\n  ip address 10.10.10.7 255.255.255.0\n  ipv6 enable\n  ipv6 address 2001:db8:10::7/64\nvlan 20\n  name \"MGMT\"\ninterface 1\n  name \"UPLINK-TO-ARUBA\"\n  untagged vlan 10\n  tagged vlan 20\ninterface 2\n  name \"ACCESS-PORT\"\n  untagged vlan 10\nip route 0.0.0.0 0.0.0.0 10.10.10.1\nrouter rip\n  network 10.10.10.0/24\n  enable\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ios-r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "nxos-r2",
+      "iface2": "Ethernet1/1"
+    },
+    {
+      "node1": "ios-r1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "eos-r3",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "ios-r1",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "xr-r4",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "eos-r3",
+      "iface1": "Ethernet2",
+      "node2": "junos-r5",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "ios-r1",
+      "iface1": "GigabitEthernet0/3",
+      "node2": "nxos-r2",
+      "iface2": "Ethernet1/2"
+    },
+    {
+      "node1": "nxos-r2",
+      "iface1": "Ethernet1/3",
+      "node2": "eos-r3",
+      "iface2": "Ethernet3"
+    },
+    {
+      "node1": "eos-r3",
+      "iface1": "Ethernet4",
+      "node2": "ios-r1",
+      "iface2": "GigabitEthernet0/4"
+    },
+    {
+      "node1": "ios-r1",
+      "iface1": "GigabitEthernet0/5",
+      "node2": "aruba-sw6",
+      "iface2": "1/1/1"
+    },
+    {
+      "node1": "aruba-sw6",
+      "iface1": "1/1/2",
+      "node2": "procurve-sw7",
+      "iface2": "1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": { "nodes": ["ios-r1"], "vrf": "default" },
+      "expect": {
+        "mode": "subset",
+        "rows": [
+          { "node": "ios-r1", "network": "10.1.12.0/30", "protocol": "connected" },
+          { "node": "ios-r1", "network": "10.40.0.0/24", "protocol": "ebgp" }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": { "nodes": ["ios-r1"] },
+      "expect": {
+        "mode": "subset",
+        "min_rows": 1,
+        "rows": [
+          { "node": "ios-r1", "network": "10.40.0.0/24" }
+        ]
+      }
+    },
+    {
+      "question": "eigrp_edges",
+      "params": {},
+      "expect": {
+        "mode": "subset",
+        "row_count": 2,
+        "rows": [
+          {
+            "Interface": "ios-r1[GigabitEthernet0/0]",
+            "Remote_Interface": "nxos-r2[Ethernet1/1]",
+            "ASN": 100
+          },
+          {
+            "Interface": "nxos-r2[Ethernet1/1]",
+            "Remote_Interface": "ios-r1[GigabitEthernet0/0]",
+            "ASN": 100
+          }
+        ]
+      }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "mode": "subset",
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "stp_topology",
+      "params": { "vlans": [10] },
+      "expect": {
+        "mode": "subset",
+        "min_rows": 4,
+        "rows": [
+          {
+            "vlan": 10,
+            "root_bridge": "ios-r1",
+            "root_bridge_priority": 4096
+          }
+        ]
+      }
+    },
+    {
+      "question": "layer2_edges",
+      "params": {},
+      "expect": {
+        "mode": "subset",
+        "min_rows": 6
+      }
+    },
+    {
+      "question": "layer3_edges",
+      "params": {},
+      "expect": {
+        "mode": "subset",
+        "min_rows": 6
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "nxos-r2",
+        "start_vrf": "default",
+        "src_ip": "10.255.0.2/32",
+        "dst_ip": "10.40.0.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          { "disposition": "accepted" }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "nxos-r2",
+        "start_vrf": "default",
+        "family": "ipv6",
+        "src_ipv6": "2001:db8:ff::2/128",
+        "dst_ipv6": "2001:db8:400::1/128",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          { "disposition": "accepted" }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nxos-r2",
+        "start_vrf": "default",
+        "src_ip": "10.255.0.2",
+        "dst_ip": "10.40.0.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nxos-r2",
+        "start_vrf": "default",
+        "src_ip": "2001:db8:ff::2",
+        "dst_ip": "2001:db8:400::1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_eigrp_passive_interface",
+      "condition": "nxos_r2_eth1_1_active_eigrp_neighbor",
+      "replace_cli": {
+        "device": "nxos-r2",
+        "target": "  ip router eigrp 100",
+        "replacement": "  ip passive-interface eigrp 100"
+      },
+      "checks": [
+        {
+          "question": "eigrp_edges",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_stp_root_bridge_to_nxos_r2",
+      "condition": "ios_r1_lowest_stp_priority_for_vlan_10",
+      "replace_cli": {
+        "device": "nxos-r2",
+        "target": "spanning-tree vlan 10 priority 8192",
+        "replacement": "spanning-tree vlan 10 priority 0"
+      },
+      "checks": [
+        {
+          "question": "stp_topology",
+          "params": { "vlans": [10] },
+          "expect": {
+            "mode": "subset",
+            "min_rows": 4,
+            "rows": [
+              {
+                "vlan": 10,
+                "root_bridge": "nxos-r2",
+                "root_bridge_priority": 0
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
