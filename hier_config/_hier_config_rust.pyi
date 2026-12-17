@@ -1197,6 +1197,72 @@ class NetworkSnapshot:
         Returns topology-wide NAT rules (IPv4, IPv6, NAT64, NAT66, L4 port-forwarding)
         and optionally load-balancer destination-translation VIPs (`virtual_servers`).
         """
+    def policy_path(
+        self,
+        start_node: str,
+        flow: Flow,
+        *,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        bidirectional: builtins.bool = True,
+        max_hops: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Traces a concrete `Flow` and reports every firewall/router enforcement hop,
+        zone pair, pre-/post-NAT 5-tuple, stateful asymmetric return risk, and minimal
+        enforcement cut-set as an `AnswerTable`.
+        """
+    def find_resiliency_issues(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        min_bandwidth_bps: int | None = None,
+        max_detection_ms: int | None = None,
+        max_recovery_ms: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Runs the zero-config resiliency scanner (SPOFs, MLAG orphans, untracked static
+        routes, FHRP/STP trombones, asymmetric failover, timer SLOs, and post-failover
+        capacity bottlenecks) and returns ranked findings as an `AnswerTable`.
+        """
+    def control_plane_security(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        require_max_prefix_on_ibgp: builtins.bool = True,
+        require_auth_on_ibgp: builtins.bool = True,
+        check_copp: builtins.bool = True,
+    ) -> AnswerTable:
+        r"""
+        Audits control-plane security hygiene (BGP `maximum-prefix`, peer authentication
+        presence and symmetry, eBGP import/export policies, and `CoPP`) as an `AnswerTable`.
+        """
+    def simulate_route_leak(
+        self,
+        target_node: str,
+        *,
+        scenario: str = "rfc1918",
+        prefix: str | None = None,
+        vrf: str = "default",
+        origin_as: builtins.int = 65500,
+        quarantine_nodes: list[str] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Simulates an accidental BGP route leak (`rfc1918`, `default`, or `hijack`)
+        injected at `target_node` and returns the blast radius and containment verdict.
+        """
+    def site_symmetry(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        site_map: dict[str, str] | None = None,
+        site_delimiter: str = "-",
+        snowflake_max_size: builtins.int = 1,
+    ) -> AnswerTable:
+        r"""
+        Clusters structurally isomorphic sites into canonical Bonsai cohorts and flags
+        drifted "snowflake" sites with exact structural deltas as an `AnswerTable`.
+        """
     def filter_line_reachability(
         self,
         *,

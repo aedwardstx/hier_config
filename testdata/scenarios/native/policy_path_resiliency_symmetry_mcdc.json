@@ -1,0 +1,363 @@
+{
+  "schema_version": 2,
+  "name": "policy_path_resiliency_symmetry_mcdc",
+  "description": "End-to-end Schema v2 MC/DC scenario exercising PolicyPathQuestion (2.7), ResiliencyScannerQuestion + ControlPlaneSecurityQuestion + RouteLeakSimulationQuestion (1.2 + 1.3), and Bonsai SiteSymmetryQuestion (2.4).",
+  "provenance": {
+    "source": "native_roadmap_top3",
+    "target_features": [
+      "policy_path",
+      "resiliency_issues",
+      "control_plane_security",
+      "route_leak_simulation",
+      "site_symmetry"
+    ]
+  },
+  "require_identical_neutral_emit": false,
+  "layer1_edges": [
+    {
+      "node1": "mlag-sw1",
+      "iface1": "Port-Channel100",
+      "node2": "mlag-sw2",
+      "iface2": "Port-Channel100"
+    },
+    {
+      "node1": "site01-rtr",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "core-1",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "site02-rtr",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "core-1",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "site03-rtr",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "core-1",
+      "iface2": "GigabitEthernet0/2"
+    },
+    {
+      "node1": "site04-rtr",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "core-1",
+      "iface2": "GigabitEthernet0/3"
+    },
+    {
+      "node1": "core-1",
+      "iface1": "GigabitEthernet0/4",
+      "node2": "fw-edge-1",
+      "iface2": "port1"
+    },
+    {
+      "node1": "core-1",
+      "iface1": "GigabitEthernet0/5",
+      "node2": "fw-edge-2",
+      "iface2": "port1"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "app-host-1",
+      "ipv4": ["10.1.0.10/24"],
+      "gateway": "10.1.0.1"
+    },
+    {
+      "name": "dmz-web-1",
+      "ipv4": ["172.16.10.50/24"],
+      "gateway": "172.16.10.1"
+    }
+  ],
+  "devices": [
+    {
+      "name": "site01-rtr",
+      "platform": "cisco_ios",
+      "config": "hostname site01-rtr\nvrf definition CORP\n rd 65101:10\nip access-list extended EDGE_IN\n permit tcp 10.1.0.0 0.0.0.255 any eq 443\n deny tcp any any eq 23\n permit ip any any\nipv6 access-list EDGE_V6_IN\n permit ipv6 any any\nroute-map RM_IN permit 10\n match ip address prefix-list PL_IN\nip prefix-list PL_IN seq 10 permit 172.16.0.0/16 le 24\ninterface Loopback0\n ip address 10.255.1.1 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.10.1.2 255.255.255.252\n ip access-group EDGE_IN in\n ip ospf hello-interval 10\n ip ospf dead-interval 40\n ip router isis CORE\n bandwidth 1000000\ninterface GigabitEthernet0/1\n ip address 10.1.0.1 255.255.255.0\n ipv6 address 2001:db8:1::1/64\n ipv6 traffic-filter EDGE_V6_IN in\n spanning-tree portfast\n spanning-tree bpduguard enable\ninterface Vlan10\n vrf forwarding CORP\n ip address 10.101.10.1 255.255.255.0\n standby 10 ip 10.101.10.254\n standby 10 priority 150\n standby 10 preempt\nip route 198.51.100.0 255.255.255.0 10.10.1.1\nip route 172.16.10.0 255.255.255.0 10.10.1.1\nip route 198.18.0.0 255.255.255.0 10.10.1.1\nrouter isis CORE\n net 49.0001.0102.5500.1001.00\nrouter ospf 1\n router-id 10.255.1.1\n passive-interface default\n no passive-interface GigabitEthernet0/0\n redistribute connected subnets\n redistribute static subnets\n area 1 stub\n network 10.10.1.0 0.0.0.3 area 0\nrouter bgp 65101\n bgp router-id 10.255.1.1\n maximum-paths 4\n timers bgp 60 180\n network 10.1.0.0 mask 255.255.255.0\n neighbor CORE peer-group\n neighbor CORE remote-as 65000\n neighbor CORE next-hop-self\n neighbor CORE default-originate\n neighbor CORE route-map RM_IN in\n neighbor 10.10.1.1 peer-group CORE\n neighbor 10.10.1.1 password SECRET_A\n"
+    },
+    {
+      "name": "site02-rtr",
+      "platform": "cisco_ios",
+      "config": "hostname site02-rtr\nvrf definition CORP\n rd 65102:10\nip access-list extended EDGE_IN\n permit tcp 10.2.0.0 0.0.0.255 any eq 443\n deny tcp any any eq 23\n permit ip any any\nipv6 access-list EDGE_V6_IN\n permit ipv6 any any\nroute-map RM_IN permit 10\n match ip address prefix-list PL_IN\nip prefix-list PL_IN seq 10 permit 172.16.0.0/16 le 24\ninterface Loopback0\n ip address 10.255.2.1 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.10.2.2 255.255.255.252\n ip access-group EDGE_IN in\n ip ospf hello-interval 10\n ip ospf dead-interval 40\n ip ospf bfd\n bfd interval 300 min_rx 300 multiplier 3\n ip router isis CORE\n bandwidth 1000000\ninterface GigabitEthernet0/1\n ip address 10.2.0.1 255.255.255.0\n ipv6 address 2001:db8:2::1/64\n ipv6 traffic-filter EDGE_V6_IN in\n spanning-tree portfast\n spanning-tree bpduguard enable\ninterface Vlan10\n vrf forwarding CORP\n ip address 10.102.10.1 255.255.255.0\n standby 10 ip 10.102.10.254\n standby 10 priority 150\n standby 10 preempt\nip route 198.51.100.0 255.255.255.0 10.10.2.1\nip route 172.16.10.0 255.255.255.0 10.10.2.1\nip route 198.18.0.0 255.255.255.0 10.10.2.1\nrouter isis CORE\n net 49.0001.0102.5500.2001.00\nrouter ospf 1\n router-id 10.255.2.1\n passive-interface default\n no passive-interface GigabitEthernet0/0\n redistribute connected subnets\n redistribute static subnets\n area 1 stub\n network 10.10.2.0 0.0.0.3 area 0\nrouter bgp 65102\n bgp router-id 10.255.2.1\n maximum-paths 4\n timers bgp 60 180\n network 10.2.0.0 mask 255.255.255.0\n neighbor CORE peer-group\n neighbor CORE remote-as 65000\n neighbor CORE next-hop-self\n neighbor CORE default-originate\n neighbor CORE route-map RM_IN in\n neighbor 10.10.2.1 peer-group CORE\n neighbor 10.10.2.1 password SECRET_B\n neighbor 10.10.2.1 fall-over bfd\n"
+    },
+    {
+      "name": "site03-rtr",
+      "platform": "cisco_ios",
+      "config": "hostname site03-rtr\nvrf definition CORP\n rd 65103:10\nip access-list extended EDGE_IN\n permit tcp 10.3.0.0 0.0.0.255 any eq 443\n deny tcp any any eq 23\n permit ip any any\nipv6 access-list EDGE_V6_IN\n permit ipv6 any any\nroute-map RM_IN permit 10\n match ip address prefix-list PL_IN\nip prefix-list PL_IN seq 10 permit 172.16.0.0/16 le 24\ninterface Loopback0\n ip address 10.255.3.1 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.10.3.2 255.255.255.252\n ip access-group EDGE_IN in\n ip ospf hello-interval 10\n ip ospf dead-interval 40\n ip router isis CORE\n bandwidth 1000000\ninterface GigabitEthernet0/1\n ip address 10.3.0.1 255.255.255.0\n ipv6 address 2001:db8:3::1/64\n ipv6 traffic-filter EDGE_V6_IN in\n spanning-tree portfast\n spanning-tree bpduguard enable\ninterface Vlan10\n vrf forwarding CORP\n ip address 10.103.10.1 255.255.255.0\n standby 10 ip 10.103.10.254\n standby 10 priority 150\n standby 10 preempt\nip route 198.51.100.0 255.255.255.0 10.10.3.1\nip route 172.16.10.0 255.255.255.0 10.10.3.1\nip route 198.18.0.0 255.255.255.0 10.10.3.1\nrouter isis CORE\n net 49.0001.0102.5500.3001.00\nrouter ospf 1\n router-id 10.255.3.1\n passive-interface default\n no passive-interface GigabitEthernet0/0\n redistribute connected subnets\n redistribute static subnets\n area 1 stub\n network 10.10.3.0 0.0.0.3 area 0\nrouter bgp 65103\n bgp router-id 10.255.3.1\n maximum-paths 4\n timers bgp 60 180\n network 10.3.0.0 mask 255.255.255.0\n neighbor CORE peer-group\n neighbor CORE remote-as 65000\n neighbor CORE next-hop-self\n neighbor CORE default-originate\n neighbor CORE route-map RM_IN in\n neighbor 10.10.3.1 peer-group CORE\n neighbor 10.10.3.1 password SECRET_C\n"
+    },
+    {
+      "name": "site04-rtr",
+      "platform": "cisco_ios",
+      "config": "hostname site04-rtr\nip access-list extended SNOWFLAKE_EXTRA_ACL\n permit tcp 10.4.0.0 0.0.0.255 any eq 443\ninterface Loopback0\n ip address 10.255.4.1 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.10.4.2 255.255.255.252\n ip access-group SNOWFLAKE_EXTRA_ACL out\n bandwidth 1000000\ninterface GigabitEthernet0/1\n ip address 10.4.0.1 255.255.255.0\nip route 198.51.100.0 255.255.255.0 10.10.4.1\nrouter ospf 1\n router-id 10.255.4.1\n area 2 nssa\n network 10.10.4.0 0.0.0.3 area 2\nrouter bgp 65104\n bgp router-id 10.255.4.1\n bgp bestpath as-path multipath-relax\n network 10.4.0.0 mask 255.255.255.0\n neighbor IBGP_RR peer-group\n neighbor IBGP_RR remote-as 65104\n neighbor IBGP_RR route-reflector-client\n neighbor IBGP_RR route-map RM_OUT out\n neighbor 10.10.4.1 remote-as 65000\n neighbor 10.255.4.2 peer-group IBGP_RR\n"
+    },
+    {
+      "name": "core-1",
+      "platform": "cisco_ios",
+      "config": "hostname core-1\ninterface Loopback0\n ip address 10.255.0.1 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.10.1.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/1\n ip address 10.10.2.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/2\n ip address 10.10.3.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/3\n ip address 10.10.4.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/4\n ip address 10.20.0.1 255.255.255.252\n bandwidth 10000000\ninterface GigabitEthernet0/5\n ip address 10.20.1.1 255.255.255.252\n bandwidth 100000\nip route 10.1.0.0 255.255.255.0 10.10.1.2\nip route 172.16.10.0 255.255.255.0 10.20.0.2\nip route 172.16.10.0 255.255.255.0 10.20.1.2\nip route 198.18.0.0 255.255.255.0 10.20.0.2\nrouter bgp 65000\n bgp router-id 10.255.0.1\n neighbor 10.10.1.2 remote-as 65101\n neighbor 10.10.1.2 password MISMATCH_KEY\n neighbor 10.10.2.2 remote-as 65102\n neighbor 10.10.3.2 remote-as 65103\n neighbor 10.10.4.2 remote-as 65104\n"
+    },
+    {
+      "name": "fw-edge-1",
+      "platform": "fortinet_fortios",
+      "config": "config system global\n    set hostname \"fw-edge-1\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.20.0.2 255.255.255.252\n    next\n    edit \"port2\"\n        set ip 172.16.10.1 255.255.255.0\n    next\nend\nconfig system zone\n    edit \"INSIDE\"\n        set interface \"port1\"\n    next\n    edit \"DMZ\"\n        set interface \"port2\"\n    next\nend\nconfig firewall vip\n    edit \"WEB_VIP\"\n        set extip 198.18.0.10\n        set mappedip 172.16.10.50\n        set extintf \"port1\"\n        set portforward enable\n        set protocol tcp\n        set extport 443\n        set mappedport 8443\n    next\nend\nconfig firewall ippool\n    edit \"SNAT_POOL\"\n        set startip 172.16.10.200\n        set endip 172.16.10.200\n    next\nend\nconfig router static\n    edit 1\n        set dst 10.0.0.0 255.0.0.0\n        set gateway 10.20.0.1\n        set device \"port1\"\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-https-dmz\"\n        set srcintf \"INSIDE\"\n        set dstintf \"DMZ\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set action accept\n        set service \"HTTPS\"\n        set nat enable\n        set poolname \"SNAT_POOL\"\n    next\n    edit 2\n        set name \"deny-telnet\"\n        set srcintf \"INSIDE\"\n        set dstintf \"DMZ\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set action deny\n        set service \"TELNET\"\n    next\nend\n"
+    },
+    {
+      "name": "fw-edge-2",
+      "platform": "fortinet_fortios",
+      "config": "config system global\n    set hostname \"fw-edge-2\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.20.1.2 255.255.255.252\n    next\n    edit \"port2\"\n        set ip 172.16.10.2 255.255.255.0\n    next\nend\nconfig system zone\n    edit \"INSIDE\"\n        set interface \"port1\"\n    next\n    edit \"DMZ\"\n        set interface \"port2\"\n    next\nend\nconfig router static\n    edit 1\n        set dst 10.0.0.0 255.0.0.0\n        set gateway 10.20.1.1\n        set device \"port1\"\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-https-dmz\"\n        set srcintf \"INSIDE\"\n        set dstintf \"DMZ\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set action accept\n        set service \"HTTPS\"\n    next\nend\n"
+    },
+    {
+      "name": "mlag-sw1",
+      "platform": "arista_eos",
+      "config": "hostname mlag-sw1\nspanning-tree mode rapid-pvst\nspanning-tree vlan 20 priority 4096\nvlan 20\ninterface Port-Channel100\n switchport mode trunk\n spanning-tree guard loop\ninterface Ethernet1\n switchport mode access\n switchport access vlan 20\n spanning-tree portfast\n spanning-tree bpduguard enable\n spanning-tree guard root\ninterface Ethernet2\n channel-group 100 mode active\ninterface Ethernet3\n channel-group 100 mode active\ninterface Vlan20\n ip address 10.50.20.2/24\n vrrp 20 ipv4 10.50.20.1\n vrrp 20 priority-level 90\ninterface Vxlan1\n vxlan source-interface Loopback0\n vxlan vlan 20 vni 10020\n vxlan vrf CORP vni 50010\nmlag configuration\n domain-id MLAG_DOM\n local-interface Vlan4094\n peer-address 169.254.0.2\n peer-link Port-Channel100\n"
+    },
+    {
+      "name": "mlag-sw2",
+      "platform": "arista_eos",
+      "config": "hostname mlag-sw2\nspanning-tree mode rapid-pvst\nspanning-tree vlan 20 priority 32768\nvlan 20\ninterface Port-Channel100\n switchport mode trunk\ninterface Ethernet1\n switchport mode access\n switchport access vlan 20\ninterface Ethernet2\n channel-group 100 mode active\ninterface Ethernet3\n channel-group 100 mode active\ninterface Vlan20\n ip address 10.50.20.3/24\n vrrp 20 ipv4 10.50.20.1\n vrrp 20 priority-level 150\nmlag configuration\n domain-id MLAG_DOM\n local-interface Vlan4094\n peer-address 169.254.0.1\n peer-link Port-Channel100\n"
+    },
+    {
+      "name": "mlag-broken",
+      "platform": "arista_eos",
+      "config": "hostname mlag-broken\ninterface Port-Channel10\n switchport mode trunk\ninterface FourHundredGigE1\n channel-group 10 mode active\ninterface HundredGigE1\n channel-group 10 mode active\ninterface FortyGigE1\n channel-group 10 mode active\ninterface TwentyFiveGigE1\n channel-group 10 mode active\ninterface TenGigE1\n channel-group 10 mode active\ninterface FastEthernet1\n channel-group 10 mode active\ninterface Serial1\n channel-group 10 mode active\nmlag configuration\n domain-id BROKEN_DOM\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "site01-rtr",
+        "src_ip": "10.1.0.10",
+        "dst_ip": "172.16.10.50",
+        "ip_protocol": "tcp",
+        "src_port": 50000,
+        "dst_port": 443,
+        "bidirectional": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "site01-rtr",
+        "src_ip": "10.1.0.10",
+        "dst_ip": "198.18.0.10",
+        "ip_protocol": "tcp",
+        "src_port": 50001,
+        "dst_port": 443,
+        "bidirectional": true,
+        "max_hops": 16
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "site01-rtr",
+        "src_ip": "10.1.0.10",
+        "dst_ip": "172.16.10.50",
+        "ip_protocol": "tcp",
+        "src_port": 50002,
+        "dst_port": 23,
+        "bidirectional": false,
+        "ignore_filters": false
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "site01-rtr",
+        "src_ip": "10.1.0.10",
+        "dst_ip": "172.16.10.50",
+        "ip_protocol": "tcp",
+        "src_port": 50002,
+        "dst_port": 23,
+        "bidirectional": false,
+        "ignore_filters": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resiliency_issues",
+      "params": {
+        "max_detection_ms": 1000,
+        "max_recovery_ms": 3000,
+        "min_bandwidth_bps": 10000000000,
+        "probe_flows": [
+          {
+            "start_node": "core-1",
+            "src_ip": "10.1.0.10",
+            "dst_ip": "172.16.10.50",
+            "ip_protocol": "tcp",
+            "src_port": 50010,
+            "dst_port": 443
+          }
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "control_plane_security",
+      "params": {
+        "require_max_prefix_on_ibgp": true,
+        "require_auth_on_ibgp": true,
+        "check_copp": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "route_leak_simulation",
+      "params": {
+        "target_node": "site04-rtr",
+        "scenario": "rfc1918",
+        "prefix": "10.99.0.0/16",
+        "origin_as": 65500,
+        "communities": ["65500:100"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "route_leak_simulation",
+      "params": {
+        "target_node": "site04-rtr",
+        "scenario": "default",
+        "quarantine_nodes": ["site04-rtr"]
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "route_leak_simulation",
+      "params": {
+        "target_node": "site04-rtr",
+        "scenario": "hijack",
+        "prefix": "10.2.0.0/25"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "route_leak_simulation",
+      "params": {
+        "target_node": "site04-rtr",
+        "scenario": "custom",
+        "prefixes": ["203.0.113.0/24", "198.51.100.0/25"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "site_symmetry",
+      "params": {
+        "nodes": ["site01-rtr", "site02-rtr", "site03-rtr", "site04-rtr"],
+        "site_delimiter": "-",
+        "snowflake_max_size": 1
+      },
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "site_symmetry",
+      "params": {
+        "site_map": {
+          "site01-rtr": "branch-a",
+          "site02-rtr": "branch-b",
+          "site03-rtr": "branch-c",
+          "site04-rtr": "branch-d"
+        },
+        "nodes": ["site01-rtr", "site02-rtr", "site03-rtr", "site04-rtr"],
+        "snowflake_max_size": 1
+      },
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "site_symmetry",
+      "params": {
+        "site_delimiter": "-",
+        "snowflake_max_size": 1
+      },
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "nonexistent-node",
+        "src_ip": "10.1.0.10",
+        "dst_ip": "172.16.10.50",
+        "ip_protocol": "icmp",
+        "bidirectional": false
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resiliency_issues",
+      "params": {
+        "nodes": ["site01-rtr", "core-1"],
+        "max_detection_ms": 1000,
+        "max_recovery_ms": 3000,
+        "min_bandwidth_bps": 10000000000
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "control_plane_security",
+      "params": {
+        "nodes": ["site01-rtr"],
+        "require_max_prefix_on_ibgp": false,
+        "require_auth_on_ibgp": false,
+        "check_copp": false
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "route_leak_simulation",
+      "params": {
+        "target_node": "site04-rtr",
+        "scenario": "rfc1918",
+        "peer_ip": "10.10.4.1",
+        "next_hop_ip": "10.10.4.1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "route_leak_simulation",
+      "params": {
+        "target_node": "nonexistent-node",
+        "scenario": "rfc1918"
+      },
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ]
+}

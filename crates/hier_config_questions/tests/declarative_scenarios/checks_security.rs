@@ -150,6 +150,182 @@ pub(crate) fn run_overlay_security_check(
             }
             q.execute(snapshot)
         }
+        "policy_path" => {
+            let start = parse_start_location(p);
+            let flow = crate::checks_routing::parse_flow_from_params(p);
+            let bidirectional = p
+                .get("bidirectional")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let ignore_filters = p
+                .get("ignore_filters")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let mut q = hier_config_questions::PolicyPathQuestion::new(start, flow)
+                .with_bidirectional(bidirectional)
+                .with_ignore_filters(ignore_filters);
+            if let Some(hops) = p.get("max_hops").and_then(serde_json::Value::as_u64) {
+                q = q.with_max_hops(usize::try_from(hops).unwrap_or(32));
+            }
+            let report = q.execute(dataplane);
+            let _ = report.minimal_enforcement_cut_set.len();
+            for path in &report.forward_paths {
+                let _ = path.enforcement_points();
+                let _ = path.enforcement_devices();
+                let _ = path.stateful_firewall_devices();
+                for hop in &path.hops {
+                    let _ = hop.nat_applied();
+                    let _ = hop.pre_nat_flow.format_src();
+                    let _ = hop.pre_nat_flow.format_dst();
+                }
+            }
+            report.to_answer_table()
+        }
+        "resiliency_issues" => {
+            let mut q = hier_config_questions::ResiliencyScannerQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes.clone());
+            }
+            if let Some(bw) = p
+                .get("min_bandwidth_bps")
+                .and_then(serde_json::Value::as_u64)
+            {
+                q = q.with_min_bandwidth_bps(bw);
+            }
+            if let (Some(det), Some(rec)) = (
+                p.get("max_detection_ms")
+                    .and_then(serde_json::Value::as_u64),
+                p.get("max_recovery_ms").and_then(serde_json::Value::as_u64),
+            ) {
+                let mut slo =
+                    hier_config_questions::RecoverySloPolicy::new("scenario_slo", det, rec);
+                if !nodes.is_empty() {
+                    slo = slo.with_nodes(nodes);
+                }
+                q = q.with_recovery_policy(slo);
+            }
+            if let Some(probes) = p.get("probe_flows").and_then(serde_json::Value::as_array) {
+                for probe_val in probes {
+                    let start = parse_start_location(probe_val);
+                    let flow = crate::checks_routing::parse_flow_from_params(probe_val);
+                    let probe = hier_config_questions::ResiliencyProbeFlow::new(start, flow);
+                    q = q.with_probe_flow(probe);
+                }
+            }
+            let _ = hier_config_questions::find_resiliency_issues(dataplane);
+            q.execute_table(dataplane)
+        }
+        "control_plane_security" => {
+            let mut q = hier_config_questions::ControlPlaneSecurityQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            if let Some(v) = p
+                .get("require_max_prefix_on_ibgp")
+                .and_then(serde_json::Value::as_bool)
+            {
+                q = q.with_require_max_prefix_on_ibgp(v);
+            }
+            if let Some(v) = p
+                .get("require_auth_on_ibgp")
+                .and_then(serde_json::Value::as_bool)
+            {
+                q = q.with_require_auth_on_ibgp(v);
+            }
+            if let Some(v) = p.get("check_copp").and_then(serde_json::Value::as_bool) {
+                q = q.with_check_copp(v);
+            }
+            q.execute_table(snapshot)
+        }
+        "route_leak_simulation" => {
+            let target = p
+                .get("target_node")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("r1");
+            let scenario_kind = p
+                .get("scenario")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("rfc1918");
+            let scenario = match scenario_kind {
+                "default" | "default_route_leak" => {
+                    hier_config_questions::RouteLeakScenario::DefaultRouteLeak
+                }
+                "hijack" | "more_specific_hijack" => {
+                    let pfx = p
+                        .get("prefix")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("10.1.0.0/24")
+                        .parse()
+                        .expect("valid hijack prefix");
+                    hier_config_questions::RouteLeakScenario::MoreSpecificHijack { prefix: pfx }
+                }
+                "custom" | "custom_prefixes" => {
+                    let pfxs = param_str_list(p, "prefixes")
+                        .into_iter()
+                        .map(|s| s.parse().expect("valid custom prefix"))
+                        .collect();
+                    hier_config_questions::RouteLeakScenario::CustomPrefixes { prefixes: pfxs }
+                }
+                _ => match p.get("prefix").and_then(serde_json::Value::as_str) {
+                    Some(raw) => hier_config_questions::RouteLeakScenario::Rfc1918Leak {
+                        prefix: raw.parse().expect("valid rfc1918 prefix"),
+                    },
+                    None => hier_config_questions::RouteLeakScenario::rfc1918_default(),
+                },
+            };
+            let mut q = hier_config_questions::RouteLeakSimulationQuestion::new(target, scenario);
+            if let Some(vrf) = p.get("vrf").and_then(serde_json::Value::as_str) {
+                q = q.with_vrf(vrf);
+            }
+            if let Some(asn) = p.get("origin_as").and_then(serde_json::Value::as_u64) {
+                q = q.with_origin_as(u32::try_from(asn).unwrap_or(65_500));
+            }
+            if let Some(peer) = p.get("peer_ip").and_then(serde_json::Value::as_str) {
+                q = q.with_peer_ip(peer.parse().expect("valid peer_ip"));
+            }
+            if let Some(nh) = p.get("next_hop_ip").and_then(serde_json::Value::as_str) {
+                q = q.with_next_hop_ip(nh.parse().expect("valid next_hop_ip"));
+            }
+            let comms = param_str_list(p, "communities");
+            if !comms.is_empty() {
+                q = q.with_communities(comms.into_iter().collect());
+            }
+            let q_nodes = param_str_list(p, "quarantine_nodes");
+            if !q_nodes.is_empty() {
+                q = q.with_quarantine_nodes(q_nodes.into_iter().collect());
+            }
+            q.execute_table(dataplane)
+        }
+        "site_symmetry" => {
+            let mut q = hier_config_questions::SiteSymmetryQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            if let Some(map_obj) = p.get("site_map").and_then(serde_json::Value::as_object) {
+                let map: BTreeMap<String, String> = map_obj
+                    .iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect();
+                q = q.with_site_map(map);
+            }
+            if let Some(delim) = p.get("site_delimiter").and_then(serde_json::Value::as_str) {
+                q = q.with_site_delimiter(delim);
+            }
+            if let Some(max_sz) = p
+                .get("snowflake_max_size")
+                .and_then(serde_json::Value::as_u64)
+            {
+                q = q.with_snowflake_max_size(usize::try_from(max_sz).unwrap_or(1));
+            }
+            let report = q.execute(snapshot);
+            let _ = report.canonical_cohort_count();
+            if let Some(first_cohort) = report.cohorts.first()
+                && let Some(first_site) = first_cohort.members.first()
+            {
+                let _ = report.site_cohort(first_site);
+            }
+            report.to_answer_table()
+        }
         "virtual_servers" => {
             let mut q = VirtualServersQuestion::new();
             if !nodes.is_empty() {

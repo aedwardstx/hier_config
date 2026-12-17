@@ -19,8 +19,11 @@ pub mod load_balancer;
 pub mod minesweeper;
 pub mod nat;
 pub mod nfv_sdwan;
+pub mod policy_path;
 pub mod questions;
+pub mod resiliency_security;
 pub mod routing_sessions;
+pub mod site_symmetry;
 pub mod specifiers;
 pub mod stp;
 pub mod unknowns;
@@ -72,6 +75,10 @@ pub use minesweeper::{
 };
 pub use nat::NatRulesQuestion;
 pub use nfv_sdwan::{NfvChainsQuestion, SdWanPathsQuestion, assert_traffic_traverses_nfv};
+pub use policy_path::{
+    PolicyFlowTuple, PolicyHopAction, PolicyPathHop, PolicyPathQuestion, PolicyPathReport,
+    PolicyTracePath,
+};
 pub use questions::{
     BidirectionalTrace, BidirectionalTracerouteQuestion, DifferentialReachabilityQuestion,
     EdgeType, EdgesQuestion, FilterLineReachabilityQuestion, HeaderConstraint,
@@ -79,9 +86,19 @@ pub use questions::{
     SearchFiltersQuestion, TestFiltersQuestion, TracerouteQuestion, UndefinedReferencesQuestion,
     UnusedStructuresQuestion, disposition_name,
 };
+pub use resiliency_security::{
+    ControlPlaneSecurityFinding, ControlPlaneSecurityKind, ControlPlaneSecurityQuestion,
+    FindingSeverity, LeakedRouteImpact, RecoverySloPolicy, ResiliencyIssue, ResiliencyIssueKind,
+    ResiliencyProbeFlow, ResiliencyScannerQuestion, RouteLeakBlastRadius, RouteLeakScenario,
+    RouteLeakSimulationQuestion, effective_interface_bandwidth_bps, find_resiliency_issues,
+};
 pub use routing_sessions::{
     BgpSessionCompatibilityQuestion, BgpSessionStatus, OspfSessionCompatibilityQuestion,
     OspfSessionStatus,
+};
+pub use site_symmetry::{
+    DeviceStructuralSignature, SiteCohort, SiteSymmetryQuestion, SiteSymmetryReport,
+    SnowflakeReport, extract_config_signature, extract_device_signature, jaccard_similarity,
 };
 pub use specifiers::{
     ResolveFilterSpecifierQuestion, ResolveInterfaceSpecifierQuestion, ResolveIpSpecifierQuestion,

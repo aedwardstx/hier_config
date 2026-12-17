@@ -8233,3 +8233,155 @@ router bgp 65001
     fps.intern_devices_in_place(&mut devs);
     assert_eq!(devs.len(), 2);
 }
+
+#[test]
+fn test_policy_path_resiliency_symmetry_api_invariants() {
+    use hier_config_questions::{
+        ControlPlaneSecurityKind, FindingSeverity, PolicyFlowTuple, PolicyHopAction,
+        ResiliencyIssueKind, RouteLeakScenario, SiteSymmetryQuestion, extract_config_signature,
+        jaccard_similarity,
+    };
+
+    // PolicyFlowTuple & PolicyHopAction formatting invariants.
+    let tcp_tuple = PolicyFlowTuple {
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 10)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(172, 16, 10, 50)),
+        ip_protocol: 6,
+        src_port: 50000,
+        dst_port: 443,
+    };
+    let udp_tuple = PolicyFlowTuple {
+        ip_protocol: 17,
+        ..tcp_tuple
+    };
+    let icmp_tuple = PolicyFlowTuple {
+        ip_protocol: 1,
+        src_port: 0,
+        dst_port: 0,
+        ..tcp_tuple
+    };
+    let other_tuple = PolicyFlowTuple {
+        ip_protocol: 47,
+        src_port: 0,
+        dst_port: 0,
+        ..tcp_tuple
+    };
+    assert_eq!(tcp_tuple.format_src(), "10.1.0.10:50000");
+    assert_eq!(tcp_tuple.format_dst(), "172.16.10.50:443");
+    assert_eq!(udp_tuple.format_src(), "10.1.0.10:50000");
+    assert_eq!(icmp_tuple.format_src(), "10.1.0.10");
+    assert_eq!(icmp_tuple.format_dst(), "172.16.10.50");
+    for tuple in [tcp_tuple, udp_tuple, icmp_tuple, other_tuple] {
+        assert!(!format!("{tuple}").is_empty());
+    }
+    for action in [
+        PolicyHopAction::Permit,
+        PolicyHopAction::SessionPermit,
+        PolicyHopAction::Deny,
+        PolicyHopAction::Skipped,
+    ] {
+        assert_eq!(format!("{action}"), action.as_str());
+    }
+
+    // Resiliency & Control-Plane Security Display/as_str invariants.
+    for sev in [
+        FindingSeverity::Critical,
+        FindingSeverity::High,
+        FindingSeverity::Medium,
+        FindingSeverity::Low,
+    ] {
+        assert_eq!(format!("{sev}"), sev.as_str());
+    }
+    for kind in [
+        ResiliencyIssueKind::SinglePointOfFailure,
+        ResiliencyIssueKind::MlagOrphanPort,
+        ResiliencyIssueKind::UntrackedStaticRoute,
+        ResiliencyIssueKind::FhrpStpTrombone,
+        ResiliencyIssueKind::AsymmetricStatefulFailover,
+        ResiliencyIssueKind::RecoveryTimerViolation,
+        ResiliencyIssueKind::PostFailoverCapacityViolation,
+    ] {
+        assert_eq!(format!("{kind}"), kind.as_str());
+    }
+    for kind in [
+        ControlPlaneSecurityKind::MissingBgpMaxPrefix,
+        ControlPlaneSecurityKind::MissingBgpAuth,
+        ControlPlaneSecurityKind::MismatchedBgpAuth,
+        ControlPlaneSecurityKind::MissingEbgpImportPolicy,
+        ControlPlaneSecurityKind::MissingEbgpExportPolicy,
+        ControlPlaneSecurityKind::MissingControlPlanePolicy,
+    ] {
+        assert_eq!(format!("{kind}"), kind.as_str());
+    }
+    for sc in [
+        RouteLeakScenario::DefaultRouteLeak,
+        RouteLeakScenario::rfc1918_default(),
+        RouteLeakScenario::MoreSpecificHijack {
+            prefix: "10.0.0.0/25".parse().expect("pfx"),
+        },
+        RouteLeakScenario::CustomPrefixes {
+            prefixes: vec!["203.0.113.0/24".parse().expect("pfx")],
+        },
+    ] {
+        assert!(!sc.prefixes().is_empty());
+    }
+
+    // SiteSymmetry helpers: jaccard_similarity + extract_config_signature + empty snapshot.
+    let empty_map: BTreeMap<String, usize> = BTreeMap::new();
+    assert!((jaccard_similarity(&empty_map, &empty_map) - 1.0).abs() < f64::EPSILON);
+    let m1 = BTreeMap::from([("a".to_string(), 2usize), ("b".to_string(), 1)]);
+    let m2 = BTreeMap::from([("a".to_string(), 1usize), ("c".to_string(), 1)]);
+    assert!(jaccard_similarity(&m1, &m2) > 0.0 && jaccard_similarity(&m1, &m2) < 1.0);
+    let sig = extract_config_signature(&NeutralConfig::new());
+    assert!(!sig.fingerprint_hex.is_empty());
+    let empty_report = SiteSymmetryQuestion::new().execute(&NetworkSnapshot::new());
+    assert_eq!(empty_report.total_sites, 0);
+    assert_eq!(empty_report.canonical_cohort_count(), 0);
+    assert!(empty_report.site_cohort("none").is_none());
+    let empty_table = empty_report.to_answer_table();
+    assert_eq!(empty_table.len(), 0);
+
+    // Exercise extract_device_signature and PolicyPathQuestion on a minimal snapshot.
+    let mut model = NeutralConfig::new();
+    let mut iface = hier_config_ir::NeutralInterface::new("GigabitEthernet0/0");
+    iface.stp = Some(hier_config_ir::StpInterfaceConfig {
+        portfast: true,
+        bpdu_guard: true,
+        root_guard: true,
+        loop_guard: true,
+        ..hier_config_ir::StpInterfaceConfig::default()
+    });
+    model
+        .interfaces
+        .insert("GigabitEthernet0/0".to_string(), iface);
+    model
+        .ospfv3_processes
+        .push(hier_config_ir::Ospfv3Process::new("1"));
+    let snap = NetworkSnapshot::new().with_device("edge01", NeutralDeviceConfig::from_model(model));
+    let dev_sig =
+        hier_config_questions::extract_device_signature(snap.device("edge01").expect("edge01"));
+    assert!(!dev_sig.features.is_empty());
+    let no_delim_report = SiteSymmetryQuestion::new()
+        .with_site_delimiter("")
+        .execute(&snap);
+    assert_eq!(no_delim_report.total_sites, 1);
+    let dp = Dataplane::from_snapshot(&snap);
+    let empty_pp = hier_config_questions::PolicyPathQuestion::new(
+        StartLocation::node_vrf("edge01", "default"),
+        Flow {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            ip_protocol: 6,
+            src_port: 12345,
+            dst_port: 443,
+            icmp_type: 0,
+            icmp_code: 0,
+            tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
+        },
+    )
+    .with_max_hops(4)
+    .with_bidirectional(false)
+    .with_ignore_filters(true)
+    .execute(&dp);
+    assert!(!empty_pp.to_answer_table().is_empty());
+}

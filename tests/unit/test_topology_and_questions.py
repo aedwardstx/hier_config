@@ -522,3 +522,112 @@ def test_load_gcp_json_firewalls_and_invalid_json() -> None:
 
     with pytest.raises(ValueError, match="key must be a string"):
         snap.load_gcp_json("{invalid-json")
+
+
+def test_policy_path_resiliency_control_plane_and_route_leak() -> None:
+    """Exercise policy_path, resiliency, control-plane security, and route leaks."""
+    snap = _two_router_snapshot()
+    flow = Flow("10.255.0.1", "10.255.0.2", ip_protocol=6, src_port=50000, dst_port=443)
+
+    path_tbl = snap.policy_path("r1", flow, bidirectional=True, max_hops=16)
+    assert path_tbl.question == "policy_path"
+    assert len(path_tbl) >= 1
+
+    resiliency_tbl = snap.find_resiliency_issues(
+        nodes=["r1", "r2"],
+        min_bandwidth_bps=10_000_000_000,
+        max_detection_ms=1_000,
+        max_recovery_ms=3_000,
+    )
+    assert resiliency_tbl.question == "resiliency_issues"
+    assert len(resiliency_tbl) >= 1
+
+    sec_tbl = snap.control_plane_security(
+        nodes=["r1", "r2"],
+        require_max_prefix_on_ibgp=True,
+        require_auth_on_ibgp=True,
+        check_copp=True,
+    )
+    assert sec_tbl.question == "control_plane_security"
+    assert len(sec_tbl) >= 1
+
+    leak_tbl = snap.simulate_route_leak(
+        "r1",
+        scenario="rfc1918",
+        prefix="10.99.0.0/16",
+        origin_as=65500,
+    )
+    assert leak_tbl.question == "route_leak_simulation"
+
+    default_leak = snap.simulate_route_leak(
+        "r1",
+        scenario="default",
+        quarantine_nodes=["r1"],
+    )
+    assert default_leak.question == "route_leak_simulation"
+
+    hijack_leak = snap.simulate_route_leak(
+        "r1",
+        scenario="hijack",
+        prefix="10.255.0.2/32",
+    )
+    assert hijack_leak.question == "route_leak_simulation"
+
+    with pytest.raises(ValueError, match="invalid route-leak scenario"):
+        snap.simulate_route_leak("r1", scenario="bogus_scenario")
+
+
+def test_site_symmetry_clusters_isomorphic_sites_and_flags_snowflake() -> None:
+    """Site symmetry clusters isomorphic branches and flags structural snowflakes."""
+    snap = NetworkSnapshot()
+    for idx in (1, 2, 3):
+        cfg = HConfig.from_lines(
+            Platform.CISCO_IOS,
+            (
+                f"hostname site0{idx}-rtr",
+                "interface Loopback0",
+                f" ip address 10.255.{idx}.1 255.255.255.255",
+                " no shutdown",
+                "interface GigabitEthernet0/0",
+                f" ip address 10.10.{idx}.1 255.255.255.252",
+                " no shutdown",
+            ),
+        )
+        snap.add_hconfig(f"site0{idx}-rtr", cfg)
+
+    snowflake_cfg = HConfig.from_lines(
+        Platform.CISCO_IOS,
+        (
+            "hostname site04-rtr",
+            "ip access-list extended EXTRA_ACL",
+            " permit tcp any any eq 443",
+            "interface Loopback0",
+            " ip address 10.255.4.1 255.255.255.255",
+            " no shutdown",
+            "interface GigabitEthernet0/0",
+            " ip address 10.10.4.1 255.255.255.252",
+            " ip access-group EXTRA_ACL in",
+            " no shutdown",
+        ),
+    )
+    snap.add_hconfig("site04-rtr", snowflake_cfg)
+
+    sym_tbl = snap.site_symmetry(site_delimiter="-", snowflake_max_size=1)
+    assert sym_tbl.question == "site_symmetry"
+    assert len(sym_tbl) == 4
+    snowflakes = [row["site"] for row in sym_tbl.rows() if row["is_snowflake"]]
+    assert snowflakes == ["site04"]
+
+    mapped_tbl = snap.site_symmetry(
+        site_map={
+            "site01-rtr": "branch-a",
+            "site02-rtr": "branch-b",
+            "site03-rtr": "branch-c",
+            "site04-rtr": "branch-d",
+        },
+        snowflake_max_size=1,
+    )
+    assert len(mapped_tbl) == 4
+    assert [row["site"] for row in mapped_tbl.rows() if row["is_snowflake"]] == [
+        "branch-d"
+    ]

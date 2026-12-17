@@ -19,15 +19,17 @@ use hier_config_ir::{
 use hier_config_questions::{
     BgpRibQuestion, BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion,
     CompareFiltersQuestion, CompareRoutePoliciesQuestion, CompareSameNameQuestion,
-    DefinedStructuresQuestion, DetectLoopsQuestion, DifferentialReachabilityQuestion,
-    EdgesQuestion, EigrpEdgesQuestion, EvpnRibQuestion, FileParseStatusQuestion,
-    FilterLineReachabilityQuestion, FindMatchingFilterLinesQuestion, FleetUnknownsSummaryQuestion,
-    IpOwnersQuestion, IpsecEdgesQuestion, IsisEdgesQuestion, IsisSessionCompatibilityQuestion,
-    LinuxTcQosQuestion, LpmRoutesQuestion, MlagPropertiesQuestion, MultipathConsistencyQuestion,
-    NatRulesQuestion, NfvChainsQuestion, NodePropertiesQuestion, OspfSessionCompatibilityQuestion,
-    OutliersQuestion, PrefixTracerQuestion, ReachabilityQuestion, ReferencedStructuresQuestion,
-    ResolveInterfaceSpecifierQuestion, ResolveNodeSpecifierQuestion, RoutesQuestion,
-    SdWanPathsQuestion, SearchFiltersQuestion, SearchRoutePoliciesQuestion, StpTopologyQuestion,
+    ControlPlaneSecurityQuestion, DefinedStructuresQuestion, DetectLoopsQuestion,
+    DifferentialReachabilityQuestion, EdgesQuestion, EigrpEdgesQuestion, EvpnRibQuestion,
+    FileParseStatusQuestion, FilterLineReachabilityQuestion, FindMatchingFilterLinesQuestion,
+    FleetUnknownsSummaryQuestion, IpOwnersQuestion, IpsecEdgesQuestion, IsisEdgesQuestion,
+    IsisSessionCompatibilityQuestion, LinuxTcQosQuestion, LpmRoutesQuestion,
+    MlagPropertiesQuestion, MultipathConsistencyQuestion, NatRulesQuestion, NfvChainsQuestion,
+    NodePropertiesQuestion, OspfSessionCompatibilityQuestion, OutliersQuestion, PolicyPathQuestion,
+    PrefixTracerQuestion, ReachabilityQuestion, RecoverySloPolicy, ReferencedStructuresQuestion,
+    ResiliencyScannerQuestion, ResolveInterfaceSpecifierQuestion, ResolveNodeSpecifierQuestion,
+    RouteLeakScenario, RouteLeakSimulationQuestion, RoutesQuestion, SdWanPathsQuestion,
+    SearchFiltersQuestion, SearchRoutePoliciesQuestion, SiteSymmetryQuestion, StpTopologyQuestion,
     TestFiltersQuestion, TracerouteQuestion, UndefinedReferencesQuestion, UnknownsLedger,
     UnknownsLedgerQuestion, UnusedStructuresQuestion, VirtualServersQuestion,
     VrrpHsrpPropertiesQuestion, VxlanEdgesQuestion, VxlanVniPropertiesQuestion,
@@ -1255,6 +1257,178 @@ impl PyNetworkSnapshot {
             question = question.with_direction(dir);
         }
         let table = py.detach(move || question.execute(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Traces a concrete `Flow` and reports every firewall/router enforcement hop,
+    /// zone pair, pre-/post-NAT 5-tuple, stateful asymmetric return risk, and minimal
+    /// enforcement cut-set as an `AnswerTable`.
+    #[pyo3(signature = (start_node, flow, *, start_vrf = "default", start_interface = None, bidirectional = true, max_hops = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    #[allow(clippy::too_many_arguments)]
+    fn policy_path(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_node: &str,
+        #[gen_stub(override_type(type_repr="Flow", imports=()))] flow: &PyFlow,
+        #[gen_stub(override_type(type_repr="str", imports=()))] start_vrf: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] start_interface: Option<
+            String,
+        >,
+        bidirectional: bool,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
+    ) -> PyResult<PyAnswerTable> {
+        let dp = self.dataplane(py)?;
+        let start =
+            build_start_location(start_node.to_owned(), start_vrf.to_owned(), start_interface);
+        let mut question =
+            PolicyPathQuestion::new(start, flow.inner).with_bidirectional(bidirectional);
+        if let Some(hops) = max_hops {
+            question = question.with_max_hops(hops);
+        }
+        let table = py.detach(move || question.execute_table(&dp));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Runs the zero-config resiliency scanner (SPOFs, MLAG orphans, untracked static
+    /// routes, FHRP/STP trombones, asymmetric failover, timer SLOs, and post-failover
+    /// capacity bottlenecks) and returns ranked findings as an `AnswerTable`.
+    #[pyo3(signature = (*, nodes = None, min_bandwidth_bps = None, max_detection_ms = None, max_recovery_ms = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn find_resiliency_issues(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] min_bandwidth_bps: Option<
+            u64,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_detection_ms: Option<
+            u64,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_recovery_ms: Option<u64>,
+    ) -> PyResult<PyAnswerTable> {
+        let dp = self.dataplane(py)?;
+        let mut question = ResiliencyScannerQuestion::new();
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        if let Some(bw) = min_bandwidth_bps {
+            question = question.with_min_bandwidth_bps(bw);
+        }
+        if let (Some(det), Some(rec)) = (max_detection_ms, max_recovery_ms) {
+            question =
+                question.with_recovery_policy(RecoverySloPolicy::new("default_slo", det, rec));
+        }
+        let table = py.detach(move || question.execute_table(&dp));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Audits control-plane security hygiene (BGP `maximum-prefix`, peer authentication
+    /// presence and symmetry, eBGP import/export policies, and `CoPP`) as an `AnswerTable`.
+    #[pyo3(signature = (*, nodes = None, require_max_prefix_on_ibgp = true, require_auth_on_ibgp = true, check_copp = true))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn control_plane_security(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        require_max_prefix_on_ibgp: bool,
+        require_auth_on_ibgp: bool,
+        check_copp: bool,
+    ) -> PyResult<PyAnswerTable> {
+        let snapshot = self.snapshot_clone()?;
+        let mut question = ControlPlaneSecurityQuestion::new()
+            .with_require_max_prefix_on_ibgp(require_max_prefix_on_ibgp)
+            .with_require_auth_on_ibgp(require_auth_on_ibgp)
+            .with_check_copp(check_copp);
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        let table = py.detach(move || question.execute_table(&snapshot));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Simulates an accidental BGP route leak (`rfc1918`, `default`, or `hijack`)
+    /// injected at `target_node` and returns the blast radius and containment verdict.
+    #[pyo3(signature = (target_node, *, scenario = "rfc1918", prefix = None, vrf = "default", origin_as = 65500, quarantine_nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_route_leak(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] target_node: &str,
+        #[gen_stub(override_type(type_repr="str", imports=()))] scenario: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] prefix: Option<String>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] vrf: &str,
+        origin_as: u32,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))]
+        quarantine_nodes: Option<Vec<String>>,
+    ) -> PyResult<PyAnswerTable> {
+        let parsed_scenario = match scenario.to_ascii_lowercase().as_str() {
+            "rfc1918" | "rfc1918_leak" => match prefix {
+                Some(p) => RouteLeakScenario::Rfc1918Leak {
+                    prefix: parse_ir_prefix(&p)?,
+                },
+                None => RouteLeakScenario::rfc1918_default(),
+            },
+            "default" | "default_route" | "default_route_leak" => {
+                RouteLeakScenario::DefaultRouteLeak
+            }
+            "hijack" | "more_specific" | "more_specific_hijack" => {
+                let p = prefix.ok_or_else(|| {
+                    PyValueError::new_err("scenario='hijack' requires an explicit prefix")
+                })?;
+                RouteLeakScenario::MoreSpecificHijack {
+                    prefix: parse_ir_prefix(&p)?,
+                }
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid route-leak scenario {other:?}; expected 'rfc1918', 'default', or 'hijack'"
+                )));
+            }
+        };
+        let dp = self.dataplane(py)?;
+        let mut question = RouteLeakSimulationQuestion::new(target_node, parsed_scenario)
+            .with_vrf(vrf)
+            .with_origin_as(origin_as);
+        if let Some(q_nodes) = quarantine_nodes {
+            question = question.with_quarantine_nodes(q_nodes.into_iter().collect());
+        }
+        let table = py.detach(move || question.execute_table(&dp));
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Clusters structurally isomorphic sites into canonical Bonsai cohorts and flags
+    /// drifted "snowflake" sites with exact structural deltas as an `AnswerTable`.
+    #[pyo3(signature = (*, nodes = None, site_map = None, site_delimiter = "-", snowflake_max_size = 1))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn site_symmetry(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="dict[str, str] | None", imports=()))] site_map: Option<
+            BTreeMap<String, String>,
+        >,
+        #[gen_stub(override_type(type_repr="str", imports=()))] site_delimiter: &str,
+        snowflake_max_size: usize,
+    ) -> PyResult<PyAnswerTable> {
+        let snapshot = self.snapshot_clone()?;
+        let mut question = SiteSymmetryQuestion::new()
+            .with_site_delimiter(site_delimiter)
+            .with_snowflake_max_size(snowflake_max_size);
+        if let Some(n) = nodes {
+            question = question.with_nodes(n);
+        }
+        if let Some(map) = site_map {
+            question = question.with_site_map(map);
+        }
+        let table = py.detach(move || question.execute_table(&snapshot));
         Ok(PyAnswerTable::from_table(table))
     }
 
