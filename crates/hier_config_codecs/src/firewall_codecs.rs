@@ -367,7 +367,9 @@ pub fn lower_fortios_firewall(
             continue;
         };
         match node.text.trim() {
-            "config system zone" => lower_fortios_zones(tree, child_id, model, consumed),
+            "config system zone" => {
+                lower_fortios_zones(tree, child_id, vdom.as_deref(), model, consumed);
+            }
             "config firewall address" => {
                 collect_fortios_addresses(tree, child_id, vdom.as_deref(), &mut address_book);
             }
@@ -602,6 +604,7 @@ fn collect_fortios_addresses(
 fn lower_fortios_zones(
     tree: &Tree,
     section_id: NodeId,
+    vdom: Option<&str>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -612,10 +615,11 @@ fn lower_fortios_zones(
         let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
             continue;
         };
-        let zone_name = strip_quotes(rest).to_string();
-        if zone_name.is_empty() {
+        let raw_name = strip_quotes(rest);
+        if raw_name.is_empty() {
             continue;
         }
+        let zone_name = scope_fortios_vdom_name(vdom, raw_name);
         let zone = model
             .security_zones
             .entry(zone_name.clone())
@@ -671,7 +675,8 @@ fn lower_fortios_policies(
         let Some(id_rest) = edit_node.text.trim().strip_prefix("edit ") else {
             continue;
         };
-        let fallback_name = format!("policy-{}", strip_quotes(id_rest));
+        let fallback_name =
+            scope_fortios_vdom_name(vdom, &format!("policy-{}", strip_quotes(id_rest)));
         let mut rule = ZonePolicyRule::new(fallback_name, AclAction::Deny);
         let mut matched_ids = Vec::new();
 
@@ -715,11 +720,11 @@ fn lower_fortios_policy_leaf(
         return true;
     }
     if let Some(rest) = text.strip_prefix("set srcintf ") {
-        collect_fortios_policy_zones(rest, model, &mut rule.src_zones);
+        collect_fortios_policy_zones(rest, vdom, model, &mut rule.src_zones);
         return true;
     }
     if let Some(rest) = text.strip_prefix("set dstintf ") {
-        collect_fortios_policy_zones(rest, model, &mut rule.dst_zones);
+        collect_fortios_policy_zones(rest, vdom, model, &mut rule.dst_zones);
         return true;
     }
     if let Some(rest) = text.strip_prefix("set srcaddr ") {
@@ -771,11 +776,21 @@ fn lower_fortios_policy_leaf(
     lower_fortios_policy_flags(text, rule)
 }
 
-fn collect_fortios_policy_zones(rest: &str, model: &mut NeutralConfig, target: &mut SharedStrSet) {
+fn collect_fortios_policy_zones(
+    rest: &str,
+    vdom: Option<&str>,
+    model: &mut NeutralConfig,
+    target: &mut SharedStrSet,
+) {
     for z in split_quoted_tokens(rest) {
         if !z.eq_ignore_ascii_case("any") {
-            ensure_implicit_zone(model, &z);
-            target.insert(z);
+            let scoped = scope_fortios_vdom_name(vdom, &z);
+            if vdom.is_some() && model.security_zones.contains_key(&scoped) {
+                target.insert(scoped);
+            } else {
+                ensure_implicit_zone(model, &z);
+                target.insert(z);
+            }
         }
     }
 }

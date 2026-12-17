@@ -280,6 +280,57 @@ impl DeviceSource {
     }
 }
 
+/// Parse-status record for an auxiliary or public-cloud snapshot file (e.g.
+/// AWS, Azure, or GCP JSON) loaded into a [`NetworkSnapshot`], complementing
+/// per-device configuration parse status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotFileParseStatus {
+    /// Logical or filesystem path of the parsed snapshot file.
+    pub file_name: String,
+    /// Parse outcome (`"PASSED"` or `"FAILED"`).
+    pub status: String,
+    /// Detected file format (e.g. `"AWS"`, `"AZURE"`, `"GCP"`).
+    pub file_format: String,
+    /// Sorted node names (devices and hosts) created or populated from this file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<String>,
+    /// Optional parse error message when `status` is `"FAILED"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+impl SnapshotFileParseStatus {
+    /// Creates a `"PASSED"` [`SnapshotFileParseStatus`] record for `file_name`.
+    pub fn passed(
+        file_name: impl Into<String>,
+        file_format: impl Into<String>,
+        nodes: Vec<String>,
+    ) -> Self {
+        Self {
+            file_name: file_name.into(),
+            status: "PASSED".to_string(),
+            file_format: file_format.into(),
+            nodes,
+            error_message: None,
+        }
+    }
+
+    /// Creates a `"FAILED"` [`SnapshotFileParseStatus`] record for `file_name`.
+    pub fn failed(
+        file_name: impl Into<String>,
+        file_format: impl Into<String>,
+        error_message: impl Into<String>,
+    ) -> Self {
+        Self {
+            file_name: file_name.into(),
+            status: "FAILED".to_string(),
+            file_format: file_format.into(),
+            nodes: Vec::new(),
+            error_message: Some(error_message.into()),
+        }
+    }
+}
+
 /// Per-device IR modeling coverage metrics derived from a [`NeutralDeviceConfig`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceModelingCoverage {
@@ -421,6 +472,8 @@ struct NetworkSnapshotData {
     policy_cache: FleetPolicyStore,
     #[serde(skip)]
     device_sources: BTreeMap<String, DeviceSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    file_parse_statuses: Vec<SnapshotFileParseStatus>,
 }
 
 impl PartialEq for NetworkSnapshotData {
@@ -444,6 +497,7 @@ impl NetworkSnapshotData {
             && self.external_bgp_announcements.is_empty()
             && self.endpoint_locations.is_empty()
             && self.resolutions.is_empty()
+            && self.file_parse_statuses.is_empty()
     }
 }
 
@@ -621,6 +675,19 @@ impl NetworkSnapshot {
         self.inner
             .as_deref()
             .map_or(&EMPTY_DEVICE_SOURCES, |d| &d.device_sources)
+    }
+
+    /// Records a [`SnapshotFileParseStatus`] entry for an auxiliary or cloud
+    /// snapshot file (such as an AWS, Azure, or GCP JSON file).
+    pub fn record_file_parse_status(&mut self, entry: SnapshotFileParseStatus) {
+        self.data_mut().file_parse_statuses.push(entry);
+    }
+
+    /// Returns all recorded [`SnapshotFileParseStatus`] entries in load order.
+    pub fn file_parse_statuses(&self) -> &[SnapshotFileParseStatus] {
+        self.inner
+            .as_deref()
+            .map_or(&[], |d| d.file_parse_statuses.as_slice())
     }
 
     /// Inserts a [`HostEndpoint`] keyed by its [`HostEndpoint::name`].

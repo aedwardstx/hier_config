@@ -284,17 +284,38 @@ pub fn parse_azure_snapshot_json(json_str: &str) -> Result<AzureSnapshot, serde_
     serde_json::from_str(json_str)
 }
 
-/// Lowers an Azure JSON document directly into `snapshot`.
+/// Lowers an Azure JSON document directly into `snapshot`, recording a
+/// `"AZURE"` [`hier_config_topology::SnapshotFileParseStatus`] entry under
+/// `"azure_configs/azure.json"`.
 ///
 /// # Errors
-/// Returns [`serde_json::Error`] if the JSON is malformed.
+/// Returns [`serde_json::Error`] if the JSON is malformed (after recording a
+/// `"FAILED"` parse-status entry on `snapshot`).
 pub fn load_azure_json_into_snapshot(
     snapshot: &mut NetworkSnapshot,
     json_str: &str,
 ) -> Result<(), serde_json::Error> {
-    let az = parse_azure_snapshot_json(json_str)?;
-    lower_azure_into_snapshot(snapshot, &az);
-    Ok(())
+    load_azure_json_with_source_into_snapshot(snapshot, "azure_configs/azure.json", json_str)
+}
+
+/// Lowers an Azure JSON document into `snapshot` and records a `"AZURE"`
+/// [`hier_config_topology::SnapshotFileParseStatus`] entry under `file_name`.
+///
+/// # Errors
+/// Returns [`serde_json::Error`] if the JSON is malformed (after recording a
+/// `"FAILED"` parse-status entry on `snapshot`).
+pub fn load_azure_json_with_source_into_snapshot(
+    snapshot: &mut NetworkSnapshot,
+    file_name: &str,
+    json_str: &str,
+) -> Result<(), serde_json::Error> {
+    crate::record_cloud_parse_result(
+        snapshot,
+        file_name,
+        "AZURE",
+        parse_azure_snapshot_json(json_str),
+        lower_azure_into_snapshot,
+    )
 }
 
 /// Lowers an [`AzureSnapshot`] into vendor-neutral `VNet` routers, Azure Firewalls,

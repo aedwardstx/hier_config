@@ -12,6 +12,9 @@ use crate::policy_fwd::{
 };
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
+use hier_config_ir::isis::{
+    IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess,
+};
 use hier_config_ir::primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
 };
@@ -101,9 +104,26 @@ impl PlatformCodec for CiscoXrCodec {
             .iter()
             .collect();
 
-        for child_id in root_children {
-            lower_xr_root_node(canonical_tree, child_id, &mut model, consumed);
+        let param_rpl_templates = collect_xr_param_rpl_templates(canonical_tree, &root_children);
+        let mut instantiated_rpl_templates = BTreeSet::new();
+
+        for &child_id in &root_children {
+            lower_xr_root_node(
+                canonical_tree,
+                child_id,
+                &param_rpl_templates,
+                &mut instantiated_rpl_templates,
+                &mut model,
+                consumed,
+            );
         }
+        finalize_xr_param_rpl_templates(
+            canonical_tree,
+            &param_rpl_templates,
+            &instantiated_rpl_templates,
+            &mut model,
+            consumed,
+        );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
 
         model.structure_references.sort_by(|a, b| {
@@ -128,6 +148,7 @@ impl PlatformCodec for CiscoXrCodec {
         emit_xr_community_sets(&mut tree, &model.community_lists)?;
         emit_xr_route_policies(&mut tree, &model.route_policies)?;
         emit_interfaces(&mut tree, &model.interfaces)?;
+        emit_xr_isis_processes(&mut tree, &model.isis_processes, &model.interfaces)?;
         emit_xr_bgp_processes(&mut tree, &model.bgp_processes)?;
         emit_xr_track_objects(&mut tree, &model.track_objects)?;
         emit_router_static(&mut tree, &model.static_routes)?;
@@ -378,9 +399,12 @@ fn canonicalize_acl_line(line: &str, is_v6: bool, default_seq: u32) -> String {
 // Lowering helpers
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::cognitive_complexity)]
 fn lower_xr_root_node(
     tree: &Tree,
     child_id: NodeId,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -414,9 +438,33 @@ fn lower_xr_root_node(
     } else if let Some(rest) = text.strip_prefix("extcommunity-set ") {
         lower_xr_extcommunity_set(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("route-policy ") {
-        lower_xr_route_policy(tree, child_id, rest.trim(), model, consumed);
+        if parse_xr_param_rpl_header(rest.trim()).is_none() {
+            lower_xr_route_policy(
+                tree,
+                child_id,
+                rest.trim(),
+                param_templates,
+                instantiated,
+                model,
+                consumed,
+            );
+        }
     } else if let Some(rest) = text.strip_prefix("router bgp ") {
-        lower_xr_bgp(tree, child_id, rest.trim(), model, consumed);
+        lower_xr_bgp(
+            tree,
+            child_id,
+            rest.trim(),
+            param_templates,
+            instantiated,
+            model,
+            consumed,
+        );
+    } else if let Some(rest) = text.strip_prefix("router isis ") {
+        lower_xr_isis(tree, child_id, rest.trim(), model, consumed);
+    } else if text == "router isis" {
+        lower_xr_isis(tree, child_id, "", model, consumed);
+    } else if let Some(rest) = text.strip_prefix("class-map ") {
+        lower_xr_class_map(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("track ") {
         lower_xr_track(tree, child_id, rest.trim(), model, consumed);
     } else {
@@ -1936,32 +1984,292 @@ fn emit_xr_community_sets(
     Ok(())
 }
 
-fn lower_xr_route_policy(
-    tree: &Tree,
+/// Parsed parameterized IOS-XR RPL template (`route-policy NAME($p1, $p2)`).
+#[derive(Debug, Clone)]
+struct XrParamRplTemplate {
     node_id: NodeId,
-    name: &str,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
-    if name.is_empty() || name.contains(char::is_whitespace) {
-        return;
+    params: Vec<String>,
+}
+
+fn parse_xr_param_rpl_header(header: &str) -> Option<(String, Vec<String>)> {
+    let open = header.find('(')?;
+    let close = header.rfind(')')?;
+    if close <= open || close + 1 != header.len() {
+        return None;
     }
+    let name = header[..open].trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    let params: Vec<String> = header[open + 1..close]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if params.is_empty() || !params.iter().any(|p| p.starts_with('$')) {
+        return None;
+    }
+    Some((name.to_string(), params))
+}
+
+fn parse_xr_rpl_call(expr: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = expr.trim();
+    let open = trimmed.find('(')?;
+    let close = trimmed.rfind(')')?;
+    if close <= open || close + 1 != trimmed.len() {
+        return None;
+    }
+    let name = trimmed[..open].trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    let args: Vec<String> = trimmed[open + 1..close]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_matches('\'').trim_matches('"').to_string())
+        .collect();
+    if args.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), args))
+}
+
+fn collect_xr_param_rpl_templates(
+    tree: &Tree,
+    root_children: &[NodeId],
+) -> BTreeMap<String, XrParamRplTemplate> {
+    let mut out = BTreeMap::new();
+    for &cid in root_children {
+        let Some(node) = tree.get(cid) else {
+            continue;
+        };
+        let Some(rest) = node.text.trim().strip_prefix("route-policy ") else {
+            continue;
+        };
+        if let Some((name, params)) = parse_xr_param_rpl_header(rest.trim()) {
+            out.insert(
+                name,
+                XrParamRplTemplate {
+                    node_id: cid,
+                    params,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn substitute_rpl_params(line: &str, bindings: &[(String, String)]) -> String {
+    let mut out = line.to_string();
+    // Sort by parameter length descending so `$p10` is substituted before `$p1`.
+    let mut ordered: Vec<&(String, String)> = bindings.iter().collect();
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    for (param, val) in ordered {
+        out = out.replace(param.as_str(), val.as_str());
+    }
+    out
+}
+
+fn instantiate_xr_param_rpl(
+    tree: &Tree,
+    call_expr: &str,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
+    model: &mut NeutralConfig,
+) -> Option<String> {
+    let (base_name, args) = parse_xr_rpl_call(call_expr)?;
+    let template = param_templates.get(&base_name)?;
+    if template.params.len() != args.len() {
+        return None;
+    }
+    let concrete_name = format!("{base_name}({})", args.join(","));
+    instantiated.insert(base_name);
+    if model.route_policies.contains_key(&concrete_name) {
+        return Some(concrete_name);
+    }
+
+    let bindings: Vec<(String, String)> = template.params.iter().cloned().zip(args).collect();
+
     let mut statements = Vec::new();
     let mut current: Option<RoutePolicyStatement> = None;
-    let mut all_ok = true;
-
-    for cid in tree.arena[node_id].children.iter() {
-        if !lower_xr_route_policy_child(tree, cid, &mut current, &mut statements, consumed) {
-            all_ok = false;
+    for cid in tree.arena[template.node_id].children.iter() {
+        if !lower_xr_substituted_rpl_child(
+            tree,
+            cid,
+            &bindings,
+            param_templates,
+            instantiated,
+            &mut current,
+            &mut statements,
+            model,
+        ) {
+            return None;
         }
     }
     if let Some(stmt) = current.take() {
         statements.push(stmt);
     }
-    if all_ok {
-        consumed.mark(node_id);
+
+    record_xr_route_policy_refs(&concrete_name, &statements, model);
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::RoutePolicy, &concrete_name));
+    model.route_policies.insert(
+        concrete_name.clone(),
+        RoutePolicy {
+            name: concrete_name.clone(),
+            statements,
+        },
+    );
+    Some(concrete_name)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_xr_substituted_rpl_branch(
+    tree: &Tree,
+    branch_id: NodeId,
+    bindings: &[(String, String)],
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
+    current: &mut Option<RoutePolicyStatement>,
+    statements: &mut Vec<RoutePolicyStatement>,
+    model: &mut NeutralConfig,
+) -> bool {
+    for gcid in tree.arena[branch_id].children.iter() {
+        let Some(gc) = tree.get(gcid) else {
+            continue;
+        };
+        if !gc.is_leaf() {
+            return false;
+        }
+        let gline = substitute_rpl_params(gc.text.trim(), bindings);
+        let target =
+            current.get_or_insert_with(|| RoutePolicyStatement::new(RoutePolicyAction::Permit));
+        if !apply_rpl_action_line_with_params(
+            tree,
+            &gline,
+            target,
+            param_templates,
+            instantiated,
+            model,
+        ) {
+            return false;
+        }
+        if matches!(gline.as_str(), "drop" | "done" | "pass")
+            && let Some(done_stmt) = current.take()
+        {
+            statements.push(done_stmt);
+        }
     }
-    for stmt in &statements {
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_xr_substituted_rpl_child(
+    tree: &Tree,
+    cid: NodeId,
+    bindings: &[(String, String)],
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
+    current: &mut Option<RoutePolicyStatement>,
+    statements: &mut Vec<RoutePolicyStatement>,
+    model: &mut NeutralConfig,
+) -> bool {
+    let Some(child) = tree.get(cid) else {
+        return true;
+    };
+    let line = substitute_rpl_params(child.text.trim(), bindings);
+    if line == "end-policy" || line == "endif" {
+        if let Some(stmt) = current.take() {
+            statements.push(stmt);
+        }
+        return true;
+    }
+    if let Some(cond) = line
+        .strip_prefix("if ")
+        .or_else(|| line.strip_prefix("elseif "))
+    {
+        if let Some(stmt) = current.take() {
+            statements.push(stmt);
+        }
+        let cond = cond.strip_suffix(" then").unwrap_or(cond).trim();
+        let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
+        if !parse_rpl_condition(cond, &mut stmt) {
+            return false;
+        }
+        *current = Some(stmt);
+        return lower_xr_substituted_rpl_branch(
+            tree,
+            cid,
+            bindings,
+            param_templates,
+            instantiated,
+            current,
+            statements,
+            model,
+        );
+    }
+    if line == "else" {
+        if let Some(stmt) = current.take() {
+            statements.push(stmt);
+        }
+        *current = Some(RoutePolicyStatement::new(RoutePolicyAction::Permit));
+        return lower_xr_substituted_rpl_branch(
+            tree,
+            cid,
+            bindings,
+            param_templates,
+            instantiated,
+            current,
+            statements,
+            model,
+        );
+    }
+    let target =
+        current.get_or_insert_with(|| RoutePolicyStatement::new(RoutePolicyAction::Permit));
+    if apply_rpl_action_line_with_params(tree, &line, target, param_templates, instantiated, model)
+    {
+        if matches!(line.as_str(), "drop" | "done" | "pass")
+            && let Some(done_stmt) = current.take()
+        {
+            statements.push(done_stmt);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn finalize_xr_param_rpl_templates(
+    tree: &Tree,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &BTreeSet<String>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for (base_name, template) in param_templates {
+        if instantiated.contains(base_name) {
+            consumed.mark_subtree(tree, template.node_id);
+        } else {
+            model
+                .defined_structures
+                .insert(StructureId::new(StructureKind::RoutePolicy, base_name));
+            consumed.record_definition(
+                StructureId::new(StructureKind::RoutePolicy, base_name),
+                template.node_id,
+            );
+        }
+    }
+}
+
+fn record_xr_route_policy_refs(
+    name: &str,
+    statements: &[RoutePolicyStatement],
+    model: &mut NeutralConfig,
+) {
+    for stmt in statements {
         for pl in stmt
             .match_prefix_lists
             .iter()
@@ -1984,7 +2292,53 @@ fn lower_xr_route_policy(
                 line_text: None,
             });
         }
+        if let Some(callee) = &stmt.call_policy {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, callee),
+                context: format!("route-policy {name}"),
+                line_text: None,
+            });
+        }
     }
+}
+
+fn lower_xr_route_policy(
+    tree: &Tree,
+    node_id: NodeId,
+    name: &str,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return;
+    }
+    let mut statements = Vec::new();
+    let mut current: Option<RoutePolicyStatement> = None;
+    let mut all_ok = true;
+
+    for cid in tree.arena[node_id].children.iter() {
+        if !lower_xr_route_policy_child(
+            tree,
+            cid,
+            param_templates,
+            instantiated,
+            &mut current,
+            &mut statements,
+            model,
+            consumed,
+        ) {
+            all_ok = false;
+        }
+    }
+    if let Some(stmt) = current.take() {
+        statements.push(stmt);
+    }
+    if all_ok {
+        consumed.mark(node_id);
+    }
+    record_xr_route_policy_refs(name, &statements, model);
     model
         .defined_structures
         .insert(StructureId::new(StructureKind::RoutePolicy, name));
@@ -1998,11 +2352,15 @@ fn lower_xr_route_policy(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_xr_route_policy_child(
     tree: &Tree,
     cid: NodeId,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
     current: &mut Option<RoutePolicyStatement>,
     statements: &mut Vec<RoutePolicyStatement>,
+    model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let Some(child) = tree.get(cid) else {
@@ -2029,7 +2387,16 @@ fn lower_xr_route_policy_child(
             return false;
         }
         *current = Some(stmt);
-        if lower_xr_rpl_branch_children(tree, cid, current, statements, consumed) {
+        if lower_xr_rpl_branch_children(
+            tree,
+            cid,
+            param_templates,
+            instantiated,
+            current,
+            statements,
+            model,
+            consumed,
+        ) {
             consumed.mark(cid);
             return true;
         }
@@ -2040,7 +2407,16 @@ fn lower_xr_route_policy_child(
             statements.push(stmt);
         }
         *current = Some(RoutePolicyStatement::new(RoutePolicyAction::Permit));
-        if lower_xr_rpl_branch_children(tree, cid, current, statements, consumed) {
+        if lower_xr_rpl_branch_children(
+            tree,
+            cid,
+            param_templates,
+            instantiated,
+            current,
+            statements,
+            model,
+            consumed,
+        ) {
             consumed.mark(cid);
             return true;
         }
@@ -2048,7 +2424,7 @@ fn lower_xr_route_policy_child(
     }
     let target =
         current.get_or_insert_with(|| RoutePolicyStatement::new(RoutePolicyAction::Permit));
-    if apply_rpl_action_line(line, target) {
+    if apply_rpl_action_line_with_params(tree, line, target, param_templates, instantiated, model) {
         consumed.mark(cid);
         if matches!(line, "drop" | "done" | "pass")
             && let Some(stmt) = current.take()
@@ -2061,11 +2437,15 @@ fn lower_xr_route_policy_child(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_xr_rpl_branch_children(
     tree: &Tree,
     branch_id: NodeId,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
     current: &mut Option<RoutePolicyStatement>,
     statements: &mut Vec<RoutePolicyStatement>,
+    model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let mut branch_ok = true;
@@ -2080,7 +2460,14 @@ fn lower_xr_rpl_branch_children(
         let gline = grandchild.text.trim();
         let target =
             current.get_or_insert_with(|| RoutePolicyStatement::new(RoutePolicyAction::Permit));
-        if apply_rpl_action_line(gline, target) {
+        if apply_rpl_action_line_with_params(
+            tree,
+            gline,
+            target,
+            param_templates,
+            instantiated,
+            model,
+        ) {
             consumed.mark(gcid);
             if matches!(gline, "drop" | "done" | "pass")
                 && let Some(stmt) = current.take()
@@ -2092,6 +2479,26 @@ fn lower_xr_rpl_branch_children(
         }
     }
     branch_ok
+}
+
+fn apply_rpl_action_line_with_params(
+    tree: &Tree,
+    line: &str,
+    stmt: &mut RoutePolicyStatement,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
+    model: &mut NeutralConfig,
+) -> bool {
+    if let Some(callee) = line.strip_prefix("apply ") {
+        let callee = callee.trim();
+        if let Some(concrete) =
+            instantiate_xr_param_rpl(tree, callee, param_templates, instantiated, model)
+        {
+            stmt.call_policy = Some(concrete);
+            return true;
+        }
+    }
+    apply_rpl_action_line(line, stmt)
 }
 
 fn parse_rpl_condition(cond: &str, stmt: &mut RoutePolicyStatement) -> bool {
@@ -2371,11 +2778,13 @@ fn emit_xr_route_policies(
     Ok(())
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_xr_bgp(
     tree: &Tree,
     node_id: NodeId,
     as_s: &str,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -2432,7 +2841,16 @@ fn lower_xr_bgp(
             && !vrf_name.trim().is_empty()
             && !vrf_name.trim().contains(char::is_whitespace)
         {
-            if lower_xr_bgp_vrf_stanza(tree, cid, local_as, vrf_name.trim(), model, consumed) {
+            if lower_xr_bgp_vrf_stanza(
+                tree,
+                cid,
+                local_as,
+                vrf_name.trim(),
+                param_templates,
+                instantiated,
+                model,
+                consumed,
+            ) {
                 consumed.mark(cid);
             } else {
                 all_ok = false;
@@ -2441,7 +2859,16 @@ fn lower_xr_bgp(
             && !pg_name.trim().is_empty()
             && !pg_name.trim().contains(char::is_whitespace)
         {
-            if lower_xr_bgp_peer_group_stanza(tree, cid, pg_name.trim(), &mut proc, consumed) {
+            if lower_xr_bgp_peer_group_stanza(
+                tree,
+                cid,
+                pg_name.trim(),
+                &mut proc,
+                param_templates,
+                instantiated,
+                model,
+                consumed,
+            ) {
                 consumed.mark(cid);
             } else {
                 all_ok = false;
@@ -2449,7 +2876,16 @@ fn lower_xr_bgp(
         } else if let Some(ip_s) = line.strip_prefix("neighbor ")
             && let Ok(peer_ip) = ip_s.trim().parse::<IpAddr>()
         {
-            if lower_xr_bgp_neighbor_stanza(tree, cid, peer_ip, &mut proc, consumed) {
+            if lower_xr_bgp_neighbor_stanza(
+                tree,
+                cid,
+                peer_ip,
+                &mut proc,
+                param_templates,
+                instantiated,
+                model,
+                consumed,
+            ) {
                 consumed.mark(cid);
             } else {
                 all_ok = false;
@@ -2464,11 +2900,14 @@ fn lower_xr_bgp(
     model.bgp_processes.push(proc);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_xr_bgp_vrf_stanza(
     tree: &Tree,
     vrf_id: NodeId,
     local_as: u32,
     vrf_name: &str,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
@@ -2511,7 +2950,16 @@ fn lower_xr_bgp_vrf_stanza(
             && !pg_name.trim().is_empty()
             && !pg_name.trim().contains(char::is_whitespace)
         {
-            if lower_xr_bgp_peer_group_stanza(tree, cid, pg_name.trim(), &mut vrf_proc, consumed) {
+            if lower_xr_bgp_peer_group_stanza(
+                tree,
+                cid,
+                pg_name.trim(),
+                &mut vrf_proc,
+                param_templates,
+                instantiated,
+                model,
+                consumed,
+            ) {
                 consumed.mark(cid);
             } else {
                 vrf_ok = false;
@@ -2519,7 +2967,16 @@ fn lower_xr_bgp_vrf_stanza(
         } else if let Some(ip_s) = line.strip_prefix("neighbor ")
             && let Ok(peer_ip) = ip_s.trim().parse::<IpAddr>()
         {
-            if lower_xr_bgp_neighbor_stanza(tree, cid, peer_ip, &mut vrf_proc, consumed) {
+            if lower_xr_bgp_neighbor_stanza(
+                tree,
+                cid,
+                peer_ip,
+                &mut vrf_proc,
+                param_templates,
+                instantiated,
+                model,
+                consumed,
+            ) {
                 consumed.mark(cid);
             } else {
                 vrf_ok = false;
@@ -2592,11 +3049,15 @@ fn lower_xr_bgp_af(
     af_ok
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_xr_bgp_peer_group_stanza(
     tree: &Tree,
     cid: NodeId,
     pg_name: &str,
     proc: &mut BgpProcess,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
+    model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let mut pg = BgpPeerGroup::new(pg_name);
@@ -2605,7 +3066,16 @@ fn lower_xr_bgp_peer_group_stanza(
         let Some(nc) = tree.get(ncid) else {
             continue;
         };
-        if lower_xr_bgp_peer_group_line(tree, ncid, nc.text.trim(), &mut pg, consumed) {
+        if lower_xr_bgp_peer_group_line(
+            tree,
+            ncid,
+            nc.text.trim(),
+            &mut pg,
+            param_templates,
+            instantiated,
+            model,
+            consumed,
+        ) {
             consumed.mark(ncid);
         } else {
             pg_ok = false;
@@ -2615,11 +3085,15 @@ fn lower_xr_bgp_peer_group_stanza(
     pg_ok
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn lower_xr_bgp_peer_group_line(
     tree: &Tree,
     ncid: NodeId,
     nline: &str,
     pg: &mut BgpPeerGroup,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
+    model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     if let Some(asn_s) = nline.strip_prefix("remote-as ")
@@ -2666,7 +3140,26 @@ fn lower_xr_bgp_peer_group_line(
             let Some(af_n) = tree.get(af_id) else {
                 continue;
             };
-            let toks: Vec<&str> = af_n.text.split_whitespace().collect();
+            let af_line = af_n.text.trim();
+            if let Some(rest) = af_line.strip_prefix("route-policy ") {
+                if let Some(expr) = rest.strip_suffix(" in") {
+                    let resolved =
+                        instantiate_xr_param_rpl(tree, expr, param_templates, instantiated, model)
+                            .unwrap_or_else(|| expr.trim().to_string());
+                    pg.import_policy = Some(resolved);
+                    consumed.mark(af_id);
+                    continue;
+                }
+                if let Some(expr) = rest.strip_suffix(" out") {
+                    let resolved =
+                        instantiate_xr_param_rpl(tree, expr, param_templates, instantiated, model)
+                            .unwrap_or_else(|| expr.trim().to_string());
+                    pg.export_policy = Some(resolved);
+                    consumed.mark(af_id);
+                    continue;
+                }
+            }
+            let toks: Vec<&str> = af_line.split_whitespace().collect();
             let ok = match toks.as_slice() {
                 ["route-policy", name, "in"] => {
                     pg.import_policy = Some((*name).to_string());
@@ -2722,11 +3215,15 @@ fn lower_xr_bgp_peer_group_line(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_xr_bgp_neighbor_stanza(
     tree: &Tree,
     cid: NodeId,
     peer_ip: IpAddr,
     proc: &mut BgpProcess,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
+    model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let mut nbr = BgpNeighbor::new(peer_ip);
@@ -2735,7 +3232,16 @@ fn lower_xr_bgp_neighbor_stanza(
         let Some(nc) = tree.get(ncid) else {
             continue;
         };
-        if lower_xr_bgp_neighbor_line(tree, ncid, nc.text.trim(), &mut nbr, consumed) {
+        if lower_xr_bgp_neighbor_line(
+            tree,
+            ncid,
+            nc.text.trim(),
+            &mut nbr,
+            param_templates,
+            instantiated,
+            model,
+            consumed,
+        ) {
             consumed.mark(ncid);
         } else {
             nbr_ok = false;
@@ -2745,12 +3251,19 @@ fn lower_xr_bgp_neighbor_stanza(
     nbr_ok
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
 fn lower_xr_bgp_neighbor_line(
     tree: &Tree,
     ncid: NodeId,
     nline: &str,
     nbr: &mut BgpNeighbor,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
+    model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     if let Some(pg_name) = nline.strip_prefix("use neighbor-group ") {
@@ -2806,6 +3319,24 @@ fn lower_xr_bgp_neighbor_line(
                 continue;
             };
             let af_line = af_n.text.trim();
+            if let Some(rest) = af_line.strip_prefix("route-policy ") {
+                if let Some(expr) = rest.strip_suffix(" in") {
+                    let resolved =
+                        instantiate_xr_param_rpl(tree, expr, param_templates, instantiated, model)
+                            .unwrap_or_else(|| expr.trim().to_string());
+                    nbr.import_policy = Some(resolved);
+                    consumed.mark(af_id);
+                    continue;
+                }
+                if let Some(expr) = rest.strip_suffix(" out") {
+                    let resolved =
+                        instantiate_xr_param_rpl(tree, expr, param_templates, instantiated, model)
+                            .unwrap_or_else(|| expr.trim().to_string());
+                    nbr.export_policy = Some(resolved);
+                    consumed.mark(af_id);
+                    continue;
+                }
+            }
             let toks: Vec<&str> = af_line.split_whitespace().collect();
             let ok = match toks.as_slice() {
                 ["route-policy", name, "in"] => {
@@ -3204,4 +3735,445 @@ fn emit_xr_track_objects(
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// IOS-XR router isis (including SR-MPLS, Flex-Algo, prefix-SID, TI-LFA) (#10136)
+// ---------------------------------------------------------------------------
+
+fn parse_xr_isis_level(token: &str) -> Option<IsisLevel> {
+    match token {
+        "level-1" => Some(IsisLevel::Level1),
+        "level-2-only" | "level-2" => Some(IsisLevel::Level2),
+        "level-1-2" => Some(IsisLevel::Level1_2),
+        _ => None,
+    }
+}
+
+const fn format_xr_isis_level(level: IsisLevel) -> &'static str {
+    match level {
+        IsisLevel::Level1 => "level-1",
+        IsisLevel::Level2 => "level-2-only",
+        IsisLevel::Level1_2 => "level-1-2",
+    }
+}
+
+fn is_xr_isis_sr_or_misc_global_line(line: &str) -> bool {
+    line == "distribute link-state"
+        || line.starts_with("distribute link-state ")
+        || line == "log adjacency changes"
+        || line.starts_with("nsf ")
+        || line == "nsf"
+        || line.starts_with("set-overload-bit")
+        || line.starts_with("lsp-gen-interval")
+        || line.starts_with("max-lsp-lifetime")
+        || line.starts_with("lsp-refresh-interval")
+}
+
+fn is_xr_isis_af_sr_line(line: &str) -> bool {
+    line == "metric-style wide"
+        || line.starts_with("metric-style wide ")
+        || line == "segment-routing mpls"
+        || line.starts_with("segment-routing mpls ")
+        || line.starts_with("segment-routing prefix-sid-map")
+        || line.starts_with("microloop avoidance")
+        || line.starts_with("mpls traffic-eng")
+        || line.starts_with("spf-interval")
+        || line.starts_with("maximum-paths ")
+        || line.starts_with("fast-reroute ")
+}
+
+fn is_xr_isis_iface_af_sr_line(line: &str) -> bool {
+    line.starts_with("prefix-sid ")
+        || line == "fast-reroute per-prefix"
+        || line.starts_with("fast-reroute per-prefix ")
+        || line == "fast-reroute per-link"
+        || line.starts_with("fast-reroute per-link ")
+        || line.starts_with("tag ")
+}
+
+fn lower_xr_isis_flex_algo(tree: &Tree, node_id: NodeId, consumed: &mut ConsumedNodes) -> bool {
+    let mut all_ok = true;
+    for cid in tree.arena[node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let line = child.text.trim();
+        let recognized = line.starts_with("metric-type ")
+            || line.starts_with("priority ")
+            || line == "advertise-definition"
+            || line.starts_with("affinity ")
+            || line.starts_with("dataplane ")
+            || line == "microloop avoidance disable";
+        if recognized {
+            consumed.mark_subtree(tree, cid);
+        } else {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        consumed.mark(node_id);
+    }
+    all_ok
+}
+
+fn lower_xr_isis_af(
+    tree: &Tree,
+    af_id: NodeId,
+    proc: &mut IsisProcess,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let mut all_ok = true;
+    for cid in tree.arena[af_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let line = child.text.trim();
+        if line == "redistribute connected" || line.starts_with("redistribute connected ") {
+            proc.redistribute_connected = true;
+            consumed.mark(cid);
+        } else if line == "redistribute static" || line.starts_with("redistribute static ") {
+            proc.redistribute_static = true;
+            consumed.mark(cid);
+        } else if is_xr_isis_af_sr_line(line) {
+            consumed.mark_subtree(tree, cid);
+        } else {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        consumed.mark(af_id);
+    }
+    all_ok
+}
+
+fn lower_xr_isis_interface_af(
+    tree: &Tree,
+    af_id: NodeId,
+    cfg: &mut IsisInterfaceConfig,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let mut all_ok = true;
+    for cid in tree.arena[af_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let line = child.text.trim();
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        match toks.as_slice() {
+            ["metric", val] if val.parse::<u32>().is_ok() => {
+                if let Ok(m) = val.parse::<u32>() {
+                    cfg.metric_l1 = Some(m);
+                    cfg.metric_l2 = Some(m);
+                    consumed.mark(cid);
+                }
+            }
+            ["metric", val, "level", lvl] if val.parse::<u32>().is_ok() => {
+                if let Ok(m) = val.parse::<u32>() {
+                    match *lvl {
+                        "1" => {
+                            cfg.metric_l1 = Some(m);
+                            consumed.mark(cid);
+                        }
+                        "2" => {
+                            cfg.metric_l2 = Some(m);
+                            consumed.mark(cid);
+                        }
+                        _ => all_ok = false,
+                    }
+                }
+            }
+            _ if is_xr_isis_iface_af_sr_line(line) => {
+                consumed.mark_subtree(tree, cid);
+            }
+            _ => all_ok = false,
+        }
+    }
+    if all_ok {
+        consumed.mark(af_id);
+    }
+    all_ok
+}
+
+fn lower_xr_isis_interface(
+    tree: &Tree,
+    iface_node_id: NodeId,
+    raw_iface: &str,
+    proc: &mut IsisProcess,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let iface_name = canonicalize_xr_interface_name(raw_iface);
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::Interface, &iface_name));
+    let iface = model
+        .interfaces
+        .entry(iface_name.clone())
+        .or_insert_with(|| NeutralInterface::new(iface_name.clone()));
+    let tag_opt = if proc.tag.is_empty() {
+        None
+    } else {
+        Some(proc.tag.clone())
+    };
+    let cfg = iface
+        .isis
+        .get_or_insert_with(|| IsisInterfaceConfig::new(tag_opt));
+
+    let mut all_ok = true;
+    for cid in tree.arena[iface_node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let line = child.text.trim();
+        if line == "passive" {
+            cfg.passive = true;
+            proc.passive_interfaces.insert(iface_name.clone());
+            consumed.mark(cid);
+        } else if line == "point-to-point" {
+            cfg.network_type = Some(IsisNetworkType::PointToPoint);
+            consumed.mark(cid);
+        } else if let Some(lvl_s) = line.strip_prefix("circuit-type ")
+            && let Some(lvl) = parse_xr_isis_level(lvl_s.trim())
+        {
+            cfg.level = Some(lvl);
+            consumed.mark(cid);
+        } else if line == "address-family ipv4 unicast" || line == "address-family ipv6 unicast" {
+            if !lower_xr_isis_interface_af(tree, cid, cfg, consumed) {
+                all_ok = false;
+            }
+        } else if line == "hello-padding disable"
+            || line.starts_with("bfd ")
+            || line.starts_with("hello-interval ")
+            || line.starts_with("hello-multiplier ")
+            || line.starts_with("affinity ")
+        {
+            consumed.mark_subtree(tree, cid);
+        } else {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        consumed.mark(iface_node_id);
+    }
+    all_ok
+}
+
+fn lower_xr_isis(
+    tree: &Tree,
+    node_id: NodeId,
+    tag: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let mut proc = IsisProcess::new(tag);
+    let mut all_ok = true;
+
+    for cid in tree.arena[node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let line = child.text.trim();
+        if let Some(net_s) = line.strip_prefix("net ")
+            && let Some(net) = IsisNetAddress::parse(net_s.trim())
+        {
+            proc.net_address = Some(net);
+            consumed.mark(cid);
+        } else if let Some(lvl_s) = line.strip_prefix("is-type ")
+            && let Some(lvl) = parse_xr_isis_level(lvl_s.trim())
+        {
+            proc.level = lvl;
+            consumed.mark(cid);
+        } else if line == "address-family ipv4 unicast" || line == "address-family ipv6 unicast" {
+            if !lower_xr_isis_af(tree, cid, &mut proc, consumed) {
+                all_ok = false;
+            }
+        } else if let Some(fa_s) = line.strip_prefix("flex-algo ")
+            && fa_s.trim().parse::<u16>().is_ok()
+        {
+            if !lower_xr_isis_flex_algo(tree, cid, consumed) {
+                all_ok = false;
+            }
+        } else if line == "affinity-map" {
+            consumed.mark_subtree(tree, cid);
+        } else if let Some(iface_s) = line.strip_prefix("interface ") {
+            if !lower_xr_isis_interface(tree, cid, iface_s.trim(), &mut proc, model, consumed) {
+                all_ok = false;
+            }
+        } else if is_xr_isis_sr_or_misc_global_line(line) {
+            consumed.mark_subtree(tree, cid);
+        } else {
+            all_ok = false;
+        }
+    }
+
+    if all_ok {
+        consumed.mark(node_id);
+    }
+    model.isis_processes.push(proc);
+}
+
+fn emit_xr_isis_interface(
+    tree: &mut Tree,
+    proc_id: NodeId,
+    iface_name: &str,
+    cfg: &IsisInterfaceConfig,
+) -> Result<(), RenderError> {
+    let iface_id = tree.add_child(proc_id, &format!("interface {iface_name}"), false, false)?;
+    if cfg.passive {
+        tree.add_child(iface_id, "passive", false, false)?;
+    }
+    if cfg.network_type == Some(IsisNetworkType::PointToPoint) {
+        tree.add_child(iface_id, "point-to-point", false, false)?;
+    }
+    if let Some(lvl) = cfg.level {
+        tree.add_child(
+            iface_id,
+            &format!("circuit-type {}", format_xr_isis_level(lvl)),
+            false,
+            false,
+        )?;
+    }
+    if cfg.metric_l1.is_some() || cfg.metric_l2.is_some() {
+        let af_id = tree.add_child(iface_id, "address-family ipv4 unicast", false, false)?;
+        match (cfg.metric_l1, cfg.metric_l2) {
+            (Some(m1), Some(m2)) if m1 == m2 => {
+                tree.add_child(af_id, &format!("metric {m1}"), false, false)?;
+            }
+            (m1, m2) => {
+                if let Some(m) = m1 {
+                    tree.add_child(af_id, &format!("metric {m} level 1"), false, false)?;
+                }
+                if let Some(m) = m2 {
+                    tree.add_child(af_id, &format!("metric {m} level 2"), false, false)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_xr_isis_processes(
+    tree: &mut Tree,
+    processes: &[IsisProcess],
+    interfaces: &BTreeMap<String, NeutralInterface>,
+) -> Result<(), RenderError> {
+    for proc in processes {
+        let header = if proc.tag.is_empty() {
+            "router isis".to_string()
+        } else {
+            format!("router isis {}", proc.tag)
+        };
+        let proc_id = tree.add_child(tree.root, &header, false, false)?;
+        if proc.level != IsisLevel::Level1_2 {
+            tree.add_child(
+                proc_id,
+                &format!("is-type {}", format_xr_isis_level(proc.level)),
+                false,
+                false,
+            )?;
+        }
+        if let Some(net) = &proc.net_address {
+            tree.add_child(proc_id, &format!("net {}", net.raw), false, false)?;
+        }
+        if proc.redistribute_connected || proc.redistribute_static {
+            let af_id = tree.add_child(proc_id, "address-family ipv4 unicast", false, false)?;
+            if proc.redistribute_connected {
+                tree.add_child(af_id, "redistribute connected", false, false)?;
+            }
+            if proc.redistribute_static {
+                tree.add_child(af_id, "redistribute static", false, false)?;
+            }
+        }
+        for (iface_name, iface) in interfaces {
+            if let Some(cfg) = &iface.isis
+                && proc.matches_interface_tag(cfg.process_tag.as_deref())
+            {
+                emit_xr_isis_interface(tree, proc_id, iface_name, cfg)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// IOS-XR class-map with negated match criteria (#1835)
+// ---------------------------------------------------------------------------
+
+fn is_xr_class_map_match_criterion(clause: &str) -> bool {
+    clause.starts_with("dscp ")
+        || clause.starts_with("cos ")
+        || clause.starts_with("precedence ")
+        || clause.starts_with("mpls ")
+        || clause.starts_with("qos-group ")
+        || clause.starts_with("vlan ")
+        || clause.starts_with("protocol ")
+        || clause.starts_with("discard-class ")
+        || clause == "any"
+}
+
+fn lower_xr_class_map(
+    tree: &Tree,
+    node_id: NodeId,
+    header_rest: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let toks: Vec<&str> = header_rest.split_whitespace().collect();
+    let class_name = match toks.as_slice() {
+        ["match-any" | "match-all", name]
+        | ["type", _, "match-any" | "match-all", name]
+        | [name] => *name,
+        _ => return,
+    };
+
+    let mut all_ok = true;
+    for cid in tree.arena[node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let line = child.text.trim();
+        if line == "end-class-map" || line.starts_with("description ") {
+            consumed.mark(cid);
+            continue;
+        }
+        let Some(after_match) = line.strip_prefix("match ") else {
+            all_ok = false;
+            continue;
+        };
+        let inner = after_match
+            .strip_prefix("not ")
+            .unwrap_or(after_match)
+            .trim();
+        if let Some(acl_rest) = inner.strip_prefix("access-group ") {
+            let acl_toks: Vec<&str> = acl_rest.split_whitespace().collect();
+            match acl_toks.as_slice() {
+                ["ipv4", acl_name] | [acl_name] => {
+                    model.structure_references.push(StructureRef {
+                        target: StructureId::new(StructureKind::Ipv4Acl, *acl_name),
+                        context: format!("class-map {class_name}"),
+                        line_text: Some(line.to_string()),
+                    });
+                    // Keep ACL-ref line in residual so Strict round-trip preserves the StructureRef.
+                    all_ok = false;
+                }
+                ["ipv6", acl_name] => {
+                    model.structure_references.push(StructureRef {
+                        target: StructureId::new(StructureKind::Ipv6Acl, *acl_name),
+                        context: format!("class-map {class_name}"),
+                        line_text: Some(line.to_string()),
+                    });
+                    all_ok = false;
+                }
+                _ => all_ok = false,
+            }
+        } else if is_xr_class_map_match_criterion(inner) {
+            consumed.mark(cid);
+        } else {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        consumed.mark(node_id);
+    }
 }

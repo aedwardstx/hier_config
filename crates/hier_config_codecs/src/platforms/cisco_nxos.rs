@@ -83,6 +83,7 @@ impl PlatformCodec for CiscoNxosCodec {
         for child_id in canonical_tree.arena[canonical_tree.root].children.iter() {
             lower_nxos_root_node(canonical_tree, child_id, &mut model, consumed);
         }
+        reconcile_nxos_evpn_vxlan(&mut model);
         lower_ios_eos_ospf_interface_network_types(
             canonical_tree,
             &mut model,
@@ -95,6 +96,7 @@ impl PlatformCodec for CiscoNxosCodec {
             consumed,
             canonicalize_nxos_interface_name,
         );
+        lower_nxos_eigrp_extras(canonical_tree, &mut model, consumed);
         crate::ipv6_routing_codecs::lower_ospfv3_processes_and_interfaces(
             canonical_tree,
             &mut model,
@@ -130,6 +132,7 @@ impl PlatformCodec for CiscoNxosCodec {
         emit_nxos_route_policies(&mut tree, &model.route_policies)?;
         emit_interfaces(&mut tree, model)?;
         emit_nxos_nve(&mut tree, model)?;
+        emit_nxos_evpn(&mut tree, model)?;
         emit_nxos_vpc_domain(&mut tree, model)?;
         crate::eigrp_rip_codecs::emit_eigrp_and_rip_processes(&mut tree, model, false)?;
         emit_nxos_ospf_processes(&mut tree, model)?;
@@ -815,6 +818,7 @@ fn lower_nxos_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
                 "bpduguard" | "bpdufilter",
                 "default"
             ]
+            | ["spanning-tree", "loopguard", "default"]
     );
     if recognized {
         model.stp.get_or_insert_with(StpConfig::default);
@@ -861,8 +865,14 @@ fn lower_nxos_routing_root(
                 );
             }
         }
+    } else if text == "evpn" {
+        lower_nxos_evpn_stanza(tree, child_id, model, consumed);
     } else if text.starts_with("route-map ") {
         lower_nxos_route_map(tree, child_id, text, model, consumed);
+    } else if text.starts_with("no route-map ") {
+        if lower_nxos_no_route_map(text, model) {
+            consumed.mark(child_id);
+        }
     } else if let Some(rest) = text.strip_prefix("router ospf ") {
         lower_nxos_ospf(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("router bgp ") {
@@ -1032,7 +1042,10 @@ fn lower_vrf_stanza(
             continue;
         };
         if !child.is_leaf() {
-            if child.text.trim() == "address-family ipv4 unicast" {
+            if matches!(
+                child.text.trim(),
+                "address-family ipv4 unicast" | "address-family ipv6 unicast"
+            ) {
                 lower_vrf_ipv4_af(tree, child_id, vrf_name, model, consumed);
             }
             continue;
@@ -1455,7 +1468,24 @@ fn lower_nxos_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> bo
             stp.bpdu_guard = true;
             true
         }
-        ["spanning-tree", "port", "type", "normal"] => true,
+        ["spanning-tree", "port", "type", "normal"] => {
+            if let Some(stp) = iface.stp.as_mut() {
+                stp.portfast = false;
+            }
+            true
+        }
+        ["spanning-tree", "bpduguard", "disable"] => {
+            if let Some(stp) = iface.stp.as_mut() {
+                stp.bpdu_guard = false;
+            }
+            true
+        }
+        ["spanning-tree", "guard", "none"] => {
+            if let Some(stp) = iface.stp.as_mut() {
+                stp.root_guard = false;
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -2961,9 +2991,7 @@ fn lower_nxos_bgp(
                 }
                 vrf_procs.push(vrf_proc);
             }
-        } else if let Some(ip_s) = line.strip_prefix("neighbor ")
-            && let Ok(peer_ip) = ip_s.trim().parse::<IpAddr>()
-        {
+        } else if let Some((peer_ip, inline_remote_as)) = parse_nxos_bgp_neighbor_header(line) {
             if lower_nxos_bgp_neighbor_stanza(
                 tree,
                 cid,
@@ -2975,6 +3003,15 @@ fn lower_nxos_bgp(
                 consumed.mark(cid);
             } else {
                 all_ok = false;
+            }
+            if let Some(ras) = inline_remote_as {
+                let nbr = proc
+                    .neighbors
+                    .entry(peer_ip)
+                    .or_insert_with(|| BgpNeighbor::new(peer_ip));
+                if nbr.remote_as.is_none() {
+                    nbr.remote_as = Some(ras);
+                }
             }
         } else {
             all_ok = false;
@@ -3033,13 +3070,20 @@ fn lower_nxos_bgp_vrf(
             } else {
                 vrf_ok = false;
             }
-        } else if let Some(ip_s) = vline.strip_prefix("neighbor ")
-            && let Ok(peer_ip) = ip_s.trim().parse::<IpAddr>()
-        {
+        } else if let Some((peer_ip, inline_remote_as)) = parse_nxos_bgp_neighbor_header(vline) {
             if lower_nxos_bgp_neighbor_stanza(tree, vcid, peer_ip, &mut vrf_proc, refs, consumed) {
                 consumed.mark(vcid);
             } else {
                 vrf_ok = false;
+            }
+            if let Some(ras) = inline_remote_as {
+                let nbr = vrf_proc
+                    .neighbors
+                    .entry(peer_ip)
+                    .or_insert_with(|| BgpNeighbor::new(peer_ip));
+                if nbr.remote_as.is_none() {
+                    nbr.remote_as = Some(ras);
+                }
             }
         } else {
             vrf_ok = false;
@@ -3822,4 +3866,350 @@ fn emit_nxos_ospf_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<()
         }
     }
     Ok(())
+}
+
+fn parse_nxos_bgp_neighbor_header(line: &str) -> Option<(IpAddr, Option<u32>)> {
+    let rest = line.strip_prefix("neighbor ")?;
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    match tokens.as_slice() {
+        [ip_s] => ip_s.parse::<IpAddr>().ok().map(|ip| (ip, None)),
+        [ip_s, "remote-as", asn_s] => {
+            let ip = ip_s.parse::<IpAddr>().ok()?;
+            let asn = asn_s.parse::<u32>().ok()?;
+            Some((ip, Some(asn)))
+        }
+        _ => None,
+    }
+}
+
+/// Lowers NX-OS `no route-map <name>` and `no route-map <name> [permit|deny] <seq>` negations.
+fn lower_nxos_no_route_map(text: &str, model: &mut NeutralConfig) -> bool {
+    let Some(rest) = text.strip_prefix("no route-map ") else {
+        return false;
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    match tokens.as_slice() {
+        [name] => {
+            model.route_policies.remove(*name);
+            model
+                .defined_structures
+                .remove(&StructureId::new(StructureKind::RoutePolicy, *name));
+            true
+        }
+        [name, "permit" | "deny", seq_s] | [name, seq_s] => {
+            let Ok(seq) = seq_s.parse::<u32>() else {
+                return false;
+            };
+            if let Some(policy) = model.route_policies.get_mut(*name) {
+                policy.statements.retain(|stmt| stmt.sequence != Some(seq));
+                if policy.statements.is_empty() {
+                    model.route_policies.remove(*name);
+                    model
+                        .defined_structures
+                        .remove(&StructureId::new(StructureKind::RoutePolicy, *name));
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Lowers top-level NX-OS `evpn` -> `vni <vni> l2` stanza into `model.vxlan_vnis`.
+fn lower_nxos_evpn_stanza(
+    tree: &Tree,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let mut all_ok = true;
+    for cid in tree.arena[node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let tokens: Vec<&str> = child.text.split_whitespace().collect();
+        let ["vni", vni_s, "l2"] = tokens.as_slice() else {
+            all_ok = false;
+            continue;
+        };
+        let Ok(vni) = vni_s.parse::<u32>() else {
+            all_ok = false;
+            continue;
+        };
+        let entry = model
+            .vxlan_vnis
+            .entry(vni)
+            .or_insert_with(|| hier_config_ir::VxlanVniConfig::l2(vni, 0));
+        entry.is_l3 = false;
+        let vni_ok = lower_nxos_evpn_vni_children(tree, cid, entry, consumed);
+        if vni_ok {
+            consumed.mark(cid);
+        } else {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        consumed.mark(node_id);
+    }
+}
+
+fn lower_nxos_evpn_vni_children(
+    tree: &Tree,
+    vni_node: NodeId,
+    entry: &mut hier_config_ir::VxlanVniConfig,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let mut vni_ok = true;
+    for sub_id in tree.arena[vni_node].children.iter() {
+        let Some(sub) = tree.get(sub_id) else {
+            continue;
+        };
+        let sub_tokens: Vec<&str> = sub.text.split_whitespace().collect();
+        let matched = match sub_tokens.as_slice() {
+            ["rd", rd] => {
+                entry.route_distinguisher = Some((*rd).to_string());
+                true
+            }
+            ["route-target", "import", rt] => {
+                entry.import_rts.insert((*rt).to_string());
+                true
+            }
+            ["route-target", "export", rt] => {
+                entry.export_rts.insert((*rt).to_string());
+                true
+            }
+            ["route-target", "both", rt] => {
+                entry.import_rts.insert((*rt).to_string());
+                entry.export_rts.insert((*rt).to_string());
+                true
+            }
+            _ => false,
+        };
+        if matched {
+            consumed.mark(sub_id);
+        } else {
+            vni_ok = false;
+        }
+    }
+    vni_ok
+}
+
+/// Reconciles NX-OS EVPN/VXLAN state across `interface nve`, `vlan`, `vrf context`, and `evpn`:
+/// - Canonicalizes `source_interface` names (e.g. `loopback1` -> `Loopback1`) so `resolve_vtep_ip` matches.
+/// - Propagates VRF RD and import/export route-targets onto L3 VNIs while preserving `vrf` RTs verbatim.
+fn reconcile_nxos_evpn_vxlan(model: &mut NeutralConfig) {
+    for cfg in model.vxlan_vnis.values_mut() {
+        if let Some(src) = cfg.source_interface.as_deref() {
+            cfg.source_interface = Some(canonicalize_nxos_interface_name(src));
+        }
+        if cfg.is_l3
+            && let Some(vrf_name) = cfg.vrf.as_deref()
+            && let Some(vrf) = model.vrfs.get(vrf_name)
+        {
+            if cfg.route_distinguisher.is_none() {
+                cfg.route_distinguisher.clone_from(&vrf.route_distinguisher);
+            }
+            cfg.import_rts
+                .extend(vrf.import_route_targets.iter().cloned());
+            cfg.export_rts
+                .extend(vrf.export_route_targets.iter().cloned());
+        }
+    }
+}
+
+/// Emits top-level NX-OS `evpn` -> `vni <vni> l2` stanza when L2 VNIs have RD/RTs.
+fn emit_nxos_evpn(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let l2_evpn_vnis: Vec<&hier_config_ir::VxlanVniConfig> = model
+        .vxlan_vnis
+        .values()
+        .filter(|v| {
+            !v.is_l3
+                && (v.route_distinguisher.is_some()
+                    || !v.import_rts.is_empty()
+                    || !v.export_rts.is_empty())
+        })
+        .collect();
+    if l2_evpn_vnis.is_empty() {
+        return Ok(());
+    }
+    let evpn_node = tree.add_child(tree.root, "evpn", false, false)?;
+    for cfg in l2_evpn_vnis {
+        let vni_node = tree.add_child(evpn_node, &format!("vni {} l2", cfg.vni), false, false)?;
+        if let Some(rd) = &cfg.route_distinguisher {
+            tree.add_child(vni_node, &format!("rd {rd}"), false, false)?;
+        }
+        for rt in &cfg.import_rts {
+            tree.add_child(vni_node, &format!("route-target import {rt}"), false, false)?;
+        }
+        for rt in &cfg.export_rts {
+            tree.add_child(vni_node, &format!("route-target export {rt}"), false, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Lowers NX-OS-specific EIGRP commands not covered by the shared helper:
+/// - 6-coefficient `metric weights <tos> <k1> <k2> <k3> <k4> <k5> <k6>` (wide metrics)
+/// - `address-family ipv4 unicast` child blocks inside default/VRF `router eigrp`
+/// - Named `router eigrp <tag>` with `autonomous-system <asn>`
+fn lower_nxos_eigrp_extras(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
+    for top_id in tree.arena[tree.root].children.iter() {
+        let text = tree.arena[top_id].text.trim();
+        let Some(rest) = text.strip_prefix("router eigrp ") else {
+            continue;
+        };
+        let header_toks: Vec<&str> = rest.split_whitespace().collect();
+        let Some(&tag) = header_toks.first() else {
+            continue;
+        };
+        let header_asn = tag.parse::<u32>().ok();
+        let resolved_asn = header_asn.or_else(|| find_nxos_eigrp_asn(tree, top_id));
+        let Some(asn) = resolved_asn else {
+            continue;
+        };
+
+        let is_named = header_asn.is_none();
+        if is_named {
+            consumed.mark(top_id);
+        }
+
+        for child_id in tree.arena[top_id].children.iter() {
+            let child_text = tree.arena[child_id].text.trim();
+            if let Some(vrf_name) = parse_nxos_eigrp_vrf(child_text) {
+                let proc = ensure_nxos_eigrp_process(model, asn, vrf_name);
+                apply_nxos_eigrp_block_extras(tree, child_id, proc, consumed);
+            } else if child_text == "address-family ipv4 unicast" {
+                let proc = ensure_nxos_eigrp_process(model, asn, DEFAULT_VRF);
+                apply_nxos_eigrp_block_extras(tree, child_id, proc, consumed);
+            } else if let Some(proc) = find_nxos_eigrp_process_mut(model, asn, DEFAULT_VRF) {
+                if apply_nxos_eigrp_leaf_extra(child_text, proc) {
+                    consumed.mark(child_id);
+                }
+            } else if is_named {
+                let proc = ensure_nxos_eigrp_process(model, asn, DEFAULT_VRF);
+                if apply_nxos_eigrp_leaf_extra(child_text, proc) {
+                    consumed.mark(child_id);
+                }
+            }
+        }
+    }
+}
+
+fn find_nxos_eigrp_asn(tree: &Tree, top_id: NodeId) -> Option<u32> {
+    for cid in tree.arena[top_id].children.iter() {
+        let text = tree.arena[cid].text.trim();
+        if let Some(asn_s) = text.strip_prefix("autonomous-system ")
+            && let Ok(asn) = asn_s.trim().parse::<u32>()
+        {
+            return Some(asn);
+        }
+        if let Some(nested) = find_nxos_eigrp_asn(tree, cid) {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+fn parse_nxos_eigrp_vrf(line: &str) -> Option<&str> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    match tokens.as_slice() {
+        ["vrf", vrf]
+        | ["address-family", "ipv4", "vrf", vrf]
+        | ["address-family", "ipv4", "unicast", "vrf", vrf] => Some(*vrf),
+        _ => None,
+    }
+}
+
+fn find_nxos_eigrp_process_mut<'a>(
+    model: &'a mut NeutralConfig,
+    asn: u32,
+    vrf: &str,
+) -> Option<&'a mut hier_config_ir::EigrpProcess> {
+    model
+        .eigrp_processes
+        .iter_mut()
+        .find(|p| p.asn == asn && p.vrf == vrf)
+}
+
+fn ensure_nxos_eigrp_process<'a>(
+    model: &'a mut NeutralConfig,
+    asn: u32,
+    vrf: &str,
+) -> &'a mut hier_config_ir::EigrpProcess {
+    if let Some(pos) = model
+        .eigrp_processes
+        .iter()
+        .position(|p| p.asn == asn && p.vrf == vrf)
+    {
+        return &mut model.eigrp_processes[pos];
+    }
+    let mut proc = hier_config_ir::EigrpProcess::new(asn);
+    proc.vrf = vrf.to_string();
+    model.eigrp_processes.push(proc);
+    let last = model.eigrp_processes.len() - 1;
+    &mut model.eigrp_processes[last]
+}
+
+fn apply_nxos_eigrp_block_extras(
+    tree: &Tree,
+    block_id: NodeId,
+    proc: &mut hier_config_ir::EigrpProcess,
+    consumed: &mut ConsumedNodes,
+) {
+    for sub_id in tree.arena[block_id].children.iter() {
+        let sub_text = tree.arena[sub_id].text.trim();
+        if sub_text == "address-family ipv4 unicast" {
+            apply_nxos_eigrp_block_extras(tree, sub_id, proc, consumed);
+        } else if apply_nxos_eigrp_leaf_extra(sub_text, proc) {
+            consumed.mark(sub_id);
+        }
+    }
+}
+
+fn parse_nxos_eigrp_k_values(tokens: &[&str]) -> Option<hier_config_ir::EigrpKValues> {
+    let (tos, k1, k2, k3, k4, k5) = match tokens {
+        ["metric", "weights", tos, k1, k2, k3, k4, k5] => (*tos, *k1, *k2, *k3, *k4, *k5),
+        ["metric", "weights", tos, k1, k2, k3, k4, k5, k6] if k6.parse::<u8>().is_ok() => {
+            (*tos, *k1, *k2, *k3, *k4, *k5)
+        }
+        _ => return None,
+    };
+    if tos != "0" {
+        return None;
+    }
+    Some(hier_config_ir::EigrpKValues::new(
+        k1.parse::<u8>().ok()?,
+        k2.parse::<u8>().ok()?,
+        k3.parse::<u8>().ok()?,
+        k4.parse::<u8>().ok()?,
+        k5.parse::<u8>().ok()?,
+    ))
+}
+
+fn apply_nxos_eigrp_leaf_extra(line: &str, proc: &mut hier_config_ir::EigrpProcess) -> bool {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if let Some(k_values) = parse_nxos_eigrp_k_values(&tokens) {
+        proc.k_values = k_values;
+        return true;
+    }
+    match tokens.as_slice() {
+        ["autonomous-system", asn_s] => asn_s.parse::<u32>().is_ok(),
+        ["router-id", rid] | ["eigrp", "router-id", rid] => {
+            if let Ok(ip) = rid.parse::<Ipv4Addr>() {
+                proc.router_id = Some(ip);
+                true
+            } else {
+                false
+            }
+        }
+        ["redistribute", "direct" | "connected"] => {
+            proc.redistribute_connected = true;
+            true
+        }
+        ["redistribute", "static"] => {
+            proc.redistribute_static = true;
+            true
+        }
+        _ => false,
+    }
 }
