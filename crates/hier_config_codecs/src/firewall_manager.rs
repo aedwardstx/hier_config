@@ -31,7 +31,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use hier_config_ir::firewall::{SecurityZone, ZonePolicyRule};
+use hier_config_ir::firewall::{ApplicationGroup, SecurityZone, ZonePolicyRule};
 use hier_config_ir::policy_fwd::{NetworkObjectGroup, ServiceObjectEntry, ServiceObjectGroup};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
 use hier_config_ir::schema::{
@@ -67,6 +67,10 @@ pub struct ManagerStaticRoute {
 /// firewall devices.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PanoramaExport {
+    /// Optional HA role of this Panorama instance (`"active"`, `"passive"`, `"primary"`, `"secondary"`).
+    pub ha_role: Option<String>,
+    /// Optional HA peer hostname or IP address.
+    pub ha_peer: Option<String>,
     /// Device groups keyed by canonical device-group name (e.g. `"Shared"`, `"Region-US"`).
     pub device_groups: BTreeMap<String, PanoramaDeviceGroup>,
     /// Managed firewall devices keyed by device name.
@@ -86,6 +90,10 @@ pub struct PanoramaDeviceGroup {
     pub address_groups: Vec<PanoramaAddressGroup>,
     /// Service objects defined at this device-group level.
     pub services: Vec<PanoramaServiceObject>,
+    /// Custom application names defined at this device-group level.
+    pub applications: Vec<String>,
+    /// Application-group definitions (`group_name -> members`) at this device-group level.
+    pub application_groups: BTreeMap<String, Vec<String>>,
     /// Pre-rulebase security rules evaluated top-down (root -> leaf).
     pub pre_rules: Vec<PanoramaSecurityRule>,
     /// Post-rulebase security rules evaluated bottom-up (leaf -> root).
@@ -154,13 +162,17 @@ pub struct PanoramaSecurityRule {
     pub log: bool,
 }
 
-/// Managed Palo Alto firewall assigned to a leaf [`PanoramaDeviceGroup`].
+/// Managed Palo Alto firewall assigned to a leaf [`PanoramaDeviceGroup`]
+/// (or per-vsys device-group assignments via [`Self::vsys_device_groups`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PanoramaManagedDevice {
     /// Managed firewall hostname / device identifier.
     pub name: String,
-    /// Leaf device-group name this firewall belongs to.
+    /// Leaf device-group name this firewall belongs to (used when `vsys_device_groups` is empty).
     pub device_group: String,
+    /// Optional per-vsys device-group assignments (`vsys_name -> leaf_device_group_name`),
+    /// supporting firewalls where different virtual systems belong to different Panorama device groups.
+    pub vsys_device_groups: BTreeMap<String, String>,
     /// Ordered template stack names assigned to this firewall.
     pub template_stack: Vec<String>,
     /// Device-local address objects (highest precedence, overriding all device groups).
@@ -169,6 +181,10 @@ pub struct PanoramaManagedDevice {
     pub local_address_groups: Vec<PanoramaAddressGroup>,
     /// Device-local service objects (highest precedence).
     pub local_services: Vec<PanoramaServiceObject>,
+    /// Device-local custom application names.
+    pub local_applications: Vec<String>,
+    /// Device-local application-group definitions (`group_name -> members`, highest precedence).
+    pub local_application_groups: BTreeMap<String, Vec<String>>,
     /// Device-local security rules evaluated between ancestor `pre_rules` and `post_rules`.
     pub local_rules: Vec<PanoramaSecurityRule>,
     /// Security zone -> member interface names.
@@ -351,7 +367,12 @@ pub fn parse_panorama_export_json(input: &str) -> Result<PanoramaExport, serde_j
         }
     }
 
+    let ha_role = opt_str_field(obj, &["ha_role", "ha_state", "ha-role", "ha-state"]);
+    let ha_peer = opt_str_field(obj, &["ha_peer", "ha-peer"]);
+
     Ok(PanoramaExport {
+        ha_role,
+        ha_peer,
         device_groups,
         devices,
     })
@@ -469,16 +490,87 @@ pub fn flatten_panorama_device_with_base(
         .get(device_name)
         .ok_or_else(|| format!("unknown Panorama managed device '{device_name}'"))?;
 
-    let chain = resolve_panorama_chain(export, &device.device_group)?;
-    let (resolved_addrs, resolved_groups, resolved_svcs) = resolve_panorama_objects(&chain, device);
-
     let mut model = base
         .cloned()
         .or_else(|| device.base_config.clone())
         .unwrap_or_else(NeutralConfig::new);
     model.hostname = Some(device.name.clone());
 
-    // Populate device-group zones first, then device-local zone->interface bindings.
+    apply_device_network_basics(
+        &mut model,
+        &device.zones,
+        &device.interfaces,
+        &device.static_routes,
+    );
+
+    if device.vsys_device_groups.is_empty() {
+        apply_panorama_dg_chain_to_model(export, &device.device_group, device, None, &mut model)?;
+    } else {
+        for (vsys_name, dg_name) in &device.vsys_device_groups {
+            apply_panorama_dg_chain_to_model(
+                export,
+                dg_name,
+                device,
+                Some(vsys_name.as_str()),
+                &mut model,
+            )?;
+        }
+    }
+
+    Ok(NeutralDeviceConfig::from_model(model))
+}
+
+/// Flattens a single virtual system (`vsys_name`) on a multi-vsys Panorama
+/// managed firewall into a [`NeutralDeviceConfig`].
+///
+/// # Errors
+///
+/// Returns `Err(String)` if `device_name` or `vsys_name` is unknown, or if the
+/// assigned device-group parent chain is invalid or cyclic.
+pub fn flatten_panorama_device_vsys(
+    export: &PanoramaExport,
+    device_name: &str,
+    vsys_name: &str,
+) -> Result<NeutralDeviceConfig, String> {
+    let device = export
+        .devices
+        .get(device_name)
+        .ok_or_else(|| format!("unknown Panorama managed device '{device_name}'"))?;
+    let dg_name = device
+        .vsys_device_groups
+        .get(vsys_name)
+        .or_else(|| (!device.device_group.is_empty()).then_some(&device.device_group))
+        .ok_or_else(|| {
+            format!("no Panorama device-group assignment for '{device_name}' vsys '{vsys_name}'")
+        })?;
+
+    let mut model = device
+        .base_config
+        .clone()
+        .unwrap_or_else(NeutralConfig::new);
+    model.hostname = Some(format!("{device_name}::{vsys_name}"));
+    apply_device_network_basics(
+        &mut model,
+        &device.zones,
+        &device.interfaces,
+        &device.static_routes,
+    );
+    apply_panorama_dg_chain_to_model(export, dg_name, device, None, &mut model)?;
+    Ok(NeutralDeviceConfig::from_model(model))
+}
+
+fn apply_panorama_dg_chain_to_model(
+    export: &PanoramaExport,
+    dg_name: &str,
+    device: &PanoramaManagedDevice,
+    vsys_prefix: Option<&str>,
+    model: &mut NeutralConfig,
+) -> Result<(), String> {
+    let chain = resolve_panorama_chain(export, dg_name)?;
+    let (resolved_addrs, resolved_groups, resolved_svcs) = resolve_panorama_objects(&chain, device);
+    let resolved_app_groups = resolve_panorama_app_groups(&chain, device);
+
+    // Populate device-group zones.
     for dg in &chain {
         for zone_name in &dg.zones {
             model
@@ -487,61 +579,120 @@ pub fn flatten_panorama_device_with_base(
                 .or_insert_with(|| SecurityZone::new(zone_name.clone()));
         }
     }
-    apply_device_network_basics(
-        &mut model,
-        &device.zones,
-        &device.interfaces,
-        &device.static_routes,
-    );
 
-    // Populate shadowed network_object_groups (address objects + address groups).
-    populate_panorama_object_groups(
-        &mut model,
-        &resolved_addrs,
-        &resolved_groups,
-        &resolved_svcs,
-    );
+    // Populate shadowed network_object_groups, service_object_groups, and application_groups.
+    populate_panorama_object_groups(model, &resolved_addrs, &resolved_groups, &resolved_svcs);
+    populate_panorama_app_groups(model, &resolved_app_groups);
 
     // Exact Panorama rulebase evaluation order:
     // 1. Ancestor pre_rules from root (Shared) down to leaf DeviceGroup
     for dg in &chain {
         for rule in &dg.pre_rules {
             if !rule.disabled {
-                model.zone_policies.push(Arc::new(lower_panorama_rule(
-                    rule,
-                    &resolved_addrs,
-                    &resolved_groups,
-                    &resolved_svcs,
-                )));
+                let mut lowered =
+                    lower_panorama_rule(rule, &resolved_addrs, &resolved_groups, &resolved_svcs);
+                if let Some(vsys) = vsys_prefix {
+                    lowered.name = format!("{vsys}::{}", lowered.name);
+                }
+                model.zone_policies.push(Arc::new(lowered));
             }
         }
     }
     // 2. Device-local rules
     for rule in &device.local_rules {
         if !rule.disabled {
-            model.zone_policies.push(Arc::new(lower_panorama_rule(
-                rule,
-                &resolved_addrs,
-                &resolved_groups,
-                &resolved_svcs,
-            )));
+            let mut lowered =
+                lower_panorama_rule(rule, &resolved_addrs, &resolved_groups, &resolved_svcs);
+            if let Some(vsys) = vsys_prefix {
+                lowered.name = format!("{vsys}::{}", lowered.name);
+            }
+            model.zone_policies.push(Arc::new(lowered));
         }
     }
     // 3. Ancestor post_rules from leaf DeviceGroup up to root (Shared)
     for dg in chain.iter().rev() {
         for rule in &dg.post_rules {
             if !rule.disabled {
-                model.zone_policies.push(Arc::new(lower_panorama_rule(
-                    rule,
-                    &resolved_addrs,
-                    &resolved_groups,
-                    &resolved_svcs,
-                )));
+                let mut lowered =
+                    lower_panorama_rule(rule, &resolved_addrs, &resolved_groups, &resolved_svcs);
+                if let Some(vsys) = vsys_prefix {
+                    lowered.name = format!("{vsys}::{}", lowered.name);
+                }
+                model.zone_policies.push(Arc::new(lowered));
             }
         }
     }
 
-    Ok(NeutralDeviceConfig::from_model(model))
+    Ok(())
+}
+
+/// Merges an active/passive HA pair (or list) of [`PanoramaExport`] instances
+/// gracefully without failing on duplicate managed devices.
+///
+/// Exports marked `"active"` or `"primary"` take precedence over `"passive"` or
+/// `"secondary"` peers when both define the same device group or managed device;
+/// unique definitions from peers are preserved.
+///
+/// # Errors
+///
+/// Returns `Err(String)` if `exports` is empty.
+pub fn merge_panorama_ha_exports(exports: &[PanoramaExport]) -> Result<PanoramaExport, String> {
+    if exports.is_empty() {
+        return Err("cannot merge empty Panorama HA export list".to_string());
+    }
+    // Order so passive/secondary are inserted first and active/primary overwrite cleanly.
+    let mut ranked: Vec<(u8, usize, &PanoramaExport)> = exports
+        .iter()
+        .enumerate()
+        .map(|(idx, exp)| {
+            let rank = match exp
+                .ha_role
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("active" | "primary") => 2,
+                Some("passive" | "secondary") => 0,
+                _ => 1,
+            };
+            (rank, idx, exp)
+        })
+        .collect();
+    // Sort ascending by rank; for equal rank, reverse index so earlier export wins.
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut merged = PanoramaExport {
+        ha_role: Some("active".to_string()),
+        ha_peer: None,
+        device_groups: BTreeMap::new(),
+        devices: BTreeMap::new(),
+    };
+    for (_, _, exp) in ranked {
+        if exp.ha_peer.is_some() {
+            merged.ha_peer.clone_from(&exp.ha_peer);
+        }
+        for (name, dg) in &exp.device_groups {
+            merged.device_groups.insert(name.clone(), dg.clone());
+        }
+        for (name, dev) in &exp.devices {
+            merged.devices.insert(name.clone(), dev.clone());
+        }
+    }
+    Ok(merged)
+}
+
+/// Merges an active/passive HA Panorama export pair and flattens every managed
+/// device into a deterministic map of `device_name -> NeutralDeviceConfig`.
+///
+/// # Errors
+///
+/// Returns `Err(String)` if `exports` is empty or if any device fails
+/// device-group inheritance resolution.
+pub fn flatten_panorama_ha_pair(
+    exports: &[PanoramaExport],
+) -> Result<BTreeMap<String, NeutralDeviceConfig>, String> {
+    let merged = merge_panorama_ha_exports(exports)?;
+    flatten_panorama_all(&merged)
 }
 
 /// Flattens every managed device in `export` into a deterministic map of
@@ -756,6 +907,69 @@ fn resolve_panorama_objects(
     }
 
     (addrs, groups, svcs)
+}
+
+/// Resolves Panorama application-groups across the `Shared -> ParentDG -> ChildDG -> Local`
+/// inheritance chain, supporting child overrides and cross-namespace nested group expansion.
+fn resolve_panorama_app_groups(
+    chain: &[&PanoramaDeviceGroup],
+    device: &PanoramaManagedDevice,
+) -> BTreeMap<String, Vec<String>> {
+    let mut raw_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for dg in chain {
+        for (name, members) in &dg.application_groups {
+            raw_groups.insert(name.clone(), members.clone());
+        }
+    }
+    for (name, members) in &device.local_application_groups {
+        raw_groups.insert(name.clone(), members.clone());
+    }
+
+    let mut resolved = BTreeMap::new();
+    for name in raw_groups.keys() {
+        let mut expanded = Vec::new();
+        let mut visited = BTreeSet::new();
+        expand_panorama_app_group(name, &raw_groups, &mut visited, &mut expanded);
+        resolved.insert(name.clone(), expanded);
+    }
+    resolved
+}
+
+fn expand_panorama_app_group<'a>(
+    name: &'a str,
+    groups: &'a BTreeMap<String, Vec<String>>,
+    visited: &mut BTreeSet<&'a str>,
+    out: &mut Vec<String>,
+) {
+    if !visited.insert(name) {
+        return;
+    }
+    if let Some(members) = groups.get(name) {
+        for member in members {
+            if groups.contains_key(member) {
+                expand_panorama_app_group(member, groups, visited, out);
+            } else if !out.contains(member) {
+                out.push(member.clone());
+            }
+        }
+    }
+}
+
+fn populate_panorama_app_groups(
+    model: &mut NeutralConfig,
+    app_groups: &BTreeMap<String, Vec<String>>,
+) {
+    for (name, members) in app_groups {
+        let grp = model
+            .application_groups
+            .entry(name.clone())
+            .or_insert_with(|| ApplicationGroup::new(name.clone()));
+        for member in members {
+            if !grp.members.contains(member) {
+                grp.members.push(member.clone());
+            }
+        }
+    }
 }
 
 fn populate_panorama_object_groups(
@@ -1397,6 +1611,11 @@ fn parse_panorama_dg(
     let addresses = parse_panorama_addr_list(obj.get("addresses"))?;
     let address_groups = parse_panorama_addr_group_list(obj.get("address_groups"))?;
     let services = parse_panorama_service_list(obj.get("services"))?;
+    let applications = str_list_field(obj, &["applications", "application"]);
+    let application_groups = parse_panorama_app_group_map(
+        obj.get("application_groups")
+            .or_else(|| obj.get("application-groups")),
+    )?;
     let pre_rules = parse_panorama_rule_list(obj.get("pre_rules"))?;
     let post_rules = parse_panorama_rule_list(obj.get("post_rules"))?;
     let zones = str_list_field(obj, &["zones"]);
@@ -1407,10 +1626,52 @@ fn parse_panorama_dg(
         addresses,
         address_groups,
         services,
+        applications,
+        application_groups,
         pre_rules,
         post_rules,
         zones,
     })
+}
+
+fn parse_panorama_app_group_map(
+    val: Option<&Value>,
+) -> Result<BTreeMap<String, Vec<String>>, serde_json::Error> {
+    let Some(v) = val else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    match v {
+        Value::Object(map) => {
+            for (name, item) in map {
+                let members = match item {
+                    Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect(),
+                    Value::Object(obj) => str_list_field(obj, &["members"]),
+                    _ => Vec::new(),
+                };
+                out.insert(name.clone(), members);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                let obj = require_object(item, "PanoramaApplicationGroup")?;
+                let name = opt_str_field(obj, &["name"])
+                    .ok_or_else(|| json_err("PanoramaApplicationGroup missing 'name'"))?;
+                let members = str_list_field(obj, &["members"]);
+                out.insert(name, members);
+            }
+        }
+        _ => {
+            return Err(json_err(
+                "Panorama application_groups must be an object or array",
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn parse_panorama_addr_list(
@@ -1547,22 +1808,48 @@ fn parse_panorama_device(
     let name = opt_str_field(obj, &["name"])
         .or_else(|| key_name.map(ToOwned::to_owned))
         .ok_or_else(|| json_err("PanoramaManagedDevice missing 'name'"))?;
-    let device_group = opt_str_field(obj, &["device_group"])
-        .ok_or_else(|| json_err("PanoramaManagedDevice missing 'device_group'"))?;
+    let vsys_device_groups = parse_str_map_field(
+        obj.get("vsys_device_groups")
+            .or_else(|| obj.get("vsys-device-groups")),
+    );
+    let device_group = opt_str_field(obj, &["device_group"]).unwrap_or_default();
+    if device_group.is_empty() && vsys_device_groups.is_empty() {
+        return Err(json_err(
+            "PanoramaManagedDevice missing 'device_group' or 'vsys_device_groups'",
+        ));
+    }
 
     Ok(PanoramaManagedDevice {
         name,
         device_group,
+        vsys_device_groups,
         template_stack: str_list_field(obj, &["template_stack"]),
         local_addresses: parse_panorama_addr_list(obj.get("local_addresses"))?,
         local_address_groups: parse_panorama_addr_group_list(obj.get("local_address_groups"))?,
         local_services: parse_panorama_service_list(obj.get("local_services"))?,
+        local_applications: str_list_field(obj, &["local_applications"]),
+        local_application_groups: parse_panorama_app_group_map(
+            obj.get("local_application_groups"),
+        )?,
         local_rules: parse_panorama_rule_list(obj.get("local_rules"))?,
         zones: str_list_map_field(obj, "zones"),
         interfaces: str_list_map_field(obj, "interfaces"),
         static_routes: parse_static_routes_json(obj.get("static_routes"))?,
         base_config: parse_optional_base_config(obj)?,
     })
+}
+
+fn parse_str_map_field(val: Option<&Value>) -> BTreeMap<String, String> {
+    let Some(Value::Object(map)) = val else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        if let Some(s) = v.as_str() {
+            out.insert(k.clone(), s.to_string());
+        }
+    }
+    out
 }
 
 fn parse_fmg_address_list(
