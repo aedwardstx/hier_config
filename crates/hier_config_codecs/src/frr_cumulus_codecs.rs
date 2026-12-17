@@ -195,6 +195,111 @@ fn ensure_mlag(model: &mut NeutralConfig) -> &mut MlagDomain {
     })
 }
 
+fn parse_evpn_es_id(raw: &str) -> Option<u32> {
+    if let Ok(num) = raw.trim().parse::<u32>() {
+        return Some(num);
+    }
+    // Support colon-separated hex ESI (e.g. `03:44:38:39:ff:00:01:00:00:01`):
+    // fold the trailing 4 octets into a deterministic u32 local ES identifier.
+    let bytes: Vec<u8> = raw
+        .trim()
+        .split(':')
+        .filter_map(|h| u8::from_str_radix(h, 16).ok())
+        .collect();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0_u32;
+    for &b in bytes.iter().rev().take(4).rev() {
+        val = (val << 8) | u32::from(b);
+    }
+    Some(val)
+}
+
+fn apply_evpn_mh_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralConfig) {
+    ensure_interface(model, ifname);
+    match attrs {
+        ["es-sys-mac", mac, ..] => {
+            ensure_mlag(model).domain_id = (*mac).to_string();
+        }
+        ["es-id", id_s, ..] => {
+            if let Some(id) = parse_evpn_es_id(id_s) {
+                ensure_mlag(model)
+                    .member_lags
+                    .insert(id, ifname.to_string());
+            }
+        }
+        ["es-df-pref", pref_s, ..] => {
+            let _ = ensure_mlag(model);
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Interface, ifname),
+                context: format!("evpn mh es-df-pref {pref_s}"),
+                line_text: None,
+            });
+        }
+        ["uplink", ..] => {
+            let mlag = ensure_mlag(model);
+            if mlag.peer_link.is_none() {
+                mlag.peer_link = Some(ifname.to_string());
+            }
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Interface, ifname),
+                context: "evpn mh uplink".to_string(),
+                line_text: None,
+            });
+        }
+        _ => {
+            let _ = ensure_mlag(model);
+        }
+    }
+}
+
+fn record_interface_multicast_ref(
+    ifname: &str,
+    proto: &str,
+    rest: &[&str],
+    model: &mut NeutralConfig,
+) {
+    ensure_interface(model, ifname);
+    let context = if rest.is_empty() {
+        format!("ip {proto}")
+    } else {
+        format!("ip {proto} {}", rest.join(" "))
+    };
+    model.structure_references.push(StructureRef {
+        target: StructureId::new(StructureKind::Interface, ifname),
+        context,
+        line_text: None,
+    });
+}
+
+fn parse_global_pim_tokens(toks: &[&str], model: &mut NeutralConfig) {
+    match toks {
+        ["rp", rp_ip, rest @ ..] => {
+            if let Ok(ip) = rp_ip.parse::<IpAddr>() {
+                let ctx = if rest.is_empty() {
+                    format!("ip pim rp {ip}")
+                } else {
+                    format!("ip pim rp {ip} {}", rest.join(" "))
+                };
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::Interface, "lo"),
+                    context: ctx,
+                    line_text: None,
+                });
+            }
+        }
+        ["register-accept-list", acl, ..] => {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Ipv4Acl, *acl),
+                context: format!("ip pim register-accept-list {acl}"),
+                line_text: None,
+            });
+        }
+        _ => {}
+    }
+}
+
 /// Expands Cumulus NCLU comma-separated interface lists like `"vni10,4001"`
 /// into `["vni10", "vni4001"]`.
 fn expand_nclu_vxlan_names(raw: &str) -> Vec<String> {
@@ -227,20 +332,16 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
                     apply_nclu_interface_attrs(&ifname, &toks[2..], &mut model);
                 }
             }
-            "loopback"
-                if toks.len() >= 5
-                    && toks[1] == "lo"
-                    && toks[2] == "ip"
-                    && toks[3] == "address" =>
-            {
-                let iface = model
-                    .interfaces
-                    .entry("lo".to_string())
-                    .or_insert_with(|| NeutralInterface::new("lo"));
-                if let Ok(pfx) = toks[4].parse::<Ipv4Prefix>()
-                    && !iface.ipv4_addresses.contains(&pfx)
-                {
-                    iface.ipv4_addresses.push(pfx);
+            "loopback" if toks.len() >= 3 && toks[1] == "lo" => {
+                if toks.len() >= 5 && toks[2] == "ip" && toks[3] == "address" {
+                    let iface = ensure_interface(&mut model, "lo");
+                    if let Ok(pfx) = toks[4].parse::<Ipv4Prefix>()
+                        && !iface.ipv4_addresses.contains(&pfx)
+                    {
+                        iface.ipv4_addresses.push(pfx);
+                    }
+                } else {
+                    apply_nclu_interface_attrs("lo", &toks[2..], &mut model);
                 }
             }
             "vlan" if toks.len() >= 2 => {
@@ -251,10 +352,7 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
                         .or_insert_with(|| NeutralVlan::new(vid));
                     let svi_name = format!("vlan{vid}");
                     if toks.len() >= 5 && toks[2] == "ip" && toks[3] == "address" {
-                        let iface = model
-                            .interfaces
-                            .entry(svi_name.clone())
-                            .or_insert_with(|| NeutralInterface::new(svi_name));
+                        let iface = ensure_interface(&mut model, &svi_name);
                         if let Ok(pfx) = toks[4].parse::<Ipv4Prefix>()
                             && !iface.ipv4_addresses.contains(&pfx)
                         {
@@ -266,11 +364,9 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
                             name: vrf.clone(),
                             ..NeutralVrf::default()
                         });
-                        let iface = model
-                            .interfaces
-                            .entry(svi_name.clone())
-                            .or_insert_with(|| NeutralInterface::new(svi_name));
-                        iface.vrf = Some(vrf);
+                        ensure_interface(&mut model, &svi_name).vrf = Some(vrf);
+                    } else if toks.len() >= 3 && matches!(toks[2], "pim" | "igmp") {
+                        apply_nclu_interface_attrs(&svi_name, &toks[2..], &mut model);
                     }
                 }
             }
@@ -342,6 +438,10 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
                 }
             }
             "bgp" => parse_nclu_bgp(&toks[1..], &mut model),
+            "pim" => parse_global_pim_tokens(&toks[1..], &mut model),
+            "evpn" if toks.len() >= 2 && toks[1] == "mh" => {
+                let _ = ensure_mlag(&mut model);
+            }
             _ => {}
         }
     }
@@ -447,6 +547,22 @@ fn apply_nclu_interface_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralC
                     .member_lags
                     .insert(id, ifname.to_string());
             }
+        }
+        ["evpn", "mh", rest @ ..] => {
+            apply_evpn_mh_attrs(ifname, rest, model);
+        }
+        ["bond", "lacp-bypass-allow", ..] | ["bond-lacp-bypass-allow", ..] => {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Interface, ifname),
+                context: "bond-lacp-bypass-allow".to_string(),
+                line_text: None,
+            });
+        }
+        ["pim", rest @ ..] => {
+            record_interface_multicast_ref(ifname, "pim", rest, model);
+        }
+        ["igmp", rest @ ..] => {
+            record_interface_multicast_ref(ifname, "igmp", rest, model);
         }
         _ => {}
     }
@@ -602,6 +718,7 @@ fn parse_frr_conf(input: &str) -> NeutralConfig {
         Vrf(String),
         Bgp(usize),
         Ospf(usize),
+        Pim,
         RouteMap(String, usize),
     }
 
@@ -669,6 +786,13 @@ fn parse_frr_conf(input: &str) -> NeutralConfig {
             } else if trimmed.starts_with("router ospf") {
                 model.ospf_processes.push(OspfProcess::new("1"));
                 section = Section::Ospf(model.ospf_processes.len() - 1);
+            } else if trimmed == "router pim" || trimmed.starts_with("router pim ") {
+                section = Section::Pim;
+            } else if let Some(rest) = trimmed.strip_prefix("ip pim ") {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                parse_global_pim_tokens(&toks, &mut model);
+            } else if trimmed.starts_with("evpn mh") {
+                let _ = ensure_mlag(&mut model);
             } else if let Some(rest) = trimmed.strip_prefix("route-map ") {
                 if let Some((rm_name, stmt_idx)) = parse_frr_route_map_header(rest, &mut model) {
                     section = Section::RouteMap(rm_name, stmt_idx);
@@ -722,6 +846,10 @@ fn parse_frr_conf(input: &str) -> NeutralConfig {
                         proc.networks.push(OspfNetwork { prefix: pfx, area });
                     }
                 }
+            }
+            Section::Pim => {
+                let toks: Vec<&str> = trimmed.split_whitespace().collect();
+                parse_global_pim_tokens(&toks, &mut model);
             }
             Section::RouteMap(rm_name, stmt_idx) => {
                 parse_frr_route_map_line(rm_name, *stmt_idx, trimmed, &mut model);
@@ -898,6 +1026,24 @@ fn parse_frr_interface_line(ifname: &str, trimmed: &str, model: &mut NeutralConf
                 .member_lags
                 .insert(id, ifname.to_string());
         }
+    } else if let Some(rest) = trimmed.strip_prefix("evpn mh ") {
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        apply_evpn_mh_attrs(ifname, &toks, model);
+    } else if trimmed.starts_with("bond-lacp-bypass-allow") {
+        ensure_interface(model, ifname);
+        model.structure_references.push(StructureRef {
+            target: StructureId::new(StructureKind::Interface, ifname),
+            context: "bond-lacp-bypass-allow".to_string(),
+            line_text: None,
+        });
+    } else if trimmed == "ip pim" || trimmed.starts_with("ip pim ") {
+        let rest_str = trimmed.strip_prefix("ip pim").unwrap_or("").trim();
+        let rest: Vec<&str> = rest_str.split_whitespace().collect();
+        record_interface_multicast_ref(ifname, "pim", &rest, model);
+    } else if trimmed == "ip igmp" || trimmed.starts_with("ip igmp ") {
+        let rest_str = trimmed.strip_prefix("ip igmp").unwrap_or("").trim();
+        let rest: Vec<&str> = rest_str.split_whitespace().collect();
+        record_interface_multicast_ref(ifname, "igmp", &rest, model);
     } else if trimmed == "shutdown" {
         ensure_interface(model, ifname).enabled = false;
     } else if trimmed == "no shutdown" {
