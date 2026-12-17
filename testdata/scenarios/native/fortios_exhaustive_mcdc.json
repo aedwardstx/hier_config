@@ -1,0 +1,138 @@
+{
+  "schema_version": 2,
+  "name": "fortios_exhaustive_mcdc",
+  "description": "Exhaustive 2-device FortiOS scenario (fgt-global-vdom1 using config global + config vdom + flat edit VDOM, and fgt-branch2) exercising interfaces (aggregate LAG, status down, ipv6 + ip6-extra-addr), zones (intrazone allow/deny), firewall addresses (iprange, wildcard-fqdn, service group, application list), VIP UDP, IP pool one-to-one, webfilter urlfilter (regex/wildcard/simple, exempt/monitor/block, enable/disable) & profiles (populated & empty), policies (application-list, logtraffic all/disable, negate enable/disable), static routes (blackhole+distance, device-only, gateway-only), OSPF (passive-interface list, stub/nssa/regular areas, ospf-interface cost+area, redistribute enable/disable), and BGP (all neighbor flags, network6, aggregate-address, redistribute connected/static/ospf with/without route-map) with self-emission and 2 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "fgt-global-vdom1",
+      "platform": "FORTINET_FORTIOS",
+      "render_targets": [
+        "FORTINET_FORTIOS",
+        "CISCO_IOS"
+      ],
+      "config": "config global\n    config system global\n        set hostname \"fgt-global-vdom1\"\n    end\n    config system interface\n        set comment \"iface-block-meta\"\n        edit \"port1\"\n            set ip 10.0.12.1 255.255.255.252\n            set status up\n            config ipv6\n                set ip6-address 2001:db8:0:12::1/64\n                config ip6-extra-addr\n                    edit 2001:db8:0:12::10/64\n                    next\n                    edit 2\n                        set prefix 2001:db8:0:12::20/64\n                    next\n                end\n            end\n        next\n        edit \"port2\"\n            set ip 10.10.10.1 255.255.255.0\n            set status up\n        next\n        edit \"port3\"\n            set ip 198.51.100.1 255.255.255.0\n            set status up\n        next\n        edit \"port4\"\n            set status up\n        next\n        edit \"port5\"\n            set status up\n        next\n        edit \"agg1\"\n            set type aggregate\n            set member \"port5\" \"port4\"\n            set ip 10.20.20.1 255.255.255.0\n            set status up\n        next\n        edit \"port6\"\n            set ip 10.30.30.1 255.255.255.0\n            set status down\n        next\n    end\nend\nconfig system zone\n    edit \"EMPTY_Z\"\n    next\n    edit \"TRUST_Z\"\n        set interface port1 port2\n        set intrazone allow\n    next\n    edit \"DMZ_Z\"\n        set interface \"port2\"\n        set intrazone deny\n    next\n    edit \"WAN_Z\"\n        set interface \"port3\"\n    next\nend\nconfig firewall address\n    set comment \"addr-block-meta\"\n    edit \"cidr-net\"\n        set subnet 10.77.0.0/24\n    next\n    edit \"corp-net\"\n        set subnet 10.10.0.0 255.255.0.0\n    next\n    edit \"ip-range-net\"\n        set type iprange\n        set start-ip 10.70.0.1\n        set end-ip 10.70.0.14\n    next\nend\nconfig firewall wildcard-fqdn custom\n    edit \"wcfqdn-cdn\"\n        set wildcard-fqdn \"*.cdn.example.com\"\n    next\nend\nconfig firewall addrgrp\n    set comment \"addrgrp-block-meta\"\n    edit \"grp-all-corp\"\n        set member \"corp-net\" \"ip-range-net\"\n    next\nend\nconfig firewall service custom\n    edit \"CUSTOM-TCP-RANGE\"\n        set protocol TCP/UDP/SCTP\n        set tcp-portrange 8000-8080\n    next\n    edit \"CUSTOM-UDP-RANGE\"\n        set protocol TCP/UDP/SCTP\n        set udp-portrange 5000-5010\n    next\nend\nconfig firewall service group\n    edit \"SVC_GRP_WEB\"\n        set member \"HTTPS\" \"HTTP\" \"SSH\" \"TELNET\" \"SMTP\" \"DNS\" \"NTP\" \"BGP\" \"ALL_ICMP\" \"CUSTOM-TCP-RANGE\" \"CUSTOM-UDP-RANGE\"\n    next\nend\nconfig application list\n    edit \"app-ctrl-corp\"\n        config entries\n            edit 1\n                set application \"Slack\" \"Zoom\"\n            next\n            edit 2\n                set member \"GitHub\"\n            next\n        end\n    next\nend\nconfig firewall vip\n    set comment \"vip-block-meta\"\n    edit \"vip-dns-udp\"\n        set extip 198.51.100.30\n        set mappedip \"10.10.10.53\"\n        set extintf \"port3\"\n        set portforward enable\n        set protocol udp\n        set extport 53\n        set mappedport 5353\n    next\nend\nconfig firewall ippool\n    set comment \"ippool-block-meta\"\n    edit \"pool-1to1\"\n        set type one-to-one\n        set startip 198.51.100.40\n        set endip 198.51.100.45\n    next\nend\nconfig webfilter urlfilter\n    edit 1\n        config entries\n            edit 1\n                set url \"^https://internal\\.example\\.com/.*$\"\n                set type regex\n                set action exempt\n                set status enable\n            next\n            edit 2\n                set url \"*.social.example.com\"\n                set type wildcard\n                set action monitor\n                set status disable\n            next\n            edit 3\n                set url \"malware.example.com\"\n                set type simple\n                set action block\n                set status enable\n            next\n        end\n    next\n    edit 2\n        config entries\n            edit 1\n                set url \"safe.example.com\"\n                set type simple\n                set action allow\n                set status enable\n            next\n        end\n    next\nend\nconfig webfilter profile\n    edit \"wf-full\"\n        config web\n            set urlfilter-table 1\n        end\n    next\n    edit \"wf-dup\"\n        config web\n            set urlfilter-table 1\n        end\n    next\n    edit \"wf-full2\"\n        config web\n            set urlfilter-table 2\n        end\n    next\n    edit \"wf-empty\"\n        config web\n            set urlfilter-table 99\n        end\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-trust-to-dmz\"\n        set status enable\n        set srcintf \"TRUST_Z\"\n        set dstintf \"DMZ_Z\"\n        set srcaddr \"grp-all-corp\" 10.77.0.0/24\n        set dstaddr \"corp-net\"\n        set service \"SVC_GRP_WEB\"\n        set application-list \"app-ctrl-corp\"\n        set webfilter-profile \"wf-full\"\n        set logtraffic all\n        set srcaddr-negate disable\n        set dstaddr-negate disable\n        set service-negate disable\n        set action accept\n    next\n    edit 2\n        set name \"negated-wan-policy\"\n        set srcintf \"DMZ_Z\"\n        set dstintf \"WAN_Z\"\n        set srcaddr \"ip-range-net\"\n        set dstaddr \"wcfqdn-cdn\"\n        set service \"HTTPS\"\n        set webfilter-profile \"wf-empty\"\n        set logtraffic disable\n        set srcaddr-negate enable\n        set dstaddr-negate enable\n        set service-negate enable\n        set nat enable\n        set ippool enable\n        set poolname \"pool-1to1\"\n        set action accept\n    next\nend\nconfig router prefix-list\n    edit \"FGT_PFX\"\n        config rule\n            edit 1\n                set prefix 10.0.0.0 255.0.0.0\n                set le 32\n            next\n        end\n    next\nend\nconfig router route-map\n    edit \"FGT_RM_IN\"\n        config rule\n            edit 1\n                set match-ip-address \"FGT_PFX\"\n                set set-local-preference 200\n            next\n        end\n    next\n    edit \"FGT_RM_OUT\"\n        config rule\n            edit 1\n                set match-ip-address \"FGT_PFX\"\n                set set-metric 50\n            next\n        end\n    next\nend\nconfig router static\n    set comment \"static-block-meta\"\n    edit 1\n        set dst 10.90.0.0 255.255.255.0\n        set blackhole enable\n        set distance 200\n    next\n    edit 2\n        set dst 10.91.0.0 255.255.255.0\n        set device \"port2\"\n    next\n    edit 3\n        set dst 10.92.0.0 255.255.255.0\n        set gateway 10.0.12.2\n    next\nend\nconfig router ospf\n    set router-id 10.255.0.1\n    set passive-interface \"port3\" \"port2\"\n    config area\n        set comment \"area-block-meta\"\n        edit 0.0.0.0\n            set type regular\n        next\n        edit 0.0.0.1\n            set type stub\n        next\n        edit 0.0.0.2\n            set type nssa\n        next\n    end\n    config ospf-interface\n        set comment \"ospf-if-block-meta\"\n        edit \"ospf-p1\"\n            set interface \"port1\"\n            set area 0.0.0.0\n            set cost 25\n        next\n    end\n    config network\n        edit 1\n            set prefix 10.0.12.0 255.255.255.252\n            set area 0.0.0.0\n        next\n    end\n    config redistribute \"connected\"\n        set status enable\n    end\n    config redistribute \"static\"\n        set status disable\n    end\nend\nconfig router bgp\n    set as 65001\n    set router-id 10.255.0.1\n    config neighbor\n        set comment \"bgp-nbr-block-meta\"\n        edit \"10.0.12.2\"\n            set remote-as 65002\n            set description \"PEER_FGT2\"\n            set update-source \"port1\"\n            set ebgp-enforce-multihop enable\n            set ebgp-multihop-ttl 4\n            set next-hop-self enable\n            set route-reflector-client enable\n            set send-community both\n            set route-map-in \"FGT_RM_IN\"\n            set route-map-out \"FGT_RM_OUT\"\n            set default-originate enable\n            set default-originate-routemap \"FGT_RM_OUT\"\n            set local-as 65101\n            set local-as-no-prepend enable\n            set local-as-replace-as enable\n            set allowas-in 2\n            set remove-private-as enable\n            set weight 400\n            set shutdown disable\n            set activate enable\n        next\n        edit \"10.0.12.99\"\n            set remote-as 65099\n            set ebgp-enforce-multihop enable\n            set shutdown enable\n            set activate disable\n        next\n    end\n    config network\n        set comment \"bgp-net-block-meta\"\n        edit 1\n            set prefix 10.10.10.0 255.255.255.0\n        next\n    end\n    config network6\n        edit 1\n            set prefix6 2001:db8:10::/48\n        next\n    end\n    config aggregate-address\n        edit 1\n            set prefix 10.50.0.0 255.255.0.0\n            set summary-only enable\n        next\n        edit 2\n            set prefix 10.51.0.0 255.255.0.0\n        next\n    end\n    config redistribute \"connected\"\n        set status enable\n        set route-map \"FGT_RM_IN\"\n    end\n    config redistribute \"static\"\n        set status enable\n    end\n    config redistribute \"ospf\"\n        set status enable\n        set route-map \"FGT_RM_OUT\"\n    end\n    config redistribute \"rip\"\n        set status disable\n    end\nend\nconfig vdom\n    set comment \"vdom-block-meta\"\nedit \"vdom_flat\"\nconfig firewall address\n    edit \"flat-net\"\n        set subnet 10.80.1.0 255.255.255.0\n    next\nend\nconfig firewall policy\n    edit 10\n        set name \"flat-vdom-policy\"\n        set srcintf \"any\"\n        set dstintf \"any\"\n        set srcaddr \"corp-net\"\n        set dstaddr \"flat-net\"\n        set service \"HTTPS\"\n        set action accept\n    next\nend\nend\n"
+    },
+    {
+      "name": "fgt-branch2",
+      "platform": "FORTINET_FORTIOS",
+      "render_targets": [
+        "FORTINET_FORTIOS"
+      ],
+      "config": "config system global\n    set hostname \"fgt-branch2\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.0.12.2 255.255.255.252\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:0:12::2/64\n        end\n    next\n    edit \"port2\"\n        set ip 10.40.40.1 255.255.255.0\n        set status up\n    next\nend\nconfig router ospf\n    set router-id 10.255.0.2\n    config area\n        edit 0.0.0.0\n        next\n    end\n    config network\n        edit 1\n            set prefix 10.0.12.0 255.255.255.252\n            set area 0.0.0.0\n        next\n        edit 2\n            set prefix 10.40.40.0 255.255.255.0\n            set area 0.0.0.0\n        next\n    end\nend\nconfig router bgp\n    set as 65002\n    set router-id 10.255.0.2\n    config neighbor\n        edit \"10.0.12.1\"\n            set remote-as 65001\n        next\n    end\n    config network\n        edit 1\n            set prefix 10.40.40.0 255.255.255.0\n        next\n    end\nend\n"
+    },
+    {
+      "name": "ios-zbfw-render",
+      "platform": "CISCO_IOS",
+      "render_targets": [
+        "CISCO_IOS",
+        "FORTINET_FORTIOS"
+      ],
+      "config": "hostname ios-zbfw-render\nzone security INSIDE\nzone security OUTSIDE\nzone security MGMT\nclass-map type inspect match-any CM_WEB\n  description web-inspect-class\n  match protocol http\n  match protocol https\nclass-map type inspect match-any CM_BLOCK\n  match protocol telnet\npolicy-map type inspect PM_IN_TO_OUT\n  class type inspect CM_WEB\n    inspect\n  class type inspect CM_BLOCK\n    drop log\n  class class-default\n    drop\nzone-pair security ZP_IN_OUT source INSIDE destination OUTSIDE\n  service-policy type inspect PM_IN_TO_OUT\nzone-pair security ZP_MGMT_OUT source MGMT destination OUTSIDE\nzone-pair security ZP_IMPL source IMPL_SRC destination IMPL_DST\n  service-policy type inspect PM_IN_TO_OUT\ninterface GigabitEthernet0/0\n  ip address 10.200.1.1 255.255.255.0\n  zone-member security INSIDE\ninterface GigabitEthernet0/1\n  ip address 10.200.2.1 255.255.255.0\n  zone-member security OUTSIDE\ninterface GigabitEthernet0/2\n  ip address 10.200.3.1 255.255.255.0\n  zone-member security MGMT\ninterface GigabitEthernet0/3\n  ip address 10.200.4.1 255.255.255.0\n  zone-member security IMPL_IF_ZONE\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "fgt-global-vdom1",
+      "iface1": "port1",
+      "node2": "fgt-branch2",
+      "iface2": "port1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["fgt-global-vdom1"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          {
+            "node": "fgt-global-vdom1",
+            "network": "10.40.40.0/24"
+          },
+          {
+            "node": "fgt-global-vdom1",
+            "network": "10.90.0.0/24"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["fgt-branch2"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          {
+            "node": "fgt-branch2",
+            "network": "10.10.10.0/24"
+          }
+        ]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "shutdown_port1_loses_branch_route",
+      "condition": "fgt_port1_up",
+      "replace_cli": {
+        "device": "fgt-global-vdom1",
+        "target": "        edit \"port1\"\n            set ip 10.0.12.1 255.255.255.252\n            set status up",
+        "replacement": "        edit \"port1\"\n            set ip 10.0.12.1 255.255.255.252\n            set status down"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["fgt-global-vdom1"],
+            "vrfs": ["default"]
+          },
+          "expect": {
+            "absent_rows": [
+              {
+                "node": "fgt-global-vdom1",
+                "network": "10.40.40.0/24"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "change_blackhole_distance_keeps_static_route",
+      "condition": "fgt_blackhole_distance_200",
+      "replace_cli": {
+        "device": "fgt-global-vdom1",
+        "target": "        set distance 200",
+        "replacement": "        set distance 210"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["fgt-global-vdom1"],
+            "vrfs": ["default"]
+          },
+          "expect": {
+            "rows": [
+              {
+                "node": "fgt-global-vdom1",
+                "network": "10.90.0.0/24"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
