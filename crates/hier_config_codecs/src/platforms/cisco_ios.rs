@@ -119,6 +119,10 @@ fn canonicalize_interface_name_cow(raw: &str) -> Cow<'_, str> {
         || prefix_trimmed.eq_ignore_ascii_case("ethernet")
     {
         "Ethernet"
+    } else if prefix_trimmed.eq_ignore_ascii_case("appgi")
+        || prefix_trimmed.eq_ignore_ascii_case("appgigabitethernet")
+    {
+        "AppGigabitEthernet"
     } else if prefix_trimmed.eq_ignore_ascii_case("null") {
         "Null"
     } else {
@@ -238,17 +242,39 @@ impl PlatformCodec for CiscoIosCodec {
         let mut model = NeutralConfig::new();
         let mut pending_ospf_costs: Vec<(String, u32, NodeId)> = Vec::new();
         let mut pending_ospf_areas: Vec<(String, String, u32, NodeId)> = Vec::new();
+        let iface_templates = collect_ios_interface_templates(canonical_tree);
+        let mut applied_templates: BTreeSet<String> = BTreeSet::new();
+        let mut saw_primary_config = false;
 
         for top_id in canonical_tree.arena[canonical_tree.root].children.iter() {
+            let text = canonical_tree.arena[top_id].text.trim();
+            if is_ios_sso_standby_separator(text, saw_primary_config) {
+                break;
+            }
+            if text.starts_with("hostname ")
+                || text.starts_with("interface ")
+                || text.starts_with("vrf definition ")
+                || text.starts_with("router ")
+            {
+                saw_primary_config = true;
+            }
             lower_top_node(
                 canonical_tree,
                 top_id,
+                &iface_templates,
+                &mut applied_templates,
                 &mut model,
                 consumed,
                 &mut pending_ospf_costs,
                 &mut pending_ospf_areas,
             );
         }
+        consume_applied_ios_templates(
+            canonical_tree,
+            &iface_templates,
+            &applied_templates,
+            consumed,
+        );
 
         attach_pending_iface_ospf(&mut model, consumed, pending_ospf_costs, pending_ospf_areas);
         crate::ospf_vrf_codecs::lower_ios_eos_ospf_interface_network_types(
@@ -272,6 +298,8 @@ impl PlatformCodec for CiscoIosCodec {
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
         crate::firewall_codecs::lower_ios_zbfw(canonical_tree, &mut model, consumed);
+        lower_ios_zbfw_acl_and_cbac_extras(canonical_tree, &mut model, consumed);
+        lower_ios_crypto_keyring_and_isakmp(canonical_tree, &mut model);
         crate::aaa_snmp_codecs::lower_cisco_aaa_snmp(canonical_tree, &mut model, consumed);
 
         model.structure_references.sort_by(|a, b| {
@@ -700,16 +728,21 @@ fn lower_vrf(tree: &Tree, vrf_id: NodeId, model: &mut NeutralConfig, consumed: &
             vrf.route_distinguisher = Some(rd.trim().to_string());
             consumed.mark(child_id);
         } else if let Some(rt) = child.strip_prefix("route-target import ") {
-            vrf.import_route_targets.insert(rt.trim().to_string());
-            consumed.mark(child_id);
+            if let Some(clean_rt) = parse_ios_route_target_value(rt) {
+                vrf.import_route_targets.insert(clean_rt);
+                consumed.mark(child_id);
+            }
         } else if let Some(rt) = child.strip_prefix("route-target export ") {
-            vrf.export_route_targets.insert(rt.trim().to_string());
-            consumed.mark(child_id);
+            if let Some(clean_rt) = parse_ios_route_target_value(rt) {
+                vrf.export_route_targets.insert(clean_rt);
+                consumed.mark(child_id);
+            }
         } else if let Some(rt) = child.strip_prefix("route-target both ") {
-            let trimmed = rt.trim().to_string();
-            vrf.import_route_targets.insert(trimmed.clone());
-            vrf.export_route_targets.insert(trimmed);
-            consumed.mark(child_id);
+            if let Some(clean_rt) = parse_ios_route_target_value(rt) {
+                vrf.import_route_targets.insert(clean_rt.clone());
+                vrf.export_route_targets.insert(clean_rt);
+                consumed.mark(child_id);
+            }
         } else if child.trim() == "exit-address-family" && tree.arena[child_id].is_leaf() {
             consumed.mark(child_id);
         } else if is_vrf_address_family_header(child) {
@@ -754,22 +787,27 @@ fn lower_vrf_address_family(
     for gc_id in tree.arena[af_id].children.iter() {
         let gc = tree.arena[gc_id].text.trim();
         if let Some(rt) = gc.strip_prefix("route-target import ") {
-            vrf.import_route_targets.insert(rt.trim().to_string());
-            consumed.mark(gc_id);
-            any_consumed = true;
-            had_route_target = true;
+            if let Some(clean_rt) = parse_ios_route_target_value(rt) {
+                vrf.import_route_targets.insert(clean_rt);
+                consumed.mark(gc_id);
+                any_consumed = true;
+                had_route_target = true;
+            }
         } else if let Some(rt) = gc.strip_prefix("route-target export ") {
-            vrf.export_route_targets.insert(rt.trim().to_string());
-            consumed.mark(gc_id);
-            any_consumed = true;
-            had_route_target = true;
+            if let Some(clean_rt) = parse_ios_route_target_value(rt) {
+                vrf.export_route_targets.insert(clean_rt);
+                consumed.mark(gc_id);
+                any_consumed = true;
+                had_route_target = true;
+            }
         } else if let Some(rt) = gc.strip_prefix("route-target both ") {
-            let trimmed = rt.trim().to_string();
-            vrf.import_route_targets.insert(trimmed.clone());
-            vrf.export_route_targets.insert(trimmed);
-            consumed.mark(gc_id);
-            any_consumed = true;
-            had_route_target = true;
+            if let Some(clean_rt) = parse_ios_route_target_value(rt) {
+                vrf.import_route_targets.insert(clean_rt.clone());
+                vrf.export_route_targets.insert(clean_rt);
+                consumed.mark(gc_id);
+                any_consumed = true;
+                had_route_target = true;
+            }
         } else if gc == "exit-address-family" {
             consumed.mark(gc_id);
             any_consumed = true;
@@ -829,9 +867,12 @@ fn lower_vlan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_interface(
     tree: &Tree,
     iface_id: NodeId,
+    iface_templates: &BTreeMap<String, (NodeId, Vec<String>)>,
+    applied_templates: &mut BTreeSet<String>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
     pending_ospf_costs: &mut Vec<(String, u32, NodeId)>,
@@ -857,8 +898,27 @@ fn lower_interface(
         .unwrap_or_else(|| NeutralInterface::new(&name));
     let mut refs = Vec::new();
 
+    // First apply any inherited IOS-XE `source template <name>` lines (#5858)
+    // so explicit interface-local commands below override template defaults.
+    let mut tpl_refs = Vec::new();
+    for child_id in tree.arena[iface_id].children.iter() {
+        let child = tree.arena[child_id].text.trim();
+        if let Some(tpl_name) = child.strip_prefix("source template ").map(str::trim)
+            && let Some((_, tpl_lines)) = iface_templates.get(tpl_name)
+        {
+            applied_templates.insert(tpl_name.to_string());
+            for tpl_line in tpl_lines {
+                let _ = lower_interface_child(tpl_line, &mut iface, &mut tpl_refs);
+            }
+            consumed.mark(child_id);
+        }
+    }
+
     for child_id in tree.arena[iface_id].children.iter() {
         let child = tree.arena[child_id].text.as_ref();
+        if child.trim().starts_with("source template ") {
+            continue;
+        }
         if lower_interface_child(child, &mut iface, &mut refs) {
             consumed.mark(child_id);
         } else if let Some(cost_s) = child.strip_prefix("ip ospf cost ")
@@ -876,6 +936,12 @@ fn lower_interface(
         }
     }
 
+    // Keep template structure refs only for contexts not overridden by interface-local lines.
+    for tref in tpl_refs {
+        if !refs.iter().any(|r| r.context == tref.context) {
+            refs.push(tref);
+        }
+    }
     model.structure_references.extend(refs);
     model.interfaces.insert(name, iface);
 }
@@ -896,6 +962,17 @@ fn lower_interface_child(
     }
     if trimmed == "no shutdown" {
         iface.enabled = true;
+        return true;
+    }
+    if matches!(
+        trimmed,
+        "ip local-proxy-arp"
+            | "no ip local-proxy-arp"
+            | "ip proxy-arp"
+            | "no ip proxy-arp"
+            | "no snmp trap link-status"
+            | "snmp trap link-status"
+    ) {
         return true;
     }
     if lower_fhrp_line(trimmed, iface)
@@ -2787,14 +2864,17 @@ fn lower_route_map_child(
     {
         stmt.continue_seq = Some(seq);
         return true;
-    } else if let Some(callee) = child.strip_prefix("call ") {
+    } else if let Some(callee) = child
+        .strip_prefix("call ")
+        .or_else(|| child.strip_prefix("match policy-list "))
+    {
         let callee = callee.trim();
         if !callee.is_empty() && !callee.contains(char::is_whitespace) {
             stmt.call_policy = Some(callee.to_string());
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::RoutePolicy, callee),
                 context: format!("route-map {rm_name} call"),
-                line_text: Some(child.to_string()),
+                line_text: Some(format!("call {callee}")),
             });
             return true;
         }
@@ -3500,6 +3580,7 @@ fn parse_eigrp_seed_metric(tokens: &[&str]) -> Option<EigrpSeedMetric> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_ios_eigrp_extra_line(
     line: &str,
     proc: &mut hier_config_ir::EigrpProcess,
@@ -3568,6 +3649,47 @@ fn lower_ios_eigrp_extra_line(
             }
             proc.add_redistribute_eigrp(src_asn, EigrpRedistributeEntry { metric, route_map });
             true
+        }
+        ["eigrp", "stub", tail @ ..] => {
+            if let Some(pos) = tail.iter().position(|t| *t == "leak-map")
+                && let Some(&rm) = tail.get(pos + 1)
+            {
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, rm),
+                    context: format!("router eigrp {} eigrp stub leak-map", proc.asn),
+                    line_text: Some(line.to_string()),
+                });
+                // Keep leak-map line in residual so Strict round-trip preserves the StructureRef.
+                return false;
+            }
+            true
+        }
+        ["distribute-list", "prefix", pl, "in" | "out", ..] => {
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::PrefixList, *pl),
+                context: format!("router eigrp {} distribute-list", proc.asn),
+                line_text: Some(line.to_string()),
+            });
+            // Keep in residual so Strict round-trip preserves the StructureRef.
+            false
+        }
+        ["distribute-list", "route-map", rm, "in" | "out", ..] => {
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *rm),
+                context: format!("router eigrp {} distribute-list", proc.asn),
+                line_text: Some(line.to_string()),
+            });
+            false
+        }
+        ["distribute-list", acl, "in" | "out", ..]
+            if *acl != "prefix" && *acl != "route-map" && *acl != "gateway" =>
+        {
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::Ipv4Acl, *acl),
+                context: format!("router eigrp {} distribute-list", proc.asn),
+                line_text: Some(line.to_string()),
+            });
+            false
         }
         _ => false,
     }
@@ -4126,9 +4248,12 @@ fn canonicalize_top_acl_and_routing(cloned: &mut Tree, id: NodeId) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_top_node(
     tree: &Tree,
     top_id: NodeId,
+    iface_templates: &BTreeMap<String, (NodeId, Vec<String>)>,
+    applied_templates: &mut BTreeSet<String>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
     pending_ospf_costs: &mut Vec<(String, u32, NodeId)>,
@@ -4138,9 +4263,14 @@ fn lower_top_node(
     if let Some(host) = text.strip_prefix("hostname ") {
         let host = host.trim();
         if !host.is_empty() {
-            model.hostname = Some(host.to_string());
+            // Keep first active hostname so duplicate/standby SSO headers cannot overwrite (#9385).
+            if model.hostname.is_none() {
+                model.hostname = Some(host.to_string());
+            }
             consumed.mark(top_id);
         }
+    } else if text.trim() == "redundancy" {
+        lower_ios_redundancy_stanza(tree, top_id, consumed);
     } else if text.starts_with("vrf definition ") || text.starts_with("ip vrf ") {
         lower_vrf(tree, top_id, model, consumed);
     } else if text.starts_with("vlan ") {
@@ -4156,6 +4286,8 @@ fn lower_top_node(
         lower_interface(
             tree,
             top_id,
+            iface_templates,
+            applied_templates,
             model,
             consumed,
             pending_ospf_costs,
@@ -4171,7 +4303,7 @@ fn lower_top_node(
     }
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_top_routing_and_secrets(
     tree: &Tree,
     top_id: NodeId,
@@ -4179,6 +4311,23 @@ fn lower_top_routing_and_secrets(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
+    if let Some(rest) = text.strip_prefix("ip policy-list ") {
+        lower_ios_policy_list(tree, top_id, rest.trim(), model, consumed);
+        return;
+    }
+    if let Some(rm_name) = text
+        .strip_prefix("ip local policy route-map ")
+        .map(str::trim)
+    {
+        if !rm_name.is_empty() && !rm_name.contains(char::is_whitespace) {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, rm_name),
+                context: "ip local policy route-map".to_string(),
+                line_text: Some(text.to_string()),
+            });
+        }
+        return;
+    }
     if text.starts_with("ip prefix-list ") {
         if lower_prefix_list_line(text, model) {
             consumed.mark(top_id);
@@ -5561,4 +5710,441 @@ fn emit_isis_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// IOS-XE EVPN VRF route-target stitching (#8816), templates (#5858),
+// SSO redundancy headers (#9385), ip policy-list (#8761), VRF crypto
+// keyring/ISAKMP (#8104), and ZBFW ACL / CBAC inspection (#1260, #1296)
+// ---------------------------------------------------------------------------
+
+/// Parses an IOS/IOS-XE VRF `route-target` value, stripping optional trailing
+/// `stitching` keyword used in EVPN VRF stitching (#8816).
+fn parse_ios_route_target_value(raw: &str) -> Option<String> {
+    let toks: Vec<&str> = raw.split_whitespace().collect();
+    match toks.as_slice() {
+        [rt] | [rt, "stitching"] if !rt.is_empty() => Some((*rt).to_string()),
+        _ => None,
+    }
+}
+
+/// Collects IOS-XE `template <name>` stanzas for `source template <name>` inheritance (#5858).
+fn collect_ios_interface_templates(tree: &Tree) -> BTreeMap<String, (NodeId, Vec<String>)> {
+    let mut out = BTreeMap::new();
+    for top_id in tree.arena[tree.root].children.iter() {
+        let text = tree.arena[top_id].text.trim();
+        let Some(name) = text.strip_prefix("template ").map(str::trim) else {
+            continue;
+        };
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            continue;
+        }
+        let lines: Vec<String> = tree.arena[top_id]
+            .children
+            .iter()
+            .map(|cid| tree.arena[cid].text.trim().to_string())
+            .collect();
+        out.insert(name.to_string(), (top_id, lines));
+    }
+    out
+}
+
+fn consume_applied_ios_templates(
+    tree: &Tree,
+    templates: &BTreeMap<String, (NodeId, Vec<String>)>,
+    applied: &BTreeSet<String>,
+    consumed: &mut ConsumedNodes,
+) {
+    for tpl_name in applied {
+        if let Some((node_id, _)) = templates.get(tpl_name) {
+            consumed.mark_subtree(tree, *node_id);
+        }
+    }
+}
+
+/// Detects duplicate/standby IOS-XE SSO / WLC config section headers so standby
+/// dumps do not overwrite primary hostname or interfaces (#9385).
+fn is_ios_sso_standby_separator(line: &str, saw_primary_config: bool) -> bool {
+    if !saw_primary_config {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("standby configuration")
+        || lower.starts_with("current configuration")
+        || lower.starts_with("building configuration")
+        || lower.starts_with("--- standby")
+}
+
+fn lower_ios_redundancy_stanza(tree: &Tree, node_id: NodeId, consumed: &mut ConsumedNodes) {
+    let mut all_ok = true;
+    for cid in tree.arena[node_id].children.iter() {
+        let line = tree.arena[cid].text.trim();
+        if line == "mode sso"
+            || line == "mode rpr"
+            || line == "main-cpu"
+            || line.starts_with("auto-sync ")
+        {
+            consumed.mark_subtree(tree, cid);
+        } else {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        consumed.mark(node_id);
+    }
+}
+
+/// Lowers IOS `ip policy-list <name> permit|deny` stanzas into [`RoutePolicy`]
+/// and records prefix-list / ACL / community / AS-path structure references (#8761).
+fn lower_ios_policy_list(
+    tree: &Tree,
+    top_id: NodeId,
+    rest: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    let (name, action) = match toks.as_slice() {
+        [name, "permit"] | [name] => (*name, RoutePolicyAction::Permit),
+        [name, "deny"] => (*name, RoutePolicyAction::Deny),
+        _ => return,
+    };
+    let mut stmt = RoutePolicyStatement::new(action);
+    stmt.sequence = Some(10);
+    let mut refs = Vec::new();
+    let mut all_ok = true;
+    for cid in tree.arena[top_id].children.iter() {
+        let line = tree.arena[cid].text.trim();
+        if lower_route_map_child(line, name, &mut stmt, &mut refs) {
+            consumed.mark(cid);
+        } else {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        consumed.mark(top_id);
+    }
+    model.structure_references.extend(refs);
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::RoutePolicy, name));
+    consumed.record_definition(StructureId::new(StructureKind::RoutePolicy, name), top_id);
+    let pol = model
+        .route_policies
+        .entry(name.to_string())
+        .or_insert_with(|| RoutePolicy {
+            name: name.to_string(),
+            statements: Vec::new(),
+        });
+    pol.statements.push(stmt);
+}
+
+/// Resolves VRF-scoped `crypto keyring <name> [vrf <vrf>]` definitions and
+/// `crypto isakmp profile <prof>` keyring/VRF references (#8104).
+fn lower_ios_crypto_keyring_and_isakmp(tree: &Tree, model: &mut NeutralConfig) {
+    // Map keyring_name -> set of VRFs where it is defined (empty string = global).
+    let mut keyrings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for top_id in tree.arena[tree.root].children.iter() {
+        let text = tree.arena[top_id].text.trim();
+        let Some(rest) = text.strip_prefix("crypto keyring ") else {
+            continue;
+        };
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        let (kr_name, vrf_opt) = match toks.as_slice() {
+            [name] => (*name, None),
+            [name, "vrf", vrf] => (*name, Some(*vrf)),
+            _ => continue,
+        };
+        let vrf_key = vrf_opt.unwrap_or(DEFAULT_VRF).to_string();
+        keyrings
+            .entry(kr_name.to_string())
+            .or_default()
+            .insert(vrf_key.clone());
+
+        if let Some(vrf) = vrf_opt {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Vrf, vrf),
+                context: format!("crypto keyring {kr_name} vrf"),
+                line_text: Some(text.to_string()),
+            });
+        }
+        for cid in tree.arena[top_id].children.iter() {
+            let line = tree.arena[cid].text.trim();
+            let ctoks: Vec<&str> = line.split_whitespace().collect();
+            if ctoks.first() == Some(&"pre-shared-key")
+                && let Some(kpos) = ctoks.iter().position(|t| *t == "key")
+                && let Some(&secret) = ctoks.get(kpos + 1)
+            {
+                model.secrets.insert(
+                    format!("crypto-keyring:{kr_name}:{vrf_key}:psk"),
+                    SecretValue::new(secret),
+                );
+            }
+        }
+    }
+
+    for top_id in tree.arena[tree.root].children.iter() {
+        let text = tree.arena[top_id].text.trim();
+        let Some(prof_name) = text.strip_prefix("crypto isakmp profile ").map(str::trim) else {
+            continue;
+        };
+        if prof_name.is_empty() {
+            continue;
+        }
+        let mut prof_vrf: Option<String> = None;
+        let mut referenced_keyring: Option<String> = None;
+        for cid in tree.arena[top_id].children.iter() {
+            let line = tree.arena[cid].text.trim();
+            if let Some(vrf) = line.strip_prefix("vrf ").map(str::trim)
+                && !vrf.is_empty()
+            {
+                prof_vrf = Some(vrf.to_string());
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::Vrf, vrf),
+                    context: format!("crypto isakmp profile {prof_name} vrf"),
+                    line_text: Some(line.to_string()),
+                });
+            } else if let Some(kr) = line.strip_prefix("keyring ").map(str::trim)
+                && !kr.is_empty()
+            {
+                referenced_keyring = Some(kr.to_string());
+            }
+        }
+        if let Some(kr_name) = referenced_keyring
+            && let Some(kr_vrfs) = keyrings.get(&kr_name)
+        {
+            let resolved_vrf = prof_vrf
+                .as_deref()
+                .filter(|v| kr_vrfs.contains(*v))
+                .or_else(|| kr_vrfs.iter().next().map(String::as_str));
+            if let Some(vrf) = resolved_vrf
+                && vrf != DEFAULT_VRF
+            {
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::Vrf, vrf),
+                    context: format!("crypto isakmp profile {prof_name} keyring {kr_name}"),
+                    line_text: Some(format!("keyring {kr_name}")),
+                });
+            }
+        }
+    }
+}
+
+/// Augments ZBFW lowering for `class-map type inspect` `match access-group` clauses
+/// (#1260) and lowers legacy Cisco IOS CBAC `ip inspect name` / interface `ip inspect`
+/// stateful inspection into zone/stateful firewall IR (#1296).
+fn lower_ios_zbfw_acl_and_cbac_extras(
+    tree: &Tree,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let class_acls = collect_ios_zbfw_class_acls(tree, model, consumed);
+    if !class_acls.is_empty() {
+        attach_ios_zbfw_acl_selectors(tree, &class_acls, model);
+    }
+    lower_ios_cbac_inspection(tree, model, consumed);
+}
+
+fn collect_ios_zbfw_class_acls(
+    tree: &Tree,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) -> BTreeMap<String, Vec<String>> {
+    let mut class_acls: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for top_id in tree.arena[tree.root].children.iter() {
+        let text = tree.arena[top_id].text.trim();
+        let Some(rest) = text.strip_prefix("class-map type inspect ") else {
+            continue;
+        };
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        let class_name = match toks.as_slice() {
+            ["match-any" | "match-all", name] | [name] => *name,
+            _ => continue,
+        };
+        for cid in tree.arena[top_id].children.iter() {
+            if consumed.is_consumed(cid) {
+                continue;
+            }
+            let line = tree.arena[cid].text.trim();
+            let ctoks: Vec<&str> = line.split_whitespace().collect();
+            let acl_opt = match ctoks.as_slice() {
+                ["match", "access-group", "name", acl] | ["match", "access-group", acl] => {
+                    Some(*acl)
+                }
+                _ => None,
+            };
+            if let Some(acl_name) = acl_opt {
+                class_acls
+                    .entry(class_name.to_string())
+                    .or_default()
+                    .push(acl_name.to_string());
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
+                    context: format!("class-map type inspect {class_name}"),
+                    line_text: Some(line.to_string()),
+                });
+                consumed.mark(cid);
+            }
+        }
+        let all_children_done = tree.arena[top_id]
+            .children
+            .iter()
+            .all(|cid| consumed.is_consumed(cid));
+        if all_children_done {
+            consumed.mark(top_id);
+        }
+    }
+    class_acls
+}
+
+fn merge_acl_into_zone_rule(rule: &mut hier_config_ir::ZonePolicyRule, acl: &IpAccessList) {
+    for ace in &acl.lines {
+        if ace.action != AclAction::Permit {
+            continue;
+        }
+        if let Some(sp) = ace.src_prefix {
+            let pfx = IpPrefix::V4(sp);
+            if !rule.src_prefixes.contains(&pfx) {
+                rule.src_prefixes.push(pfx);
+            }
+        }
+        if let Some(dp) = ace.dst_prefix {
+            let pfx = IpPrefix::V4(dp);
+            if !rule.dst_prefixes.contains(&pfx) {
+                rule.dst_prefixes.push(pfx);
+            }
+        }
+        if !rule.ip_protocols.contains(&ace.protocol) {
+            rule.ip_protocols.push(ace.protocol);
+        }
+        for &port in &ace.dst_ports {
+            if !rule.dst_ports.contains(&port) {
+                rule.dst_ports.push(port);
+            }
+        }
+    }
+}
+
+fn attach_ios_zbfw_acl_selectors(
+    tree: &Tree,
+    class_acls: &BTreeMap<String, Vec<String>>,
+    model: &mut NeutralConfig,
+) {
+    let mut pmap_classes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut pair_to_pmap: BTreeMap<String, String> = BTreeMap::new();
+    for top_id in tree.arena[tree.root].children.iter() {
+        let text = tree.arena[top_id].text.trim();
+        if let Some(pmap_name) = text.strip_prefix("policy-map type inspect ").map(str::trim) {
+            let classes: Vec<String> = tree.arena[top_id]
+                .children
+                .iter()
+                .filter_map(|cid| {
+                    let ct = tree.arena[cid].text.trim();
+                    ct.strip_prefix("class type inspect ")
+                        .or_else(|| ct.strip_prefix("class "))
+                        .map(|s| s.trim().to_string())
+                })
+                .collect();
+            pmap_classes.insert(pmap_name.to_string(), classes);
+        } else if let Some(rest) = text.strip_prefix("zone-pair security ") {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if let Some(&pair_name) = toks.first() {
+                for cid in tree.arena[top_id].children.iter() {
+                    if let Some(pmap) = tree.arena[cid]
+                        .text
+                        .trim()
+                        .strip_prefix("service-policy type inspect ")
+                        .map(str::trim)
+                    {
+                        pair_to_pmap.insert(pair_name.to_string(), pmap.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for rule_arc in &mut model.zone_policies {
+        let Some(pair_name) = pair_to_pmap
+            .keys()
+            .find(|p| rule_arc.name == **p || rule_arc.name.starts_with(&format!("{p}-")))
+            .cloned()
+        else {
+            continue;
+        };
+        let Some(classes) = pair_to_pmap
+            .get(&pair_name)
+            .and_then(|pm| pmap_classes.get(pm))
+        else {
+            continue;
+        };
+        let rule = std::sync::Arc::make_mut(rule_arc);
+        for cls_name in classes {
+            for acl_name in class_acls.get(cls_name).into_iter().flatten() {
+                if let Some(acl) = model.ipv4_acls.get(acl_name) {
+                    merge_acl_into_zone_rule(rule, acl);
+                }
+            }
+        }
+    }
+}
+
+fn lower_ios_cbac_inspection(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
+    let mut cbac_rules: BTreeMap<String, (BTreeSet<String>, Vec<NodeId>)> = BTreeMap::new();
+    for top_id in tree.arena[tree.root].children.iter() {
+        let text = tree.arena[top_id].text.trim();
+        let Some(rest) = text.strip_prefix("ip inspect name ") else {
+            continue;
+        };
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        if toks.len() >= 2 {
+            let entry = cbac_rules.entry(toks[0].to_string()).or_default();
+            entry.0.insert(toks[1].to_ascii_lowercase());
+            entry.1.push(top_id);
+        }
+    }
+
+    for top_id in tree.arena[tree.root].children.iter() {
+        let text = tree.arena[top_id].text.trim();
+        let Some(raw_if) = text.strip_prefix("interface ") else {
+            continue;
+        };
+        let iface_name = canonicalize_interface_name(raw_if);
+        for cid in tree.arena[top_id].children.iter() {
+            let line = tree.arena[cid].text.trim();
+            let Some(rest) = line.strip_prefix("ip inspect ") else {
+                continue;
+            };
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if let [cbac_name, dir @ ("in" | "out")] = toks.as_slice() {
+                consumed.mark(cid);
+                model.firewall_sessions.enabled = true;
+                let zone_name = format!("cbac-{iface_name}");
+                model
+                    .security_zones
+                    .entry(zone_name.clone())
+                    .or_insert_with(|| hier_config_ir::SecurityZone::new(&zone_name))
+                    .interfaces
+                    .insert(iface_name.clone());
+                let mut rule = hier_config_ir::ZonePolicyRule::new(
+                    format!("cbac-{cbac_name}-{dir}-{iface_name}"),
+                    AclAction::Permit,
+                )
+                .with_stateful(true);
+                if *dir == "out" {
+                    rule.dst_zones.insert(zone_name);
+                } else {
+                    rule.src_zones.insert(zone_name);
+                }
+                if let Some((protos, def_nodes)) = cbac_rules.get(*cbac_name) {
+                    for proto in protos {
+                        rule.applications.insert(proto.clone());
+                    }
+                    for &def_id in def_nodes {
+                        consumed.mark(def_id);
+                    }
+                }
+                model.zone_policies.push(std::sync::Arc::new(rule));
+            }
+        }
+    }
 }
