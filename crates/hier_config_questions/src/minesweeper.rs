@@ -13,9 +13,13 @@
 
 use std::collections::BTreeMap;
 
+use hier_config_dataplane::minesweeper::{
+    PolicyEvalOptions, PolicyVendorSemantics, compare_peer_group_policies_with_options,
+    compare_route_policies_with_options,
+};
 use hier_config_dataplane::{
     BgpRouteConstraints, RoutePolicyDirection as DataplaneDirection, SearchRoutePolicyQuery,
-    SymbolicBgpRoute, compare_peer_group_policies_with_input, compare_route_policies,
+    SymbolicBgpRoute,
 };
 use hier_config_ir::{BgpOrigin, RoutePolicyAction};
 use hier_config_topology::NetworkSnapshot;
@@ -116,6 +120,9 @@ pub struct SearchRoutePoliciesQuestion {
     /// When `true`, searches for a permitted route whose output **violates**
     /// `output_constraints`.
     pub invert_output: bool,
+    /// Extended Minesweeper evaluation options (vendor read-modify-write semantics,
+    /// BGP session AS context, and relative arithmetic / symbolic AS-path extensions).
+    pub eval_options: PolicyEvalOptions,
 }
 
 impl SearchRoutePoliciesQuestion {
@@ -129,7 +136,22 @@ impl SearchRoutePoliciesQuestion {
             action,
             output_constraints: None,
             invert_output: false,
+            eval_options: PolicyEvalOptions::new(),
         }
+    }
+
+    /// Attaches extended Minesweeper evaluation options.
+    #[must_use]
+    pub fn with_eval_options(mut self, options: PolicyEvalOptions) -> Self {
+        self.eval_options = options;
+        self
+    }
+
+    /// Sets per-vendor read-modify-write semantics for multi-term route policies.
+    #[must_use]
+    pub const fn with_vendor_semantics(mut self, semantics: PolicyVendorSemantics) -> Self {
+        self.eval_options.vendor_semantics = semantics;
+        self
     }
 
     /// Restricts evaluation to the specified device names.
@@ -187,7 +209,8 @@ impl SearchRoutePoliciesQuestion {
                     policy_name.clone(),
                     self.input_constraints.clone(),
                     self.action,
-                );
+                )
+                .with_eval_options(self.eval_options.clone());
                 if let Some(out) = &self.output_constraints {
                     if self.invert_output {
                         query = query.with_violated_output(out.clone());
@@ -244,6 +267,10 @@ pub struct CompareRoutePoliciesQuestion {
     pub policy_b: String,
     /// Symbolic input route constraints over which equivalence is checked.
     pub input_constraints: BgpRouteConstraints,
+    /// Evaluation options for `policy_a`.
+    pub options_a: PolicyEvalOptions,
+    /// Evaluation options for `policy_b`.
+    pub options_b: PolicyEvalOptions,
 }
 
 impl CompareRoutePoliciesQuestion {
@@ -255,7 +282,29 @@ impl CompareRoutePoliciesQuestion {
             policy_a: policy_a.into(),
             policy_b: policy_b.into(),
             input_constraints: BgpRouteConstraints::default(),
+            options_a: PolicyEvalOptions::new(),
+            options_b: PolicyEvalOptions::new(),
         }
+    }
+
+    /// Attaches distinct [`PolicyEvalOptions`] for `policy_a` and `policy_b`.
+    #[must_use]
+    pub fn with_eval_options(
+        mut self,
+        options_a: PolicyEvalOptions,
+        options_b: PolicyEvalOptions,
+    ) -> Self {
+        self.options_a = options_a;
+        self.options_b = options_b;
+        self
+    }
+
+    /// Sets identical per-vendor read-modify-write semantics for both policies.
+    #[must_use]
+    pub const fn with_vendor_semantics(mut self, semantics: PolicyVendorSemantics) -> Self {
+        self.options_a.vendor_semantics = semantics;
+        self.options_b.vendor_semantics = semantics;
+        self
     }
 
     /// Restricts comparison to the specified device names.
@@ -292,11 +341,13 @@ impl CompareRoutePoliciesQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            if let Some(diff) = compare_route_policies(
+            if let Some(diff) = compare_route_policies_with_options(
                 &device.model,
                 &self.policy_a,
                 &self.policy_b,
                 &self.input_constraints,
+                &self.options_a,
+                &self.options_b,
             ) {
                 rows.push(
                     AnswerRow::new()
@@ -347,6 +398,9 @@ pub struct ComparePeerGroupPoliciesQuestion {
     pub direction: RoutePolicyDirection,
     /// Symbolic input route constraints over which equivalence is checked.
     pub input_constraints: BgpRouteConstraints,
+    /// Base evaluation options (vendor semantics & statement extensions); peer-group
+    /// `local_as`/`remote_as` session contexts are automatically inferred per group.
+    pub eval_options: PolicyEvalOptions,
 }
 
 impl ComparePeerGroupPoliciesQuestion {
@@ -363,7 +417,22 @@ impl ComparePeerGroupPoliciesQuestion {
             peer_group_b: peer_group_b.into(),
             direction,
             input_constraints: BgpRouteConstraints::default(),
+            eval_options: PolicyEvalOptions::new(),
         }
+    }
+
+    /// Attaches base [`PolicyEvalOptions`] applied to both peer groups.
+    #[must_use]
+    pub fn with_eval_options(mut self, options: PolicyEvalOptions) -> Self {
+        self.eval_options = options;
+        self
+    }
+
+    /// Sets per-vendor read-modify-write semantics for both peer groups.
+    #[must_use]
+    pub const fn with_vendor_semantics(mut self, semantics: PolicyVendorSemantics) -> Self {
+        self.eval_options.vendor_semantics = semantics;
+        self
     }
 
     /// Restricts comparison to the specified device names.
@@ -401,12 +470,13 @@ impl ComparePeerGroupPoliciesQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            if let Some(diff) = compare_peer_group_policies_with_input(
+            if let Some(diff) = compare_peer_group_policies_with_options(
                 &device.model,
                 &self.peer_group_a,
                 &self.peer_group_b,
                 dir,
                 &self.input_constraints,
+                &self.eval_options,
             ) {
                 rows.push(
                     AnswerRow::new()

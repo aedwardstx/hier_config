@@ -49,6 +49,18 @@ const DEFAULT_TAG: u32 = 0;
 /// Default BGP ORIGIN when unconstrained.
 const DEFAULT_ORIGIN: BgpOrigin = BgpOrigin::Igp;
 
+/// Reserved ASN (`0`, RFC 7607) treated as an inline [`AsExpr::AutoAs`] placeholder
+/// inside [`RoutePolicyStatement::set_as_path_prepend`] and `set_as_path_replace_all`.
+pub const AUTO_AS_PLACEHOLDER: u32 = 0;
+
+/// Deterministic fallback local ASN when `AutoAs` / `LocalAs` is evaluated without
+/// an explicit [`BgpSessionContext`] or configured `BgpProcess`.
+const DEFAULT_FALLBACK_LOCAL_AS: u32 = 65_000;
+
+/// Deterministic fallback remote/peer ASN when `AutoAs` / `RemoteAs` is evaluated
+/// without an explicit [`BgpSessionContext`] or configured peer remote AS.
+const DEFAULT_FALLBACK_REMOTE_AS: u32 = 65_001;
+
 // ---------------------------------------------------------------------------
 // Public Data Types
 // ---------------------------------------------------------------------------
@@ -222,6 +234,10 @@ pub struct BgpRouteConstraints {
     /// Optional allowed range for BGP AS-path length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_path_length: Option<RangeInclusive<u32>>,
+    /// Optional required AS-path prefix (most recent ASNs first, e.g. verifying
+    /// `as-path-prepend` output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_path_prefix: Option<Vec<u32>>,
 }
 
 impl BgpRouteConstraints {
@@ -293,6 +309,13 @@ impl BgpRouteConstraints {
         self
     }
 
+    /// Sets the required AS-path prefix (most recent ASNs first).
+    #[must_use]
+    pub fn with_as_path_prefix(mut self, prefix: Vec<u32>) -> Self {
+        self.as_path_prefix = Some(prefix);
+        self
+    }
+
     /// Returns `true` if concrete `route` satisfies every constraint in `self`.
     pub fn matches(&self, route: &SymbolicBgpRoute) -> bool {
         if !self.prefixes.is_empty() && !self.prefixes.iter().any(|c| c.matches(route.prefix)) {
@@ -342,6 +365,11 @@ impl BgpRouteConstraints {
             if !len_range.contains(&len) {
                 return false;
             }
+        }
+        if let Some(prefix) = &self.as_path_prefix
+            && !route.as_path.starts_with(prefix)
+        {
+            return false;
         }
         true
     }
@@ -447,6 +475,317 @@ pub struct RoutePolicyDiffWitness {
     pub differences: Vec<String>,
 }
 
+/// Symbolic AS number expression for `as-path-prepend` and `replace-all` actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum AsExpr {
+    /// Concrete 32-bit ASN (`0` is normalized to [`Self::AutoAs`]).
+    Literal(u32),
+    /// Batfish `AutoAs` placeholder: resolves to `local_as` on outbound (`Out`)
+    /// sessions and `remote_as` on inbound (`In`) sessions, falling back cleanly
+    /// when peer-AS context is absent.
+    AutoAs,
+    /// Explicit local BGP AS (`BgpProcess::local_as` or peer-group `local-as`).
+    LocalAs,
+    /// Explicit remote/peer BGP AS (`BgpPeerGroup::remote_as`).
+    RemoteAs,
+    /// Cisco `set as-path prepend last-as`: duplicates the most recent (first) ASN
+    /// of the route's current AS path (no-op when the AS path is empty).
+    LastAs,
+}
+
+impl AsExpr {
+    /// Normalizes a raw `u32` ASN from [`RoutePolicyStatement`], mapping
+    /// [`AUTO_AS_PLACEHOLDER`] (`0`) to [`Self::AutoAs`].
+    pub const fn from_raw_asn(asn: u32) -> Self {
+        if asn == AUTO_AS_PLACEHOLDER {
+            Self::AutoAs
+        } else {
+            Self::Literal(asn)
+        }
+    }
+}
+
+/// BGP session AS context used to resolve [`AsExpr::AutoAs`], [`AsExpr::LocalAs`],
+/// and [`AsExpr::RemoteAs`] during symbolic analysis and concrete witness verification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BgpSessionContext {
+    /// Local BGP AS number (from `BgpProcess::local_as` or peer-group `local-as`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_as: Option<u32>,
+    /// Remote/peer BGP AS number (from `BgpPeerGroup::remote_as` or neighbor `remote-as`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_as: Option<u32>,
+    /// Evaluation direction (`In` or `Out`).
+    #[serde(default)]
+    pub direction: RoutePolicyDirection,
+}
+
+impl BgpSessionContext {
+    /// Creates a new [`BgpSessionContext`] for `direction`.
+    pub const fn new(direction: RoutePolicyDirection) -> Self {
+        Self {
+            local_as: None,
+            remote_as: None,
+            direction,
+        }
+    }
+
+    /// Sets the local BGP AS number.
+    #[must_use]
+    pub const fn with_local_as(mut self, local_as: u32) -> Self {
+        self.local_as = Some(local_as);
+        self
+    }
+
+    /// Sets the remote/peer BGP AS number.
+    #[must_use]
+    pub const fn with_remote_as(mut self, remote_as: u32) -> Self {
+        self.remote_as = Some(remote_as);
+        self
+    }
+
+    /// Resolves `expr` against this session context and the route's `current_as_path`.
+    pub fn resolve_as(
+        self,
+        expr: AsExpr,
+        current_as_path: &[u32],
+        fallback_local: u32,
+        fallback_remote: u32,
+    ) -> Option<u32> {
+        match expr {
+            AsExpr::Literal(AUTO_AS_PLACEHOLDER) | AsExpr::AutoAs => match self.direction {
+                RoutePolicyDirection::Out => Some(self.local_as.unwrap_or(fallback_local)),
+                RoutePolicyDirection::In => {
+                    Some(self.remote_as.or(self.local_as).unwrap_or(fallback_remote))
+                }
+            },
+            AsExpr::Literal(asn) => Some(asn),
+            AsExpr::LocalAs => Some(self.local_as.unwrap_or(fallback_local)),
+            AsExpr::RemoteAs => Some(self.remote_as.unwrap_or(fallback_remote)),
+            AsExpr::LastAs => current_as_path.first().copied(),
+        }
+    }
+}
+
+/// Per-vendor read-modify-write semantics for multi-term BGP route policies
+/// (`continue`, `next term`, `call_policy`, and policy chains).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PolicyVendorSemantics {
+    /// Mutate-in-place / read-intermediate semantics (Junos `next term`, Cisco
+    /// IOS-XR RPL, FRR): subsequent `match` clauses and read-modify-write actions
+    /// observe mutations performed by earlier terms.
+    #[default]
+    ReadIntermediate,
+    /// Cisco IOS / Arista EOS / NX-OS `route-map ... continue` semantics:
+    /// subsequent `match` clauses evaluate against the **original** input route,
+    /// while write actions accumulate into the output route.
+    ReadOriginalMatches,
+    /// Full read-original semantics: both subsequent `match` clauses and
+    /// read-modify-write actions (additive/delete communities, relative LP/MED
+    /// updates, AS-path prepends) read from the original input route.
+    ReadOriginalAll,
+}
+
+impl PolicyVendorSemantics {
+    /// Junos `policy-statement` semantics (`ReadIntermediate`).
+    pub const fn junos() -> Self {
+        Self::ReadIntermediate
+    }
+
+    /// Cisco IOS-XR RPL semantics (`ReadIntermediate`).
+    pub const fn cisco_xr() -> Self {
+        Self::ReadIntermediate
+    }
+
+    /// Cisco IOS `route-map ... continue` semantics (`ReadOriginalMatches`).
+    pub const fn cisco_ios() -> Self {
+        Self::ReadOriginalMatches
+    }
+
+    /// Arista EOS `route-map ... continue` semantics (`ReadOriginalMatches`).
+    pub const fn arista_eos() -> Self {
+        Self::ReadOriginalMatches
+    }
+
+    /// Cisco NX-OS `route-map ... continue` semantics (`ReadOriginalMatches`).
+    pub const fn cisco_nxos() -> Self {
+        Self::ReadOriginalMatches
+    }
+
+    /// Returns `true` if `match` clauses read the original input route rather than
+    /// intermediate mutations.
+    pub const fn matches_read_original(self) -> bool {
+        matches!(self, Self::ReadOriginalMatches | Self::ReadOriginalAll)
+    }
+
+    /// Returns `true` if read-modify-write actions read the original input route
+    /// rather than intermediate mutations.
+    pub const fn writes_read_original(self) -> bool {
+        matches!(self, Self::ReadOriginalAll)
+    }
+}
+
+/// Relative or absolute 32-bit unsigned integer attribute update for BGP
+/// `local-preference` and `MED` (saturating at `0` and `u32::MAX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Uint32Op {
+    /// Absolute assignment (`set local-preference <v>` / `set metric <v>`).
+    Set(u32),
+    /// Saturating relative addition (`local-preference add <d>` / `set metric +<d>`).
+    Add(u32),
+    /// Saturating relative subtraction (`local-preference subtract <d>` / `set metric -<d>`).
+    Subtract(u32),
+}
+
+impl Uint32Op {
+    /// Applies this operation to concrete value `v` using BGP saturating u32 arithmetic.
+    pub const fn apply(self, v: u32) -> u32 {
+        match self {
+            Self::Set(val) => val,
+            Self::Add(delta) => v.saturating_add(delta),
+            Self::Subtract(delta) => v.saturating_sub(delta),
+        }
+    }
+}
+
+/// Per-statement Minesweeper extensions for relative integer arithmetic updates
+/// and symbolic AS-path expressions (`AutoAs`, `LocalAs`, `RemoteAs`, `LastAs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatementExtension {
+    /// Optional relative/absolute `local-preference` update (overrides
+    /// `RoutePolicyStatement::set_local_preference` when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_preference_op: Option<Uint32Op>,
+    /// Optional relative/absolute `MED` update (overrides
+    /// `RoutePolicyStatement::set_metric` when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub med_op: Option<Uint32Op>,
+    /// Optional symbolic AS-path prepend list (overrides
+    /// `RoutePolicyStatement::set_as_path_prepend` when non-empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub as_path_prepend: Vec<AsExpr>,
+    /// Optional symbolic AS-path replace-all expression (overrides
+    /// `RoutePolicyStatement::set_as_path_replace_all` when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_path_replace_all: Option<AsExpr>,
+}
+
+impl StatementExtension {
+    /// Creates an empty [`StatementExtension`].
+    pub const fn new() -> Self {
+        Self {
+            local_preference_op: None,
+            med_op: None,
+            as_path_prepend: Vec::new(),
+            as_path_replace_all: None,
+        }
+    }
+
+    /// Sets the relative/absolute `local-preference` operation.
+    #[must_use]
+    pub const fn with_local_preference_op(mut self, op: Uint32Op) -> Self {
+        self.local_preference_op = Some(op);
+        self
+    }
+
+    /// Sets the relative/absolute `MED` operation.
+    #[must_use]
+    pub const fn with_med_op(mut self, op: Uint32Op) -> Self {
+        self.med_op = Some(op);
+        self
+    }
+
+    /// Sets symbolic `as-path-prepend` expressions.
+    #[must_use]
+    pub fn with_as_path_prepend(mut self, exprs: Vec<AsExpr>) -> Self {
+        self.as_path_prepend = exprs;
+        self
+    }
+
+    /// Sets the symbolic `as-path replace-all` expression.
+    #[must_use]
+    pub const fn with_as_path_replace_all(mut self, expr: AsExpr) -> Self {
+        self.as_path_replace_all = Some(expr);
+        self
+    }
+}
+
+/// Extended evaluation options for Minesweeper symbolic route-policy analysis.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyEvalOptions {
+    /// Per-vendor read-modify-write semantics.
+    #[serde(default)]
+    pub vendor_semantics: PolicyVendorSemantics,
+    /// Optional BGP session context for resolving `AutoAs` / `LocalAs` / `RemoteAs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_context: Option<BgpSessionContext>,
+    /// Per-statement symbolic extensions keyed by `(policy_name, statement_index)`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub statement_extensions: BTreeMap<(String, usize), StatementExtension>,
+}
+
+impl PolicyEvalOptions {
+    /// Creates default [`PolicyEvalOptions`] (`ReadIntermediate`, no extensions).
+    pub const fn new() -> Self {
+        Self {
+            vendor_semantics: PolicyVendorSemantics::ReadIntermediate,
+            session_context: None,
+            statement_extensions: BTreeMap::new(),
+        }
+    }
+
+    /// Sets the per-vendor read-modify-write semantics.
+    #[must_use]
+    pub const fn with_vendor_semantics(mut self, semantics: PolicyVendorSemantics) -> Self {
+        self.vendor_semantics = semantics;
+        self
+    }
+
+    /// Sets the BGP session AS context.
+    #[must_use]
+    pub const fn with_session_context(mut self, session: BgpSessionContext) -> Self {
+        self.session_context = Some(session);
+        self
+    }
+
+    /// Attaches a [`StatementExtension`] to `(policy_name, stmt_idx)`.
+    #[must_use]
+    pub fn with_statement_extension(
+        mut self,
+        policy_name: impl Into<String>,
+        stmt_idx: usize,
+        ext: StatementExtension,
+    ) -> Self {
+        self.statement_extensions
+            .insert((policy_name.into(), stmt_idx), ext);
+        self
+    }
+
+    /// Resolves effective [`BgpSessionContext`] by filling missing `local_as` from
+    /// `config.bgp_processes` when available.
+    fn effective_session(&self, config: &NeutralConfig) -> BgpSessionContext {
+        let mut session = self.session_context.unwrap_or_default();
+        if session.local_as.is_none() {
+            session.local_as = config.bgp_processes.first().map(|b| b.local_as);
+        }
+        session
+    }
+
+    fn extension_for(&self, policy_name: &str, stmt_idx: usize) -> Option<&StatementExtension> {
+        self.statement_extensions
+            .get(&(policy_name.to_string(), stmt_idx))
+    }
+
+    fn uses_extended_eval(&self, config: &NeutralConfig, eff: &EffectivePolicy) -> bool {
+        if self.vendor_semantics != PolicyVendorSemantics::ReadIntermediate
+            || !self.statement_extensions.is_empty()
+        {
+            return true;
+        }
+        eff.has_auto_as_placeholder(config)
+    }
+}
+
 /// Structured query for [`search_route_policy`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchRoutePolicyQuery {
@@ -464,6 +803,10 @@ pub struct SearchRoutePolicyQuery {
     /// whose output `local_preference` is NOT 200 or still carries `65000:666`").
     #[serde(default)]
     pub invert_output: bool,
+    /// Extended Minesweeper evaluation options (vendor semantics, session context,
+    /// relative arithmetic / symbolic AS-path extensions).
+    #[serde(default)]
+    pub eval_options: PolicyEvalOptions,
 }
 
 impl SearchRoutePolicyQuery {
@@ -479,7 +822,15 @@ impl SearchRoutePolicyQuery {
             expected_action,
             output: None,
             invert_output: false,
+            eval_options: PolicyEvalOptions::new(),
         }
+    }
+
+    /// Attaches extended Minesweeper evaluation options.
+    #[must_use]
+    pub fn with_eval_options(mut self, options: PolicyEvalOptions) -> Self {
+        self.eval_options = options;
+        self
     }
 
     /// Attaches output constraints that a permitted witness route must satisfy.
@@ -507,6 +858,7 @@ impl SearchRoutePolicyQuery {
             self.expected_action,
             self.output.as_ref(),
             self.invert_output,
+            &self.eval_options,
         )
     }
 }
@@ -528,7 +880,37 @@ pub fn search_route_policy(
     expected_action: RoutePolicyAction,
     output: Option<&BgpRouteConstraints>,
 ) -> Option<RoutePolicyWitness> {
-    search_route_policy_impl(config, policy_name, input, expected_action, output, false)
+    search_route_policy_impl(
+        config,
+        policy_name,
+        input,
+        expected_action,
+        output,
+        false,
+        &PolicyEvalOptions::new(),
+    )
+}
+
+/// Variant of [`search_route_policy`] accepting explicit [`PolicyEvalOptions`]
+/// (per-vendor read-modify-write semantics, BGP session AS context, and relative
+/// arithmetic / symbolic AS-path statement extensions).
+pub fn search_route_policy_with_options(
+    config: &NeutralConfig,
+    policy_name: &str,
+    input: &BgpRouteConstraints,
+    expected_action: RoutePolicyAction,
+    output: Option<&BgpRouteConstraints>,
+    options: &PolicyEvalOptions,
+) -> Option<RoutePolicyWitness> {
+    search_route_policy_impl(
+        config,
+        policy_name,
+        input,
+        expected_action,
+        output,
+        false,
+        options,
+    )
 }
 
 /// Symbolically compares `policy_a` and `policy_b` over `input` in `config`.
@@ -543,13 +925,40 @@ pub fn compare_route_policies(
     policy_b: &str,
     input: &BgpRouteConstraints,
 ) -> Option<RoutePolicyDiffWitness> {
+    let default_opts = PolicyEvalOptions::new();
+    compare_route_policies_with_options(
+        config,
+        policy_a,
+        policy_b,
+        input,
+        &default_opts,
+        &default_opts,
+    )
+}
+
+/// Variant of [`compare_route_policies`] accepting explicit [`PolicyEvalOptions`]
+/// for each policy (enabling cross-vendor semantics comparison, `AutoAs` peer-AS
+/// context, and relative LP/MED arithmetic).
+pub fn compare_route_policies_with_options(
+    config: &NeutralConfig,
+    policy_a: &str,
+    policy_b: &str,
+    input: &BgpRouteConstraints,
+    options_a: &PolicyEvalOptions,
+    options_b: &PolicyEvalOptions,
+) -> Option<RoutePolicyDiffWitness> {
     let eff_a = EffectivePolicy::from_name(policy_a);
     let eff_b = EffectivePolicy::from_name(policy_b);
-    compare_effective_policies(config, &eff_a, &eff_b, policy_a, policy_b, input)
+    compare_effective_policies(
+        config, &eff_a, &eff_b, policy_a, policy_b, input, options_a, options_b,
+    )
 }
 
 /// Symbolically compares the effective `direction` (`In` or `Out`) BGP route
 /// policies attached to `peer_group_a` and `peer_group_b` in `config`.
+///
+/// Preserves each peer group's `local_as` and `remote_as` context for `AutoAs`
+/// resolution.
 ///
 /// Returns `None` if both peer groups have semantically equivalent effective
 /// policies over all routes, or `Some(RoutePolicyDiffWitness)` showing a concrete
@@ -577,11 +986,43 @@ pub fn compare_peer_group_policies_with_input(
     direction: RoutePolicyDirection,
     input: &BgpRouteConstraints,
 ) -> Option<RoutePolicyDiffWitness> {
-    let eff_a = resolve_peer_group_policy(config, peer_group_a, direction);
-    let eff_b = resolve_peer_group_policy(config, peer_group_b, direction);
+    compare_peer_group_policies_with_options(
+        config,
+        peer_group_a,
+        peer_group_b,
+        direction,
+        input,
+        &PolicyEvalOptions::new(),
+    )
+}
+
+/// Variant of [`compare_peer_group_policies_with_input`] accepting base
+/// [`PolicyEvalOptions`] (vendor semantics and statement extensions), while
+/// automatically binding each peer group's `local_as`/`remote_as` into its
+/// [`BgpSessionContext`].
+pub fn compare_peer_group_policies_with_options(
+    config: &NeutralConfig,
+    peer_group_a: &str,
+    peer_group_b: &str,
+    direction: RoutePolicyDirection,
+    input: &BgpRouteConstraints,
+    base_options: &PolicyEvalOptions,
+) -> Option<RoutePolicyDiffWitness> {
+    let (eff_a, session_a) = resolve_peer_group_policy_and_session(config, peer_group_a, direction);
+    let (eff_b, session_b) = resolve_peer_group_policy_and_session(config, peer_group_b, direction);
+    let mut opts_a = base_options.clone();
+    let mut opts_b = base_options.clone();
+    if opts_a.session_context.is_none() {
+        opts_a.session_context = Some(session_a);
+    }
+    if opts_b.session_context.is_none() {
+        opts_b.session_context = Some(session_b);
+    }
     let label_a = format!("{peer_group_a}({})", eff_a.display_name());
     let label_b = format!("{peer_group_b}({})", eff_b.display_name());
-    compare_effective_policies(config, &eff_a, &eff_b, &label_a, &label_b, input)
+    compare_effective_policies(
+        config, &eff_a, &eff_b, &label_a, &label_b, input, &opts_a, &opts_b,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -605,6 +1046,84 @@ impl EffectivePolicy {
             Self::PermitAll => "<permit-all>".to_string(),
             Self::Single(name) => name.clone(),
             Self::Chain(names) => names.join(" -> "),
+        }
+    }
+
+    fn has_auto_as_placeholder(&self, config: &NeutralConfig) -> bool {
+        let mut visited = BTreeSet::new();
+        match self {
+            Self::PermitAll => false,
+            Self::Single(name) => policy_has_auto_as(config, name, &mut visited),
+            Self::Chain(names) => names
+                .iter()
+                .any(|name| policy_has_auto_as(config, name, &mut visited)),
+        }
+    }
+
+    fn evaluate_with_options(
+        &self,
+        config: &NeutralConfig,
+        route: &SymbolicBgpRoute,
+        options: &PolicyEvalOptions,
+    ) -> (RoutePolicyAction, Option<SymbolicBgpRoute>) {
+        if !options.uses_extended_eval(config, self) {
+            return self.evaluate(config, route);
+        }
+        let session = options.effective_session(config);
+        match self {
+            Self::PermitAll => (RoutePolicyAction::Permit, Some(route.clone())),
+            Self::Single(name) => {
+                let Some(policy) = config.route_policies.get(name) else {
+                    return (RoutePolicyAction::Deny, None);
+                };
+                let orig = route.to_policy_context();
+                let mut ctx = orig.clone();
+                let outcome = evaluate_policy_outcome_with_options(
+                    config, policy, &orig, &mut ctx, options, session, 0,
+                );
+                if outcome == SymbolicOutcome::Permit {
+                    let out = SymbolicBgpRoute::from_policy_context(&ctx, route.origin, route.tag);
+                    (RoutePolicyAction::Permit, Some(out))
+                } else {
+                    (RoutePolicyAction::Deny, None)
+                }
+            }
+            Self::Chain(names) => {
+                let orig = route.to_policy_context();
+                let mut ctx = orig.clone();
+                for name in names {
+                    let Some(policy) = config.route_policies.get(name) else {
+                        return (RoutePolicyAction::Deny, None);
+                    };
+                    let chain_orig = if options.vendor_semantics.matches_read_original() {
+                        orig.clone()
+                    } else {
+                        ctx.clone()
+                    };
+                    let outcome = evaluate_policy_outcome_with_options(
+                        config,
+                        policy,
+                        &chain_orig,
+                        &mut ctx,
+                        options,
+                        session,
+                        0,
+                    );
+                    match outcome {
+                        SymbolicOutcome::Permit => {
+                            let out = SymbolicBgpRoute::from_policy_context(
+                                &ctx,
+                                route.origin,
+                                route.tag,
+                            );
+                            return (RoutePolicyAction::Permit, Some(out));
+                        }
+                        SymbolicOutcome::Deny => return (RoutePolicyAction::Deny, None),
+                        SymbolicOutcome::Fallthrough => {}
+                    }
+                }
+                (RoutePolicyAction::Deny, None)
+            }
         }
     }
 
@@ -658,14 +1177,355 @@ impl EffectivePolicy {
     }
 }
 
-fn resolve_peer_group_policy(
+fn policy_has_auto_as(
+    config: &NeutralConfig,
+    policy_name: &str,
+    visited: &mut BTreeSet<String>,
+) -> bool {
+    if !visited.insert(policy_name.to_string()) {
+        return false;
+    }
+    let Some(policy) = config.route_policies.get(policy_name) else {
+        return false;
+    };
+    for stmt in &policy.statements {
+        if stmt.set_as_path_prepend.contains(&AUTO_AS_PLACEHOLDER)
+            || stmt.set_as_path_replace_all == Some(AUTO_AS_PLACEHOLDER)
+        {
+            return true;
+        }
+        if let Some(callee) = &stmt.call_policy
+            && policy_has_auto_as(config, callee, visited)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn evaluate_policy_outcome_with_options(
+    config: &NeutralConfig,
+    policy: &RoutePolicy,
+    orig_ctx: &RoutePolicyContext,
+    ctx: &mut RoutePolicyContext,
+    options: &PolicyEvalOptions,
+    session: BgpSessionContext,
+    depth: usize,
+) -> SymbolicOutcome {
+    if depth >= MAX_POLICY_CALL_DEPTH {
+        return SymbolicOutcome::Deny;
+    }
+    let mut idx = 0usize;
+    let mut steps = 0usize;
+    let max_steps = policy.statements.len().saturating_add(1);
+    let mut matched_permit = false;
+
+    while idx < policy.statements.len() && steps < max_steps {
+        steps += 1;
+        let stmt = &policy.statements[idx];
+        let read_ctx: &RoutePolicyContext = if options.vendor_semantics.matches_read_original() {
+            orig_ctx
+        } else {
+            &*ctx
+        };
+        if !statement_matches_concrete(stmt, read_ctx, config) {
+            idx += 1;
+            continue;
+        }
+        if stmt.action == RoutePolicyAction::Deny {
+            return SymbolicOutcome::Deny;
+        }
+        let ext = options.extension_for(&policy.name, idx);
+        apply_concrete_mutations_with_options(
+            stmt,
+            ext,
+            orig_ctx,
+            ctx,
+            &config.community_lists,
+            options.vendor_semantics,
+            session,
+        );
+        matched_permit = true;
+
+        if let Some(callee_name) = &stmt.call_policy {
+            let Some(callee) = config.route_policies.get(callee_name) else {
+                return SymbolicOutcome::Deny;
+            };
+            let callee_orig_owned = if options.vendor_semantics.matches_read_original() {
+                orig_ctx.clone()
+            } else {
+                ctx.clone()
+            };
+            let callee_outcome = evaluate_policy_outcome_with_options(
+                config,
+                callee,
+                &callee_orig_owned,
+                ctx,
+                options,
+                session,
+                depth + 1,
+            );
+            if callee_outcome != SymbolicOutcome::Permit {
+                return SymbolicOutcome::Deny;
+            }
+        }
+
+        if let Some(target_seq) = stmt.continue_seq {
+            if let Some(next) = resolve_continue_target(policy, idx, target_seq) {
+                idx = next;
+                continue;
+            }
+            return SymbolicOutcome::Permit;
+        }
+        return SymbolicOutcome::Permit;
+    }
+
+    if matched_permit {
+        SymbolicOutcome::Permit
+    } else {
+        SymbolicOutcome::Fallthrough
+    }
+}
+
+fn statement_matches_concrete(
+    stmt: &RoutePolicyStatement,
+    ctx: &RoutePolicyContext,
+    config: &NeutralConfig,
+) -> bool {
+    if !prefix_predicates_match(
+        stmt,
+        ctx.prefix,
+        &config.prefix_lists,
+        &config.ipv4_acls,
+        &config.ipv6_acls,
+    ) {
+        return false;
+    }
+    if !stmt.match_communities.is_empty()
+        && !stmt.match_communities.iter().any(|c_name| {
+            config.community_lists.get(c_name).map_or_else(
+                || ctx.communities.contains(c_name),
+                |cl| cl.matches(&ctx.communities),
+            )
+        })
+    {
+        return false;
+    }
+    if stmt.match_not_communities.iter().any(|c_name| {
+        config.community_lists.get(c_name).map_or_else(
+            || ctx.communities.contains(c_name),
+            |cl| cl.matches(&ctx.communities),
+        )
+    }) {
+        return false;
+    }
+    if !stmt.match_as_path_lists.is_empty()
+        && !stmt.match_as_path_lists.iter().any(|ap_name| {
+            config
+                .as_path_lists
+                .get(ap_name)
+                .is_some_and(|ap| ap.matches(&ctx.as_path))
+        })
+    {
+        return false;
+    }
+    if let Some(regex) = &stmt.match_as_path_regex
+        && !matches_as_path_regex(regex, &ctx.as_path)
+    {
+        return false;
+    }
+    if let Some(regex) = &stmt.match_not_as_path_regex
+        && matches_as_path_regex(regex, &ctx.as_path)
+    {
+        return false;
+    }
+    let as_path_len = u32::try_from(ctx.as_path.len()).unwrap_or(u32::MAX);
+    if let Some(min_len) = stmt.match_as_path_length_ge
+        && as_path_len < min_len
+    {
+        return false;
+    }
+    if let Some(max_len) = stmt.match_as_path_length_le
+        && as_path_len > max_len
+    {
+        return false;
+    }
+    true
+}
+
+fn apply_concrete_as_path_mutations(
+    stmt: &RoutePolicyStatement,
+    ext: Option<&StatementExtension>,
+    orig_ctx: &RoutePolicyContext,
+    ctx: &mut RoutePolicyContext,
+    rmw_orig: bool,
+    session: BgpSessionContext,
+) {
+    if let Some(rep_expr) = effective_as_replace_all(stmt, ext) {
+        let mut base = if rmw_orig {
+            orig_ctx.as_path.clone()
+        } else {
+            ctx.as_path.clone()
+        };
+        if let Some(asn) = session.resolve_as(
+            rep_expr,
+            &base,
+            DEFAULT_FALLBACK_LOCAL_AS,
+            DEFAULT_FALLBACK_REMOTE_AS,
+        ) {
+            base.fill(asn);
+        }
+        ctx.as_path = base;
+    }
+    let prepend_exprs = effective_as_prepend(stmt, ext);
+    if !prepend_exprs.is_empty() {
+        let base = if rmw_orig {
+            &orig_ctx.as_path
+        } else {
+            &ctx.as_path
+        };
+        let mut next = Vec::with_capacity(prepend_exprs.len() + base.len());
+        for expr in prepend_exprs {
+            if let Some(asn) = session.resolve_as(
+                expr,
+                base,
+                DEFAULT_FALLBACK_LOCAL_AS,
+                DEFAULT_FALLBACK_REMOTE_AS,
+            ) {
+                next.push(asn);
+            }
+        }
+        next.extend(base.iter().copied());
+        ctx.as_path = next;
+    }
+}
+
+fn apply_concrete_community_mutations(
+    stmt: &RoutePolicyStatement,
+    orig_ctx: &RoutePolicyContext,
+    ctx: &mut RoutePolicyContext,
+    community_lists: &BTreeMap<String, CommunityList>,
+    rmw_orig: bool,
+) {
+    if !stmt.set_communities.is_empty() {
+        ctx.communities = stmt.set_communities.iter().cloned().collect();
+    }
+    if !stmt.delete_communities.is_empty() {
+        let mut base = if rmw_orig {
+            orig_ctx.communities.clone()
+        } else {
+            ctx.communities.clone()
+        };
+        for del in &stmt.delete_communities {
+            if let Some(cl) = community_lists.get(del) {
+                base.retain(|c| !cl.matches(&BTreeSet::from([c.clone()])));
+            } else {
+                base.remove(del);
+            }
+        }
+        ctx.communities = base;
+    }
+    if !stmt.add_communities.is_empty() {
+        let mut base = if rmw_orig {
+            orig_ctx.communities.clone()
+        } else {
+            ctx.communities.clone()
+        };
+        for comm in &stmt.add_communities {
+            base.insert(comm.clone());
+        }
+        ctx.communities = base;
+    }
+}
+
+fn apply_concrete_mutations_with_options(
+    stmt: &RoutePolicyStatement,
+    ext: Option<&StatementExtension>,
+    orig_ctx: &RoutePolicyContext,
+    ctx: &mut RoutePolicyContext,
+    community_lists: &BTreeMap<String, CommunityList>,
+    semantics: PolicyVendorSemantics,
+    session: BgpSessionContext,
+) {
+    let rmw_orig = semantics.writes_read_original();
+
+    if let Some(lp_op) = effective_lp_op(stmt, ext) {
+        let base = if rmw_orig {
+            orig_ctx.local_preference
+        } else {
+            ctx.local_preference
+        };
+        ctx.local_preference = lp_op.apply(base);
+    }
+    if let Some(med_op) = effective_med_op(stmt, ext) {
+        let base = if rmw_orig {
+            orig_ctx.metric
+        } else {
+            ctx.metric
+        };
+        ctx.metric = med_op.apply(base);
+    }
+    if let Some(nh) = stmt.set_next_hop {
+        ctx.next_hop = Some(nh);
+    }
+    apply_concrete_as_path_mutations(stmt, ext, orig_ctx, ctx, rmw_orig, session);
+    apply_concrete_community_mutations(stmt, orig_ctx, ctx, community_lists, rmw_orig);
+    if let Some(origin) = stmt.set_origin {
+        ctx.origin = Some(origin);
+    }
+    if let Some(tag) = stmt.set_tag {
+        ctx.tag = Some(tag);
+    }
+}
+
+fn effective_lp_op(
+    stmt: &RoutePolicyStatement,
+    ext: Option<&StatementExtension>,
+) -> Option<Uint32Op> {
+    ext.and_then(|e| e.local_preference_op)
+        .or_else(|| stmt.set_local_preference.map(Uint32Op::Set))
+}
+
+fn effective_med_op(
+    stmt: &RoutePolicyStatement,
+    ext: Option<&StatementExtension>,
+) -> Option<Uint32Op> {
+    ext.and_then(|e| e.med_op)
+        .or_else(|| stmt.set_metric.map(Uint32Op::Set))
+}
+
+fn effective_as_replace_all(
+    stmt: &RoutePolicyStatement,
+    ext: Option<&StatementExtension>,
+) -> Option<AsExpr> {
+    ext.and_then(|e| e.as_path_replace_all)
+        .or_else(|| stmt.set_as_path_replace_all.map(AsExpr::from_raw_asn))
+}
+
+fn effective_as_prepend(
+    stmt: &RoutePolicyStatement,
+    ext: Option<&StatementExtension>,
+) -> Vec<AsExpr> {
+    if let Some(e) = ext
+        && !e.as_path_prepend.is_empty()
+    {
+        return e.as_path_prepend.clone();
+    }
+    stmt.set_as_path_prepend
+        .iter()
+        .copied()
+        .map(AsExpr::from_raw_asn)
+        .collect()
+}
+
+fn resolve_peer_group_policy_and_session(
     config: &NeutralConfig,
     peer_group_name: &str,
     direction: RoutePolicyDirection,
-) -> EffectivePolicy {
+) -> (EffectivePolicy, BgpSessionContext) {
     for bgp in &config.bgp_processes {
         if let Some(pg) = bgp.peer_groups.get(peer_group_name) {
-            return match direction {
+            let eff = match direction {
                 RoutePolicyDirection::In => {
                     if !pg.import_policy_chain.is_empty() {
                         EffectivePolicy::Chain(pg.import_policy_chain.clone())
@@ -685,9 +1545,20 @@ fn resolve_peer_group_policy(
                     }
                 }
             };
+            let session = BgpSessionContext {
+                local_as: pg.local_as.or(Some(bgp.local_as)),
+                remote_as: pg.remote_as,
+                direction,
+            };
+            return (eff, session);
         }
     }
-    EffectivePolicy::PermitAll
+    let session = BgpSessionContext {
+        local_as: config.bgp_processes.first().map(|b| b.local_as),
+        remote_as: None,
+        direction,
+    };
+    (EffectivePolicy::PermitAll, session)
 }
 
 // ---------------------------------------------------------------------------
@@ -709,9 +1580,219 @@ struct CommunityGuard {
     expected: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AsPathOp {
+    Prepend(Vec<AsExpr>),
+    ReplaceAll(AsExpr),
+}
+
+fn apply_as_path_ops(initial: &[u32], ops: &[AsPathOp], session: BgpSessionContext) -> Vec<u32> {
+    let mut current = initial.to_vec();
+    for op in ops {
+        match op {
+            AsPathOp::ReplaceAll(expr) => {
+                if let Some(asn) = session.resolve_as(
+                    *expr,
+                    &current,
+                    DEFAULT_FALLBACK_LOCAL_AS,
+                    DEFAULT_FALLBACK_REMOTE_AS,
+                ) {
+                    current.fill(asn);
+                }
+            }
+            AsPathOp::Prepend(exprs) => {
+                let mut next = Vec::with_capacity(exprs.len() + current.len());
+                for expr in exprs {
+                    if let Some(asn) = session.resolve_as(
+                        *expr,
+                        &current,
+                        DEFAULT_FALLBACK_LOCAL_AS,
+                        DEFAULT_FALLBACK_REMOTE_AS,
+                    ) {
+                        next.push(asn);
+                    }
+                }
+                next.extend_from_slice(&current);
+                current = next;
+            }
+        }
+    }
+    current
+}
+
+/// Computes `(min_added, max_added)` length delta contributed by `ops` when
+/// applied to an input AS path, accounting for `LastAs` (which is a no-op on
+/// an empty AS path).
+fn as_path_ops_added_len_bounds(ops: &[AsPathOp]) -> (usize, usize) {
+    let mut min_add = 0usize;
+    let mut max_add = 0usize;
+    let mut guaranteed_non_empty = false;
+    for op in ops {
+        if let AsPathOp::Prepend(exprs) = op {
+            let mut stmt_non_last = 0usize;
+            let mut stmt_last = 0usize;
+            for expr in exprs {
+                if matches!(expr, AsExpr::LastAs) {
+                    stmt_last += 1;
+                } else {
+                    stmt_non_last += 1;
+                }
+            }
+            min_add = min_add.saturating_add(stmt_non_last);
+            if guaranteed_non_empty {
+                min_add = min_add.saturating_add(stmt_last);
+            }
+            max_add = max_add.saturating_add(stmt_non_last + stmt_last);
+            if stmt_non_last > 0 {
+                guaranteed_non_empty = true;
+            }
+        }
+    }
+    (min_add, max_add)
+}
+
+/// Resolves the deterministic leading prefix produced by `ops` on an empty input
+/// (used as a suffix-stripping hint for output AS-path regex/prefix synthesis).
+fn resolved_literal_prepend_prefix(ops: &[AsPathOp], session: BgpSessionContext) -> Vec<u32> {
+    apply_as_path_ops(&[], ops, session)
+}
+
+/// Exact closed-form representation of any sequence of BGP saturating 32-bit
+/// unsigned operations (`Set`, `Add`, `Subtract`): `f(x) = clamp(x + delta, lo, hi)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Uint32Transform {
+    delta: i64,
+    lo: u32,
+    hi: u32,
+}
+
+impl Default for Uint32Transform {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl Uint32Transform {
+    const fn identity() -> Self {
+        Self {
+            delta: 0,
+            lo: 0,
+            hi: u32::MAX,
+        }
+    }
+
+    const fn constant(v: u32) -> Self {
+        Self {
+            delta: 0,
+            lo: v,
+            hi: v,
+        }
+    }
+
+    fn apply_op(self, op: Uint32Op) -> Self {
+        let max_shift = i64::from(u32::MAX) + 1;
+        match op {
+            Uint32Op::Set(v) => Self::constant(v),
+            Uint32Op::Add(d) => Self {
+                delta: (self.delta + i64::from(d)).clamp(-max_shift, max_shift),
+                lo: self.lo.saturating_add(d),
+                hi: self.hi.saturating_add(d),
+            },
+            Uint32Op::Subtract(d) => Self {
+                delta: (self.delta - i64::from(d)).clamp(-max_shift, max_shift),
+                lo: self.lo.saturating_sub(d),
+                hi: self.hi.saturating_sub(d),
+            },
+        }
+    }
+
+    fn eval(self, x: u32) -> u32 {
+        let shifted = i64::from(x) + self.delta;
+        let clamped = shifted.clamp(i64::from(self.lo), i64::from(self.hi));
+        u32::try_from(clamped).unwrap_or(self.hi)
+    }
+
+    fn preimage(self, out_range: &RangeInclusive<u32>) -> Option<RangeInclusive<u32>> {
+        let out_lo = *out_range.start();
+        let out_hi = *out_range.end();
+        if out_lo > out_hi || self.hi < out_lo || self.lo > out_hi {
+            return None;
+        }
+        let target_lo = out_lo.max(self.lo);
+        let target_hi = out_hi.min(self.hi);
+        let max_u32 = i64::from(u32::MAX);
+        let pre_lo = if target_lo <= self.lo {
+            0
+        } else {
+            let raw = (i64::from(target_lo) - self.delta).clamp(0, max_u32);
+            u32::try_from(raw).unwrap_or(u32::MAX)
+        };
+        let pre_hi = if target_hi >= self.hi {
+            u32::MAX
+        } else {
+            let raw = (i64::from(target_hi) - self.delta).clamp(0, max_u32);
+            u32::try_from(raw).unwrap_or(0)
+        };
+        (pre_lo <= pre_hi).then_some(pre_lo..=pre_hi)
+    }
+
+    fn solve(
+        self,
+        input_range: Option<&RangeInclusive<u32>>,
+        output_range: Option<&RangeInclusive<u32>>,
+        preferred: u32,
+    ) -> Option<u32> {
+        let full = 0..=u32::MAX;
+        let in_r = input_range.unwrap_or(&full);
+        if in_r.start() > in_r.end() {
+            return None;
+        }
+        let Some(out_r) = output_range else {
+            return Some(pick_u32_from_range(in_r, preferred));
+        };
+        let pre = self.preimage(out_r)?;
+        let inter = intersect_u32_range(in_r, &pre)?;
+        Some(pick_u32_from_range(&inter, preferred))
+    }
+
+    fn find_diverging(
+        self,
+        other: Self,
+        input_range: &RangeInclusive<u32>,
+        preferred: u32,
+    ) -> Option<u32> {
+        let in_lo = *input_range.start();
+        let in_hi = *input_range.end();
+        if in_lo > in_hi {
+            return None;
+        }
+        let mut cands = Vec::with_capacity(20);
+        cands.push(preferred);
+        cands.push(in_lo);
+        cands.push(in_hi);
+        cands.push(in_lo.saturating_add(1));
+        cands.push(in_hi.saturating_sub(1));
+        let max_u32 = i64::from(u32::MAX);
+        for t in [self, other] {
+            for bound in [t.lo, t.hi] {
+                let bp = i64::from(bound) - t.delta;
+                for off in [-1i64, 0, 1] {
+                    if let Ok(v) = u32::try_from((bp + off).clamp(0, max_u32)) {
+                        cands.push(v);
+                    }
+                }
+            }
+        }
+        cands
+            .into_iter()
+            .find(|&x| input_range.contains(&x) && self.eval(x) != other.eval(x))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AsPathGuard {
-    prepend_before: Vec<u32>,
+    ops_before: Vec<AsPathOp>,
+    session: BgpSessionContext,
     match_as_path_lists: Vec<String>,
     match_as_path_regex: Option<String>,
     match_not_as_path_regex: Option<String>,
@@ -725,42 +1806,86 @@ struct SymbolicPathState {
     comm_guards: Vec<CommunityGuard>,
     as_guards: Vec<AsPathGuard>,
     comm_ops: Vec<CommunityOp>,
-    prepended: Vec<u32>,
-    set_local_preference: Option<u32>,
-    set_metric: Option<u32>,
+    as_ops: Vec<AsPathOp>,
+    local_preference: Uint32Transform,
+    metric: Uint32Transform,
     set_tag: Option<u32>,
     set_origin: Option<BgpOrigin>,
     set_next_hop: Option<IpAddr>,
 }
 
 impl SymbolicPathState {
-    fn apply_mutations(&mut self, stmt: &RoutePolicyStatement) {
-        if let Some(lp) = stmt.set_local_preference {
-            self.set_local_preference = Some(lp);
+    fn apply_as_path_mutations(
+        &mut self,
+        stmt: &RoutePolicyStatement,
+        ext: Option<&StatementExtension>,
+        rmw_orig: bool,
+    ) {
+        if let Some(rep_expr) = effective_as_replace_all(stmt, ext) {
+            if rmw_orig {
+                self.as_ops.clear();
+            }
+            self.as_ops.push(AsPathOp::ReplaceAll(rep_expr));
         }
-        if let Some(med) = stmt.set_metric {
-            self.set_metric = Some(med);
+        let prepend_exprs = effective_as_prepend(stmt, ext);
+        if !prepend_exprs.is_empty() {
+            if rmw_orig {
+                self.as_ops.clear();
+            }
+            self.as_ops.push(AsPathOp::Prepend(prepend_exprs));
         }
-        if let Some(nh) = stmt.set_next_hop {
-            self.set_next_hop = Some(nh);
-        }
-        if !stmt.set_as_path_prepend.is_empty() {
-            let mut next = stmt.set_as_path_prepend.clone();
-            next.extend(self.prepended.iter().copied());
-            self.prepended = next;
-        }
+    }
+
+    fn apply_community_mutations(&mut self, stmt: &RoutePolicyStatement, rmw_orig: bool) {
         if !stmt.set_communities.is_empty() {
             self.comm_ops
                 .push(CommunityOp::Set(stmt.set_communities.clone()));
         }
         if !stmt.delete_communities.is_empty() {
+            if rmw_orig {
+                self.comm_ops.clear();
+            }
             self.comm_ops
                 .push(CommunityOp::Delete(stmt.delete_communities.clone()));
         }
         if !stmt.add_communities.is_empty() {
+            if rmw_orig {
+                self.comm_ops.clear();
+            }
             self.comm_ops
                 .push(CommunityOp::Add(stmt.add_communities.clone()));
         }
+    }
+
+    fn apply_mutations_with_options(
+        &mut self,
+        stmt: &RoutePolicyStatement,
+        ext: Option<&StatementExtension>,
+        semantics: PolicyVendorSemantics,
+    ) {
+        let rmw_orig = semantics.writes_read_original();
+
+        if let Some(lp_op) = effective_lp_op(stmt, ext) {
+            let base = if rmw_orig {
+                Uint32Transform::identity()
+            } else {
+                self.local_preference
+            };
+            self.local_preference = base.apply_op(lp_op);
+        }
+        if let Some(med_op) = effective_med_op(stmt, ext) {
+            let base = if rmw_orig {
+                Uint32Transform::identity()
+            } else {
+                self.metric
+            };
+            self.metric = base.apply_op(med_op);
+        }
+        if let Some(nh) = stmt.set_next_hop {
+            self.set_next_hop = Some(nh);
+        }
+        self.apply_as_path_mutations(stmt, ext, rmw_orig);
+        self.apply_community_mutations(stmt, rmw_orig);
         if let Some(origin) = stmt.set_origin {
             self.set_origin = Some(origin);
         }
@@ -921,6 +2046,34 @@ fn extract_community_tokens_from_regex(pattern: &str) -> Vec<String> {
     tokens
 }
 
+fn collect_options_refs(
+    config: &NeutralConfig,
+    options: &PolicyEvalOptions,
+    refs: &mut PolicyRefs,
+) {
+    let session = options.effective_session(config);
+    if let Some(local) = session.local_as {
+        refs.as_numbers.insert(local);
+    }
+    if let Some(remote) = session.remote_as {
+        refs.as_numbers.insert(remote);
+    }
+    for ext in options.statement_extensions.values() {
+        for expr in &ext.as_path_prepend {
+            if let AsExpr::Literal(asn) = *expr
+                && asn != AUTO_AS_PLACEHOLDER
+            {
+                refs.as_numbers.insert(asn);
+            }
+        }
+        if let Some(AsExpr::Literal(asn)) = ext.as_path_replace_all
+            && asn != AUTO_AS_PLACEHOLDER
+        {
+            refs.as_numbers.insert(asn);
+        }
+    }
+}
+
 fn collect_as_path_refs(
     config: &NeutralConfig,
     stmt: &RoutePolicyStatement,
@@ -943,6 +2096,13 @@ fn collect_as_path_refs(
         extract_asns_from_regex(re, &mut refs.as_numbers);
     }
     for &asn in &stmt.set_as_path_prepend {
+        if asn != AUTO_AS_PLACEHOLDER {
+            refs.as_numbers.insert(asn);
+        }
+    }
+    if let Some(asn) = stmt.set_as_path_replace_all
+        && asn != AUTO_AS_PLACEHOLDER
+    {
         refs.as_numbers.insert(asn);
     }
 }
@@ -1279,10 +2439,21 @@ const fn stmt_has_as_path_predicates(stmt: &RoutePolicyStatement) -> bool {
         || stmt.match_as_path_length_le.is_some()
 }
 
-fn push_stmt_guards(state: &mut SymbolicPathState, stmt: &RoutePolicyStatement, expected: bool) {
+fn push_stmt_guards(
+    state: &mut SymbolicPathState,
+    stmt: &RoutePolicyStatement,
+    expected: bool,
+    semantics: PolicyVendorSemantics,
+    session: BgpSessionContext,
+) {
+    let read_orig = semantics.matches_read_original();
     if stmt_has_community_predicates(stmt) {
         state.comm_guards.push(CommunityGuard {
-            ops_before: state.comm_ops.clone(),
+            ops_before: if read_orig {
+                Vec::new()
+            } else {
+                state.comm_ops.clone()
+            },
             match_communities: stmt.match_communities.clone(),
             match_not_communities: stmt.match_not_communities.clone(),
             expected,
@@ -1290,7 +2461,12 @@ fn push_stmt_guards(state: &mut SymbolicPathState, stmt: &RoutePolicyStatement, 
     }
     if stmt_has_as_path_predicates(stmt) {
         state.as_guards.push(AsPathGuard {
-            prepend_before: state.prepended.clone(),
+            ops_before: if read_orig {
+                Vec::new()
+            } else {
+                state.as_ops.clone()
+            },
+            session,
             match_as_path_lists: stmt.match_as_path_lists.clone(),
             match_as_path_regex: stmt.match_as_path_regex.clone(),
             match_not_as_path_regex: stmt.match_not_as_path_regex.clone(),
@@ -1305,7 +2481,9 @@ fn enumerate_effective_paths(
     config: &NeutralConfig,
     eff: &EffectivePolicy,
     prefix: IpPrefix,
+    options: &PolicyEvalOptions,
 ) -> Vec<TerminalPath> {
+    let session = options.effective_session(config);
     match eff {
         EffectivePolicy::PermitAll => vec![TerminalPath {
             outcome: SymbolicOutcome::Permit,
@@ -1327,6 +2505,8 @@ fn enumerate_effective_paths(
                 0,
                 false,
                 0,
+                options,
+                session,
                 SymbolicPathState::default(),
                 &mut out,
             );
@@ -1348,7 +2528,9 @@ fn enumerate_effective_paths(
                 let mut next_active = Vec::new();
                 for st in active {
                     let mut paths = Vec::new();
-                    explore_policy(config, policy, prefix, 0, 0, false, 0, st, &mut paths);
+                    explore_policy(
+                        config, policy, prefix, 0, 0, false, 0, options, session, st, &mut paths,
+                    );
                     for p in paths {
                         match p.outcome {
                             SymbolicOutcome::Fallthrough => next_active.push(p.state),
@@ -1381,6 +2563,8 @@ fn explore_policy(
     steps: usize,
     matched_permit: bool,
     depth: usize,
+    options: &PolicyEvalOptions,
+    session: BgpSessionContext,
     state: SymbolicPathState,
     out: &mut Vec<TerminalPath>,
 ) {
@@ -1418,6 +2602,8 @@ fn explore_policy(
             steps + 1,
             matched_permit,
             depth,
+            options,
+            session,
             state,
             out,
         );
@@ -1427,7 +2613,13 @@ fn explore_policy(
     // Branch 1: Statement matches.
     {
         let mut match_state = state.clone();
-        push_stmt_guards(&mut match_state, stmt, true);
+        push_stmt_guards(
+            &mut match_state,
+            stmt,
+            true,
+            options.vendor_semantics,
+            session,
+        );
         explore_matched_statement(
             config,
             policy,
@@ -1436,6 +2628,8 @@ fn explore_policy(
             idx,
             steps,
             depth,
+            options,
+            session,
             match_state,
             out,
         );
@@ -1451,6 +2645,8 @@ fn explore_policy(
         steps,
         matched_permit,
         depth,
+        options,
+        session,
         state,
         out,
     );
@@ -1466,16 +2662,23 @@ fn explore_unmatched_statement(
     steps: usize,
     matched_permit: bool,
     depth: usize,
+    options: &PolicyEvalOptions,
+    session: BgpSessionContext,
     state: SymbolicPathState,
     out: &mut Vec<TerminalPath>,
 ) {
     let has_comm = stmt_has_community_predicates(stmt);
     let has_as = stmt_has_as_path_predicates(stmt);
+    let read_orig = options.vendor_semantics.matches_read_original();
 
     if has_comm && has_as {
         let mut fail_comm = state.clone();
         fail_comm.comm_guards.push(CommunityGuard {
-            ops_before: fail_comm.comm_ops.clone(),
+            ops_before: if read_orig {
+                Vec::new()
+            } else {
+                fail_comm.comm_ops.clone()
+            },
             match_communities: stmt.match_communities.clone(),
             match_not_communities: stmt.match_not_communities.clone(),
             expected: false,
@@ -1488,19 +2691,30 @@ fn explore_unmatched_statement(
             steps + 1,
             matched_permit,
             depth,
+            options,
+            session,
             fail_comm,
             out,
         );
 
         let mut fail_as = state;
         fail_as.comm_guards.push(CommunityGuard {
-            ops_before: fail_as.comm_ops.clone(),
+            ops_before: if read_orig {
+                Vec::new()
+            } else {
+                fail_as.comm_ops.clone()
+            },
             match_communities: stmt.match_communities.clone(),
             match_not_communities: stmt.match_not_communities.clone(),
             expected: true,
         });
         fail_as.as_guards.push(AsPathGuard {
-            prepend_before: fail_as.prepended.clone(),
+            ops_before: if read_orig {
+                Vec::new()
+            } else {
+                fail_as.as_ops.clone()
+            },
+            session,
             match_as_path_lists: stmt.match_as_path_lists.clone(),
             match_as_path_regex: stmt.match_as_path_regex.clone(),
             match_not_as_path_regex: stmt.match_not_as_path_regex.clone(),
@@ -1516,12 +2730,20 @@ fn explore_unmatched_statement(
             steps + 1,
             matched_permit,
             depth,
+            options,
+            session,
             fail_as,
             out,
         );
     } else if has_comm || has_as {
         let mut skip_state = state;
-        push_stmt_guards(&mut skip_state, stmt, false);
+        push_stmt_guards(
+            &mut skip_state,
+            stmt,
+            false,
+            options.vendor_semantics,
+            session,
+        );
         explore_policy(
             config,
             policy,
@@ -1530,6 +2752,8 @@ fn explore_unmatched_statement(
             steps + 1,
             matched_permit,
             depth,
+            options,
+            session,
             skip_state,
             out,
         );
@@ -1545,6 +2769,8 @@ fn explore_matched_statement(
     idx: usize,
     steps: usize,
     depth: usize,
+    options: &PolicyEvalOptions,
+    session: BgpSessionContext,
     mut state: SymbolicPathState,
     out: &mut Vec<TerminalPath>,
 ) {
@@ -1556,7 +2782,8 @@ fn explore_matched_statement(
         return;
     }
 
-    state.apply_mutations(stmt);
+    let ext = options.extension_for(&policy.name, idx);
+    state.apply_mutations_with_options(stmt, ext, options.vendor_semantics);
 
     let post_call_states: Vec<SymbolicPathState> = if let Some(callee_name) = &stmt.call_policy {
         let Some(callee) = config.route_policies.get(callee_name) else {
@@ -1575,6 +2802,8 @@ fn explore_matched_statement(
             0,
             false,
             depth + 1,
+            options,
+            session,
             state,
             &mut callee_paths,
         );
@@ -1606,6 +2835,8 @@ fn explore_matched_statement(
                     steps + 1,
                     true,
                     depth,
+                    options,
+                    session,
                     st,
                     out,
                 );
@@ -1770,8 +3001,7 @@ fn solve_communities(
 // ---------------------------------------------------------------------------
 
 fn eval_as_path_guard(initial: &[u32], guard: &AsPathGuard, config: &NeutralConfig) -> bool {
-    let mut current = guard.prepend_before.clone();
-    current.extend_from_slice(initial);
+    let current = apply_as_path_ops(initial, &guard.ops_before, guard.session);
 
     let list_ok = guard.match_as_path_lists.is_empty()
         || guard.match_as_path_lists.iter().any(|name| {
@@ -1802,33 +3032,41 @@ fn eval_as_path_guard(initial: &[u32], guard: &AsPathGuard, config: &NeutralConf
 fn compute_as_path_length_bounds(
     guards: &[&AsPathGuard],
     input: &BgpRouteConstraints,
-    output_len: Option<(&RangeInclusive<u32>, usize)>,
+    output_len: Option<(&RangeInclusive<u32>, (usize, usize))>,
 ) -> Option<(usize, usize)> {
     let mut min_len: u32 = input.as_path_length.as_ref().map_or(0, |r| *r.start());
     let mut max_len: u32 = input.as_path_length.as_ref().map_or(u32::MAX, |r| *r.end());
 
+    if let Some(in_pref) = &input.as_path_prefix {
+        let pref_len = u32::try_from(in_pref.len()).unwrap_or(u32::MAX);
+        min_len = min_len.max(pref_len);
+    }
+
     for g in guards {
         if g.expected {
-            let prep = u32::try_from(g.prepend_before.len()).unwrap_or(u32::MAX);
+            let (min_add, max_add) = as_path_ops_added_len_bounds(&g.ops_before);
+            let min_add_u32 = u32::try_from(min_add).unwrap_or(u32::MAX);
+            let max_add_u32 = u32::try_from(max_add).unwrap_or(u32::MAX);
             if let Some(ge) = g.match_as_path_length_ge {
-                min_len = min_len.max(ge.saturating_sub(prep));
+                min_len = min_len.max(ge.saturating_sub(max_add_u32));
             }
             if let Some(le) = g.match_as_path_length_le {
-                if le < prep {
+                if le < min_add_u32 {
                     return None;
                 }
-                max_len = max_len.min(le - prep);
+                max_len = max_len.min(le - min_add_u32);
             }
         }
     }
 
-    if let Some((out_range, total_prep)) = output_len {
-        let prep = u32::try_from(total_prep).unwrap_or(u32::MAX);
-        min_len = min_len.max(out_range.start().saturating_sub(prep));
-        if *out_range.end() < prep {
+    if let Some((out_range, (min_add, max_add))) = output_len {
+        let min_add_u32 = u32::try_from(min_add).unwrap_or(u32::MAX);
+        let max_add_u32 = u32::try_from(max_add).unwrap_or(u32::MAX);
+        min_len = min_len.max(out_range.start().saturating_sub(max_add_u32));
+        if *out_range.end() < min_add_u32 {
             return None;
         }
-        max_len = max_len.min(out_range.end() - prep);
+        max_len = max_len.min(out_range.end() - min_add_u32);
     }
 
     if min_len > max_len {
@@ -1855,10 +3093,13 @@ fn fresh_asns(existing: &BTreeSet<u32>) -> [u32; 2] {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_as_path_candidates(
     refs: &PolicyRefs,
     input: &BgpRouteConstraints,
     output: Option<&BgpRouteConstraints>,
+    known_prepend: &[u32],
+    extra_target_lens: &[usize],
     min_len: usize,
     max_len: usize,
 ) -> Vec<Vec<u32>> {
@@ -1866,11 +3107,18 @@ fn build_as_path_candidates(
     if let Some(re) = &input.as_path_regex {
         extract_asns_from_regex(re, &mut asn_set);
     }
-    if let Some(out) = output
-        && let Some(re) = &out.as_path_regex
-    {
-        extract_asns_from_regex(re, &mut asn_set);
+    if let Some(pref) = &input.as_path_prefix {
+        asn_set.extend(pref.iter().copied());
     }
+    if let Some(out) = output {
+        if let Some(re) = &out.as_path_regex {
+            extract_asns_from_regex(re, &mut asn_set);
+        }
+        if let Some(pref) = &out.as_path_prefix {
+            asn_set.extend(pref.iter().copied());
+        }
+    }
+    asn_set.extend(known_prepend.iter().copied());
     let [fresh1, fresh2] = fresh_asns(&asn_set);
 
     let mut alphabet: Vec<u32> = asn_set.into_iter().take(12).collect();
@@ -1881,24 +3129,88 @@ fn build_as_path_candidates(
     if min_len == 0 {
         candidates.push(Vec::new());
     }
+    append_prefix_as_path_candidates(
+        input,
+        output,
+        known_prepend,
+        fresh1,
+        min_len,
+        max_len,
+        &mut candidates,
+    );
     append_regex_as_path_candidates(
         refs,
         input,
         output,
+        known_prepend,
         fresh1,
         min_len,
         max_len,
         &mut candidates,
     );
     append_short_as_path_candidates(&alphabet, min_len, max_len, &mut candidates);
-    append_target_len_as_path_candidates(&alphabet, fresh1, min_len, max_len, &mut candidates);
+    append_target_len_as_path_candidates(
+        &alphabet,
+        fresh1,
+        min_len,
+        max_len,
+        extra_target_lens,
+        &mut candidates,
+    );
     candidates
 }
 
+fn push_padded_as_sequence(
+    seq: &[u32],
+    fresh: u32,
+    min_len: usize,
+    max_len: usize,
+    out_cands: &mut Vec<Vec<u32>>,
+) {
+    if seq.len() >= min_len && seq.len() <= max_len {
+        out_cands.push(seq.to_vec());
+    }
+    if seq.len() < min_len && min_len <= 16 && min_len <= max_len {
+        let mut right_pad = seq.to_vec();
+        right_pad.resize(min_len, fresh);
+        out_cands.push(right_pad);
+
+        let mut left_pad = vec![fresh; min_len - seq.len()];
+        left_pad.extend_from_slice(seq);
+        out_cands.push(left_pad);
+    }
+}
+
+fn append_prefix_as_path_candidates(
+    input: &BgpRouteConstraints,
+    output: Option<&BgpRouteConstraints>,
+    known_prepend: &[u32],
+    fresh: u32,
+    min_len: usize,
+    max_len: usize,
+    out_cands: &mut Vec<Vec<u32>>,
+) {
+    if let Some(in_pref) = &input.as_path_prefix {
+        push_padded_as_sequence(in_pref, fresh, min_len, max_len, out_cands);
+    }
+    if let Some(out) = output
+        && let Some(out_pref) = &out.as_path_prefix
+    {
+        push_padded_as_sequence(out_pref, fresh, min_len, max_len, out_cands);
+        if !known_prepend.is_empty()
+            && let Some(rest) = out_pref.strip_prefix(known_prepend)
+        {
+            push_padded_as_sequence(rest, fresh, min_len, max_len, out_cands);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_regex_as_path_candidates(
     refs: &PolicyRefs,
     input: &BgpRouteConstraints,
     output: Option<&BgpRouteConstraints>,
+    known_prepend: &[u32],
     fresh: u32,
     min_len: usize,
     max_len: usize,
@@ -1918,17 +3230,11 @@ fn append_regex_as_path_candidates(
         if seq.is_empty() {
             continue;
         }
-        if seq.len() >= min_len && seq.len() <= max_len {
-            out_cands.push(seq.clone());
-        }
-        if seq.len() < min_len && min_len <= 16 && min_len <= max_len {
-            let mut right_pad = seq.clone();
-            right_pad.resize(min_len, fresh);
-            out_cands.push(right_pad);
-
-            let mut left_pad = vec![fresh; min_len - seq.len()];
-            left_pad.extend_from_slice(&seq);
-            out_cands.push(left_pad);
+        push_padded_as_sequence(&seq, fresh, min_len, max_len, out_cands);
+        if !known_prepend.is_empty()
+            && let Some(rest) = seq.strip_prefix(known_prepend)
+        {
+            push_padded_as_sequence(rest, fresh, min_len, max_len, out_cands);
         }
     }
 }
@@ -1968,6 +3274,7 @@ fn append_target_len_as_path_candidates(
     fresh: u32,
     min_len: usize,
     max_len: usize,
+    extra_target_lens: &[usize],
     out_cands: &mut Vec<Vec<u32>>,
 ) {
     let mut target_lens = BTreeSet::new();
@@ -1979,6 +3286,11 @@ fn append_target_len_as_path_candidates(
     }
     if max_len > 0 && max_len <= 16 {
         target_lens.insert(max_len);
+    }
+    for &t in extra_target_lens {
+        if t > 0 && t <= 32 {
+            target_lens.insert(t);
+        }
     }
     for target in target_lens {
         if target < min_len || target > max_len {
@@ -2023,21 +3335,37 @@ fn extract_asn_sequence(pattern: &str) -> Vec<u32> {
     seq
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_as_path(
     config: &NeutralConfig,
     refs: &PolicyRefs,
     guards: &[&AsPathGuard],
     input: &BgpRouteConstraints,
     output: Option<&BgpRouteConstraints>,
-    output_len_hint: Option<(&RangeInclusive<u32>, usize)>,
+    known_prepend: &[u32],
+    extra_target_lens: &[usize],
+    output_len_hint: Option<(&RangeInclusive<u32>, (usize, usize))>,
     extra_check: impl Fn(&[u32]) -> bool,
 ) -> Option<Vec<u32>> {
     let (min_len, max_len) = compute_as_path_length_bounds(guards, input, output_len_hint)?;
 
-    let candidates = build_as_path_candidates(refs, input, output, min_len, max_len);
+    let candidates = build_as_path_candidates(
+        refs,
+        input,
+        output,
+        known_prepend,
+        extra_target_lens,
+        min_len,
+        max_len,
+    );
     for cand in candidates {
         if let Some(in_re) = &input.as_path_regex
             && !matches_as_path_regex(in_re, &cand)
+        {
+            continue;
+        }
+        if let Some(in_pref) = &input.as_path_prefix
+            && !cand.starts_with(in_pref)
         {
             continue;
         }
@@ -2146,16 +3474,19 @@ fn search_route_policy_impl(
     expected_action: RoutePolicyAction,
     output: Option<&BgpRouteConstraints>,
     invert_output: bool,
+    options: &PolicyEvalOptions,
 ) -> Option<RoutePolicyWitness> {
     let eff = EffectivePolicy::from_name(policy_name);
+    let session = options.effective_session(config);
     let mut refs = PolicyRefs::default();
     collect_effective_refs(config, &eff, &mut refs);
+    collect_options_refs(config, options, &mut refs);
 
     let prefixes = collect_atomic_prefixes(config, &refs, input, output);
     let comm_universe = build_community_universe(&refs, input, output, false);
 
     for prefix in prefixes {
-        let paths = enumerate_effective_paths(config, &eff, prefix);
+        let paths = enumerate_effective_paths(config, &eff, prefix, options);
         for path in paths {
             if path.action() != expected_action {
                 continue;
@@ -2169,6 +3500,7 @@ fn search_route_policy_impl(
                             &comm_universe,
                             prefix,
                             &path.state,
+                            session,
                             input,
                             out_c,
                         )
@@ -2179,6 +3511,7 @@ fn search_route_policy_impl(
                             &comm_universe,
                             prefix,
                             &path.state,
+                            session,
                             input,
                             Some(out_c),
                         )
@@ -2190,6 +3523,7 @@ fn search_route_policy_impl(
                         &comm_universe,
                         prefix,
                         &path.state,
+                        session,
                         input,
                         None,
                     )
@@ -2201,6 +3535,7 @@ fn search_route_policy_impl(
                     &comm_universe,
                     prefix,
                     &path.state,
+                    session,
                     input,
                     None,
                 )
@@ -2216,6 +3551,7 @@ fn search_route_policy_impl(
                     expected_action,
                     output,
                     invert_output,
+                    options,
                 )
             {
                 return Some(verified);
@@ -2226,12 +3562,14 @@ fn search_route_policy_impl(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn synthesize_for_output(
     config: &NeutralConfig,
     refs: &PolicyRefs,
     comm_universe: &[String],
     prefix: IpPrefix,
     state: &SymbolicPathState,
+    session: BgpSessionContext,
     input: &BgpRouteConstraints,
     output: Option<&BgpRouteConstraints>,
 ) -> Option<SymbolicBgpRoute> {
@@ -2242,15 +3580,13 @@ fn synthesize_for_output(
         return None;
     }
 
-    let lp = solve_scalar_u32(
+    let lp = state.local_preference.solve(
         input.local_preference.as_ref(),
-        state.set_local_preference,
         output.and_then(|o| o.local_preference.as_ref()),
         DEFAULT_LOCAL_PREFERENCE,
     )?;
-    let med = solve_scalar_u32(
+    let med = state.metric.solve(
         input.med.as_ref(),
-        state.set_metric,
         output.and_then(|o| o.med.as_ref()),
         DEFAULT_MED,
     )?;
@@ -2283,22 +3619,25 @@ fn synthesize_for_output(
     })?;
 
     let as_guards: Vec<&AsPathGuard> = state.as_guards.iter().collect();
+    let added_bounds = as_path_ops_added_len_bounds(&state.as_ops);
+    let known_prepend = resolved_literal_prepend_prefix(&state.as_ops, session);
     let out_len_hint = output
         .and_then(|o| o.as_path_length.as_ref())
-        .map(|r| (r, state.prepended.len()));
+        .map(|r| (r, added_bounds));
     let as_path = solve_as_path(
         config,
         refs,
         &as_guards,
         input,
         output,
+        &known_prepend,
+        &[],
         out_len_hint,
         |cand| {
             let Some(out_c) = output else {
                 return true;
             };
-            let mut out_ap = state.prepended.clone();
-            out_ap.extend_from_slice(cand);
+            let out_ap = apply_as_path_ops(cand, &state.as_ops, session);
             let re_ok = out_c
                 .as_path_regex
                 .as_deref()
@@ -2307,7 +3646,11 @@ fn synthesize_for_output(
                 let len = u32::try_from(out_ap.len()).unwrap_or(u32::MAX);
                 r.contains(&len)
             });
-            re_ok && len_ok
+            let pref_ok = out_c
+                .as_path_prefix
+                .as_deref()
+                .is_none_or(|pref| out_ap.starts_with(pref));
+            re_ok && len_ok && pref_ok
         },
     )?;
 
@@ -2360,17 +3703,28 @@ fn build_single_field_violation_constraints(
 
 /// Synthesizes a route satisfying `input` and `state` whose output **violates**
 /// at least one constraint in `out_c` (disjunction over individual field violations).
+#[allow(clippy::too_many_arguments)]
 fn synthesize_for_violated_output(
     config: &NeutralConfig,
     refs: &PolicyRefs,
     comm_universe: &[String],
     prefix: IpPrefix,
     state: &SymbolicPathState,
+    session: BgpSessionContext,
     input: &BgpRouteConstraints,
     out_c: &BgpRouteConstraints,
 ) -> Option<SymbolicBgpRoute> {
     if !out_c.prefixes.is_empty() && !out_c.prefixes.iter().any(|c| c.matches(prefix)) {
-        return synthesize_for_output(config, refs, comm_universe, prefix, state, input, None);
+        return synthesize_for_output(
+            config,
+            refs,
+            comm_universe,
+            prefix,
+            state,
+            session,
+            input,
+            None,
+        );
     }
 
     for alt in build_single_field_violation_constraints(out_c) {
@@ -2380,6 +3734,7 @@ fn synthesize_for_violated_output(
             comm_universe,
             prefix,
             state,
+            session,
             input,
             Some(&alt),
         ) {
@@ -2387,13 +3742,44 @@ fn synthesize_for_violated_output(
         }
     }
 
-    if out_c.as_path_regex.is_some() || out_c.as_path_length.is_some() {
-        let base = synthesize_for_output(config, refs, comm_universe, prefix, state, input, None)?;
+    if out_c.as_path_regex.is_some()
+        || out_c.as_path_length.is_some()
+        || out_c.as_path_prefix.is_some()
+    {
+        let base = synthesize_for_output(
+            config,
+            refs,
+            comm_universe,
+            prefix,
+            state,
+            session,
+            input,
+            None,
+        )?;
         let as_guards: Vec<&AsPathGuard> = state.as_guards.iter().collect();
-        let bad_as_path =
-            solve_as_path(config, refs, &as_guards, input, Some(out_c), None, |cand| {
-                let mut out_ap = state.prepended.clone();
-                out_ap.extend_from_slice(cand);
+        let known_prepend = resolved_literal_prepend_prefix(&state.as_ops, session);
+        let (min_add, _) = as_path_ops_added_len_bounds(&state.as_ops);
+        let mut extra_lens = Vec::new();
+        if let Some(r) = &out_c.as_path_length {
+            let over = usize::try_from(*r.end())
+                .unwrap_or(usize::MAX)
+                .saturating_add(1)
+                .saturating_sub(min_add);
+            if over <= 32 {
+                extra_lens.push(over);
+            }
+        }
+        let bad_as_path = solve_as_path(
+            config,
+            refs,
+            &as_guards,
+            input,
+            Some(out_c),
+            &known_prepend,
+            &extra_lens,
+            None,
+            |cand| {
+                let out_ap = apply_as_path_ops(cand, &state.as_ops, session);
                 let regex_fails = out_c
                     .as_path_regex
                     .as_deref()
@@ -2402,8 +3788,13 @@ fn synthesize_for_violated_output(
                     let len = u32::try_from(out_ap.len()).unwrap_or(u32::MAX);
                     !r.contains(&len)
                 });
-                regex_fails || len_fails
-            })?;
+                let pref_fails = out_c
+                    .as_path_prefix
+                    .as_deref()
+                    .is_some_and(|pref| !out_ap.starts_with(pref));
+                regex_fails || len_fails || pref_fails
+            },
+        )?;
         return Some(SymbolicBgpRoute {
             as_path: bad_as_path,
             ..base
@@ -2434,11 +3825,12 @@ fn verify_search_witness(
     expected_action: RoutePolicyAction,
     output_constraints: Option<&BgpRouteConstraints>,
     invert_output: bool,
+    options: &PolicyEvalOptions,
 ) -> Option<RoutePolicyWitness> {
     if !input_constraints.matches(&input_route) {
         return None;
     }
-    let (actual_action, actual_output) = eff.evaluate(config, &input_route);
+    let (actual_action, actual_output) = eff.evaluate_with_options(config, &input_route, options);
     if actual_action != expected_action {
         return None;
     }
@@ -2468,6 +3860,7 @@ fn verify_search_witness(
 // Core Solver: compare_effective_policies
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn compare_effective_policies(
     config: &NeutralConfig,
     eff_a: &EffectivePolicy,
@@ -2475,32 +3868,47 @@ fn compare_effective_policies(
     label_a: &str,
     label_b: &str,
     input: &BgpRouteConstraints,
+    options_a: &PolicyEvalOptions,
+    options_b: &PolicyEvalOptions,
 ) -> Option<RoutePolicyDiffWitness> {
+    let session_a = options_a.effective_session(config);
+    let session_b = options_b.effective_session(config);
     let mut refs = PolicyRefs::default();
     collect_effective_refs(config, eff_a, &mut refs);
     collect_effective_refs(config, eff_b, &mut refs);
+    collect_options_refs(config, options_a, &mut refs);
+    collect_options_refs(config, options_b, &mut refs);
 
     let prefixes = collect_atomic_prefixes(config, &refs, input, None);
     let comm_universe = build_community_universe(&refs, input, None, true);
 
     for prefix in prefixes {
-        let paths_a = enumerate_effective_paths(config, eff_a, prefix);
-        let paths_b = enumerate_effective_paths(config, eff_b, prefix);
+        let paths_a = enumerate_effective_paths(config, eff_a, prefix, options_a);
+        let paths_b = enumerate_effective_paths(config, eff_b, prefix, options_b);
 
         for pa in &paths_a {
             for pb in &paths_b {
-                if let Some(input_route) =
-                    find_pair_divergence(config, &refs, &comm_universe, prefix, pa, pb, input)
-                    && let Some(witness) = verify_diff_witness(
-                        config,
-                        eff_a,
-                        eff_b,
-                        label_a,
-                        label_b,
-                        input_route,
-                        input,
-                    )
-                {
+                if let Some(input_route) = find_pair_divergence(
+                    config,
+                    &refs,
+                    &comm_universe,
+                    prefix,
+                    pa,
+                    pb,
+                    session_a,
+                    session_b,
+                    input,
+                ) && let Some(witness) = verify_diff_witness(
+                    config,
+                    eff_a,
+                    eff_b,
+                    label_a,
+                    label_b,
+                    input_route,
+                    input,
+                    options_a,
+                    options_b,
+                ) {
                     return Some(witness);
                 }
             }
@@ -2510,6 +3918,7 @@ fn compare_effective_policies(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_pair_divergence(
     config: &NeutralConfig,
     refs: &PolicyRefs,
@@ -2517,6 +3926,8 @@ fn find_pair_divergence(
     prefix: IpPrefix,
     pa: &TerminalPath,
     pb: &TerminalPath,
+    session_a: BgpSessionContext,
+    session_b: BgpSessionContext,
     input: &BgpRouteConstraints,
 ) -> Option<SymbolicBgpRoute> {
     let act_a = pa.action();
@@ -2539,10 +3950,7 @@ fn find_pair_divergence(
         .chain(&pb.state.as_guards)
         .collect();
 
-    if act_a != act_b
-        || pa.state.set_next_hop != pb.state.set_next_hop
-        || pa.state.prepended != pb.state.prepended
-    {
+    if act_a != act_b || pa.state.set_next_hop != pb.state.set_next_hop {
         return synthesize_joint_route(
             config,
             refs,
@@ -2551,6 +3959,7 @@ fn find_pair_divergence(
             &comm_guards,
             &as_guards,
             input,
+            None,
             None,
         );
     }
@@ -2564,9 +3973,24 @@ fn find_pair_divergence(
         &as_guards,
         input,
         None,
+        None,
     ) && apply_diverging_scalar(&mut base, &pa.state, &pb.state, input)
     {
         return Some(base);
+    }
+
+    if let Some(as_diff) = synthesize_joint_route(
+        config,
+        refs,
+        comm_universe,
+        prefix,
+        &comm_guards,
+        &as_guards,
+        input,
+        None,
+        Some((&pa.state.as_ops, session_a, &pb.state.as_ops, session_b)),
+    ) {
+        return Some(as_diff);
     }
 
     synthesize_joint_route(
@@ -2578,6 +4002,7 @@ fn find_pair_divergence(
         &as_guards,
         input,
         Some((&pa.state.comm_ops, &pb.state.comm_ops)),
+        None,
     )
 }
 
@@ -2588,21 +4013,18 @@ fn apply_diverging_scalar(
     input: &BgpRouteConstraints,
 ) -> bool {
     let full = 0..=u32::MAX;
-    if let Some(lp) = find_diverging_u32(
+    if let Some(lp) = sa.local_preference.find_diverging(
+        sb.local_preference,
         input.local_preference.as_ref().unwrap_or(&full),
-        sa.set_local_preference,
-        sb.set_local_preference,
         DEFAULT_LOCAL_PREFERENCE,
     ) {
         route.local_preference = lp;
         return true;
     }
-    if let Some(med) = find_diverging_u32(
-        input.med.as_ref().unwrap_or(&full),
-        sa.set_metric,
-        sb.set_metric,
-        DEFAULT_MED,
-    ) {
+    if let Some(med) =
+        sa.metric
+            .find_diverging(sb.metric, input.med.as_ref().unwrap_or(&full), DEFAULT_MED)
+    {
         route.med = med;
         return true;
     }
@@ -2634,6 +4056,12 @@ fn synthesize_joint_route(
     as_guards: &[&AsPathGuard],
     input: &BgpRouteConstraints,
     require_comm_diff: Option<(&[CommunityOp], &[CommunityOp])>,
+    require_as_diff: Option<(
+        &[AsPathOp],
+        BgpSessionContext,
+        &[AsPathOp],
+        BgpSessionContext,
+    )>,
 ) -> Option<SymbolicBgpRoute> {
     let lp = solve_scalar_u32(
         input.local_preference.as_ref(),
@@ -2654,7 +4082,24 @@ fn synthesize_joint_route(
         out_a != out_b
     })?;
 
-    let as_path = solve_as_path(config, refs, as_guards, input, None, None, |_| true)?;
+    let as_path = solve_as_path(
+        config,
+        refs,
+        as_guards,
+        input,
+        None,
+        &[],
+        &[],
+        None,
+        |cand| {
+            let Some((ops_a, sess_a, ops_b, sess_b)) = require_as_diff else {
+                return true;
+            };
+            let out_a = apply_as_path_ops(cand, ops_a, sess_a);
+            let out_b = apply_as_path_ops(cand, ops_b, sess_b);
+            out_a != out_b
+        },
+    )?;
 
     Some(SymbolicBgpRoute {
         prefix,
@@ -2695,6 +4140,7 @@ fn find_diverging_origin(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_diff_witness(
     config: &NeutralConfig,
     eff_a: &EffectivePolicy,
@@ -2703,12 +4149,14 @@ fn verify_diff_witness(
     label_b: &str,
     input_route: SymbolicBgpRoute,
     input_constraints: &BgpRouteConstraints,
+    options_a: &PolicyEvalOptions,
+    options_b: &PolicyEvalOptions,
 ) -> Option<RoutePolicyDiffWitness> {
     if !input_constraints.matches(&input_route) {
         return None;
     }
-    let (action_a, output_a) = eff_a.evaluate(config, &input_route);
-    let (action_b, output_b) = eff_b.evaluate(config, &input_route);
+    let (action_a, output_a) = eff_a.evaluate_with_options(config, &input_route, options_a);
+    let (action_b, output_b) = eff_b.evaluate_with_options(config, &input_route, options_b);
 
     let mut differences = Vec::new();
     if action_a != action_b {
