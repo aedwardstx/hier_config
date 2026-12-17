@@ -11,12 +11,15 @@ use crate::stp_codecs::{emit_stp_interface_lines, lower_stp_interface_line};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::evpn::MlagDomain;
-use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
+use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange};
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::routing::{BgpAggregate, BgpNeighbor, BgpProcess};
+use hier_config_ir::routing::{
+    BgpAggregate, BgpNeighbor, BgpProcess, OspfArea, OspfProcess, parse_ospf_area,
+};
 use hier_config_ir::schema::{
-    DEFAULT_VRF, NeutralConfig, NeutralInterface, NeutralVlan, NeutralVrf, StaticRoute,
-    StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralInterface, NeutralVlan,
+    NeutralVrf, PrefixList, PrefixListEntry, StaticRoute, StaticRouteNextHop, StructureId,
+    StructureKind, StructureRef, SwitchportMode,
 };
 use hier_config_ir::stp::{DEFAULT_STP_BRIDGE_PRIORITY, StpConfig, StpInterfaceConfig, StpMode};
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,8 +71,11 @@ impl PlatformCodec for ArubaAoscxCodec {
         emit_aoscx_vlans(&mut tree, model)?;
         emit_aoscx_stp_global(&mut tree, model)?;
         emit_aoscx_vsx(&mut tree, model)?;
+        emit_aoscx_ipv4_acls(&mut tree, model)?;
+        emit_aoscx_prefix_lists(&mut tree, model)?;
         emit_aoscx_interfaces(&mut tree, model)?;
         emit_aoscx_static_routes(&mut tree, model)?;
+        emit_aoscx_ospf(&mut tree, model)?;
         emit_aoscx_bgp(&mut tree, model)?;
 
         Ok(tree)
@@ -92,7 +98,7 @@ fn canonicalize_aoscx(tree: &Tree) -> Result<Tree, LowerError> {
             continue;
         }
         if let Some(rest) = text.strip_prefix("hostname ") {
-            let host = rest.trim();
+            let host = rest.trim().trim_matches('"');
             if !host.is_empty() {
                 out.add_child(out.root, &format!("hostname {host}"), false, false)?;
                 continue;
@@ -251,7 +257,9 @@ fn lower_aoscx_root_node(
     };
     let text = node.text.trim();
 
-    if let Some(host) = text.strip_prefix("hostname ").map(str::trim)
+    if let Some(host) = text
+        .strip_prefix("hostname ")
+        .map(|s| s.trim().trim_matches('"'))
         && node.is_leaf()
         && !host.is_empty()
     {
@@ -263,8 +271,22 @@ fn lower_aoscx_root_node(
         lower_aoscx_vlan_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("interface ") {
         lower_aoscx_interface_stanza(tree, child_id, rest.trim(), model, consumed);
+    } else if let Some(rest) = text.strip_prefix("access-list ip ") {
+        lower_aoscx_ipv4_acl_stanza(tree, child_id, rest.trim(), model, consumed);
+    } else if let Some(rest) = text.strip_prefix("ip prefix-list ")
+        && node.is_leaf()
+        && lower_aoscx_prefix_list_line(rest, model)
+    {
+        consumed.mark(child_id);
+    } else if let Some(rest) = text.strip_prefix("router ospf ") {
+        lower_aoscx_ospf_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("router bgp ") {
         lower_aoscx_bgp_stanza(tree, child_id, rest.trim(), model, consumed);
+    } else if let Some(rest) = text.strip_prefix("trunk ")
+        && node.is_leaf()
+        && lower_arubaos_switch_trunk_line(rest, model)
+    {
+        consumed.mark(child_id);
     } else if node.is_leaf() && lower_aoscx_static_route(text, model) {
         consumed.mark(child_id);
     } else if text == "vsx" {
@@ -277,6 +299,7 @@ fn lower_aoscx_root_node(
     }
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn lower_aoscx_vlan_stanza(
     tree: &Tree,
     node_id: NodeId,
@@ -316,7 +339,7 @@ fn lower_aoscx_vlan_stanza(
         }
         let text = child.text.trim();
         if let Some(name) = text.strip_prefix("name ").map(str::trim) {
-            vlan.name = Some(name.to_string());
+            vlan.name = Some(name.trim_matches('"').to_string());
             consumed.mark(cid);
         } else if text == "shutdown" || text == "disable" {
             vlan.active = false;
@@ -331,6 +354,37 @@ fn lower_aoscx_vlan_stanza(
             });
             if mlag.domain_id.is_empty() || mlag.domain_id == "vsx" {
                 mlag.domain_id = "vsx-sync".to_string();
+            }
+            consumed.mark(cid);
+        } else if let Some(prefix) = parse_ipv4_cmd(text) {
+            // ArubaOS-Switch SVI IP configured inside `vlan <id>`
+            let svi_name = format!("vlan {vlan_id}");
+            let svi = model
+                .interfaces
+                .entry(svi_name.clone())
+                .or_insert_with(|| NeutralInterface::new(&svi_name));
+            if !svi.ipv4_addresses.contains(&prefix) {
+                svi.ipv4_addresses.push(prefix);
+            }
+            consumed.mark(cid);
+        } else if let Some(ports_s) = text.strip_prefix("untagged ") {
+            for port in expand_arubaos_switch_ports(ports_s) {
+                let p = model
+                    .interfaces
+                    .entry(port.clone())
+                    .or_insert_with(|| NeutralInterface::new(&port));
+                p.switchport_mode = Some(SwitchportMode::Access);
+                p.access_vlan = Some(vlan_id);
+            }
+            consumed.mark(cid);
+        } else if let Some(ports_s) = text.strip_prefix("tagged ") {
+            for port in expand_arubaos_switch_ports(ports_s) {
+                let p = model
+                    .interfaces
+                    .entry(port.clone())
+                    .or_insert_with(|| NeutralInterface::new(&port));
+                p.switchport_mode = Some(SwitchportMode::Trunk);
+                p.allowed_vlans.insert(vlan_id);
             }
             consumed.mark(cid);
         } else {
@@ -527,6 +581,7 @@ fn lower_aoscx_interface_stanza(
     }
 
     let mut refs: Vec<StructureRef> = Vec::new();
+    let mut ospf_bindings: Vec<(String, Option<u32>, Option<u32>, bool)> = Vec::new();
     let mut all_consumed = true;
     for cid in children {
         let Some(child) = tree.get(cid) else {
@@ -537,7 +592,9 @@ fn lower_aoscx_interface_stanza(
             continue;
         }
         let text = child.text.trim();
-        if lower_aoscx_interface_leaf(text, &name, iface, &mut refs) {
+        if lower_aoscx_interface_leaf(text, &name, iface, &mut refs)
+            || lower_aoscx_interface_ospf_leaf(text, &mut ospf_bindings)
+        {
             consumed.mark(cid);
         } else {
             all_consumed = false;
@@ -546,7 +603,25 @@ fn lower_aoscx_interface_stanza(
     if all_consumed {
         consumed.mark(node_id);
     }
+    let iface_vrf = iface.vrf.clone().unwrap_or_else(|| DEFAULT_VRF.to_string());
     model.structure_references.extend(refs);
+    for (pid, area_opt, cost_opt, passive) in ospf_bindings {
+        let proc = ensure_aoscx_ospf(model, &pid, &iface_vrf);
+        if let Some(area) = area_opt {
+            proc.areas.entry(area).or_insert(OspfArea {
+                id: area,
+                stub: false,
+                nssa: false,
+            });
+            proc.interface_areas.insert(name.clone(), area);
+        }
+        if let Some(cost) = cost_opt {
+            proc.interface_costs.insert(name.clone(), cost);
+        }
+        if passive {
+            proc.passive_interfaces.insert(name.clone());
+        }
+    }
 }
 
 fn lower_aoscx_interface_leaf(
@@ -605,6 +680,32 @@ fn lower_aoscx_interface_l3_leaf(
     {
         iface.ipv6_addresses.push(prefix);
         return true;
+    }
+    if let Some(rest) = text.strip_prefix("apply access-list ip ") {
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        if let [acl, dir] = toks.as_slice() {
+            match *dir {
+                "in" => {
+                    iface.ingress_ipv4_acl = Some((*acl).to_string());
+                    refs.push(StructureRef {
+                        target: StructureId::new(StructureKind::Ipv4Acl, *acl),
+                        context: format!("interface {iface_name} ingress_ipv4_acl"),
+                        line_text: Some(text.to_string()),
+                    });
+                    return true;
+                }
+                "out" => {
+                    iface.egress_ipv4_acl = Some((*acl).to_string());
+                    refs.push(StructureRef {
+                        target: StructureId::new(StructureKind::Ipv4Acl, *acl),
+                        context: format!("interface {iface_name} egress_ipv4_acl"),
+                        line_text: Some(text.to_string()),
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
     }
     false
 }
@@ -1350,6 +1451,38 @@ fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
             tree.add_child(node, &format!("ipv6 address {addr}"), false, false)?;
         }
         emit_stp_interface_lines(tree, node, iface)?;
+        if let Some(acl) = &iface.ingress_ipv4_acl {
+            tree.add_child(
+                node,
+                &format!("apply access-list ip {acl} in"),
+                false,
+                false,
+            )?;
+        }
+        if let Some(acl) = &iface.egress_ipv4_acl {
+            tree.add_child(
+                node,
+                &format!("apply access-list ip {acl} out"),
+                false,
+                false,
+            )?;
+        }
+        for ospf in &model.ospf_processes {
+            if let Some(&area) = ospf.interface_areas.get(&iface.name) {
+                tree.add_child(
+                    node,
+                    &format!("ip ospf {} area {area}", ospf.process_id),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(&cost) = ospf.interface_costs.get(&iface.name) {
+                tree.add_child(node, &format!("ip ospf cost {cost}"), false, false)?;
+            }
+            if ospf.passive_interfaces.contains(&iface.name) {
+                tree.add_child(node, "ip ospf passive", false, false)?;
+            }
+        }
         if !iface.enabled {
             tree.add_child(node, "shutdown", false, false)?;
         }
@@ -1860,4 +1993,468 @@ fn format_vlan_ranges(vlans: &BTreeSet<u16>) -> String {
         let _ = write!(out, "{start}-{end}");
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Aruba AOS-CX ACLs, Prefix Lists, OSPF, and ArubaOS-Switch basics (#9474)
+// ---------------------------------------------------------------------------
+
+fn ensure_aoscx_ospf<'a>(
+    model: &'a mut NeutralConfig,
+    process_id: &str,
+    vrf: &str,
+) -> &'a mut OspfProcess {
+    if let Some(pos) = model
+        .ospf_processes
+        .iter()
+        .position(|p| p.process_id == process_id && p.vrf == vrf)
+    {
+        return &mut model.ospf_processes[pos];
+    }
+    let mut proc = OspfProcess::new(process_id);
+    proc.vrf = vrf.to_string();
+    model.ospf_processes.push(proc);
+    let last = model.ospf_processes.len() - 1;
+    &mut model.ospf_processes[last]
+}
+
+fn lower_aoscx_interface_ospf_leaf(
+    text: &str,
+    out: &mut Vec<(String, Option<u32>, Option<u32>, bool)>,
+) -> bool {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    match toks.as_slice() {
+        ["ip", "ospf", pid, "area", area_s] => {
+            if let Some(area) = parse_ospf_area(area_s) {
+                out.push(((*pid).to_string(), Some(area), None, false));
+                return true;
+            }
+            false
+        }
+        ["ip", "ospf", "cost", cost_s] => {
+            if let Ok(cost) = cost_s.parse::<u32>() {
+                out.push(("1".to_string(), None, Some(cost), false));
+                return true;
+            }
+            false
+        }
+        ["ip", "ospf", "passive"] => {
+            out.push(("1".to_string(), None, None, true));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn lower_aoscx_ospf_stanza(
+    tree: &Tree,
+    node_id: NodeId,
+    rest: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    let Some(&pid) = toks.first() else {
+        return;
+    };
+    let vrf = if toks.len() >= 3 && toks[1] == "vrf" {
+        toks[2]
+    } else {
+        DEFAULT_VRF
+    };
+    let proc = ensure_aoscx_ospf(model, pid, vrf);
+    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
+    if children.is_empty() {
+        consumed.mark(node_id);
+        return;
+    }
+    let mut all_consumed = true;
+    for cid in children {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        if !child.is_leaf() {
+            all_consumed = false;
+            continue;
+        }
+        let text = child.text.trim();
+        let ctoks: Vec<&str> = text.split_whitespace().collect();
+        match ctoks.as_slice() {
+            ["router-id", rid_s] => {
+                if let Ok(rid) = rid_s.parse::<Ipv4Addr>() {
+                    proc.router_id = Some(rid);
+                    consumed.mark(cid);
+                } else {
+                    all_consumed = false;
+                }
+            }
+            ["area", area_s, ..] => {
+                if let Some(area) = parse_ospf_area(area_s) {
+                    let stub = ctoks.contains(&"stub");
+                    let nssa = ctoks.contains(&"nssa");
+                    let entry = proc.areas.entry(area).or_insert(OspfArea {
+                        id: area,
+                        stub: false,
+                        nssa: false,
+                    });
+                    entry.stub |= stub;
+                    entry.nssa |= nssa;
+                    consumed.mark(cid);
+                } else {
+                    all_consumed = false;
+                }
+            }
+            ["passive-interface", "default"] => {
+                proc.passive_interface_default = true;
+                consumed.mark(cid);
+            }
+            ["redistribute", "connected", ..] => {
+                proc.redistribute_connected = true;
+                consumed.mark(cid);
+            }
+            ["redistribute", "static", ..] => {
+                proc.redistribute_static = true;
+                consumed.mark(cid);
+            }
+            _ => {
+                all_consumed = false;
+            }
+        }
+    }
+    if all_consumed {
+        consumed.mark(node_id);
+    }
+}
+
+fn lower_aoscx_ipv4_acl_stanza(
+    tree: &Tree,
+    node_id: NodeId,
+    name: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    if name.is_empty() {
+        return;
+    }
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::Ipv4Acl, name));
+    let acl = model
+        .ipv4_acls
+        .entry(name.to_string())
+        .or_insert_with(|| IpAccessList {
+            name: name.to_string(),
+            lines: Vec::new(),
+        });
+    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
+    if children.is_empty() {
+        consumed.mark(node_id);
+        return;
+    }
+    let mut all_consumed = true;
+    for cid in children {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        if !child.is_leaf() {
+            all_consumed = false;
+            continue;
+        }
+        if let Some(line) = parse_aoscx_acl_line(child.text.trim()) {
+            acl.lines.push(line);
+            consumed.mark(cid);
+        } else {
+            all_consumed = false;
+        }
+    }
+    if all_consumed {
+        consumed.mark(node_id);
+    }
+}
+
+fn parse_aoscx_acl_line(text: &str) -> Option<AclLine> {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    let mut idx = 0;
+    let sequence = toks.first().and_then(|t| t.parse::<u32>().ok());
+    if sequence.is_some() {
+        idx += 1;
+    }
+    let action = match *toks.get(idx)? {
+        "permit" => AclAction::Permit,
+        "deny" => AclAction::Deny,
+        _ => return None,
+    };
+    idx += 1;
+    let protocol = match *toks.get(idx)? {
+        "any" | "ip" => IpProtocol::Any,
+        "tcp" => IpProtocol::Tcp,
+        "udp" => IpProtocol::Udp,
+        "icmp" => IpProtocol::Icmp,
+        other => other.parse::<u8>().ok().map(IpProtocol::Number)?,
+    };
+    idx += 1;
+    let src_prefix = parse_aoscx_acl_addr(&toks, &mut idx)?;
+    let dst_prefix = parse_aoscx_acl_addr(&toks, &mut idx)?;
+    let mut dst_ports = Vec::new();
+    let mut log = false;
+    while idx < toks.len() {
+        match toks[idx] {
+            "eq" if idx + 1 < toks.len() => {
+                if let Ok(p) = toks[idx + 1].parse::<u16>() {
+                    dst_ports.push(PortRange::single(p));
+                }
+                idx += 2;
+            }
+            "range" if idx + 2 < toks.len() => {
+                if let (Ok(lo), Ok(hi)) =
+                    (toks[idx + 1].parse::<u16>(), toks[idx + 2].parse::<u16>())
+                    && let Ok(pr) = PortRange::new(lo, hi)
+                {
+                    dst_ports.push(pr);
+                }
+                idx += 3;
+            }
+            "log" => {
+                log = true;
+                idx += 1;
+            }
+            _ => idx += 1,
+        }
+    }
+    Some(AclLine {
+        name: None,
+        sequence,
+        action,
+        protocol,
+        src_prefix,
+        dst_prefix,
+        src_ports: Vec::new(),
+        dst_ports,
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        log,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
+    })
+}
+
+#[allow(clippy::option_option)]
+fn parse_aoscx_acl_addr(toks: &[&str], idx: &mut usize) -> Option<Option<Ipv4Prefix>> {
+    let tok = *toks.get(*idx)?;
+    *idx += 1;
+    if tok == "any" {
+        return Some(None);
+    }
+    if tok == "host" {
+        let ip = toks.get(*idx)?.parse::<Ipv4Addr>().ok()?;
+        *idx += 1;
+        return Some(Ipv4Prefix::new(ip, 32).ok());
+    }
+    if let Ok(cidr) = tok.parse::<Ipv4Prefix>() {
+        return Some(Some(cidr));
+    }
+    if let Ok(ip) = tok.parse::<Ipv4Addr>() {
+        return Some(Ipv4Prefix::new(ip, 32).ok());
+    }
+    None
+}
+
+fn lower_aoscx_prefix_list_line(rest: &str, model: &mut NeutralConfig) -> bool {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.len() < 4 {
+        return false;
+    }
+    let name = toks[0].to_string();
+    let (seq, idx) = if toks[1] == "seq" && toks.len() >= 6 {
+        (toks[2].parse::<u32>().ok(), 3)
+    } else {
+        (None, 1)
+    };
+    let action = match toks.get(idx).copied() {
+        Some("permit") => AclAction::Permit,
+        Some("deny") => AclAction::Deny,
+        _ => return false,
+    };
+    let Some(Ok(v4)) = toks.get(idx + 1).map(|s| s.parse::<Ipv4Prefix>()) else {
+        return false;
+    };
+    let mut ge = None;
+    let mut le = None;
+    let mut k = idx + 2;
+    while k + 1 < toks.len() {
+        if toks[k] == "ge" {
+            ge = toks[k + 1].parse::<u8>().ok();
+        } else if toks[k] == "le" {
+            le = toks[k + 1].parse::<u8>().ok();
+        }
+        k += 2;
+    }
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::PrefixList, &name));
+    let pl = model
+        .prefix_lists
+        .entry(name.clone())
+        .or_insert_with(|| PrefixList {
+            name,
+            entries: Vec::new(),
+        });
+    pl.entries.push(PrefixListEntry {
+        sequence: seq,
+        action,
+        prefix: IpPrefix::V4(v4),
+        min_prefix_len: ge,
+        max_prefix_len: le,
+    });
+    true
+}
+
+fn expand_arubaos_switch_ports(spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-')
+            && let (Ok(lo), Ok(hi)) = (a.parse::<u32>(), b.parse::<u32>())
+            && lo <= hi
+            && hi - lo <= 128
+        {
+            for n in lo..=hi {
+                out.push(n.to_string());
+            }
+            continue;
+        }
+        out.push(p.to_string());
+    }
+    out
+}
+
+fn lower_arubaos_switch_trunk_line(rest: &str, model: &mut NeutralConfig) -> bool {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.len() < 2 {
+        return false;
+    }
+    let ports = expand_arubaos_switch_ports(toks[0]);
+    let lag_name = toks[1].to_string();
+    model
+        .interfaces
+        .entry(lag_name.clone())
+        .or_insert_with(|| NeutralInterface::new(&lag_name));
+    for port in ports {
+        let iface = model
+            .interfaces
+            .entry(port.clone())
+            .or_insert_with(|| NeutralInterface::new(&port));
+        iface.bundle_id = Some(lag_name.clone());
+    }
+    true
+}
+
+fn emit_aoscx_ipv4_acls(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for acl in model.ipv4_acls.values() {
+        let node = tree.add_child(
+            tree.root,
+            &format!("access-list ip {}", acl.name),
+            false,
+            false,
+        )?;
+        for (idx, line) in acl.lines.iter().enumerate() {
+            let seq = line
+                .sequence
+                .unwrap_or_else(|| u32::try_from((idx + 1) * 10).unwrap_or(u32::MAX));
+            let act = match line.action {
+                AclAction::Permit => "permit",
+                AclAction::Deny => "deny",
+            };
+            let proto = match line.protocol {
+                IpProtocol::Tcp => "tcp".to_string(),
+                IpProtocol::Udp => "udp".to_string(),
+                IpProtocol::Icmp => "icmp".to_string(),
+                IpProtocol::Number(n) => n.to_string(),
+                _ => "any".to_string(),
+            };
+            let src = line
+                .src_prefix
+                .map_or_else(|| "any".to_string(), |p| p.to_string());
+            let dst = line
+                .dst_prefix
+                .map_or_else(|| "any".to_string(), |p| p.to_string());
+            let mut text = format!("{seq} {act} {proto} {src} {dst}");
+            if let Some(pr) = line.dst_ports.first() {
+                if pr.start() == pr.end() {
+                    let _ = write!(text, " eq {}", pr.start());
+                } else {
+                    let _ = write!(text, " range {} {}", pr.start(), pr.end());
+                }
+            }
+            if line.log {
+                text.push_str(" log");
+            }
+            tree.add_child(node, &text, false, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_aoscx_prefix_lists(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for pl in model.prefix_lists.values() {
+        for (idx, entry) in pl.entries.iter().enumerate() {
+            let seq = entry
+                .sequence
+                .unwrap_or_else(|| u32::try_from((idx + 1) * 10).unwrap_or(u32::MAX));
+            let act = match entry.action {
+                AclAction::Permit => "permit",
+                AclAction::Deny => "deny",
+            };
+            let mut line = format!(
+                "ip prefix-list {} seq {seq} {act} {}",
+                pl.name, entry.prefix
+            );
+            if let Some(ge) = entry.min_prefix_len {
+                let _ = write!(line, " ge {ge}");
+            }
+            if let Some(le) = entry.max_prefix_len {
+                let _ = write!(line, " le {le}");
+            }
+            tree.add_child(tree.root, &line, false, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_aoscx_ospf(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for proc in &model.ospf_processes {
+        let header = if proc.vrf == DEFAULT_VRF {
+            format!("router ospf {}", proc.process_id)
+        } else {
+            format!("router ospf {} vrf {}", proc.process_id, proc.vrf)
+        };
+        let node = tree.add_child(tree.root, &header, false, false)?;
+        if let Some(rid) = proc.router_id {
+            tree.add_child(node, &format!("router-id {rid}"), false, false)?;
+        }
+        for area in proc.areas.values() {
+            let mut line = format!("area {}", area.id);
+            if area.stub {
+                line.push_str(" stub");
+            } else if area.nssa {
+                line.push_str(" nssa");
+            }
+            tree.add_child(node, &line, false, false)?;
+        }
+        if proc.passive_interface_default {
+            tree.add_child(node, "passive-interface default", false, false)?;
+        }
+        if proc.redistribute_connected {
+            tree.add_child(node, "redistribute connected", false, false)?;
+        }
+        if proc.redistribute_static {
+            tree.add_child(node, "redistribute static", false, false)?;
+        }
+    }
+    Ok(())
 }

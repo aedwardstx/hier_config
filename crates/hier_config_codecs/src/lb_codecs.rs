@@ -3,9 +3,10 @@
 //! / `slb service-group`), and `HAProxy` (`frontend` / `backend` `server ...`).
 
 use hier_config_ir::{
-    BgpNeighbor, BgpProcess, DEFAULT_VRF, IpPrefix, Ipv4Prefix, LbAlgorithm, LoadBalancerPool,
-    NatDirection, NatKind, NatPool, NatRule, NeutralConfig, NeutralInterface, PoolMember, SnatMode,
-    VirtualServer,
+    AclAction, AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpNeighbor, BgpProcess,
+    DEFAULT_VRF, IpPrefix, Ipv4Prefix, LbAlgorithm, LoadBalancerPool, NatDirection, NatKind,
+    NatPool, NatRule, NeutralConfig, NeutralInterface, PoolMember, SnatMode, StructureId,
+    StructureKind, StructureRef, VirtualServer,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -42,17 +43,85 @@ pub fn emit_lb_config(vendor: LbVendor, model: &NeutralConfig) -> String {
     }
 }
 
-/// Parses F5 BIG-IP `ltm snatpool`, `ltm monitor`, `ltm rule`, `ltm pool`, and
-/// `ltm virtual` blocks into `model`.
-#[allow(clippy::cognitive_complexity)]
+/// Returns `true` if `name` (partition-stripped) is a built-in F5 BIG-IP health monitor.
+#[must_use]
+pub fn is_f5_builtin_monitor(name: &str) -> bool {
+    matches!(
+        strip_f5_partition(name).to_ascii_lowercase().as_str(),
+        "http"
+            | "https"
+            | "http_head_f5"
+            | "https_443"
+            | "tcp"
+            | "tcp_echo"
+            | "tcp_half_open"
+            | "udp"
+            | "icmp"
+            | "gateway_icmp"
+            | "inband"
+            | "real_server"
+            | "snmp_dca"
+            | "none"
+    )
+}
+
+/// Returns `true` if `name` (partition-stripped) is a built-in F5 BIG-IP LTM profile.
+#[must_use]
+pub fn is_f5_builtin_profile(name: &str) -> bool {
+    matches!(
+        strip_f5_partition(name).to_ascii_lowercase().as_str(),
+        "tcp"
+            | "udp"
+            | "http"
+            | "https"
+            | "fastl4"
+            | "fasthttp"
+            | "oneconnect"
+            | "clientssl"
+            | "serverssl"
+            | "tcp-lan-optimized"
+            | "tcp-wan-optimized"
+            | "websecurity"
+            | "analytics"
+            | "httpcompression"
+            | "webacceleration"
+            | "stream"
+            | "ftp"
+            | "dns"
+            | "sip"
+    )
+}
+
+/// Returns `true` if `name` (partition-stripped) is a built-in F5 BIG-IP persistence profile.
+#[must_use]
+pub fn is_f5_builtin_persistence(name: &str) -> bool {
+    matches!(
+        strip_f5_partition(name).to_ascii_lowercase().as_str(),
+        "source_addr"
+            | "cookie"
+            | "dest_addr"
+            | "hash"
+            | "msrdp"
+            | "sip_info"
+            | "ssl"
+            | "universal"
+            | "host"
+            | "none"
+    )
+}
+
+/// Parses F5 BIG-IP `ltm snatpool`, `ltm snat`, `ltm monitor`, `ltm profile`,
+/// `ltm persistence`, `ltm rule`, `ltm pool`, and `ltm virtual` blocks into `model`.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
     let lines: Vec<&str> = text.lines().collect();
     let mut snatpools: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     let mut monitors: BTreeMap<String, String> = BTreeMap::new();
     let mut irule_pools: BTreeMap<String, String> = BTreeMap::new();
 
-    // Pass 1: collect `ltm snatpool`, `ltm monitor`, and `ltm rule` definitions
-    // so forward/reverse references from `ltm pool` and `ltm virtual` resolve cleanly.
+    // Pass 1: collect `ltm snatpool`, `ltm snat`, `ltm monitor`, `ltm profile`,
+    // `ltm persistence`, and `ltm rule` definitions so forward/reverse references
+    // from `ltm pool` and `ltm virtual` resolve cleanly.
     let mut idx = 0;
     while idx < lines.len() {
         let trimmed = lines[idx].trim();
@@ -80,9 +149,17 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
                             prefix_len: 32,
                         },
                     );
+                    model
+                        .defined_structures
+                        .insert(StructureId::new(StructureKind::NatPool, &name));
                 }
                 snatpools.insert(name, members);
             }
+            idx = next_idx;
+        } else if let Some(rest) = trimmed.strip_prefix("ltm snat ") {
+            let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
+            let (block, next_idx) = collect_brace_block(&lines, idx);
+            parse_f5_standalone_snat(&name, &block, model);
             idx = next_idx;
         } else if let Some(rest) = trimmed.strip_prefix("ltm monitor ") {
             let header = rest.trim_end_matches('{').trim();
@@ -91,6 +168,13 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
                 let mon_name = strip_f5_partition(raw_name).to_string();
                 monitors.insert(mon_name, kind.to_ascii_lowercase());
             }
+            let (_block, next_idx) = if trimmed.contains('{') {
+                collect_brace_block(&lines, idx)
+            } else {
+                (Vec::new(), idx + 1)
+            };
+            idx = next_idx;
+        } else if trimmed.starts_with("ltm profile ") || trimmed.starts_with("ltm persistence ") {
             let (_block, next_idx) = if trimmed.contains('{') {
                 collect_brace_block(&lines, idx)
             } else {
@@ -109,7 +193,8 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
         }
     }
 
-    // Pass 2: parse `ltm pool` and `ltm virtual` using collected tables.
+    // Pass 2: parse `ltm pool` first, then `ltm virtual` so VIP DNAT rules can
+    // see pool members and SNAT pools.
     idx = 0;
     while idx < lines.len() {
         let trimmed = lines[idx].trim();
@@ -117,23 +202,85 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
             let (block, next_idx) = collect_brace_block(&lines, idx);
             let pool = parse_f5_pool_block(&name, &block, &monitors);
+            model
+                .defined_structures
+                .insert(StructureId::new(StructureKind::LbPool, &name));
             model.lb_pools.insert(name, pool);
             idx = next_idx;
-        } else if let Some(rest) = trimmed.strip_prefix("ltm virtual ") {
+        } else {
+            idx += 1;
+        }
+    }
+
+    idx = 0;
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if let Some(rest) = trimmed.strip_prefix("ltm virtual ") {
             let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
             let (block, next_idx) = collect_brace_block(&lines, idx);
-            if let Some((vs, snat_rule)) =
-                parse_f5_virtual_block(&name, &block, &snatpools, &irule_pools)
+            if let Some((vs, nat_rules)) =
+                parse_f5_virtual_block(&name, &block, &snatpools, &irule_pools, &model.lb_pools)
             {
-                if let Some(rule) = snat_rule {
-                    model.nat_rules.push(rule);
-                }
+                model.nat_rules.extend(nat_rules);
+                model
+                    .defined_structures
+                    .insert(StructureId::new(StructureKind::VirtualServer, &name));
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::LbPool, &vs.pool_name),
+                    context: format!("virtual_server {name} pool"),
+                    line_text: None,
+                });
                 model.virtual_servers.insert(name, vs);
             }
             idx = next_idx;
         } else {
             idx += 1;
         }
+    }
+}
+
+fn parse_f5_standalone_snat(name: &str, block: &[&str], model: &mut NeutralConfig) {
+    let mut translation: Option<Ipv4Addr> = None;
+    let mut origins: Vec<Ipv4Prefix> = Vec::new();
+    let mut in_origins = false;
+    for raw in block {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("translation ") {
+            translation = strip_f5_partition(rest.trim()).parse::<Ipv4Addr>().ok();
+        } else if trimmed.starts_with("origins") && trimmed.contains('{') {
+            in_origins = true;
+        } else if in_origins {
+            if trimmed == "}" {
+                in_origins = false;
+            } else if let Some(tok) = trimmed.split_whitespace().next() {
+                let cleaned = strip_f5_partition(tok.trim_end_matches('{').trim());
+                if let Ok(pfx) = cleaned.parse::<Ipv4Prefix>() {
+                    origins.push(pfx);
+                } else if let Ok(ip) = cleaned.parse::<Ipv4Addr>()
+                    && let Ok(pfx) = Ipv4Prefix::new(ip, 32)
+                {
+                    origins.push(pfx);
+                }
+            }
+        }
+    }
+    if let Some(tr_ip) = translation {
+        let match_prefix = origins.first().copied().map(IpPrefix::V4);
+        model.nat_rules.push(NatRule {
+            name: format!("f5-snat-{name}"),
+            direction: NatDirection::Source,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix,
+            translated_prefix: Ipv4Prefix::new(tr_ip, 32).ok().map(IpPrefix::V4),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: true,
+        });
     }
 }
 
@@ -233,6 +380,8 @@ pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
             && let Some(nat_pool) = parse_a10_nat_pool(rest)
         {
             model.nat_pools.insert(nat_pool.name.clone(), nat_pool);
+        } else if let Some(rest) = trimmed.strip_prefix("ip as-path access-list ") {
+            parse_a10_as_path_acl(rest, model);
         }
     }
 
@@ -393,6 +542,33 @@ fn parse_a10_vrrp_vrid(
     }
 }
 
+fn parse_a10_as_path_acl(rest: &str, model: &mut NeutralConfig) {
+    // `ip as-path access-list <name> permit|deny <regex>`
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.len() < 3 {
+        return;
+    }
+    let name = toks[0].to_string();
+    let action = match toks[1] {
+        "permit" => AclAction::Permit,
+        "deny" => AclAction::Deny,
+        _ => return,
+    };
+    let regex = toks[2..].join(" ");
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::AsPathAccessList, &name));
+    let acl = model
+        .as_path_lists
+        .entry(name.clone())
+        .or_insert_with(|| AsPathAccessList {
+            name,
+            entries: Vec::new(),
+        });
+    acl.entries.push(AsPathAccessListEntry { action, regex });
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool {
     let mut proc = BgpProcess::new(asn);
     let mut redistribute_floating = false;
@@ -401,6 +577,46 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
         if let Some(rid_s) = line.strip_prefix("bgp router-id ") {
             if let Ok(rid) = rid_s.trim().parse::<Ipv4Addr>() {
                 proc.router_id = Some(rid);
+            }
+        } else if line == "bgp bestpath as-path multipath-relax" {
+            proc.multipath_relax = true;
+        } else if line == "bgp bestpath med missing-as-worst" {
+            proc.bestpath_med_missing_as_worst = true;
+        } else if let Some(lp_s) = line.strip_prefix("bgp default local-preference ") {
+            if let Ok(lp) = lp_s.trim().parse::<u32>() {
+                proc.default_local_preference = Some(lp);
+            }
+        } else if let Some(mp_s) = line.strip_prefix("maximum-paths ") {
+            if let Ok(mp) = mp_s.trim().parse::<u32>() {
+                proc.maximum_paths = Some(mp);
+            }
+        } else if let Some(rest) = line.strip_prefix("network ") {
+            if let Some(pfx) = parse_a10_ipv4_address(rest) {
+                let ip_pfx = IpPrefix::V4(pfx);
+                if !proc.networks.contains(&ip_pfx) {
+                    proc.networks.push(ip_pfx);
+                }
+            } else {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                if toks.len() >= 3
+                    && toks[1] == "mask"
+                    && let Some(pfx) = parse_a10_ipv4_address(&format!("{} {}", toks[0], toks[2]))
+                {
+                    let ip_pfx = IpPrefix::V4(pfx);
+                    if !proc.networks.contains(&ip_pfx) {
+                        proc.networks.push(ip_pfx);
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("aggregate-address ") {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if let Some(&first) = toks.first()
+                && let Ok(v4) = first.parse::<Ipv4Prefix>()
+            {
+                proc.aggregates.push(BgpAggregate {
+                    prefix: IpPrefix::V4(v4),
+                    summary_only: toks.contains(&"summary-only"),
+                });
             }
         } else if let Some(rest) = line.strip_prefix("neighbor ") {
             let toks: Vec<&str> = rest.split_whitespace().collect();
@@ -421,6 +637,31 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
                         } else {
                             nbr.update_source = Some((*src).to_string());
                         }
+                    }
+                    Some(["filter-list", fl, "in"]) => {
+                        nbr.filter_list_in = Some((*fl).to_string());
+                        model.structure_references.push(StructureRef {
+                            target: StructureId::new(StructureKind::AsPathAccessList, *fl),
+                            context: format!("bgp neighbor {peer_ip} filter-list in"),
+                            line_text: None,
+                        });
+                    }
+                    Some(["filter-list", fl, "out"]) => {
+                        nbr.filter_list_out = Some((*fl).to_string());
+                        model.structure_references.push(StructureRef {
+                            target: StructureId::new(StructureKind::AsPathAccessList, *fl),
+                            context: format!("bgp neighbor {peer_ip} filter-list out"),
+                            line_text: None,
+                        });
+                    }
+                    Some(["route-map", rm, "in"]) => {
+                        nbr.import_policy = Some((*rm).to_string());
+                    }
+                    Some(["route-map", rm, "out"]) => {
+                        nbr.export_policy = Some((*rm).to_string());
+                    }
+                    Some(["activate"]) => {
+                        nbr.activated = Some(true);
                     }
                     _ => {}
                 }
@@ -883,10 +1124,10 @@ fn parse_f5_monitor_ref(raw: &str, monitors: &BTreeMap<String, String>) -> Optio
             .collect()
     };
 
-    // Prefer a candidate that matches a declared `ltm monitor` stanza, else first token.
+    // Prefer a candidate that matches a declared `ltm monitor` stanza or built-in F5 monitor.
     for cand in &candidates {
         let stripped = strip_f5_partition(cand.trim_matches(|c| c == '{' || c == '}'));
-        if monitors.contains_key(stripped) {
+        if monitors.contains_key(stripped) || is_f5_builtin_monitor(stripped) {
             return Some(stripped.to_string());
         }
     }
@@ -1040,13 +1281,14 @@ fn collect_f5_rules_tokens(block: &[&str], idx: usize, out: &mut Vec<String>) ->
     next_idx
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn parse_f5_virtual_block(
     name: &str,
     block: &[&str],
     snatpools: &BTreeMap<String, Vec<IpAddr>>,
     irule_pools: &BTreeMap<String, String>,
-) -> Option<(VirtualServer, Option<NatRule>)> {
+    lb_pools: &BTreeMap<String, LoadBalancerPool>,
+) -> Option<(VirtualServer, Vec<NatRule>)> {
     let mut vrf = DEFAULT_VRF.to_string();
     let mut vip: Option<IpAddr> = None;
     let mut vip_port: Option<u16> = None;
@@ -1083,11 +1325,30 @@ fn parse_f5_virtual_block(
         } else if trimmed == "disabled" {
             enabled = false;
             idx += 1;
+        } else if trimmed == "snat automap" {
+            snat = SnatMode::Automap;
+            idx += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("snatpool ") {
+            let sp = strip_f5_partition(rest.trim());
+            if !sp.is_empty() {
+                snat_pool_name = Some(sp.to_string());
+                if let Some(members) = snatpools.get(sp)
+                    && let Some(&first_ip) = members.first()
+                {
+                    snat = SnatMode::Pool(first_ip);
+                }
+            }
+            idx += 1;
         } else if trimmed.starts_with("source-address-translation") && trimmed.ends_with('{') {
             let (snat_block, next_idx) = collect_brace_block(block, idx);
             let (parsed_snat, parsed_pool_name) = parse_f5_snat_block(&snat_block, snatpools);
             snat = parsed_snat;
             snat_pool_name = parsed_pool_name;
+            idx = next_idx;
+        } else if (trimmed.starts_with("profiles") || trimmed.starts_with("persist"))
+            && trimmed.contains('{')
+        {
+            let (_block, next_idx) = collect_brace_block(block, idx);
             idx = next_idx;
         } else if trimmed.starts_with("rules") && trimmed.contains('{') {
             idx = collect_f5_rules_tokens(block, idx, &mut attached_rules);
@@ -1104,9 +1365,45 @@ fn parse_f5_virtual_block(
 
     let vip = vip?;
     let pool_name = pool_name?;
-    let snat_rule = snat_pool_name.map(|sp_name| {
-        build_lb_snat_nat_rule("f5", name, sp_name, vip, &vrf, source_filter_acl.clone())
-    });
+    let _ = lb_pools;
+    let mut nat_rules = Vec::new();
+
+    // Emit SNAT rule for SNAT pool or SNAT automap alongside the VIP virtual server.
+    if let Some(sp_name) = snat_pool_name {
+        nat_rules.push(build_lb_snat_nat_rule(
+            "f5",
+            name,
+            sp_name,
+            vip,
+            &vrf,
+            source_filter_acl.clone(),
+        ));
+    } else if snat == SnatMode::Automap {
+        nat_rules.push(NatRule {
+            name: format!("f5-snat-automap-{name}"),
+            direction: NatDirection::Source,
+            kind: NatKind::DynamicPool,
+            match_acl: source_filter_acl.clone(),
+            match_prefix: match vip {
+                IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).ok().map(IpPrefix::V4),
+                IpAddr::V6(v6) => hier_config_ir::Ipv6Prefix::new(v6, 128)
+                    .ok()
+                    .map(IpPrefix::V6),
+            },
+            translated_prefix: None,
+            ip_protocol: protocol,
+            match_port: vip_port,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: if vrf == DEFAULT_VRF {
+                None
+            } else {
+                Some(vrf.clone())
+            },
+            overload: true,
+        });
+    }
 
     Some((
         VirtualServer {
@@ -1120,7 +1417,7 @@ fn parse_f5_virtual_block(
             enabled,
             source_filter_acl,
         },
-        snat_rule,
+        nat_rules,
     ))
 }
 

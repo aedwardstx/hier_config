@@ -1,8 +1,6 @@
 //! Baseline bidirectional [`PlatformCodec`] implementations for remaining platforms:
 //!
 //! - [`NokiaSrlCodec`] (`Platform::NokiaSrl`)
-//! - [`HpComware5Codec`] (`Platform::HpComware5`)
-//! - [`HuaweiVrpCodec`] (`Platform::HuaweiVrp`)
 //! - [`RuckusFastironCodec`] (`Platform::RuckusFastiron`)
 //! - [`GenericCodec`] (`Platform::Generic`)
 //!
@@ -26,20 +24,6 @@ pub struct NokiaSrlCodec;
 
 /// Shared static [`NokiaSrlCodec`] instance.
 pub static NOKIA_SRL_CODEC: NokiaSrlCodec = NokiaSrlCodec;
-
-/// Baseline [`PlatformCodec`] for HP Comware 5 (`Platform::HpComware5`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HpComware5Codec;
-
-/// Shared static [`HpComware5Codec`] instance.
-pub static HP_COMWARE5_CODEC: HpComware5Codec = HpComware5Codec;
-
-/// Baseline [`PlatformCodec`] for Huawei VRP (`Platform::HuaweiVrp`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HuaweiVrpCodec;
-
-/// Shared static [`HuaweiVrpCodec`] instance.
-pub static HUAWEI_VRP_CODEC: HuaweiVrpCodec = HuaweiVrpCodec;
 
 /// Baseline [`PlatformCodec`] for Ruckus `FastIron` (`Platform::RuckusFastiron`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -287,32 +271,6 @@ struct HierarchicalSyntax {
     supports_mtu: bool,
 }
 
-const HP_COMWARE5_SYNTAX: HierarchicalSyntax = HierarchicalSyntax {
-    platform: Platform::HpComware5,
-    hostname_kw: "sysname",
-    hostname_quote: QuoteStyle::Plain,
-    desc_kw: "description",
-    desc_quote: QuoteStyle::Plain,
-    disable_kw: "shutdown",
-    enable_kw: "undo shutdown",
-    ipv4_format: Ipv4Format::Mask,
-    supports_ipv6: false,
-    supports_mtu: true,
-};
-
-const HUAWEI_VRP_SYNTAX: HierarchicalSyntax = HierarchicalSyntax {
-    platform: Platform::HuaweiVrp,
-    hostname_kw: "sysname",
-    hostname_quote: QuoteStyle::Plain,
-    desc_kw: "description",
-    desc_quote: QuoteStyle::Plain,
-    disable_kw: "shutdown",
-    enable_kw: "undo shutdown",
-    ipv4_format: Ipv4Format::Mask,
-    supports_ipv6: false,
-    supports_mtu: true,
-};
-
 const RUCKUS_FASTIRON_SYNTAX: HierarchicalSyntax = HierarchicalSyntax {
     platform: Platform::RuckusFastiron,
     hostname_kw: "hostname",
@@ -365,8 +323,6 @@ macro_rules! impl_hierarchical_baseline_codec {
     };
 }
 
-impl_hierarchical_baseline_codec!(HpComware5Codec, HP_COMWARE5_SYNTAX);
-impl_hierarchical_baseline_codec!(HuaweiVrpCodec, HUAWEI_VRP_SYNTAX);
 impl_hierarchical_baseline_codec!(RuckusFastironCodec, RUCKUS_FASTIRON_SYNTAX);
 impl_hierarchical_baseline_codec!(GenericCodec, GENERIC_SYNTAX);
 
