@@ -1,0 +1,157 @@
+{
+  "schema_version": 2,
+  "name": "cisco_asa_exhaustive_mcdc",
+  "description": "Exhaustive Cisco ASA firewall scenario exercising untyped/udp/tcp-udp service object-groups, nested protocol/network/service object-groups, all named ASA ports, port operators (eq/range/gt/lt), egress and interface-name access-groups, standard/remark ACLs, Section 1/2/3 auto and manual NAT variants (dynamic pool, dynamic pat-pool, dynamic interface, fallback interface, any source interface), channel-group/shutdown interfaces, plus 2 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "asa-core1",
+      "platform": "CISCO_ASA",
+      "config": "ASA Version 9.18\nhostname asa-core1\ninterface GigabitEthernet0/0\n nameif outside\n security-level 0\n ip address 198.51.100.1 255.255.255.0\n no shutdown\ninterface GigabitEthernet0/1\n nameif inside\n security-level 100\n ip address 10.10.10.1 255.255.255.0\n no shutdown\ninterface GigabitEthernet0/2\n nameif dmz\n security-level 50\n ip address 172.16.50.1 255.255.255.0\n no shutdown\ninterface GigabitEthernet0/3\n channel-group 1 mode active\n no shutdown\ninterface GigabitEthernet0/4\n shutdown\ninterface Port-channel1\n nameif mgmt\n security-level 80\n ip address 10.255.1.1 255.255.255.0\n no shutdown\nobject network LAN_HOST_1\n host 10.10.10.50\nobject network PUB_HOST_1\n host 198.51.100.50\nobject network LAN_SUBNET\n subnet 10.10.10.0 255.255.255.0\nobject network PAT_POOL\n subnet 198.51.100.128 255.255.255.240\nobject network AUTO_DYN_PAT\n subnet 10.10.20.0 255.255.255.0\n nat (inside,outside) dynamic pat-pool PAT_POOL\nobject network AUTO_DYN_IF\n subnet 10.10.21.0 255.255.255.0\n nat (inside,outside) dynamic interface\nobject network AUTO_DYN_POOL\n subnet 10.10.22.0 255.255.255.0\n nat (inside,outside) dynamic PAT_POOL\nobject network DMZ_REAL\n host 172.16.50.10\n nat (dmz,outside) static 198.51.100.60\nobject network EXT_SERVER\n host 203.0.113.10\nobject network EXT_MAPPED\n host 203.0.113.200\nobject service SVC_HTTPS\n service tcp source gt 1024 destination eq https\nobject service SVC_BOTH\n service tcp-udp source range 10000 20000 destination lt 1024\nobject-group network NESTED_NET\n network-object host 10.10.10.99\n network-object 10.10.30.0 255.255.255.0\nobject-group network CORP_LAN\n network-object object LAN_SUBNET\n group-object NESTED_NET\nobject-group network DST_SERVERS\n network-object host 203.0.113.10\nobject-group service UDP_PORTS udp\n port-object eq dns\n port-object eq tftp\n port-object eq ntp\n port-object eq netbios-ns\n port-object eq netbios-dgm\n port-object eq snmp\n port-object eq snmptrap\n port-object eq isakmp\n port-object eq syslog\n port-object eq radius\n port-object eq nfs\n port-object eq sip\n port-object range 5000 5010\nobject-group service TCP_PORTS tcp\n port-object eq ftp-data\n port-object eq ftp\n port-object eq ssh\n port-object eq telnet\n port-object eq smtp\n port-object eq tacacs\n port-object eq domain\n port-object eq www\n port-object eq http\n port-object eq pop3\n port-object eq netbios-ssn\n port-object eq imap4\n port-object eq bgp\n port-object eq ldap\n port-object eq https\n port-object eq cifs\n port-object eq ldaps\n port-object eq sqlnet\n port-object eq h323\n port-object eq rdp\n port-object gt 1024\n port-object lt 100\nobject-group service BOTH_PORTS tcp-udp\n port-object eq 8080\n group-object UDP_PORTS\nobject-group service MIXED_SVC\n service-object tcp source gt 1024 destination eq https\n service-object udp destination eq dns\n service-object tcp-udp destination range 8000 8010\n service-object icmp\n service-object icmp6\n service-object esp\n service-object ah\n service-object gre\n service-object igmp\n service-object ospf\n service-object 132\n service-object object SVC_HTTPS\n group-object BOTH_PORTS\nobject-group protocol BASE_PROTOS\n protocol-object tcp\n protocol-object udp\n protocol-object icmp\n protocol-object esp\n protocol-object ah\n protocol-object gre\n protocol-object igmp\n protocol-object ospf\n protocol-object 112\nobject-group protocol ALL_PROTOS\n group-object BASE_PROTOS\nobject-group protocol EMPTY_PROTOS\naccess-list inside_in remark Exhaustive ASA ACL coverage\naccess-list inside_in extended permit object-group MIXED_SVC object-group CORP_LAN any\naccess-list inside_in extended permit object-group ALL_PROTOS host 10.10.10.50 203.0.113.0 255.255.255.0\naccess-list inside_in extended permit object-group EMPTY_PROTOS any any\naccess-list inside_in extended permit object-group UNKNOWN_OG any any\naccess-list inside_in extended permit tcp object-group CORP_LAN gt 1024 object-group DST_SERVERS eq https\naccess-list inside_in extended permit udp host 10.10.10.50 any object-group UDP_PORTS\naccess-list inside_in extended permit tcp 10.10.10.0 255.255.255.0 host 203.0.113.10 object-group TCP_PORTS\naccess-list inside_in extended deny ip any any\naccess-list outside_out extended permit ip any any\naccess-list mgmt_in standard permit host 10.10.10.50\naccess-group inside_in in interface inside\naccess-group outside_out out interface outside\naccess-group mgmt_in in interface GigabitEthernet0/3\nnat (inside,outside) 1 source static LAN_HOST_1 PUB_HOST_1 destination static EXT_MAPPED EXT_SERVER\nnat (inside,outside) 2 source dynamic LAN_SUBNET PAT_POOL\nnat (inside,outside) 3 source dynamic LAN_SUBNET PAT_POOL interface\nnat (any,outside) after-auto source dynamic any interface\nroute outside 0.0.0.0 0.0.0.0 198.51.100.2 1\n"
+    },
+    {
+      "name": "wan-peer1",
+      "platform": "CISCO_IOS",
+      "config": "hostname wan-peer1\ninterface GigabitEthernet0/0\n  ip address 198.51.100.2 255.255.255.0\ninterface Loopback0\n  ip address 203.0.113.10 255.255.255.255\nip route 10.10.10.0 255.255.255.0 198.51.100.1\nip route 172.16.50.0 255.255.255.0 198.51.100.1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "asa-core1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "wan-peer1",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["asa-core1"]
+      },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          {
+            "node": "asa-core1",
+            "network": "0.0.0.0/0",
+            "protocol": "static"
+          }
+        ]
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": {
+        "nodes": ["asa-core1"]
+      },
+      "expect": {
+        "min_rows": 8
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "node": "asa-core1"
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": ["asa-core1"],
+        "filters": ["inside_in"],
+        "src_ip": "10.10.10.50",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 50000,
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "node": "asa-core1",
+            "filter_name": "inside_in",
+            "action": "permit"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "asa-core1",
+        "start_interface": "GigabitEthernet0/1",
+        "src_ip": "10.10.10.50",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 50000,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_outside_egress_acl_deny",
+      "condition": "outside_egress_acl_permits",
+      "replace_cli": {
+        "device": "asa-core1",
+        "target": "access-list outside_out extended permit ip any any",
+        "replacement": "access-list outside_out extended deny ip any any"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "asa-core1",
+            "start_interface": "GigabitEthernet0/1",
+            "src_ip": "10.10.10.50",
+            "dst_ip": "203.0.113.10",
+            "ip_protocol": "tcp",
+            "src_port": 50000,
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_remove_default_route",
+      "condition": "asa_default_route_present",
+      "replace_cli": {
+        "device": "asa-core1",
+        "target": "route outside 0.0.0.0 0.0.0.0 198.51.100.2 1\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "asa-core1",
+            "start_interface": "GigabitEthernet0/1",
+            "src_ip": "10.10.10.50",
+            "dst_ip": "203.0.113.10",
+            "ip_protocol": "tcp",
+            "src_port": 50000,
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "no_route"
+          }
+        }
+      ]
+    }
+  ]
+}
