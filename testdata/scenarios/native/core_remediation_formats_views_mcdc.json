@@ -1,0 +1,244 @@
+{
+  "schema_version": 2,
+  "name": "core_remediation_formats_views_mcdc",
+  "description": "Schema v2 MC/DC scenario covering hier_config_core remediation/workflow, structured formats (XML/JSON/NETCONF/gNMI/set), device views, tree/driver/regex/parser paths, AnswerTable storage invariants, and Questions FDD/ACL/epistemic option builders.",
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "edge1",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge1\nvrf definition corp\n address-family ipv4\n exit-address-family\n!\ninterface Loopback0\n ip address 192.0.2.1 255.255.255.255\n ipv6 address 2001:db8:0:1::1/128\n no shutdown\n!\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.252\n ipv6 address 2001:db8:1::1/64\n ip access-group EDGE_IN_V4 in\n ipv6 traffic-filter EDGE_IN_V6 in\n no shutdown\n!\ninterface GigabitEthernet0/1\n vrf forwarding corp\n ip address 10.10.0.1 255.255.255.0\n shutdown\n!\nip access-list extended EDGE_IN_V4\n permit tcp 10.0.0.0 0.0.0.255 192.0.2.0 0.0.0.255 eq 443 established\n permit icmp 10.0.0.0 0.0.0.255 any echo\n deny ip any any\n!\nip access-list extended UNUSED_V4_ACL\n permit ip any any\n!\nipv6 access-list EDGE_IN_V6\n permit tcp 2001:db8:1::/64 2001:db8:0:1::/64 eq 443\n permit icmp 2001:db8:1::/64 any\n deny ipv6 any any\n!\nip prefix-list UNUSED_PFX seq 10 permit 10.99.0.0/16\n!\nroute-map UNUSED_RM permit 10\n match ip address prefix-list MISSING_PFX\n!\nip route 198.51.100.0 255.255.255.0 10.0.0.2\nipv6 route 2001:db8:2::/64 2001:db8:1::2\n"
+    },
+    {
+      "name": "edge2",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge2\ninterface Loopback0\n ip address 198.51.100.1 255.255.255.255\n ipv6 address 2001:db8:2::1/128\n no shutdown\n!\ninterface GigabitEthernet0/0\n ip address 10.0.0.2 255.255.255.252\n ipv6 address 2001:db8:1::2/64\n no shutdown\n!\nip route 192.0.2.0 255.255.255.0 10.0.0.1\nipv6 route 2001:db8:0:1::/64 2001:db8:1::1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "edge1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "edge2",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": ["edge1"],
+        "filters": ["EDGE_IN_V4"],
+        "action": "permit",
+        "src_ip": "10.0.0.0/24",
+        "dst_ip": "192.0.2.0/24",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "tcp_flags": { "ack": true },
+        "max_bdd_nodes": 100000
+      },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": ["edge1"],
+        "filters": ["EDGE_IN_V4"],
+        "action": "permit",
+        "src_ip": "10.0.0.0/24",
+        "ip_protocol": "icmp",
+        "icmp_type": 8,
+        "icmp_code": 0
+      },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": ["edge1"],
+        "filters": ["EDGE_IN_V6"],
+        "action": "permit",
+        "family": "ipv6",
+        "src_ipv6": "2001:db8:1::/64",
+        "dst_ipv6": "2001:db8:0:1::/64",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": ["edge1"],
+        "filters": ["EDGE_IN_V4"],
+        "max_bdd_nodes": 100000
+      },
+      "expect": { "row_count": 0 }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "family": "any",
+        "actions": ["accepted"],
+        "max_hops": 16,
+        "max_bdd_nodes": 200000
+      },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "reachability_epistemic",
+      "params": {
+        "start_node": "edge1",
+        "dst_ip": "198.51.100.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "tcp_flags": { "syn": true, "ack": false },
+        "actions": ["accepted"],
+        "max_hops": 16,
+        "max_bdd_nodes": 200000
+      },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "interface_properties",
+      "params": {
+        "nodes": ["edge1"],
+        "interfaces": ["GigabitEthernet0/0"],
+        "vrfs": ["default"],
+        "only_active": true
+      },
+      "expect": { "row_count": 1 }
+    },
+    {
+      "question": "unused_structures",
+      "params": {
+        "nodes": ["edge1"],
+        "structure_kinds": ["ipv4_acl", "prefix_list", "route_policy"]
+      },
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "undefined_references",
+      "params": {
+        "nodes": ["edge1"],
+        "structure_kinds": ["prefix_list"]
+      },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["edge1"],
+        "prefix": "198.51.100.0/24",
+        "limit": 5
+      },
+      "expect": { "row_count": 1 }
+    },
+    {
+      "question": "answer_and_questions_invariants",
+      "params": {
+        "bulk_routes": 2150
+      },
+      "expect": {}
+    },
+    {
+      "question": "hier_config_core_remediation",
+      "params": {
+        "cases": [
+          {
+            "platform": "cisco_ios",
+            "running": "hostname r1\ninterface GigabitEthernet0/0\n description old\n ip address 10.0.0.1 255.255.255.0\n shutdown\n",
+            "intended": "hostname r1\ninterface GigabitEthernet0/0\n description new\n ip address 10.0.0.1 255.255.255.0\n"
+          },
+          {
+            "platform": "arista_eos",
+            "running": "hostname eos1\ninterface Ethernet1\n description old\n mtu 1500\n",
+            "intended": "hostname eos1\ninterface Ethernet1\n description uplink\n mtu 9000\n"
+          },
+          {
+            "platform": "cisco_xr",
+            "running": "hostname xr1\ninterface GigabitEthernet0/0/0/0\n description old\n ipv4 address 10.0.0.1 255.255.255.0\n",
+            "intended": "hostname xr1\ninterface GigabitEthernet0/0/0/0\n description core\n ipv4 address 10.0.0.1 255.255.255.0\n"
+          },
+          {
+            "platform": "juniper_junos",
+            "verify_future": false,
+            "running": "set system host-name j1\nset interfaces ge-0/0/0 description old\n",
+            "intended": "set system host-name j1\nset interfaces ge-0/0/0 description uplink\n"
+          },
+          {
+            "platform": "fortinet_fortios",
+            "running": "config system global\n set hostname \"fg1\"\n set timezone 04\nend\n",
+            "intended": "config system global\n set hostname \"fg1\"\n set timezone 05\nend\n"
+          },
+          {
+            "platform": "huawei_vrp",
+            "running": "sysname vrp1\ninterface GigabitEthernet0/0/1\n description old\n shutdown\n",
+            "intended": "sysname vrp1\ninterface GigabitEthernet0/0/1\n description new\n"
+          },
+          {
+            "platform": "vyos",
+            "verify_future": false,
+            "running": "set system host-name v1\nset interfaces ethernet eth0 description old\n",
+            "intended": "set system host-name v1\nset interfaces ethernet eth0 description wan\n"
+          }
+        ]
+      },
+      "expect": {}
+    },
+    {
+      "question": "hier_config_core_formats",
+      "params": {
+        "xml_samples": [
+          "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- header comment -->\n<config xmlns=\"urn:example:cfg\" xmlns:nc=\"urn:ietf:params:xml:ns:netconf:base:1.0\">\n  <system nc:operation=\"merge\" note=\"a &amp; b &lt;c&gt; &quot;q&quot; &apos;s&apos;\">\n    <host-name>rtr-1</host-name>\n    <banner><![CDATA[Hello <world> & friends]]></banner>\n    <empty-leaf/>\n  </system>\n</config>",
+          "<config><system><users><user><name>alice</name><role>admin</role></user><user><name>bob</name><role>viewer</role></user></users></system></config>"
+        ],
+        "json_samples": [
+          "{\"system\":{\"host-name\":\"rtr-1\",\"enabled\":true,\"disabled\":false,\"retries\":-3,\"ratio\":1.25,\"empty\":null,\"motd\":\"line1\\nline2\\t\\\"quoted\\\"\\\\slash\",\"interfaces\":[{\"name\":\"eth0\",\"mtu\":9000},{\"name\":\"eth1\",\"mtu\":1500}]}}"
+        ],
+        "set_samples": [
+          "system {\n    host-name j1;\n    services {\n        ssh;\n    }\n}\ninterfaces {\n    ge-0/0/0 {\n        description \"uplink\";\n    }\n}\n"
+        ]
+      },
+      "expect": {}
+    },
+    {
+      "question": "hier_config_core_views",
+      "params": {
+        "cases": [
+          {
+            "platform": "hp_procurve",
+            "expected_hostname": "hp-access-1",
+            "config": "hostname \"hp-access-1\"\nsnmp-server location \"Bldg1-IDF2\"\nip default-gateway 10.0.0.1\nstacking\n member 1 type \"J9726A\" mac-address 001122-334455\n member 2 type \"J9726A\" mac-address 001122-334456\n exit\ntrunk 1-2 trk1 lacp\ninterface 1\n name \"uplink-1\"\n speed-duplex auto-1000\n exit\ninterface 2\n speed-duplex 100-full\n exit\ninterface 3\n speed-duplex 10-half\n no power-over-ethernet\n exit\ninterface 4\n speed-duplex auto\n disable\n exit\nvlan 10\n name \"DATA\"\n untagged 3-4\n tagged Trk1\n ip address 10.10.0.1 255.255.255.0\n exit\nvlan 20\n name \"VOICE\"\n tagged 3,Trk1\n exit\naaa port-access authenticator 3\naaa port-access authenticator 3 client-limit 4\naaa port-access mac-based 3\naaa port-access mac-based 3 addr-limit 2\naaa port-access 3 controlled-direction in\n"
+          },
+          {
+            "platform": "aruba_aoscx",
+            "expected_hostname": "cx-core-1",
+            "config": "hostname cx-core-1\nsystem location \"DC-West\"\nvlan 10\n name DATA\nvlan 20\n name MGMT\ninterface lag 1\n no shutdown\n vlan trunk native 10\n vlan trunk allowed 10,20\ninterface 1/1/1\n description uplink-a\n no shutdown\n speed 10000\n lag 1\ninterface 1/1/2\n description access-nac\n no shutdown\n vlan access 10\n aaa authentication port-access auth-precedence mac-auth dot1x\n aaa authentication port-access client-limit 2\ninterface 1/1/3\n no shutdown\n ip address 10.20.0.1/24\ninterface 1/1/3.100\n encapsulation dot1q 100\n ip address 10.20.100.1/24\n"
+          },
+          {
+            "platform": "cisco_ios",
+            "expected_hostname": "ios-stack-1",
+            "config": "hostname ios-stack-1\nsnmp-server location \"Rack-A4\"\nip default-gateway 10.0.0.254\nswitch 1 provision ws-c3850-48p\nswitch 2 provision ws-c3850-48p\nvlan 10\n name USERS\nvlan 20\n name SERVERS\ninterface Port-channel1\n description core-lag\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20\n no shutdown\ninterface GigabitEthernet1/0/1\n description lag-member\n channel-group 1 mode active\n speed 1000\n duplex full\n no shutdown\ninterface GigabitEthernet1/0/2\n description dot1x-port\n switchport mode access\n switchport access vlan 10\n authentication host-mode multi-domain\n authentication control-direction in\n authentication order mab dot1x\n no shutdown\ninterface GigabitEthernet1/0/3.100\n encapsulation dot1Q 100\n ip address 10.100.0.1 255.255.255.0\n no shutdown\ninterface Vlan10\n ip address 10.10.0.1 255.255.255.0\n no shutdown\n"
+          },
+          {
+            "platform": "cisco_xr",
+            "expected_hostname": "xr-edge-1",
+            "config": "hostname xr-edge-1\ninterface Bundle-Ether1\n description core-bundle\n ipv4 address 10.30.0.1 255.255.255.252\ninterface GigabitEthernet0/0/0/0\n bundle id 1 mode active\nrouter static\n address-family ipv4 unicast\n  0.0.0.0/0 10.30.0.2\n"
+          },
+          {
+            "platform": "arista_eos",
+            "expected_hostname": "eos-leaf-1",
+            "config": "hostname eos-leaf-1\nvrf instance prod\ninterface Ethernet1\n vrf prod\n ip address 10.40.0.1/24\n no shutdown\n"
+          }
+        ]
+      },
+      "expect": {}
+    },
+    {
+      "question": "hier_config_core_tree_driver",
+      "params": {},
+      "expect": {}
+    }
+  ]
+}
