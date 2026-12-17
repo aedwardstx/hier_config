@@ -1,0 +1,217 @@
+{
+  "schema_version": 2,
+  "name": "codecs_top6_tail_w3_mcdc",
+  "description": "Targeted Wave 3 codec coverage scenario exercising remaining uncovered parser, canonicalizer, preprocessor, and emitter branches across Cisco IOS, Arista EOS, Cisco NX-OS, Cisco IOS-XR, Fortinet FortiOS, Juniper Junos, Aruba AOS-CX, HP ProCurve, Huawei VRP, VyOS, FRR, firewall_codecs, firewall_manager, ospf_vrf_codecs, ipv6_routing_codecs, nac_codecs, stp_codecs, and Linux netstack, with cross-vendor render_targets and MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-tail-r1",
+      "platform": "CISCO_IOS",
+      "render_targets": ["ARISTA_EOS", "CISCO_NXOS", "CISCO_XR", "JUNIPER_JUNOS", "ARUBA_AOSCX", "VYOS"],
+      "config": "hostname  ios-tail-r1 \n!\nbanner exec ^C\nExec banner line\n^C\nbanner motd #\nMotd banner line\n#\nipv6 neighbor tracking auto-source override\nspanning-tree vlan 10-20 priority 4096\n!\nip vrf LEGACY_VRF\n rd 65001:100\n route-target both 65001:100\n!\nvrf definition VRF_BOTH\n rd 65001:200\n address-family ipv4\n  route-target both 65001:200\n  exit-address-family\n address-family ipv6\n  exit-address-family\n!\nvlan 50\n name CORP_VLAN\n no shutdown\n!\nzone security Z_IN\nzone security Z_OUT\nclass-map type inspect match-any CM_SINGLE\n match protocol tcp\npolicy-map type inspect PM_SINGLE\n class type inspect CM_SINGLE\n  inspect\nzone-pair security ZP_SINGLE source Z_IN destination Z_OUT\n service-policy type inspect PM_SINGLE\n!\ninterface Loopback0\n ip address 10.255.10.1 255.255.255.255\n ipv6 address 2001:db8:ff10::1/128\n!\ninterface Fa0/0\n description fast-eth-canonical\n ip address 10.10.1.1/24\n ip address 10.10.1.2/24 secondary\n no shutdown\n!\ninterface Te1/0/1\n ip address 10.10.2.1 /24\n ip address 10.10.2.2 255.255.255.0 secondary\n ip ospf cost 50\n ip router isis\n no shutdown\n!\ninterface Twe1/0/1\n vrf VRF_BOTH\n ip address 10.10.3.1 255.255.255.0\n no shutdown\n!\ninterface Fo1/0/1\n switchport mode trunk\n switchport trunk allowed vlan 10,20\n switchport trunk allowed vlan add 30\n no shutdown\n!\ninterface Hu1/0/1\n ip address 10.10.4.1 255.255.255.252\n ipv6 address 2001:db8:1004::1/64\n no shutdown\n!\ninterface GigabitEthernet0/5\n ipv6 address 2001:db8:1005::1/64\n ipv6 ospf cost 25\n ipv6 ospf passive-interface\n ipv6 ospf 1 area 0\n channel-group 10 mode active\n switchport vlan mapping 10 20\n authentication port-control force-unauthorized\n ip ospf network broadcast\n no shutdown\n!\ninterface Loopback1\n ip address 10.255.10.2 255.255.255.255\n ip ospf network loopback\n!\ninterface Port-channel10\n switchport mode trunk\n no shutdown\n!\ninterface null0\n no ip unreachables\n!\naccess-list 10 permit 10.10.1.10\naccess-list 100 permit tcp any eq 80 443 any eq 8080 8443 log-input\naccess-list 100 permit icmp any any net-unreachable\naccess-list 100 permit icmp any any host-unreachable\naccess-list 100 permit icmp any any port-unreachable\naccess-list 100 permit icmp any any ttl-exceeded\naccess-list 100 permit icmp any any 3 4\naccess-list 100 permit ip 0.0.0.0/0 0.0.0.0 255.255.255.255\nip access-list standard 11\n permit 10.10.11.0 0.0.0.255\nip access-list extended 101\n permit tcp any any eq 443\naccess-list 12 standard permit 10.10.12.0 0.0.0.255\naccess-list 102 extended permit tcp any any eq 443\nobject-group network NET_INNER\n 10.10.20.0/24\nobject-group network NET_OUTER\n group-object NET_INNER\nobject-group service SVC_INNER\n tcp destination eq 443\nobject-group service SVC_OUTER\n group-object SVC_INNER\nip nat pool POOL_PFX 198.51.100.30 198.51.100.35 prefix-length 24\nroute-map RM_NOSEQ permit\n set local-preference 150\nip access-list standard STD_ACL\n permit 10.10.1.0 0.0.0.255\nipv6 access-list V6_ACL\n sequence 10 permit tcp ::/0 eq 80 443 any eq 443\n permit tcp 2001:db8:1005::/64 any eq 443\n!\nip community-list 10 permit 65001:10\n!\nroute-map RM_IOS_TAIL permit 10\n set origin egp\n continue\n!\nrouter isis\n net 49.0001.0102.5501.0001.00\n is-type level-1-2\n address-family ipv6\n  redistribute static route-map RM_IOS_TAIL\n  fast-reroute per-prefix level-2 route-map RM_IOS_TAIL\n  exit-address-family\n!\nrouter ospfv3 1\n address-family ipv6 unicast\n  router-id 10.255.10.1\n  exit-address-family\n address-family ipv6 unicast vrf VRF_BOTH\n  router-id 10.255.10.3\n  exit-address-family\n!\nrouter rip\n version 2\n address-family ipv4 vrf VRF_BOTH\n  network 10.10.3.0\n  exit-address-family\n!\nrouter ospfv3 2\n address-family ipv6 unicast\n  auto-cost reference-bandwidth 1000\n  exit-address-family\n!\nrouter ospfv3 3\n!\nrouter ospf 10\n router-id 10.255.10.1\n passive-interface default\n no passive-interface TenGigabitEthernet1/0/1\n network 10.10.2.0 0.0.0.255 area 0\n area 1 stub\n area 2 nssa\n redistribute connected subnets\n redistribute static subnets\n distance ospf external 115\n!\nrouter eigrp 100\n address-family ipv4 vrf VRF_BOTH\n  eigrp router-id 10.255.10.2\n  metric weights 0 1 1 1 0 0\n  network 10.10.3.0 0.0.0.255\n  exit-address-family\n!\nrouter bgp 65010\n bgp router-id 10.255.10.1\n bgp listen range 10.99.0.0/24 peer-group PG_DYN\n network 10.50.0.0 mask 255.255.255.0\n network 10.51.0.0/24\n maximum-paths 4\n redistribute static metric 20 route-map RM_IOS_TAIL\n redistribute ospf 10\n neighbor PG_DYN peer-group\n neighbor PG_DYN remote-as 65099\n neighbor PG_DYN update-source Loopback0\n neighbor PG_SH peer-group\n neighbor PG_SH remote-as 65020\n neighbor PG_SH ebgp-multihop\n neighbor PG_SH password 0 secret123\n neighbor PG_SH remove-private-as all replace-as\n neighbor PG_SH shutdown\n neighbor PG_SH activate\n neighbor 10.10.4.2 remote-as 65020\n neighbor 10.10.4.2 ebgp-multihop\n neighbor 10.10.4.2 password 0 secret456\n neighbor 10.10.4.2 activate\n address-family ipv6\n  aggregate-address 2001:db8:80::/48 summary-only\n  neighbor 2001:db8:1004::2 activate\n  exit-address-family\n!\ntrack 2 ip route 2001:db8:99::/48 reachability\nipv6 route 2001:db8:50::/48 HundredGigE1/0/1\nipv6 route 2001:db8:51::/48 HundredGigE1/0/1 2001:db8:1004::2\n"
+    },
+    {
+      "name": "eos-tail-r1",
+      "platform": "ARISTA_EOS",
+      "render_targets": ["CISCO_IOS", "CISCO_NXOS", "CISCO_XR", "ARUBA_AOSCX"],
+      "config": "hostname  eos-tail-r1 \nno spanning-tree\n!\nvrf instance VRF_EOS\n description EOS tenant VRF\n!\nvlan 60\n!\ninterface Management1\n ip address 10.250.1.1/24\n!\ninterface Ethernet1\n!\ninterface Ethernet2\n vrf forwarding VRF_EOS\n ip address 10.20.1.1/24\n ip address 10.20.1.2/24 secondary\n ip address 10.20.1.3 255.255.255.0 secondary\n no shutdown\n!\ninterface Ethernet3\n switchport mode trunk\n switchport trunk allowed vlan 10,20,30\n no shutdown\n!\ninterface Ethernet4\n no switchport\n ip address 10.10.4.2/30\n ipv6 address 2001:db8:1004::2/64\n no shutdown\n!\ninterface Loopback0\n ip address 10.255.20.1/32\n!\nip access-list EMPTY_V4\n!\nipv6 access-list EMPTY_V6\n!\nip access-list ACL_EOS_OG\n 10 permit object-group SVC_GRP object-group NET_SRC object-group NET_DST\n permit tcp host 10.20.1.10 host 10.20.2.20 eq 443\n!\nipv6 access-list ACL_EOS_V6\n 10 permit tcp host 2001:db8:20::1 eq 1024 host 2001:db8:20::2 eq 443\n!\nipv6 prefix-list PL_EOS_V6 seq 10 permit 2001:db8:20::/48\nip as-path access-list ASP_DENY deny ^65500_\n!\nroute-map RM_EOS_TAIL permit 10\n set community community-list CL_DEL delete\n continue\n!\nip route vrf VRF_AUTO 10.200.0.0 255.255.255.0 10.10.4.1\nip route 10.201.0.0/24 Ethernet4\n!\nrouter ospf 1\n router-id 10.255.20.1\n passive-interface default\n passive-interface Et4\n network 10.20.0.0 0.0.255.255 area 0\n area 1 stub\n area 2 nssa\n redistribute connected\n redistribute static\n!\nrouter bgp 65020\n router-id 10.255.20.1\n network 10.60.0.0 mask 255.255.255.0\n neighbor PG_EOS peer group\n neighbor PG_EOS remote-as 65010\n neighbor PG_EOS update-source Loopback 0\n neighbor PG_EOS send-community standard extended\n neighbor PG_EOS activate\n neighbor 10.10.4.1 remote-as 65010\n neighbor 10.10.4.1 update-source Loopback 0\n neighbor 10.10.4.1 ebgp-multihop\n neighbor 10.10.4.1 password 0 eospw\n vlan 100\n  rd 65020:100\n  route-target both 65020:100\n  redistribute learned\n  unmodeled-evpn-sub\n   leaf-item\n!\nrouter isis CORE\n net 49.0001.0102.5502.0001.00\n is-type level-1-2\n log-adjacency-changes\n!\n"
+    },
+    {
+      "name": "nxos-tail-r1",
+      "platform": "CISCO_NXOS",
+      "render_targets": ["CISCO_IOS", "ARISTA_EOS", "CISCO_XR"],
+      "config": "hostname nxos-tail-r1\nsnmp-server enable traps bgp\nspanning-tree mode rapid-pvst\nvpc domain 10\n peer-keepalive destination 10.250.2.2\n auto-recovery reload-delay 240\nvrf context EMPTY_VRF\nvrf context VRF_NX\n address-family ipv4 unicast\n  route-target import 65030:10\n  route-target both 65030:99\n  unmodeled-af-cmd\nvlan 70\nvlan 71\n name NX_ACTIVE\n state active\n no shutdown\ninterface mgmt0\n ip address 10.250.2.1/24\ninterface Eth1/1\n no switchport\n ip address 10.30.1.1/24\n ip address 10.30.1.2/24 secondary\n ipv6 address 2001:db8:3001::1/64\n ipv6 access-group NX_ACL_V6 in\n ip ospf passive-interface\n hsrp 10\n  ip 10.30.1.254\n hsrp 10 ipv4\n  ip 10.30.1.253\n  priority 120\n  preempt\n no shutdown\ninterface Eth1/2\n no switchport\n ip address 10.30.2.1/30\n no ip ospf passive-interface\n no shutdown\ninterface Ethernet1/3\ninterface port-channel10\n switchport mode trunk\n vpc peer-link\n no shutdown\ninterface loopback0\n ip address 10.255.30.1/32\nip access-list EMPTY_NX_V4\nipv6 access-list EMPTY_NX_V6\nip access-list NX_ACL_V4\n permit tcp host 10.30.1.10 host 10.30.2.20 range www 443 established\n 20 permit object-group SVC_NX addrgroup SRC_NX addrgroup DST_NX\nipv6 access-list NX_ACL_V6\n 10 permit tcp host 2001:db8:3001::10 host 2001:db8:3001::20 eq 443\nroute-map RM_NX_TAIL permit 10\n continue\nrouter ospf EMPTY_OSPF\nrouter ospf 1\n router-id 10.255.30.1\nrouter bgp 65030\n router-id 10.255.30.1\n address-family ipv4 unicast\n  default-local-preference 200\n  redistribute rip\n  unmodeled-bgp-af-line\n neighbor 10.30.2.2\n  remote-as 65040\n  address-family ipv4 unicast\n   send-community standard\n   default-originate\n   allowas-in\n   unmodeled-nbr-af-line\n  unmodeled-nbr-line\n neighbor 2001:db8:3001::2\n  remote-as 65040\n  address-family ipv6 unicast\n   next-hop-self\n vrf VRF_NX\n  address-family ipv4 unicast\n   network 10.31.0.0/24\n  unmodeled-vrf-line\n"
+    },
+    {
+      "name": "xr-tail-r1",
+      "platform": "CISCO_XR",
+      "render_targets": ["CISCO_IOS", "ARISTA_EOS", "CISCO_NXOS"],
+      "config": "hostname xr-tail-r1\n!\ninterface Bundle-Ether1\n lacp mode active\n lacp period short\n bundle minimum-active links 1\n bundle maximum-active links 4\n ipv4 address 10.40.1.1 255.255.255.0\n no shutdown\n!\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.30.2.2/30\n ipv4 address 10.40.2.2/24 secondary\n ipv4 address 10.40.3.2 255.255.255.0 secondary\n ipv6 address 2001:db8:4001::1/64\n no shutdown\n!\ninterface GigabitEthernet0/0/0/2\n!\nipv4 access-list EMPTY_XR_V4\n!\nipv6 access-list EMPTY_XR_V6\n!\nipv4 access-list XR_ACL_V4\n permit tcp host 10.40.1.10 host 10.40.2.20 fin psh ack urg established\n 20 permit icmp any any 3 4\n 30 permit object-group SVC_XR net-group SRC_XR net-group DST_XR\n!\nipv6 access-list XR_ACL_V6\n 10 permit tcp host 2001:db8:4001::10 host 2001:db8:4001::20 eq 443\n!\nprefix-set PS_XR_EQ\n 10.40.0.0/16 eq 24\nend-set\n!\nas-path-set ASP_XR\n dfa-regex '^65400_'\nend-set\n!\nas-path-set ASP_UNMOD\n unmodeled-as-path-entry\nend-set\n!\ncommunity-set CS_XR\n 65040:100\nend-set\n!\ncommunity-set CS_UNMOD\n unmodeled-comm-entry\nend-set\n!\nextcommunity-set rt EC_XR\n 65040:200\nend-set\n!\nextcommunity-set rt EC_UNMOD\n unmodeled-ec-entry\nend-set\n!\nrouter static\n address-family ipv4 unicast\n  10.40.99.0/24 10.30.2.1\n   bfd fast-detect\n  !\n !\n!\nroute-policy RP_XR_NEG\n if (not destination in PS_XR_EQ and not community matches-any CS_XR) then\n  pass\n endif\nend-policy\n!\nrouter bgp 65040\n bgp router-id 10.255.40.1\n address-family ipv4 unicast\n  unmodeled-xr-af-line\n !\n neighbor-group NG_XR\n  remote-as 65030\n  shutdown\n  address-family ipv4 unicast\n   default-originate\n   allowas-in\n  !\n !\n neighbor 10.30.2.1\n  remote-as 65030\n  address-family ipv4 unicast\n   default-originate\n   allowas-in\n   unmodeled-xr-nbr-af\n  !\n !\n!\n"
+    },
+    {
+      "name": "xr-vrf-only",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-vrf-only\n!\nvrf VRF_ONLY\n address-family ipv4 unicast\n  import route-target\n   65041:1\n  !\n !\n!\ninterface GigabitEthernet0/0/0/0\n vrf VRF_ONLY\n ipv4 address 10.41.0.1 255.255.255.252\n no shutdown\n!\nrouter bgp 65041\n vrf VRF_ONLY\n  rd 65041:1\n  address-family ipv4 unicast\n   redistribute connected\n  !\n  neighbor 10.41.0.2\n   remote-as 65042\n   address-family ipv4 unicast\n    route-policy PASS in\n    route-policy PASS out\n   !\n  !\n !\n!\nroute-policy PASS\n pass\nend-policy\n"
+    },
+    {
+      "name": "junos-tail-r1",
+      "platform": "JUNIPER_JUNOS",
+      "render_targets": ["CISCO_IOS", "ARISTA_EOS", "CISCO_NXOS", "CISCO_XR"],
+      "config": "set system host-name junos-tail-r1\nset protocols rstp disable\nset interfaces ge-0/0/1 unit 0 family ethernet-switching native-vlan-id 10\nset interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members [ 10 20 ]\nset interfaces ge-0/0/2 unit 0 family ethernet-switching vlan members 20\nset interfaces ge-0/0/3 unit 0 family inet address 10.50.3.1/30\nset interfaces gr-0/0/0 tunnel source 10.255.50.1\nset interfaces lo0 unit 0 family inet address 10.255.50.1/32\nset interfaces interface-range IR1 member-range ge-0/0/4 to ge-0/0/5\nset interfaces interface-range IR1 unit 0 family inet filter input-list F1\nset routing-instances master interface ge-0/0/3.0\nset routing-instances master protocols ospf area 0.0.0.0 interface ge-0/0/3.0\nset routing-instances VRF_OSPF instance-type vrf\nset routing-instances VRF_OSPF protocols ospf area 0.0.0.1 area-range 10.51.0.0/16\nset routing-instances VRF_OSPF protocols ospf area 0.0.0.2 area-range 10.52.0.0/16 restrict\nset routing-options rib-groups RG_EMPTY\nset routing-options rib-groups RG_MASTER import-rib [ master.inet.0 master.inet6.0 ]\nset routing-options rib-groups RG_POL import-policy PS_ORIG\nset protocols ospf area 0.0.0.1 area-range 10.51.0.0/16 restrict\nset policy-options policy-statement PS_ORIG term t1 then origin igp\nset security nat source pool POOL1 address 198.51.100.50/32\nset security nat source rule-set RS_POOL from zone trust\nset security nat source rule-set RS_POOL to zone untrust\nset security nat source rule-set RS_POOL rule R1 match destination-port 443\nset security nat source rule-set RS_POOL rule R1 then source-nat pool POOL1\nset security policies global policy GP1 match source-address 10.50.1.1\nset security policies global policy GP1 match destination-address 2001:db8:50::1\nset security policies global policy GP1 match application junos-https\nset security policies global policy GP1 then permit\n"
+    },
+    {
+      "name": "fgt-tail-fw1",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname fgt-tail-fw1\n    set admin-ssh-port 22\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.81.1.1 255.255.255.0\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:81::1/64\n            config ip6-extra-addr\n                edit 2001:db8:81::2/64\n                next\n                edit 1\n                    set prefix 2001:db8:81::3/64\n                next\n            end\n        end\n    next\n    edit \"port2\"\n        set ip 10.81.2.1 255.255.255.0\n    next\n    edit \"port3\"\n        set ip 10.81.3.1 255.255.255.0\n        config ipv6\n        end\n    next\n    edit \"agg1\"\n        set type aggregate\n        set member \"port4\"\n    next\nend\nconfig system zone\n    edit \"inside\"\n        set interface \"port1\"\n        set description \"internal zone\"\n    next\n    edit \"outside\"\n        set interface \"port2\"\n    next\nend\nconfig firewall address\n    edit \"empty-addr\"\n    next\n    edit \"cidr-addr\"\n        set subnet 10.81.5.0/24\n    next\nend\nconfig firewall wildcard-fqdn custom\n    edit \"empty-wfqdn\"\n    next\n    edit \"corp-wfqdn\"\n        set wildcard-fqdn \"*.example.com\"\n    next\nend\nconfig firewall addrgrp\n    edit \"empty-grp\"\n    next\n    edit \"corp-grp\"\n        set member \"cidr-addr\"\n        set comment \"group comment\"\n    next\nend\nconfig firewall service group\n    edit \"empty-sgrp\"\n    next\nend\nconfig firewall vip\n    edit \"vip-nofwd\"\n        set extip 198.51.100.81\n        set mappedip \"10.81.1.81\"\n        set portforward disable\n        set comment \"vip comment\"\n    next\nend\nconfig webfilter urlfilter\n    edit 1\n        set name \"corp-url\"\n        config entries\n            edit 1\n                set url \"blocked.example.com\"\n                set type simple\n                set action block\n                set status enable\n            next\n        end\n    next\nend\nconfig webfilter profile\n    edit \"corp-wf\"\n        config web\n            set urlfilter-table 1\n        end\n    next\n    edit \"auto-wf\"\n        config web\n            set log-search enable\n        end\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-tail\"\n        set srcintf \"inside\"\n        set dstintf \"outside\"\n        set srcaddr \"cidr-addr\"\n        set dstaddr \"all\"\n        set service \"HTTPS\"\n        set action accept\n        set status enable\n        set srcaddr-negate disable\n        set dstaddr-negate disable\n        set service-negate disable\n        set webfilter-profile \"corp-wf\"\n    next\n    edit 2\n        set name \"invalid-negate-flags\"\n        set srcintf \"inside\"\n        set dstintf \"outside\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set service \"ALL\"\n        set action deny\n        set srcaddr-negate unknown\n        set dstaddr-negate unknown\n        set service-negate unknown\n    next\nend\nconfig router bgp\n    set as 65081\n    set router-id 10.255.81.1\n    set log-neighbour-changes enable\n    config neighbor\n        edit \"10.81.2.99\"\n        next\n        edit \"10.81.2.2\"\n            set remote-as 65082\n            set password ENC abcdef123456\n            set description \"peer-desc\"\n        next\n    end\n    config redistribute \"static\"\n        set status disable\n    end\nend\n"
+    },
+    {
+      "name": "procurve-tail-sw1",
+      "platform": "HP_PROCURVE",
+      "render_targets": ["CISCO_IOS", "ARISTA_EOS"],
+      "config": "hostname \"procurve-tail-sw1\"\naaa port-access 1-2 cached-reauth-period 3600\naaa port-access 1-2 reauth-period 1800\nvlan 10\n   name \"CORP\"\n   untagged 1-2\n   tagged 3-4\n   ip address 10.60.10.1 255.255.255.0\n   exit\n"
+    },
+    {
+      "name": "aoscx-tail-sw1",
+      "platform": "ARUBA_AOSCX",
+      "render_targets": ["CISCO_IOS", "ARISTA_EOS"],
+      "config": "hostname aoscx-tail-sw1\nvrf VRF_CX\nvlan 20\n    no shutdown\n    unmodeled-vlan-cmd\nvsx\n    unmodeled-vsx-cmd\ninterface 1/1/1\n    no shutdown\n    ip address 10.61.1.1/24\n    unmodeled-if-cmd\ninterface 1/1/2\n    no shutdown\n    vrf attach VRF_CX\n    ip address 10.61.2.1/24\nrouter bgp 65061\n    bgp router-id 10.255.61.1\n    neighbor 10.61.1.2 remote-as 65062\n    address-family ipv4 unicast\n        neighbor 10.61.1.2 activate\n        neighbor 10.61.1.2 next-hop-self\n        neighbor 10.61.1.2 route-reflector-client\n        neighbor 10.61.1.2 send-community\n    vrf VRF_CX\n        neighbor 10.61.2.2 remote-as 65063\n        address-family ipv4 unicast\n            neighbor 10.61.2.2 activate\n"
+    },
+    {
+      "name": "aoscx-vrf-only",
+      "platform": "ARUBA_AOSCX",
+      "config": "hostname aoscx-vrf-only\nvrf VRF_CX2\nrouter bgp 65065\n    vrf VRF_CX2\n        neighbor 10.61.3.2 remote-as 65066\n        address-family ipv4 unicast\n            neighbor 10.61.3.2 activate\n"
+    },
+    {
+      "name": "generic-tail-r1",
+      "platform": "GENERIC",
+      "config": "hostname generic-tail-r1\ninterface eth0\n description generic-if\n ip address 10.64.1.1/24\n ipv6 address 2001:db8:6401::1/64\n mtu 1500\n no shutdown\n"
+    },
+    {
+      "name": "asa-tail-fw1",
+      "platform": "CISCO_ASA",
+      "config": "hostname asa-tail-fw1\ninterface GigabitEthernet0/0\n nameif inside\n security-level 100\n ip address 10.66.1.1 255.255.255.0\n no shutdown\nobject-group service SVC_ASA_INNER tcp\n port-object eq 443\nobject-group service SVC_ASA_OUTER tcp\n group-object SVC_ASA_INNER\naccess-list IN_ACL extended permit tcp any any object-group SVC_ASA_OUTER\naccess-group IN_ACL in interface inside\n"
+    },
+    {
+      "name": "f5-tail-lb1",
+      "platform": "F5_BIGIP",
+      "config": "ltm pool POOL_V6 {\n    members {\n        2001:db8:90::10:443 { address 2001:db8:90::10 }\n    }\n}\nltm snatpool SNAT_V6 {\n    members {\n        2001:db8:90::1\n    }\n}\nltm virtual VS_V6 {\n    destination 2001:db8:90::100.443\n    ip-protocol tcp\n    pool POOL_V6\n    source-address-translation {\n        pool SNAT_V6\n        type snat\n    }\n}\n"
+    },
+    {
+      "name": "haproxy-tail-lb1",
+      "platform": "HAPROXY",
+      "config": "frontend fe_web\n    bind 10.67.1.10:80\n    default_backend be_web\nbackend be_web\n    server web1 10.67.2.10:80 check\n"
+    },
+    {
+      "name": "huawei-tail-r1",
+      "platform": "HUAWEI_VRP",
+      "config": "sysname huawei-tail-r1\n#\ninterface GigabitEthernet0/0/1\n ip address 10.62.1.1 255.255.255.0\n ipv6 address 2001:db8:6201::1/64\n#\n"
+    },
+    {
+      "name": "frr-tail-r1",
+      "platform": "FRR",
+      "config": "hostname frr-tail-r1\ninterface eth0\n ip address 10.63.0.1/24\nrouter ospf\n ospf router-id 10.255.63.1\n network 10.63.0.0/24 area 0\n"
+    },
+    {
+      "name": "linux-tail-gw1",
+      "platform": "LINUX",
+      "config": "ip link set dev eth0 up\nip link set dev eth1 up\nip addr add 10.70.1.1/24 dev eth0\nip addr add 2001:db8:7001::1/64 dev eth0\nip addr add 198.51.100.70/30 dev eth1\nip addr add 2001:db8:7002::1/64 dev eth1\nip route add default via 198.51.100.71 dev eth1\nip rule add priority 100 from 10.70.1.0/24 lookup 100\nip neigh show\nip addr show\nip route show\nip rule show\ntc monitor\ntc qdisc show\ntc class show\ntc filter show\ntc qdisc add dev eth0 root netem delay 50 loss 2%\ntc qdisc add dev eth1 root netem delay 10ms loss 1.%\n# Generated by iptables-save\n*nat\n:PREROUTING ACCEPT [0:0]\n:POSTROUTING ACCEPT [0:0]\n-A PREROUTING -i eth1 -d 198.51.100.70 -p tcp --dport 8080 -j DNAT --to-destination 10.70.1.10:80\n-A POSTROUTING -o eth1 -s 10.70.1.0/24 -p udp --sport 5060 -j SNAT --to-source 198.51.100.70:5061\nCOMMIT\n*filter\n:FORWARD DROP [0:0]\n-A FORWARD -i eth0 -s 10.70.1.0/24 -d 10.70.2.0/24 -m dscp --dscp 46 -m mark --mark 0x10 -j ACCEPT\n-A FORWARD -i eth9 -s 10.70.9.0/24 -j ACCEPT\nCOMMIT\n# Generated by ip6tables-save\n*filter\n:FORWARD DROP [0:0]\n-A FORWARD -i eth9 -s 2001:db8:7009::/64 -j ACCEPT\nCOMMIT\n"
+    }
+  ],
+  "firewall_manager": {
+    "panorama_json": {
+      "device_groups": [
+        {
+          "name": "Shared",
+          "zones": ["trust", "untrust"],
+          "addresses": [
+            { "name": "pan-arr-src", "ip_netmask": "10.91.1.0/24" }
+          ],
+          "pre_rules": [
+            {
+              "name": "allow-arr-dg",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["pan-arr-src"],
+              "dst_addresses": ["any"],
+              "services": ["application-default"],
+              "action": "allow"
+            }
+          ]
+        }
+      ],
+      "devices": [
+        {
+          "name": "pan-arr-fw1",
+          "device_group": "Shared",
+          "interfaces": [
+            { "name": "ethernet1/1", "ip": "10.91.1.1/24", "zone": "trust" },
+            { "name": "ethernet1/2", "ip": "10.91.2.1/24", "zone": "untrust" }
+          ]
+        }
+      ]
+    }
+  },
+  "layer1_edges": [
+    { "node1": "ios-tail-r1", "iface1": "HundredGigE1/0/1", "node2": "eos-tail-r1", "iface2": "Ethernet4" },
+    { "node1": "nxos-tail-r1", "iface1": "Ethernet1/2", "node2": "xr-tail-r1", "iface2": "GigabitEthernet0/0/0/1" }
+  ],
+  "checks": [
+    {
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["ios-tail-r1", "eos-tail-r1", "nxos-tail-r1", "xr-tail-r1"] },
+      "expect": {
+        "min_rows": 8
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": { "nodes": ["ios-tail-r1", "fgt-tail-fw1", "junos-tail-r1", "pan-arr-fw1"] },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": { "nodes": ["linux-tail-gw1", "junos-tail-r1"] },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": { "nodes": ["ios-tail-r1", "eos-tail-r1", "nxos-tail-r1", "xr-tail-r1", "junos-tail-r1", "fgt-tail-fw1", "procurve-tail-sw1", "aoscx-tail-sw1", "huawei-tail-r1"] },
+      "expect": {
+        "min_rows": 20
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_ios_bgp_peer_shutdown",
+      "condition": "ios_bgp_peer_admin_state",
+      "replace_cli": {
+        "device": "ios-tail-r1",
+        "target": " neighbor 10.10.4.2 activate",
+        "replacement": " neighbor 10.10.4.2 shutdown"
+      },
+      "checks": [
+        {
+          "question": "bgp_edges",
+          "params": { "nodes": ["ios-tail-r1"] },
+          "expect": {
+            "max_rows": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_fgt_policy_disable",
+      "condition": "fortios_policy_status_toggle",
+      "replace_cli": {
+        "device": "fgt-tail-fw1",
+        "target": "        set status enable",
+        "replacement": "        set status disable"
+      },
+      "checks": [
+        {
+          "question": "zone_policies",
+          "params": { "nodes": ["fgt-tail-fw1"] },
+          "expect": {
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}
