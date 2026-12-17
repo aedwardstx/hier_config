@@ -1,0 +1,172 @@
+{
+  "schema_version": 2,
+  "name": "sros_linux_frr_f5_a10_w4_mcdc",
+  "description": "Multi-vendor Wave 4 codec coverage scenario spanning Nokia SR OS (classic & MD-CLI IES/VPLS/VPRN/LDP/OSPF/BGP), Cumulus NCLU & FRR (globs, CLAG, EVPN-MH, PIM/IGMP, peer-groups, graceful-shutdown), Linux (ipset, iptables/ip6tables, nftables text & JSON, ip rule, tc), F5 TMSH+IMISH & BIG-IP (SNAT/pools/BGP/redistribute kernel), and A10 ACOS (SLB + BGP + as-path ACLs).",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "sros-pe1",
+      "platform": "NOKIA_SROS",
+      "config": "# Nokia SR OS Classic CLI - PE1\nconfigure system\n    name \"sros-pe1\"\n    time\n        sntp\n            shutdown\n        exit\n    exit\nexit all\n\nconfigure router\n    autonomous-system 65100\n    router-id 10.255.0.1\n    interface \"system\"\n        address 10.255.0.1/32\n        description \"System loopback\"\n        ip-mtu 1500\n        ipv6\n            address 2001:db8:ff::1/128\n        exit\n        no shutdown\n    exit\n    interface \"to-core\"\n        address 10.0.12.1/30\n        description \"Core MPLS uplink\"\n        mtu 9000\n        shutdown\n        no shutdown\n    exit\n    static-route-entry 10.99.0.0/24\n        next-hop 10.0.12.2 preference 10 tag 100\n            preference 15\n            tag 200\n            lsp \"lsp-to-p2\"\n        exit\n    exit\n    static-route-entry 2001:db8:99::/48\n        indirect 2001:db8:12::2\n            tunnel-next-hop\n                lsp \"lsp-v6-core\"\n            exit\n        exit\n    exit\n    static-route-entry 198.51.100.0/24\n        black-hole\n            preference 200\n        exit\n    exit\n    bgp\n        router-id 10.255.0.1\n        local-as 65100\n        family ipv4 ipv6 vpn-ipv4 vpn-ipv6\n        group \"ibgp-rr\"\n            type internal\n            family vpn-ipv4 vpn-ipv6\n            local-address 10.255.0.1\n            next-hop-self\n            import \"POL-RR-IN\"\n            export \"POL-RR-OUT\"\n            neighbor 10.255.0.2\n                peer-as 65100\n                local-address 10.255.0.1\n                next-hop-self\n                import \"NBR-IN\"\n                export \"NBR-OUT\"\n                no shutdown\n            exit\n        exit\n        group \"ebgp-peer\"\n            peer-as 65200\n            neighbor 10.0.12.2\n                shutdown\n            exit\n        exit\n        neighbor 10.0.12.6\n            peer-as 65201\n            no shutdown\n        exit\n    exit\n    ospf 0\n        router-id 10.255.0.1\n        area 0.0.0.0\n            interface \"system\"\n                passive\n            exit\n            interface \"to-core\"\n                metric 10\n            exit\n        exit\n        area 0.0.0.1\n            stub\n        exit\n        area 0.0.0.2\n            nssa\n        exit\n    exit\n    ldp\n        interface-parameters\n            interface \"to-core\"\n                no shutdown\n            exit\n        exit\n    exit\nexit all\n\nconfigure service\n    vpls 100 name \"VPLS-CORP\"\n        allow-ip-int-bind\n        sap 1/1/1:100\n            no shutdown\n        exit\n        sap 1/1/2\n        no shutdown\n    exit\n    vpls 101\n        service-name \"VPLS-SHUT\"\n        shutdown\n    exit\n    ies 200 name \"IES-CUST\"\n        interface \"ies-if1\"\n            address 10.10.200.1/24\n            sap 1/1/3:200\n            vpls \"VPLS-CORP\"\n            no shutdown\n        exit\n    exit\n    vprn 300 name \"VPRN-CORP\"\n        description \"Corporate MPLS L3VPN\"\n        route-distinguisher 65100:300\n        vrf-target target:65100:300\n        vrf-target import target:65100:301 export target:65100:302\n        autonomous-system 65100\n        router-id 10.30.0.1\n        interface \"ce-link\"\n            address 10.30.1.1/30\n            sap 1/1/4:300\n            no shutdown\n        exit\n        static-route-entry 10.30.99.0/24\n            next-hop 10.30.1.2\n        exit\n        bgp\n            neighbor 10.30.1.2\n                peer-as 65300\n            exit\n        exit\n        ospf 0\n            area 0.0.0.0\n                interface \"ce-link\"\n                    metric 20\n                exit\n            exit\n        exit\n    exit\n    vprn 301 name \"VPRN-NO-AUTOBIND\"\n        route-distinguisher 65100:301\n        vrf-target target:65100:301\n        auto-bind-tunnel\n            resolution disabled\n        exit\n    exit\nexit all\n\nconfigure filter\n    ip-filter 10\n        entry 10\n            action forward\n        exit\n        action drop\n    exit\nexit all\n"
+    },
+    {
+      "name": "sros-pe2",
+      "platform": "NOKIA_SROS",
+      "config": "# Nokia SR OS MD-CLI style snippet\nconfigure system name sros-pe2\nsystem {\n    name \"sros-pe2\"\n}\nrouter {\n    autonomous-system 65100\n    router-id 10.255.0.2\n    interface \"system\" {\n        address 10.255.0.2/32\n    }\n    interface \"to-pe1\" {\n        address 10.0.12.2/30\n    }\n}\nservice vpls 102 name \"VPLS-MD\" {\n    sap 1/1/1:102\n    no shutdown\n}\nfilter {\n    ip-filter 20 {\n        entry 10 {\n            action drop\n        }\n    }\n}\n"
+    },
+    {
+      "name": "cumulus-leaf1",
+      "platform": "CUMULUS",
+      "config": "net add hostname cumulus-leaf1\nnet add loopback lo ip address 10.255.0.11/32\nnet add loopback lo pim\nnet add interface swp1-3,5-6 mtu 9216\nnet add interface swp1 ip address 10.1.1.1/30\nnet add interface swp1 ip address 2001:db8:1::1/64\nnet add interface swp1 pim\nnet add interface swp1 igmp\nnet add interface swp2 vrf tenant1\nnet add interface swp2 alias Uplink to spine\nnet add interface peerlink.4096 clag backup-ip 10.255.255.2 vrf mgmt\nnet add interface peerlink.4096 clag peer-ip 169.254.1.2\nnet add interface peerlink.4096 clag sys-mac 44:38:39:ff:01:01\nnet add bond bond1 bond slaves swp10-11\nnet add bond bond1 clag id 10\nnet add bond bond1 bond lacp-bypass-allow\nnet add bond bond2 evpn mh es-sys-mac 44:38:39:ff:02:02\nnet add bond bond2 evpn mh es-id 03:44:38:39:ff:00:01:00:00:01\nnet add bond bond2 evpn mh es-df-pref 50000\nnet add interface swp12 evpn mh uplink\nnet add interface swp12 evpn mh es-id 42\nnet add evpn mh\nnet add vlan 100 ip address 10.100.0.1/24\nnet add vlan 100 vrf tenant1\nnet add vlan 100 pim\nnet add vrf tenant1 vni 104001\nnet add vxlan vni10,4001 vxlan id 10010\nnet add vxlan vni10,4001 vxlan local-tunnelip 10.255.0.11\nnet add vxlan vni10 bridge access 100\nnet add routing route 10.88.0.0/24 10.1.1.2 10\nnet add routing route 10.88.0.0/24 10.1.1.2 20\nnet add pim rp 10.255.0.100 239.0.0.0/8\nnet add pim register-accept-list PIM-ACL\nnet add bgp autonomous-system 65101\nnet add bgp router-id 10.255.0.11\nnet add bgp neighbor SPINE peer-group\nnet add bgp neighbor SPINE remote-as 65100\nnet add bgp neighbor swp1 interface peer-group SPINE\nnet add bgp neighbor 10.1.1.2 peer-group SPINE\nnet add bgp neighbor 10.1.1.6 remote-as 65200\nnet add bgp network 10.255.0.11/32\nnet add bgp ipv4 unicast network 10.100.0.0/24\nnet add bgp l2vpn evpn neighbor 10.1.1.2 activate\nnet add bgp l2vpn evpn advertise ipv4 unicast\nnet add bgp vrf tenant1 autonomous-system 65101\nnet add bgp vrf tenant1 network 10.100.0.0/24\n"
+    },
+    {
+      "name": "frr-leaf1",
+      "platform": "FRR",
+      "config": "frr defaults datacenter\nhostname frr-leaf1\n!\nvrf tenant1\n ip route 10.77.0.0/24 10.1.2.2 10\n exit-vrf\n!\nip route 10.78.0.0/24 10.1.2.2 eth0 15\nip route 10.79.0.0/24 eth0\nip route 198.51.100.0/24 blackhole\nip route 10.80.0.0/24 10.1.2.2 vrf tenant1 tag 42\n!\ninterface eth0 vrf tenant1\n ip address 10.1.2.1/30\n ipv6 address 2001:db8:2::1/64\n description Core uplink\n mtu 9000\n ip pim\n ip igmp\n no shutdown\n!\niface peerlink.4096\n address 169.254.1.1/30\n address 2001:db8:fe::1/64\n clagd-backup-ip 10.255.255.2 vrf mgmt\n clagd-peer-ip 169.254.1.2\n clagd-sys-mac 44:38:39:ff:01:02\n shutdown\n!\niface bond1\n bond-slaves swp1-2\n clag-id 1\n bond-lacp-bypass-allow\n evpn mh es-sys-mac 44:38:39:ff:03:03\n evpn mh es-id 10\n evpn mh es-df-pref 32767\n evpn mh uplink\n vrf tenant1\n!\nrouter pim\n rp 10.255.0.100 239.0.0.0/8\n register-accept-list PIM-ACL\n!\nip pim rp 10.255.0.101\nevpn mh\n!\nbgp community-list standard CL-GSHUT permit graceful-shutdown no-export no-advertise local-as no-peer 65100:100\nbgp community-list expanded CL-DENY deny 65100:.*\n!\nroute-map RM-IN permit 10\n match community CL-GSHUT\n set local-preference 200\n set metric 50\n set community graceful-shutdown additive\n!\nroute-map RM-OUT deny 20\n set community no-export\n!\nrouter bgp 65100\n bgp router-id 10.255.0.12\n bgp graceful-shutdown\n bgp bestpath as-path multipath-relax\n network 10.255.0.12/32\n aggregate-address 10.100.0.0/16 summary-only\n maximum-paths 8\n maximum-paths ibgp 4\n redistribute connected route-map RM-OUT\n redistribute static route-map RM-OUT\n redistribute ospf\n neighbor PG-IBGP peer-group\n neighbor PG-IBGP remote-as internal\n neighbor PG-IBGP description Internal peers\n neighbor PG-IBGP update-source lo\n neighbor PG-IBGP update-source 10.255.0.12\n neighbor PG-IBGP ebgp-multihop 2\n neighbor PG-IBGP ebgp-multihop\n neighbor PG-IBGP next-hop-self\n neighbor PG-IBGP route-reflector-client\n neighbor PG-IBGP send-community\n neighbor PG-IBGP default-originate\n neighbor PG-IBGP route-map RM-IN in\n neighbor PG-IBGP route-map RM-OUT out\n neighbor 10.255.0.2 peer-group PG-IBGP\n neighbor eth0 interface peer-group PG-IBGP\n neighbor 10.1.2.2 remote-as 65200\n neighbor 10.1.2.2 description External peer\n neighbor 10.1.2.2 update-source 10.1.2.1\n neighbor 10.1.2.2 update-source eth0\n neighbor 10.1.2.2 ebgp-multihop 3\n neighbor 10.1.2.2 ebgp-multihop\n neighbor 10.1.2.2 next-hop-self\n neighbor 10.1.2.2 route-reflector-client\n neighbor 10.1.2.2 send-community\n neighbor 10.1.2.2 activate\n neighbor 10.1.2.2 default-originate\n neighbor 10.1.2.2 route-map RM-IN in\n neighbor 10.1.2.2 route-map RM-OUT out\n neighbor 10.1.2.3 remote-as 65201\n neighbor 10.1.2.3 shutdown\n!\nrouter bgp 65100 vrf tenant1\n no bgp bestpath as-path multipath-relax\n neighbor PG-SHUT peer-group\n neighbor PG-SHUT shutdown\n!\nrouter ospf\n network 10.1.2.0/30 area 0.0.0.0\n!\n"
+    },
+    {
+      "name": "linux-text-fw",
+      "platform": "LINUX",
+      "config": "ip link add eth0 type dummy\nip link set eth0 up\nip addr add 10.40.0.1/24 dev eth0\nip addr add 2001:db8:40::1/64 dev eth0\nip link add eth1 type dummy\nip link set eth1 up\nip addr add 198.51.100.1/24 dev eth1\nip route add 10.40.99.0/24 via 10.40.0.254 dev eth0 metric 100\nip rule add pref 100 from 10.40.0.0/24 to 10.50.0.0/24 fwmark 0x10 iif eth0 lookup 100\nip rule add pref 200 from all to 198.51.100.0/24 blackhole\nip rule add pref 300 to 203.0.113.0/24 unreachable\nipset create CORP_NETS hash:net\nipset add CORP_NETS 10.40.0.0/24\nipset add CORP_NETS 2001:db8:40::/48\nipset create APP_PORTS hash:ip,port\nipset add APP_PORTS 10.40.0.10,tcp:443\ncreate ALL_CORP list:set\nadd ALL_CORP CORP_NETS\nadd ALL_CORP APP_PORTS\n# Generated by iptables-save\n*mangle\n-A PREROUTING -i eth0 -p tcp --dport 443 -j MARK --set-mark 0x10\n-A PREROUTING -i eth0 -p udp --dport 53 -j DSCP --set-dscp-class ef\nCOMMIT\n*nat\n-A PREROUTING -i eth1 -d 198.51.100.1/32 -p tcp --dport 443 -j DNAT --to-destination 10.40.0.10:8443\n-A POSTROUTING -o eth1 -s 10.40.0.0/24 -p tcp --sport 1024 -j SNAT --to-source 198.51.100.10:40000\n-A POSTROUTING -o eth1 -s 10.40.0.0/24 -j MASQUERADE\nCOMMIT\n*filter\n-A FORWARD -i eth0 -m set --match-set CORP_NETS src,dst -p tcp --dport 443 -j ACCEPT\n-A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n-A FORWARD -p tcp -m state --state NEW -j ACCEPT\n-A FORWARD -m conntrack --ctstate INVALID -j DROP\nCOMMIT\n# Generated by ip6tables-save\n*filter\n-A FORWARD -s 2001:db8:40::/48 -p ipv6-icmp -j ACCEPT\nCOMMIT\ntable inet filter {\n    set ALLOWED_NETS {\n        type ipv4_addr\n        elements = { 10.40.0.0/24, 10.41.0.0/24 }\n    }\n    set MULTILINE_V6 {\n        type ipv6_addr\n        elements = {\n            2001:db8:40::/48,\n            2001:db8:41::/48\n        }\n    }\n    chain input {\n        type filter hook input priority 0; policy drop;\n        iifname \"eth0\" ip saddr @ALLOWED_NETS tcp dport { 80, 443, 8000-8080 } ct state { established, related } accept\n        oifname \"eth1\" ip daddr @ALLOWED_NETS udp sport { 53, 123 } meta l4proto udp meta iifname \"eth0\" meta oifname \"eth1\" ip protocol tcp ip dscp ef ct state new accept\n        icmp accept\n        icmpv6 accept\n        ip daddr 198.51.100.1 dnat to 10.40.0.10:8080\n        ip saddr 10.40.0.0/24 snat to 198.51.100.10:40000\n        masquerade\n        meta mark set 0x10\n        ip dscp set af21\n        drop\n    }\n}\ntable ip6 filter6 {\n    chain forward6 {\n        type filter hook forward priority 0; policy drop;\n        ip6 saddr 2001:db8:40::/48 icmpv6 accept\n    }\n}\nnft add rule inet filter forward ip saddr 10.40.0.0/24 tcp dport 22 accept\ntc qdisc add dev eth0 root handle 1: htb default 30\ntc class add dev eth0 parent 1: classid 1:10 htb rate 100mbit ceil 200mbit burst 15k prio 1\ntc filter add dev eth0 protocol ip parent 1: pref 10 flower dst_ip 10.40.0.0/24 ip_proto tcp dst_port 443 flowid 1:10 action police rate 50mbit burst 10k drop\ntc filter add dev eth0 protocol ip parent 1: pref 20 u32 match ip dst 10.40.0.10/32 flowid 1:10 action mirred egress redirect dev eth1\n"
+    },
+    {
+      "name": "linux-nft-json",
+      "platform": "LINUX",
+      "config": "{\"nftables\": [{\"set\": {\"family\": \"inet\", \"name\": \"TRUSTED_V4\", \"table\": \"filter\", \"elem\": [\"10.60.0.1\", {\"prefix\": {\"addr\": \"10.60.0.0\", \"len\": 24}}, {\"prefix\": {\"addr\": \"2001:db8:60::\", \"len\": 48}}]}}, {\"chain\": {\"family\": \"ip\", \"table\": \"filter\", \"name\": \"input\", \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"ip6\", \"table\": \"filter6\", \"name\": \"input6\", \"policy\": \"drop\"}}, {\"rule\": {\"family\": \"ip\", \"table\": \"filter\", \"chain\": \"input\", \"expr\": [{\"match\": {\"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"eth0\"}}, {\"match\": {\"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"eth1\"}}, {\"match\": {\"left\": {\"meta\": {\"key\": \"l4proto\"}}, \"right\": \"tcp\"}}, {\"match\": {\"left\": {\"meta\": {\"key\": \"mark\"}}, \"right\": 16}}, {\"match\": {\"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}, \"right\": \"@TRUSTED_V4\"}}, {\"match\": {\"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"10.60.1.0\", \"len\": 24}}}}, {\"match\": {\"left\": {\"payload\": {\"protocol\": \"tcp\", \"field\": \"dport\"}}, \"right\": {\"set\": [80, 443, {\"range\": [8000, 8080]}]}}}, {\"match\": {\"left\": {\"payload\": {\"protocol\": \"tcp\", \"field\": \"sport\"}}, \"right\": {\"set\": [1024, {\"range\": [2000, 2010]}]}}}, {\"match\": {\"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": [\"established\", \"related\"]}}, {\"accept\": null}]}}, {\"rule\": {\"family\": \"ip\", \"table\": \"filter\", \"chain\": \"input\", \"expr\": [{\"match\": {\"left\": {\"meta\": {\"key\": \"l4proto\"}}, \"right\": 17}}, {\"match\": {\"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"protocol\"}}, \"right\": \"udp\"}}, {\"match\": {\"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"@TRUSTED_V4\"}}, {\"match\": {\"left\": {\"payload\": {\"protocol\": \"udp\", \"field\": \"dport\"}}, \"right\": 53}}, {\"match\": {\"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"ip\", \"table\": \"nat\", \"chain\": \"prerouting\", \"expr\": [{\"match\": {\"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"198.51.100.5\"}}, {\"dnat\": {\"addr\": \"10.60.0.10\", \"port\": 8080}}]}}, {\"rule\": {\"family\": \"ip\", \"table\": \"nat\", \"chain\": \"postrouting\", \"expr\": [{\"match\": {\"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}, \"right\": {\"prefix\": {\"addr\": \"10.60.0.0\", \"len\": 24}}}}, {\"snat\": {\"addr\": \"198.51.100.50\", \"port\": 40000}}]}}, {\"rule\": {\"family\": \"ip\", \"table\": \"nat\", \"chain\": \"postrouting\", \"expr\": [{\"match\": {\"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}, \"right\": {\"prefix\": {\"addr\": \"10.60.2.0\", \"len\": 24}}}}, {\"masquerade\": null}]}}, {\"rule\": {\"family\": \"ip\", \"table\": \"mangle\", \"chain\": \"prerouting\", \"expr\": [{\"mangle\": {\"key\": {\"meta\": {\"key\": \"mark\"}}, \"value\": 32}}]}}, {\"rule\": {\"family\": \"ip6\", \"table\": \"filter6\", \"chain\": \"input6\", \"expr\": [{\"match\": {\"left\": {\"payload\": {\"protocol\": \"ip6\", \"field\": \"saddr\"}}, \"right\": {\"prefix\": {\"addr\": \"2001:db8:60::\", \"len\": 48}}}}, {\"reject\": null}]}}]}"
+    },
+    {
+      "name": "f5-tmsh-edge1",
+      "platform": "F5_TMSH",
+      "config": "#TMSH-VERSION: 15.1.8\nsys global-settings {\n    hostname f5-tmsh-edge1\n}\nnet vlan /Common/VLAN100 {\n    tag 100\n}\nnet self /Common/self_100 {\n    address 192.0.2.1/24\n    address 2001:db8:2::1/64\n    vlan /Common/VLAN100\n}\nnet self /Common/self_200 {\n    address 192.0.2.100/24\n    vlan 200\n}\nnet self /Common/self_ext {\n    address 192.0.2.200/24\n    vlan /Common/EXTERNAL_UNDEF\n}\nnet route /Common/default_gw {\n    network default\n    gw 192.0.2.254\n}\nnet route /Common/v6_route {\n    network 2001:db8:99::/48\n    gw 2001:db8:2::254\n}\nnet route /Common/bh_route {\n    network 198.51.100.0/24\n    blackhole\n}\nltm monitor http /Common/mon_http {\n    defaults-from /Common/http\n}\nltm profile tcp /Common/custom_tcp {\n    defaults-from /Common/tcp\n}\nltm persistence source-addr /Common/custom_persist {\n    defaults-from /Common/source_addr\n}\nltm snatpool /Common/snat_pool_1 {\n    members {\n        192.0.2.50\n    }\n}\nltm snat /Common/standalone_snat {\n    translation 192.0.2.60\n    origins {\n        10.70.0.0/24 { }\n        10.70.1.5 { }\n    }\n}\nltm pool /Common/web_pool {\n    monitor /Common/mon_http\n    members {\n        /Common/10.70.0.10:80 {\n            address 10.70.0.10\n        }\n    }\n}\nltm virtual /Common/vip_web_v4 {\n    destination /Common/198.51.100.10:443\n    ip-protocol tcp\n    pool /Common/web_pool\n    snat automap\n    profiles {\n        /Common/tcp { }\n    }\n    persist {\n        /Common/source_addr { }\n    }\n}\nltm virtual /Common/vip_web_v6 {\n    destination /Common/2001:db8:100::10.443\n    ip-protocol tcp\n    pool /Common/web_pool\n    snatpool /Common/snat_pool_1\n}\nltm virtual /Common/vip_disabled {\n    destination /Common/198.51.100.11:80\n    ip-protocol tcp\n    pool /Common/web_pool\n    disabled\n}\nnet routing bgp /Common/tmsh_bgp {\n    local-as 65123\n    router-id 192.0.2.1\n    network 192.0.2.0/24\n    aggregate-address 198.51.100.0/24 summary-only\n    redistribute kernel route-map /Common/RM_VIPS\n    redistribute connected route-map /Common/RM_CONN\n    redistribute static route-map /Common/RM_STAT\n    redistribute ospf route-map /Common/RM_OSPF\n    neighbor {\n        192.0.2.2 {\n            remote-as 65234\n            description \"Upstream spine\"\n            ebgp-multihop 2\n            update-source /Common/self_100\n            next-hop-self\n            route-map /Common/RM_IN in\n            route-map /Common/RM_OUT out\n            prefix-list /Common/PL_IN in\n            prefix-list /Common/PL_OUT out\n        }\n    }\n}\nip prefix-list PL_VIPS seq 10 permit 198.51.100.0/24 ge 24 le 32\nip prefix-list PL_VIPS deny 10.0.0.0/8\nroute-map RM_VIPS permit 10\n match ip address prefix-list PL_VIPS\n set local-preference 150\n set metric 25\n set community 65123:100 additive\nroute-map RM_VIPS deny 20\nrouter bgp 65123\n bgp router-id 192.0.2.1\n network 192.0.2.0/24\n aggregate-address 198.51.100.0/24 summary-only\n redistribute kernel route-map RM_VIPS\n redistribute connected\n redistribute static\n redistribute ospf\n neighbor 192.0.2.3 remote-as 65235\n neighbor 192.0.2.3 description IMISH peer\n neighbor 192.0.2.3 next-hop-self\n neighbor 192.0.2.3 route-map RM_VIPS out\n"
+    },
+    {
+      "name": "f5-bigip-adc1",
+      "platform": "F5_BIGIP",
+      "config": "ltm snatpool /Common/sp_adc {\n    members {\n        10.80.0.50\n    }\n}\nltm snat /Common/snat_adc {\n    translation 10.80.0.60\n    origins {\n        10.80.1.0/24 { }\n        10.80.2.10 { }\n    }\n}\nltm profile http /Common/http_adc {\n    defaults-from /Common/http\n}\nltm persistence cookie /Common/cookie_adc {\n    defaults-from /Common/cookie\n}\nltm pool /Common/pool_adc {\n    members {\n        /Common/10.80.1.10:8080 {\n            address 10.80.1.10\n        }\n    }\n}\nltm virtual /Common/vs_adc_automap {\n    destination /Common/10.80.0.10:80\n    ip-protocol tcp\n    pool /Common/pool_adc\n    snat automap\n    profiles {\n        /Common/http_adc { }\n    }\n    persist {\n        /Common/cookie_adc { }\n    }\n}\nltm virtual /Common/vs_adc_pool {\n    destination /Common/10.80.0.11:443\n    ip-protocol tcp\n    pool /Common/pool_adc\n    snatpool /Common/sp_adc\n}\n"
+    },
+    {
+      "name": "a10-acos-adc1",
+      "platform": "A10_ACOS",
+      "config": "hostname a10-acos-adc1\ninterface ethernet 1\n  ip address 10.90.0.1 255.255.255.0\n!\nslb server srv1 10.90.0.10\n  port 80 tcp\n!\nslb service-group sg-web tcp\n  member srv1 80\n!\nslb virtual-server vip-web 203.0.113.10\n  port 80 tcp\n    service-group sg-web\n!\nip as-path access-list AS_ALLOW permit ^65200_\nip as-path access-list AS_ALLOW deny .*\n!\nrouter bgp 65190\n  bgp router-id 10.90.0.1\n  bgp bestpath as-path multipath-relax\n  bgp bestpath med missing-as-worst\n  bgp default local-preference 120\n  maximum-paths 4\n  network 10.90.0.0/24\n  network 10.91.0.0 mask 255.255.255.0\n  aggregate-address 10.90.0.0/23 summary-only\n  redistribute floating-ip\n  redistribute connected\n  redistribute static\n  neighbor 10.90.0.254 remote-as 65200\n  neighbor 10.90.0.254 update-source 10.90.0.1\n  neighbor 10.90.0.254 update-source ethernet1\n  neighbor 10.90.0.254 filter-list AS_ALLOW in\n  neighbor 10.90.0.254 filter-list AS_ALLOW out\n  neighbor 10.90.0.254 route-map RM_A10_IN in\n  neighbor 10.90.0.254 route-map RM_A10_OUT out\n  neighbor 10.90.0.254 activate\n!\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "sros-pe1",
+      "iface1": "to-core",
+      "node2": "sros-pe2",
+      "iface2": "to-pe1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "row_count": 9,
+        "rows": [
+          {
+            "node": "sros-pe1"
+          },
+          {
+            "node": "sros-pe2"
+          },
+          {
+            "node": "cumulus-leaf1"
+          },
+          {
+            "node": "frr-leaf1"
+          },
+          {
+            "node": "linux-text-fw"
+          },
+          {
+            "node": "linux-nft-json"
+          },
+          {
+            "node": "f5-tmsh-edge1"
+          },
+          {
+            "node": "f5-bigip-adc1"
+          },
+          {
+            "node": "a10-acos-adc1"
+          }
+        ]
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 20
+      }
+    },
+    {
+      "question": "bgp_peer_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "question": "virtual_servers",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "layer3_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          {
+            "node1": "sros-pe1",
+            "interface1": "to-core",
+            "node2": "sros-pe2",
+            "interface2": "to-pe1"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "sros-pe1",
+        "start_vrf": "default",
+        "src_ip": "10.0.12.1",
+        "dst_ip": "10.0.12.2",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_sros_pe1_to_core_shutdown",
+      "condition": "sros_pe1_to_core_admin_up",
+      "replace_cli": {
+        "device": "sros-pe1",
+        "target": "    interface \"to-core\"\n        address 10.0.12.1/30\n        description \"Core MPLS uplink\"\n        mtu 9000\n        shutdown\n        no shutdown\n    exit",
+        "replacement": "    interface \"to-core\"\n        address 10.0.12.1/30\n        description \"Core MPLS uplink\"\n        mtu 9000\n        shutdown\n    exit"
+      },
+      "checks": [
+        {
+          "question": "layer3_edges",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    }
+  ]
+}
