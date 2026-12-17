@@ -234,6 +234,23 @@ def rust_coverage(*, fail_under: int = 90) -> None:
 
 
 @app.command()
+def scenario_coverage(*, fail_under: int = 92) -> None:
+    """Run scenarios-only Rust coverage across all 8 production crates."""
+    _run("cargo llvm-cov clean --workspace")
+    _run(
+        "cargo llvm-cov --no-report --locked"
+        " --package hier_config_questions --test declarative_scenarios"
+    )
+    ignore = (
+        "(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/)"
+    )
+    _run(
+        f"cargo llvm-cov report --ignore-filename-regex '{ignore}'"
+        f" --fail-under-lines={fail_under}"
+    )
+
+
+@app.command()
 def yamllint() -> None:
     """Run yamllint to check YAML syntax."""
     _run(_yamllint_command())
