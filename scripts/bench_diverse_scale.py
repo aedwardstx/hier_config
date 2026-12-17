@@ -371,7 +371,7 @@ def _run_hier_heavy(
     from hier_config.experimental import Flow  # ruff: ignore[import-outside-top-level]
 
     t_dp0 = time.perf_counter()
-    snap.converge_dataplane()
+    snap.converge_dataplane(eager_fibs=True)
     stages["dataplane_converge"] = round(time.perf_counter() - t_dp0, 6)
     stages["routes"], counts["routes"] = _time_stage(
         lambda: len(snap.routes()),
@@ -486,7 +486,7 @@ def _run_hier_once(
         lambda: len(snap.edges("layer3")),
     )
     t_dp0 = time.perf_counter()
-    snap.converge_dataplane()
+    snap.converge_dataplane(eager_fibs=True)
     stages["dataplane_converge"] = round(time.perf_counter() - t_dp0, 6)
     stages["routes_spine01"], counts["routes_spine01"] = _time_stage(
         lambda: len(snap.routes(nodes=["spine-01"])),

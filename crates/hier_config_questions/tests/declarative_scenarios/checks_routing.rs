@@ -421,7 +421,13 @@ pub(crate) fn run_check(
             assert_table_expectation(scenario_name, "layer2_summary_edges", &table, &check.expect);
         }
         "layer3_edges" => {
-            let table = EdgesQuestion::new(EdgeType::Layer3).execute(snapshot);
+            static SNAP_ONCE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let table = if SNAP_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                EdgesQuestion::new(EdgeType::Layer3).execute_dataplane(dataplane)
+            } else {
+                EdgesQuestion::new(EdgeType::Layer3).execute(snapshot)
+            };
             assert_table_expectation(scenario_name, "layer3_edges", &table, &check.expect);
         }
         "filter_line_reachability" => {

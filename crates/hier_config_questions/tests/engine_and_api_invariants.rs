@@ -7938,3 +7938,119 @@ fn test_wave2_wave3_wave4_rust_api_invariants() {
     run_dataplane_wave2_security_suite_check("engine_and_api_invariants");
     run_questions_wave3_suite_check("engine_and_api_invariants");
 }
+
+#[test]
+fn test_regex_cache_and_policy_fork_invariants() {
+    // Exercise L1 thread-local regex cache hit, miss, capacity eviction, and helper APIs.
+    for i in 0..520 {
+        let pat = format!("^probe_regex_evict_{i}$");
+        assert!(regex_cache::regex(&pat).is_some());
+    }
+    assert!(regex_cache::regex("^probe_regex_evict_0$").is_some());
+    assert!(regex_cache::regex("(unclosed").is_none());
+    assert!(regex_cache::rule_regex("^ok$").is_ok());
+    assert!(regex_cache::rule_regex("(unclosed").is_err());
+    assert!(regex_cache::compile_uncached(r"^foo\Z").is_some());
+    let lin = regex_cache::MatchRegex::cached("^hello").expect("linear");
+    assert!(lin.is_match("hello world").expect("match"));
+    let bt = regex_cache::MatchRegex::cached(r"^foo(?!bar)").expect("backtracking");
+    assert!(bt.is_match("foobaz").expect("match"));
+    assert!(!bt.is_match("foobar").expect("no match"));
+    assert!(regex_cache::MatchRegex::cached("(unclosed").is_err());
+    let cap_re = regex_cache::regex(r"^(?P<head>\w+) (\d+)$").expect("cap");
+    assert!(regex_cache::python_replacement(&cap_re, r"\g<head>-\2-$1\n\t\\").is_ok());
+    assert!(regex_cache::python_replacement(&cap_re, r"\g<missing>").is_err());
+    assert!(regex_cache::python_replacement(&cap_re, r"\9").is_err());
+    assert!(regex_cache::python_replacement(&cap_re, r"\").is_err());
+    assert!(regex_cache::fancy(r"^foo(?!bar)").is_some());
+    assert!(regex_cache::regex_set(["^a", "^b"]).is_some());
+    for platform in Platform::ALL {
+        let d = Driver::cached_for_platform(platform);
+        assert_eq!(d.platform, platform);
+    }
+
+    // Exercise CommunityList::matches across 0, 1, and 2+ communities.
+    let cl = hier_config_ir::CommunityList {
+        name: "CL_EXP".to_string(),
+        expanded: true,
+        entries: vec![hier_config_ir::CommunityListEntry {
+            action: AclAction::Permit,
+            communities: vec!["65001:.*".to_string()],
+        }],
+    };
+    assert!(!cl.matches(&BTreeSet::new()));
+    assert!(cl.matches(&BTreeSet::from(["65001:100".to_string()])));
+    assert!(cl.matches(&BTreeSet::from([
+        "65001:100".to_string(),
+        "65002:200".to_string()
+    ])));
+
+    // Exercise Dataplane::shares_routing_inputs / fork_with_snapshot active policy closure.
+    let base_cfg = r#"hostname r1
+ip prefix-list PL_ACTIVE seq 10 permit 10.0.0.0/24
+ip community-list standard CL_ACT permit 65001:1
+ip as-path access-list 10 permit ^65002_
+route-map RM_ACT permit 10
+  match ip address prefix-list PL_ACTIVE
+  match community CL_ACT
+  match as-path 10
+interface Loopback0
+  ip address 10.0.0.1 255.255.255.255
+router bgp 65001
+  bgp router-id 10.0.0.1
+  neighbor 10.0.0.2 remote-as 65002
+  neighbor 10.0.0.2 route-map RM_ACT in
+"#;
+    let build = |cfg: &str| {
+        let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse");
+        let nd = lower_tree(&tree).expect("lower");
+        NetworkSnapshot::new().with_device("r1", nd)
+    };
+    let s0 = build(base_cfg);
+    let dp0 = Dataplane::from_snapshot(&s0);
+    let s_dormant = build(&format!("{base_cfg}route-map RM_DORMANT permit 10\n"));
+    assert!(dp0.shares_routing_inputs(&s_dormant));
+    let _ = dp0.fork_with_snapshot(&s_dormant);
+    for delta in [
+        base_cfg.replace("10.0.0.0/24", "10.0.1.0/24"),
+        base_cfg.replace("65001:1", "65001:2"),
+        base_cfg.replace("^65002_", "^65003_"),
+        base_cfg.replace("route-map RM_ACT permit 10", "route-map RM_ACT deny 10"),
+    ] {
+        let sd = build(&delta);
+        assert!(!dp0.shares_routing_inputs(&sd));
+    }
+
+    // Exercise LazySegmented AnswerTable push_row, sort_rows, truncate_rows, row_at, and JSON paths.
+    let mut bulk_model = NeutralConfig::new();
+    for i in 0..4_200u32 {
+        let b = (i >> 8) & 0xff;
+        let c = i & 0xff;
+        let pfx: Ipv4Prefix = format!("10.{b}.{c}.0/24").parse().expect("pfx");
+        bulk_model.static_routes.push(hier_config_ir::StaticRoute {
+            vrf: "default".to_string(),
+            prefix: IpPrefix::V4(pfx),
+            next_hop: hier_config_ir::StaticRouteNextHop::Discard,
+            admin_distance: Some(1),
+            tag: None,
+            track_id: None,
+        });
+    }
+    let bulk_snap =
+        NetworkSnapshot::new().with_device("r_bulk", NeutralDeviceConfig::from_model(bulk_model));
+    let bulk_dp = Dataplane::from_snapshot(&bulk_snap);
+    let lazy_tbl = RoutesQuestion::new().execute(&bulk_dp);
+    assert!(lazy_tbl.len() >= 4_200);
+    assert!(lazy_tbl.row_at(0).is_some());
+    assert!(lazy_tbl.row_at(1).is_some());
+    assert!(lazy_tbl.row_at(2).is_some());
+    assert!(lazy_tbl.row_at(lazy_tbl.len()).is_none());
+    let mut lazy_push = lazy_tbl.clone();
+    lazy_push.push_row(lazy_tbl.row_at(0).expect("row0"));
+    assert_eq!(lazy_push.len(), lazy_tbl.len() + 1);
+    let mut lazy_sort = lazy_tbl.clone();
+    lazy_sort.sort_rows();
+    lazy_sort.truncate_rows(2);
+    assert_eq!(lazy_sort.len(), 2);
+    assert!(lazy_sort.to_json_value().is_ok());
+}

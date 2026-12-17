@@ -1371,10 +1371,14 @@ class NetworkSnapshot:
         r"""
         Compares two IPv4 ACLs (`filter_a` vs `filter_b`) on `node` via symbolic BDD equivalence.
         """
-    def converge_dataplane(self) -> None:
+    def converge_dataplane(self, *, eager_fibs: builtins.bool = False) -> None:
         r"""
         Eagerly converges the control plane and compiles forwarding tables (FIBs)
         for this snapshot, caching the resulting dataplane for subsequent queries.
+        Pre-converges and caches the [`Dataplane`] for this snapshot.
+
+        Pass `eager_fibs=True` to eagerly compile all per-`(device, vrf)` FIB tries
+        during convergence rather than lazily on first forwarding query.
         """
     def differential_compare_filters(
         self,

@@ -7,7 +7,7 @@ use crate::models::{
 };
 use crate::regex_cache::{MatchRegex, python_replacement, rule_regex};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 /// Collection of all rule sets for a platform driver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +260,10 @@ impl Driver {
     /// assert!(!driver.rules.idempotent_commands.is_empty());
     /// ```
     pub fn for_platform(platform: Platform) -> Self {
+        (*Self::cached_for_platform(platform)).clone()
+    }
+
+    fn build_for_platform(platform: Platform) -> Self {
         #[derive(Deserialize)]
         struct PlatformData {
             #[serde(default)]
@@ -292,35 +296,48 @@ impl Driver {
         }
     }
 
+    pub(crate) const fn platform_index(platform: Platform) -> usize {
+        match platform {
+            Platform::AristaEos => 0,
+            Platform::ArubaAoscx => 1,
+            Platform::CiscoIos => 2,
+            Platform::CiscoNxos => 3,
+            Platform::CiscoXr => 4,
+            Platform::FortinetFortios => 5,
+            Platform::Generic => 6,
+            Platform::HpComware5 => 7,
+            Platform::HpProcurve => 8,
+            Platform::HuaweiVrp => 9,
+            Platform::JuniperJunos => 10,
+            Platform::NokiaSrl => 11,
+            Platform::RuckusFastiron => 12,
+            Platform::Vyos => 13,
+        }
+    }
+
     /// Returns a cached, shared [`Driver`] for `platform`.
     ///
-    /// `for_platform` deserializes the platform's entire embedded rules JSON on every
-    /// call. Call sites that only need a driver's syntax (e.g. negation/declaration
-    /// prefixes) rather than a one-off owned `Driver` — such as the per-call
-    /// `driver_swap_negation` Python binding — should use this instead so the
-    /// deserialization happens once per platform for the life of the process.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal cache lock is poisoned, which only happens if another
-    /// thread already panicked while holding it.
+    /// Deserializes each platform's embedded rules JSON at most once per process
+    /// using a lock-free `OnceLock` table.
     pub fn cached_for_platform(platform: Platform) -> Arc<Self> {
-        static CACHE: OnceLock<RwLock<std::collections::HashMap<Platform, Arc<Driver>>>> =
-            OnceLock::new();
-        let cache = CACHE.get_or_init(|| RwLock::new(std::collections::HashMap::new()));
-
-        if let Some(driver) = cache.read().unwrap().get(&platform) {
-            return Arc::clone(driver);
-        }
-
-        let driver = Arc::new(Self::for_platform(platform));
-        Arc::clone(
-            cache
-                .write()
-                .unwrap()
-                .entry(platform)
-                .or_insert_with(|| driver),
-        )
+        static CACHE: [OnceLock<Arc<Driver>>; 14] = [
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+        ];
+        let idx = Self::platform_index(platform);
+        Arc::clone(CACHE[idx].get_or_init(|| Arc::new(Self::build_for_platform(platform))))
     }
 
     /// Strips the negation prefix from `text`.

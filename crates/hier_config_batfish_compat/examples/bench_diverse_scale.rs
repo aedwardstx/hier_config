@@ -18,6 +18,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use hier_config_batfish_compat::{BatfishSnapshotLoader, SnapshotLoadConfig};
@@ -164,7 +165,7 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
 
     let t0 = Instant::now();
     let loaded = snap_loader.load(dir).map_err(|e| e.to_string())?;
-    let snapshot = loaded.snapshot;
+    let snapshot = Arc::new(loaded.snapshot);
     stages.insert(
         "load_and_lower".to_owned(),
         round6(t0.elapsed().as_secs_f64()),
@@ -172,7 +173,8 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
     counts.insert("devices".to_owned(), snapshot.devices().len().into());
 
     let dp_start = Instant::now();
-    let dp = Dataplane::from_snapshot(&snapshot);
+    let topology = Arc::new(snapshot.synthesize());
+    let dp = Dataplane::from_snapshot_arc_with_topology(Arc::clone(&snapshot), topology, false);
     stages.insert(
         "dataplane_converge".to_owned(),
         round6(dp_start.elapsed().as_secs_f64()),
@@ -418,7 +420,7 @@ fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
 
     let t0 = Instant::now();
     let loaded = snap_loader.load(dir).map_err(|e| e.to_string())?;
-    let snapshot = loaded.snapshot;
+    let snapshot = Arc::new(loaded.snapshot);
     stages.insert(
         "load_and_lower".to_owned(),
         round6(t0.elapsed().as_secs_f64()),
@@ -426,7 +428,8 @@ fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
     counts.insert("devices".to_owned(), snapshot.devices().len().into());
 
     let dp_start = Instant::now();
-    let dp = Dataplane::from_snapshot(&snapshot);
+    let topology = Arc::new(snapshot.synthesize());
+    let dp = Dataplane::from_snapshot_arc_with_topology(Arc::clone(&snapshot), topology, false);
     stages.insert(
         "dataplane_converge".to_owned(),
         round6(dp_start.elapsed().as_secs_f64()),
@@ -580,7 +583,7 @@ fn run_scale_once(
 
     let t0 = Instant::now();
     let loaded = snap_loader.load(dir).map_err(|e| e.to_string())?;
-    let snapshot = loaded.snapshot;
+    let snapshot = Arc::new(loaded.snapshot);
     stages.insert(
         "load_and_lower".to_owned(),
         round6(t0.elapsed().as_secs_f64()),
@@ -591,8 +594,9 @@ fn run_scale_once(
     }
 
     let l3_start = Instant::now();
+    let topology = Arc::new(snapshot.synthesize());
     let l3_edges = EdgesQuestion::new(EdgeType::Layer3)
-        .execute(&snapshot)
+        .execute_with_topology(&snapshot, &topology)
         .len();
     stages.insert(
         "layer3Edges".to_owned(),
@@ -601,11 +605,7 @@ fn run_scale_once(
     counts.insert("l3_edges".to_owned(), l3_edges.into());
 
     let dp_start = Instant::now();
-    let dp = if lazy_fibs {
-        Dataplane::from_snapshot_lazy(&snapshot)
-    } else {
-        Dataplane::from_snapshot(&snapshot)
-    };
+    let dp = Dataplane::from_snapshot_arc_with_topology(Arc::clone(&snapshot), topology, lazy_fibs);
     stages.insert(
         "dataplane_converge".to_owned(),
         round6(dp_start.elapsed().as_secs_f64()),
@@ -1011,7 +1011,7 @@ fn run_scale_once(
     if delta_dir.exists() {
         let diff_start = Instant::now();
         let delta_loaded = snap_loader.load(&delta_dir).map_err(|e| e.to_string())?;
-        let mut forked = snapshot.clone();
+        let mut forked = (*snapshot).clone();
         for (name, dev) in delta_loaded.snapshot.devices() {
             forked = forked.with_device(name.clone(), dev.clone());
         }

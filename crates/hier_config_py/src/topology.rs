@@ -383,13 +383,22 @@ impl PyNetworkSnapshot {
     }
 
     pub(crate) fn dataplane(&self, py: Python<'_>) -> PyResult<Dataplane> {
+        self.dataplane_with_mode(py, true)
+    }
+
+    pub(crate) fn dataplane_with_mode(
+        &self,
+        py: Python<'_>,
+        lazy_fibs: bool,
+    ) -> PyResult<Dataplane> {
         if let Some(dp) = self.cached_dataplane.read_py()?.as_ref() {
             return Ok(dp.clone());
         }
         let snapshot = self.snapshot_clone()?;
         let topology = self.synthesized_topology(py)?;
-        let dp =
-            py.detach(move || Dataplane::from_snapshot_arc_with_topology(snapshot, topology, true));
+        let dp = py.detach(move || {
+            Dataplane::from_snapshot_arc_with_topology(snapshot, topology, lazy_fibs)
+        });
         *self.cached_dataplane.write_py()? = Some(dp.clone());
         Ok(dp)
     }
@@ -645,6 +654,7 @@ impl PyNetworkSnapshot {
     /// endpoint resolutions on this snapshot and invalidates cached dataplane state.
     #[pyo3(signature = (resolutions))]
     #[gen_stub(override_return_type(type_repr="None", imports=()))]
+    #[allow(clippy::type_complexity)]
     fn set_isdb_resolutions(
         &self,
         #[gen_stub(override_type(type_repr="dict[str, list[tuple[str, str, tuple[int, int] | None]]]", imports=()))]
@@ -1857,8 +1867,13 @@ impl PyNetworkSnapshot {
 
     /// Eagerly converges the control plane and compiles forwarding tables (FIBs)
     /// for this snapshot, caching the resulting dataplane for subsequent queries.
-    fn converge_dataplane(&self, py: Python<'_>) -> PyResult<()> {
-        let _ = self.dataplane(py)?;
+    /// Pre-converges and caches the [`Dataplane`] for this snapshot.
+    ///
+    /// Pass `eager_fibs=True` to eagerly compile all per-`(device, vrf)` FIB tries
+    /// during convergence rather than lazily on first forwarding query.
+    #[pyo3(signature = (*, eager_fibs = false))]
+    fn converge_dataplane(&self, py: Python<'_>, eager_fibs: bool) -> PyResult<()> {
+        let _ = self.dataplane_with_mode(py, !eager_fibs)?;
         Ok(())
     }
 

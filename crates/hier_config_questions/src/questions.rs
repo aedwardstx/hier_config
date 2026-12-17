@@ -1076,11 +1076,12 @@ impl ReachabilityQuestion {
                     continue;
                 }
                 let traces = trace_engine.trace(start, witness);
-                let row_verdict = if has_any_residuals {
-                    UnknownsLedger::for_traces(snapshot, &traces).verdict
-                } else {
-                    EpistemicVerdict::Proven
-                };
+                let row_verdict =
+                    if has_any_residuals && traces_touch_residual_device(snapshot, &traces) {
+                        UnknownsLedger::for_traces(snapshot, &traces).verdict
+                    } else {
+                        EpistemicVerdict::Proven
+                    };
                 let sample_hops = traces
                     .iter()
                     .find(|t| t.disposition == disp)
@@ -1138,7 +1139,9 @@ impl ReachabilityQuestion {
                         }
                         if let Some(witness) = HeaderSpace::sat_flow(&arena, bdd) {
                             let traces = trace_engine.trace(start, witness);
-                            let row_verdict = if has_any_residuals {
+                            let row_verdict = if has_any_residuals
+                                && traces_touch_residual_device(snapshot, &traces)
+                            {
                                 UnknownsLedger::for_traces(snapshot, &traces).verdict
                             } else {
                                 EpistemicVerdict::Proven
@@ -1237,6 +1240,19 @@ impl ReachabilityQuestion {
         }
         None
     }
+}
+
+fn traces_touch_residual_device(snapshot: &NetworkSnapshot, traces: &[Trace]) -> bool {
+    traces.iter().any(|t| {
+        t.hops.iter().any(|h| {
+            snapshot.devices().get(&h.node).is_some_and(|d| {
+                d.residual
+                    .tree
+                    .get(d.residual.tree.root)
+                    .is_some_and(|root| !root.children.is_empty())
+            })
+        })
+    })
 }
 
 /// Batfish-analogous two-snapshot `differentialReachability` question.

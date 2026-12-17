@@ -2269,6 +2269,11 @@ impl BgpPrecomputedContext {
         let ip_owner_index = build_ip_owner_index(snapshot);
         let direct_l3_pairs = build_direct_l3_pairs(topology);
         let has_external_announcements = !snapshot.external_bgp_announcements().is_empty();
+        let ext_ann_targets: FxHashSet<(&str, &str)> = snapshot
+            .external_bgp_announcements()
+            .iter()
+            .map(|ann| (ann.dst_node.as_str(), ann.dst_vrf.as_str()))
+            .collect();
         let mut processes = Vec::new();
         let mut peer_dependents_by_key: FxHashMap<NodeVrfKey, Vec<usize>> = FxHashMap::default();
         let mut rib_dependents_by_key: FxHashMap<NodeVrfKey, Vec<usize>> = FxHashMap::default();
@@ -2342,7 +2347,9 @@ impl BgpPrecomputedContext {
                         .values()
                         .any(|n| n.add_path_send || n.advertise_external)
                     || bgp.peer_groups.values().any(|g| g.add_path_send);
-                let stub_env_ok = !has_external_announcements
+                let proc_has_ext_ann =
+                    ext_ann_targets.contains(&(device_name.as_str(), bgp.vrf.as_str()));
+                let stub_env_ok = !proc_has_ext_ann
                     && !needs_all_overrides
                     && !device_has_other_dynamic
                     && model.bgp_processes.len() == 1
@@ -2390,10 +2397,13 @@ impl BgpPrecomputedContext {
                                             .iter()
                                             .filter(|pb| &pb.vrf == cand_vrf)
                                             .all(|pb| {
-                                                pb.neighbors.values().all(|pn| {
-                                                    pn.allowas_in.unwrap_or(0) == 0
-                                                        && !pn.route_reflector_client
-                                                })
+                                                pb.neighbors
+                                                    .values()
+                                                    .filter(|pn| pn.remote_as == Some(bgp.local_as))
+                                                    .all(|pn| {
+                                                        pn.allowas_in.unwrap_or(0) == 0
+                                                            && !pn.route_reflector_client
+                                                    })
                                             })
                                     })
                             })
@@ -2637,7 +2647,12 @@ fn evaluate_bgp_process(
         );
     }
 
-    if bctx.has_external_announcements {
+    if bctx.has_external_announcements
+        && snapshot
+            .external_bgp_announcements()
+            .iter()
+            .any(|ann| ann.dst_node == *device_name && ann.dst_vrf == *vrf)
+    {
         let nbrs: Vec<BgpNeighbor> = p
             .effective_neighbors
             .iter()
@@ -2649,6 +2664,7 @@ fn evaluate_bgp_process(
             bgp,
             &nbrs,
             snapshot,
+            nh_cache,
             attr_cache,
             &mut candidates,
         );
@@ -2792,6 +2808,7 @@ pub(crate) fn compute_single_vrf_bgp_backup_rib(
                 bgp,
                 &effective_neighbors,
                 snapshot,
+                &mut nh_cache,
                 &mut attr_cache,
                 &mut candidates,
             );
@@ -3747,12 +3764,14 @@ fn apply_external_bgp_import_filters(
 }
 
 /// Collects explicit neighbors plus dynamically matched peers from `bgp.dynamic_peer_ranges`.
+#[allow(clippy::too_many_arguments)]
 fn collect_external_bgp_announcements(
     device_name: &str,
     device_model: &NeutralConfig,
     bgp: &BgpProcess,
     effective_neighbors: &[BgpNeighbor],
     snapshot: &NetworkSnapshot,
+    nh_cache: &mut BgpNhResolutionCache,
     attr_cache: &mut BgpAttrCache,
     candidates: &mut FxHashMap<IpPrefix, Vec<ConvBgpRoute>>,
 ) {
@@ -3770,7 +3789,7 @@ fn collect_external_bgp_announcements(
         }
 
         let canonical_net = canonical_prefix(ann.network);
-        if is_local_active_interface_ip(device_model, &bgp.vrf, ann.next_hop_ip) {
+        if nh_cache.is_local_active_ip(device_model, &bgp.vrf, ann.next_hop_ip) {
             continue;
         }
         if let Some(limit) = bgp.maxas_limit
@@ -3803,7 +3822,7 @@ fn collect_external_bgp_announcements(
             ctx.local_preference = 0;
         }
         let final_nh = ctx.next_hop.unwrap_or(ann.next_hop_ip);
-        if is_local_active_interface_ip(device_model, &bgp.vrf, final_nh) {
+        if nh_cache.is_local_active_ip(device_model, &bgp.vrf, final_nh) {
             continue;
         }
         let attrs = attr_cache.intern_owned(ctx.as_path, Vec::new(), ctx.communities);

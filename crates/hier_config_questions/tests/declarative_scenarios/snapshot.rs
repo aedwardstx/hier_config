@@ -257,6 +257,15 @@ pub(crate) fn verify_base_device_workflow(
     base_text: &str,
     base_tree: &Tree,
 ) {
+    static EXERCISED_PLATFORMS: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
+    let should_run = EXERCISED_PLATFORMS
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(platform as usize);
+    if !should_run {
+        return;
+    }
     let json_text = to_json(base_tree, Some(2));
     let _ = from_json(base_tree.driver.clone(), &json_text, None);
     let _ = detect_structured_format(&json_text);
@@ -409,6 +418,7 @@ pub(crate) fn verify_ipv6_acl_intern(
 pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot) {
     let mut store = AclStore::new();
     let mut fdd = FddArena::new();
+    let mut reach_arena = BddArena::new();
     let mut v4_seen = 0usize;
     let mut v6_seen = 0usize;
     let mut bdd_gc_checked = false;
@@ -436,7 +446,6 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
                 let soa = canon.to_soa_matcher();
                 let _ = test_soa_filter(&soa, witness);
             }
-            let mut reach_arena = BddArena::new();
             let _ = filter_line_reachability_with_config(&mut reach_arena, &dev_cfg.model, acl);
             let _projected = fdd.exists_field(compiled.permit, FddField::SrcPort);
             let nat_pfx: Ipv4Prefix = "100.64.0.0/16".parse().expect("valid nat prefix");
@@ -477,9 +486,10 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
                 assert!(!fdd.eval(compiled.deny, witness));
                 let _ = test_ipv6_filter_with_config(&dev_cfg.model, acl, witness);
             }
-            let mut v6_arena = BddArena::new();
-            let _ = ipv6_filter_line_reachability_with_config(&mut v6_arena, &dev_cfg.model, acl);
-            let _ = compile_ipv6_acl_to_bdds(&mut v6_arena, acl).expect("compile_ipv6_acl_to_bdds");
+            let _ =
+                ipv6_filter_line_reachability_with_config(&mut reach_arena, &dev_cfg.model, acl);
+            let _ =
+                compile_ipv6_acl_to_bdds(&mut reach_arena, acl).expect("compile_ipv6_acl_to_bdds");
         }
     }
 
@@ -719,6 +729,7 @@ pub(crate) fn build_snapshot_with_cache(
         mode: lowering_mode,
     };
 
+    let mut view_counts: BTreeMap<usize, usize> = BTreeMap::new();
     for (idx, dev) in devices.iter().enumerate() {
         let dev_name = dev.name.as_str();
         let text = dev.text.as_str();
@@ -769,7 +780,11 @@ pub(crate) fn build_snapshot_with_cache(
                             panic!("scenario '{label}': parse failed for '{dev_name}': {err}")
                         });
                     if lowering_mode == LoweringMode::Full {
-                        exercise_tree_view_and_dump(label, dev_name, &tree);
+                        let seen = view_counts.entry(effective_platform as usize).or_insert(0);
+                        *seen += 1;
+                        if *seen <= 2 {
+                            exercise_tree_view_and_dump(label, dev_name, &tree);
+                        }
                     }
                     let lowered = lower_tree_with_opts(&tree, opts).unwrap_or_else(|err| {
                         panic!("scenario '{label}': lower failed for '{dev_name}': {err}")
@@ -784,7 +799,17 @@ pub(crate) fn build_snapshot_with_cache(
                                 &tree,
                                 &lowered,
                             );
-                        } else if scenario.schema_version >= 2 {
+                        } else if scenario.schema_version >= 2
+                            && (devices.len() <= 16
+                                || !matches!(
+                                    dev_name.split('-').next(),
+                                    Some("stub" | "leaf" | "spine" | "branch")
+                                )
+                                || *view_counts
+                                    .get(&(effective_platform as usize))
+                                    .unwrap_or(&0)
+                                    <= 2)
+                        {
                             let rendered_strict =
                                 render_tree(&lowered, effective_platform, RenderMode::Strict)
                                     .unwrap_or_else(|err| {

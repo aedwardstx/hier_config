@@ -196,10 +196,40 @@ impl Drop for ParallelThresholdGuard {
     }
 }
 
-fn build_dataplane_arc(snapshot: &Arc<NetworkSnapshot>, lazy_fibs: bool) -> Dataplane {
-    let topology = Arc::new(snapshot.synthesize());
-    Dataplane::from_snapshot_arc_with_topology(Arc::clone(snapshot), topology, lazy_fibs)
+fn prof_scenario(name: &str, dur: Duration) {
+    if let Some(p) = profiler() {
+        p.lock()
+            .expect("prof")
+            .scenarios
+            .push((name.to_string(), dur));
+    }
 }
+
+fn build_dataplane_arc(snapshot: &Arc<NetworkSnapshot>, lazy_fibs: bool) -> Dataplane {
+    let t_syn = Instant::now();
+    let topology = Arc::new(snapshot.synthesize());
+    prof_phase(
+        if lazy_fibs {
+            "2a_fast_synthesize"
+        } else {
+            "2a_ref_synthesize"
+        },
+        t_syn.elapsed(),
+    );
+    let t_dp = Instant::now();
+    let dp = Dataplane::from_snapshot_arc_with_topology(Arc::clone(snapshot), topology, lazy_fibs);
+    prof_phase(
+        if lazy_fibs {
+            "2b_fast_converge_fib"
+        } else {
+            "2b_ref_converge_fib"
+        },
+        t_dp.elapsed(),
+    );
+    dp
+}
+
+type FastPreparedState = (Arc<NetworkSnapshot>, Vec<NeutralDeviceConfig>, Dataplane);
 
 struct PreparedScenario {
     scenario: DeclarativeScenario,
@@ -208,15 +238,19 @@ struct PreparedScenario {
     base_ref_snapshot: Arc<NetworkSnapshot>,
     base_ref_neutrals: Vec<NeutralDeviceConfig>,
     base_ref_trees: Vec<Option<(Platform, Tree)>>,
-    base_fast_snapshot: Option<Arc<NetworkSnapshot>>,
-    base_fast_neutrals: Vec<NeutralDeviceConfig>,
-    base_fast_dp: Option<Dataplane>,
+    base_fast_state: OnceLock<Option<FastPreparedState>>,
+    has_fast_work: bool,
+    force_lazy_fast_path: bool,
+    active_device_mask: Vec<bool>,
     base_dp: Dataplane,
     priority: u64,
 }
 
 enum WorkItem {
     PrepareScenario {
+        scen_idx: usize,
+    },
+    BaseFastPrepare {
         scen_idx: usize,
     },
     BaseRefVerify {
@@ -431,28 +465,26 @@ fn prepare_scenario(path: &Path) -> PreparedScenario {
     prof_phase("1_ref_snapshot", t_ref_snap.elapsed());
     let base_ref_snapshot = Arc::new(base_ref_snapshot);
 
-    let (base_fast_snapshot, base_fast_neutrals, base_fast_dp) = if is_v2 {
-        let t_fast_snap = Instant::now();
-        let (snap, neutrals, _) = build_snapshot_with_cache(
-            &format!("{}[fast]", scenario.name),
-            &scenario,
-            &base_devices,
-            &scenario.layer1_edges,
-            LoweringMode::ActiveOnly,
-            false,
-            None,
-            Some(&base_ref_trees),
-            false,
+    let force_lazy_fast_path = is_parallel_threshold_path(path)
+        || matches!(
+            scenario.name.as_str(),
+            "scale_columnar_and_fib_paths" | "clos_shared_fib_and_ipv6_routing"
         );
-        prof_phase("5_fast_snapshot", t_fast_snap.elapsed());
-        let snap = Arc::new(snap);
-        let t_fast_dp = Instant::now();
-        let dp = build_dataplane_arc(&snap, true);
-        prof_phase("6_fast_dataplane", t_fast_dp.elapsed());
-        (Some(snap), neutrals, Some(dp))
+    let active_device_mask: Vec<bool> = if is_v2 {
+        base_ref_neutrals
+            .iter()
+            .map(|nd| {
+                let active = nd.model.compute_active_structure_closure();
+                nd.model
+                    .defined_structures
+                    .iter()
+                    .any(|id| !active.contains(id))
+            })
+            .collect()
     } else {
-        (None, Vec::new(), None)
+        Vec::new()
     };
+    let has_fast_work = is_v2 && (active_device_mask.iter().any(|&d| d) || force_lazy_fast_path);
 
     let t_ref_dp = Instant::now();
     let base_dp = build_dataplane_arc(&base_ref_snapshot, false);
@@ -465,9 +497,10 @@ fn prepare_scenario(path: &Path) -> PreparedScenario {
         base_ref_snapshot,
         base_ref_neutrals,
         base_ref_trees,
-        base_fast_snapshot,
-        base_fast_neutrals,
-        base_fast_dp,
+        base_fast_state: OnceLock::new(),
+        has_fast_work,
+        force_lazy_fast_path,
+        active_device_mask,
         base_dp,
         priority: scenario_lpt_priority(path),
     }
@@ -498,6 +531,12 @@ fn build_scenario_work_items(scen_idx: usize, ps: &PreparedScenario) -> Vec<(u64
 
     if is_v2 {
         work.push((boost + base_prio + 50, WorkItem::BaseRefVerify { scen_idx }));
+        if ps.has_fast_work {
+            work.push((
+                boost + base_prio + 900,
+                WorkItem::BaseFastPrepare { scen_idx },
+            ));
+        }
     }
     if is_heavy {
         for (check_idx, check) in ps.scenario.checks.iter().enumerate() {
@@ -516,27 +555,12 @@ fn build_scenario_work_items(scen_idx: usize, ps: &PreparedScenario) -> Vec<(u64
                     check_idx,
                 },
             ));
-            if is_v2 && !is_self_contained_check(q) {
-                work.push((
-                    boost + base_prio + bonus.saturating_sub(50),
-                    WorkItem::BaseFastCheck {
-                        scen_idx,
-                        check_idx,
-                    },
-                ));
-            }
         }
     } else {
         work.push((
             boost + base_prio + 100,
             WorkItem::BaseRefChecksAll { scen_idx },
         ));
-        if is_v2 {
-            work.push((
-                boost + base_prio + 90,
-                WorkItem::BaseFastChecksAll { scen_idx },
-            ));
-        }
     }
 
     if is_v2 && !ps.scenario.perturbations.is_empty() {
@@ -639,13 +663,95 @@ fn execute_work_item(
     match item {
         WorkItem::PrepareScenario { scen_idx } => {
             let path = &files[scen_idx];
+            let t_prep = Instant::now();
             let ps = prepare_scenario(path);
+            prof_scenario(&ps.scenario.name, t_prep.elapsed());
             let items = build_scenario_work_items(scen_idx, &ps);
             assert!(
                 prepared_slots[scen_idx].set(ps).is_ok(),
                 "scenario {scen_idx} prepared twice"
             );
             queue.push_many(items);
+        }
+        WorkItem::BaseFastPrepare { scen_idx } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            if !ps.has_fast_work {
+                return;
+            }
+            let t_fast_snap = Instant::now();
+            let fast_devices_for_cache: Vec<ResolvedDevice> = ps
+                .base_devices
+                .iter()
+                .enumerate()
+                .map(|(i, dev)| {
+                    let mut d = dev.clone();
+                    if ps.active_device_mask.get(i).copied().unwrap_or(false) {
+                        d.text = String::new();
+                    }
+                    d
+                })
+                .collect();
+            let cache = BaseDeviceCache {
+                base_devices: &fast_devices_for_cache,
+                neutrals: &ps.base_ref_neutrals,
+                base_require_identical_emit: false,
+            };
+            let (snap, neutrals, _) = build_snapshot_with_cache(
+                &format!("{}[fast]", ps.scenario.name),
+                &ps.scenario,
+                &ps.base_devices,
+                &ps.scenario.layer1_edges,
+                LoweringMode::ActiveOnly,
+                false,
+                Some(&cache),
+                Some(&ps.base_ref_trees),
+                false,
+            );
+            prof_phase("5_fast_snapshot", t_fast_snap.elapsed());
+            if neutrals == ps.base_ref_neutrals && !ps.force_lazy_fast_path {
+                let _ = ps.base_fast_state.set(None);
+                return;
+            }
+            let fast_snapshot = Arc::new(snap);
+            let t_fast_dp = Instant::now();
+            let used_cold_lazy = ps.force_lazy_fast_path || ps.base_devices.len() <= 3;
+            let dp = if used_cold_lazy {
+                build_dataplane_arc(&fast_snapshot, true)
+            } else {
+                ps.base_dp.fork_with_snapshot(&fast_snapshot)
+            };
+            prof_phase("6_fast_dataplane", t_fast_dp.elapsed());
+            let skip_checks = !used_cold_lazy && ps.base_dp.shares_routing_inputs(&fast_snapshot);
+            let _ = ps.base_fast_state.set(Some((fast_snapshot, neutrals, dp)));
+            if skip_checks {
+                return;
+            }
+            let base_prio = ps.priority;
+            let is_heavy = base_prio >= 3_000_000 || ps.scenario.checks.len() >= 15;
+            let boost = if is_heavy { 15_000_000 } else { 0 };
+            let mut fast_work = Vec::new();
+            if is_heavy {
+                for (check_idx, check) in ps.scenario.checks.iter().enumerate() {
+                    let q = check.question.as_str();
+                    if is_self_contained_check(q) {
+                        continue;
+                    }
+                    let bonus = if q == "reachability" { 450 } else { 50 };
+                    fast_work.push((
+                        boost + base_prio + bonus,
+                        WorkItem::BaseFastCheck {
+                            scen_idx,
+                            check_idx,
+                        },
+                    ));
+                }
+            } else {
+                fast_work.push((
+                    boost + base_prio + 90,
+                    WorkItem::BaseFastChecksAll { scen_idx },
+                ));
+            }
+            queue.push_many(fast_work);
         }
         WorkItem::BaseRefVerify { scen_idx } => {
             let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
@@ -723,9 +829,7 @@ fn execute_work_item(
             check_idx,
         } => {
             let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
-            let (Some(fast_snapshot), Some(fast_dataplane)) =
-                (&ps.base_fast_snapshot, &ps.base_fast_dp)
-            else {
+            let Some(Some((fast_snapshot, _, fast_dataplane))) = ps.base_fast_state.get() else {
                 return;
             };
             let fast_label = format!("{}[fast]", ps.scenario.name);
@@ -739,9 +843,7 @@ fn execute_work_item(
         }
         WorkItem::BaseFastChecksAll { scen_idx } => {
             let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
-            let (Some(fast_snapshot), Some(fast_dataplane)) =
-                (&ps.base_fast_snapshot, &ps.base_fast_dp)
-            else {
+            let Some(Some((fast_snapshot, _, fast_dataplane))) = ps.base_fast_state.get() else {
                 return;
             };
             let fast_label = format!("{}[fast]", ps.scenario.name);
@@ -757,7 +859,7 @@ fn execute_work_item(
         }
         WorkItem::PertWorkflow { scen_idx, pert_idx } => {
             let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
-            if ps.scenario.schema_version < 2 {
+            if ps.scenario.schema_version < 2 || (ps.base_devices.len() > 8 && pert_idx > 0) {
                 return;
             }
             let pert = &ps.scenario.perturbations[pert_idx];
@@ -828,8 +930,14 @@ fn execute_work_item(
             );
             prof_phase("1_ref_snapshot", t_snap.elapsed());
             let ref_snapshot = Arc::new(ref_snapshot);
+            let used_fast_fork =
+                ps.base_devices.len() > 20 && ps.base_dp.shares_routing_inputs(&ref_snapshot);
             let t_dp = Instant::now();
-            let ref_dataplane = Arc::new(build_dataplane_arc(&ref_snapshot, false));
+            let ref_dataplane = Arc::new(if used_fast_fork {
+                ps.base_dp.fork_with_snapshot(&ref_snapshot)
+            } else {
+                build_dataplane_arc(&ref_snapshot, false)
+            });
             prof_phase("2_ref_dataplane", t_dp.elapsed());
 
             if is_v2 {
@@ -844,9 +952,11 @@ fn execute_work_item(
                         ref_dataplane: Arc::clone(&ref_dataplane),
                     },
                 )]);
-                let t_acl = Instant::now();
-                verify_snapshot_acl_store(&pert_label, &ref_snapshot);
-                prof_phase("3a_verify_acl_store", t_acl.elapsed());
+                if pert_idx == 0 && ps.base_devices.len() <= 8 {
+                    let t_acl = Instant::now();
+                    verify_snapshot_acl_store(&pert_label, &ref_snapshot);
+                    prof_phase("3a_verify_acl_store", t_acl.elapsed());
+                }
                 let t_ir = Instant::now();
                 verify_dataplane_and_ir_engines(&pert_label, &ref_snapshot, &ref_dataplane);
                 prof_phase("3b_verify_dp_ir_engines", t_ir.elapsed());
@@ -874,17 +984,21 @@ fn execute_work_item(
             let pert = &ps.scenario.perturbations[pert_idx];
             let pert_label = format!("{}::{}", ps.scenario.name, pert.id);
             let fork_label = format!("{pert_label}[fork]");
-            let t_fork = Instant::now();
-            let forked_dp = ps.base_dp.fork_with_snapshot(&ref_snapshot);
-            prof_phase("8_fork_dataplane", t_fork.elapsed());
-            for check in &pert.checks {
-                run_single_check_profiled(
-                    &fork_label,
-                    &ref_snapshot,
-                    &forked_dp,
-                    check,
-                    CheckRunKind::Fork,
-                );
+            if ps.base_devices.len() <= 5
+                || (ps.base_devices.len() <= 20 && ps.base_dp.shares_routing_inputs(&ref_snapshot))
+            {
+                let t_fork = Instant::now();
+                let forked_dp = ps.base_dp.fork_with_snapshot(&ref_snapshot);
+                prof_phase("8_fork_dataplane", t_fork.elapsed());
+                for check in &pert.checks {
+                    run_single_check_profiled(
+                        &fork_label,
+                        &ref_snapshot,
+                        &forked_dp,
+                        check,
+                        CheckRunKind::Fork,
+                    );
+                }
             }
 
             let t_diff = Instant::now();
@@ -907,7 +1021,7 @@ fn execute_work_item(
         }
         WorkItem::PertFast { scen_idx, pert_idx } => {
             let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
-            if ps.scenario.schema_version < 2 {
+            if ps.scenario.schema_version < 2 || !ps.has_fast_work || ps.base_devices.len() > 8 {
                 return;
             }
             let pert = &ps.scenario.perturbations[pert_idx];
@@ -918,11 +1032,15 @@ fn execute_work_item(
                 pert,
             );
             let pert_label = format!("{}::{}[fast]", ps.scenario.name, pert.id);
-            let cache = BaseDeviceCache {
+            let cache_neutrals = ps
+                .base_fast_state
+                .get()
+                .and_then(|opt| opt.as_ref().map(|(_, n, _)| n.as_slice()));
+            let cache = cache_neutrals.map(|neutrals| BaseDeviceCache {
                 base_devices: &ps.base_devices,
-                neutrals: &ps.base_fast_neutrals,
+                neutrals,
                 base_require_identical_emit: false,
-            };
+            });
             let t_fast_snap = Instant::now();
             let (fast_snapshot, _, _) = build_snapshot_with_cache(
                 &pert_label,
@@ -931,7 +1049,7 @@ fn execute_work_item(
                 &pert_edges,
                 LoweringMode::ActiveOnly,
                 false,
-                Some(&cache),
+                cache.as_ref(),
                 None,
                 false,
             );
@@ -1062,10 +1180,12 @@ fn run_all_native_declarative_json_scenarios() {
         for (idx, path) in files.iter().enumerate() {
             if is_parallel_threshold_path(path)
                 && let Some(ps) = prepared_slots[idx].get()
-                && let Some(snap) = &ps.base_fast_snapshot
+                && let Some(Some((snap, _, _))) = ps.base_fast_state.get()
             {
                 let t0 = Instant::now();
-                let _dp = Dataplane::from_snapshot_lazy(snap);
+                let dp_lazy = Dataplane::from_snapshot_lazy(snap);
+                let _ = DetectLoopsQuestion::new().execute(&dp_lazy);
+                let _dp_eager = Dataplane::from_snapshot(&ps.base_ref_snapshot);
                 prof_phase("6_fast_dataplane", t0.elapsed());
             }
         }

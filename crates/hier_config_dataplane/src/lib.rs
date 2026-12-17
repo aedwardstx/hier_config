@@ -395,6 +395,14 @@ impl Dataplane {
         }
     }
 
+    /// Returns `true` when `delta_snapshot` has identical routing- and topology-relevant
+    /// inputs to `self.snapshot()`, meaning [`Self::fork_with_snapshot`] will reuse
+    /// `self`'s converged control-plane state and FIBs in `O(1)` via [`Arc`].
+    #[must_use]
+    pub fn shares_routing_inputs(&self, delta_snapshot: &NetworkSnapshot) -> bool {
+        routing_inputs_equal(&self.inner.snapshot, delta_snapshot)
+    }
+
     /// Incrementally forks this [`Dataplane`] onto `delta_snapshot`.
     ///
     /// When all routing- and topology-relevant inputs (L1/L2/L3 topology, interfaces,
@@ -1132,6 +1140,41 @@ fn routing_referenced_acls_equal(
     true
 }
 
+fn routing_referenced_policies_equal(
+    a: &hier_config_ir::NeutralConfig,
+    b: &hier_config_ir::NeutralConfig,
+) -> bool {
+    if a.prefix_lists == b.prefix_lists
+        && a.community_lists == b.community_lists
+        && a.as_path_lists == b.as_path_lists
+        && a.route_policies == b.route_policies
+    {
+        return true;
+    }
+    let active = a.compute_active_structure_closure();
+    for id in &active {
+        let matched = match id.kind {
+            hier_config_ir::StructureKind::RoutePolicy => {
+                a.route_policies.get(&id.name) == b.route_policies.get(&id.name)
+            }
+            hier_config_ir::StructureKind::PrefixList => {
+                a.prefix_lists.get(&id.name) == b.prefix_lists.get(&id.name)
+            }
+            hier_config_ir::StructureKind::CommunityList => {
+                a.community_lists.get(&id.name) == b.community_lists.get(&id.name)
+            }
+            hier_config_ir::StructureKind::AsPathAccessList => {
+                a.as_path_lists.get(&id.name) == b.as_path_lists.get(&id.name)
+            }
+            _ => true,
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
 fn neutral_config_l2_and_policy_equal(
     a: &hier_config_ir::NeutralConfig,
     b: &hier_config_ir::NeutralConfig,
@@ -1141,11 +1184,7 @@ fn neutral_config_l2_and_policy_equal(
         && a.vrfs == b.vrfs
         && a.vlans == b.vlans
         && a.interfaces.len() == b.interfaces.len();
-    let policy_ok = a.prefix_lists == b.prefix_lists
-        && a.community_lists == b.community_lists
-        && a.as_path_lists == b.as_path_lists
-        && a.route_policies == b.route_policies;
-    base_ok && policy_ok
+    base_ok && routing_referenced_policies_equal(a, b)
 }
 
 fn neutral_config_igp_equal(

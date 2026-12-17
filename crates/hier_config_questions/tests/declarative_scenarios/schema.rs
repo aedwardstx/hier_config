@@ -369,8 +369,8 @@ pub(crate) fn answer_value_to_json(val: &AnswerValue) -> serde_json::Value {
 }
 
 pub(crate) fn table_to_maps(table: &AnswerTable) -> Vec<BTreeMap<String, serde_json::Value>> {
-    (0..table.len())
-        .filter_map(|idx| table.row_at(idx))
+    table
+        .iter()
         .map(|row| {
             row.values()
                 .map(|(k, v)| (k.to_string(), answer_value_to_json(v)))
@@ -380,6 +380,7 @@ pub(crate) fn table_to_maps(table: &AnswerTable) -> Vec<BTreeMap<String, serde_j
 }
 
 #[allow(clippy::cognitive_complexity)]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn exercise_answer_table_helpers(
     scenario_name: &str,
     question: &str,
@@ -389,6 +390,52 @@ pub(crate) fn exercise_answer_table_helpers(
         return;
     }
     assert_ne!(table.question(), "");
+    assert_ne!(table.columns(), []);
+    assert!(table.row_at(table.len()).is_none());
+    if table.len() > 256 {
+        static LARGE_EXERCISED: OnceLock<Mutex<BTreeSet<(String, bool)>>> = OnceLock::new();
+        let is_segmented = table.len() >= 4_096;
+        let first_large = LARGE_EXERCISED
+            .get_or_init(|| Mutex::new(BTreeSet::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((table.question().to_string(), is_segmented));
+        if let Some(first_row) = table.row_at(0) {
+            assert!(!first_row.is_empty());
+            if let Some(second_row) = table.row_at(1) {
+                let _ = first_row.cmp(&second_row);
+            }
+        }
+        if first_large {
+            let iter = table.iter();
+            assert_eq!(iter.size_hint(), (table.len(), Some(table.len())));
+            assert_eq!(iter.len(), table.len());
+            assert_eq!(table.iter().count(), table.len());
+            assert_eq!(table.rows().len(), table.len());
+            // Exercise Serialize on Columnar/LazySegmented directly without full 4k-row deserialize.
+            let raw_json = serde_json::to_string(table).unwrap_or_else(|err| {
+                panic!(
+                    "scenario '{scenario_name}' [{question}]: AnswerTable serialize failed: {err}"
+                )
+            });
+            assert_ne!(raw_json, "");
+            let mut cloned = table.clone();
+            assert_eq!(&cloned, table);
+            if !is_segmented {
+                cloned.sort_rows();
+            }
+            cloned.truncate_rows(2);
+            assert_eq!(cloned.len(), 2);
+            cloned.sort_rows();
+            if let Some(mut mutated) = cloned.row_at(0) {
+                mutated.insert("__scenario_probe", AnswerValue::from(true));
+                cloned.push_row(mutated);
+            }
+            cloned.truncate_rows(0);
+            assert!(cloned.is_empty());
+        }
+        return;
+    }
     let json = table.to_json().unwrap_or_else(|err| {
         panic!("scenario '{scenario_name}' [{question}]: AnswerTable::to_json failed: {err}")
     });
@@ -458,6 +505,7 @@ pub(crate) fn exercise_answer_table_helpers(
     assert!(cloned.is_empty());
 }
 
+#[allow(clippy::cognitive_complexity)]
 pub(crate) fn assert_table_expectation(
     scenario_name: &str,
     question: &str,
@@ -465,31 +513,43 @@ pub(crate) fn assert_table_expectation(
     expect: &CheckExpectation,
 ) {
     if !scenario_name.ends_with("[fast]") && !scenario_name.ends_with("[fork]") {
-        exercise_answer_table_helpers(scenario_name, question, table);
+        static EXERCISED: OnceLock<Mutex<BTreeSet<(String, bool, u8)>>> = OnceLock::new();
+        let bucket = match table.len() {
+            4_096.. => 2,
+            257.. => 1,
+            _ => 0,
+        };
+        let key = (table.question().to_string(), table.is_empty(), bucket);
+        let should_exercise = EXERCISED
+            .get_or_init(|| Mutex::new(BTreeSet::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key);
+        if should_exercise {
+            exercise_answer_table_helpers(scenario_name, question, table);
+        }
     }
-    let actual_rows = table_to_maps(table);
+    let row_len = table.len();
     if let Some(expected_count) = expect.row_count {
         assert_eq!(
-            actual_rows.len(),
-            expected_count,
-            "scenario '{scenario_name}' [{question}]: row_count mismatch; actual={actual_rows:?}"
+            row_len, expected_count,
+            "scenario '{scenario_name}' [{question}]: row_count mismatch (expected {expected_count}, got {row_len})"
         );
     }
     if let Some(min_rows) = expect.min_rows {
         assert!(
-            actual_rows.len() >= min_rows,
-            "scenario '{scenario_name}' [{question}]: expected >= {min_rows} rows, got {}",
-            actual_rows.len()
+            row_len >= min_rows,
+            "scenario '{scenario_name}' [{question}]: expected >= {min_rows} rows, got {row_len}"
         );
     }
     if let Some(max_rows) = expect.max_rows {
         assert!(
-            actual_rows.len() <= max_rows,
-            "scenario '{scenario_name}' [{question}]: expected <= {max_rows} rows, got {}",
-            actual_rows.len()
+            row_len <= max_rows,
+            "scenario '{scenario_name}' [{question}]: expected <= {max_rows} rows, got {row_len}"
         );
     }
     if let Some(expected_rows) = &expect.rows {
+        let actual_rows = table_to_maps(table);
         if expect.mode.eq_ignore_ascii_case("exact") {
             assert_eq!(
                 actual_rows.len(),

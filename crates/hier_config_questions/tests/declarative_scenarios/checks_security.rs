@@ -119,7 +119,13 @@ pub(crate) fn run_overlay_security_check(
             if !vlans.is_empty() {
                 q = q.with_vlans(vlans);
             }
-            q.execute(snapshot)
+            static STP_SNAP_ONCE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if STP_SNAP_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                q.execute_on_dataplane(dataplane)
+            } else {
+                q.execute(snapshot)
+            }
         }
         "zone_policies" => {
             let mut q = ZonePoliciesQuestion::new();

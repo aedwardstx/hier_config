@@ -2236,7 +2236,9 @@ impl AnswerTable {
                         local_idx,
                     ));
                 }
-                if let Some(row) = provider.row_at(chunk_idx, local_idx) {
+                if local_idx == 0
+                    && let Some(row) = provider.row_at(chunk_idx, local_idx)
+                {
                     return Some(row);
                 }
                 let chunk = lazy_get_chunk(provider, last_chunk, chunk_idx);

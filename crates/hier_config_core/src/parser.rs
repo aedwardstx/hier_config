@@ -6,7 +6,7 @@ use crate::tree::{Tree, TreeError};
 use regex::Regex;
 use rustc_hash::FxHashSet as HashSet;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Substitution rules resolved to compiled regexes once, ahead of the line loop.
 ///
@@ -76,6 +76,57 @@ impl PreparedSubs {
         }
         owned.map_or(Cow::Borrowed(line), Cow::Owned)
     }
+}
+
+struct PreparedStockDriver {
+    per_line_subs: PreparedSubs,
+    indent_rules: Vec<(MatchRegex, MatchRegex)>,
+}
+
+fn stock_prepared_driver(platform: Platform) -> &'static PreparedStockDriver {
+    static CACHE: [OnceLock<PreparedStockDriver>; 14] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    let idx = Driver::platform_index(platform);
+    CACHE[idx].get_or_init(|| {
+        let stock = Driver::cached_for_platform(platform);
+        stock
+            .rules
+            .validate_regexes()
+            .expect("embedded stock driver rules must have valid regexes");
+        let per_line_subs = PreparedSubs::new(&stock.rules.per_line_sub)
+            .expect("embedded stock driver per_line_sub rules must compile");
+        let indent_rules = stock
+            .rules
+            .indent_adjust
+            .iter()
+            .map(|expression| {
+                (
+                    MatchRegex::cached(&expression.start_expression)
+                        .expect("embedded stock driver indent_adjust start regex must compile"),
+                    MatchRegex::cached(&expression.end_expression)
+                        .expect("embedded stock driver indent_adjust end regex must compile"),
+                )
+            })
+            .collect();
+        PreparedStockDriver {
+            per_line_subs,
+            indent_rules,
+        }
+    })
 }
 
 /// Converts a Juniper / `VyOS` / Nokia style config string into a list of set commands.
@@ -530,28 +581,36 @@ impl ParserState {
 /// Returns [`TreeError`] if a parsed line cannot be inserted, most commonly
 /// [`TreeError::DuplicateChild`].
 pub fn parse_into_tree(tree: &mut Tree, config_raw: &str) -> Result<(), TreeError> {
-    tree.driver
-        .rules
-        .validate_regexes()
-        .map_err(TreeError::InvalidRegex)?;
+    let stock_driver = Driver::cached_for_platform(tree.driver.platform);
+    let is_stock = tree.driver.rules == stock_driver.rules;
+    let custom_prepared;
+    let (per_line_subs, indent_rules): (&PreparedSubs, &[(MatchRegex, MatchRegex)]) = if is_stock {
+        let prepared = stock_prepared_driver(tree.driver.platform);
+        (&prepared.per_line_subs, &prepared.indent_rules)
+    } else {
+        tree.driver
+            .rules
+            .validate_regexes()
+            .map_err(TreeError::InvalidRegex)?;
+        let subs = PreparedSubs::new(&tree.driver.rules.per_line_sub)?;
+        let indents: Vec<(MatchRegex, MatchRegex)> = tree
+            .driver
+            .rules
+            .indent_adjust
+            .iter()
+            .map(|expression| {
+                Ok((
+                    MatchRegex::cached(&expression.start_expression)?,
+                    MatchRegex::cached(&expression.end_expression)?,
+                ))
+            })
+            .collect::<Result<_, String>>()
+            .map_err(TreeError::InvalidRegex)?;
+        custom_prepared = (subs, indents);
+        (&custom_prepared.0, &custom_prepared.1)
+    };
     let config_text = apply_full_text_subs(&tree.driver, Cow::Borrowed(config_raw))?;
     let config_text = config_preprocessor(tree.driver.platform, &config_text);
-
-    // Resolve every regex used inside the line loop up front.
-    let per_line_subs = PreparedSubs::new(&tree.driver.rules.per_line_sub)?;
-    let indent_rules: Vec<(MatchRegex, MatchRegex)> = tree
-        .driver
-        .rules
-        .indent_adjust
-        .iter()
-        .map(|expression| {
-            Ok((
-                MatchRegex::cached(&expression.start_expression)?,
-                MatchRegex::cached(&expression.end_expression)?,
-            ))
-        })
-        .collect::<Result<_, String>>()
-        .map_err(TreeError::InvalidRegex)?;
 
     let mut state = ParserState::new(tree.root);
 
@@ -585,7 +644,7 @@ pub fn parse_into_tree(tree: &mut Tree, config_raw: &str) -> Result<(), TreeErro
 
         state.cursor.record_line(tree, this_indent, line_content)?;
 
-        state.indent.update(&indent_rules, line_content)?;
+        state.indent.update(indent_rules, line_content)?;
     }
 
     if state.banner.in_banner {
@@ -614,13 +673,19 @@ pub fn parse_into_tree(tree: &mut Tree, config_raw: &str) -> Result<(), TreeErro
 ///
 /// Returns [`TreeError`] if a line cannot be inserted into the tree.
 pub fn load_fast(tree: &mut Tree, lines: &[&str], run_post_load: bool) -> Result<(), TreeError> {
-    tree.driver
-        .rules
-        .validate_regexes()
-        .map_err(TreeError::InvalidRegex)?;
+    let stock_driver = Driver::cached_for_platform(tree.driver.platform);
+    let custom_subs;
+    let per_line_subs: &PreparedSubs = if tree.driver.rules == stock_driver.rules {
+        &stock_prepared_driver(tree.driver.platform).per_line_subs
+    } else {
+        tree.driver
+            .rules
+            .validate_regexes()
+            .map_err(TreeError::InvalidRegex)?;
+        custom_subs = PreparedSubs::new(&tree.driver.rules.per_line_sub)?;
+        &custom_subs
+    };
     let mut cursor = ParserCursor::new(tree.root);
-
-    let per_line_subs = PreparedSubs::new(&tree.driver.rules.per_line_sub)?;
     // Reused across lines so the slow path allocates at most once for the whole parse.
     let mut normalized = String::with_capacity(256);
 

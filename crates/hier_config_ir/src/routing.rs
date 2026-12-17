@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
 
 const fn default_true() -> bool {
     true
@@ -928,19 +928,30 @@ impl CommunityList {
     #[must_use]
     pub fn matches(&self, route_communities: &BTreeSet<String>) -> bool {
         if self.expanded {
-            let formatted: String = route_communities
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(" ");
+            let formatted_owned: String;
+            let formatted: &str = match route_communities.len() {
+                0 => "",
+                1 => route_communities.iter().next().map_or("", String::as_str),
+                _ => {
+                    formatted_owned = route_communities
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    formatted_owned.as_str()
+                }
+            };
             for entry in &self.entries {
                 if entry.communities.is_empty() {
                     continue;
                 }
                 if entry.communities.len() == 1 {
                     let single = entry.communities[0].trim();
-                    if single.starts_with('^') && single.ends_with('$') {
-                        if matches_as_path_regex_formatted(single, &formatted) {
+                    if !single.is_empty()
+                        && ((single.starts_with('^') && single.ends_with('$'))
+                            || !single.bytes().any(|b| b.is_ascii_whitespace()))
+                    {
+                        if matches_as_path_regex_formatted(single, formatted) {
                             return entry.action == AclAction::Permit;
                         }
                         continue;
@@ -950,7 +961,7 @@ impl CommunityList {
                 if !terms.is_empty()
                     && terms
                         .iter()
-                        .all(|term| matches_as_path_regex_formatted(term, &formatted))
+                        .all(|term| matches_as_path_regex_formatted(term, formatted))
                 {
                     return entry.action == AclAction::Permit;
                 }
@@ -1087,18 +1098,24 @@ pub fn matches_as_path_regex(pattern: &str, as_path: &[u32]) -> bool {
 }
 
 fn cached_as_path_regex(pattern: &str) -> Option<Arc<Regex>> {
-    static CACHE: OnceLock<RwLock<BTreeMap<String, Option<Arc<Regex>>>>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| RwLock::new(BTreeMap::new()));
-    if let Ok(guard) = lock.read()
-        && let Some(entry) = guard.get(pattern)
-    {
-        return entry.as_ref().map(Arc::clone);
+    if !pattern.contains('_') {
+        return hier_config_core::regex_cache::regex(pattern);
+    }
+    thread_local! {
+        static LOCAL: std::cell::RefCell<BTreeMap<Box<str>, Option<Arc<Regex>>>> =
+            const { std::cell::RefCell::new(BTreeMap::new()) };
+    }
+    if let Some(hit) = LOCAL.with(|cell| cell.borrow().get(pattern).cloned()) {
+        return hit;
     }
     let translated = translate_as_path_regex(pattern);
-    let compiled = Regex::new(&translated).ok().map(Arc::new);
-    if let Ok(mut guard) = lock.write() {
-        guard.insert(pattern.to_string(), compiled.as_ref().map(Arc::clone));
-    }
+    let compiled = hier_config_core::regex_cache::regex(&translated);
+    LOCAL.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() < 512 {
+            map.insert(pattern.into(), compiled.as_ref().map(Arc::clone));
+        }
+    });
     compiled
 }
 
