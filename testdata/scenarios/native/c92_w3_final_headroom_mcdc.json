@@ -16,11 +16,6 @@
   ],
   "checks": [
     {
-      "question": "bgp_ir_and_nat_acl_deep_invariants",
-      "params": {},
-      "expect": {}
-    },
-    {
       "question": "bgp_edges",
       "params": {},
       "expect": {
@@ -30,8 +25,12 @@
     {
       "question": "routes",
       "params": {
-        "nodes": ["edge-b"],
-        "protocols": ["ebgp"]
+        "nodes": [
+          "edge-b"
+        ],
+        "protocols": [
+          "ebgp"
+        ]
       },
       "expect": {
         "min_rows": 1
@@ -51,8 +50,12 @@
         {
           "question": "routes",
           "params": {
-            "nodes": ["edge-b"],
-            "protocols": ["ebgp"]
+            "nodes": [
+              "edge-b"
+            ],
+            "protocols": [
+              "ebgp"
+            ]
           },
           "expect": {
             "row_count": 0

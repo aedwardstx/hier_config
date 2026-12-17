@@ -37,28 +37,26 @@
   "checks": [
     {
       "question": "routes",
-      "params": { "nodes": ["edge-1"], "prefix": "198.51.100.0/24" },
-      "expect": { "min_rows": 2 }
+      "params": {
+        "nodes": [
+          "edge-1"
+        ],
+        "prefix": "198.51.100.0/24"
+      },
+      "expect": {
+        "min_rows": 2
+      }
     },
     {
       "question": "bgp_rib",
-      "params": { "nodes": ["edge-1"] },
-      "expect": { "min_rows": 2 }
-    },
-    {
-      "question": "dataplane_fib_arena_bdd_invariants",
-      "params": {},
-      "expect": {}
-    },
-    {
-      "question": "topology_l2_snapshot_invariants",
-      "params": {},
-      "expect": {}
-    },
-    {
-      "question": "core_ir_deep_invariants",
-      "params": {},
-      "expect": {}
+      "params": {
+        "nodes": [
+          "edge-1"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
     }
   ],
   "perturbations": [
@@ -73,8 +71,15 @@
       "checks": [
         {
           "question": "routes",
-          "params": { "nodes": ["edge-1"], "prefix": "198.51.100.0/24" },
-          "expect": { "row_count": 1 }
+          "params": {
+            "nodes": [
+              "edge-1"
+            ],
+            "prefix": "198.51.100.0/24"
+          },
+          "expect": {
+            "row_count": 1
+          }
         }
       ]
     }

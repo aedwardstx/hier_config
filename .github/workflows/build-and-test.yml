@@ -150,12 +150,23 @@ jobs:
         key: rust-scenario-cov
     - name: Install cargo-llvm-cov
       uses: taiki-e/install-action@cargo-llvm-cov
-    - name: Run declarative scenarios with coverage instrumentation
+    - name: Run pure declarative JSON scenarios with coverage instrumentation
       run: >
         cargo llvm-cov --no-report --locked
         --package hier_config_questions
         --test declarative_scenarios
-    - name: Enforce 92% scenarios-only coverage floor across all Rust crates
+    - name: Enforce 86% pure declarative JSON scenario coverage floor across all Rust crates
+      run: >
+        cargo llvm-cov report
+        --ignore-filename-regex
+        '(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/)'
+        --fail-under-lines 86
+    - name: Run relocated engine & API invariants with coverage instrumentation
+      run: >
+        cargo llvm-cov --no-report --locked
+        --package hier_config_questions
+        --test engine_and_api_invariants
+    - name: Enforce 92% combined scenario + invariants coverage floor across all Rust crates
       run: >
         cargo llvm-cov report
         --ignore-filename-regex

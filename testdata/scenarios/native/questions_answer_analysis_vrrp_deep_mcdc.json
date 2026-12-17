@@ -21,11 +21,6 @@
   ],
   "checks": [
     {
-      "question": "questions_deep_surface_invariants",
-      "params": {},
-      "expect": {}
-    },
-    {
       "question": "bgp_edges",
       "params": {},
       "expect": {

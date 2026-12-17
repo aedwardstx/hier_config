@@ -1,0 +1,1348 @@
+//! Native JSON declarative test-scenario runner (v2) for `hier_config`.
+//!
+//! Recursively auto-discovers and executes every `*.json` scenario under
+//! `testdata/scenarios/` (including `native/` and `batfish_imported/`, while
+//! skipping `manifest.json` and `*.override.json` files) in deterministic
+//! sorted order with zero external Batfish dependency.
+//!
+//! Schema v2 scenarios additionally support `perturbations` (single-condition
+//! MC/DC flips), `layer1_edges`, `cloud`, `external_bgp_announcements`,
+//! `operational_facts`, and the automatic **5x Invariant Multiplier**:
+//! 1. Strict `NeutralConfig`-only identical CLI emission (empty residual +
+//!    zero `WorkflowRemediation` diff)
+//! 2. Explicit domain assertions (`checks`)
+//! 3. Concrete <-> Symbolic witness replay (`BDD == Trace`)
+//! 4. Fast-path <-> Reference-path equivalence (`ActiveOnly` + `from_snapshot_lazy`
+//!    + test-mode parallel threshold `2`)
+//! 5. Incremental `fork_with_snapshot()` <-> cold `Dataplane::from_snapshot()` equivalence
+
+#![forbid(unsafe_code)]
+#![allow(unused_imports)]
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct ScenarioProfiler {
+    phases: BTreeMap<&'static str, Duration>,
+    questions: BTreeMap<String, (usize, Duration)>,
+    scenarios: Vec<(String, Duration)>,
+}
+
+fn profiler() -> Option<&'static Mutex<ScenarioProfiler>> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static PROF: OnceLock<Mutex<ScenarioProfiler>> = OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("SCENARIO_PROFILE").is_some()) {
+        Some(PROF.get_or_init(|| Mutex::new(ScenarioProfiler::default())))
+    } else {
+        None
+    }
+}
+
+fn prof_phase(name: &'static str, dur: Duration) {
+    if let Some(p) = profiler() {
+        *p.lock().expect("prof").phases.entry(name).or_default() += dur;
+    }
+}
+
+fn prof_question(q: &str, dur: Duration) {
+    if let Some(p) = profiler() {
+        let mut g = p.lock().expect("prof");
+        let e = g.questions.entry(q.to_string()).or_default();
+        e.0 += 1;
+        e.1 += dur;
+    }
+}
+
+use hier_config_cloud::{
+    load_aws_json_into_snapshot, load_azure_json_into_snapshot, load_gcp_json_into_snapshot,
+};
+use hier_config_codecs::{
+    OpenConfigError, codec_for_platform, detect_platform_override, emit_a10_slb, emit_f5_bigip_lb,
+    emit_haproxy_lb, emit_linux_network_config, emit_openconfig_json, emit_palo_alto_set,
+    flatten_fortimanager_all, flatten_panorama_all, lower_tree, lower_tree_model_only,
+    lower_tree_model_only_ref, lower_tree_model_only_ref_with_opts, lower_tree_with_opts,
+    parse_a10_slb, parse_checkpoint_config, parse_cisco_asa_config, parse_f5_bigip_lb,
+    parse_f5_tmsh_config, parse_fastpath_config, parse_fortimanager_adom_json,
+    parse_frr_cumulus_sonic_config, parse_haproxy_lb, parse_linux_network_config, parse_mrv_config,
+    parse_nokia_sros_config, parse_openconfig_json, parse_openconfig_json_into,
+    parse_palo_alto_config, parse_panorama_export_json, preprocess_config_text,
+    redact_line_for_platform, render_tree,
+};
+use hier_config_core::{
+    Arena, Children, ConstructorError, Driver, DriverRules, FormatError, FullTextSubRule,
+    IdempotentCommandsAvoidRule, IdempotentCommandsRule, InterfaceDot1qMode, InterfaceDuplex,
+    Ipv4Interface, MatchRule, NacHostMode, NegationDefaultWhenRule, NegationDefaultWithRule,
+    NegationRule, NegationStrategy, Node, Platform, ReferenceLocation, SectionalExitingRule,
+    SectionalOverwriteNoNegateRule, SectionalOverwriteRule, StructuredFormat, TagRule, TextMatch,
+    TextStyle, Tree, TreeError, UnusedObjectRule, WorkflowError, WorkflowRemediation,
+    config_from_text, config_preprocessor, config_view, convert_to_set_commands, core_version,
+    detect_structured_format, from_dump, from_json, from_json_value, from_xml, load_fast,
+    load_fast_with_callbacks, load_from_str, parse_fast, parse_fast_with_callbacks,
+    platforms::functions::expand_range, regex_cache, reject_structured_format, remediation,
+    to_gnmi_json, to_json, to_netconf_xml, to_xml, view::helpers as view_helpers,
+};
+use hier_config_dataplane::{
+    BddArena, BgpPathAttrs, BgpRoute, BgpRouteConstraints, BmpFeedIngestor, BmpOracleDiff,
+    BmpStoreConfig, BmpStoreError, Dataplane, FddArena, FddField, Flow, FlowDisposition,
+    HybridBitSet, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, L7FlowContext,
+    PackedVpnTable, PortRange as HsPortRange, RouteArena, RouteDistinguisher, RouteProtocol,
+    RouteTarget, SlaEvaluator, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch,
+    TracerouteEngine, compile_acl_to_bdds, compile_acl_to_bdds_with_config,
+    compile_ipv6_acl_to_bdds, filter_line_reachability_with_config,
+    ipv6_filter_line_reachability_with_config, pack_community, set_test_parallel_threshold,
+    test_filter_with_config, test_ipv6_filter_with_config, test_soa_filter, unpack_community,
+};
+use hier_config_ir::{
+    AclAction, AclStore, BgpOrigin, CatalogMap, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix,
+    IsisLevel, LinkSlaMetrics, LowerError, LoweringMode, LoweringOptions, NeutralConfig,
+    NeutralDeviceConfig, PortRange, REDACTION_PLACEHOLDER, RenderError, RenderMode,
+    RoutePolicyAction, RoutePolicyContext, SdWanOverlayConfig, SecretValue, SharedStrSet,
+    StructureKind, TransparentBridgeChain, format_as_path, format_ospf_area_dotted, is_private_as,
+    matches_as_path_regex, parse_ospf_area, redact_lineage, redact_secret_line,
+    serialize_with_secrets,
+};
+use hier_config_questions::{
+    A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion, AdjacencyProtocol,
+    AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue, Assertion,
+    AssertionResult, BgpEdgesQuestion, BgpPeerConfigurationQuestion,
+    BgpProcessConfigurationQuestion, BgpRibQuestion, BgpSessionCompatibilityQuestion,
+    BgpSessionStatusQuestion, BidirectionalReachabilityQuestion, BidirectionalTracerouteQuestion,
+    CompareFiltersQuestion, ComparePeerGroupPoliciesQuestion, CompareRoutePoliciesQuestion,
+    CompareSameNameQuestion, DefinedStructuresQuestion, DestinationReachabilityQuestion,
+    DetectLoopsQuestion, DifferentialReachabilityQuestion, DifferentialRoutesQuestion, EdgeType,
+    EdgesQuestion, EigrpEdgesQuestion, EndpointSelector, EpistemicVerdict,
+    EvpnL3VniPropertiesQuestion, EvpnRibQuestion, F5BigipVipConfigurationQuestion,
+    FileParseStatusQuestion, FilterLineReachabilityQuestion, FilterTableQuestion,
+    FindMatchingFilterLinesQuestion, FleetUnknownsSummaryQuestion, HeaderConstraint,
+    InitIssuesQuestion, InterfaceMtuQuestion, InterfacePropertiesQuestion, IpOwnersQuestion,
+    IpsecEdgesQuestion, IpsecSessionStatusQuestion, IsisEdgesQuestion,
+    IsisSessionCompatibilityQuestion, Layer3EdgesQuestion, LinuxTcQosQuestion,
+    LoopbackMultipathConsistencyQuestion, LpmRoutesQuestion, MlagPropertiesQuestion, MtuComparator,
+    MultipathConsistencyQuestion, NamedStructuresQuestion, NatRulesQuestion, NetworkAssertion,
+    NetworkAuditSuite, NfvChainsQuestion, NodePropertiesQuestion, OspfAreaConfigurationQuestion,
+    OspfEdgesQuestion, OspfInterfaceConfigurationQuestion, OspfProcessConfigurationQuestion,
+    OspfSessionCompatibilityQuestion, OutliersQuestion, ParseWarningQuestion, PrefixTracerQuestion,
+    QuestionError, ReachabilityQuestion, ReferencedStructuresQuestion, ResidualCategory,
+    ResolveFilterSpecifierQuestion, ResolveInterfaceSpecifierQuestion, ResolveIpSpecifierQuestion,
+    ResolveIpsOfLocationSpecifierQuestion, ResolveLocationSpecifierQuestion,
+    ResolveNodeSpecifierQuestion, RoutePolicyDirection, RoutesQuestion, SdWanPathsQuestion,
+    SearchFiltersQuestion, SearchRoutePoliciesQuestion, SnmpCommunityClientsQuestion,
+    StpTopologyQuestion, SubnetMultipathConsistencyQuestion, SwitchedVlanPropertiesQuestion,
+    TableFilterOp, TablePredicate, TestFiltersQuestion, TestRoutePoliciesQuestion,
+    TracerouteQuestion, TransferBddValidationQuestion, UndefinedReferencesQuestion,
+    UniqueIpAssignmentsQuestion, UnknownsLedger, UnknownsLedgerQuestion, UnusedStructuresQuestion,
+    UserProvidedLayer1EdgesQuestion, ViConversionStatusQuestion, ViConversionWarningQuestion,
+    ViModelQuestion, VirtualServersQuestion, VrrpHsrpPropertiesQuestion, VrrpPropertiesQuestion,
+    VxlanEdgesQuestion, VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
+    assert_all_flows_accepted, assert_no_flows_accepted, assert_no_shadowed_filter_lines,
+    assert_qos_class, assert_stateful_bidirectional_reachability, assert_stp_port_state,
+    assert_stp_root_bridge, assert_traffic_traverses_nfv, assert_vip_reaches_backends,
+    assert_zero_undefined_references, epistemic_verdict_for_devices, parse_specifier,
+};
+use hier_config_topology::{
+    ExternalBgpAnnouncement, HostEndpoint, IsdbServiceEndpoint, Layer1Edge, Layer1Topology,
+    NetworkSnapshot, NodeInterface, OperationalFactBundle, SnapshotAclCache,
+    SnapshotFileParseStatus, StpPortRole, apply_isp_configuration_json,
+};
+use serde::Deserialize;
+
+mod checks_routing;
+mod checks_security;
+mod schema;
+mod snapshot;
+
+use checks_routing::*;
+use schema::*;
+use snapshot::*;
+
+struct ParallelThresholdState {
+    active_users: usize,
+}
+
+static PARALLEL_THRESHOLD_LOCK: Mutex<ParallelThresholdState> =
+    Mutex::new(ParallelThresholdState { active_users: 0 });
+
+struct ParallelThresholdGuard;
+
+impl ParallelThresholdGuard {
+    fn set(threshold: usize) -> Self {
+        let mut state = PARALLEL_THRESHOLD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active_users == 0 {
+            set_test_parallel_threshold(threshold);
+        }
+        state.active_users += 1;
+        Self
+    }
+}
+
+impl Drop for ParallelThresholdGuard {
+    fn drop(&mut self) {
+        let mut state = PARALLEL_THRESHOLD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active_users = state.active_users.saturating_sub(1);
+        if state.active_users == 0 {
+            set_test_parallel_threshold(0);
+        }
+    }
+}
+
+fn build_dataplane_arc(snapshot: &Arc<NetworkSnapshot>, lazy_fibs: bool) -> Dataplane {
+    let topology = Arc::new(snapshot.synthesize());
+    Dataplane::from_snapshot_arc_with_topology(Arc::clone(snapshot), topology, lazy_fibs)
+}
+
+struct PreparedScenario {
+    scenario: DeclarativeScenario,
+    base_devices: Vec<ResolvedDevice>,
+    base_emit: bool,
+    base_ref_snapshot: Arc<NetworkSnapshot>,
+    base_ref_neutrals: Vec<NeutralDeviceConfig>,
+    base_ref_trees: Vec<Option<(Platform, Tree)>>,
+    base_fast_snapshot: Option<Arc<NetworkSnapshot>>,
+    base_fast_neutrals: Vec<NeutralDeviceConfig>,
+    base_fast_dp: Option<Dataplane>,
+    base_dp: Dataplane,
+    priority: u64,
+}
+
+enum WorkItem {
+    PrepareScenario {
+        scen_idx: usize,
+    },
+    BaseRefVerify {
+        scen_idx: usize,
+    },
+    BaseDeviceWorkflow {
+        scen_idx: usize,
+        dev_idx: usize,
+    },
+    BaseRefCheck {
+        scen_idx: usize,
+        check_idx: usize,
+    },
+    BaseRefChecksAll {
+        scen_idx: usize,
+    },
+    BaseFastCheck {
+        scen_idx: usize,
+        check_idx: usize,
+    },
+    BaseFastChecksAll {
+        scen_idx: usize,
+    },
+    PertWorkflow {
+        scen_idx: usize,
+        pert_idx: usize,
+    },
+    PertRefAndFork {
+        scen_idx: usize,
+        pert_idx: usize,
+    },
+    PertForkAndDiff {
+        scen_idx: usize,
+        pert_idx: usize,
+        ref_snapshot: Arc<NetworkSnapshot>,
+        ref_dataplane: Arc<Dataplane>,
+    },
+    PertFast {
+        scen_idx: usize,
+        pert_idx: usize,
+    },
+}
+
+struct ScheduledWork {
+    priority: u64,
+    seq: usize,
+    item: WorkItem,
+}
+
+impl PartialEq for ScheduledWork {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority == other.priority && self.seq == other.seq
+    }
+}
+
+impl Eq for ScheduledWork {}
+
+impl PartialOrd for ScheduledWork {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScheduledWork {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct WorkQueueState {
+    heap: BinaryHeap<ScheduledWork>,
+    in_flight: usize,
+    next_seq: usize,
+    panicked: bool,
+}
+
+struct WorkQueue {
+    state: Mutex<WorkQueueState>,
+    cvar: Condvar,
+}
+
+impl WorkQueue {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(WorkQueueState {
+                heap: BinaryHeap::new(),
+                in_flight: 0,
+                next_seq: 0,
+                panicked: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn push_many(&self, items: impl IntoIterator<Item = (u64, WorkItem)>) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pushed = false;
+        for (priority, item) in items {
+            let seq = g.next_seq;
+            g.next_seq += 1;
+            g.heap.push(ScheduledWork {
+                priority,
+                seq,
+                item,
+            });
+            pushed = true;
+        }
+        if pushed {
+            self.cvar.notify_all();
+        }
+    }
+
+    fn pop(&self) -> Option<WorkItem> {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if g.panicked {
+                return None;
+            }
+            if let Some(work) = g.heap.pop() {
+                g.in_flight += 1;
+                return Some(work.item);
+            }
+            if g.in_flight == 0 {
+                return None;
+            }
+            g = self
+                .cvar
+                .wait(g)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn finish_one(&self, panicked: bool) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.in_flight = g.in_flight.saturating_sub(1);
+        if panicked {
+            g.panicked = true;
+            self.cvar.notify_all();
+        } else if g.in_flight == 0 && g.heap.is_empty() {
+            self.cvar.notify_all();
+        }
+    }
+}
+
+struct InFlightGuard<'a> {
+    queue: &'a WorkQueue,
+    active: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    const fn new(queue: &'a WorkQueue) -> Self {
+        Self {
+            queue,
+            active: true,
+        }
+    }
+
+    fn complete(mut self) {
+        self.active = false;
+        self.queue.finish_one(false);
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.queue.finish_one(true);
+        }
+    }
+}
+
+fn prepare_scenario(path: &Path) -> PreparedScenario {
+    let raw = fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+    let scenario: DeclarativeScenario = serde_json::from_str(&raw)
+        .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
+    assert!(
+        matches!(scenario.schema_version, 1 | 2),
+        "unsupported schema_version {} in {}",
+        scenario.schema_version,
+        path.display()
+    );
+
+    let base_devices = resolve_device_configs(path, &scenario);
+    let base_emit = scenario.require_identical_emit_default();
+    let is_v2 = scenario.schema_version >= 2;
+    let collect_trees = is_v2;
+
+    let t_ref_snap = Instant::now();
+    let (base_ref_snapshot, base_ref_neutrals, base_ref_trees) = build_snapshot_with_cache(
+        &scenario.name,
+        &scenario,
+        &base_devices,
+        &scenario.layer1_edges,
+        LoweringMode::Full,
+        base_emit,
+        None,
+        None,
+        collect_trees,
+    );
+    prof_phase("1_ref_snapshot", t_ref_snap.elapsed());
+    let base_ref_snapshot = Arc::new(base_ref_snapshot);
+
+    let (base_fast_snapshot, base_fast_neutrals, base_fast_dp) = if is_v2 {
+        let t_fast_snap = Instant::now();
+        let (snap, neutrals, _) = build_snapshot_with_cache(
+            &format!("{}[fast]", scenario.name),
+            &scenario,
+            &base_devices,
+            &scenario.layer1_edges,
+            LoweringMode::ActiveOnly,
+            false,
+            None,
+            Some(&base_ref_trees),
+            false,
+        );
+        prof_phase("5_fast_snapshot", t_fast_snap.elapsed());
+        let snap = Arc::new(snap);
+        let t_fast_dp = Instant::now();
+        let dp = build_dataplane_arc(&snap, true);
+        prof_phase("6_fast_dataplane", t_fast_dp.elapsed());
+        (Some(snap), neutrals, Some(dp))
+    } else {
+        (None, Vec::new(), None)
+    };
+
+    let t_ref_dp = Instant::now();
+    let base_dp = build_dataplane_arc(&base_ref_snapshot, false);
+    prof_phase("2_ref_dataplane", t_ref_dp.elapsed());
+
+    PreparedScenario {
+        scenario,
+        base_devices,
+        base_emit,
+        base_ref_snapshot,
+        base_ref_neutrals,
+        base_ref_trees,
+        base_fast_snapshot,
+        base_fast_neutrals,
+        base_fast_dp,
+        base_dp,
+        priority: scenario_lpt_priority(path),
+    }
+}
+
+fn collect_modified_core_devices(ps: &PreparedScenario) -> BTreeSet<usize> {
+    let mut modified_core_devs = BTreeSet::new();
+    for pert in &ps.scenario.perturbations {
+        for rep in pert.replace_cli.iter().chain(pert.replace_clis.iter()) {
+            if let Some(dev_idx) = ps
+                .base_devices
+                .iter()
+                .position(|d| d.name == rep.device && matches!(d.platform, DevicePlatform::Core(_)))
+            {
+                modified_core_devs.insert(dev_idx);
+            }
+        }
+    }
+    modified_core_devs
+}
+
+fn build_scenario_work_items(scen_idx: usize, ps: &PreparedScenario) -> Vec<(u64, WorkItem)> {
+    let mut work: Vec<(u64, WorkItem)> = Vec::new();
+    let base_prio = ps.priority;
+    let is_v2 = ps.scenario.schema_version >= 2;
+    let is_heavy = base_prio >= 3_000_000 || ps.scenario.checks.len() >= 15;
+    let boost = if is_heavy { 15_000_000 } else { 0 };
+
+    if is_v2 {
+        work.push((boost + base_prio + 50, WorkItem::BaseRefVerify { scen_idx }));
+    }
+    if is_heavy {
+        for (check_idx, check) in ps.scenario.checks.iter().enumerate() {
+            let q = check.question.as_str();
+            let bonus = if is_self_contained_check(q) {
+                2_000
+            } else if q == "reachability" {
+                500
+            } else {
+                100
+            };
+            work.push((
+                boost + base_prio + bonus,
+                WorkItem::BaseRefCheck {
+                    scen_idx,
+                    check_idx,
+                },
+            ));
+            if is_v2 && !is_self_contained_check(q) {
+                work.push((
+                    boost + base_prio + bonus.saturating_sub(50),
+                    WorkItem::BaseFastCheck {
+                        scen_idx,
+                        check_idx,
+                    },
+                ));
+            }
+        }
+    } else {
+        work.push((
+            boost + base_prio + 100,
+            WorkItem::BaseRefChecksAll { scen_idx },
+        ));
+        if is_v2 {
+            work.push((
+                boost + base_prio + 90,
+                WorkItem::BaseFastChecksAll { scen_idx },
+            ));
+        }
+    }
+
+    if is_v2 && !ps.scenario.perturbations.is_empty() {
+        for dev_idx in collect_modified_core_devices(ps) {
+            work.push((
+                boost + base_prio + 30,
+                WorkItem::BaseDeviceWorkflow { scen_idx, dev_idx },
+            ));
+        }
+    }
+
+    for pert_idx in 0..ps.scenario.perturbations.len() {
+        if is_v2 {
+            work.push((
+                boost + base_prio + 20,
+                WorkItem::PertWorkflow { scen_idx, pert_idx },
+            ));
+            work.push((
+                boost + base_prio + 300,
+                WorkItem::PertFast { scen_idx, pert_idx },
+            ));
+        }
+        work.push((
+            boost + base_prio + 600,
+            WorkItem::PertRefAndFork { scen_idx, pert_idx },
+        ));
+    }
+
+    work
+}
+
+#[derive(Clone, Copy)]
+enum CheckRunKind {
+    Ref { replay_witnesses: bool },
+    Fast,
+    Fork,
+}
+
+fn run_single_check_profiled(
+    label: &str,
+    snapshot: &NetworkSnapshot,
+    dataplane: &Dataplane,
+    check: &ScenarioCheck,
+    kind: CheckRunKind,
+) {
+    let (replay_witnesses, skip_self_contained, phase_name, question_suffix) = match kind {
+        CheckRunKind::Ref { replay_witnesses } => (replay_witnesses, false, "4_ref_checks", ""),
+        CheckRunKind::Fast => (false, true, "7_fast_checks", "[fast]"),
+        CheckRunKind::Fork => (false, true, "9_fork_checks", "[fork]"),
+    };
+    if skip_self_contained && is_self_contained_check(&check.question) {
+        return;
+    }
+    let t_check = Instant::now();
+    run_check(label, snapshot, dataplane, check, replay_witnesses);
+    let d = t_check.elapsed();
+    prof_phase(phase_name, d);
+    if question_suffix.is_empty() {
+        prof_question(&check.question, d);
+    } else {
+        prof_question(&format!("{}{question_suffix}", check.question), d);
+    }
+}
+
+fn is_parallel_threshold_path(p: &Path) -> bool {
+    matches!(
+        p.file_stem().and_then(|s| s.to_str()),
+        Some("clos_scale_fast_paths_mcdc")
+    )
+}
+
+fn with_base_tree(
+    ps: &PreparedScenario,
+    dev_idx: usize,
+    platform: Platform,
+    label: &str,
+    dev_name: &str,
+    base_text: &str,
+    f: impl FnOnce(&Tree),
+) {
+    if let Some(Some((p, tree))) = ps.base_ref_trees.get(dev_idx)
+        && *p == platform
+    {
+        f(tree);
+    } else {
+        let owned = Tree::from_str(platform, base_text).unwrap_or_else(|err| {
+            panic!("scenario '{label}': base Tree::from_str failed for '{dev_name}': {err}")
+        });
+        f(&owned);
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn execute_work_item(
+    files: &[PathBuf],
+    prepared_slots: &[OnceLock<PreparedScenario>],
+    queue: &WorkQueue,
+    item: WorkItem,
+) {
+    match item {
+        WorkItem::PrepareScenario { scen_idx } => {
+            let path = &files[scen_idx];
+            let ps = prepare_scenario(path);
+            let items = build_scenario_work_items(scen_idx, &ps);
+            assert!(
+                prepared_slots[scen_idx].set(ps).is_ok(),
+                "scenario {scen_idx} prepared twice"
+            );
+            queue.push_many(items);
+        }
+        WorkItem::BaseRefVerify { scen_idx } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            if ps.scenario.schema_version >= 2 {
+                let t_acl = Instant::now();
+                verify_snapshot_acl_store(&ps.scenario.name, &ps.base_ref_snapshot);
+                prof_phase("3a_verify_acl_store", t_acl.elapsed());
+                let t_ir = Instant::now();
+                verify_dataplane_and_ir_engines(
+                    &ps.scenario.name,
+                    &ps.base_ref_snapshot,
+                    &ps.base_dp,
+                );
+                prof_phase("3b_verify_dp_ir_engines", t_ir.elapsed());
+            }
+        }
+        WorkItem::BaseDeviceWorkflow { scen_idx, dev_idx } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            let base_dev = &ps.base_devices[dev_idx];
+            if let DevicePlatform::Core(platform) = base_dev.platform {
+                let t_wf = Instant::now();
+                with_base_tree(
+                    ps,
+                    dev_idx,
+                    platform,
+                    &ps.scenario.name,
+                    &base_dev.name,
+                    &base_dev.text,
+                    |base_tree| {
+                        verify_base_device_workflow(
+                            &ps.scenario.name,
+                            &base_dev.name,
+                            platform,
+                            &base_dev.text,
+                            base_tree,
+                        );
+                    },
+                );
+                prof_phase("11_pert_workflow", t_wf.elapsed());
+            }
+        }
+        WorkItem::BaseRefCheck {
+            scen_idx,
+            check_idx,
+        } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            let is_v2 = ps.scenario.schema_version >= 2;
+            run_single_check_profiled(
+                &ps.scenario.name,
+                &ps.base_ref_snapshot,
+                &ps.base_dp,
+                &ps.scenario.checks[check_idx],
+                CheckRunKind::Ref {
+                    replay_witnesses: is_v2,
+                },
+            );
+        }
+        WorkItem::BaseRefChecksAll { scen_idx } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            let is_v2 = ps.scenario.schema_version >= 2;
+            for check in &ps.scenario.checks {
+                run_single_check_profiled(
+                    &ps.scenario.name,
+                    &ps.base_ref_snapshot,
+                    &ps.base_dp,
+                    check,
+                    CheckRunKind::Ref {
+                        replay_witnesses: is_v2,
+                    },
+                );
+            }
+        }
+        WorkItem::BaseFastCheck {
+            scen_idx,
+            check_idx,
+        } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            let (Some(fast_snapshot), Some(fast_dataplane)) =
+                (&ps.base_fast_snapshot, &ps.base_fast_dp)
+            else {
+                return;
+            };
+            let fast_label = format!("{}[fast]", ps.scenario.name);
+            run_single_check_profiled(
+                &fast_label,
+                fast_snapshot,
+                fast_dataplane,
+                &ps.scenario.checks[check_idx],
+                CheckRunKind::Fast,
+            );
+        }
+        WorkItem::BaseFastChecksAll { scen_idx } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            let (Some(fast_snapshot), Some(fast_dataplane)) =
+                (&ps.base_fast_snapshot, &ps.base_fast_dp)
+            else {
+                return;
+            };
+            let fast_label = format!("{}[fast]", ps.scenario.name);
+            for check in &ps.scenario.checks {
+                run_single_check_profiled(
+                    &fast_label,
+                    fast_snapshot,
+                    fast_dataplane,
+                    check,
+                    CheckRunKind::Fast,
+                );
+            }
+        }
+        WorkItem::PertWorkflow { scen_idx, pert_idx } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            if ps.scenario.schema_version < 2 {
+                return;
+            }
+            let pert = &ps.scenario.perturbations[pert_idx];
+            let (pert_devices, _) = apply_perturbation(
+                &ps.scenario.name,
+                &ps.base_devices,
+                &ps.scenario.layer1_edges,
+                pert,
+            );
+            let pert_label = format!("{}::{}", ps.scenario.name, pert.id);
+            let t_wf = Instant::now();
+            for (dev_idx, (base_dev, pert_dev)) in
+                ps.base_devices.iter().zip(pert_devices.iter()).enumerate()
+            {
+                if base_dev.text != pert_dev.text
+                    && let DevicePlatform::Core(platform) = pert_dev.platform
+                {
+                    with_base_tree(
+                        ps,
+                        dev_idx,
+                        platform,
+                        &pert_label,
+                        &pert_dev.name,
+                        &base_dev.text,
+                        |base_tree| {
+                            verify_perturbation_workflow_diff(
+                                &pert_label,
+                                &pert_dev.name,
+                                platform,
+                                base_tree,
+                                &pert_dev.text,
+                            );
+                        },
+                    );
+                }
+            }
+            prof_phase("11_pert_workflow", t_wf.elapsed());
+        }
+        WorkItem::PertRefAndFork { scen_idx, pert_idx } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            let pert = &ps.scenario.perturbations[pert_idx];
+            let (pert_devices, pert_edges) = apply_perturbation(
+                &ps.scenario.name,
+                &ps.base_devices,
+                &ps.scenario.layer1_edges,
+                pert,
+            );
+            let pert_label = format!("{}::{}", ps.scenario.name, pert.id);
+            let pert_emit = pert.require_identical_neutral_emit.unwrap_or(ps.base_emit);
+            let is_v2 = ps.scenario.schema_version >= 2;
+            let cache = BaseDeviceCache {
+                base_devices: &ps.base_devices,
+                neutrals: &ps.base_ref_neutrals,
+                base_require_identical_emit: ps.base_emit,
+            };
+
+            let t_snap = Instant::now();
+            let (ref_snapshot, _, _) = build_snapshot_with_cache(
+                &pert_label,
+                &ps.scenario,
+                &pert_devices,
+                &pert_edges,
+                LoweringMode::Full,
+                pert_emit,
+                Some(&cache),
+                None,
+                false,
+            );
+            prof_phase("1_ref_snapshot", t_snap.elapsed());
+            let ref_snapshot = Arc::new(ref_snapshot);
+            let t_dp = Instant::now();
+            let ref_dataplane = Arc::new(build_dataplane_arc(&ref_snapshot, false));
+            prof_phase("2_ref_dataplane", t_dp.elapsed());
+
+            if is_v2 {
+                let is_heavy = ps.priority >= 3_000_000 || ps.scenario.checks.len() >= 15;
+                let boost = if is_heavy { 15_000_000 } else { 0 };
+                queue.push_many([(
+                    boost + ps.priority + 700,
+                    WorkItem::PertForkAndDiff {
+                        scen_idx,
+                        pert_idx,
+                        ref_snapshot: Arc::clone(&ref_snapshot),
+                        ref_dataplane: Arc::clone(&ref_dataplane),
+                    },
+                )]);
+                let t_acl = Instant::now();
+                verify_snapshot_acl_store(&pert_label, &ref_snapshot);
+                prof_phase("3a_verify_acl_store", t_acl.elapsed());
+                let t_ir = Instant::now();
+                verify_dataplane_and_ir_engines(&pert_label, &ref_snapshot, &ref_dataplane);
+                prof_phase("3b_verify_dp_ir_engines", t_ir.elapsed());
+            }
+
+            for check in &pert.checks {
+                run_single_check_profiled(
+                    &pert_label,
+                    &ref_snapshot,
+                    &ref_dataplane,
+                    check,
+                    CheckRunKind::Ref {
+                        replay_witnesses: is_v2,
+                    },
+                );
+            }
+        }
+        WorkItem::PertForkAndDiff {
+            scen_idx,
+            pert_idx,
+            ref_snapshot,
+            ref_dataplane,
+        } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            let pert = &ps.scenario.perturbations[pert_idx];
+            let pert_label = format!("{}::{}", ps.scenario.name, pert.id);
+            let fork_label = format!("{pert_label}[fork]");
+            let t_fork = Instant::now();
+            let forked_dp = ps.base_dp.fork_with_snapshot(&ref_snapshot);
+            prof_phase("8_fork_dataplane", t_fork.elapsed());
+            for check in &pert.checks {
+                run_single_check_profiled(
+                    &fork_label,
+                    &ref_snapshot,
+                    &forked_dp,
+                    check,
+                    CheckRunKind::Fork,
+                );
+            }
+
+            let t_diff = Instant::now();
+            let _diff_routes =
+                DifferentialRoutesQuestion::new().execute(&ref_dataplane, &ps.base_dp);
+            for check in &pert.checks {
+                if check.question == "reachability" {
+                    let start = parse_start_location(&check.params);
+                    let headers = parse_header_constraint(&check.params);
+                    let _diff_reach = DifferentialReachabilityQuestion::new()
+                        .with_start_location(start)
+                        .with_headers(headers)
+                        .execute(&ps.base_dp, &ref_dataplane)
+                        .expect("differential_reachability execute");
+                }
+            }
+            prof_phase("10_diff_routes_reach", t_diff.elapsed());
+        }
+        WorkItem::PertFast { scen_idx, pert_idx } => {
+            let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
+            if ps.scenario.schema_version < 2 {
+                return;
+            }
+            let pert = &ps.scenario.perturbations[pert_idx];
+            let (pert_devices, pert_edges) = apply_perturbation(
+                &ps.scenario.name,
+                &ps.base_devices,
+                &ps.scenario.layer1_edges,
+                pert,
+            );
+            let pert_label = format!("{}::{}[fast]", ps.scenario.name, pert.id);
+            let cache = BaseDeviceCache {
+                base_devices: &ps.base_devices,
+                neutrals: &ps.base_fast_neutrals,
+                base_require_identical_emit: false,
+            };
+            let t_fast_snap = Instant::now();
+            let (fast_snapshot, _, _) = build_snapshot_with_cache(
+                &pert_label,
+                &ps.scenario,
+                &pert_devices,
+                &pert_edges,
+                LoweringMode::ActiveOnly,
+                false,
+                Some(&cache),
+                None,
+                false,
+            );
+            prof_phase("5_fast_snapshot", t_fast_snap.elapsed());
+            let fast_snapshot = Arc::new(fast_snapshot);
+            let t_fast_dp = Instant::now();
+            let fast_dataplane = build_dataplane_arc(&fast_snapshot, true);
+            prof_phase("6_fast_dataplane", t_fast_dp.elapsed());
+            for check in &pert.checks {
+                run_single_check_profiled(
+                    &pert_label,
+                    &fast_snapshot,
+                    &fast_dataplane,
+                    check,
+                    CheckRunKind::Fast,
+                );
+            }
+        }
+    }
+}
+
+fn print_scenario_profile(total_wall: Duration) {
+    let Some(p) = profiler() else {
+        return;
+    };
+    eprintln!(
+        "\n=== SCENARIO PROFILE: WALL ===\n  unified_pipeline: {:.1} ms",
+        total_wall.as_secs_f64() * 1000.0,
+    );
+    let g = p.lock().expect("prof");
+    eprintln!("\n=== SCENARIO PROFILE: PHASES ===");
+    let mut phases: Vec<_> = g.phases.iter().collect();
+    phases.sort_by_key(|a| std::cmp::Reverse(a.1));
+    for (name, dur) in phases {
+        eprintln!("  {:>8.1} ms | {name}", dur.as_secs_f64() * 1000.0);
+    }
+    eprintln!("\n=== SCENARIO PROFILE: TOP 25 SCENARIOS ===");
+    let mut scens = g.scenarios.clone();
+    scens.sort_by_key(|a| std::cmp::Reverse(a.1));
+    for (name, dur) in scens.iter().take(25) {
+        eprintln!("  {:>8.1} ms | {name}", dur.as_secs_f64() * 1000.0);
+    }
+    eprintln!("\n=== SCENARIO PROFILE: TOP 25 QUESTIONS ===");
+    let mut qs: Vec<_> = g.questions.iter().collect();
+    qs.sort_by_key(|a| std::cmp::Reverse(a.1.1));
+    for (name, (cnt, dur)) in qs.iter().take(25) {
+        let avg_ms =
+            dur.as_secs_f64() * 1000.0 / u32::try_from(*cnt).map_or(f64::INFINITY, f64::from);
+        eprintln!(
+            "  {:>8.1} ms ({:>4} calls, {:>6.2} ms/call) | {name}",
+            dur.as_secs_f64() * 1000.0,
+            cnt,
+            avg_ms,
+        );
+    }
+}
+
+/// Exercises cross-cutting engine invariants for `HybridBitSet` (all 3 chunk
+/// encodings + SIMD bitset ops), `RouteDistinguisher`/`RouteTarget`/`PackedVpnTable`,
+/// `CatalogMap` (`Owned` + `Overlay`) & `SharedStrSet`, `SecretValue` / secret
+/// redaction & codec error formatting, `AnswerValue` conversions, and all
+/// `Assertion` / `AssertionResult` passing and failing branches.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+#[test]
+fn run_all_native_declarative_json_scenarios() {
+    let scenarios_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("testdata")
+        .join("scenarios");
+    assert!(
+        scenarios_dir.is_dir(),
+        "expected native scenarios directory at {}",
+        scenarios_dir.display()
+    );
+
+    let mut files = Vec::new();
+    collect_scenario_files(&scenarios_dir, &mut files);
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "expected at least one .json scenario under {}",
+        scenarios_dir.display()
+    );
+
+    // LPT (Longest Processing Time first) ordering so heavy scenarios start first.
+    files.sort_by(|a, b| {
+        scenario_lpt_priority(b)
+            .cmp(&scenario_lpt_priority(a))
+            .then_with(|| a.cmp(b))
+    });
+
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(files.len());
+
+    // Unified pipelined priority work queue: heaviest scenarios prepare at t=0
+    // and immediately enqueue their Phase 2 checks/perturbations so all worker
+    // threads stay saturated with zero serial barriers between phases.
+    let total_t0 = Instant::now();
+    let prepared_slots: Vec<OnceLock<PreparedScenario>> =
+        (0..files.len()).map(|_| OnceLock::new()).collect();
+    let queue = WorkQueue::new();
+    let mut initial_work: Vec<(u64, WorkItem)> = Vec::with_capacity(files.len() + 1);
+    for (scen_idx, path) in files.iter().enumerate() {
+        let prio = 10_000_000 + scenario_lpt_priority(path);
+        initial_work.push((prio, WorkItem::PrepareScenario { scen_idx }));
+    }
+    queue.push_many(initial_work);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while let Some(item) = queue.pop() {
+                    let guard = InFlightGuard::new(&queue);
+                    execute_work_item(&files, &prepared_slots, &queue, item);
+                    guard.complete();
+                }
+            });
+        }
+    });
+    let total_wall = total_t0.elapsed();
+
+    // Exercise parallel worker branches in `hier_config_dataplane` cleanly with
+    // `TEST_PARALLEL_THRESHOLD=2` and zero competing outer scenario threads.
+    {
+        let _guard = ParallelThresholdGuard::set(2);
+        for (idx, path) in files.iter().enumerate() {
+            if is_parallel_threshold_path(path)
+                && let Some(ps) = prepared_slots[idx].get()
+                && let Some(snap) = &ps.base_fast_snapshot
+            {
+                let t0 = Instant::now();
+                let _dp = Dataplane::from_snapshot_lazy(snap);
+                prof_phase("6_fast_dataplane", t0.elapsed());
+            }
+        }
+    }
+
+    print_scenario_profile(total_wall);
+}
+
+#[test]
+fn scenario_discovery_skips_manifest_and_override_files() {
+    assert!(is_scenario_json_file(Path::new(
+        "testdata/scenarios/native/ebgp_acl_reachability.json"
+    )));
+    assert!(is_scenario_json_file(Path::new(
+        "testdata/scenarios/batfish_imported/basic_routes.json"
+    )));
+    assert!(!is_scenario_json_file(Path::new(
+        "testdata/scenarios/batfish_imported/manifest.json"
+    )));
+    assert!(!is_scenario_json_file(Path::new(
+        "testdata/scenarios/batfish_overrides/basic_routes.override.json"
+    )));
+    assert!(!is_scenario_json_file(Path::new(
+        "testdata/scenarios/batfish_imported/README.md"
+    )));
+}
+
+#[test]
+fn extended_platform_parsing_and_ipv6_header_constraints() {
+    let cases = [
+        ("CISCO_ASA", DevicePlatform::CiscoAsa),
+        ("PALO_ALTO", DevicePlatform::PaloAlto),
+        ("CHECKPOINT", DevicePlatform::CheckPoint),
+        ("FRR", DevicePlatform::FrrCumulusSonic),
+        ("CUMULUS", DevicePlatform::FrrCumulusSonic),
+        ("SONIC", DevicePlatform::FrrCumulusSonic),
+        ("LINUX", DevicePlatform::Linux),
+        ("F5_BIGIP", DevicePlatform::F5Bigip),
+        ("F5_TMSH", DevicePlatform::F5Tmsh),
+        ("A10_ACOS", DevicePlatform::A10Acos),
+        ("HAPROXY", DevicePlatform::HaProxy),
+        ("NOKIA_SROS", DevicePlatform::NokiaSros),
+        ("FASTPATH", DevicePlatform::Fastpath),
+        ("MRV", DevicePlatform::Mrv),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(parse_platform(raw), expected);
+    }
+
+    let v6_params = serde_json::json!({
+        "family": "ipv6",
+        "src_ipv6": "2001:db8:1::/64",
+        "dst_ipv6": "2001:db8:2::/64",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+    });
+    let h = parse_header_constraint(&v6_params);
+    let mut arena = BddArena::new();
+    let bdd = h.encode(&mut arena).expect("encode ipv6 header constraint");
+    assert_ne!(bdd, BddArena::FALSE);
+}
+
+#[test]
+fn firewall_manager_and_render_targets_schema_hooks() {
+    let raw = serde_json::json!({
+        "schema_version": 2,
+        "name": "fwm_and_render_targets_smoke",
+        "devices": [
+            {
+                "name": "r1",
+                "platform": "CISCO_IOS",
+                "config": "hostname r1\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n no shutdown\n",
+                "render_targets": ["ARISTA_EOS", "JUNIPER_JUNOS"]
+            }
+        ],
+        "firewall_manager": {
+            "panorama_json": {
+                "device_groups": {
+                    "Shared": {
+                        "addresses": [
+                            { "name": "corp-net", "ip_netmask": "10.10.0.0/16" }
+                        ],
+                        "pre_rules": [
+                            {
+                                "name": "allow-https",
+                                "from_zones": ["trust"],
+                                "to_zones": ["untrust"],
+                                "source_addresses": ["corp-net"],
+                                "destination_addresses": ["any"],
+                                "services": ["tcp/443"],
+                                "action": "allow"
+                            }
+                        ]
+                    }
+                },
+                "devices": {
+                    "pan-fw1": {
+                        "device_group": "Shared",
+                        "zones": ["trust", "untrust"]
+                    }
+                }
+            },
+            "fortimanager_json": {
+                "name": "root",
+                "addresses": [
+                    { "name": "branch-net", "subnet": "10.20.0.0/16" }
+                ],
+                "policy_packages": {
+                    "BranchPkg": {
+                        "policies": [
+                            {
+                                "name": "branch-allow",
+                                "srcintf": ["lan"],
+                                "dstintf": ["wan"],
+                                "srcaddr": ["branch-net"],
+                                "dstaddr": ["all"],
+                                "service": ["HTTPS"],
+                                "action": "accept"
+                            }
+                        ]
+                    }
+                },
+                "devices": {
+                    "fgt-fw1": {
+                        "policy_package": "BranchPkg",
+                        "zones": ["lan", "wan"]
+                    }
+                }
+            }
+        },
+        "checks": []
+    });
+    let scenario: DeclarativeScenario =
+        serde_json::from_value(raw).expect("parse DeclarativeScenario with firewall_manager");
+    let resolved = resolve_device_configs(Path::new("."), &scenario);
+    let snapshot = build_snapshot_from_resolved(
+        &scenario.name,
+        &scenario,
+        &resolved,
+        &scenario.layer1_edges,
+        LoweringMode::Full,
+        false,
+    );
+    assert!(snapshot.devices().contains_key("r1"));
+    assert!(snapshot.devices().contains_key("pan-fw1"));
+    assert!(snapshot.devices().contains_key("fgt-fw1"));
+    verify_snapshot_acl_store(&scenario.name, &snapshot);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn isp_nfv_sdwan_assertions_and_epistemic_schema_hooks() {
+    let raw = serde_json::json!({
+        "schema_version": 2,
+        "name": "isp_nfv_sdwan_assertions_smoke",
+        "require_identical_neutral_emit": false,
+        "devices": [
+            {
+                "name": "r1",
+                "platform": "CISCO_IOS",
+                "config": "hostname r1\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.252\n no shutdown\ninterface Loopback0\n ip address 192.0.2.1 255.255.255.255\n no shutdown\nrouter bgp 65001\n neighbor 10.0.0.2 remote-as 65500\n",
+                "transparent_bridges": [
+                    {
+                        "name": "inline-fw",
+                        "ingress_iface": "GigabitEthernet0/1",
+                        "egress_iface": "GigabitEthernet0/2",
+                        "fail_open": true
+                    }
+                ],
+                "sdwan_overlay": {
+                    "system_ip": "192.0.2.1",
+                    "site_id": 1,
+                    "topology_mode": { "mode": "full_mesh" },
+                    "tlocs": [
+                        {
+                            "interface": "GigabitEthernet0/0",
+                            "color": "mpls",
+                            "encapsulation": "ipsec"
+                        }
+                    ]
+                }
+            }
+        ],
+        "isp_configuration": {
+            "borderInterfaces": [
+                {
+                    "borderInterface": {
+                        "hostname": "r1",
+                        "interface": "GigabitEthernet0/0"
+                    }
+                }
+            ]
+        },
+        "checks": [
+            {
+                "question": "resolve_filter_specifier",
+                "params": { "filters": "/.*/" },
+                "expect": { "row_count": 0 }
+            },
+            {
+                "question": "resolve_location_specifier",
+                "params": { "locations": "r1" },
+                "expect": { "min_rows": 1 }
+            },
+            {
+                "question": "resolve_ips_of_location_specifier",
+                "params": { "locations": "r1" },
+                "expect": { "min_rows": 1 }
+            },
+            {
+                "question": "layer1_edges",
+                "params": { "limit": 10 },
+                "expect": { "min_rows": 1 }
+            },
+            {
+                "question": "layer2_edges",
+                "params": { "limit": 10 },
+                "expect": { "min_rows": 0 }
+            },
+            {
+                "question": "layer2_summary_edges",
+                "params": { "limit": 10 },
+                "expect": { "min_rows": 0 }
+            },
+            {
+                "question": "traceroute_question",
+                "params": {
+                    "start_node": "r1",
+                    "src_ip": "192.0.2.1",
+                    "dst_ip": "10.0.0.2"
+                },
+                "expect": { "min_rows": 1 }
+            },
+            {
+                "question": "reachability_epistemic",
+                "params": {
+                    "start_node": "r1",
+                    "dst_ip": "10.0.0.2/32"
+                },
+                "expect": { "min_rows": 1 }
+            },
+            {
+                "question": "assertions",
+                "params": {
+                    "kind": "all_flows_accepted",
+                    "start_node": "r1",
+                    "dst_ip": "10.0.0.2/32"
+                },
+                "expect": { "passed": true }
+            },
+            {
+                "question": "assertions",
+                "params": { "kind": "no_shadowed_filter_lines" },
+                "expect": { "passed": true }
+            },
+            {
+                "question": "assertions",
+                "params": { "kind": "zero_undefined_references" },
+                "expect": { "passed": true }
+            }
+        ]
+    });
+    let scenario: DeclarativeScenario =
+        serde_json::from_value(raw).expect("parse DeclarativeScenario with new schema hooks");
+    let resolved = resolve_device_configs(Path::new("."), &scenario);
+    let snapshot = build_snapshot_from_resolved(
+        &scenario.name,
+        &scenario,
+        &resolved,
+        &scenario.layer1_edges,
+        LoweringMode::Full,
+        false,
+    );
+    assert!(snapshot.devices().contains_key("r1"));
+    assert!(snapshot.devices().contains_key("isp_65500"));
+    assert_eq!(snapshot.devices()["r1"].model.transparent_bridges.len(), 1);
+    assert!(snapshot.devices()["r1"].model.sdwan_overlay.is_some());
+    let dp = Dataplane::from_snapshot(&snapshot);
+    for check in &scenario.checks {
+        run_check(&scenario.name, &snapshot, &dp, check, false);
+    }
+}

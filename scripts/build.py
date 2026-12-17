@@ -234,8 +234,10 @@ def rust_coverage(*, fail_under: int = 90) -> None:
 
 
 @app.command()
-def scenario_coverage(*, fail_under: int = 92) -> None:
-    """Run scenarios-only Rust coverage across all 8 production crates."""
+def scenario_coverage(
+    *, pure_fail_under: int = 86, combined_fail_under: int = 92
+) -> None:
+    """Run pure declarative JSON scenario + combined invariants Rust coverage."""
     _run("cargo llvm-cov clean --workspace")
     _run(
         "cargo llvm-cov --no-report --locked"
@@ -246,7 +248,15 @@ def scenario_coverage(*, fail_under: int = 92) -> None:
     )
     _run(
         f"cargo llvm-cov report --ignore-filename-regex '{ignore}'"
-        f" --fail-under-lines={fail_under}"
+        f" --fail-under-lines={pure_fail_under}"
+    )
+    _run(
+        "cargo llvm-cov --no-report --locked"
+        " --package hier_config_questions --test engine_and_api_invariants"
+    )
+    _run(
+        f"cargo llvm-cov report --ignore-filename-regex '{ignore}'"
+        f" --fail-under-lines={combined_fail_under}"
     )
 
 
