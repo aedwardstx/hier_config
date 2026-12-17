@@ -5,6 +5,7 @@
 //! ([`IsisInterfaceConfig`]), levels ([`IsisLevel`]), and circuit network types
 //! ([`IsisNetworkType`]).
 
+use crate::primitives::IpPrefix;
 use crate::schema::DEFAULT_VRF;
 use crate::secret::SecretValue;
 use serde::{Deserialize, Serialize};
@@ -14,8 +15,31 @@ use std::fmt;
 /// Default IS-IS interface metric per ISO 10589 / RFC 1195.
 pub const DEFAULT_ISIS_METRIC: u32 = 10;
 
+/// Maximum per-interface metric under RFC 1195 narrow metrics (6-bit field).
+pub const NARROW_MAX_INTERFACE_METRIC: u32 = 63;
+
+/// Maximum cumulative path metric under RFC 1195 narrow metrics (10-bit field).
+pub const NARROW_MAX_PATH_METRIC: u32 = 1023;
+
+/// Maximum per-interface metric under RFC 5305 wide metrics (24-bit field minus unreachable).
+pub const WIDE_MAX_INTERFACE_METRIC: u32 = 0x00FF_FFFE;
+
 fn default_vrf_name() -> String {
     DEFAULT_VRF.to_string()
+}
+
+const fn default_level2() -> IsisLevel {
+    IsisLevel::Level2
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_metric_style(style: &IsisMetricStyle) -> bool {
+    matches!(style, IsisMetricStyle::Wide)
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_address_family(af: &IsisAddressFamily) -> bool {
+    matches!(af, IsisAddressFamily::Both)
 }
 
 /// IS-IS routing level (router `is-type` or interface `circuit-type`).
@@ -239,7 +263,163 @@ impl IsisInterfaceConfig {
     }
 }
 
+/// IS-IS metric style controlling interface and path metric encoding/caps.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IsisMetricStyle {
+    /// RFC 1195 narrow metrics: 6-bit interface metric (max 63), 10-bit path metric (max 1023).
+    Narrow,
+    /// RFC 5305 wide metrics: 24-bit interface metric (max 16,777,214), 32-bit path metric.
+    #[default]
+    Wide,
+    /// Transition mode: advertises and accepts both narrow and wide metrics using wide precision.
+    Transition,
+}
+
+impl IsisMetricStyle {
+    /// Clamps a configured per-interface metric according to this metric style.
+    #[must_use]
+    pub const fn clamp_interface_metric(self, metric: u32) -> u32 {
+        match self {
+            Self::Narrow => {
+                if metric > NARROW_MAX_INTERFACE_METRIC {
+                    NARROW_MAX_INTERFACE_METRIC
+                } else {
+                    metric
+                }
+            }
+            Self::Wide | Self::Transition => {
+                if metric > WIDE_MAX_INTERFACE_METRIC {
+                    WIDE_MAX_INTERFACE_METRIC
+                } else {
+                    metric
+                }
+            }
+        }
+    }
+
+    /// Adds a hop metric to an accumulated path metric, clamping to style limits.
+    #[must_use]
+    pub const fn add_path_metric(self, base: u32, delta: u32) -> u32 {
+        let sum = base.saturating_add(delta);
+        match self {
+            Self::Narrow => {
+                if sum > NARROW_MAX_PATH_METRIC {
+                    NARROW_MAX_PATH_METRIC
+                } else {
+                    sum
+                }
+            }
+            Self::Wide | Self::Transition => sum,
+        }
+    }
+
+    /// Returns the canonical snake-case string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Narrow => "narrow",
+            Self::Wide => "wide",
+            Self::Transition => "transition",
+        }
+    }
+}
+
+/// Address family scope for IS-IS redistribution and leaking rules.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IsisAddressFamily {
+    /// IPv4 unicast prefixes only.
+    Ipv4,
+    /// IPv6 unicast prefixes only.
+    Ipv6,
+    /// Both IPv4 and IPv6 unicast prefixes.
+    #[default]
+    Both,
+}
+
+impl IsisAddressFamily {
+    /// Returns `true` if `prefix` belongs to this address family.
+    #[must_use]
+    pub const fn matches_prefix(self, prefix: IpPrefix) -> bool {
+        match (self, prefix) {
+            (Self::Both, _) | (Self::Ipv4, IpPrefix::V4(_)) | (Self::Ipv6, IpPrefix::V6(_)) => true,
+            (Self::Ipv4, IpPrefix::V6(_)) | (Self::Ipv6, IpPrefix::V4(_)) => false,
+        }
+    }
+}
+
+/// Source routing protocol for IS-IS external or inter-process redistribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsisRedistributeProtocol {
+    /// Directly connected interface subnets.
+    Connected,
+    /// Static routes.
+    Static,
+    /// BGP routes (eBGP and iBGP).
+    Bgp,
+    /// OSPF / `OSPFv3` routes.
+    Ospf,
+    /// Routes from another IS-IS process (inter-process redistribution).
+    Isis,
+}
+
+/// Structured IS-IS route redistribution rule.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IsisRedistributeRule {
+    /// Source protocol to redistribute into IS-IS.
+    pub protocol: IsisRedistributeProtocol,
+    /// Optional source process identifier (BGP ASN, OSPF PID, or source IS-IS tag).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_process: Option<String>,
+    /// Target IS-IS level(s) for redistributed routes (Cisco IOS defaults to Level 2).
+    #[serde(default = "default_level2")]
+    pub level: IsisLevel,
+    /// Optional seed metric override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<u32>,
+    /// Optional route-policy (`route-map`) filter/mutation name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_map: Option<String>,
+    /// Address family scope for this redistribution rule.
+    #[serde(default, skip_serializing_if = "is_default_address_family")]
+    pub address_family: IsisAddressFamily,
+}
+
+/// IS-IS Level-2-to-Level-1 route leaking policy (RFC 5302 / RFC 2966).
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IsisL2ToL1LeakPolicy {
+    /// Optional route-policy (`route-map`) filtering/mutating leaked L2 routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_map: Option<String>,
+    /// Optional prefix-list name filtering leaked L2 routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_list: Option<String>,
+    /// Optional ACL (`distribute-list`) name filtering leaked L2 routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acl: Option<String>,
+    /// Address family scope for this L2-to-L1 leak policy.
+    #[serde(default, skip_serializing_if = "is_default_address_family")]
+    pub address_family: IsisAddressFamily,
+}
+
+/// IS-IS route summarization entry (`summary-address` / `summary-prefix`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IsisSummaryAddress {
+    /// Aggregate prefix to advertise when at least one contributing route exists.
+    pub prefix: IpPrefix,
+    /// IS-IS level(s) at which to originate the summary and suppress specifics.
+    #[serde(default = "default_level2")]
+    pub level: IsisLevel,
+}
+
 /// Vendor-neutral IS-IS routing process configuration.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsisProcess {
     /// Process tag (e.g. `""` for unnamed IOS `router isis`, `"CORE"` for named IOS/EOS, `"default"` for Junos).
@@ -253,6 +433,9 @@ pub struct IsisProcess {
     /// Router-wide IS-IS level (`is-type`, defaults to [`IsisLevel::Level1_2`]).
     #[serde(default)]
     pub level: IsisLevel,
+    /// Metric encoding style (`narrow`, `wide`, or `transition`; defaults to [`IsisMetricStyle::Wide`]).
+    #[serde(default, skip_serializing_if = "is_default_metric_style")]
+    pub metric_style: IsisMetricStyle,
     /// Interfaces explicitly marked passive under the IS-IS process.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub passive_interfaces: BTreeSet<String>,
@@ -268,6 +451,27 @@ pub struct IsisProcess {
     /// Whether static routes are redistributed into IS-IS.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redistribute_static: bool,
+    /// Whether BGP routes are redistributed into IS-IS.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_bgp: bool,
+    /// Whether OSPF routes are redistributed into IS-IS.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_ospf: bool,
+    /// Structured external and inter-process redistribution rules (with level, metric, and route-map).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redistributions: Vec<IsisRedistributeRule>,
+    /// Level-2-to-Level-1 route leaking policies (RFC 5302 UP/DOWN bit enforced in dataplane).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub l2_to_l1_leaks: Vec<IsisL2ToL1LeakPolicy>,
+    /// Configured route summarization prefixes (`summary-address` / `summary-prefix`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary_addresses: Vec<IsisSummaryAddress>,
+    /// Whether `address-family ipv6` is explicitly enabled on this IS-IS process.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ipv6_enabled: bool,
+    /// Whether IPv6 `multi-topology` (RFC 5120) is enabled under `address-family ipv6`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ipv6_multi_topology: bool,
 }
 
 impl IsisProcess {
@@ -278,12 +482,30 @@ impl IsisProcess {
             vrf: DEFAULT_VRF.to_string(),
             net_address: None,
             level: IsisLevel::Level1_2,
+            metric_style: IsisMetricStyle::Wide,
             passive_interfaces: BTreeSet::new(),
             passive_interface_default: false,
             active_interfaces: BTreeSet::new(),
             redistribute_connected: false,
             redistribute_static: false,
+            redistribute_bgp: false,
+            redistribute_ospf: false,
+            redistributions: Vec::new(),
+            l2_to_l1_leaks: Vec::new(),
+            summary_addresses: Vec::new(),
+            ipv6_enabled: false,
+            ipv6_multi_topology: false,
         }
+    }
+
+    /// Returns `true` if any external or inter-process redistribution is configured.
+    #[must_use]
+    pub const fn has_redistribution(&self) -> bool {
+        self.redistribute_connected
+            || self.redistribute_static
+            || self.redistribute_bgp
+            || self.redistribute_ospf
+            || !self.redistributions.is_empty()
     }
 
     /// Returns the parsed ISO area ID, if a NET address is configured.

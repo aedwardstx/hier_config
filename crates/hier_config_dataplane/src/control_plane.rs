@@ -490,9 +490,11 @@ impl<'a> ActiveProtocolFlags<'a> {
         if !model.isis_processes.is_empty() {
             self.mask |= Self::ISIS;
             self.isis_devices.insert(dev_name);
-            if model.isis_processes.iter().any(|p| {
-                p.net_address.is_some() && (p.redistribute_connected || p.redistribute_static)
-            }) {
+            if model
+                .isis_processes
+                .iter()
+                .any(|p| p.net_address.is_some() && p.has_redistribution())
+            {
                 self.isis_redist_devices.insert(dev_name);
             }
         }
