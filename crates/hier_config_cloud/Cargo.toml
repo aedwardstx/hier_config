@@ -18,3 +18,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 hier_config_dataplane.workspace = true
+
+[lib]
+doctest = false

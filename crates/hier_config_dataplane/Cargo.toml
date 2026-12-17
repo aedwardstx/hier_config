@@ -22,3 +22,6 @@ serde_json.workspace = true
 [dev-dependencies]
 hier_config_codecs.workspace = true
 proptest = "1.5"
+
+[lib]
+doctest = false

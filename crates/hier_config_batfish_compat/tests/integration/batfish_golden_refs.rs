@@ -9,8 +9,6 @@
 //! absent so offline `cargo test --workspace` stays self-contained, and runs
 //! full golden assertions when `BATFISH_CORPUS_DIR` is present.
 
-#![forbid(unsafe_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};

@@ -6,8 +6,6 @@
 //! - Zero-unpack `RoutesQuestion` & `BgpSessionCompatibilityQuestion` execution, and
 //! - Multi-vendor Enterprise BGP + `FortiOS` stateful zone firewall + IOS-XE ACL scale.
 
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -95,22 +93,44 @@ fn load_snapshot(dir: &Path) -> hier_config_topology::NetworkSnapshot {
         .collect();
     entries.sort();
 
-    let mut devices = Vec::with_capacity(entries.len());
-    for path in entries {
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("device")
-            .to_string();
-        let raw = fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
-        let platform = detect_platform_from_text(&raw);
-        let tree = Tree::from_str(platform, &raw)
-            .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
-        let dev = lower_tree(&tree)
-            .unwrap_or_else(|err| panic!("failed to lower {}: {err}", path.display()));
-        devices.push((name, dev));
-    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(entries.len().max(1));
+    let chunk_size = entries.len().div_ceil(workers);
+    let devices: Vec<(String, hier_config_ir::NeutralDeviceConfig)> = std::thread::scope(|s| {
+        let handles: Vec<_> = entries
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|path| {
+                            let name = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("device")
+                                .to_string();
+                            let raw = fs::read_to_string(path).unwrap_or_else(|err| {
+                                panic!("failed to read {}: {err}", path.display())
+                            });
+                            let platform = detect_platform_from_text(&raw);
+                            let tree = Tree::from_str(platform, &raw).unwrap_or_else(|err| {
+                                panic!("failed to parse {}: {err}", path.display())
+                            });
+                            let dev = lower_tree(&tree).unwrap_or_else(|err| {
+                                panic!("failed to lower {}: {err}", path.display())
+                            });
+                            (name, dev)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("load_snapshot worker"))
+            .collect()
+    });
 
     let mut snap = hier_config_topology::NetworkSnapshot::new();
     snap.insert_devices(devices);

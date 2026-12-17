@@ -5,8 +5,6 @@
 //! - Azure `VNet` Peering (direct reachability, reciprocal deduplication, non-transitivity)
 //! - Azure Firewall hub-and-spoke UDR inspection, Application Gateway VIP/pool lowering, & `ExpressRoute` eBGP
 
-#![forbid(unsafe_code)]
-
 use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_cloud::{load_aws_json_into_snapshot, load_azure_json_into_snapshot};

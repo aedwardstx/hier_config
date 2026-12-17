@@ -2,8 +2,6 @@
 //! fleet-scale `AclStore` / `NetworkSnapshot` deduplication (250M deployed lines),
 //! and linear non-expanding 3D object-group FDD & BDD compilation.
 
-#![forbid(unsafe_code)]
-
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -185,46 +183,63 @@ fn fleet_scale_250m_deployed_lines_dedup_under_50_mib() {
     const TOTAL_BINDINGS: usize = 50_000;
     const MAX_INTERNED_BYTES: usize = 50 * 1024 * 1024;
 
-    let templates: Vec<IpAccessList> = (0..NUM_TEMPLATES)
-        .map(|t| {
-            let mut lines = Vec::with_capacity(LINES_PER_TEMPLATE);
-            let t_octet = u8::try_from(t % 250).expect("fits u8");
-            for i in 0..LINES_PER_TEMPLATE {
-                let seq = u32::try_from((i + 1) * 10).expect("fits u32");
-                let hi = u8::try_from((i >> 8) & 0xFF).expect("fits u8");
-                let lo = u8::try_from(i & 0xFF).expect("fits u8");
-                let port = u16::try_from(1024 + (i % 1000)).expect("fits u16");
-                lines.push(AclLine {
-                    name: None,
-                    sequence: Some(seq),
-                    action: if i % 10 == 9 {
-                        AclAction::Deny
-                    } else {
-                        AclAction::Permit
-                    },
-                    protocol: IpProtocol::Tcp,
-                    src_prefix: Some(
-                        Ipv4Prefix::new(Ipv4Addr::new(10, t_octet, hi, lo), 32)
-                            .expect("valid prefix"),
-                    ),
-                    dst_prefix: Some(v4("198.51.100.0/24")),
-                    src_ports: Vec::new(),
-                    dst_ports: vec![PortRange::single(port)],
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                });
-            }
-            IpAccessList {
-                name: format!("CORP_TEMPLATE_{t:03}"),
-                lines,
-            }
-        })
-        .collect();
+    let dst_pfx = v4("198.51.100.0/24");
+    let templates: Vec<IpAccessList> = std::thread::scope(|s| {
+        let chunks = 8usize;
+        let per = NUM_TEMPLATES.div_ceil(chunks);
+        let handles: Vec<_> = (0..chunks)
+            .map(|c| {
+                let start = c * per;
+                let end = ((c + 1) * per).min(NUM_TEMPLATES);
+                s.spawn(move || {
+                    (start..end)
+                        .map(|t| {
+                            let mut lines = Vec::with_capacity(LINES_PER_TEMPLATE);
+                            let t_octet = u8::try_from(t % 250).expect("fits u8");
+                            for i in 0..LINES_PER_TEMPLATE {
+                                let seq = u32::try_from((i + 1) * 10).expect("fits u32");
+                                let hi = u8::try_from((i >> 8) & 0xFF).expect("fits u8");
+                                let lo = u8::try_from(i & 0xFF).expect("fits u8");
+                                let port = u16::try_from(1024 + (i % 1000)).expect("fits u16");
+                                lines.push(AclLine {
+                                    name: None,
+                                    sequence: Some(seq),
+                                    action: if i % 10 == 9 {
+                                        AclAction::Deny
+                                    } else {
+                                        AclAction::Permit
+                                    },
+                                    protocol: IpProtocol::Tcp,
+                                    src_prefix: Some(
+                                        Ipv4Prefix::new(Ipv4Addr::new(10, t_octet, hi, lo), 32)
+                                            .expect("valid prefix"),
+                                    ),
+                                    dst_prefix: Some(dst_pfx),
+                                    src_ports: Vec::new(),
+                                    dst_ports: vec![PortRange::single(port)],
+                                    tcp_flags: None,
+                                    icmp_type: None,
+                                    icmp_code: None,
+                                    log: false,
+                                    src_object_group: None,
+                                    dst_object_group: None,
+                                    service_object_group: None,
+                                });
+                            }
+                            IpAccessList {
+                                name: format!("CORP_TEMPLATE_{t:03}"),
+                                lines,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("template worker"))
+            .collect()
+    });
 
     let mut store = AclStore::new();
     let canonical_templates: Vec<Arc<CanonicalIpv4Acl>> =

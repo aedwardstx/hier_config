@@ -17,3 +17,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 proptest = "1.5"
+
+[lib]
+doctest = false

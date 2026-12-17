@@ -6,12 +6,11 @@
 //! absent or unreadable on disk so offline `cargo test --workspace` stays
 //! self-contained.
 
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use hier_config_codecs::{
     lower_tree, parse_a10_slb, parse_checkpoint_config, parse_cisco_asa_config, parse_f5_bigip_lb,
@@ -373,17 +372,38 @@ fn vendor_corpus_zero_panic_parse_and_lower_sweep() {
     );
     eprintln!("{}", "-".repeat(92));
 
-    for &spec in VENDOR_CORPUS_SPECS {
-        let dir = corpus.join(spec.rel_dir);
-        if !dir.is_dir() {
+    let vendor_results: Vec<(VendorCorpusSpec, Option<(VendorSweepStats, Vec<String>)>)> =
+        std::thread::scope(|s| {
+            let handles: Vec<_> = VENDOR_CORPUS_SPECS
+                .iter()
+                .map(|&spec| {
+                    let corpus_ref = &corpus;
+                    s.spawn(move || {
+                        let dir = corpus_ref.join(spec.rel_dir);
+                        if !dir.is_dir() {
+                            return (spec, None);
+                        }
+                        let mut local_panics = Vec::new();
+                        let stats = sweep_single_vendor(spec, &dir, &mut local_panics);
+                        (spec, Some((stats, local_panics)))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("vendor sweep worker"))
+                .collect()
+        });
+
+    for (spec, result) in vendor_results {
+        let Some((stats, local_panics)) = result else {
             eprintln!(
                 "{:<20} | {:>11} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | {:>9}",
                 spec.name, "0/0 (abs)", 0, 0, 0, 0, 0, "0/0"
             );
             continue;
-        }
-
-        let stats = sweep_single_vendor(spec, &dir, &mut panic_files);
+        };
+        panic_files.extend(local_panics);
         grand_total += stats.total;
         grand_loaded += stats.loaded;
         grand_panics += stats.panics;
@@ -464,6 +484,79 @@ fn check_single_file_reversibility(
     Ok((pass1_eq, idempotent))
 }
 
+struct SharedCoreCorpusVendor {
+    name: &'static str,
+    platform: Platform,
+    devices: Vec<(PathBuf, NeutralDeviceConfig)>,
+}
+
+fn shared_core_corpus(corpus: &Path) -> &'static [SharedCoreCorpusVendor] {
+    static CACHE: OnceLock<Vec<SharedCoreCorpusVendor>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut work: Vec<(usize, Platform, PathBuf)> = Vec::new();
+            for (v_idx, &(_, rel_dir, platform)) in CORE_REVERSIBILITY_SPECS.iter().enumerate() {
+                let dir = corpus.join(rel_dir);
+                if dir.is_dir() {
+                    for file in collect_files_sorted(&dir) {
+                        work.push((v_idx, platform, file));
+                    }
+                }
+            }
+            let workers = std::thread::available_parallelism()
+                .map_or(4, std::num::NonZeroUsize::get)
+                .min(work.len().max(1));
+            let chunk_size = work.len().div_ceil(workers);
+            let mut grouped: Vec<Vec<(PathBuf, NeutralDeviceConfig)>> = (0
+                ..CORE_REVERSIBILITY_SPECS.len())
+                .map(|_| Vec::new())
+                .collect();
+            let loaded_chunks: Vec<Vec<(usize, PathBuf, NeutralDeviceConfig)>> =
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = work
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            s.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for (v_idx, platform, file) in chunk {
+                                    let Ok(bytes) = fs::read(file) else {
+                                        continue;
+                                    };
+                                    let raw = String::from_utf8_lossy(&bytes);
+                                    if let LowerOutcome::Loaded(dev) = parse_and_lower_vendor(
+                                        VendorParserKind::TreeCodec(*platform),
+                                        &raw,
+                                    ) {
+                                        out.push((*v_idx, file.clone(), *dev));
+                                    }
+                                }
+                                out
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("core corpus loader"))
+                        .collect()
+                });
+            for chunk in loaded_chunks {
+                for (v_idx, file, dev) in chunk {
+                    grouped[v_idx].push((file, dev));
+                }
+            }
+            CORE_REVERSIBILITY_SPECS
+                .iter()
+                .zip(grouped)
+                .map(|(&(name, _, platform), devices)| SharedCoreCorpusVendor {
+                    name,
+                    platform,
+                    devices,
+                })
+                .collect()
+        })
+        .as_slice()
+}
+
 #[test]
 fn vendor_corpus_bidirectional_reversibility_sweep() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
@@ -473,6 +566,7 @@ fn vendor_corpus_bidirectional_reversibility_sweep() {
         return;
     };
 
+    let shared = shared_core_corpus(&corpus);
     let mut total_panics = 0usize;
     let mut panic_files: Vec<String> = Vec::new();
 
@@ -482,54 +576,100 @@ fn vendor_corpus_bidirectional_reversibility_sweep() {
     );
     eprintln!("{}", "-".repeat(83));
 
-    for &(name, rel_dir, platform) in CORE_REVERSIBILITY_SPECS {
-        let dir = corpus.join(rel_dir);
-        if !dir.is_dir() {
-            continue;
+    let mut flat_items: Vec<(
+        usize,
+        Platform,
+        &'static str,
+        &PathBuf,
+        &NeutralDeviceConfig,
+    )> = Vec::new();
+    for (v_idx, vendor) in shared.iter().enumerate() {
+        for (file, dev1) in &vendor.devices {
+            flat_items.push((v_idx, vendor.platform, vendor.name, file, dev1));
         }
-        let files = collect_files_sorted(&dir);
-        let mut stats = ReversibilityStats::default();
-
-        for file in &files {
-            let Ok(bytes) = fs::read(file) else {
-                continue;
-            };
-            let raw = String::from_utf8_lossy(&bytes);
-            let LowerOutcome::Loaded(dev1) =
-                parse_and_lower_vendor(VendorParserKind::TreeCodec(platform), &raw)
-            else {
-                continue;
-            };
-            stats.lowered += 1;
-
-            let rt_result = catch_unwind(AssertUnwindSafe(|| {
-                check_single_file_reversibility(&dev1, platform)
-            }));
-
-            match rt_result {
-                Ok(Ok((pass1_eq, idempotent))) => {
-                    stats.render_ok += 1;
-                    if pass1_eq {
-                        stats.first_pass_exact += 1;
-                    }
-                    if idempotent {
-                        stats.idempotent_second_pass += 1;
-                    }
-                }
-                Ok(Err(is_render)) => {
-                    if is_render {
-                        stats.render_err += 1;
-                    } else {
-                        stats.relower_err += 1;
-                    }
-                }
-                Err(_) => {
-                    stats.panics += 1;
-                    total_panics += 1;
-                    panic_files.push(format!("{name}: {}", file.display()));
-                }
-            }
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(flat_items.len().max(1));
+    let chunk_size = flat_items.len().div_ceil(workers);
+    let mut agg: Vec<(ReversibilityStats, Vec<String>)> = (0..shared.len())
+        .map(|_| (ReversibilityStats::default(), Vec::new()))
+        .collect();
+    let chunk_results: Vec<Vec<(usize, ReversibilityStats, Vec<String>)>> =
+        std::thread::scope(|s| {
+            let handles: Vec<_> = flat_items
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let n_vendors = shared.len();
+                    s.spawn(move || {
+                        let mut local: Vec<(ReversibilityStats, Vec<String>)> = (0..n_vendors)
+                            .map(|_| (ReversibilityStats::default(), Vec::new()))
+                            .collect();
+                        for &(v_idx, platform, name, file, dev1) in chunk {
+                            let (stats, local_panics) = &mut local[v_idx];
+                            stats.lowered += 1;
+                            let rt_result = catch_unwind(AssertUnwindSafe(|| {
+                                check_single_file_reversibility(dev1, platform)
+                            }));
+                            match rt_result {
+                                Ok(Ok((pass1_eq, idempotent))) => {
+                                    stats.render_ok += 1;
+                                    if pass1_eq {
+                                        stats.first_pass_exact += 1;
+                                    }
+                                    if idempotent {
+                                        stats.idempotent_second_pass += 1;
+                                    }
+                                }
+                                Ok(Err(is_render)) => {
+                                    if is_render {
+                                        stats.render_err += 1;
+                                    } else {
+                                        stats.relower_err += 1;
+                                    }
+                                }
+                                Err(_) => {
+                                    stats.panics += 1;
+                                    local_panics.push(format!("{name}: {}", file.display()));
+                                }
+                            }
+                        }
+                        local
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (st, p))| (i, st, p))
+                            .collect()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("reversibility worker"))
+                .collect()
+        });
+    for chunk in chunk_results {
+        for (v_idx, st, panics) in chunk {
+            let (dst, dst_panics) = &mut agg[v_idx];
+            dst.lowered += st.lowered;
+            dst.render_ok += st.render_ok;
+            dst.render_err += st.render_err;
+            dst.relower_err += st.relower_err;
+            dst.first_pass_exact += st.first_pass_exact;
+            dst.idempotent_second_pass += st.idempotent_second_pass;
+            dst.panics += st.panics;
+            dst_panics.extend(panics);
         }
+    }
+    let per_vendor: Vec<(&'static str, ReversibilityStats, Vec<String>)> = shared
+        .iter()
+        .zip(agg)
+        .filter(|(v, _)| !v.devices.is_empty())
+        .map(|(v, (st, p))| (v.name, st, p))
+        .collect();
+
+    for (name, stats, local_panics) in per_vendor {
+        total_panics += stats.panics;
+        panic_files.extend(local_panics);
 
         eprintln!(
             "{:<18} | {:>7} | {:>8} | {:>7} | {:>7} | {:>8} | {:>11}",
@@ -575,6 +715,7 @@ fn vendor_corpus_unknowns_ledger_summary() {
         return;
     };
 
+    let shared = shared_core_corpus(&corpus);
     let mut lineage_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut total_devices = 0usize;
     let mut proven_devices = 0usize;
@@ -584,64 +725,85 @@ fn vendor_corpus_unknowns_ledger_summary() {
     let mut total_affecting = 0usize;
     let mut total_critical = 0usize;
 
-    for &(name, rel_dir, platform) in CORE_REVERSIBILITY_SPECS {
-        let dir = corpus.join(rel_dir);
-        if !dir.is_dir() {
-            continue;
+    let per_vendor = std::thread::scope(|s| {
+        let handles: Vec<_> = shared
+            .iter()
+            .filter(|v| !v.devices.is_empty())
+            .map(|vendor| {
+                s.spawn(move || {
+                    let mut local_lineages: BTreeMap<(String, String), usize> = BTreeMap::new();
+                    let mut v_proven = 0usize;
+                    let mut v_conditional = 0usize;
+                    let mut v_unverifiable = 0usize;
+                    let mut v_benign = 0usize;
+                    let mut v_affecting = 0usize;
+                    let mut v_critical = 0usize;
+                    for (idx, (_, dev)) in vendor.devices.iter().enumerate() {
+                        let dev_name = format!("{}_{idx}", vendor.platform.as_str());
+                        let snap = NetworkSnapshot::new().with_device(dev_name, dev.clone());
+                        let ledger = UnknownsLedger::for_snapshot(&snap);
+                        v_benign += ledger.benign_count;
+                        v_affecting += ledger.affecting_count;
+                        v_critical += ledger.critical_count;
+                        match ledger.verdict {
+                            EpistemicVerdict::Proven => v_proven += 1,
+                            EpistemicVerdict::Conditional => v_conditional += 1,
+                            EpistemicVerdict::Unverifiable => v_unverifiable += 1,
+                        }
+                        for entry in ledger.entries {
+                            if matches!(
+                                entry.impact,
+                                ResidualImpact::Affecting | ResidualImpact::Critical
+                            ) {
+                                let head = entry.lineage.first().map_or_default(|s| {
+                                    s.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+                                });
+                                *local_lineages.entry((entry.platform, head)).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    (
+                        vendor.name,
+                        vendor.devices.len(),
+                        v_proven,
+                        v_conditional,
+                        v_unverifiable,
+                        v_benign,
+                        v_affecting,
+                        v_critical,
+                        local_lineages,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("unknowns worker"))
+            .collect::<Vec<_>>()
+    });
+
+    for (
+        name,
+        v_devices,
+        vendor_proven,
+        vendor_conditional,
+        vendor_unverifiable,
+        v_benign,
+        v_affecting,
+        v_critical,
+        local_lineages,
+    ) in per_vendor
+    {
+        total_devices += v_devices;
+        proven_devices += vendor_proven;
+        conditional_devices += vendor_conditional;
+        unverifiable_devices += vendor_unverifiable;
+        total_benign += v_benign;
+        total_affecting += v_affecting;
+        total_critical += v_critical;
+        for (k, c) in local_lineages {
+            *lineage_counts.entry(k).or_insert(0) += c;
         }
-        let files = collect_files_sorted(&dir);
-        let mut vendor_proven = 0usize;
-        let mut vendor_conditional = 0usize;
-        let mut vendor_unverifiable = 0usize;
-
-        for (idx, file) in files.iter().enumerate() {
-            let Ok(bytes) = fs::read(file) else {
-                continue;
-            };
-            let raw = String::from_utf8_lossy(&bytes);
-            let LowerOutcome::Loaded(dev) =
-                parse_and_lower_vendor(VendorParserKind::TreeCodec(platform), &raw)
-            else {
-                continue;
-            };
-
-            let dev_name = format!("{}_{idx}", platform.as_str());
-            let snap = NetworkSnapshot::new().with_device(dev_name, *dev);
-            let ledger = UnknownsLedger::for_snapshot(&snap);
-
-            total_devices += 1;
-            total_benign += ledger.benign_count;
-            total_affecting += ledger.affecting_count;
-            total_critical += ledger.critical_count;
-
-            match ledger.verdict {
-                EpistemicVerdict::Proven => {
-                    proven_devices += 1;
-                    vendor_proven += 1;
-                }
-                EpistemicVerdict::Conditional => {
-                    conditional_devices += 1;
-                    vendor_conditional += 1;
-                }
-                EpistemicVerdict::Unverifiable => {
-                    unverifiable_devices += 1;
-                    vendor_unverifiable += 1;
-                }
-            }
-
-            for entry in ledger.entries {
-                if matches!(
-                    entry.impact,
-                    ResidualImpact::Affecting | ResidualImpact::Critical
-                ) {
-                    let head = entry.lineage.first().map_or_default(|s| {
-                        s.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
-                    });
-                    *lineage_counts.entry((entry.platform, head)).or_insert(0) += 1;
-                }
-            }
-        }
-
         eprintln!(
             "UnknownsLedger [{name:<16}]: proven={vendor_proven}, conditional={vendor_conditional}, unverifiable={vendor_unverifiable}"
         );

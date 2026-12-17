@@ -366,6 +366,9 @@ pub(crate) fn verify_ipv4_acl_intern(
         "scenario '{label}': AclStore::intern_arc_ipv4 not deterministic for '{dev_name}' ACL '{}'",
         acl.name
     );
+    let dup_arc = Arc::new(hier_config_ir::CanonicalIpv4Acl::from_ip_access_list(acl));
+    assert!(Arc::ptr_eq(&c1, &store.intern_arc_ipv4(&dup_arc)));
+    assert!(Arc::ptr_eq(&c1, &store.intern_arc_ipv4(&dup_arc)));
     assert_eq!(
         c1.to_ip_access_list(),
         *acl,
@@ -402,6 +405,9 @@ pub(crate) fn verify_ipv6_acl_intern(
         "scenario '{label}': AclStore::intern_arc_ipv6 not deterministic for '{dev_name}' ACL '{}'",
         acl.name
     );
+    let dup_arc = Arc::new(hier_config_ir::CanonicalIpv6Acl::from_ipv6_access_list(acl));
+    assert!(Arc::ptr_eq(&c1, &store.intern_arc_ipv6(&dup_arc)));
+    assert!(Arc::ptr_eq(&c1, &store.intern_arc_ipv6(&dup_arc)));
     assert_eq!(
         c1.to_ipv6_access_list(),
         *acl,

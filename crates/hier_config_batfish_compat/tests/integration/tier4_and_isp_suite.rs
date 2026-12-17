@@ -2,8 +2,6 @@
 //! all 5 `e2e/isp/*` ISP auto-modeling testrigs — completing 100% (93/93)
 //! testrig coverage across `.cache/batfish-corpus/`.
 
-#![forbid(unsafe_code)]
-
 use std::path::{Path, PathBuf};
 
 use hier_config_batfish_compat::BatfishSnapshotLoader;

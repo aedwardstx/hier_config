@@ -6,8 +6,6 @@
 //! - IPv6 route-policy ACL matching (`evaluate_route_policy_with_all_acls`) + VRF leak,
 //! - VPNv6 EVPN Type-5 export via `BgpIpv6UnicastConfig`.
 
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;

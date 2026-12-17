@@ -159,45 +159,60 @@ impl SnapshotAclCache {
     }
 }
 
-const FNV1A_128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
-
-struct Fnv1a128(u128);
+struct Fnv1a128 {
+    h0: u64,
+    h1: u64,
+}
 
 impl Fnv1a128 {
-    const fn new() -> Self {
-        Self(FNV1A_128_OFFSET)
-    }
+    const K0: u64 = 0x517c_c1b7_2722_0a95;
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
 
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 ^= u128::from(byte);
-            self.0 = self.0.wrapping_mul(FNV1A_128_PRIME);
+    const fn new() -> Self {
+        Self {
+            h0: 0xcbf2_9ce4_8422_2325,
+            h1: 0x6c62_272e_07bb_0142,
         }
     }
 
-    fn write_u8(&mut self, v: u8) {
-        self.write_bytes(&[v]);
+    #[inline]
+    const fn mix_u64(&mut self, v: u64) {
+        self.h0 = (self.h0.rotate_left(5) ^ v).wrapping_mul(Self::K0);
+        self.h1 = (self.h1.rotate_left(7) ^ v.swap_bytes()).wrapping_mul(Self::K1);
     }
 
-    fn write_u16(&mut self, v: u16) {
-        self.write_bytes(&v.to_le_bytes());
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix_u64(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix_u64(u64::from_le_bytes(tail) ^ (rem.len() as u64).rotate_left(56));
+        }
     }
 
-    fn write_u32(&mut self, v: u32) {
-        self.write_bytes(&v.to_le_bytes());
+    #[inline]
+    const fn write_u8(&mut self, v: u8) {
+        self.mix_u64(v as u64);
     }
 
-    fn write_u128(&mut self, v: u128) {
-        self.write_bytes(&v.to_le_bytes());
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    const fn write_u128(&mut self, v: u128) {
+        self.mix_u64(v as u64);
+        self.mix_u64((v >> 64) as u64);
     }
 
-    fn write_usize(&mut self, v: usize) {
-        self.write_bytes(&(v as u64).to_le_bytes());
+    #[inline]
+    const fn write_usize(&mut self, v: usize) {
+        self.mix_u64(v as u64);
     }
 
-    fn write_bool(&mut self, v: bool) {
-        self.write_u8(u8::from(v));
+    #[inline]
+    const fn write_bool(&mut self, v: bool) {
+        self.mix_u64(v as u64);
     }
 
     fn write_str(&mut self, s: &str) {
@@ -205,48 +220,46 @@ impl Fnv1a128 {
         self.write_bytes(s.as_bytes());
     }
 
-    fn write_opt_u8(&mut self, v: Option<u8>) {
+    const fn write_opt_u8(&mut self, v: Option<u8>) {
         match v {
             Some(val) => {
-                self.write_u8(1);
+                self.mix_u64(1);
                 self.write_u8(val);
             }
-            None => self.write_u8(0),
+            None => self.mix_u64(0),
         }
     }
 
-    fn write_ip_protocol(&mut self, proto: IpProtocol) {
+    const fn write_ip_protocol(&mut self, proto: IpProtocol) {
         match proto.to_number() {
             Some(num) => {
-                self.write_u8(1);
+                self.mix_u64(1);
                 self.write_u8(num);
             }
-            None => self.write_u8(0),
+            None => self.mix_u64(0),
         }
     }
 
-    fn write_ipv4_prefix(&mut self, prefix: Ipv4Prefix) {
-        self.write_u32(prefix.addr().to_bits());
-        self.write_u8(prefix.prefix_len());
+    const fn write_ipv4_prefix(&mut self, prefix: Ipv4Prefix) {
+        self.mix_u64(((prefix.addr().to_bits() as u64) << 8) | (prefix.prefix_len() as u64));
     }
 
-    fn write_ip_prefix(&mut self, prefix: IpPrefix) {
+    const fn write_ip_prefix(&mut self, prefix: IpPrefix) {
         match prefix {
             IpPrefix::V4(v4) => {
-                self.write_u8(4);
+                self.mix_u64(4);
                 self.write_ipv4_prefix(v4);
             }
             IpPrefix::V6(v6) => {
-                self.write_u8(6);
+                self.mix_u64(6);
                 self.write_u128(v6.addr().to_bits());
                 self.write_u8(v6.prefix_len());
             }
         }
     }
 
-    fn write_port_range(&mut self, range: PortRange) {
-        self.write_u16(range.start());
-        self.write_u16(range.end());
+    const fn write_port_range(&mut self, range: PortRange) {
+        self.mix_u64(((range.start() as u64) << 16) | (range.end() as u64));
     }
 
     fn write_str_set(&mut self, set: &SharedStrSet) {
@@ -257,7 +270,7 @@ impl Fnv1a128 {
     }
 
     const fn finish(self) -> u128 {
-        self.0
+        ((self.h1 as u128) << 64) | (self.h0 as u128)
     }
 }
 

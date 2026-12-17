@@ -8,8 +8,6 @@
 //! 2. **Strict determinism** (`lower(parse(x)) == lower(parse(x))`).
 //! 3. **Bounded execution** with zero infinite loops or stack overflows.
 
-#![forbid(unsafe_code)]
-
 use hier_config_codecs::{lower_tree, parse_linux_network_config};
 use hier_config_core::{Platform, Tree};
 

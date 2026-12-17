@@ -1,0 +1,27 @@
+//! Consolidated integration test harness for `hier_config_questions`.
+
+#![forbid(unsafe_code)]
+
+mod analysis_questions;
+mod audit_suite;
+mod batfish_75_template_parity;
+mod batfish_igp_session_high_ease;
+mod bf_w3_questions_issues;
+mod dormant_and_hygiene;
+mod eigrp_questions;
+mod epistemic_and_coverage;
+mod evpn_and_fhrp_questions;
+mod fortios_fqdn_webfilter;
+mod introspection_and_specifiers;
+mod ipv6_vpnv6_symmetry;
+mod isis_questions;
+mod linux_tc_qos;
+mod metamorphic_invariants;
+mod minesweeper_questions;
+mod nat_rules_question;
+mod nfv_and_sdwan;
+mod questions_and_assertions;
+mod route_questions_fidelity;
+mod routing_sessions;
+mod scale_regression;
+mod stp_question;

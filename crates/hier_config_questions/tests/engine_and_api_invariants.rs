@@ -8053,4 +8053,183 @@ router bgp 65001
     lazy_sort.truncate_rows(2);
     assert_eq!(lazy_sort.len(), 2);
     assert!(lazy_sort.to_json_value().is_ok());
+
+    // Exercise Columnar & Row AnswerTable deserialization, serde, and helper methods.
+    let small_json = lazy_sort.to_json().expect("to_json");
+    let roundtrip: AnswerTable = serde_json::from_str(&small_json).expect("from_str");
+    assert_eq!(roundtrip.len(), 2);
+    assert!(!roundtrip.is_empty());
+    assert_eq!(roundtrip.rows().len(), 2);
+    let mut row_tbl = roundtrip.clone();
+    row_tbl.sort_rows();
+    row_tbl.truncate_rows(1);
+    assert_eq!(row_tbl.len(), 1);
+
+    // Exercise TableStorage::Columnar (257..4095 rows) via RoutesQuestion: sort, permute_in_place, truncate, push_row.
+    let mut med_model = NeutralConfig::new();
+    for i in 0..300u32 {
+        let b = (i >> 8) & 0xff;
+        let c = i & 0xff;
+        let pfx: Ipv4Prefix = format!("10.{b}.{c}.0/24").parse().expect("pfx");
+        med_model.static_routes.push(hier_config_ir::StaticRoute {
+            vrf: if i < 150 {
+                "default".to_string()
+            } else {
+                "VRF_B".to_string()
+            },
+            prefix: IpPrefix::V4(pfx),
+            next_hop: hier_config_ir::StaticRouteNextHop::Discard,
+            admin_distance: Some(if i % 2 == 0 { 1 } else { 5 }),
+            tag: None,
+            track_id: None,
+        });
+    }
+    let med_snap =
+        NetworkSnapshot::new().with_device("r_med", NeutralDeviceConfig::from_model(med_model));
+    let med_dp = Dataplane::from_snapshot(&med_snap);
+    let mut col_tbl = RoutesQuestion::new().execute(&med_dp);
+    assert_eq!(col_tbl.len(), 300);
+    assert!(col_tbl.row_at(0).is_some());
+    assert!(col_tbl.row_at(299).is_some());
+    assert!(col_tbl.row_at(300).is_none());
+    col_tbl.sort_rows();
+    col_tbl.truncate_rows(200);
+    assert_eq!(col_tbl.len(), 200);
+    assert!(col_tbl.to_json().is_ok());
+    assert_eq!(col_tbl.rows().len(), 200);
+
+    // Exercise DifferentialRoutesQuestion packed prefix/protocol filter paths.
+    let diff_q = DifferentialRoutesQuestion::new()
+        .with_prefix("10.0.0.0/24".parse().expect("pfx"))
+        .with_protocols(vec![RouteProtocol::Static]);
+    let _ = diff_q.execute(&bulk_dp, &med_dp);
+    let _ = DifferentialRoutesQuestion::new()
+        .with_nodes(vec!["r_med".to_string()])
+        .with_vrfs(vec!["default".to_string()])
+        .execute(&med_dp, &dp0);
+
+    // Exercise custom-driver non-stock parse_into_tree and load_fast paths in hier_config_core.
+    let mut custom_drv = Driver::for_platform(Platform::CiscoIos);
+    custom_drv
+        .rules
+        .per_line_sub
+        .push(hier_config_core::PerLineSubRule {
+            search: "FOO_TOKEN".to_string(),
+            replace: "BAR_TOKEN".to_string(),
+        });
+    custom_drv
+        .rules
+        .indent_adjust
+        .push(hier_config_core::IndentAdjustRule {
+            start_expression: "^interface ".to_string(),
+            end_expression: "^!$".to_string(),
+        });
+    let custom_tree = hier_config_core::parse_tree(
+        custom_drv.clone(),
+        "hostname FOO_TOKEN\ninterface Gi0/0\n description hi\n!\n",
+    )
+    .expect("custom parse_tree");
+    assert!(
+        custom_tree
+            .dump_simple(false)
+            .iter()
+            .any(|l| l.contains("BAR_TOKEN"))
+    );
+    let custom_fast = parse_fast(
+        custom_drv,
+        &["hostname FOO_TOKEN", "interface Gi0/0", "  description hi"],
+        false,
+    )
+    .expect("custom parse_fast");
+    assert!(
+        custom_fast
+            .dump_simple(false)
+            .iter()
+            .any(|l| l.contains("BAR_TOKEN"))
+    );
+
+    // Exercise Columnar encoding/decoding across mixed AnswerValue variants (Null, Bool, UInt, Int, List, Map).
+    let mix_cols = vec![
+        AnswerColumn::new("flag", AnswerColumnType::Boolean),
+        AnswerColumn::new("score", AnswerColumnType::String),
+        AnswerColumn::new("tags", AnswerColumnType::List),
+        AnswerColumn::new("meta", AnswerColumnType::Object),
+    ];
+    let mix_rows: Vec<AnswerRow> = (0..300i64)
+        .map(|i| {
+            let mut obj = BTreeMap::new();
+            obj.insert("k".to_string(), AnswerValue::Int(i));
+            let val = match i % 5 {
+                0 => AnswerValue::Null,
+                1 => AnswerValue::Bool(i % 2 == 0),
+                2 => AnswerValue::UInt(i as u64),
+                3 => AnswerValue::List(vec![AnswerValue::String(format!("t{i}"))]),
+                _ => AnswerValue::Map(obj.clone()),
+            };
+            AnswerRow::new()
+                .with_value("flag", i % 2 == 0)
+                .with_value("score", val)
+                .with_value("tags", AnswerValue::List(vec![AnswerValue::Int(i)]))
+                .with_value("meta", AnswerValue::Map(obj))
+        })
+        .collect();
+    let mut mix_tbl = AnswerTable::new("mix_col", mix_cols).with_rows(mix_rows);
+    mix_tbl.sort_rows();
+    assert_eq!(mix_tbl.len(), 300);
+    assert!(mix_tbl.row_at(0).is_some());
+    assert!(mix_tbl.to_json().is_ok());
+
+    // Exercise Columnar Constant + RLE + Dictionary permute_in_place & truncate_in_place via sort_rows.
+    let enc_cols = vec![
+        AnswerColumn::new("key", AnswerColumnType::Integer),
+        AnswerColumn::new("const_col", AnswerColumnType::String),
+        AnswerColumn::new("rle_col", AnswerColumnType::String),
+    ];
+    let enc_rows: Vec<AnswerRow> = (0..400i64)
+        .map(|i| {
+            AnswerRow::new()
+                .with_value("key", 400 - i)
+                .with_value("const_col", "same")
+                .with_value(
+                    "rle_col",
+                    if i < 200 { "first_half" } else { "second_half" },
+                )
+        })
+        .collect();
+    let mut enc_tbl = AnswerTable::new("enc_col", enc_cols).with_rows(enc_rows);
+    enc_tbl.sort_rows();
+    enc_tbl.truncate_rows(250);
+    assert_eq!(enc_tbl.len(), 250);
+    assert_eq!(enc_tbl.rows().len(), 250);
+
+    // Exercise FleetPolicyStore word-level 128-bit hashing across object/service/zone rules.
+    let mut fps = hier_config_topology::FleetPolicyStore::new();
+    let mut dev_fp = NeutralConfig::new();
+    let mut ng = hier_config_ir::NetworkObjectGroup::new("CORP_NETS");
+    ng.prefixes.push("10.0.0.0/24".parse().expect("v4 prefix"));
+    ng.ipv6_prefixes
+        .push("2001:db8::/32".parse().expect("v6 prefix"));
+    dev_fp
+        .network_object_groups
+        .insert("CORP_NETS".to_string(), Arc::new(ng));
+    let mut sg = hier_config_ir::ServiceObjectGroup::new("WEB_SVC");
+    sg.entries.push(hier_config_ir::ServiceObjectEntry {
+        protocol: IpProtocol::Tcp,
+        src_ports: vec![PortRange::new(1024, 65535).expect("pr")],
+        dst_ports: vec![PortRange::single(443)],
+        icmp_type: None,
+        icmp_code: None,
+    });
+    dev_fp
+        .service_object_groups
+        .insert("WEB_SVC".to_string(), Arc::new(sg));
+    let mut devs = BTreeMap::from([
+        (
+            "fw1".to_string(),
+            NeutralDeviceConfig::from_model(dev_fp.clone()),
+        ),
+        ("fw2".to_string(), NeutralDeviceConfig::from_model(dev_fp)),
+    ]);
+    fps.intern_devices_in_place(&mut devs);
+    assert_eq!(devs.len(), 2);
 }

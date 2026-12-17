@@ -118,10 +118,41 @@ impl CompactEvpnTables {
     /// Materializes all per-device [`EvpnRib`]s into an [`EvpnTables`] map.
     #[must_use]
     pub fn unpack_all(&self) -> EvpnTables {
-        self.devices
-            .iter()
-            .map(|(node, compact)| (node.clone(), self.unpack_compact_rib(compact)))
-            .collect()
+        let workers = crate::parallel_worker_count(self.devices.len());
+        if workers <= 1 {
+            return self
+                .devices
+                .iter()
+                .map(|(node, compact)| (node.clone(), self.unpack_compact_rib(compact)))
+                .collect();
+        }
+        let entries: Vec<(&String, &CompactEvpnRib)> = self.devices.iter().collect();
+        let chunk_size = entries.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = entries
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&(node, compact)| {
+                                (node.clone(), self.unpack_compact_rib(compact))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = EvpnTables::new();
+            for handle in handles {
+                for (node, rib) in handle
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+                {
+                    out.insert(node, rib);
+                }
+            }
+            out
+        })
     }
 
     fn unpack_compact_rib(&self, compact: &CompactEvpnRib) -> EvpnRib {

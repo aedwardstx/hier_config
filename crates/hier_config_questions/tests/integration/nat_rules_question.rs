@@ -1,8 +1,6 @@
 //! Tests for IPv4/IPv6/NAT64/NAT66 + L4 port-forwarding `NatRule` modeling,
 //! `apply_concrete_nat`, and topology-wide `NatRulesQuestion`.
 
-#![forbid(unsafe_code)]
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hier_config_codecs::lower_tree_model_only_ref;

@@ -6,8 +6,6 @@
 //! - `#761`: AWS multi-ENI EC2 instances with deterministic primary-ENI (`DeviceIndex == 0`)
 //!   default route and source-based routing.
 
-#![forbid(unsafe_code)]
-
 use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_cloud::{

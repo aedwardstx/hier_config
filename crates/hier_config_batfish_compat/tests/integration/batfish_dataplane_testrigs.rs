@@ -8,8 +8,6 @@
 //! Active tests verify every protocol and forwarding invariant with strict
 //! assertions across all 14 upstream testrigs.
 
-#![forbid(unsafe_code)]
-
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};

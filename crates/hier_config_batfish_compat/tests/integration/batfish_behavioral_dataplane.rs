@@ -13,8 +13,6 @@
 //! dedicated `#[ignore = "KNOWN GAP: ..."]` tests with exact unweakened
 //! assertions so they serve as a live parity backlog.
 
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};

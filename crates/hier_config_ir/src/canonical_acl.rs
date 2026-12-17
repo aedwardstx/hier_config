@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const FLAG_DENY: u16 = 1 << 0;
 const FLAG_LOG: u16 = 1 << 1;
@@ -29,9 +29,6 @@ const FLAG_HAS_ICMP_CODE: u16 = 1 << 7;
 const FLAG_HAS_SEQUENCE: u16 = 1 << 8;
 
 const PREFIX_NONE: u8 = u8::MAX;
-
-const FNV1A_128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
 /// Compact hot-path representation of a single IPv4 [`AclLine`] (`<= 32 B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -248,16 +245,20 @@ impl PackedIpv4AclLine {
         }
     }
 
+    #[inline]
     fn feed_hash(self, hasher: &mut Fnv1a128) {
-        hasher.write_u32(self.src_ip);
-        hasher.write_u32(self.dst_ip);
-        hasher.write_u32(self.sequence);
-        hasher.write_u16(self.src_port_start);
-        hasher.write_u16(self.src_port_end);
-        hasher.write_u16(self.dst_port_start);
-        hasher.write_u16(self.dst_port_end);
-        hasher.write_u16(self.flags);
-        hasher.write_bytes(&[
+        hasher.mix_u64((u64::from(self.src_ip) << 32) | u64::from(self.dst_ip));
+        hasher.mix_u64(
+            (u64::from(self.sequence) << 32)
+                | (u64::from(self.src_port_start) << 16)
+                | u64::from(self.src_port_end),
+        );
+        hasher.mix_u64(
+            (u64::from(self.dst_port_start) << 32)
+                | (u64::from(self.dst_port_end) << 16)
+                | u64::from(self.flags),
+        );
+        hasher.mix_u64(u64::from_le_bytes([
             self.src_prefix_len,
             self.dst_prefix_len,
             self.protocol,
@@ -265,7 +266,8 @@ impl PackedIpv4AclLine {
             self.tcp_flags_value,
             self.icmp_type,
             self.icmp_code,
-        ]);
+            0,
+        ]));
     }
 }
 
@@ -490,16 +492,59 @@ impl PackedIpv6AclLine {
         }
     }
 
+    #[inline]
     fn feed_hash(self, hasher: &mut Fnv1a128) {
-        hasher.write_u32(self.sequence);
-        hasher.write_u16(self.src_port_start);
-        hasher.write_u16(self.src_port_end);
-        hasher.write_u16(self.dst_port_start);
-        hasher.write_u16(self.dst_port_end);
-        hasher.write_u16(self.flags);
-        hasher.write_bytes(&self.src_ip);
-        hasher.write_bytes(&self.dst_ip);
-        hasher.write_bytes(&[
+        hasher.mix_u64(
+            (u64::from(self.sequence) << 32)
+                | (u64::from(self.src_port_start) << 16)
+                | u64::from(self.src_port_end),
+        );
+        hasher.mix_u64(
+            (u64::from(self.dst_port_start) << 32)
+                | (u64::from(self.dst_port_end) << 16)
+                | u64::from(self.flags),
+        );
+        hasher.mix_u64(u64::from_le_bytes([
+            self.src_ip[0],
+            self.src_ip[1],
+            self.src_ip[2],
+            self.src_ip[3],
+            self.src_ip[4],
+            self.src_ip[5],
+            self.src_ip[6],
+            self.src_ip[7],
+        ]));
+        hasher.mix_u64(u64::from_le_bytes([
+            self.src_ip[8],
+            self.src_ip[9],
+            self.src_ip[10],
+            self.src_ip[11],
+            self.src_ip[12],
+            self.src_ip[13],
+            self.src_ip[14],
+            self.src_ip[15],
+        ]));
+        hasher.mix_u64(u64::from_le_bytes([
+            self.dst_ip[0],
+            self.dst_ip[1],
+            self.dst_ip[2],
+            self.dst_ip[3],
+            self.dst_ip[4],
+            self.dst_ip[5],
+            self.dst_ip[6],
+            self.dst_ip[7],
+        ]));
+        hasher.mix_u64(u64::from_le_bytes([
+            self.dst_ip[8],
+            self.dst_ip[9],
+            self.dst_ip[10],
+            self.dst_ip[11],
+            self.dst_ip[12],
+            self.dst_ip[13],
+            self.dst_ip[14],
+            self.dst_ip[15],
+        ]));
+        hasher.mix_u64(u64::from_le_bytes([
             self.src_prefix_len,
             self.dst_prefix_len,
             self.protocol,
@@ -507,7 +552,8 @@ impl PackedIpv6AclLine {
             self.tcp_flags_value,
             self.icmp_type,
             self.icmp_code,
-        ]);
+            0,
+        ]));
     }
 }
 
@@ -1034,6 +1080,8 @@ impl CanonicalIpv6Acl {
 pub struct AclStore {
     ipv4_by_hash: BTreeMap<u128, Vec<Arc<CanonicalIpv4Acl>>>,
     ipv6_by_hash: BTreeMap<u128, Vec<Arc<CanonicalIpv6Acl>>>,
+    ptr_alias_v4: BTreeMap<usize, (Weak<CanonicalIpv4Acl>, Arc<CanonicalIpv4Acl>)>,
+    ptr_alias_v6: BTreeMap<usize, (Weak<CanonicalIpv6Acl>, Arc<CanonicalIpv6Acl>)>,
     unique_v4: usize,
     unique_v6: usize,
     total_bytes: usize,
@@ -1045,6 +1093,8 @@ impl AclStore {
         Self {
             ipv4_by_hash: BTreeMap::new(),
             ipv6_by_hash: BTreeMap::new(),
+            ptr_alias_v4: BTreeMap::new(),
+            ptr_alias_v6: BTreeMap::new(),
             unique_v4: 0,
             unique_v6: 0,
             total_bytes: 0,
@@ -1074,12 +1124,25 @@ impl AclStore {
     }
 
     /// Interns a shared [`Arc<CanonicalIpv4Acl>`] without re-packing or re-hashing,
-    /// fast-pathing identical pointer identity in `O(1)`.
+    /// fast-pathing identical pointer identity and previously aliased `Arc`s in `O(1)`.
     pub fn intern_arc_ipv4(&mut self, candidate: &Arc<CanonicalIpv4Acl>) -> Arc<CanonicalIpv4Acl> {
+        let ptr_key = Arc::as_ptr(candidate) as usize;
+        if let Some((weak, canonical)) = self.ptr_alias_v4.get(&ptr_key)
+            && weak.strong_count() > 0
+            && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(candidate))
+        {
+            return Arc::clone(canonical);
+        }
         let bucket = self.ipv4_by_hash.entry(candidate.content_hash).or_default();
         for existing in bucket.iter() {
-            if Arc::ptr_eq(existing, candidate) || existing.as_ref() == candidate.as_ref() {
+            if Arc::ptr_eq(existing, candidate) {
                 return Arc::clone(existing);
+            }
+            if existing.as_ref() == candidate.as_ref() {
+                let res = Arc::clone(existing);
+                self.ptr_alias_v4
+                    .insert(ptr_key, (Arc::downgrade(candidate), Arc::clone(&res)));
+                return res;
             }
         }
         self.total_bytes += candidate.heap_bytes();
@@ -1112,12 +1175,25 @@ impl AclStore {
     }
 
     /// Interns a shared [`Arc<CanonicalIpv6Acl>`] without re-packing or re-hashing,
-    /// fast-pathing identical pointer identity in `O(1)`.
+    /// fast-pathing identical pointer identity and previously aliased `Arc`s in `O(1)`.
     pub fn intern_arc_ipv6(&mut self, candidate: &Arc<CanonicalIpv6Acl>) -> Arc<CanonicalIpv6Acl> {
+        let ptr_key = Arc::as_ptr(candidate) as usize;
+        if let Some((weak, canonical)) = self.ptr_alias_v6.get(&ptr_key)
+            && weak.strong_count() > 0
+            && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(candidate))
+        {
+            return Arc::clone(canonical);
+        }
         let bucket = self.ipv6_by_hash.entry(candidate.content_hash).or_default();
         for existing in bucket.iter() {
-            if Arc::ptr_eq(existing, candidate) || existing.as_ref() == candidate.as_ref() {
+            if Arc::ptr_eq(existing, candidate) {
                 return Arc::clone(existing);
+            }
+            if existing.as_ref() == candidate.as_ref() {
+                let res = Arc::clone(existing);
+                self.ptr_alias_v6
+                    .insert(ptr_key, (Arc::downgrade(candidate), Arc::clone(&res)));
+                return res;
             }
         }
         self.total_bytes += candidate.heap_bytes();
@@ -1165,30 +1241,48 @@ impl AclStore {
     }
 }
 
-struct Fnv1a128(u128);
+struct Fnv1a128 {
+    h0: u64,
+    h1: u64,
+}
 
 impl Fnv1a128 {
-    const fn new() -> Self {
-        Self(FNV1A_128_OFFSET)
-    }
+    const K0: u64 = 0x517c_c1b7_2722_0a95;
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
 
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u128::from(b);
-            self.0 = self.0.wrapping_mul(FNV1A_128_PRIME);
+    const fn new() -> Self {
+        Self {
+            h0: 0xcbf2_9ce4_8422_2325,
+            h1: 0x6c62_272e_07bb_0142,
         }
     }
 
-    fn write_u16(&mut self, v: u16) {
-        self.write_bytes(&v.to_le_bytes());
+    #[inline]
+    const fn mix_u64(&mut self, v: u64) {
+        self.h0 = (self.h0.rotate_left(5) ^ v).wrapping_mul(Self::K0);
+        self.h1 = (self.h1.rotate_left(7) ^ v.swap_bytes()).wrapping_mul(Self::K1);
     }
 
-    fn write_u32(&mut self, v: u32) {
-        self.write_bytes(&v.to_le_bytes());
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix_u64(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix_u64(u64::from_le_bytes(tail) ^ (rem.len() as u64).rotate_left(56));
+        }
     }
 
-    fn write_usize(&mut self, v: usize) {
-        self.write_bytes(&(v as u64).to_le_bytes());
+    #[inline]
+    const fn write_u32(&mut self, v: u32) {
+        self.mix_u64(v as u64);
+    }
+
+    #[inline]
+    const fn write_usize(&mut self, v: usize) {
+        self.mix_u64(v as u64);
     }
 
     fn write_str(&mut self, s: &str) {
@@ -1199,33 +1293,32 @@ impl Fnv1a128 {
     fn write_opt_str(&mut self, s: Option<&str>) {
         match s {
             Some(text) => {
-                self.write_bytes(&[1]);
+                self.mix_u64(1);
                 self.write_str(text);
             }
-            None => self.write_bytes(&[0]),
+            None => self.mix_u64(0),
         }
     }
 
-    fn write_opt_u32(&mut self, v: Option<u32>) {
+    const fn write_opt_u32(&mut self, v: Option<u32>) {
         match v {
             Some(n) => {
-                self.write_bytes(&[1]);
+                self.mix_u64(1);
                 self.write_u32(n);
             }
-            None => self.write_bytes(&[0]),
+            None => self.mix_u64(0),
         }
     }
 
     fn write_port_slice(&mut self, ports: &[PortRange]) {
         self.write_usize(ports.len());
         for &r in ports {
-            self.write_u16(r.start());
-            self.write_u16(r.end());
+            self.mix_u64((u64::from(r.start()) << 16) | u64::from(r.end()));
         }
     }
 
     const fn finish(self) -> u128 {
-        self.0
+        ((self.h1 as u128) << 64) | (self.h0 as u128)
     }
 }
 

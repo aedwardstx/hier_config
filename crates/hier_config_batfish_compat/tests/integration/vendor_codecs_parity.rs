@@ -7,8 +7,6 @@
 //! - FRR / Cumulus Linux (NCLU + `frr.conf`) / `SONiC` (`config_db.json`)
 //! - Check Point (Gaia CLI + Management JSON)
 
-#![forbid(unsafe_code)]
-
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 

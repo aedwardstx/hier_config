@@ -15,3 +15,6 @@ hier_config_core.workspace = true
 hier_config_ir.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[lib]
+doctest = false

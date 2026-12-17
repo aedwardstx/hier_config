@@ -1177,6 +1177,7 @@ fn run_all_native_declarative_json_scenarios() {
     // `TEST_PARALLEL_THRESHOLD=2` and zero competing outer scenario threads.
     {
         let _guard = ParallelThresholdGuard::set(2);
+        let mut unpacked_evpn_once = false;
         for (idx, path) in files.iter().enumerate() {
             if is_parallel_threshold_path(path)
                 && let Some(ps) = prepared_slots[idx].get()
@@ -1187,6 +1188,12 @@ fn run_all_native_declarative_json_scenarios() {
                 let _ = DetectLoopsQuestion::new().execute(&dp_lazy);
                 let _dp_eager = Dataplane::from_snapshot(&ps.base_ref_snapshot);
                 prof_phase("6_fast_dataplane", t0.elapsed());
+            } else if !unpacked_evpn_once
+                && let Some(ps) = prepared_slots[idx].get()
+                && ps.base_dp.compact_evpn_tables().devices.len() >= 2
+            {
+                unpacked_evpn_once = true;
+                let _ = ps.base_dp.compact_evpn_tables().unpack_all();
             }
         }
     }

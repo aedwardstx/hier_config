@@ -1,7 +1,5 @@
 //! End-to-end integration tests for GCP VPC lowering in `hier_config_cloud`.
 
-#![forbid(unsafe_code)]
-
 use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_cloud::{load_gcp_json_into_snapshot, parse_gcp_snapshot_json};

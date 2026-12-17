@@ -5,8 +5,6 @@
 //! tables: if two configurations are semantically equivalent, their compiled
 //! symbolic ROBDD reachability sets must be identical.
 
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;

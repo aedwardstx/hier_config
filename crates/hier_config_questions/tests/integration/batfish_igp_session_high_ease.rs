@@ -10,8 +10,6 @@
 //! - #5119 & #4318: `ospf_session_compatibility` MTU, subnet mask, network type, hello/dead intervals
 //! - #5145 & #4150: `bgp_peer_configuration` address families & `bgp_session_compatibility` MD5 password
 
-#![forbid(unsafe_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

@@ -1,7 +1,5 @@
 //! Deep parity tests for F5 BIG-IP TMSH/iRule and A10 ACOS SLB/NAT lowering.
 
-#![forbid(unsafe_code)]
-
 use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_codecs::{LbVendor, parse_f5_tmsh_config, parse_lb_config};

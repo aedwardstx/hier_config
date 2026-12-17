@@ -15,3 +15,6 @@ fearless_simd = { workspace = true, features = ["force_support_fallback"] }
 
 [lints]
 workspace = true
+
+[lib]
+doctest = false

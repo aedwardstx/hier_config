@@ -11,8 +11,6 @@
 //! golden file whenever `BATFISH_CORPUS_DIR` (or `.cache/batfish-corpus`) is
 //! present on disk (skipping corpus-backed tests gracefully when absent).
 
-#![forbid(unsafe_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};

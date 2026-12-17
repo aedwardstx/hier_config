@@ -4,8 +4,6 @@
 //! All tests are self-contained (no `BATFISH_CORPUS_DIR` required) and verify exact
 //! symbolic/concrete equivalence against `TracerouteEngine` and `evaluate_route_policy_full`.
 
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
