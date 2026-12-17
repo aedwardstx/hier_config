@@ -19,6 +19,7 @@ pub mod ipv6_routing_codecs;
 pub mod lb_codecs;
 pub mod linux_codecs;
 pub mod nac_codecs;
+pub mod openconfig_codecs;
 pub mod ospf_vrf_codecs;
 pub mod palo_alto_codecs;
 pub mod platforms;
@@ -54,6 +55,9 @@ pub use lb_codecs::{
 pub use linux_codecs::{
     LinuxParseError, emit_linux_network_config, format_tc_rate, parse_dscp_value,
     parse_linux_network_config, parse_linux_network_config_into, parse_tc_rate_bps,
+};
+pub use openconfig_codecs::{
+    OpenConfigError, emit_openconfig_json, parse_openconfig_json, parse_openconfig_json_into,
 };
 pub use palo_alto_codecs::{emit_palo_alto_set, parse_palo_alto_config};
 pub use platforms::{
