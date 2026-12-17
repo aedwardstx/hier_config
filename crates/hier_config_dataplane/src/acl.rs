@@ -8,6 +8,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use hier_config_ir::firewall::InterfaceFilterContext;
 use hier_config_ir::{
     AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix as IrIpv4Prefix, Ipv6AccessList,
     Ipv6AclLine, NeutralConfig, PortRange as IrPortRange, ServiceObjectEntry, SoaIpv4AclMatcher,
@@ -240,8 +241,165 @@ pub fn test_filter_with_config(
     }
 }
 
-/// Evaluates a concrete IPv6 [`Flow`] against an [`Ipv6AccessList`].
+/// Evaluates a concrete IPv4 [`Flow`] against an [`IpAccessList`] applied to `iface`,
+/// honoring Junos `from interface` and `from interface-group` match conditions in `ctx` (#6186).
+pub fn test_filter_on_interface(
+    acl: &IpAccessList,
+    flow: Flow,
+    iface: &str,
+    ctx: &InterfaceFilterContext,
+) -> FilterResult {
+    if !matches!((flow.src_ip, flow.dst_ip), (IpAddr::V4(_), IpAddr::V4(_))) {
+        return FilterResult {
+            action: AclAction::Deny,
+            matched_line: None,
+            matched_line_name: None,
+        };
+    }
+    for (idx, line) in acl.lines.iter().enumerate() {
+        if !ctx.line_matches_interface(&acl.name, idx, iface) {
+            continue;
+        }
+        if ipv4_line_matches(line, flow) {
+            return FilterResult {
+                action: line.action,
+                matched_line: Some(idx),
+                matched_line_name: line.name.clone(),
+            };
+        }
+    }
+    FilterResult {
+        action: AclAction::Deny,
+        matched_line: None,
+        matched_line_name: None,
+    }
+}
+
+/// Evaluates a concrete IPv6 [`Flow`] against an [`Ipv6AccessList`] applied to `iface`,
+/// honoring Junos `from interface` and `from interface-group` match conditions in `ctx` (#6186).
+pub fn test_ipv6_filter_on_interface(
+    acl: &Ipv6AccessList,
+    flow: Flow,
+    iface: &str,
+    ctx: &InterfaceFilterContext,
+) -> FilterResult {
+    if !matches!((flow.src_ip, flow.dst_ip), (IpAddr::V6(_), IpAddr::V6(_))) {
+        return FilterResult {
+            action: AclAction::Deny,
+            matched_line: None,
+            matched_line_name: None,
+        };
+    }
+    for (idx, line) in acl.lines.iter().enumerate() {
+        if !ctx.line_matches_interface(&acl.name, idx, iface) {
+            continue;
+        }
+        if ipv6_line_matches(line, flow) {
+            return FilterResult {
+                action: line.action,
+                matched_line: Some(idx),
+                matched_line_name: line.name.clone(),
+            };
+        }
+    }
+    FilterResult {
+        action: AclAction::Deny,
+        matched_line: None,
+        matched_line_name: None,
+    }
+}
+
+/// Compiles an IPv4 [`IpAccessList`] for a specific `iface`, honoring Junos `from interface`
+/// and `from interface-group` match conditions in `ctx` (#6186).
 ///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn compile_acl_to_bdds_for_interface(
+    arena: &mut BddArena,
+    acl: &IpAccessList,
+    iface: &str,
+    ctx: &InterfaceFilterContext,
+) -> Result<CompiledAcl, BddLimitError> {
+    let family_bdd = HeaderSpace::encode_ipv4_only(arena)?;
+    let mut line_bdds = Vec::with_capacity(acl.lines.len());
+    let mut effective_line_bdds = Vec::with_capacity(acl.lines.len());
+    let mut matched = BddId::FALSE;
+    let mut permit_bdd = BddId::FALSE;
+    let mut deny_bdd = BddId::FALSE;
+
+    for (idx, line) in acl.lines.iter().enumerate() {
+        let line_bdd = if ctx.line_matches_interface(&acl.name, idx, iface) {
+            encode_ipv4_line(arena, line)?
+        } else {
+            BddId::FALSE
+        };
+        let effective = arena.diff(line_bdd, matched)?;
+        match line.action {
+            AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
+            AclAction::Deny => deny_bdd = arena.or(deny_bdd, effective)?,
+        }
+        matched = arena.or(matched, line_bdd)?;
+        line_bdds.push(line_bdd);
+        effective_line_bdds.push(effective);
+    }
+
+    let implicit_deny = arena.diff(family_bdd, matched)?;
+    deny_bdd = arena.or(deny_bdd, implicit_deny)?;
+
+    Ok(CompiledAcl {
+        permit_bdd,
+        deny_bdd,
+        line_bdds,
+        effective_line_bdds,
+    })
+}
+
+/// Compiles an IPv6 [`Ipv6AccessList`] for a specific `iface`, honoring Junos `from interface`
+/// and `from interface-group` match conditions in `ctx` (#6186).
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn compile_ipv6_acl_to_bdds_for_interface(
+    arena: &mut BddArena,
+    acl: &Ipv6AccessList,
+    iface: &str,
+    ctx: &InterfaceFilterContext,
+) -> Result<CompiledAcl, BddLimitError> {
+    let family_bdd = HeaderSpace::encode_ipv6_only(arena)?;
+    let mut line_bdds = Vec::with_capacity(acl.lines.len());
+    let mut effective_line_bdds = Vec::with_capacity(acl.lines.len());
+    let mut matched = BddId::FALSE;
+    let mut permit_bdd = BddId::FALSE;
+    let mut deny_bdd = BddId::FALSE;
+
+    for (idx, line) in acl.lines.iter().enumerate() {
+        let line_bdd = if ctx.line_matches_interface(&acl.name, idx, iface) {
+            encode_ipv6_line(arena, line)?
+        } else {
+            BddId::FALSE
+        };
+        let effective = arena.diff(line_bdd, matched)?;
+        match line.action {
+            AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
+            AclAction::Deny => deny_bdd = arena.or(deny_bdd, effective)?,
+        }
+        matched = arena.or(matched, line_bdd)?;
+        line_bdds.push(line_bdd);
+        effective_line_bdds.push(effective);
+    }
+
+    let implicit_deny = arena.diff(family_bdd, matched)?;
+    deny_bdd = arena.or(deny_bdd, implicit_deny)?;
+
+    Ok(CompiledAcl {
+        permit_bdd,
+        deny_bdd,
+        line_bdds,
+        effective_line_bdds,
+    })
+}
+
+/// Evaluates a concrete IPv6 [`Flow`] against an [`Ipv6AccessList`].
 /// Returns the first matching line's action and index, or an implicit [`AclAction::Deny`]
 /// with `matched_line: None` if no line matches (or if `flow` is not IPv6).
 pub fn test_ipv6_filter(acl: &Ipv6AccessList, flow: Flow) -> FilterResult {
