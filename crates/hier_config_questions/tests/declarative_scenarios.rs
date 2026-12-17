@@ -5709,8 +5709,1427 @@ fn run_wave2_to_wave4_check(
             run_core_ir_deep_invariants_check(scenario_name, snapshot, dataplane);
             true
         }
+        "bgp_ir_and_nat_acl_deep_invariants" => {
+            run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name);
+            true
+        }
         _ => false,
     }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::similar_names
+)]
+fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
+    use hier_config_dataplane::acl::{
+        compile_acl_to_bdds_for_interface, compile_ipv6_acl_to_bdds_for_interface,
+        test_filter_on_interface, test_ipv6_filter_on_interface,
+    };
+    use hier_config_dataplane::bdd::BddId;
+    use hier_config_dataplane::control_plane::converge_bgp_with_seed;
+    use hier_config_dataplane::header_space::HeaderSpace;
+    use hier_config_dataplane::nat_pbr::{
+        apply_concrete_nat, eval_concrete_pbr, partition_symbolic_nat, partition_symbolic_pbr,
+        symbolic_preimage_ipv4, symbolic_preimage_ipv6, symbolic_rewrite_ipv4,
+        symbolic_rewrite_ipv6,
+    };
+    use hier_config_ir::firewall::{FilterInterfaceMatch, InterfaceFilterContext};
+    use hier_config_ir::routing::{BgpConditionalAdvertisement, BgpConditionalInjection};
+    use hier_config_ir::{
+        NatDirection, NatKind, NatPool, NatRule, PbrEntry, PbrPolicy, StaticRoute,
+        StaticRouteNextHop,
+    };
+
+    let mk_flow = |src_ip: IpAddr, dst_ip: IpAddr| Flow {
+        src_ip,
+        dst_ip,
+        ip_protocol: 0,
+        src_port: 0,
+        dst_port: 0,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::default(),
+    };
+
+    let lower_ios = |cfg: &str| -> NeutralDeviceConfig {
+        let tree = Tree::from_str(Platform::CiscoIos, cfg)
+            .unwrap_or_else(|e| panic!("scenario '{scenario_name}': parse IOS failed: {e}"));
+        lower_tree(&tree)
+            .unwrap_or_else(|e| panic!("scenario '{scenario_name}': lower IOS failed: {e}"))
+    };
+
+    // =========================================================================
+    // 1. control_plane.rs Wave 2 IR-only BGP/VRF paths:
+    //    - export_active_rib_routes (with distribute_list_out/in, filter_list_out/in,
+    //      connected + static routes, export/import policies)
+    //    - conditional_injections (copy_attributes true & false, missing exist_map)
+    //    - conditional_advertisements (exist-map & non-exist-map true/false)
+    //    - advertise_external (iBGP best path + eBGP backup advertised to iBGP peer)
+    //    - auto_summary (Class A /8 and Class C /24 classful origination)
+    //    - resolution_import_policy (permitted NH, denied NH, missing policy name)
+    //    - StaticRouteNextHop::NextVrf (inter-VRF static routing + FIB/traceroute)
+    //    - converge_bgp_with_seed (multi-seed determinism)
+    // =========================================================================
+
+    // 1a. export_active_rib_routes + conditional_injections + auto_summary + NextVrf
+    let mut r_junos = lower_ios(concat!(
+        "hostname r-junos\n",
+        "vrf definition BLUE\n",
+        " address-family ipv4\n",
+        " exit-address-family\n",
+        "ip prefix-list PL-ACTIVE-OUT seq 10 permit 198.51.100.0/24\n",
+        "ip prefix-list PL-ACTIVE-OUT seq 20 permit 10.10.1.0/24\n",
+        "ip prefix-list PL-ACTIVE-OUT seq 30 permit 172.16.0.0/16 le 24\n",
+        "ip prefix-list PL-ACTIVE-OUT seq 40 permit 10.0.0.0/8\n",
+        "ip prefix-list PL-ACTIVE-OUT seq 50 permit 192.168.55.0/24\n",
+        "ip prefix-list PL-AGG-EXIST seq 10 permit 172.16.0.0/16\n",
+        "ip prefix-list PL-INJ-COPY seq 10 permit 172.16.1.0/24\n",
+        "ip prefix-list PL-INJ-NOCOPY seq 10 permit 172.16.2.0/24\n",
+        "ip prefix-list PL-INJ-NONSPEC seq 10 permit 192.168.99.0/24\n",
+        "ip access-list standard DL-OUT\n",
+        " permit 198.51.100.0 0.0.0.255\n",
+        " permit 10.10.1.0 0.0.0.255\n",
+        " permit 172.16.0.0 0.0.255.255\n",
+        " permit 10.0.0.0 0.255.255.255\n",
+        " permit 192.168.55.0 0.0.0.255\n",
+        "ip as-path access-list 10 permit .*\n",
+        "route-map RM-ACTIVE-OUT permit 10\n",
+        " match ip address prefix-list PL-ACTIVE-OUT\n",
+        " set metric 33\n",
+        "route-map RM-AGG-EXIST permit 10\n",
+        " match ip address prefix-list PL-AGG-EXIST\n",
+        "route-map RM-INJ-COPY permit 10\n",
+        " match ip address prefix-list PL-INJ-COPY\n",
+        " set community 65100:42 additive\n",
+        "route-map RM-INJ-NOCOPY permit 10\n",
+        " match ip address prefix-list PL-INJ-NOCOPY\n",
+        "route-map RM-INJ-NONSPEC permit 10\n",
+        " match ip address prefix-list PL-INJ-NONSPEC\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.10.12.1 255.255.255.252\n",
+        " no shutdown\n",
+        "interface GigabitEthernet0/1\n",
+        " ip address 10.10.1.1 255.255.255.0\n",
+        " no shutdown\n",
+        "interface GigabitEthernet0/2\n",
+        " vrf forwarding BLUE\n",
+        " ip address 10.99.0.1 255.255.255.0\n",
+        " no shutdown\n",
+        "interface Loopback0\n",
+        " ip address 10.10.0.1 255.255.255.255\n",
+        " no shutdown\n",
+        "ip route 198.51.100.0 255.255.255.0 10.10.1.2 10 tag 77\n",
+        "ip route 203.0.113.0 255.255.255.0 10.10.1.2\n",
+        "ip route 172.16.0.0 255.255.0.0 Null0\n",
+        "ip route 10.88.1.0 255.255.255.0 Null0\n",
+        "ip route 192.168.55.0 255.255.255.128 Null0\n",
+        "router bgp 65100\n",
+        " bgp router-id 10.10.0.1\n",
+        " network 172.16.0.0 mask 255.255.0.0\n",
+        " network 10.0.0.0 mask 255.0.0.0\n",
+        " network 192.168.55.0 mask 255.255.255.0\n",
+        " neighbor 10.10.12.2 remote-as 65200\n",
+        " neighbor 10.10.12.2 route-map RM-ACTIVE-OUT out\n",
+        " neighbor 10.10.12.2 distribute-list DL-OUT out\n",
+        " neighbor 10.10.12.2 filter-list 10 out\n",
+        " neighbor 10.10.12.2 send-community\n",
+    ));
+    // Mutate IR-only Wave 2 fields on r-junos:
+    if let Some(bgp) = r_junos
+        .model
+        .bgp_processes
+        .iter_mut()
+        .find(|p| p.vrf == "default")
+    {
+        bgp.export_active_rib_routes = true;
+        bgp.auto_summary = true;
+        bgp.conditional_injections = vec![
+            BgpConditionalInjection {
+                inject_map: "RM-INJ-COPY".to_string(),
+                exist_map: "RM-AGG-EXIST".to_string(),
+                copy_attributes: true,
+            },
+            BgpConditionalInjection {
+                inject_map: "RM-INJ-NOCOPY".to_string(),
+                exist_map: "RM-AGG-EXIST".to_string(),
+                copy_attributes: false,
+            },
+            BgpConditionalInjection {
+                inject_map: "RM-INJ-NONSPEC".to_string(),
+                exist_map: "RM-AGG-EXIST".to_string(),
+                copy_attributes: false,
+            },
+            BgpConditionalInjection {
+                inject_map: "RM-INJ-COPY".to_string(),
+                exist_map: "MISSING-EXIST-MAP".to_string(),
+                copy_attributes: true,
+            },
+        ];
+    }
+    // Add StaticRouteNextHop::NextVrf from default -> BLUE:
+    r_junos.model.static_routes.push(StaticRoute {
+        vrf: "default".to_string(),
+        prefix: "10.99.0.0/24".parse().expect("next-vrf prefix"),
+        next_hop: StaticRouteNextHop::NextVrf {
+            vrf: "BLUE".to_string(),
+        },
+        admin_distance: Some(5),
+        tag: Some(99),
+        track_id: None,
+    });
+
+    let r_peer = lower_ios(concat!(
+        "hostname r-peer\n",
+        "ip access-list standard DL-IN\n",
+        " permit 198.51.100.0 0.0.0.255\n",
+        " permit 10.10.1.0 0.0.0.255\n",
+        " permit 172.16.0.0 0.0.255.255\n",
+        " permit 10.0.0.0 0.255.255.255\n",
+        " permit 192.168.55.0 0.0.0.255\n",
+        "ip as-path access-list 20 permit .*\n",
+        "route-map RM-IN permit 10\n",
+        " set local-preference 150\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.10.12.2 255.255.255.252\n",
+        " no shutdown\n",
+        "interface Loopback0\n",
+        " ip address 10.20.0.2 255.255.255.255\n",
+        " no shutdown\n",
+        "router bgp 65200\n",
+        " bgp router-id 10.20.0.2\n",
+        " neighbor 10.10.12.1 remote-as 65100\n",
+        " neighbor 10.10.12.1 route-map RM-IN in\n",
+        " neighbor 10.10.12.1 distribute-list DL-IN in\n",
+        " neighbor 10.10.12.1 filter-list 20 in\n",
+    ));
+
+    // 1b. conditional_advertisements (exist-map & non-exist-map)
+    let mut r_cond = lower_ios(concat!(
+        "hostname r-cond\n",
+        "ip prefix-list PL-COND-TRIGGER seq 10 permit 10.50.0.0/24\n",
+        "ip prefix-list PL-COND-ABSENT seq 10 permit 10.50.99.0/24\n",
+        "ip prefix-list PL-ADV-1 seq 10 permit 10.50.1.0/24\n",
+        "ip prefix-list PL-ADV-2 seq 10 permit 10.50.2.0/24\n",
+        "ip prefix-list PL-ADV-3 seq 10 permit 10.50.3.0/24\n",
+        "ip prefix-list PL-ADV-4 seq 10 permit 10.50.4.0/24\n",
+        "route-map RM-COND-TRIGGER permit 10\n",
+        " match ip address prefix-list PL-COND-TRIGGER\n",
+        "route-map RM-COND-ABSENT permit 10\n",
+        " match ip address prefix-list PL-COND-ABSENT\n",
+        "route-map RM-ADV-1 permit 10\n",
+        " match ip address prefix-list PL-ADV-1\n",
+        "route-map RM-ADV-2 permit 10\n",
+        " match ip address prefix-list PL-ADV-2\n",
+        "route-map RM-ADV-3 permit 10\n",
+        " match ip address prefix-list PL-ADV-3\n",
+        "route-map RM-ADV-4 permit 10\n",
+        " match ip address prefix-list PL-ADV-4\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.50.12.1 255.255.255.252\n",
+        " no shutdown\n",
+        "interface Loopback0\n",
+        " ip address 10.50.255.1 255.255.255.255\n",
+        " no shutdown\n",
+        "ip route 10.50.0.0 255.255.255.0 Null0\n",
+        "ip route 10.50.1.0 255.255.255.0 Null0\n",
+        "ip route 10.50.2.0 255.255.255.0 Null0\n",
+        "ip route 10.50.3.0 255.255.255.0 Null0\n",
+        "ip route 10.50.4.0 255.255.255.0 Null0\n",
+        "router bgp 65150\n",
+        " bgp router-id 10.50.255.1\n",
+        " network 10.50.0.0 mask 255.255.255.0\n",
+        " network 10.50.1.0 mask 255.255.255.0\n",
+        " network 10.50.2.0 mask 255.255.255.0\n",
+        " network 10.50.3.0 mask 255.255.255.0\n",
+        " network 10.50.4.0 mask 255.255.255.0\n",
+        " neighbor 10.50.12.2 remote-as 65250\n",
+    ));
+    if let Some(bgp) = r_cond
+        .model
+        .bgp_processes
+        .iter_mut()
+        .find(|p| p.vrf == "default")
+        && let Some(nbr) = bgp
+            .neighbors
+            .get_mut(&IpAddr::V4(Ipv4Addr::new(10, 50, 12, 2)))
+    {
+        nbr.conditional_advertisements = vec![
+            // exist-map present -> advertise 10.50.1.0/24
+            BgpConditionalAdvertisement {
+                advertise_map: "RM-ADV-1".to_string(),
+                condition_map: "RM-COND-TRIGGER".to_string(),
+                advertise_when_exists: true,
+            },
+            // non-exist-map present -> suppress 10.50.2.0/24
+            BgpConditionalAdvertisement {
+                advertise_map: "RM-ADV-2".to_string(),
+                condition_map: "RM-COND-TRIGGER".to_string(),
+                advertise_when_exists: false,
+            },
+            // non-exist-map absent -> advertise 10.50.3.0/24
+            BgpConditionalAdvertisement {
+                advertise_map: "RM-ADV-3".to_string(),
+                condition_map: "RM-COND-ABSENT".to_string(),
+                advertise_when_exists: false,
+            },
+            // exist-map absent -> suppress 10.50.4.0/24
+            BgpConditionalAdvertisement {
+                advertise_map: "RM-ADV-4".to_string(),
+                condition_map: "RM-COND-ABSENT".to_string(),
+                advertise_when_exists: true,
+            },
+            // missing advertise_map -> ignored gracefully
+            BgpConditionalAdvertisement {
+                advertise_map: "MISSING-ADV-MAP".to_string(),
+                condition_map: "RM-COND-TRIGGER".to_string(),
+                advertise_when_exists: true,
+            },
+        ];
+    }
+
+    let r_cond_peer = lower_ios(concat!(
+        "hostname r-cond-peer\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.50.12.2 255.255.255.252\n",
+        " no shutdown\n",
+        "interface Loopback0\n",
+        " ip address 10.50.255.2 255.255.255.255\n",
+        " no shutdown\n",
+        "router bgp 65250\n",
+        " bgp router-id 10.50.255.2\n",
+        " neighbor 10.50.12.1 remote-as 65150\n",
+    ));
+
+    // 1c. advertise_external (r-bdr1 prefers iBGP from r-bdr2 with LP 200, but still
+    //     advertises its eBGP backup from r-ext to iBGP peer r-core)
+    let r_ext = lower_ios(concat!(
+        "hostname r-ext\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.60.1.1 255.255.255.252\n",
+        " no shutdown\n",
+        "interface GigabitEthernet0/1\n",
+        " ip address 10.60.2.1 255.255.255.252\n",
+        " no shutdown\n",
+        "interface Loopback0\n",
+        " ip address 192.0.2.1 255.255.255.255\n",
+        " no shutdown\n",
+        "ip route 192.0.2.0 255.255.255.0 Null0\n",
+        "router bgp 65400\n",
+        " bgp router-id 192.0.2.1\n",
+        " network 192.0.2.0 mask 255.255.255.0\n",
+        " neighbor 10.60.1.2 remote-as 65300\n",
+        " neighbor 10.60.2.2 remote-as 65300\n",
+    ));
+    let mut r_bdr1 = lower_ios(concat!(
+        "hostname r-bdr1\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.60.1.2 255.255.255.252\n",
+        " no shutdown\n",
+        "interface GigabitEthernet0/1\n",
+        " ip address 10.60.12.1 255.255.255.252\n",
+        " no shutdown\n",
+        "interface GigabitEthernet0/2\n",
+        " ip address 10.60.13.1 255.255.255.252\n",
+        " no shutdown\n",
+        "interface Loopback0\n",
+        " ip address 10.60.255.1 255.255.255.255\n",
+        " no shutdown\n",
+        "router bgp 65300\n",
+        " bgp router-id 10.60.255.1\n",
+        " neighbor 10.60.1.1 remote-as 65400\n",
+        " neighbor 10.60.12.2 remote-as 65300\n",
+        " neighbor 10.60.13.2 remote-as 65300\n",
+        " neighbor 10.60.13.2 next-hop-self\n",
+    ));
+    if let Some(bgp) = r_bdr1
+        .model
+        .bgp_processes
+        .iter_mut()
+        .find(|p| p.vrf == "default")
+        && let Some(nbr) = bgp
+            .neighbors
+            .get_mut(&IpAddr::V4(Ipv4Addr::new(10, 60, 13, 2)))
+    {
+        nbr.advertise_external = true;
+    }
+    let r_bdr2 = lower_ios(concat!(
+        "hostname r-bdr2\n",
+        "route-map RM-HIGH-LP permit 10\n",
+        " set local-preference 200\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.60.2.2 255.255.255.252\n",
+        " no shutdown\n",
+        "interface GigabitEthernet0/1\n",
+        " ip address 10.60.12.2 255.255.255.252\n",
+        " no shutdown\n",
+        "interface Loopback0\n",
+        " ip address 10.60.255.2 255.255.255.255\n",
+        " no shutdown\n",
+        "router bgp 65300\n",
+        " bgp router-id 10.60.255.2\n",
+        " neighbor 10.60.2.1 remote-as 65400\n",
+        " neighbor 10.60.2.1 route-map RM-HIGH-LP in\n",
+        " neighbor 10.60.12.1 remote-as 65300\n",
+        " neighbor 10.60.12.1 next-hop-self\n",
+    ));
+    let r_core = lower_ios(concat!(
+        "hostname r-core\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.60.13.2 255.255.255.252\n",
+        " no shutdown\n",
+        "interface Loopback0\n",
+        " ip address 10.60.255.3 255.255.255.255\n",
+        " no shutdown\n",
+        "router bgp 65300\n",
+        " bgp router-id 10.60.255.3\n",
+        " neighbor 10.60.13.1 remote-as 65300\n",
+    ));
+
+    // 1d. resolution_import_policy (permitted NH 10.77.1.2 vs denied NH 10.77.2.2)
+    let mut r_res = lower_ios(concat!(
+        "hostname r-res\n",
+        "ip prefix-list PL-ALLOW-NH seq 10 permit 10.77.1.0/24\n",
+        "route-map RM-ALLOW-NH permit 10\n",
+        " match ip address prefix-list PL-ALLOW-NH\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.77.1.1 255.255.255.0\n",
+        " no shutdown\n",
+        "interface GigabitEthernet0/1\n",
+        " ip address 10.77.2.1 255.255.255.0\n",
+        " no shutdown\n",
+        "interface Loopback0\n",
+        " ip address 10.77.255.1 255.255.255.255\n",
+        " no shutdown\n",
+        "router bgp 65700\n",
+        " bgp router-id 10.77.255.1\n",
+        " neighbor 10.77.1.2 remote-as 65701\n",
+        " neighbor 10.77.2.2 remote-as 65702\n",
+    ));
+    if let Some(bgp) = r_res
+        .model
+        .bgp_processes
+        .iter_mut()
+        .find(|p| p.vrf == "default")
+    {
+        bgp.resolution_import_policy = Some("RM-ALLOW-NH".to_string());
+    }
+    let r_res_p1 = lower_ios(concat!(
+        "hostname r-res-p1\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.77.1.2 255.255.255.0\n",
+        " no shutdown\n",
+        "ip route 10.77.10.0 255.255.255.0 Null0\n",
+        "router bgp 65701\n",
+        " bgp router-id 10.77.1.2\n",
+        " network 10.77.10.0 mask 255.255.255.0\n",
+        " neighbor 10.77.1.1 remote-as 65700\n",
+    ));
+    let r_res_p2 = lower_ios(concat!(
+        "hostname r-res-p2\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.77.2.2 255.255.255.0\n",
+        " no shutdown\n",
+        "ip route 10.77.20.0 255.255.255.0 Null0\n",
+        "router bgp 65702\n",
+        " bgp router-id 10.77.2.2\n",
+        " network 10.77.20.0 mask 255.255.255.0\n",
+        " neighbor 10.77.2.1 remote-as 65700\n",
+    ));
+
+    let snap = NetworkSnapshot::new()
+        .with_device("r-junos", r_junos)
+        .with_device("r-peer", r_peer)
+        .with_device("r-cond", r_cond)
+        .with_device("r-cond-peer", r_cond_peer)
+        .with_device("r-ext", r_ext)
+        .with_device("r-bdr1", r_bdr1)
+        .with_device("r-bdr2", r_bdr2)
+        .with_device("r-core", r_core)
+        .with_device("r-res", r_res)
+        .with_device("r-res-p1", r_res_p1.clone())
+        .with_device("r-res-p2", r_res_p2);
+
+    let topo = snap.synthesize();
+    let seed_a = converge_bgp_with_seed(&snap, &topo, 64, 42);
+    let seed_b = converge_bgp_with_seed(&snap, &topo, 64, 1337);
+    assert!(
+        seed_a.report.converged,
+        "scenario '{scenario_name}': seeded BGP did not converge"
+    );
+    assert_eq!(seed_a.bgp_ribs, seed_b.bgp_ribs);
+    assert_eq!(seed_a.bgp_multipath_ribs, seed_b.bgp_multipath_ribs);
+
+    // Assert export_active_rib_routes on r-peer:
+    let r_peer_bgp = seed_a
+        .bgp_ribs
+        .get(&("r-peer".to_string(), "default".to_string()))
+        .expect("r-peer bgp rib");
+    let active_static_pfx: IpPrefix = "198.51.100.0/24".parse().expect("active static");
+    let active_conn_pfx: IpPrefix = "10.10.1.0/24".parse().expect("active conn");
+    let denied_static_pfx: IpPrefix = "203.0.113.0/24".parse().expect("denied static");
+    assert_eq!(
+        r_peer_bgp
+            .get(&active_static_pfx)
+            .expect("exported static route")
+            .origin,
+        BgpOrigin::Incomplete
+    );
+    assert_eq!(
+        r_peer_bgp
+            .get(&active_conn_pfx)
+            .expect("exported connected route")
+            .origin,
+        BgpOrigin::Igp
+    );
+    assert!(!r_peer_bgp.contains_key(&denied_static_pfx));
+
+    // Assert conditional_injections & auto_summary on r-junos:
+    let r_junos_bgp = seed_a
+        .bgp_ribs
+        .get(&("r-junos".to_string(), "default".to_string()))
+        .expect("r-junos bgp rib");
+    let inj_copy: IpPrefix = "172.16.1.0/24".parse().expect("inj copy");
+    let inj_nocopy: IpPrefix = "172.16.2.0/24".parse().expect("inj nocopy");
+    let inj_nonspec: IpPrefix = "192.168.99.0/24".parse().expect("inj nonspec");
+    assert!(r_junos_bgp.contains_key(&inj_copy));
+    assert!(r_junos_bgp.contains_key(&inj_nocopy));
+    assert!(!r_junos_bgp.contains_key(&inj_nonspec));
+    assert!(r_junos_bgp.contains_key(&"10.0.0.0/8".parse().expect("class A summary")));
+    assert!(r_junos_bgp.contains_key(&"192.168.55.0/24".parse().expect("class C summary")));
+
+    // Assert conditional_advertisements on r-cond-peer:
+    let r_cond_peer_bgp = seed_a
+        .bgp_ribs
+        .get(&("r-cond-peer".to_string(), "default".to_string()))
+        .expect("r-cond-peer bgp rib");
+    assert!(r_cond_peer_bgp.contains_key(&"10.50.1.0/24".parse().expect("adv1")));
+    assert!(!r_cond_peer_bgp.contains_key(&"10.50.2.0/24".parse().expect("adv2")));
+    assert!(r_cond_peer_bgp.contains_key(&"10.50.3.0/24".parse().expect("adv3")));
+    assert!(!r_cond_peer_bgp.contains_key(&"10.50.4.0/24".parse().expect("adv4")));
+
+    // Assert advertise_external on r-core:
+    let r_core_bgp = seed_a
+        .bgp_ribs
+        .get(&("r-core".to_string(), "default".to_string()))
+        .expect("r-core bgp rib");
+    assert!(r_core_bgp.contains_key(&"192.0.2.0/24".parse().expect("adv external prefix")));
+
+    // Assert resolution_import_policy on r-res:
+    let r_res_bgp = seed_a
+        .bgp_ribs
+        .get(&("r-res".to_string(), "default".to_string()))
+        .expect("r-res bgp rib");
+    assert!(r_res_bgp.contains_key(&"10.77.10.0/24".parse().expect("res permitted")));
+    assert!(!r_res_bgp.contains_key(&"10.77.20.0/24".parse().expect("res denied")));
+
+    // Also verify missing resolution_import_policy rejects routes:
+    let mut r_res_missing = lower_ios(concat!(
+        "hostname r-res-miss\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.77.1.1 255.255.255.0\n",
+        " no shutdown\n",
+        "router bgp 65700\n",
+        " bgp router-id 10.77.255.9\n",
+        " neighbor 10.77.1.2 remote-as 65701\n",
+    ));
+    if let Some(bgp) = r_res_missing
+        .model
+        .bgp_processes
+        .iter_mut()
+        .find(|p| p.vrf == "default")
+    {
+        bgp.resolution_import_policy = Some("NONEXISTENT-RES-POL".to_string());
+    }
+    let snap_miss = NetworkSnapshot::new()
+        .with_device("r-res-miss", r_res_missing)
+        .with_device("r-res-p1", r_res_p1);
+    let topo_miss = snap_miss.synthesize();
+    let res_miss = converge_bgp_with_seed(&snap_miss, &topo_miss, 16, 7);
+    assert!(
+        !res_miss
+            .bgp_ribs
+            .get(&("r-res-miss".to_string(), "default".to_string()))
+            .is_some_and(|m| m.contains_key(&"10.77.10.0/24".parse().expect("miss pfx")))
+    );
+
+    // Assert StaticRouteNextHop::NextVrf installs in RIB/FIB and traceroute crosses VRF:
+    let dp_wave2 = Dataplane::from_snapshot(&snap);
+    let tr_vrf = TracerouteEngine::new(&dp_wave2).trace(
+        &StartLocation::node_vrf("r-junos", "default"),
+        mk_flow(
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1)),
+        ),
+    );
+    assert!(
+        tr_vrf
+            .iter()
+            .any(|t| t.disposition == FlowDisposition::Accepted),
+        "scenario '{scenario_name}': expected NextVrf static route to reach 10.99.0.1 in BLUE"
+    );
+
+    // =========================================================================
+    // 2. nat_pbr.rs deep invariants:
+    //    - apply_concrete_nat: IPv4 static (/24, /32, /0), DynamicPool, interface
+    //      overload, L4 port-forwarding (SNAT & DNAT), NAT66 (/64, /128, /0, pool,
+    //      interface IPv6, IPv6 ACL), NAT64 (RFC 6052 prefix + host), NAT46 (/96,
+    //      /0, /128), scope/mismatch guards
+    //    - partition_symbolic_nat + symbolic_rewrite_ipv4/preimage_ipv4 +
+    //      symbolic_rewrite_ipv6/preimage_ipv6
+    //    - eval_concrete_pbr + partition_symbolic_pbr
+    // =========================================================================
+    let mut nat_ndc = lower_ios(concat!(
+        "hostname nat-r1\n",
+        "object-group network OG-INSIDE\n",
+        " 10.1.0.0 255.255.255.0\n",
+        "ip access-list extended ACL-SNAT-V4\n",
+        " permit ip object-group OG-INSIDE any\n",
+        "ipv6 access-list ACL-NAT66\n",
+        " permit ipv6 2001:db8:1::/64 any\n",
+        "ip access-list extended ACL-PBR\n",
+        " permit tcp 10.5.0.0 0.0.0.255 any eq 80\n",
+        "route-map RM-PBR permit 10\n",
+        " match ip address ACL-PBR\n",
+        " set ip next-hop 10.9.9.2\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 198.51.100.1 255.255.255.0\n",
+        " ipv6 address 2001:db8:ffff::1/64\n",
+        " ip policy route-map RM-PBR\n",
+        " no shutdown\n",
+        "interface GigabitEthernet0/1\n",
+        " ipv6 address 2001:db8:eeee::1/64\n",
+        " no shutdown\n",
+        "interface GigabitEthernet0/2\n",
+        " ip address 10.9.9.1 255.255.255.0\n",
+        " no shutdown\n",
+    ));
+    let nat_cfg = &mut nat_ndc.model;
+    nat_cfg.nat_pools.insert(
+        "POOL-V4".to_string(),
+        NatPool {
+            name: "POOL-V4".to_string(),
+            start_ip: Ipv4Addr::new(203, 0, 113, 10),
+            end_ip: Ipv4Addr::new(203, 0, 113, 20),
+            prefix_len: 24,
+        },
+    );
+    nat_cfg.nat_rules = vec![
+        // Rule 0: VRF-scoped rule that will be skipped for "default"
+        NatRule {
+            name: "other-vrf".to_string(),
+            direction: NatDirection::Source,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: Some("10.1.0.0/24".parse().expect("v4")),
+            translated_prefix: Some("198.51.100.0/24".parse().expect("v4")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: Some("OTHER".to_string()),
+            overload: false,
+        },
+        // Rule 1: Empty match rule (neither acl nor prefix) -> false in symbolic
+        NatRule {
+            name: "empty-match".to_string(),
+            direction: NatDirection::Source,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: None,
+            translated_prefix: Some("198.51.100.0/24".parse().expect("v4")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+        // Rule 2: IPv4 Static /24 SNAT with L4 port translation
+        NatRule {
+            name: "snat-v4-port".to_string(),
+            direction: NatDirection::Source,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: Some("10.2.0.0/24".parse().expect("v4")),
+            translated_prefix: Some("198.51.100.0/24".parse().expect("v4")),
+            ip_protocol: Some(6),
+            match_port: Some(12345),
+            translated_port: Some(54321),
+            pool_name: None,
+            interface: Some("GigabitEthernet0/0".to_string()),
+            vrf: None,
+            overload: false,
+        },
+        // Rule 3: IPv4 DynamicPool SNAT via ACL + object-group
+        NatRule {
+            name: "snat-v4-pool".to_string(),
+            direction: NatDirection::Source,
+            kind: NatKind::DynamicPool,
+            match_acl: Some("ACL-SNAT-V4".to_string()),
+            match_prefix: None,
+            translated_prefix: None,
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: Some("POOL-V4".to_string()),
+            interface: None,
+            vrf: None,
+            overload: true,
+        },
+        // Rule 4: IPv4 Static /0 identity SNAT
+        NatRule {
+            name: "snat-v4-zero".to_string(),
+            direction: NatDirection::Source,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: Some("10.3.0.0/24".parse().expect("v4")),
+            translated_prefix: Some("0.0.0.0/0".parse().expect("v4 zero")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+        // Rule 5: IPv4 interface-overload SNAT
+        NatRule {
+            name: "snat-v4-iface".to_string(),
+            direction: NatDirection::Source,
+            kind: NatKind::DynamicPool,
+            match_acl: None,
+            match_prefix: Some("10.4.0.0/24".parse().expect("v4")),
+            translated_prefix: None,
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: Some("GigabitEthernet0/0".to_string()),
+            vrf: None,
+            overload: true,
+        },
+        // Rule 6: IPv4 DNAT port-forwarding (/32 host)
+        NatRule {
+            name: "dnat-v4-port".to_string(),
+            direction: NatDirection::Destination,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: Some("198.51.100.50/32".parse().expect("v4")),
+            translated_prefix: Some("10.1.0.50/32".parse().expect("v4")),
+            ip_protocol: Some(6),
+            match_port: Some(443),
+            translated_port: Some(8443),
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+        // Rule 7: NAT66 Static /64 prefix (NPTv6) + IPv6 ACL
+        NatRule {
+            name: "nat66-prefix".to_string(),
+            direction: NatDirection::Source,
+            kind: NatKind::Static,
+            match_acl: Some("ACL-NAT66".to_string()),
+            match_prefix: Some("2001:db8:1::/64".parse().expect("v6")),
+            translated_prefix: Some("2001:db8:2::/64".parse().expect("v6")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+        // Rule 8: NAT66 Static /128 host + DynamicPool + /0 identity + interface IPv6
+        NatRule {
+            name: "nat66-host".to_string(),
+            direction: NatDirection::Source,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: Some("2001:db8:3::1/128".parse().expect("v6")),
+            translated_prefix: Some("2001:db8:4::9/128".parse().expect("v6")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+        NatRule {
+            name: "nat66-zero".to_string(),
+            direction: NatDirection::Source,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: Some("2001:db8:5::/64".parse().expect("v6")),
+            translated_prefix: Some("::/0".parse().expect("v6 zero")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+        NatRule {
+            name: "nat66-iface".to_string(),
+            direction: NatDirection::Source,
+            kind: NatKind::DynamicPool,
+            match_acl: None,
+            match_prefix: Some("2001:db8:6::/64".parse().expect("v6")),
+            translated_prefix: None,
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: Some("GigabitEthernet0/1".to_string()),
+            vrf: None,
+            overload: true,
+        },
+        // Rule 11: NAT64 RFC 6052 prefix (/24)
+        NatRule {
+            name: "nat64-prefix".to_string(),
+            direction: NatDirection::Destination,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: Some("64:ff9b::/96".parse().expect("nat64 v6")),
+            translated_prefix: Some("198.51.100.0/24".parse().expect("nat64 v4")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+        // Rule 12: NAT64 host (/32)
+        NatRule {
+            name: "nat64-host".to_string(),
+            direction: NatDirection::Destination,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: Some("2001:db8:64::1/128".parse().expect("nat64 host v6")),
+            translated_prefix: Some("203.0.113.64/32".parse().expect("nat64 host v4")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+        // Rule 13: NAT46 RFC 6052 /96 prefix
+        NatRule {
+            name: "nat46-prefix".to_string(),
+            direction: NatDirection::Destination,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: Some("10.46.0.0/16".parse().expect("nat46 v4")),
+            translated_prefix: Some("64:ff9b::/96".parse().expect("nat46 v6")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+        // Rule 14: NAT46 /0 prefix and /128 host
+        NatRule {
+            name: "nat46-zero".to_string(),
+            direction: NatDirection::Destination,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: Some("10.47.0.0/24".parse().expect("nat46 zero v4")),
+            translated_prefix: Some("::/0".parse().expect("nat46 zero v6")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+        NatRule {
+            name: "nat46-host".to_string(),
+            direction: NatDirection::Destination,
+            kind: NatKind::Static,
+            match_acl: None,
+            match_prefix: Some("10.48.0.1/32".parse().expect("nat46 host v4")),
+            translated_prefix: Some("2001:db8:46::1/128".parse().expect("nat46 host v6")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+        // Rule 16: Missing ACL guard
+        NatRule {
+            name: "missing-acl".to_string(),
+            direction: NatDirection::Source,
+            kind: NatKind::Static,
+            match_acl: Some("NO-SUCH-ACL".to_string()),
+            match_prefix: None,
+            translated_prefix: Some("198.51.100.99/32".parse().expect("v4")),
+            ip_protocol: None,
+            match_port: None,
+            translated_port: None,
+            pool_name: None,
+            interface: None,
+            vrf: None,
+            overload: false,
+        },
+    ];
+
+    // Concrete NAT assertions:
+    let mut f_snat_port = mk_flow(
+        IpAddr::V4(Ipv4Addr::new(10, 2, 0, 7)),
+        IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+    );
+    f_snat_port.ip_protocol = 6;
+    f_snat_port.src_port = 12345;
+    let r_snat_port = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        Some("GigabitEthernet0/0"),
+        NatDirection::Source,
+        f_snat_port,
+    )
+    .expect("snat-v4-port");
+    assert_eq!(
+        r_snat_port.translated_ip,
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))
+    );
+    assert_eq!(r_snat_port.flow.src_port, 54321);
+
+    let r_snat_pool = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        Some("GigabitEthernet0/0"),
+        NatDirection::Source,
+        mk_flow(
+            IpAddr::V4(Ipv4Addr::new(10, 1, 0, 5)),
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        ),
+    )
+    .expect("snat-v4-pool");
+    assert_eq!(
+        r_snat_pool.translated_ip,
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))
+    );
+
+    let r_snat_zero = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        None,
+        NatDirection::Source,
+        mk_flow(
+            IpAddr::V4(Ipv4Addr::new(10, 3, 0, 9)),
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        ),
+    )
+    .expect("snat-v4-zero");
+    assert_eq!(
+        r_snat_zero.translated_ip,
+        IpAddr::V4(Ipv4Addr::new(10, 3, 0, 9))
+    );
+
+    let r_snat_iface = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        Some("GigabitEthernet0/0"),
+        NatDirection::Source,
+        mk_flow(
+            IpAddr::V4(Ipv4Addr::new(10, 4, 0, 9)),
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        ),
+    )
+    .expect("snat-v4-iface");
+    assert_eq!(
+        r_snat_iface.translated_ip,
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))
+    );
+
+    let mut f_dnat_port = mk_flow(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)),
+    );
+    f_dnat_port.ip_protocol = 6;
+    f_dnat_port.dst_port = 443;
+    let r_dnat_port = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        None,
+        NatDirection::Destination,
+        f_dnat_port,
+    )
+    .expect("dnat-v4-port");
+    assert_eq!(
+        r_dnat_port.translated_ip,
+        IpAddr::V4(Ipv4Addr::new(10, 1, 0, 50))
+    );
+    assert_eq!(r_dnat_port.flow.dst_port, 8443);
+
+    // NAT66: prefix, host, zero, interface IPv6
+    let r_nat66_pfx = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        None,
+        NatDirection::Source,
+        mk_flow(
+            IpAddr::V6("2001:db8:1::beef".parse().expect("v6")),
+            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+        ),
+    )
+    .expect("nat66-prefix");
+    assert_eq!(
+        r_nat66_pfx.translated_ip,
+        IpAddr::V6("2001:db8:2::beef".parse().expect("v6"))
+    );
+    let r_nat66_host = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        None,
+        NatDirection::Source,
+        mk_flow(
+            IpAddr::V6("2001:db8:3::1".parse().expect("v6")),
+            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+        ),
+    )
+    .expect("nat66-host");
+    assert_eq!(
+        r_nat66_host.translated_ip,
+        IpAddr::V6("2001:db8:4::9".parse().expect("v6"))
+    );
+    let r_nat66_zero = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        None,
+        NatDirection::Source,
+        mk_flow(
+            IpAddr::V6("2001:db8:5::42".parse().expect("v6")),
+            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+        ),
+    )
+    .expect("nat66-zero");
+    assert_eq!(
+        r_nat66_zero.translated_ip,
+        IpAddr::V6("2001:db8:5::42".parse().expect("v6"))
+    );
+    let r_nat66_iface = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        Some("GigabitEthernet0/1"),
+        NatDirection::Source,
+        mk_flow(
+            IpAddr::V6("2001:db8:6::77".parse().expect("v6")),
+            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+        ),
+    )
+    .expect("nat66-iface");
+    assert_eq!(
+        r_nat66_iface.translated_ip,
+        IpAddr::V6("2001:db8:eeee::1".parse().expect("v6"))
+    );
+
+    // NAT64: RFC 6052 prefix + host
+    let r_nat64_pfx = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        None,
+        NatDirection::Destination,
+        mk_flow(
+            IpAddr::V6("2001:db8:1::1".parse().expect("v6")),
+            IpAddr::V6("64:ff9b::c000:0205".parse().expect("v6")),
+        ),
+    )
+    .expect("nat64-prefix");
+    assert_eq!(
+        r_nat64_pfx.translated_ip,
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5))
+    );
+    let r_nat64_host = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        None,
+        NatDirection::Destination,
+        mk_flow(
+            IpAddr::V6("2001:db8:1::1".parse().expect("v6")),
+            IpAddr::V6("2001:db8:64::1".parse().expect("v6")),
+        ),
+    )
+    .expect("nat64-host");
+    assert_eq!(
+        r_nat64_host.translated_ip,
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 64))
+    );
+
+    // NAT46: RFC 6052 /96 prefix, /0 prefix, /128 host
+    let r_nat46_pfx = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        None,
+        NatDirection::Destination,
+        mk_flow(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 46, 1, 2)),
+        ),
+    )
+    .expect("nat46-prefix");
+    assert_eq!(
+        r_nat46_pfx.translated_ip,
+        IpAddr::V6("64:ff9b::a2e:102".parse().expect("v6"))
+    );
+    let r_nat46_zero = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        None,
+        NatDirection::Destination,
+        mk_flow(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 47, 0, 5)),
+        ),
+    )
+    .expect("nat46-zero");
+    assert_eq!(
+        r_nat46_zero.translated_ip,
+        IpAddr::V6("::a2f:5".parse().expect("v6"))
+    );
+    let r_nat46_host = apply_concrete_nat(
+        nat_cfg,
+        "default",
+        None,
+        NatDirection::Destination,
+        mk_flow(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 48, 0, 1)),
+        ),
+    )
+    .expect("nat46-host");
+    assert_eq!(
+        r_nat46_host.translated_ip,
+        IpAddr::V6("2001:db8:46::1".parse().expect("v6"))
+    );
+
+    // Symbolic NAT partitioning + rewrite/preimage (IPv4 & IPv6):
+    let mut arena = BddArena::new();
+    let (empty_parts, empty_rem) = partition_symbolic_nat(
+        &mut arena,
+        nat_cfg,
+        "default",
+        Some("GigabitEthernet0/0"),
+        NatDirection::Source,
+        BddId::FALSE,
+    )
+    .expect("empty sym nat");
+    assert_eq!(empty_parts.len(), 0);
+    assert!(empty_rem.is_false());
+
+    let all_v4 = HeaderSpace::encode_ipv4_only(&mut arena).expect("v4 bdd");
+    let (snat_parts, snat_rem) = partition_symbolic_nat(
+        &mut arena,
+        nat_cfg,
+        "default",
+        Some("GigabitEthernet0/0"),
+        NatDirection::Source,
+        all_v4,
+    )
+    .expect("sym snat");
+    assert!(snat_parts.len() >= 3);
+    assert!(!snat_rem.is_false());
+    for part in &snat_parts {
+        let pulled = symbolic_preimage_ipv4(
+            &mut arena,
+            part.matched,
+            part.transformed,
+            part.direction,
+            part.target_prefix,
+            part.rewrite_prefix_len,
+        )
+        .expect("preimage v4");
+        assert_eq!(pulled, part.matched);
+    }
+    let (dnat_parts, _) = partition_symbolic_nat(
+        &mut arena,
+        nat_cfg,
+        "default",
+        None,
+        NatDirection::Destination,
+        all_v4,
+    )
+    .expect("sym dnat");
+    assert_eq!(dnat_parts.len(), 1);
+
+    let v4_rw = symbolic_rewrite_ipv4(
+        &mut arena,
+        dnat_parts[0].matched,
+        NatDirection::Destination,
+        "10.1.0.50/32".parse().expect("v4 pfx"),
+        32,
+    )
+    .expect("rw v4");
+    assert_eq!(v4_rw, dnat_parts[0].transformed);
+
+    // IPv6 symbolic rewrite + preimage (Source /64 and Destination /128):
+    let v6_src_bdd = HeaderSpace::encode_src_ipv6_prefix(
+        &mut arena,
+        HsIpv6Prefix::new("2001:db8:1::".parse().expect("v6"), 64).expect("hs v6"),
+    )
+    .expect("v6 src bdd");
+    let v6_t64: Ipv6Prefix = "2001:db8:2::/64".parse().expect("v6 t64");
+    let v6_rw_src = symbolic_rewrite_ipv6(&mut arena, v6_src_bdd, NatDirection::Source, v6_t64, 64)
+        .expect("v6 rw src");
+    let v6_pre_src = symbolic_preimage_ipv6(
+        &mut arena,
+        v6_src_bdd,
+        v6_rw_src,
+        NatDirection::Source,
+        v6_t64,
+        64,
+    )
+    .expect("v6 pre src");
+    assert_eq!(v6_pre_src, v6_src_bdd);
+
+    let v6_dst_bdd = HeaderSpace::encode_dst_ipv6_prefix(
+        &mut arena,
+        HsIpv6Prefix::new("2001:db8:3::1".parse().expect("v6"), 128).expect("hs v6"),
+    )
+    .expect("v6 dst bdd");
+    let v6_t128: Ipv6Prefix = "2001:db8:4::9/128".parse().expect("v6 t128");
+    let v6_rw_dst = symbolic_rewrite_ipv6(
+        &mut arena,
+        v6_dst_bdd,
+        NatDirection::Destination,
+        v6_t128,
+        128,
+    )
+    .expect("v6 rw dst");
+    let v6_pre_dst = symbolic_preimage_ipv6(
+        &mut arena,
+        v6_dst_bdd,
+        v6_rw_dst,
+        NatDirection::Destination,
+        v6_t128,
+        128,
+    )
+    .expect("v6 pre dst");
+    assert_eq!(v6_pre_dst, v6_dst_bdd);
+
+    // Populate PBR policy explicitly (covering NextHop, NextVrf, and Drop branches):
+    nat_cfg.pbr_policies.insert(
+        "RM-PBR".to_string(),
+        PbrPolicy {
+            name: "RM-PBR".to_string(),
+            entries: vec![
+                PbrEntry {
+                    sequence: Some(10),
+                    match_acl: Some("ACL-PBR".to_string()),
+                    set_next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 9, 9, 2))),
+                    set_next_vrf: None,
+                    drop: false,
+                },
+                PbrEntry {
+                    sequence: Some(20),
+                    match_acl: Some("ACL-SNAT-V4".to_string()),
+                    set_next_hop: None,
+                    set_next_vrf: None,
+                    drop: true,
+                },
+            ],
+        },
+    );
+    if let Some(iface) = nat_cfg.interfaces.get_mut("GigabitEthernet0/0") {
+        iface.pbr_policy = Some("RM-PBR".to_string());
+    }
+
+    // Concrete & symbolic PBR:
+    let mut f_pbr = mk_flow(
+        IpAddr::V4(Ipv4Addr::new(10, 5, 0, 10)),
+        IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+    );
+    f_pbr.ip_protocol = 6;
+    f_pbr.dst_port = 80;
+    let nat_pbr_nh = lower_ios(concat!(
+        "hostname nat-pbr-nh\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.9.9.2 255.255.255.0\n",
+        " no shutdown\n",
+    ));
+    let nat_snap = NetworkSnapshot::new()
+        .with_device("nat-r1", nat_ndc.clone())
+        .with_device("nat-pbr-nh", nat_pbr_nh);
+    let nat_dp = Dataplane::from_snapshot(&nat_snap);
+    assert!(eval_concrete_pbr(&nat_dp, "nat-r1", "default", "GigabitEthernet0/0", f_pbr).is_some());
+    let (pbr_parts, _) = partition_symbolic_pbr(
+        &mut arena,
+        &nat_dp,
+        "nat-r1",
+        "default",
+        "GigabitEthernet0/0",
+        all_v4,
+    )
+    .expect("sym pbr");
+    assert_eq!(pbr_parts.len(), 2);
+
+    // =========================================================================
+    // 3. acl.rs deep invariants:
+    //    - test_ipv6_filter_on_interface & compile_ipv6_acl_to_bdds_for_interface
+    //    - test_filter_on_interface & compile_acl_to_bdds_for_interface
+    // =========================================================================
+    let acl_ndc = lower_ios(concat!(
+        "hostname acl-r1\n",
+        "ipv6 access-list FILTER-V6-IFACE\n",
+        " permit tcp 2001:db8:1::/64 any eq 443\n",
+        " deny ipv6 2001:db8:1::/64 any\n",
+        " permit ipv6 2001:db8:2::/64 any\n",
+        " permit ipv6 2001:db8:3::/64 any\n",
+        "ip access-list extended FILTER-V4-IFACE\n",
+        " permit tcp 10.1.0.0 0.0.0.255 any eq 443\n",
+        " deny ip 10.1.0.0 0.0.0.255 any\n",
+        " permit ip 10.2.0.0 0.0.0.255 any\n",
+    ));
+    let acl6 = acl_ndc
+        .model
+        .ipv6_acls
+        .get("FILTER-V6-IFACE")
+        .expect("ipv6 acl");
+    let acl4 = acl_ndc
+        .model
+        .ipv4_acls
+        .get("FILTER-V4-IFACE")
+        .expect("ipv4 acl");
+
+    let iface_ctx = InterfaceFilterContext::new()
+        .with_interface_group("ge-0/0/0", 10)
+        .with_interface_group("ge-0/0/1", 20)
+        .with_line_match(
+            "FILTER-V6-IFACE",
+            0,
+            FilterInterfaceMatch::new().with_interface("ge-0/0/0"),
+        )
+        .with_line_match(
+            "FILTER-V6-IFACE",
+            1,
+            FilterInterfaceMatch::new().with_interface_group(10),
+        )
+        .with_line_match(
+            "FILTER-V6-IFACE",
+            2,
+            FilterInterfaceMatch::new().with_interface_group_except(20),
+        )
+        .with_line_match(
+            "FILTER-V4-IFACE",
+            0,
+            FilterInterfaceMatch::new().with_interface("ge-0/0/*"),
+        )
+        .with_line_match(
+            "FILTER-V4-IFACE",
+            1,
+            FilterInterfaceMatch::new().with_interface_group(10),
+        );
+
+    // Non-IPv6 flow rejected by test_ipv6_filter_on_interface:
+    let non_v6_res = test_ipv6_filter_on_interface(
+        acl6,
+        mk_flow(
+            IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)),
+        ),
+        "ge-0/0/0",
+        &iface_ctx,
+    );
+    assert_eq!(non_v6_res.action, AclAction::Deny);
+    assert_eq!(non_v6_res.matched_line, None);
+
+    // IPv6 flow matching line 0 on ge-0/0/0, but implicitly denied on ge-0/0/1:
+    let mut f_v6_https = mk_flow(
+        IpAddr::V6("2001:db8:1::10".parse().expect("v6")),
+        IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+    );
+    f_v6_https.ip_protocol = 6;
+    f_v6_https.dst_port = 443;
+    let res_g0_l0 = test_ipv6_filter_on_interface(acl6, f_v6_https, "ge-0/0/0", &iface_ctx);
+    assert_eq!(res_g0_l0.action, AclAction::Permit);
+    assert_eq!(res_g0_l0.matched_line, Some(0));
+
+    let res_g1_miss = test_ipv6_filter_on_interface(acl6, f_v6_https, "ge-0/0/1", &iface_ctx);
+    assert_eq!(res_g1_miss.action, AclAction::Deny);
+    assert_eq!(res_g1_miss.matched_line, None);
+
+    // IPv6 flow hitting line 1 (deny via group 10) on ge-0/0/0:
+    let f_v6_other = mk_flow(
+        IpAddr::V6("2001:db8:1::20".parse().expect("v6")),
+        IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+    );
+    let res_g0_l1 = test_ipv6_filter_on_interface(acl6, f_v6_other, "ge-0/0/0", &iface_ctx);
+    assert_eq!(res_g0_l1.action, AclAction::Deny);
+    assert_eq!(res_g0_l1.matched_line, Some(1));
+
+    // IPv6 flow hitting line 2 (interface_group_except 20): permitted on ge-0/0/0, denied on ge-0/0/1:
+    let f_v6_l2 = mk_flow(
+        IpAddr::V6("2001:db8:2::5".parse().expect("v6")),
+        IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+    );
+    assert_eq!(
+        test_ipv6_filter_on_interface(acl6, f_v6_l2, "ge-0/0/0", &iface_ctx).action,
+        AclAction::Permit
+    );
+    assert_eq!(
+        test_ipv6_filter_on_interface(acl6, f_v6_l2, "ge-0/0/1", &iface_ctx).action,
+        AclAction::Deny
+    );
+
+    // IPv6 flow hitting line 3 (no interface constraint): permitted on both interfaces:
+    let f_v6_l3 = mk_flow(
+        IpAddr::V6("2001:db8:3::5".parse().expect("v6")),
+        IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+    );
+    assert_eq!(
+        test_ipv6_filter_on_interface(acl6, f_v6_l3, "ge-0/0/1", &iface_ctx).matched_line,
+        Some(3)
+    );
+
+    // compile_ipv6_acl_to_bdds_for_interface equivalence check:
+    let comp_v6_g0 =
+        compile_ipv6_acl_to_bdds_for_interface(&mut arena, acl6, "ge-0/0/0", &iface_ctx)
+            .expect("compile v6 g0");
+    let comp_v6_g1 =
+        compile_ipv6_acl_to_bdds_for_interface(&mut arena, acl6, "ge-0/0/1", &iface_ctx)
+            .expect("compile v6 g1");
+    assert_ne!(comp_v6_g0.permit_bdd, BddId::FALSE);
+    assert_ne!(comp_v6_g1.permit_bdd, BddId::FALSE);
+    assert_ne!(comp_v6_g0.permit_bdd, comp_v6_g1.permit_bdd);
+    assert_eq!(comp_v6_g0.line_bdds.len(), 4);
+    assert!(comp_v6_g1.line_bdds[0].is_false());
+    assert!(comp_v6_g1.line_bdds[2].is_false());
+
+    // IPv4 interface-scoped filter evaluation & BDD compilation:
+    let mut f_v4_https = mk_flow(
+        IpAddr::V4(Ipv4Addr::new(10, 1, 0, 10)),
+        IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1)),
+    );
+    f_v4_https.ip_protocol = 6;
+    f_v4_https.dst_port = 443;
+    assert_eq!(
+        test_filter_on_interface(acl4, f_v4_https, "ge-0/0/0", &iface_ctx).action,
+        AclAction::Permit
+    );
+    assert_eq!(
+        test_filter_on_interface(acl4, f_v6_https, "ge-0/0/0", &iface_ctx).action,
+        AclAction::Deny
+    );
+    let comp_v4_g0 = compile_acl_to_bdds_for_interface(&mut arena, acl4, "ge-0/0/0", &iface_ctx)
+        .expect("compile v4 g0");
+    let comp_v4_g1 = compile_acl_to_bdds_for_interface(&mut arena, acl4, "ge-0/0/1", &iface_ctx)
+        .expect("compile v4 g1");
+    assert_ne!(comp_v4_g0.permit_bdd, BddId::FALSE);
+    assert_ne!(comp_v4_g1.permit_bdd, BddId::FALSE);
 }
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]

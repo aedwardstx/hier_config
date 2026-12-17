@@ -1,0 +1,64 @@
+{
+  "schema_version": 2,
+  "name": "c92_w3_final_headroom_mcdc",
+  "description": "Schema v2 MC/DC scenario exercising Wave 2 IR-only BGP/VRF control-plane paths (export_active_rib_routes, conditional_injections, conditional_advertisements, advertise_external, auto_summary, resolution_import_policy, converge_bgp_with_seed, StaticRouteNextHop::NextVrf), concrete/symbolic NAT44/NAT66/NAT64/NAT46 & PBR in nat_pbr.rs, and interface-scoped IPv4/IPv6 ACL evaluation & BDD compilation in acl.rs.",
+  "devices": [
+    {
+      "name": "edge-a",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge-a\nip prefix-list PL-EXPORT seq 10 permit 10.210.0.0/16 le 32\nroute-map RM-EXPORT permit 10\n  match ip address prefix-list PL-EXPORT\n  set metric 40\ninterface GigabitEthernet0/0\n  ip address 10.210.12.1 255.255.255.252\ninterface Loopback0\n  ip address 10.210.1.1 255.255.255.255\nrouter bgp 65210\n  bgp router-id 10.210.1.1\n  neighbor 10.210.12.2 remote-as 65220\n  neighbor 10.210.12.2 route-map RM-EXPORT out\n  network 10.210.1.1 mask 255.255.255.255\n"
+    },
+    {
+      "name": "edge-b",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge-b\ninterface GigabitEthernet0/0\n  ip address 10.210.12.2 255.255.255.252\ninterface Loopback0\n  ip address 10.210.2.2 255.255.255.255\nrouter bgp 65220\n  bgp router-id 10.210.2.2\n  neighbor 10.210.12.1 remote-as 65210\n  network 10.210.2.2 mask 255.255.255.255\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "bgp_ir_and_nat_acl_deep_invariants",
+      "params": {},
+      "expect": {}
+    },
+    {
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["edge-b"],
+        "protocols": ["ebgp"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "deny_export_route_map",
+      "condition": "Flip RM-EXPORT from permit to deny so edge-b loses 10.210.1.1/32",
+      "replace_cli": {
+        "device": "edge-a",
+        "target": "route-map RM-EXPORT permit 10",
+        "replacement": "route-map RM-EXPORT deny 10"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["edge-b"],
+            "protocols": ["ebgp"]
+          },
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    }
+  ]
+}
