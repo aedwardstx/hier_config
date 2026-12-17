@@ -644,9 +644,8 @@ pub fn lower_nxos_nve_stanza(
                     {
                         entry.flood_vteps.insert(ip);
                         consumed.mark(sub_id);
-                    } else if sub_text.starts_with("ingress-replication ") {
-                        consumed.mark(sub_id);
                     }
+                    // `ingress-replication ...` has no IR field yet; keep in residual for lossless round-trip.
                 }
                 if tree.arena[child_id].children.is_empty() {
                     consumed.mark(child_id);

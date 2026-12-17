@@ -975,7 +975,8 @@ fn lower_interface_child(
             | "no snmp trap link-status"
             | "snmp trap link-status"
     ) {
-        return true;
+        // Not stored on `NeutralInterface`; preserve in residual for lossless round-trip.
+        return false;
     }
     if lower_fhrp_line(trimmed, iface)
         || lower_tunnel_line(trimmed, iface)
@@ -3661,10 +3662,9 @@ fn lower_ios_eigrp_extra_line(
                     context: format!("router eigrp {} eigrp stub leak-map", proc.asn),
                     line_text: Some(line.to_string()),
                 });
-                // Keep leak-map line in residual so Strict round-trip preserves the StructureRef.
-                return false;
             }
-            true
+            // Not stored on `EigrpProcess`; preserve in residual for lossless round-trip.
+            false
         }
         ["distribute-list", "prefix", pl, "in" | "out", ..] => {
             refs.push(StructureRef {
@@ -4272,7 +4272,8 @@ fn lower_top_node(
             consumed.mark(top_id);
         }
     } else if text.trim() == "redundancy" {
-        lower_ios_redundancy_stanza(tree, top_id, consumed);
+        // Redundancy stanzas (`mode sso`, `main-cpu`, `auto-sync`) have no IR fields;
+        // keep them in residual so `to_hconfig()` preserves them losslessly (#9385).
     } else if text.starts_with("vrf definition ") || text.starts_with("ip vrf ") {
         lower_vrf(tree, top_id, model, consumed);
     } else if text.starts_with("vlan ") {
@@ -6224,25 +6225,6 @@ fn is_ios_sso_standby_separator(line: &str, saw_primary_config: bool) -> bool {
         || lower.starts_with("current configuration")
         || lower.starts_with("building configuration")
         || lower.starts_with("--- standby")
-}
-
-fn lower_ios_redundancy_stanza(tree: &Tree, node_id: NodeId, consumed: &mut ConsumedNodes) {
-    let mut all_ok = true;
-    for cid in tree.arena[node_id].children.iter() {
-        let line = tree.arena[cid].text.trim();
-        if line == "mode sso"
-            || line == "mode rpr"
-            || line == "main-cpu"
-            || line.starts_with("auto-sync ")
-        {
-            consumed.mark_subtree(tree, cid);
-        } else {
-            all_ok = false;
-        }
-    }
-    if all_ok {
-        consumed.mark(node_id);
-    }
 }
 
 /// Lowers IOS `ip policy-list <name> permit|deny` stanzas into [`RoutePolicy`]

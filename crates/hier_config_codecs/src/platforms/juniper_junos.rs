@@ -1283,8 +1283,9 @@ fn lower_unit_tokens(
             false
         }
         ["encapsulation", "vlan-bridge"] => {
+            // Preserve `encapsulation vlan-bridge` in residual for lossless round-trip.
             ensure_interface(model, logical_name);
-            true
+            false
         }
         ["encapsulation", "ethernet" | "frame-relay" | "vlan"] => {
             // Logical tunnel (`lt-*`) or L2 encapsulation (#4850); preserve in residual.

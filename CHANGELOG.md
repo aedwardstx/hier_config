@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Audited all `consumed.mark` / `consumed.mark_subtree` sites across `hier_config_codecs` and fixed 8 silent-drop bugs where unmodeled configuration lines were marked consumed without being stored in `NeutralConfig` or re-emitted by `to_hconfig()`: Cisco IOS-XR IS-IS SR-MPLS/TI-LFA/Flex-Algo/BFD/NSF options & QoS `class-map` match lines (`cisco_xr.rs`), Cisco IOS `ip [local-]proxy-arp`, `snmp trap link-status`, `eigrp stub`, and `redundancy` stanzas (`cisco_ios.rs`), Cisco NX-OS unmodeled `vpc domain` options and global `spanning-tree port type`/`loopguard default` lines (`cisco_nxos.rs`), VXLAN `ingress-replication` (`evpn_topo_codecs.rs`), and Juniper Junos `unit <n> encapsulation vlan-bridge` (`juniper_junos.rs`); updated regression tests to verify lossless round-trip preservation instead of empty residual.
 - Eliminated $O(N^2)$ sibling-mapping rebuilds in Cisco IOS `add_acl_sequence_numbers` and `rm_ipv6_acl_sequence_numbers` post-load callbacks (`hier_config_core`), speeding up large Cisco IOS ACL parsing by ~50–100x.
 
 - The v4 docs now match the 4.0.0 release. `all_children()` keeps its name, and `descendants()` does not exist. Install v4 without `--pre`, or pin `'hier-config<4'` to stay on v3. (#318)

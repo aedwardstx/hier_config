@@ -210,7 +210,12 @@ spanning-tree mode rapid-pvst
 spanning-tree extend system-id
 ";
     let ir = assert_full_reversibility(Platform::CiscoIos, raw);
-    assert_zero_residual(&ir, "cisco_ios_stp_extend_system_id");
+    let out = render_tree(&ir, Platform::CiscoIos, RenderMode::Strict).expect("render");
+    let text = out.tree.lines(out.tree.root, false).join("\n");
+    assert!(
+        text.contains("spanning-tree extend system-id"),
+        "must preserve spanning-tree extend system-id losslessly:\n{text}"
+    );
     let stp = ir.model.stp.as_ref().expect("model.stp present");
     assert_eq!(stp.mode, StpMode::RapidPvst);
 
@@ -219,7 +224,12 @@ hostname ios-stp-gap-2
 spanning-tree extend system-id
 ";
     let ir2 = assert_full_reversibility(Platform::CiscoIos, standalone);
-    assert_zero_residual(&ir2, "cisco_ios_stp_extend_system_id_standalone");
+    let out2 = render_tree(&ir2, Platform::CiscoIos, RenderMode::Strict).expect("render");
+    let text2 = out2.tree.lines(out2.tree.root, false).join("\n");
+    assert!(
+        text2.contains("spanning-tree extend system-id"),
+        "must preserve standalone spanning-tree extend system-id losslessly:\n{text2}"
+    );
     assert!(ir2.model.stp.is_some());
 }
 
@@ -385,7 +395,20 @@ interface port-channel10
  vpc 10
 ";
     let ir = assert_full_reversibility(Platform::CiscoNxos, raw);
-    assert_zero_residual(&ir, "cisco_nxos_vpc_domain_full");
+    let out = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
+    let text = out.tree.lines(out.tree.root, false).join("\n");
+    for needle in [
+        "role priority 4096",
+        "peer-gateway",
+        "auto-recovery",
+        "peer-switch",
+        "delay restore 120",
+    ] {
+        assert!(
+            text.contains(needle),
+            "must preserve `{needle}` losslessly:\n{text}"
+        );
+    }
 
     let mlag = ir.model.mlag.as_ref().expect("model.mlag present");
     assert_eq!(mlag.domain_id, "10");
@@ -424,7 +447,18 @@ interface port-channel1000
  spanning-tree port type network
 ";
     let ir = assert_full_reversibility(Platform::CiscoNxos, raw);
-    assert_zero_residual(&ir, "cisco_nxos_stp_port_type_global_and_interface");
+    let out = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
+    let text = out.tree.lines(out.tree.root, false).join("\n");
+    for needle in [
+        "spanning-tree port type edge bpduguard default",
+        "spanning-tree port type edge bpdufilter default",
+        "spanning-tree port type network default",
+    ] {
+        assert!(
+            text.contains(needle),
+            "must preserve `{needle}` losslessly:\n{text}"
+        );
+    }
 
     let stp = ir.model.stp.as_ref().expect("model.stp present");
     assert_eq!(stp.mode, StpMode::RapidPvst);

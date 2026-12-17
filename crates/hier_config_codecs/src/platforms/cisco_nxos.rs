@@ -742,7 +742,9 @@ fn lower_nxos_root_node(
         }
     } else if let Some(rest) = text.strip_prefix("vpc domain ") {
         lower_nxos_vpc_domain(tree, child_id, rest.trim(), model, consumed);
-        lower_nxos_vpc_domain_extras(tree, child_id, consumed);
+        // Unmodeled vPC domain options (`role priority`, `peer-gateway`, `auto-recovery`,
+        // `delay restore`, etc.) are not stored on `MlagDomain`; keep them in residual
+        // so `to_hconfig()` preserves them losslessly.
     } else if let Some(rest) = text.strip_prefix("ip route ") {
         if node.is_leaf() && lower_ipv4_static_route(DEFAULT_VRF, rest.trim(), text, model) {
             consumed.mark(child_id);
@@ -763,31 +765,6 @@ fn lower_nxos_root_node(
         canonicalize_nxos_interface_name,
     ) {
         lower_nxos_routing_root(tree, child_id, node.is_leaf(), text, model, consumed);
-    }
-}
-
-fn lower_nxos_vpc_domain_extras(tree: &Tree, node_id: NodeId, consumed: &mut ConsumedNodes) {
-    for child_id in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            continue;
-        }
-        let tokens: Vec<&str> = child.text.split_whitespace().collect();
-        let recognized = match tokens.as_slice() {
-            ["role", "priority", prio] | ["system-priority", prio] => prio.parse::<u16>().is_ok(),
-            ["peer-gateway" | "auto-recovery" | "peer-switch" | "peer-config-check-bypass"]
-            | ["ip", "arp", "synchronize"]
-            | ["ipv6", "nd", "synchronize"] => true,
-            ["auto-recovery", "reload-delay", secs] | ["delay", "restore", secs] => {
-                secs.parse::<u32>().is_ok()
-            }
-            _ => false,
-        };
-        if recognized {
-            consumed.mark(child_id);
-        }
     }
 }
 
@@ -823,7 +800,8 @@ fn lower_nxos_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
     if recognized {
         model.stp.get_or_insert_with(StpConfig::default);
     }
-    recognized
+    // Keep unmodeled global STP port-type/guard defaults in residual for lossless round-trip.
+    false
 }
 
 fn lower_nxos_routing_root(

@@ -21,10 +21,18 @@ fn assert_strict_roundtrip(platform: Platform, ir1: &hier_config_ir::NeutralDevi
     let rendered = render_tree(ir1, platform, RenderMode::Strict).expect("render strict");
     let ir2 = lower_tree(&rendered.tree).expect("re-lower strict");
     assert_eq!(ir1.model, ir2.model, "strict round-trip model mismatch");
+    let mut r1 = ir1.residual.tree.lines(ir1.residual.tree.root, false);
+    let mut r2 = ir2.residual.tree.lines(ir2.residual.tree.root, false);
+    r1.sort();
+    r2.sort();
+    assert_eq!(r1, r2, "strict round-trip residual line-set mismatch");
+    // Second pass must be byte-for-byte idempotent.
+    let rendered2 = render_tree(&ir2, platform, RenderMode::Strict).expect("re-render strict");
+    let ir3 = lower_tree(&rendered2.tree).expect("re-lower strict 2");
     assert_eq!(
-        ir1.residual.tree.lines(ir1.residual.tree.root, false),
         ir2.residual.tree.lines(ir2.residual.tree.root, false),
-        "strict round-trip residual mismatch"
+        ir3.residual.tree.lines(ir3.residual.tree.root, false),
+        "strict round-trip must be idempotent on pass 2"
     );
 }
 
@@ -190,7 +198,12 @@ interface Vlan10
  ip local-proxy-arp
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual for #6128");
+    let out = render_tree(&ir, Platform::CiscoIos, RenderMode::Strict).expect("render");
+    let rendered = out.tree.lines(out.tree.root, false).join("\n");
+    assert!(
+        rendered.contains("ip local-proxy-arp"),
+        "must preserve ip local-proxy-arp losslessly:\n{rendered}"
+    );
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
 }
 
@@ -236,7 +249,12 @@ interface GigabitEthernet0/1
  no snmp trap link-status
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual for #5686");
+    let out = render_tree(&ir, Platform::CiscoIos, RenderMode::Strict).expect("render");
+    let rendered = out.tree.lines(out.tree.root, false).join("\n");
+    assert!(
+        rendered.contains("no snmp trap link-status"),
+        "must preserve no snmp trap link-status losslessly:\n{rendered}"
+    );
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
 }
 
@@ -431,8 +449,20 @@ router isis CORE
    metric 50
 ";
     let ir = lower_raw(Platform::CiscoXr, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual for #10136");
     assert_eq!(ir.model.isis_processes.len(), 1);
+    let out = render_tree(&ir, Platform::CiscoXr, RenderMode::Strict).expect("render");
+    let rendered = out.tree.lines(out.tree.root, false).join("\n");
+    for needle in [
+        "flex-algo 128",
+        "segment-routing mpls",
+        "prefix-sid index 100",
+        "fast-reroute per-prefix ti-lfa",
+    ] {
+        assert!(
+            rendered.contains(needle),
+            "must preserve `{needle}` losslessly:\n{rendered}"
+        );
+    }
 
     let isis = &ir.model.isis_processes[0];
     assert_eq!(isis.tag, "CORE");
@@ -465,7 +495,18 @@ class-map match-any VOICE
  end-class-map
 ";
     let ir = lower_raw(Platform::CiscoXr, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual for #1835");
+    let out = render_tree(&ir, Platform::CiscoXr, RenderMode::Strict).expect("render");
+    let rendered = out.tree.lines(out.tree.root, false).join("\n");
+    for needle in [
+        "class-map match-any VOICE",
+        "match not dscp default",
+        "match not cos 0",
+    ] {
+        assert!(
+            rendered.contains(needle),
+            "must preserve `{needle}` losslessly:\n{rendered}"
+        );
+    }
     assert_strict_roundtrip(Platform::CiscoXr, &ir);
 }
 

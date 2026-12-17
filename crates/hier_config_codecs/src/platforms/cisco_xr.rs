@@ -3758,65 +3758,6 @@ const fn format_xr_isis_level(level: IsisLevel) -> &'static str {
     }
 }
 
-fn is_xr_isis_sr_or_misc_global_line(line: &str) -> bool {
-    line == "distribute link-state"
-        || line.starts_with("distribute link-state ")
-        || line == "log adjacency changes"
-        || line.starts_with("nsf ")
-        || line == "nsf"
-        || line.starts_with("set-overload-bit")
-        || line.starts_with("lsp-gen-interval")
-        || line.starts_with("max-lsp-lifetime")
-        || line.starts_with("lsp-refresh-interval")
-}
-
-fn is_xr_isis_af_sr_line(line: &str) -> bool {
-    line == "metric-style wide"
-        || line.starts_with("metric-style wide ")
-        || line == "segment-routing mpls"
-        || line.starts_with("segment-routing mpls ")
-        || line.starts_with("segment-routing prefix-sid-map")
-        || line.starts_with("microloop avoidance")
-        || line.starts_with("mpls traffic-eng")
-        || line.starts_with("spf-interval")
-        || line.starts_with("maximum-paths ")
-        || line.starts_with("fast-reroute ")
-}
-
-fn is_xr_isis_iface_af_sr_line(line: &str) -> bool {
-    line.starts_with("prefix-sid ")
-        || line == "fast-reroute per-prefix"
-        || line.starts_with("fast-reroute per-prefix ")
-        || line == "fast-reroute per-link"
-        || line.starts_with("fast-reroute per-link ")
-        || line.starts_with("tag ")
-}
-
-fn lower_xr_isis_flex_algo(tree: &Tree, node_id: NodeId, consumed: &mut ConsumedNodes) -> bool {
-    let mut all_ok = true;
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let line = child.text.trim();
-        let recognized = line.starts_with("metric-type ")
-            || line.starts_with("priority ")
-            || line == "advertise-definition"
-            || line.starts_with("affinity ")
-            || line.starts_with("dataplane ")
-            || line == "microloop avoidance disable";
-        if recognized {
-            consumed.mark_subtree(tree, cid);
-        } else {
-            all_ok = false;
-        }
-    }
-    if all_ok {
-        consumed.mark(node_id);
-    }
-    all_ok
-}
-
 fn lower_xr_isis_af(
     tree: &Tree,
     af_id: NodeId,
@@ -3835,9 +3776,17 @@ fn lower_xr_isis_af(
         } else if line == "redistribute static" || line.starts_with("redistribute static ") {
             proc.redistribute_static = true;
             consumed.mark(cid);
-        } else if is_xr_isis_af_sr_line(line) {
-            consumed.mark_subtree(tree, cid);
+        } else if line == "metric-style narrow" {
+            proc.metric_style = hier_config_ir::isis::IsisMetricStyle::Narrow;
+            all_ok = false;
+        } else if line == "metric-style wide" {
+            proc.metric_style = hier_config_ir::isis::IsisMetricStyle::Wide;
+            // Preserve explicit `metric-style wide` in residual since `Wide` is the default
+            // and `emit_xr_isis` does not emit it unconditionally.
+            all_ok = false;
         } else {
+            // Unmodeled SR-MPLS / Flex-Algo / TI-LFA / misc lines remain in residual
+            // so `to_hconfig()` preserves them losslessly.
             all_ok = false;
         }
     }
@@ -3882,9 +3831,6 @@ fn lower_xr_isis_interface_af(
                         _ => all_ok = false,
                     }
                 }
-            }
-            _ if is_xr_isis_iface_af_sr_line(line) => {
-                consumed.mark_subtree(tree, cid);
             }
             _ => all_ok = false,
         }
@@ -3942,14 +3888,9 @@ fn lower_xr_isis_interface(
             if !lower_xr_isis_interface_af(tree, cid, cfg, consumed) {
                 all_ok = false;
             }
-        } else if line == "hello-padding disable"
-            || line.starts_with("bfd ")
-            || line.starts_with("hello-interval ")
-            || line.starts_with("hello-multiplier ")
-            || line.starts_with("affinity ")
-        {
-            consumed.mark_subtree(tree, cid);
         } else {
+            // Unmodeled interface IS-IS attributes (BFD, timers, affinity, hello-padding)
+            // stay in residual for lossless round-trip.
             all_ok = false;
         }
     }
@@ -3988,21 +3929,13 @@ fn lower_xr_isis(
             if !lower_xr_isis_af(tree, cid, &mut proc, consumed) {
                 all_ok = false;
             }
-        } else if let Some(fa_s) = line.strip_prefix("flex-algo ")
-            && fa_s.trim().parse::<u16>().is_ok()
-        {
-            if !lower_xr_isis_flex_algo(tree, cid, consumed) {
-                all_ok = false;
-            }
-        } else if line == "affinity-map" {
-            consumed.mark_subtree(tree, cid);
         } else if let Some(iface_s) = line.strip_prefix("interface ") {
             if !lower_xr_isis_interface(tree, cid, iface_s.trim(), &mut proc, model, consumed) {
                 all_ok = false;
             }
-        } else if is_xr_isis_sr_or_misc_global_line(line) {
-            consumed.mark_subtree(tree, cid);
         } else {
+            // Unmodeled flex-algo / affinity-map / SR / global IS-IS lines stay in residual
+            // so `to_hconfig()` preserves them losslessly.
             all_ok = false;
         }
     }
@@ -4100,24 +4033,12 @@ fn emit_xr_isis_processes(
 // IOS-XR class-map with negated match criteria (#1835)
 // ---------------------------------------------------------------------------
 
-fn is_xr_class_map_match_criterion(clause: &str) -> bool {
-    clause.starts_with("dscp ")
-        || clause.starts_with("cos ")
-        || clause.starts_with("precedence ")
-        || clause.starts_with("mpls ")
-        || clause.starts_with("qos-group ")
-        || clause.starts_with("vlan ")
-        || clause.starts_with("protocol ")
-        || clause.starts_with("discard-class ")
-        || clause == "any"
-}
-
 fn lower_xr_class_map(
     tree: &Tree,
     node_id: NodeId,
     header_rest: &str,
     model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
+    _consumed: &mut ConsumedNodes,
 ) {
     let toks: Vec<&str> = header_rest.split_whitespace().collect();
     let class_name = match toks.as_slice() {
@@ -4127,18 +4048,14 @@ fn lower_xr_class_map(
         _ => return,
     };
 
-    let mut all_ok = true;
+    // Record ACL structure references from `match [not] access-group` while leaving
+    // the entire unmodeled QoS `class-map` stanza in residual for lossless round-trip.
     for cid in tree.arena[node_id].children.iter() {
         let Some(child) = tree.get(cid) else {
             continue;
         };
         let line = child.text.trim();
-        if line == "end-class-map" || line.starts_with("description ") {
-            consumed.mark(cid);
-            continue;
-        }
         let Some(after_match) = line.strip_prefix("match ") else {
-            all_ok = false;
             continue;
         };
         let inner = after_match
@@ -4154,8 +4071,6 @@ fn lower_xr_class_map(
                         context: format!("class-map {class_name}"),
                         line_text: Some(line.to_string()),
                     });
-                    // Keep ACL-ref line in residual so Strict round-trip preserves the StructureRef.
-                    all_ok = false;
                 }
                 ["ipv6", acl_name] => {
                     model.structure_references.push(StructureRef {
@@ -4163,17 +4078,9 @@ fn lower_xr_class_map(
                         context: format!("class-map {class_name}"),
                         line_text: Some(line.to_string()),
                     });
-                    all_ok = false;
                 }
-                _ => all_ok = false,
+                _ => {}
             }
-        } else if is_xr_class_map_match_criterion(inner) {
-            consumed.mark(cid);
-        } else {
-            all_ok = false;
         }
-    }
-    if all_ok {
-        consumed.mark(node_id);
     }
 }
