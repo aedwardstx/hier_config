@@ -871,6 +871,120 @@ fn sorted_slices_intersect(a: &[u32], b: &[u32]) -> bool {
     false
 }
 
+/// Effective switchport mode and VLAN settings for an interface, inheriting
+/// from its parent Port-Channel / LAG bundle when the interface is a member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveSwitchportSettings {
+    /// Effective switchport mode (`Access`, `Trunk`, `Routed`, or `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switchport_mode: Option<SwitchportMode>,
+    /// Effective access VLAN when in access mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_vlan: Option<u16>,
+    /// Effective native VLAN when in trunk mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_vlan: Option<u16>,
+    /// Effective allowed VLANs when in trunk mode.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub allowed_vlans: BTreeSet<u16>,
+    /// Resolved parent Port-Channel / LAG name when settings were inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_from: Option<String>,
+}
+
+/// Computes effective switchport mode and VLAN settings for `endpoint`,
+/// inheriting from its parent Port-Channel when `endpoint` is a bundle member.
+#[must_use]
+pub fn effective_switchport_settings(
+    snapshot: &NetworkSnapshot,
+    endpoint: &NodeInterface,
+) -> Option<EffectiveSwitchportSettings> {
+    let (_, iface) = snapshot.resolve_interface(endpoint)?;
+    if let Some(bundle_name) = &iface.bundle_id {
+        let bundle_ep = NodeInterface::new(endpoint.node.clone(), bundle_name.clone());
+        if let Some((parent_name, parent)) = snapshot.resolve_interface(&bundle_ep)
+            && parent.switchport_mode.is_some()
+        {
+            return Some(EffectiveSwitchportSettings {
+                switchport_mode: parent.switchport_mode,
+                access_vlan: parent.access_vlan,
+                native_vlan: parent.native_vlan,
+                allowed_vlans: parent.allowed_vlans.clone(),
+                inherited_from: Some(parent_name.to_string()),
+            });
+        }
+    }
+    Some(EffectiveSwitchportSettings {
+        switchport_mode: iface.switchport_mode,
+        access_vlan: iface.access_vlan,
+        native_vlan: iface.native_vlan,
+        allowed_vlans: iface.allowed_vlans.clone(),
+        inherited_from: None,
+    })
+}
+
+fn switchport_carries_vlan(
+    snapshot: &NetworkSnapshot,
+    device_name: &str,
+    iface: &NeutralInterface,
+    vlan_id: u16,
+) -> bool {
+    match interface_framing(snapshot, device_name, iface) {
+        Some(PortFraming::Access { vlan }) => vlan == vlan_id,
+        Some(PortFraming::Trunk {
+            native_vlan,
+            tagged_vlans,
+        }) => native_vlan == Some(vlan_id) || tagged_vlans.contains(&vlan_id),
+        Some(PortFraming::Untagged) | None => false,
+    }
+}
+
+/// Computes SVI operational up/down status consistently for both standard
+/// (`1..=1005`) and extended (`1006..=4094`) VLANs.
+///
+/// An SVI is operationally up when:
+/// 1. Its interface is administratively enabled and parses as a valid SVI VLAN (`1..=4094`).
+/// 2. That VLAN is active on the device (`snapshot.is_vlan_active`).
+/// 3. At least one enabled, non-STP-blocked switchport on the device carries that VLAN.
+#[must_use]
+pub fn is_svi_operationally_up(
+    snapshot: &NetworkSnapshot,
+    layer2: Option<&Layer2Topology>,
+    endpoint: &NodeInterface,
+) -> bool {
+    let Some((_, iface)) = snapshot.resolve_interface(endpoint) else {
+        return false;
+    };
+    if !iface.enabled {
+        return false;
+    }
+    let Some(vlan_id) = parse_svi_vlan(&iface.name) else {
+        return false;
+    };
+    if !snapshot.is_vlan_active(&endpoint.node, vlan_id) {
+        return false;
+    }
+    let Some(device) = snapshot.device(&endpoint.node) else {
+        return false;
+    };
+    for port in device.model.interfaces.values() {
+        if !port.enabled || port.bundle_id.is_some() || parse_svi_vlan(&port.name).is_some() {
+            continue;
+        }
+        if !switchport_carries_vlan(snapshot, &endpoint.node, port, vlan_id) {
+            continue;
+        }
+        let port_ep = NodeInterface::new(endpoint.node.clone(), port.name.clone());
+        let stp_blocked = layer2
+            .and_then(|l2| l2.stp().port_state(vlan_id, &port_ep))
+            .is_some_and(|st| !st.role.is_forwarding());
+        if !stp_blocked {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parses an SVI VLAN ID from canonical vendor SVI interface names such as
 /// `Vlan10`, `vlan100`, `vlan.10`, or `irb.20`.
 pub fn parse_svi_vlan(interface_name: &str) -> Option<u16> {
@@ -923,12 +1037,28 @@ fn resolve_logical_interface(
 
 fn port_framing(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> Option<PortFraming> {
     let Some(iface) = snapshot.interface(endpoint) else {
+        let tagged_vlans = dot1q_subinterface_vlans(snapshot, &endpoint.node, &endpoint.interface);
+        if !tagged_vlans.is_empty() {
+            return Some(PortFraming::Trunk {
+                native_vlan: None,
+                tagged_vlans,
+            });
+        }
         return snapshot
             .is_interface_enabled(endpoint)
             .then_some(PortFraming::Untagged);
     };
     if !iface.enabled {
         return None;
+    }
+    if let Some(bundle_name) = &iface.bundle_id {
+        let bundle_ep = NodeInterface::new(endpoint.node.clone(), bundle_name.clone());
+        if let Some((_, parent)) = snapshot.resolve_interface(&bundle_ep)
+            && parent.enabled
+            && parent.switchport_mode.is_some()
+        {
+            return interface_framing(snapshot, &endpoint.node, parent);
+        }
     }
     interface_framing(snapshot, &endpoint.node, iface)
 }
@@ -966,7 +1096,8 @@ fn dot1q_subinterface_vlans(
             let (parent, vlan) = parse_dot1q_subinterface(child)?;
             let matches_parent = parent.eq_ignore_ascii_case(parent_name)
                 || canonical_interfaces_match(&canonicalize_interface_name(parent), &parent_canon);
-            (matches_parent && snapshot.is_vlan_active(device_name, vlan)).then_some(vlan)
+            (matches_parent && !snapshot.is_vlan_explicitly_inactive(device_name, vlan))
+                .then_some(vlan)
         })
         .collect()
 }
@@ -1039,7 +1170,7 @@ fn register_dot1q_subinterface(
     interner: &mut EndpointInterner,
     uf: &mut UnionFind,
 ) {
-    if !snapshot.is_vlan_active(device_name, sub_vlan) {
+    if snapshot.is_vlan_explicitly_inactive(device_name, sub_vlan) {
         return;
     }
     // Routed dot1q subinterfaces terminate a single parent trunk's VLAN
@@ -1053,10 +1184,20 @@ fn register_dot1q_subinterface(
     uf.ensure(sub_node);
     if let Some((parent_name, parent_iface)) =
         snapshot.resolve_interface(&NodeInterface::new(device_name, parent))
-        && parent_iface.enabled
-        && parent_iface.bundle_id.is_none()
     {
-        let parent_ep = interner.intern(NodeInterface::new(device_name, parent_name));
+        if parent_iface.enabled && parent_iface.bundle_id.is_none() {
+            let parent_ep = interner.intern(NodeInterface::new(device_name, parent_name));
+            let parent_node = CompactL2Node {
+                endpoint: parent_ep,
+                vlan: Some(sub_vlan),
+            };
+            uf.union(sub_node, parent_node);
+        }
+    } else {
+        // Parent interface (e.g. `Port-Channel1` for `Port-Channel1.1`) was
+        // omitted from `model.interfaces`; still bind the subinterface to its
+        // inferred parent so L1/L2 links on the parent reach the subinterface.
+        let parent_ep = interner.intern(NodeInterface::new(device_name, parent));
         let parent_node = CompactL2Node {
             endpoint: parent_ep,
             vlan: Some(sub_vlan),

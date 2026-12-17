@@ -2,18 +2,22 @@
 
 use crate::acl_intern::{AclMemoryStats, FleetPolicyStats, FleetPolicyStore, SnapshotAclCache};
 use crate::advanced::{
-    IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, synthesize_mlag_pairs, synthesize_tunnel_edges,
-    synthesize_vxlan_edges,
+    IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, failed_ipsec_tunnel_interfaces,
+    synthesize_mlag_pairs, synthesize_tunnel_edges, synthesize_vxlan_edges,
 };
 use crate::fact_bundle::{
     EndpointLocation, FactBundleReport, OperationalFactBundle, apply_fact_bundle_to_snapshot,
 };
 use crate::layer1::{Layer1Topology, canonical_interfaces_match, canonicalize_interface_name};
-use crate::layer2::Layer2Topology;
+use crate::layer2::{
+    EffectiveSwitchportSettings, Layer2Topology, effective_switchport_settings,
+    is_svi_operationally_up, parse_svi_vlan,
+};
 use crate::layer3::Layer3Topology;
 use crate::nfv_sdwan::{SdWanOverlayEdge, synthesize_sdwan_overlay_edges};
 use crate::stp::StpTopology;
 use hier_config_core::Platform;
+use hier_config_ir::schema::VtpMode;
 use hier_config_ir::{
     AclStore, BgpOrigin, CanonicalIpv4Acl, CanonicalIpv6Acl, DEFAULT_VRF, IpAccessList, IpPrefix,
     IpProtocol, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig,
@@ -200,6 +204,36 @@ pub struct SynthesizedTopology {
     /// Converged per-VLAN Spanning Tree Protocol topology (shared with [`Layer2Topology`]).
     #[serde(default, skip_serializing_if = "is_stp_arc_empty")]
     pub stp: Arc<StpTopology>,
+    /// `IPsec`-backed tunnel interfaces marked operationally down because their
+    /// `IPsec` session failed to establish.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub down_ipsec_tunnels: BTreeSet<NodeInterface>,
+}
+
+/// Kind of operational dependency between two interfaces on the same device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceDependencyType {
+    /// Child interface (e.g. `Port-Channel1.1`) is bound to its parent (`Port-Channel1`).
+    Bind,
+    /// Aggregate interface (e.g. `Port-Channel1`) aggregates member interface(s).
+    Aggregate,
+}
+
+/// Directed parent-child or aggregate-member dependency between two interfaces
+/// on the same device, recorded even when the parent interface is omitted from
+/// the configuration.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct InterfaceDependency {
+    /// Dependent interface name (e.g. `Port-Channel1.1` for `Bind`, `Port-Channel1` for `Aggregate`).
+    pub dependent: String,
+    /// Target interface name that `dependent` relies on (e.g. `Port-Channel1` for `Bind`, `Ethernet1` for `Aggregate`).
+    pub target: String,
+    /// Relationship type (`Bind` or `Aggregate`).
+    pub kind: InterfaceDependencyType,
+    /// `true` when the parent interface was inferred because it is omitted from `model.interfaces`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferred_parent: bool,
 }
 
 fn is_stp_arc_empty(stp: &Arc<StpTopology>) -> bool {
@@ -1090,15 +1124,112 @@ impl NetworkSnapshot {
         self.resolve_enabled_endpoint(endpoint).is_some()
     }
 
+    /// Returns `true` when L2 VLAN forwarding on `device_name` is restricted to
+    /// explicitly defined VLANs (Junos switches and Cisco `vtp mode transparent`).
+    #[must_use]
+    pub fn requires_explicit_vlan_definition(&self, device_name: &str) -> bool {
+        let Some(device) = self.devices().get(device_name) else {
+            return false;
+        };
+        if device.model.vtp_mode == Some(VtpMode::Transparent) {
+            return true;
+        }
+        let platform = device
+            .residual
+            .source_platform
+            .or_else(|| self.device_source(device_name).map(|src| src.platform));
+        platform == Some(Platform::JuniperJunos)
+    }
+
     /// Returns `true` if `vlan_id` is administratively active on `device_name`.
     ///
-    /// A VLAN that is not explicitly declared in `NeutralConfig::vlans` is
-    /// treated as active unless explicitly configured with `active = false`.
+    /// On Junos and Cisco `vtp mode transparent` switches, only explicitly
+    /// declared VLANs with `active = true` are active for L2 forwarding. On
+    /// other platforms, undeclared VLANs are treated as active unless
+    /// explicitly configured with `active = false`.
     pub fn is_vlan_active(&self, device_name: &str, vlan_id: u16) -> bool {
+        let Some(device) = self.devices().get(device_name) else {
+            return true;
+        };
+        if self.requires_explicit_vlan_definition(device_name) {
+            return device
+                .model
+                .vlans
+                .get(&vlan_id)
+                .is_some_and(|vlan| vlan.active);
+        }
+        device
+            .model
+            .vlans
+            .get(&vlan_id)
+            .is_none_or(|vlan| vlan.active)
+    }
+
+    /// Returns `true` if `vlan_id` is explicitly declared with `active = false`.
+    pub(crate) fn is_vlan_explicitly_inactive(&self, device_name: &str, vlan_id: u16) -> bool {
         self.devices()
             .get(device_name)
             .and_then(|device| device.model.vlans.get(&vlan_id))
-            .is_none_or(|vlan| vlan.active)
+            .is_some_and(|vlan| !vlan.active)
+    }
+
+    /// Returns the effective switchport mode and VLAN settings for `endpoint`,
+    /// inheriting from its parent Port-Channel / LAG bundle when `endpoint` is
+    /// a bundle member.
+    #[must_use]
+    pub fn effective_switchport_settings(
+        &self,
+        endpoint: &NodeInterface,
+    ) -> Option<EffectiveSwitchportSettings> {
+        effective_switchport_settings(self, endpoint)
+    }
+
+    /// Computes SVI operational up/down status consistently for both standard
+    /// (`1..=1005`) and extended (`1006..=4094`) VLANs.
+    #[must_use]
+    pub fn is_svi_operationally_up(
+        &self,
+        layer2: Option<&Layer2Topology>,
+        endpoint: &NodeInterface,
+    ) -> bool {
+        is_svi_operationally_up(self, layer2, endpoint)
+    }
+
+    /// Records interface parent-child (`Bind`) and aggregate-member (`Aggregate`)
+    /// dependencies on `device_name`, even when the parent interface (such as
+    /// `Port-Channel1` for `Port-Channel1.1`) is omitted from `model.interfaces`.
+    #[must_use]
+    pub fn interface_dependencies(&self, device_name: &str) -> Vec<InterfaceDependency> {
+        let Some(device) = self.devices().get(device_name) else {
+            return Vec::new();
+        };
+        let mut deps = BTreeSet::new();
+        for iface in device.model.interfaces.values() {
+            if parse_svi_vlan(&iface.name).is_none()
+                && let Some((parent, unit)) = iface.name.rsplit_once('.')
+                && !parent.is_empty()
+                && !unit.is_empty()
+                && unit.bytes().all(|b| b.is_ascii_digit())
+            {
+                let resolved = self.resolve_interface_name(device_name, parent);
+                deps.insert(InterfaceDependency {
+                    dependent: iface.name.clone(),
+                    target: resolved.unwrap_or(parent).to_string(),
+                    kind: InterfaceDependencyType::Bind,
+                    inferred_parent: resolved.is_none(),
+                });
+            }
+            if let Some(bundle_name) = &iface.bundle_id {
+                let resolved = self.resolve_interface_name(device_name, bundle_name);
+                deps.insert(InterfaceDependency {
+                    dependent: resolved.unwrap_or(bundle_name.as_str()).to_string(),
+                    target: iface.name.clone(),
+                    kind: InterfaceDependencyType::Aggregate,
+                    inferred_parent: resolved.is_none(),
+                });
+            }
+        }
+        deps.into_iter().collect()
     }
 
     /// Synthesizes the active [`Layer1Topology`] by filtering raw Layer 1 edges
@@ -1155,7 +1286,12 @@ impl NetworkSnapshot {
         } else {
             Vec::new()
         };
-        let ip_owners = IpOwners::synthesize(self, &layer2);
+        let down_ipsec_tunnels = if has_tunnels {
+            failed_ipsec_tunnel_interfaces(self, &tunnel_edges)
+        } else {
+            BTreeSet::new()
+        };
+        let ip_owners = IpOwners::synthesize_with_tunnels(self, &layer2, &tunnel_edges);
         let has_sdwan = self
             .devices()
             .values()
@@ -1176,6 +1312,7 @@ impl NetworkSnapshot {
             ip_owners,
             sdwan_overlay_edges,
             stp,
+            down_ipsec_tunnels,
         }
     }
 

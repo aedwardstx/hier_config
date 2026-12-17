@@ -8,14 +8,16 @@
 
 use crate::layer1::Layer1Topology;
 use crate::layer2::{Layer2Edge, Layer2Node, Layer2Topology};
-use crate::layer3::{Layer3Edge, is_valid_ipv4_peering_address, is_valid_ipv6_peering_address};
+use crate::layer3::{
+    Layer3Edge, Layer3Topology, is_valid_ipv4_peering_address, is_valid_ipv6_peering_address,
+};
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{
     DEFAULT_VRF, FhrpProtocol, IpPrefix, NeutralConfig, NeutralInterface, SwitchportMode,
-    VlanRewrite, VxlanVniConfig,
+    TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 
 // ---------------------------------------------------------------------------
@@ -401,60 +403,39 @@ pub struct IpOwners {
 
 impl IpOwners {
     /// Synthesizes [`IpOwners`] for `snapshot`, including VRRP/HSRP active owner
-    /// election (highest priority, then highest interface IP tie-break).
+    /// election (highest priority, then highest interface IP tie-break) and
+    /// excluding `IPsec`-backed tunnel interfaces whose session failed to establish.
     #[must_use]
     pub fn synthesize(snapshot: &NetworkSnapshot, layer2: &Layer2Topology) -> Self {
+        let has_ipsec_tunnels = snapshot.devices().values().any(|d| {
+            d.model
+                .interfaces
+                .values()
+                .any(|i| i.enabled && i.tunnel.as_ref().is_some_and(TunnelConfig::is_ipsec))
+        });
+        if has_ipsec_tunnels {
+            let tunnel_edges = synthesize_tunnel_edges(snapshot);
+            Self::synthesize_with_tunnels(snapshot, layer2, &tunnel_edges)
+        } else {
+            Self::synthesize_with_tunnels(snapshot, layer2, &[])
+        }
+    }
+
+    /// Synthesizes [`IpOwners`] using pre-computed `tunnel_edges` so `IPsec`-backed
+    /// tunnel interfaces whose session failed to establish are marked operationally
+    /// down and omitted from active IP ownership.
+    #[must_use]
+    pub fn synthesize_with_tunnels(
+        snapshot: &NetworkSnapshot,
+        layer2: &Layer2Topology,
+        tunnel_edges: &[TunnelEdge],
+    ) -> Self {
+        let down_ipsec = failed_ipsec_tunnel_interfaces(snapshot, tunnel_edges);
         let mut owners: BTreeMap<String, BTreeMap<IpAddr, BTreeSet<NodeInterface>>> =
             BTreeMap::new();
 
         // 1. Direct active L3 interface IPs.
-        for (device_name, device) in snapshot.devices() {
-            for iface in device.model.interfaces.values() {
-                if !iface.enabled
-                    || iface.bundle_id.is_some()
-                    || (iface.ipv4_addresses.is_empty() && iface.ipv6_addresses.is_empty())
-                {
-                    continue;
-                }
-                if matches!(
-                    iface.switchport_mode,
-                    Some(SwitchportMode::Access | SwitchportMode::Trunk)
-                ) {
-                    continue;
-                }
-                let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
-                let vrf_map = if let Some(map) = owners.get_mut(vrf) {
-                    map
-                } else {
-                    owners.entry(vrf.to_string()).or_default()
-                };
-                let total_ips = iface.ipv4_addresses.len() + iface.ipv6_addresses.len();
-                if total_ips == 1 {
-                    let ip = iface.ipv4_addresses.first().map_or_else(
-                        || IpAddr::V6(iface.ipv6_addresses[0].addr()),
-                        |p| IpAddr::V4(p.addr()),
-                    );
-                    vrf_map
-                        .entry(ip)
-                        .or_default()
-                        .insert(NodeInterface::new(device_name.clone(), iface.name.clone()));
-                } else {
-                    let ep = NodeInterface::new(device_name.clone(), iface.name.clone());
-                    for p in &iface.ipv4_addresses {
-                        vrf_map
-                            .entry(IpAddr::V4(p.addr()))
-                            .or_default()
-                            .insert(ep.clone());
-                    }
-                    for p in &iface.ipv6_addresses {
-                        vrf_map
-                            .entry(IpAddr::V6(p.addr()))
-                            .or_default()
-                            .insert(ep.clone());
-                    }
-                }
-            }
-        }
+        register_device_ip_owners(snapshot, &down_ipsec, &mut owners);
 
         // 2. Host endpoint IPs.
         for host in snapshot.hosts().values() {
@@ -505,15 +486,85 @@ impl IpOwners {
     }
 }
 
+fn register_device_ip_owners(
+    snapshot: &NetworkSnapshot,
+    down_ipsec: &BTreeSet<NodeInterface>,
+    owners: &mut BTreeMap<String, BTreeMap<IpAddr, BTreeSet<NodeInterface>>>,
+) {
+    for (device_name, device) in snapshot.devices() {
+        for iface in device.model.interfaces.values() {
+            if !iface.enabled
+                || iface.bundle_id.is_some()
+                || (iface.ipv4_addresses.is_empty() && iface.ipv6_addresses.is_empty())
+            {
+                continue;
+            }
+            if matches!(
+                iface.switchport_mode,
+                Some(SwitchportMode::Access | SwitchportMode::Trunk)
+            ) {
+                continue;
+            }
+            let ep = NodeInterface::new(device_name.clone(), iface.name.clone());
+            if down_ipsec.contains(&ep) {
+                continue;
+            }
+            let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            let vrf_map = if let Some(map) = owners.get_mut(vrf) {
+                map
+            } else {
+                owners.entry(vrf.to_string()).or_default()
+            };
+            for p in &iface.ipv4_addresses {
+                vrf_map
+                    .entry(IpAddr::V4(p.addr()))
+                    .or_default()
+                    .insert(ep.clone());
+            }
+            for p in &iface.ipv6_addresses {
+                vrf_map
+                    .entry(IpAddr::V6(p.addr()))
+                    .or_default()
+                    .insert(ep.clone());
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FhrpCandidate {
     endpoint: NodeInterface,
     priority: u16,
     interface_ip: Option<IpAddr>,
+    interface_subnet: Option<IpPrefix>,
+}
+
+fn matching_fhrp_interface_subnet(
+    iface: &NeutralInterface,
+    virtual_ip: IpAddr,
+) -> Option<IpPrefix> {
+    match virtual_ip {
+        IpAddr::V4(v4) => iface
+            .ipv4_addresses
+            .iter()
+            .find(|p| p.contains(v4))
+            .or_else(|| iface.ipv4_addresses.first())
+            .map(|p| IpPrefix::V4(p.canonical())),
+        IpAddr::V6(v6) => iface
+            .ipv6_addresses
+            .iter()
+            .find(|p| p.contains(v6))
+            .or_else(|| iface.ipv6_addresses.first())
+            .map(|p| IpPrefix::V6(p.canonical())),
+    }
 }
 
 /// Resolves active VRRP/HSRP virtual-IP owners using highest priority, then
 /// highest interface IP address tie-break, then deterministic `(node, interface)`.
+///
+/// Group IDs are scoped per L2 broadcast domain (when L1 topology is present)
+/// and per interface subnet so reusing the same group ID on separate subnets
+/// or broadcast domains never collides.
 #[must_use]
 pub fn resolve_fhrp_active_owners(
     snapshot: &NetworkSnapshot,
@@ -535,6 +586,7 @@ pub fn resolve_fhrp_active_owners(
                     IpAddr::V4(_) => iface.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr())),
                     IpAddr::V6(_) => iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr())),
                 };
+                let interface_subnet = matching_fhrp_interface_subnet(iface, g.virtual_ip);
                 grouped
                     .entry((vrf.clone(), g.protocol, g.group_id, g.virtual_ip))
                     .or_default()
@@ -542,6 +594,7 @@ pub fn resolve_fhrp_active_owners(
                         endpoint: ep.clone(),
                         priority: g.priority,
                         interface_ip,
+                        interface_subnet,
                     });
             }
         }
@@ -583,21 +636,34 @@ fn partition_fhrp_candidates(
     scoped_by_l1: bool,
     layer2: &Layer2Topology,
 ) -> Vec<Vec<FhrpCandidate>> {
-    if !scoped_by_l1 || candidates.len() <= 1 {
+    if candidates.len() <= 1 {
         return vec![candidates];
     }
-    let mut by_domain: HashMap<u32, Vec<FhrpCandidate>> = HashMap::new();
-    let mut unmapped: Vec<Vec<FhrpCandidate>> = Vec::new();
-    for cand in candidates {
-        if let Some(dom_id) = layer2.broadcast_domain_id(&cand.endpoint) {
-            by_domain.entry(dom_id).or_default().push(cand);
-        } else {
-            unmapped.push(vec![cand]);
+    if scoped_by_l1 {
+        let mut by_domain: HashMap<(u32, Option<IpPrefix>), Vec<FhrpCandidate>> = HashMap::new();
+        let mut unmapped: Vec<Vec<FhrpCandidate>> = Vec::new();
+        for cand in candidates {
+            if let Some(dom_id) = layer2.broadcast_domain_id(&cand.endpoint) {
+                by_domain
+                    .entry((dom_id, cand.interface_subnet))
+                    .or_default()
+                    .push(cand);
+            } else {
+                unmapped.push(vec![cand]);
+            }
         }
+        let mut partitions: Vec<Vec<FhrpCandidate>> = by_domain.into_values().collect();
+        partitions.extend(unmapped);
+        return partitions;
     }
-    let mut partitions: Vec<Vec<FhrpCandidate>> = by_domain.into_values().collect();
-    partitions.extend(unmapped);
-    partitions
+    let mut by_subnet: HashMap<Option<IpPrefix>, Vec<FhrpCandidate>> = HashMap::new();
+    for cand in candidates {
+        by_subnet
+            .entry(cand.interface_subnet)
+            .or_default()
+            .push(cand);
+    }
+    by_subnet.into_values().collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -820,6 +886,133 @@ pub fn synthesize_tunnel_edges(snapshot: &NetworkSnapshot) -> Vec<TunnelEdge> {
     pair_wildcard_tunnel_endpoints(&endpoints, &p2p_by_dst, &wildcard_by_overlay, &mut edges);
 
     edges.into_iter().collect()
+}
+
+/// Returns the set of enabled `IPsec`-backed tunnel interfaces whose `IPsec`
+/// session failed to establish (i.e. no compatible established `IPsec`
+/// [`TunnelEdge`] terminates on that interface).
+#[must_use]
+pub fn failed_ipsec_tunnel_interfaces(
+    snapshot: &NetworkSnapshot,
+    tunnel_edges: &[TunnelEdge],
+) -> BTreeSet<NodeInterface> {
+    let mut established: HashSet<&NodeInterface> = HashSet::new();
+    for edge in tunnel_edges {
+        if edge.is_ipsec {
+            established.insert(&edge.node1);
+            established.insert(&edge.node2);
+        }
+    }
+    let mut failed = BTreeSet::new();
+    for (device_name, device) in snapshot.devices() {
+        for iface in device.model.interfaces.values() {
+            if !iface.enabled {
+                continue;
+            }
+            if !iface.tunnel.as_ref().is_some_and(TunnelConfig::is_ipsec) {
+                continue;
+            }
+            let ep = NodeInterface::new(device_name.clone(), iface.name.clone());
+            if !established.contains(&ep) {
+                failed.insert(ep);
+            }
+        }
+    }
+    failed
+}
+
+/// Returns `true` when `endpoint` is an enabled `IPsec`-backed tunnel interface
+/// with an established `IPsec` session in `tunnel_edges`.
+#[must_use]
+pub fn is_ipsec_tunnel_operationally_up(
+    snapshot: &NetworkSnapshot,
+    tunnel_edges: &[TunnelEdge],
+    endpoint: &NodeInterface,
+) -> bool {
+    let Some((_, iface)) = snapshot.resolve_interface(endpoint) else {
+        return false;
+    };
+    if !iface.enabled || !iface.tunnel.as_ref().is_some_and(TunnelConfig::is_ipsec) {
+        return false;
+    }
+    tunnel_edges
+        .iter()
+        .any(|edge| edge.is_ipsec && (&edge.node1 == endpoint || &edge.node2 == endpoint))
+}
+
+/// Fast coarse-grained reachability check (`accepted` vs `not`) over `layer3`
+/// in `vrf` without constructing full packet trace trees.
+///
+/// Used during control-plane session and tunnel underlay convergence to verify
+/// whether `src_node` can reach any active owner of `(vrf, dst_ip)`.
+#[must_use]
+pub fn is_underlay_ip_reachable_fast(
+    layer3: &Layer3Topology,
+    ip_owners: &IpOwners,
+    src_node: &str,
+    vrf: &str,
+    dst_ip: IpAddr,
+) -> bool {
+    let Some(owners) = ip_owners.owners_of(vrf, dst_ip) else {
+        return false;
+    };
+    if owners.iter().any(|ep| ep.node == src_node) {
+        return true;
+    }
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in layer3.edges() {
+        if edge.vrf == vrf {
+            adj.entry(edge.node1.node.as_str())
+                .or_default()
+                .push(edge.node2.node.as_str());
+        }
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    visited.insert(src_node);
+    queue.push_back(src_node);
+    while let Some(node) = queue.pop_front() {
+        let Some(neighbors) = adj.get(node) else {
+            continue;
+        };
+        for &next in neighbors {
+            if owners.iter().any(|ep| ep.node == next) {
+                return true;
+            }
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+    false
+}
+
+/// Synthesizes GRE/`IPsec` tunnel edges filtered by fast coarse-grained
+/// bidirectional underlay reachability (`is_underlay_ip_reachable_fast`).
+#[must_use]
+pub fn synthesize_tunnel_edges_with_reachability(
+    snapshot: &NetworkSnapshot,
+    layer3: &Layer3Topology,
+    ip_owners: &IpOwners,
+) -> Vec<TunnelEdge> {
+    synthesize_tunnel_edges(snapshot)
+        .into_iter()
+        .filter(|edge| {
+            is_underlay_ip_reachable_fast(
+                layer3,
+                ip_owners,
+                &edge.node1.node,
+                DEFAULT_VRF,
+                edge.destination_ip,
+            ) && is_underlay_ip_reachable_fast(
+                layer3,
+                ip_owners,
+                &edge.node2.node,
+                DEFAULT_VRF,
+                edge.source_ip,
+            )
+        })
+        .collect()
 }
 
 /// Synthesizes Layer 3 overlay edges for compatible GRE/IPsec tunnel pairs that
