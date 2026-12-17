@@ -1,0 +1,162 @@
+{
+  "schema_version": 2,
+  "name": "questions_and_assertions_full_surface",
+  "description": "Mixed-vendor scenario exercising all assertion helpers (passing and failing paths), NetworkAuditSuite, filter_table predicates, compare_filters, find_matching_filter_lines, destination_reachability, test_filters_checked, and bidirectional reachability/traceroute.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "gw1",
+      "platform": "CISCO_IOS",
+      "config": "hostname gw1\ninterface Loopback0\n  ip address 10.200.0.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\n  ip access-group INGRESS_V1 in\n  ip access-group INGRESS_V2 out\nip access-list extended INGRESS_V1\n  10 permit tcp 10.0.0.0 0.255.255.255 any eq 443\n  20 permit tcp 10.0.0.0 0.255.255.255 any eq 443\n  30 deny ip any any\nip access-list extended INGRESS_V2\n  10 permit tcp 10.0.0.0 0.255.255.255 any eq 443\n  20 permit tcp 10.0.0.0 0.255.255.255 any eq 80\n  30 deny ip any any\nip route 10.200.0.2 255.255.255.255 10.0.12.2\n"
+    },
+    {
+      "name": "gw2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname gw2\ninterface Loopback0\n  ip address 10.200.0.2/32\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.2/30\nip route 10.200.0.1/32 10.0.12.1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "gw1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "gw2",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "all_flows_accepted",
+        "start_node": "gw1",
+        "src_ip": "10.200.0.1/32",
+        "dst_ip": "10.200.0.2/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "no_flows_accepted",
+        "start_node": "gw1",
+        "src_ip": "10.200.0.1/32",
+        "dst_ip": "10.200.0.2/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "no_shadowed_filter_lines"
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "zero_undefined_references"
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "question": "compare_filters",
+      "params": {
+        "nodes": ["gw1"],
+        "filters": ["INGRESS_V1"],
+        "reference_filter": "INGRESS_V2"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "find_matching_filter_lines",
+      "params": {
+        "nodes": ["gw1"],
+        "filters": ["INGRESS_V1"],
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_filters_checked",
+      "params": {
+        "nodes": ["gw1"],
+        "filters": ["INGRESS_V1"],
+        "src_ip": "10.0.12.2",
+        "dst_ip": "10.200.0.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "destination_reachability",
+      "params": {
+        "dst_ip": "10.200.0.2/32"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "gw1",
+        "dst_ip": "10.200.0.2/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "gw1",
+        "src_ip": "10.200.0.1",
+        "dst_ip": "10.200.0.2",
+        "ip_protocol": "tcp",
+        "src_port": 50000,
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "filter_table",
+      "params": {
+        "source_question": "routes",
+        "column": "node",
+        "op": "eq",
+        "value": "gw1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ]
+}

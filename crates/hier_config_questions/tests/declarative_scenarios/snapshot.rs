@@ -9,6 +9,7 @@ pub(crate) struct ResolvedDevice {
     pub(crate) render_targets: Vec<String>,
     pub(crate) transparent_bridges: Vec<TransparentBridgeChain>,
     pub(crate) sdwan_overlay: Option<SdWanOverlayConfig>,
+    pub(crate) generated_static_routes: Vec<GeneratedStaticRoutesSpec>,
 }
 
 pub(crate) fn resolve_device_configs(
@@ -65,6 +66,7 @@ pub(crate) fn resolve_device_configs(
                 render_targets: dev.render_targets.clone(),
                 transparent_bridges,
                 sdwan_overlay,
+                generated_static_routes: dev.generated_static_routes.clone(),
             }
         })
         .collect()
@@ -904,6 +906,47 @@ pub(crate) fn build_snapshot_with_cache(
         }
         if let Some(sdwan) = &dev.sdwan_overlay {
             neutral.model.sdwan_overlay = Some(sdwan.clone());
+        }
+        for spec in &dev.generated_static_routes {
+            let vrf = spec
+                .vrf
+                .clone()
+                .unwrap_or_else(|| hier_config_ir::DEFAULT_VRF.to_string());
+            for i in 0..spec.count {
+                let prefix = match spec.base_ip {
+                    IpAddr::V4(base) => {
+                        let step = 1u32 << (32u32.saturating_sub(u32::from(spec.prefix_len)));
+                        let addr = Ipv4Addr::from(
+                            u32::from(base).wrapping_add((i as u32).wrapping_mul(step)),
+                        );
+                        IpPrefix::V4(
+                            Ipv4Prefix::new(addr, spec.prefix_len).expect("valid v4 prefix"),
+                        )
+                    }
+                    IpAddr::V6(base) => {
+                        let step = 1u128 << (128u32.saturating_sub(u32::from(spec.prefix_len)));
+                        let addr = Ipv6Addr::from(
+                            u128::from(base).wrapping_add((i as u128).wrapping_mul(step)),
+                        );
+                        IpPrefix::V6(
+                            Ipv6Prefix::new(addr, spec.prefix_len).expect("valid v6 prefix"),
+                        )
+                    }
+                };
+                neutral
+                    .model
+                    .static_routes
+                    .push(hier_config_ir::StaticRoute {
+                        vrf: vrf.clone(),
+                        prefix,
+                        next_hop: hier_config_ir::StaticRouteNextHop::Ip {
+                            address: spec.next_hop,
+                        },
+                        admin_distance: None,
+                        tag: None,
+                        track_id: None,
+                    });
+            }
         }
         lowered_neutrals.push(neutral.clone());
         if collect_trees {

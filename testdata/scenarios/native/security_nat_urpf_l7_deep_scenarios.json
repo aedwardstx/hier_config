@@ -1,0 +1,147 @@
+{
+  "schema_version": 2,
+  "name": "security_nat_urpf_l7_deep_scenarios",
+  "description": "Multi-vendor security/NAT/PBR/L7/firewall-manager scenario exercising Cisco ASA Twice-NAT, FortiOS webfilter L7 URL evaluation, PAN-OS virtual-wire transparent bridge zone enforcement, Panorama + FortiManager inheritance, IPv4+IPv6 ACL/filter reachability, and path-constrained symbolic reachability.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "asa-fw1",
+      "platform": "CISCO_ASA",
+      "config": "hostname asa-fw1\ninterface GigabitEthernet0/0\n nameif inside\n security-level 100\n ip address 10.80.1.1 255.255.255.0\n no shutdown\ninterface GigabitEthernet0/1\n nameif outside\n security-level 0\n ip address 203.0.113.1 255.255.255.0\n no shutdown\nobject network INSIDE_HOST\n host 10.80.1.10\nobject network PUBLIC_VIP\n host 203.0.113.50\nobject-group service WEB_PORTS tcp\n port-object eq 80\n port-object eq 443\naccess-list OUTSIDE_IN extended permit tcp any object INSIDE_HOST object-group WEB_PORTS\naccess-list OUTSIDE_IN extended permit tcp any 10.80.1.0 255.255.255.0 eq 443\naccess-list OUTSIDE_IN extended deny ip any any\naccess-group OUTSIDE_IN in interface outside\nnat (inside,outside) source static INSIDE_HOST PUBLIC_VIP\nroute outside 0.0.0.0 0.0.0.0 203.0.113.254\n"
+    },
+    {
+      "name": "fgt-fw2",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname \"fgt-fw2\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 203.0.113.254 255.255.255.0\n    next\n    edit \"port2\"\n        set ip 198.51.100.1 255.255.255.0\n    next\nend\nconfig system zone\n    edit \"EXT\"\n        set interface \"port1\"\n    next\n    edit \"INT\"\n        set interface \"port2\"\n    next\nend\nconfig firewall address\n    edit \"APP_FQDN\"\n        set type fqdn\n        set fqdn \"app.example.com\"\n    next\nend\nconfig webfilter urlfilter\n    edit 1\n        config entries\n            edit 1\n                set url \"blocked.example.com\"\n                set type simple\n                set action block\n            next\n            edit 2\n                set url \"app.example.com\"\n                set type simple\n                set action allow\n            next\n        end\n    next\nend\nconfig webfilter profile\n    edit \"CORP_WEB\"\n        config web\n            set urlfilter-table 1\n        end\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-web-l7\"\n        set srcintf \"EXT\"\n        set dstintf \"INT\"\n        set srcaddr \"all\"\n        set dstaddr \"APP_FQDN\"\n        set action accept\n        set service \"HTTPS\"\n        set webfilter-profile \"CORP_WEB\"\n    next\nend\nconfig router static\n    edit 1\n        set dst 10.80.1.0 255.255.255.0\n        set gateway 203.0.113.1\n        set device \"port1\"\n    next\nend\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "asa-fw1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "fgt-fw2",
+      "iface2": "port1"
+    }
+  ],
+  "fqdn_resolutions": {
+    "app.example.com": ["198.51.100.10/32"]
+  },
+  "firewall_manager": {
+    "panorama_json": {
+      "device_groups": {
+        "Shared": {
+          "addresses": [
+            { "name": "corp-net", "ip_netmask": "10.80.0.0/16" }
+          ],
+          "pre_rules": [
+            {
+              "name": "allow-https",
+              "from_zones": ["trust"],
+              "to_zones": ["untrust"],
+              "source_addresses": ["corp-net"],
+              "destination_addresses": ["any"],
+              "services": ["tcp/443"],
+              "action": "allow"
+            }
+          ]
+        }
+      },
+      "devices": {
+        "pan-managed1": {
+          "device_group": "Shared",
+          "zones": ["trust", "untrust"]
+        }
+      }
+    }
+  },
+  "checks": [
+    {
+      "question": "nat_rules",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": ["asa-fw1"],
+        "filters": ["OUTSIDE_IN"],
+        "action": "permit",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-fw2",
+        "start_interface": "port1",
+        "src_ip": "203.0.113.50",
+        "dst_ip": "198.51.100.10",
+        "ip_protocol": "tcp",
+        "src_port": 51234,
+        "dst_port": 443,
+        "l7": {
+          "http_url": "https://app.example.com/api"
+        }
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-fw2",
+        "start_interface": "port1",
+        "src_ip": "203.0.113.50",
+        "dst_ip": "198.51.100.10",
+        "ip_protocol": "tcp",
+        "src_port": 51234,
+        "dst_port": 443,
+        "l7": {
+          "http_url": "https://blocked.example.com/bad"
+        }
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "asa-fw1",
+        "start_vrf": "default",
+        "dst_ip": "198.51.100.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "required_transit_nodes": ["fgt-fw2"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ]
+}

@@ -69,6 +69,28 @@ pub(crate) struct ScenarioDevice {
     pub(crate) transparent_bridges: Vec<serde_json::Value>,
     #[serde(default)]
     pub(crate) sdwan_overlay: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) generated_static_routes: Vec<GeneratedStaticRoutesSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct GeneratedStaticRoutesSpec {
+    pub(crate) count: usize,
+    #[serde(default = "default_gen_base_ip")]
+    pub(crate) base_ip: IpAddr,
+    #[serde(default = "default_gen_prefix_len")]
+    pub(crate) prefix_len: u8,
+    pub(crate) next_hop: IpAddr,
+    #[serde(default)]
+    pub(crate) vrf: Option<String>,
+}
+
+pub(crate) const fn default_gen_base_ip() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(10, 100, 0, 0))
+}
+
+pub(crate) const fn default_gen_prefix_len() -> u8 {
+    24
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

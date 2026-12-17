@@ -235,7 +235,7 @@ def rust_coverage(*, fail_under: int = 90) -> None:
 
 @app.command()
 def scenario_coverage(
-    *, pure_fail_under: int = 86, combined_fail_under: int = 92
+    *, pure_fail_under: int = 87, combined_fail_under: int = 92
 ) -> None:
     """Run pure declarative JSON scenario + combined invariants Rust coverage."""
     _run("cargo llvm-cov clean --workspace")
