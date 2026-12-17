@@ -1,0 +1,713 @@
+{
+  "schema_version": 2,
+  "name": "questions_introspection_unknowns_evpn_mcdc",
+  "description": "Multi-vendor 5-device EVPN-VXLAN, MLAG, IPsec, zone-firewall, and campus fabric (2 Arista EOS leaves + Cisco NX-OS spine + Juniper Junos border + FortiOS firewall + host) exercising all introspection question filters, all 6 specifier grammars (IPv4+IPv6 intervals, regex classes/escapes/quantifiers, @enter/@vrf/@role/@in/@out), EVPN/VXLAN/MLAG/IPsec filters, and unknowns_ledger Proven -> Conditional -> Unverifiable epistemic downgrades across 2 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "leaf-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-1\nlogging buffered 65536\nntp server 192.0.2.10\naaa authentication login default group tacacs+ local\nsnmp-server community fab-ro RO SNMP_ACL\nsnmp-server community fab-open RO\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 4096\nvlan 10\n  name TENANT_A_APP\nvlan 20\n  name TENANT_B_DB\nvlan 4094\n  name MLAG_PEER\nvrf instance TENANT_A\n  rd 10.255.0.1:50001\n  route-target import 65001:50001\n  route-target export 65001:50001\nip access-list SNMP_ACL\n  10 permit ip 10.200.0.0/24 any\nip access-list CORP_FILTER\n  10 permit tcp any any eq 443\n  20 permit icmp any any\n  30 deny ip any any\nip prefix-list FABRIC_PFX seq 10 permit 10.0.0.0/8 le 32\nroute-map RM_FABRIC permit 10\n  match ip address prefix-list FABRIC_PFX\n  set local-preference 150\nmlag configuration\n  domain-id MLAG_FAB\n  local-interface Vlan4094\n  peer-address 10.254.0.2\n  peer-link Port-Channel100\ninterface Ethernet1\n  no switchport\n  ip address 10.50.13.1/30\n  ipv6 address 2001:db8:5013::1/64\n  mtu 9000\n  ip ospf area 0\n  ip access-group CORP_FILTER in\ninterface Ethernet2\n  switchport mode access\n  switchport access vlan 10\ninterface Ethernet3\n  channel-group 100 mode active\ninterface Ethernet4\n  channel-group 10 mode active\ninterface Ethernet5\n  shutdown\ninterface Port-Channel100\n  switchport mode trunk\ninterface Port-Channel10\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\n  mlag 10\ninterface Loopback1\n  ip address 10.255.0.1/32\n  ipv6 address 2001:db8:ff::1/128\n  ip ospf area 0\ninterface Loopback10\n  vrf TENANT_A\n  ip address 10.10.20.1/32\ninterface Tunnel0\n  tunnel source 10.255.0.1\n  tunnel destination 10.255.0.2\n  tunnel protection ipsec profile FAB-IPSEC\n  ip address 10.200.0.1/30\ninterface Vlan10\n  vrf TENANT_A\n  ip address 10.10.1.1/24\n  ipv6 address 2001:db8:10::1/64\ninterface Vlan4094\n  ip address 10.254.0.1/30\ninterface Vxlan1\n  vxlan source-interface Loopback1\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT_A vni 50001\nip routing vrf TENANT_A\nrouter ospf 1\n  router-id 10.255.0.1\nrouter bgp 65001\n  router-id 10.255.0.1\n  vlan 10\n    rd 10.255.0.1:10010\n    route-target both 65001:10010\n    redistribute learned\n  neighbor 10.255.0.2 remote-as 65001\n  neighbor 10.255.0.2 update-source Loopback1\n  neighbor 10.50.13.2 remote-as 65003\n  neighbor 10.50.13.2 route-map RM_FABRIC out\n  neighbor 2001:db8:5013::2 remote-as 65003\n  address-family ipv6\n    neighbor 2001:db8:5013::2 activate\n"
+    },
+    {
+      "name": "leaf-2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-2\nlogging buffered 65536\nntp server 192.0.2.10\naaa authentication login default group tacacs+ local\nsnmp-server community fab-ro RO SNMP_ACL\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 8192\nvlan 10\n  name TENANT_A_APP\nvlan 20\n  name TENANT_B_DB\nvlan 4094\n  name MLAG_PEER\nvrf instance TENANT_A\n  rd 10.255.0.2:50001\n  route-target import 65001:50001\n  route-target export 65001:50001\nip access-list SNMP_ACL\n  10 permit ip 10.200.0.0/24 any\nip access-list CORP_FILTER\n  10 permit tcp any any eq 443\n  20 permit icmp any any\n  30 deny ip any any\nip prefix-list FABRIC_PFX seq 10 permit 10.0.0.0/8 le 32\nroute-map RM_FABRIC permit 10\n  match ip address prefix-list FABRIC_PFX\n  set local-preference 150\nmlag configuration\n  domain-id MLAG_FAB\n  local-interface Vlan4094\n  peer-address 10.254.0.1\n  peer-link Port-Channel100\ninterface Ethernet1\n  no switchport\n  ip address 10.50.23.1/30\n  mtu 9000\n  ip ospf area 0\n  ip access-group CORP_FILTER in\ninterface Ethernet2\n  switchport mode access\n  switchport access vlan 10\ninterface Ethernet3\n  channel-group 100 mode active\ninterface Ethernet4\n  channel-group 10 mode active\ninterface Port-Channel100\n  switchport mode trunk\ninterface Port-Channel10\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\n  mlag 10\ninterface Loopback1\n  ip address 10.255.0.2/32\n  ip ospf area 0\ninterface Loopback10\n  vrf TENANT_A\n  ip address 10.10.20.2/32\ninterface Tunnel0\n  tunnel source 10.255.0.2\n  tunnel destination 10.255.0.1\n  tunnel protection ipsec profile FAB-IPSEC\n  ip address 10.200.0.2/30\ninterface Vlan10\n  vrf TENANT_A\n  ip address 10.10.2.1/24\ninterface Vlan4094\n  ip address 10.254.0.2/30\ninterface Vxlan1\n  vxlan source-interface Loopback1\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT_A vni 50001\nip routing vrf TENANT_A\nrouter ospf 1\n  router-id 10.255.0.2\nrouter bgp 65001\n  router-id 10.255.0.2\n  vlan 10\n    rd 10.255.0.2:10010\n    route-target both 65001:10010\n    redistribute learned\n  neighbor 10.255.0.1 remote-as 65001\n  neighbor 10.255.0.1 update-source Loopback1\n  neighbor 10.50.23.2 remote-as 65003\n  neighbor 10.50.23.2 route-map RM_FABRIC out\n"
+    },
+    {
+      "name": "spine-nxos",
+      "platform": "CISCO_NXOS",
+      "config": "hostname spine-nxos\naaa authentication login default group tacacs+ local\nsnmp-server community fab-ro RO SNMP_ACL\nvlan 10\n  name TENANT_A_APP\nip access-list SNMP_ACL\n  10 permit ip 10.200.0.0/24 any\nip access-list CORP_FILTER\n  10 permit tcp any any eq 443\n  20 permit icmp any any\n  30 deny ip any any\nip prefix-list FABRIC_PFX seq 10 permit 10.0.0.0/8 le 32\nroute-map RM_FABRIC permit 10\n  match ip address prefix-list FABRIC_PFX\n  set local-preference 150\ninterface Ethernet1/1\n  no switchport\n  ip address 10.50.13.2/30\n  ipv6 address 2001:db8:5013::2/64\n  mtu 9000\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/2\n  no switchport\n  ip address 10.50.23.2/30\n  mtu 9000\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/3\n  no switchport\n  ip address 10.50.34.1/30\n  mtu 9000\n  ip router ospf 1 area 0.0.0.0\ninterface loopback0\n  ip address 10.255.0.3/32\n  ip router ospf 1 area 0.0.0.0\nrouter ospf 1\n  router-id 10.255.0.3\nrouter bgp 65003\n  router-id 10.255.0.3\n  address-family ipv4 unicast\n    network 10.255.0.3/32\n  neighbor 10.50.13.1\n    remote-as 65001\n  neighbor 10.50.23.1\n    remote-as 65001\n  neighbor 10.50.34.2\n    remote-as 65004\n"
+    },
+    {
+      "name": "border-junos",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name border-junos\nset system authentication-order password\nset interfaces ge-0/0/0 unit 0 family inet address 10.50.34.2/30\nset interfaces ge-0/0/0 unit 0 family inet mtu 1400\nset interfaces ge-0/0/0 unit 0 family inet filter input CORP_FILTER\nset interfaces ge-0/0/0 unit 0 family inet filter output OUT_FILTER\nset interfaces ge-0/0/1 unit 0 family inet address 10.50.45.1/30\nset interfaces ge-0/0/1 unit 0 family inet mtu 1500\nset interfaces lo0 unit 0 family inet address 10.255.0.4/32\nset firewall family inet filter CORP_FILTER term allow-http from protocol tcp\nset firewall family inet filter CORP_FILTER term allow-http from destination-port 80\nset firewall family inet filter CORP_FILTER term allow-http then accept\nset firewall family inet filter CORP_FILTER term deny-all then discard\nset firewall family inet filter OUT_FILTER term allow-all then accept\nset routing-options router-id 10.255.0.4\nset routing-options autonomous-system 65004\nset protocols ospf area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf area 0.0.0.0 interface lo0.0\nset protocols bgp group FAB type external\nset protocols bgp group FAB neighbor 10.50.34.1 peer-as 65003\n"
+    },
+    {
+      "name": "fw-forti",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n  set hostname fw-forti\nend\nconfig system interface\n  edit port1\n    set ip 10.50.45.2 255.255.255.252\n  next\n  edit port2\n    set ip 198.51.100.1 255.255.255.0\n  next\nend\nconfig system zone\n  edit INSIDE\n    set interface port1\n  next\n  edit OUTSIDE\n    set interface port2\n  next\nend\nconfig firewall address\n  edit CORP_NET\n    set subnet 10.0.0.0 255.0.0.0\n  next\n  edit EXT_WEB\n    set type fqdn\n    set fqdn api.example.com\n  next\nend\nconfig firewall vip\n  edit WEB_VIP\n    set extip 198.51.100.10\n    set mappedip 10.10.1.50\n  next\nend\nconfig firewall policy\n  edit 1\n    set name ALLOW_HTTPS\n    set srcintf INSIDE\n    set dstintf OUTSIDE\n    set srcaddr CORP_NET\n    set dstaddr EXT_WEB\n    set action accept\n    set service HTTPS\n  next\n  edit 2\n    set name DENY_ALL\n    set srcintf INSIDE\n    set dstintf OUTSIDE\n    set srcaddr all\n    set dstaddr all\n    set action deny\n    set service ALL\n  next\nend\nconfig router static\n  edit 1\n    set dst 10.0.0.0 255.0.0.0\n    set gateway 10.50.45.1\n    set device port1\n  next\nend\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "leaf-1",
+      "iface1": "Ethernet1",
+      "node2": "spine-nxos",
+      "iface2": "Ethernet1/1"
+    },
+    {
+      "node1": "leaf-2",
+      "iface1": "Ethernet1",
+      "node2": "spine-nxos",
+      "iface2": "Ethernet1/2"
+    },
+    {
+      "node1": "leaf-1",
+      "iface1": "Ethernet3",
+      "node2": "leaf-2",
+      "iface2": "Ethernet3"
+    },
+    {
+      "node1": "spine-nxos",
+      "iface1": "Ethernet1/3",
+      "node2": "border-junos",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "border-junos",
+      "iface1": "ge-0/0/1.0",
+      "node2": "fw-forti",
+      "iface2": "port1"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "host-a",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.10.1.50/24"],
+      "ipv6_addresses": ["2001:db8:10::50/64"],
+      "gateway_ipv4": "10.10.1.1",
+      "gateway_ipv6": "2001:db8:10::1",
+      "vrf": "TENANT_A"
+    }
+  ],
+  "fqdn_resolutions": {
+    "api.example.com": ["198.51.100.20/32"]
+  },
+  "checks": [
+    {
+      "question": "evpn_rib",
+      "params": {
+        "nodes": ["leaf-1"],
+        "vnis": [10010, 50001],
+        "route_types": ["type2", "type3", "type5"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "evpn_rib",
+      "params": {
+        "nodes": ["leaf-1"],
+        "vnis": [10010],
+        "route_types": ["type3"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "evpn_rib",
+      "params": {
+        "nodes": ["leaf-1"],
+        "vnis": [50001],
+        "route_types": ["type5"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "vxlan_edges",
+      "params": {
+        "nodes": ["leaf-1"],
+        "vnis": [10010, 50001]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "vxlan_vni_properties",
+      "params": {
+        "nodes": ["leaf-1"],
+        "vnis": [10010, 50001]
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "evpn_l3_vni_properties",
+      "params": {
+        "nodes": ["leaf-1"],
+        "vnis": [50001]
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "mlag_properties",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "node": "leaf-1", "domain_id": "MLAG_FAB", "peer_node": "leaf-2" }
+        ]
+      }
+    },
+    {
+      "question": "ipsec_edges",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "ipsec_session_status",
+      "params": {
+        "nodes": ["leaf-1"],
+        "status": ["IPSEC_SESSION_ESTABLISHED"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "node_properties",
+      "params": {
+        "nodes": ["leaf-1", "spine-nxos"]
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {
+        "nodes": ["leaf-1"],
+        "interfaces": ["Ethernet1", "Vlan10"],
+        "vrfs": ["default", "TENANT_A"],
+        "only_active": true
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "interface_mtu",
+      "params": {
+        "nodes": ["border-junos"],
+        "mtu_bytes": 1500,
+        "comparator": "<"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "switched_vlan_properties",
+      "params": {
+        "nodes": ["leaf-1"],
+        "vlans": [10]
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "defined_structures",
+      "params": {
+        "nodes": ["leaf-1"],
+        "structure_types": ["ipv4_acl", "prefix_list"],
+        "names": ["CORP_FILTER", "FABRIC_PFX"]
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "referenced_structures",
+      "params": {
+        "nodes": ["leaf-1"],
+        "structure_types": ["ipv4_acl"],
+        "names": ["CORP_FILTER"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "named_structures",
+      "params": {
+        "nodes": ["leaf-1"],
+        "structure_types": ["ipv4_acl", "route_policy"],
+        "names": ["CORP_FILTER", "RM_FABRIC"]
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "file_parse_status",
+      "params": {
+        "nodes": ["leaf-1", "border-junos"]
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "init_issues",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "parse_warning",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "vi_conversion_status",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "vi_conversion_warning",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "user_provided_layer1_edges",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "bgp_process_configuration",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "bgp_peer_configuration",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "bgp_session_status",
+      "params": {
+        "nodes": ["leaf-1"],
+        "status": ["ESTABLISHED"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "ospf_process_configuration",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "ospf_area_configuration",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "ospf_interface_configuration",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "outliers",
+      "params": {
+        "nodes": ["leaf-1", "leaf-2", "spine-nxos", "border-junos"],
+        "properties": ["has_snmp", "has_bgp"],
+        "structure_types": ["ipv4_acl", "prefix_list"],
+        "hypothesis": "all"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_same_name",
+      "params": {
+        "nodes": ["leaf-1", "leaf-2", "border-junos"],
+        "structure_types": ["ipv4_acl"],
+        "names": ["CORP_FILTER"]
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "structure_name": "CORP_FILTER", "consistent": false }
+        ]
+      }
+    },
+    {
+      "question": "aaa_authentication_login",
+      "params": {
+        "nodes": ["leaf-1"]
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "snmp_community_clients",
+      "params": {
+        "nodes": ["leaf-1"],
+        "communities": ["fab-ro"]
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "stp_topology",
+      "params": {
+        "nodes": ["leaf-1", "leaf-2"],
+        "vlans": [10]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "node": "fw-forti",
+        "src_zone": "INSIDE",
+        "dst_zone": "OUTSIDE",
+        "action": "permit"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": {
+        "nodes": ["fw-forti"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "/^leaf-[0-9]{1,2}$/ , /(?i)[a-z]+-[^0-9].*/"
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "@vrf((TENANT_A , default) & /TEN.*/ \\ default) & /\\w+-\\d+/ \\ leaf-2"
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "node": "leaf-1" }
+        ]
+      }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "@role(router) , /border-\\w+\\s*/"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resolve_interface_specifier",
+      "params": {
+        "specifier": "(@vrf(TENANT_A) & leaf-1[/Vlan.*/]) , @role(router)"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": {
+        "specifier": "(10.50.0.1-10.50.0.20 , 10.50.0.10-10.50.0.30) & 10.50.0.0/27 \\ 10.50.0.15-10.50.0.18"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": {
+        "specifier": "(2001:db8:1::1-2001:db8:1::20 , 2001:db8:1::10-2001:db8:1::30) & 2001:db8:1::/120 \\ 2001:db8:1::15-2001:db8:1::18"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": {
+        "specifier": "(2001:db8:2::1-2001:db8:2::10 , 2001:db8:2::20-2001:db8:2::30) \\ (2001:db8:2::5-2001:db8:2::25 , 2001:db8:2::28-2001:db8:2::35)"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": {
+        "specifier": "leaf-1[Vlan10] , 2001:db8:10::1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resolve_location_specifier",
+      "params": {
+        "specifier": "@enter(leaf-1[/Ethernet.*/]) , @vrf(TENANT_A) , @role(router)"
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "resolve_ips_of_location_specifier",
+      "params": {
+        "specifier": "@enter(leaf-1[Vlan10]) , host-a"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": {
+        "specifier": "(@in(leaf-1[Ethernet1]) , @out(border-junos[ge-0/0/0.0])) \\ @out(border-junos[ge-0/0/0.0])"
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": {
+        "nodes": "leaf-1, border-junos",
+        "filters": "/CORP.*/"
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    },
+    {
+      "question": "fleet_unknowns_summary",
+      "params": {
+        "include_benign": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "fleet_unknowns_summary",
+      "params": {
+        "include_benign": false
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "reachability_epistemic",
+      "params": {
+        "start_node": "leaf-1",
+        "start_vrf": "default",
+        "dst_ip": "10.255.0.2/32",
+        "max_hops": 16
+      },
+      "expect": {
+        "verdict": "proven",
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute_question",
+      "params": {
+        "start_node": "leaf-1",
+        "start_vrf": "default",
+        "src_ip": "10.255.0.1",
+        "dst_ip": "10.255.0.2",
+        "max_hops": 16
+      },
+      "expect": {
+        "verdict": "proven",
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "affecting_residuals_downgrade_conditional",
+      "condition": "unmodeled_qos_nat_pbr_acl_routing_l2_other_residuals",
+      "replace_clis": [
+        {
+          "device": "leaf-1",
+          "target": "logging buffered 65536\n",
+          "replacement": "logging buffered 65536\npolicy-map QOS_SHAPE\n  class class-default\n    shape average 100000000\nip nat inside source list 100 pool NAT_POOL\naccess-list custom-unmodeled permit ip any any\nrouter rip\n  version 2\ncustom-unknown-feature enable\n"
+        }
+      ],
+      "checks": [
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "conditional"
+          }
+        },
+        {
+          "question": "fleet_unknowns_summary",
+          "params": {
+            "include_benign": false
+          },
+          "expect": {
+            "min_rows": 3
+          }
+        },
+        {
+          "question": "reachability_epistemic",
+          "params": {
+            "start_node": "leaf-1",
+            "start_vrf": "default",
+            "dst_ip": "10.255.0.2/32"
+          },
+          "expect": {
+            "verdict": "conditional",
+            "min_rows": 1
+          }
+        },
+        {
+          "question": "traceroute_question",
+          "params": {
+            "start_node": "leaf-1",
+            "start_vrf": "default",
+            "src_ip": "10.255.0.1",
+            "dst_ip": "10.255.0.2"
+          },
+          "expect": {
+            "verdict": "conditional",
+            "min_rows": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "critical_mpls_downgrade_unverifiable",
+      "condition": "critical_unmodeled_mpls_ldp_residual",
+      "replace_clis": [
+        {
+          "device": "leaf-1",
+          "target": "logging buffered 65536\n",
+          "replacement": "logging buffered 65536\nmpls ip\nmpls ldp router-id Loopback1\n"
+        }
+      ],
+      "checks": [
+        {
+          "question": "unknowns_ledger",
+          "params": {},
+          "expect": {
+            "verdict": "unverifiable"
+          }
+        },
+        {
+          "question": "fleet_unknowns_summary",
+          "params": {
+            "include_benign": false
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        },
+        {
+          "question": "reachability_epistemic",
+          "params": {
+            "start_node": "leaf-1",
+            "start_vrf": "default",
+            "dst_ip": "10.255.0.2/32"
+          },
+          "expect": {
+            "verdict": "unverifiable",
+            "min_rows": 1
+          }
+        },
+        {
+          "question": "traceroute_question",
+          "params": {
+            "start_node": "leaf-1",
+            "start_vrf": "default",
+            "src_ip": "10.255.0.1",
+            "dst_ip": "10.255.0.2"
+          },
+          "expect": {
+            "verdict": "unverifiable",
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}
