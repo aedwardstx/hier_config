@@ -1,0 +1,82 @@
+{
+  "schema_version": 2,
+  "name": "c92_w2_runner_deep_surface_mcdc",
+  "description": "Schema v2 deep surface verification scenario exercising dataplane FIB/RouteArena/BDD/HeaderSpace/Firewall invariants, topology L2/Snapshot/Advanced invariants, and core/IR/AnswerTable/Questions deep invariants with MC/DC perturbation.",
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "edge-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge-1\ninterface Loopback0\n ip address 10.255.1.1 255.255.255.255\n no shutdown\ninterface GigabitEthernet0/0\n ip address 10.0.12.1 255.255.255.252\n ip ospf 1 area 0\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.0.13.1 255.255.255.252\n ip ospf 1 area 0\n no shutdown\nrouter ospf 1\n router-id 10.255.1.1\n network 10.255.1.1 0.0.0.0 area 0\nrouter bgp 65001\n bgp router-id 10.255.1.1\n neighbor 10.0.12.2 remote-as 65002\n neighbor 10.0.13.2 remote-as 65003\n network 10.255.1.1 mask 255.255.255.255\nip route 198.51.100.0 255.255.255.0 10.0.12.2\nip route 198.51.100.0 255.255.255.0 10.0.13.2\nip route 192.0.2.0 255.255.255.0 Null0\n"
+    },
+    {
+      "name": "core-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname core-1\ninterface Loopback0\n ip address 10.255.2.1 255.255.255.255\n no shutdown\ninterface GigabitEthernet0/0\n ip address 10.0.12.2 255.255.255.252\n ip ospf 1 area 0\n no shutdown\nrouter ospf 1\n router-id 10.255.2.1\n network 10.255.2.1 0.0.0.0 area 0\nrouter bgp 65002\n bgp router-id 10.255.2.1\n neighbor 10.0.12.1 remote-as 65001\n network 10.255.2.1 mask 255.255.255.255\n"
+    },
+    {
+      "name": "core-2",
+      "platform": "CISCO_IOS",
+      "config": "hostname core-2\ninterface Loopback0\n ip address 10.255.3.1 255.255.255.255\n no shutdown\ninterface GigabitEthernet0/0\n ip address 10.0.13.2 255.255.255.252\n ip ospf 1 area 0\n no shutdown\nrouter ospf 1\n router-id 10.255.3.1\n network 10.255.3.1 0.0.0.0 area 0\nrouter bgp 65003\n bgp router-id 10.255.3.1\n neighbor 10.0.13.1 remote-as 65001\n network 10.255.3.1 mask 255.255.255.255\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "edge-1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "core-1",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "edge-1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "core-2",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": { "nodes": ["edge-1"], "prefix": "198.51.100.0/24" },
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "bgp_rib",
+      "params": { "nodes": ["edge-1"] },
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "dataplane_fib_arena_bdd_invariants",
+      "params": {},
+      "expect": {}
+    },
+    {
+      "question": "topology_l2_snapshot_invariants",
+      "params": {},
+      "expect": {}
+    },
+    {
+      "question": "core_ir_deep_invariants",
+      "params": {},
+      "expect": {}
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "mcdc_drop_second_ecmp_static",
+      "condition": "Removing the second ECMP static next-hop on edge-1 reduces 198.51.100.0/24 routes from 2 to 1.",
+      "replace_cli": {
+        "device": "edge-1",
+        "target": "ip route 198.51.100.0 255.255.255.0 10.0.13.2\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": { "nodes": ["edge-1"], "prefix": "198.51.100.0/24" },
+          "expect": { "row_count": 1 }
+        }
+      ]
+    }
+  ]
+}
