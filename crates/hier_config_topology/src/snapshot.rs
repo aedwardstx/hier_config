@@ -1124,13 +1124,11 @@ impl NetworkSnapshot {
         self.resolve_enabled_endpoint(endpoint).is_some()
     }
 
-    /// Returns `true` when L2 VLAN forwarding on `device_name` is restricted to
-    /// explicitly defined VLANs (Junos switches and Cisco `vtp mode transparent`).
-    #[must_use]
-    pub fn requires_explicit_vlan_definition(&self, device_name: &str) -> bool {
-        let Some(device) = self.devices().get(device_name) else {
-            return false;
-        };
+    pub(crate) fn device_requires_explicit_vlan_definition(
+        &self,
+        device_name: &str,
+        device: &NeutralDeviceConfig,
+    ) -> bool {
         if device.model.vtp_mode == Some(VtpMode::Transparent) {
             return true;
         }
@@ -1139,6 +1137,16 @@ impl NetworkSnapshot {
             .source_platform
             .or_else(|| self.device_source(device_name).map(|src| src.platform));
         platform == Some(Platform::JuniperJunos)
+    }
+
+    /// Returns `true` when L2 VLAN forwarding on `device_name` is restricted to
+    /// explicitly defined VLANs (Junos switches and Cisco `vtp mode transparent`).
+    #[must_use]
+    pub fn requires_explicit_vlan_definition(&self, device_name: &str) -> bool {
+        let Some(device) = self.devices().get(device_name) else {
+            return false;
+        };
+        self.device_requires_explicit_vlan_definition(device_name, device)
     }
 
     /// Returns `true` if `vlan_id` is administratively active on `device_name`.
@@ -1151,7 +1159,7 @@ impl NetworkSnapshot {
         let Some(device) = self.devices().get(device_name) else {
             return true;
         };
-        if self.requires_explicit_vlan_definition(device_name) {
+        if self.device_requires_explicit_vlan_definition(device_name, device) {
             return device
                 .model
                 .vlans
@@ -1258,12 +1266,29 @@ impl NetworkSnapshot {
     pub fn synthesize(&self) -> SynthesizedTopology {
         let layer1 = self.synthesize_layer1();
         let layer2 = Layer2Topology::synthesize(self, layer1.as_ref());
-        let has_tunnels = self.devices().values().any(|d| {
-            d.model
-                .interfaces
-                .values()
-                .any(|i| i.enabled && i.tunnel.is_some())
-        });
+        let mut has_tunnels = false;
+        let mut has_vxlan = false;
+        let mut has_mlag = false;
+        let mut has_sdwan = false;
+        for d in self.devices().values() {
+            if !has_tunnels
+                && d.model
+                    .interfaces
+                    .values()
+                    .any(|i| i.enabled && i.tunnel.is_some())
+            {
+                has_tunnels = true;
+            }
+            if !has_vxlan && !d.model.vxlan_vnis.is_empty() {
+                has_vxlan = true;
+            }
+            if !has_mlag && d.model.mlag.is_some() {
+                has_mlag = true;
+            }
+            if !has_sdwan && d.model.sdwan_overlay.is_some() {
+                has_sdwan = true;
+            }
+        }
         let tunnel_edges = if has_tunnels {
             synthesize_tunnel_edges(self)
         } else {
@@ -1271,16 +1296,11 @@ impl NetworkSnapshot {
         };
         let layer3 =
             Layer3Topology::synthesize_with_context(self, &layer2, layer1.as_ref(), &tunnel_edges);
-        let has_vxlan = self
-            .devices()
-            .values()
-            .any(|d| !d.model.vxlan_vnis.is_empty());
         let vxlan_edges = if has_vxlan {
             synthesize_vxlan_edges(self)
         } else {
             Vec::new()
         };
-        let has_mlag = self.devices().values().any(|d| d.model.mlag.is_some());
         let mlag_pairs = if has_mlag {
             synthesize_mlag_pairs(self, layer1.as_ref())
         } else {
@@ -1292,10 +1312,6 @@ impl NetworkSnapshot {
             BTreeSet::new()
         };
         let ip_owners = IpOwners::synthesize_with_tunnels(self, &layer2, &tunnel_edges);
-        let has_sdwan = self
-            .devices()
-            .values()
-            .any(|d| d.model.sdwan_overlay.is_some());
         let sdwan_overlay_edges = if has_sdwan {
             synthesize_sdwan_overlay_edges(self)
         } else {

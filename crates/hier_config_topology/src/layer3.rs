@@ -9,7 +9,7 @@ use crate::nfv_sdwan::{InlineNfvHop, synthesize_transparent_nfv_l3_edges};
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, SwitchportMode};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 
 /// Directed Layer 3 adjacency between two IP-configured interfaces or hosts.
@@ -117,16 +117,16 @@ impl Layer3Topology {
                     &mut edges,
                     &endpoints,
                     canonical_prefix,
-                    &vrf,
+                    vrf,
                     layer2,
                 );
             } else {
                 for (idx, a) in endpoints.iter().enumerate() {
                     for b in &endpoints[idx + 1..] {
-                        if !endpoints_can_peer(a, b, false, layer2) {
+                        if a.node == b.node || a.ip == b.ip {
                             continue;
                         }
-                        insert_l3_edge_pair(&mut edges, a, b, canonical_prefix, &vrf);
+                        insert_l3_edge_pair(&mut edges, a, b, canonical_prefix, vrf);
                     }
                 }
             }
@@ -202,20 +202,28 @@ fn min_edge_for_pair(node1: NodeInterface, node2: NodeInterface) -> Layer3Edge {
     )
 }
 
-#[derive(Debug, Clone)]
-struct L3Candidate {
-    endpoint: NodeInterface,
+#[derive(Debug, Clone, Copy)]
+struct L3Candidate<'a> {
+    node: &'a str,
+    interface: &'a str,
     ip: IpAddr,
 }
 
-type SubnetKey = (String, IpPrefix);
+type SubnetKey<'a> = (&'a str, IpPrefix);
 
-fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> BTreeMap<SubnetKey, Vec<L3Candidate>> {
-    let mut buckets: BTreeMap<SubnetKey, Vec<L3Candidate>> = BTreeMap::new();
+fn collect_subnet_buckets(
+    snapshot: &NetworkSnapshot,
+) -> HashMap<SubnetKey<'_>, Vec<L3Candidate<'_>>> {
+    let mut buckets: HashMap<SubnetKey<'_>, Vec<L3Candidate<'_>>> = HashMap::new();
 
     for (device_name, device) in snapshot.devices() {
+        let explicit_vlans = snapshot.device_requires_explicit_vlan_definition(device_name, device);
         for iface in device.model.interfaces.values() {
-            if !iface.enabled || iface.bundle_id.is_some() || iface.tunnel.is_some() {
+            if !iface.enabled
+                || iface.bundle_id.is_some()
+                || iface.tunnel.is_some()
+                || (iface.ipv4_addresses.is_empty() && iface.ipv6_addresses.is_empty())
+            {
                 continue;
             }
             if matches!(
@@ -224,17 +232,30 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> BTreeMap<SubnetKey, Vec
             ) {
                 continue;
             }
-            if let Some(svi_vlan) = parse_svi_vlan(&iface.name)
-                && !snapshot.is_vlan_active(device_name, svi_vlan)
-            {
-                continue;
+            if let Some(svi_vlan) = parse_svi_vlan(&iface.name) {
+                let active = if explicit_vlans {
+                    device
+                        .model
+                        .vlans
+                        .get(&svi_vlan)
+                        .is_some_and(|vlan| vlan.active)
+                } else {
+                    device
+                        .model
+                        .vlans
+                        .get(&svi_vlan)
+                        .is_none_or(|vlan| vlan.active)
+                };
+                if !active {
+                    continue;
+                }
             }
 
-            let endpoint = NodeInterface::new(device_name.clone(), iface.name.clone());
             let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
             insert_interface_prefixes(
                 &mut buckets,
-                &endpoint,
+                device_name.as_str(),
+                iface.name.as_str(),
                 vrf,
                 &iface.ipv4_addresses,
                 &iface.ipv6_addresses,
@@ -246,11 +267,11 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> BTreeMap<SubnetKey, Vec
         if !host.enabled {
             continue;
         }
-        let endpoint = host.node_interface();
         let vrf = host.effective_vrf();
         insert_interface_prefixes(
             &mut buckets,
-            &endpoint,
+            host.name.as_str(),
+            host.interface.as_str(),
             vrf,
             &host.ipv4_addresses,
             &host.ipv6_addresses,
@@ -260,18 +281,20 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> BTreeMap<SubnetKey, Vec
     buckets
 }
 
-fn insert_interface_prefixes(
-    buckets: &mut BTreeMap<SubnetKey, Vec<L3Candidate>>,
-    endpoint: &NodeInterface,
-    vrf: &str,
+fn insert_interface_prefixes<'a>(
+    buckets: &mut HashMap<SubnetKey<'a>, Vec<L3Candidate<'a>>>,
+    node: &'a str,
+    interface: &'a str,
+    vrf: &'a str,
     ipv4_addresses: &[Ipv4Prefix],
     ipv6_addresses: &[Ipv6Prefix],
 ) {
     for &prefix in ipv4_addresses {
         if is_valid_ipv4_peering_address(prefix) {
-            let key = (vrf.to_string(), IpPrefix::V4(prefix.canonical()));
+            let key = (vrf, IpPrefix::V4(prefix.canonical()));
             buckets.entry(key).or_default().push(L3Candidate {
-                endpoint: endpoint.clone(),
+                node,
+                interface,
                 ip: IpAddr::V4(prefix.addr()),
             });
         }
@@ -279,9 +302,10 @@ fn insert_interface_prefixes(
 
     for &prefix in ipv6_addresses {
         if is_valid_ipv6_peering_address(prefix) {
-            let key = (vrf.to_string(), IpPrefix::V6(prefix.canonical()));
+            let key = (vrf, IpPrefix::V6(prefix.canonical()));
             buckets.entry(key).or_default().push(L3Candidate {
-                endpoint: endpoint.clone(),
+                node,
+                interface,
                 ip: IpAddr::V6(prefix.addr()),
             });
         }
@@ -327,7 +351,7 @@ pub const fn is_valid_ipv6_peering_address(prefix: Ipv6Prefix) -> bool {
 
 fn synthesize_scoped_bucket_edges(
     edges: &mut BTreeSet<Layer3Edge>,
-    endpoints: &[L3Candidate],
+    endpoints: &[L3Candidate<'_>],
     canonical_prefix: IpPrefix,
     vrf: &str,
     layer2: &Layer2Topology,
@@ -341,12 +365,12 @@ fn synthesize_scoped_bucket_edges(
             }
         };
         let mut found_direct = false;
-        layer2.for_each_broadcast_domain_id(&ep.endpoint, |dom_id| {
+        layer2.for_each_broadcast_domain_id_parts(ep.node, ep.interface, |dom_id| {
             found_direct = true;
             add_to_domain(dom_id);
         });
-        if !found_direct && let Some(parent) = parent_physical_endpoint(&ep.endpoint) {
-            layer2.for_each_broadcast_domain_id(&parent, &mut add_to_domain);
+        if !found_direct && let Some(parent_iface) = parent_physical_interface(ep.interface) {
+            layer2.for_each_broadcast_domain_id_parts(ep.node, parent_iface, &mut add_to_domain);
         }
     }
 
@@ -358,9 +382,10 @@ fn synthesize_scoped_bucket_edges(
             let a = &endpoints[idx_a];
             for &idx_b in &group[pos + 1..] {
                 let b = &endpoints[idx_b];
-                if endpoints_can_peer(a, b, true, layer2) {
-                    insert_l3_edge_pair(edges, a, b, canonical_prefix, vrf);
+                if (a.node == b.node && a.interface == b.interface) || a.ip == b.ip {
+                    continue;
                 }
+                insert_l3_edge_pair(edges, a, b, canonical_prefix, vrf);
             }
         }
     }
@@ -368,22 +393,24 @@ fn synthesize_scoped_bucket_edges(
 
 fn insert_l3_edge_pair(
     edges: &mut BTreeSet<Layer3Edge>,
-    a: &L3Candidate,
-    b: &L3Candidate,
+    a: &L3Candidate<'_>,
+    b: &L3Candidate<'_>,
     canonical_prefix: IpPrefix,
     vrf: &str,
 ) {
+    let ep_a = NodeInterface::new(a.node, a.interface);
+    let ep_b = NodeInterface::new(b.node, b.interface);
     edges.insert(Layer3Edge::new(
-        a.endpoint.clone(),
-        b.endpoint.clone(),
+        ep_a.clone(),
+        ep_b.clone(),
         a.ip,
         b.ip,
         canonical_prefix,
         vrf.to_string(),
     ));
     edges.insert(Layer3Edge::new(
-        b.endpoint.clone(),
-        a.endpoint.clone(),
+        ep_b,
+        ep_a,
         b.ip,
         a.ip,
         canonical_prefix,
@@ -391,42 +418,13 @@ fn insert_l3_edge_pair(
     ));
 }
 
-fn parent_physical_endpoint(ep: &NodeInterface) -> Option<NodeInterface> {
-    let (parent, _unit) = ep.interface.rsplit_once('.')?;
+fn parent_physical_interface(interface: &str) -> Option<&str> {
+    let (parent, _unit) = interface.rsplit_once('.')?;
     if parent.is_empty()
         || parent.eq_ignore_ascii_case("irb")
         || parent.eq_ignore_ascii_case("vlan")
     {
         return None;
     }
-    Some(NodeInterface::new(ep.node.clone(), parent.to_string()))
-}
-
-fn endpoints_can_peer(
-    a: &L3Candidate,
-    b: &L3Candidate,
-    scoped_by_l1: bool,
-    layer2: &Layer2Topology,
-) -> bool {
-    if a.endpoint == b.endpoint || a.ip == b.ip {
-        return false;
-    }
-    if scoped_by_l1 {
-        if layer2.in_same_broadcast_domain(&a.endpoint, &b.endpoint) {
-            return true;
-        }
-        let pa = if layer2.broadcast_domain_id(&a.endpoint).is_some() {
-            a.endpoint.clone()
-        } else {
-            parent_physical_endpoint(&a.endpoint).unwrap_or_else(|| a.endpoint.clone())
-        };
-        let pb = if layer2.broadcast_domain_id(&b.endpoint).is_some() {
-            b.endpoint.clone()
-        } else {
-            parent_physical_endpoint(&b.endpoint).unwrap_or_else(|| b.endpoint.clone())
-        };
-        (pa != a.endpoint || pb != b.endpoint) && layer2.in_same_broadcast_domain(&pa, &pb)
-    } else {
-        a.endpoint.node != b.endpoint.node
-    }
+    Some(parent)
 }

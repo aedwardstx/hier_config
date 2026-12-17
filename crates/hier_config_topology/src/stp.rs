@@ -9,7 +9,7 @@ use hier_config_ir::{
     StpInterfaceConfig, StpMode, SwitchportMode,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 /// Spanning Tree Protocol port role for a switchport on a specific VLAN.
@@ -163,43 +163,56 @@ impl StpTopology {
     /// inter-device Layer 2 edges.
     #[must_use]
     pub fn synthesize(snapshot: &NetworkSnapshot, raw_l2_edges: &BTreeSet<Layer2Edge>) -> Self {
-        // Collect undirected inter-bridge links per VLAN where both endpoints are
-        // STP-enabled switchports carrying the same VLAN ID.
-        let mut vlan_links: BTreeMap<u16, BTreeSet<(NodeInterface, NodeInterface)>> =
-            BTreeMap::new();
-        let mut vlan_switches: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
-
+        let mut owned_pairs: Vec<(NodeInterface, NodeInterface, u16)> = Vec::new();
         for edge in raw_l2_edges {
             let (Some(v1), Some(v2)) = (edge.node1.vlan, edge.node2.vlan) else {
                 continue;
             };
-            if v1 != v2 {
+            if v1 != v2 || edge.node1.node == edge.node2.node {
                 continue;
             }
-            let ep1 = edge.node1.node_interface();
-            let ep2 = edge.node2.node_interface();
+            owned_pairs.push((edge.node1.node_interface(), edge.node2.node_interface(), v1));
+        }
+        let borrowed: Vec<(&NodeInterface, &NodeInterface, u16)> =
+            owned_pairs.iter().map(|(a, b, v)| (a, b, *v)).collect();
+        Self::synthesize_from_pairs(snapshot, &borrowed)
+    }
+
+    pub(crate) fn synthesize_from_pairs(
+        snapshot: &NetworkSnapshot,
+        raw_pairs: &[(&NodeInterface, &NodeInterface, u16)],
+    ) -> Self {
+        if raw_pairs.is_empty() {
+            return Self::new();
+        }
+        let mut stp_port_cache: StpPortCache<'_> = HashMap::new();
+        let mut vlan_links: BTreeMap<u16, Vec<(&NodeInterface, &NodeInterface)>> = BTreeMap::new();
+        let mut vlan_switches: BTreeMap<u16, BTreeSet<&str>> = BTreeMap::new();
+
+        for &(ep1, ep2, vlan) in raw_pairs {
             if ep1.node == ep2.node {
                 continue;
             }
-            if !is_stp_switchport(snapshot, &ep1) || !is_stp_switchport(snapshot, &ep2) {
+            if stp_port_info_cached(snapshot, ep1, &mut stp_port_cache).is_none()
+                || stp_port_info_cached(snapshot, ep2, &mut stp_port_cache).is_none()
+            {
                 continue;
             }
             let pair = if ep1 <= ep2 { (ep1, ep2) } else { (ep2, ep1) };
-            vlan_switches
-                .entry(v1)
-                .or_default()
-                .insert(pair.0.node.clone());
-            vlan_switches
-                .entry(v1)
-                .or_default()
-                .insert(pair.1.node.clone());
-            vlan_links.entry(v1).or_default().insert(pair);
+            let sws = vlan_switches.entry(vlan).or_default();
+            sws.insert(pair.0.node.as_str());
+            sws.insert(pair.1.node.as_str());
+            vlan_links.entry(vlan).or_default().push(pair);
         }
 
         let mut vlans = BTreeMap::new();
         for (vlan, switches) in vlan_switches {
-            let links = vlan_links.remove(&vlan).unwrap_or_default();
-            if let Some(vlan_topo) = solve_vlan_stp(snapshot, vlan, &switches, &links) {
+            let mut links = vlan_links.remove(&vlan).unwrap_or_default();
+            links.sort_unstable();
+            links.dedup();
+            if let Some(vlan_topo) =
+                solve_vlan_stp(snapshot, vlan, &switches, &links, &stp_port_cache)
+            {
                 vlans.insert(vlan, vlan_topo);
             }
         }
@@ -208,39 +221,66 @@ impl StpTopology {
     }
 }
 
+/// Cached STP port parameters `(port_cost, port_priority, root_guard)` per `(node, interface)`.
+type StpPortInfo = (u32, u8, bool);
+type StpPortCache<'a> = HashMap<(&'a str, &'a str), Option<StpPortInfo>>;
+
 /// Bridge identifier tuple `(priority, mac_or_node_name)` where lower compares superior.
 type BridgeId = (u16, String);
 
-/// Candidate root-path vector for IEEE 802.1D / 802.1w deterministic tie-breaking:
-/// `(root_path_cost, sender_bridge_id, sender_port_priority, sender_iface, local_port_priority, local_iface)`.
-type PathVector = (u32, BridgeId, u8, String, u8, String);
+/// Zero-allocation borrowed root-path vector for IEEE 802.1D / 802.1w tie-breaking:
+/// `(root_path_cost, sender_prio, sender_id, sender_port_priority, sender_iface, local_port_priority, local_iface)`.
+type PathVectorRef<'a> = (u32, u16, &'a str, u8, &'a str, u8, &'a str);
 
-/// Segment BPDU vector for Designated Port election:
-/// `(root_path_cost, bridge_id, port_priority, interface_name)`.
-type SegmentBpdu = (u32, BridgeId, u8, String);
+/// Zero-allocation borrowed BPDU vector for Designated Port election:
+/// `(root_path_cost, bridge_prio, bridge_id, port_priority, interface_name)`.
+type SegmentBpduRef<'a> = (u32, u16, &'a str, u8, &'a str);
 
-fn is_stp_enabled_device(snapshot: &NetworkSnapshot, node: &str) -> bool {
-    let Some(dev) = snapshot.device(node) else {
-        return false;
-    };
-    !matches!(
-        dev.model.stp.as_ref().map(|s| s.mode),
-        Some(StpMode::Disabled)
-    )
+fn stp_port_info_cached<'a>(
+    snapshot: &NetworkSnapshot,
+    endpoint: &'a NodeInterface,
+    cache: &mut StpPortCache<'a>,
+) -> Option<StpPortInfo> {
+    let key = (endpoint.node.as_str(), endpoint.interface.as_str());
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
+    }
+    let info = compute_stp_port_info(snapshot, endpoint);
+    cache.insert(key, info);
+    info
 }
 
-fn is_stp_switchport(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> bool {
-    if !is_stp_enabled_device(snapshot, &endpoint.node) {
-        return false;
+fn compute_stp_port_info(
+    snapshot: &NetworkSnapshot,
+    endpoint: &NodeInterface,
+) -> Option<(u32, u8, bool)> {
+    let dev = snapshot.device(&endpoint.node)?;
+    if matches!(
+        dev.model.stp.as_ref().map(|s| s.mode),
+        Some(StpMode::Disabled)
+    ) {
+        return None;
     }
-    let Some(iface) = snapshot.interface(endpoint) else {
-        return false;
-    };
-    iface.enabled
-        && matches!(
+    let iface = snapshot.interface(endpoint)?;
+    if !iface.enabled
+        || !matches!(
             iface.switchport_mode,
             Some(SwitchportMode::Access | SwitchportMode::Trunk)
         )
+    {
+        return None;
+    }
+    let (cost, prio, root_guard) = iface.stp.as_ref().map_or(
+        (DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, false),
+        |s| {
+            (
+                StpInterfaceConfig::effective_cost(s),
+                StpInterfaceConfig::effective_port_priority(s),
+                s.root_guard,
+            )
+        },
+    );
+    Some((cost, prio, root_guard))
 }
 
 fn bridge_id(snapshot: &NetworkSnapshot, node: &str, vlan: u16) -> BridgeId {
@@ -260,57 +300,30 @@ fn bridge_id(snapshot: &NetworkSnapshot, node: &str, vlan: u16) -> BridgeId {
     }
 }
 
-fn port_cost(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> u32 {
-    snapshot
-        .interface(endpoint)
-        .and_then(|i| i.stp.as_ref())
-        .map_or(DEFAULT_STP_PORT_COST, StpInterfaceConfig::effective_cost)
-}
-
-fn port_priority(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> u8 {
-    snapshot
-        .interface(endpoint)
-        .and_then(|i| i.stp.as_ref())
-        .map_or(
-            DEFAULT_STP_PORT_PRIORITY,
-            StpInterfaceConfig::effective_port_priority,
-        )
-}
-
-fn is_root_guard(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> bool {
-    snapshot
-        .interface(endpoint)
-        .and_then(|i| i.stp.as_ref())
-        .is_some_and(|s| s.root_guard)
-}
-
-fn connected_components(
-    switches: &BTreeSet<String>,
-    links: &BTreeSet<(NodeInterface, NodeInterface)>,
-) -> Vec<BTreeSet<String>> {
-    let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for sw in switches {
-        adj.entry(sw.as_str()).or_default();
-    }
-    for (ep1, ep2) in links {
+fn connected_components<'a>(
+    switches: &BTreeSet<&'a str>,
+    links: &[(&'a NodeInterface, &'a NodeInterface)],
+) -> Vec<Vec<&'a str>> {
+    let mut adj: HashMap<&'a str, Vec<&'a str>> = HashMap::with_capacity(switches.len());
+    for &(ep1, ep2) in links {
         adj.entry(ep1.node.as_str())
             .or_default()
-            .insert(ep2.node.as_str());
+            .push(ep2.node.as_str());
         adj.entry(ep2.node.as_str())
             .or_default()
-            .insert(ep1.node.as_str());
+            .push(ep1.node.as_str());
     }
 
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
     let mut components = Vec::new();
-    for sw in switches {
-        if !visited.insert(sw.as_str()) {
+    for &sw in switches {
+        if !visited.insert(sw) {
             continue;
         }
-        let mut comp = BTreeSet::new();
-        let mut stack = vec![sw.as_str()];
+        let mut comp = Vec::new();
+        let mut stack = vec![sw];
         while let Some(cur) = stack.pop() {
-            comp.insert(cur.to_string());
+            comp.push(cur);
             if let Some(neighbors) = adj.get(cur) {
                 for &nxt in neighbors {
                     if visited.insert(nxt) {
@@ -319,28 +332,30 @@ fn connected_components(
                 }
             }
         }
+        comp.sort_unstable();
         components.push(comp);
     }
     components
 }
 
-fn solve_vlan_stp(
+fn solve_vlan_stp<'a>(
     snapshot: &NetworkSnapshot,
     vlan: u16,
-    switches: &BTreeSet<String>,
-    links: &BTreeSet<(NodeInterface, NodeInterface)>,
+    switches: &BTreeSet<&'a str>,
+    links: &[(&'a NodeInterface, &'a NodeInterface)],
+    port_cache: &StpPortCache<'a>,
 ) -> Option<StpVlanTopology> {
     if switches.is_empty() {
         return None;
     }
 
-    let bids: BTreeMap<String, BridgeId> = switches
+    let bids: HashMap<&'a str, BridgeId> = switches
         .iter()
-        .map(|sw| (sw.clone(), bridge_id(snapshot, sw, vlan)))
+        .map(|&sw| (sw, bridge_id(snapshot, sw, vlan)))
         .collect();
 
     // Overall lowest-BID root for this VLAN summary.
-    let (global_root, global_root_bid) = bids
+    let (&global_root, global_root_bid) = bids
         .iter()
         .min_by(|(n1, b1), (n2, b2)| b1.cmp(b2).then_with(|| n1.cmp(n2)))?;
 
@@ -348,16 +363,25 @@ fn solve_vlan_stp(
     let mut blocked_ports: BTreeSet<NodeInterface> = BTreeSet::new();
 
     for component in connected_components(switches, links) {
-        let comp_links: Vec<&(NodeInterface, NodeInterface)> = links
+        let comp_index: HashMap<&'a str, usize> = component
             .iter()
-            .filter(|(a, b)| component.contains(&a.node) && component.contains(&b.node))
+            .enumerate()
+            .map(|(i, &sw)| (sw, i))
+            .collect();
+        let comp_links: Vec<(&'a NodeInterface, &'a NodeInterface, usize, usize)> = links
+            .iter()
+            .filter_map(|&(a, b)| {
+                let ia = *comp_index.get(a.node.as_str())?;
+                let ib = *comp_index.get(b.node.as_str())?;
+                Some((a, b, ia, ib))
+            })
             .collect();
         solve_component_stp(
-            snapshot,
             vlan,
             &component,
             &comp_links,
             &bids,
+            port_cache,
             &mut ports,
             &mut blocked_ports,
         );
@@ -365,75 +389,123 @@ fn solve_vlan_stp(
 
     Some(StpVlanTopology {
         vlan,
-        root_bridge: global_root.clone(),
+        root_bridge: global_root.to_string(),
         root_bridge_priority: global_root_bid.0,
         ports,
         blocked_ports,
     })
 }
 
-fn solve_component_stp(
-    snapshot: &NetworkSnapshot,
+struct AdjEdge<'a> {
+    local_ep: &'a NodeInterface,
+    remote_ep: &'a NodeInterface,
+    remote_idx: usize,
+    local_cost: u32,
+    local_prio: u8,
+    remote_prio: u8,
+    local_root_guard: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn solve_component_stp<'a>(
     vlan: u16,
-    component: &BTreeSet<String>,
-    comp_links: &[&(NodeInterface, NodeInterface)],
-    bids: &BTreeMap<String, BridgeId>,
+    component: &[&'a str],
+    comp_links: &[(&'a NodeInterface, &'a NodeInterface, usize, usize)],
+    bids: &HashMap<&'a str, BridgeId>,
+    port_cache: &StpPortCache<'a>,
     ports: &mut BTreeMap<NodeInterface, StpPortState>,
     blocked_ports: &mut BTreeSet<NodeInterface>,
 ) {
+    let comp_len = component.len();
     // 1. Elect root bridge for this connected component (lowest BridgeId, then node name).
-    let Some(root) = component
+    let Some((root_idx, _)) = component
         .iter()
-        .min_by(|a, b| bids[*a].cmp(&bids[*b]).then_with(|| a.cmp(b)))
+        .enumerate()
+        .min_by(|(_, a), (_, b)| bids[*a].cmp(&bids[*b]).then_with(|| a.cmp(b)))
     else {
         return;
     };
 
-    // Build directed adjacency list of (local_ep, remote_ep) per switch.
-    let mut adj: BTreeMap<&str, Vec<(&NodeInterface, &NodeInterface)>> = BTreeMap::new();
-    for &(ep1, ep2) in comp_links {
-        adj.entry(ep1.node.as_str()).or_default().push((ep1, ep2));
-        adj.entry(ep2.node.as_str()).or_default().push((ep2, ep1));
+    let comp_bids: Vec<(u16, &str)> = component
+        .iter()
+        .map(|&sw| {
+            let b = &bids[sw];
+            (b.0, b.1.as_str())
+        })
+        .collect();
+
+    let lookup_info = |ep: &'a NodeInterface| -> (u32, u8, bool) {
+        port_cache
+            .get(&(ep.node.as_str(), ep.interface.as_str()))
+            .and_then(|o| *o)
+            .unwrap_or((DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, false))
+    };
+
+    // Build directed adjacency list per dense switch index with precomputed port parameters.
+    let mut adj: Vec<Vec<AdjEdge<'a>>> = (0..comp_len).map(|_| Vec::new()).collect();
+    for &(ep1, ep2, i1, i2) in comp_links {
+        let (c1, p1, rg1) = lookup_info(ep1);
+        let (c2, p2, rg2) = lookup_info(ep2);
+        adj[i1].push(AdjEdge {
+            local_ep: ep1,
+            remote_ep: ep2,
+            remote_idx: i2,
+            local_cost: c1,
+            local_prio: p1,
+            remote_prio: p2,
+            local_root_guard: rg1,
+        });
+        adj[i2].push(AdjEdge {
+            local_ep: ep2,
+            remote_ep: ep1,
+            remote_idx: i1,
+            local_cost: c2,
+            local_prio: p2,
+            remote_prio: p1,
+            local_root_guard: rg2,
+        });
     }
 
     // 2. Bellman-Ford shortest-path relaxation from `root` with full IEEE 802.1D/802.1w tie-breakers.
-    let mut root_cost: BTreeMap<&str, u32> = BTreeMap::new();
-    let mut best_vec: BTreeMap<&str, PathVector> = BTreeMap::new();
-    let mut root_port: BTreeMap<&str, NodeInterface> = BTreeMap::new();
-    root_cost.insert(root.as_str(), 0);
+    let mut root_cost: Vec<Option<u32>> = vec![None; comp_len];
+    let mut best_vec: Vec<Option<PathVectorRef<'_>>> = vec![None; comp_len];
+    let mut root_port: Vec<Option<&'a NodeInterface>> = vec![None; comp_len];
+    root_cost[root_idx] = Some(0);
 
-    for _ in 0..component.len() {
+    for _ in 0..comp_len {
         let mut changed = false;
-        for sw in component {
-            if sw == root {
+        for sw_idx in 0..comp_len {
+            if sw_idx == root_idx {
                 continue;
             }
-            let Some(edges) = adj.get(sw.as_str()) else {
-                continue;
-            };
-            for &(local_ep, remote_ep) in edges {
-                if is_root_guard(snapshot, local_ep) {
+            for edge in &adj[sw_idx] {
+                if edge.local_root_guard {
                     continue;
                 }
-                let Some(&nbr_cost) = root_cost.get(remote_ep.node.as_str()) else {
+                let Some(nbr_cost) = root_cost[edge.remote_idx] else {
                     continue;
                 };
-                let candidate_cost = nbr_cost.saturating_add(port_cost(snapshot, local_ep));
-                let candidate_vec: PathVector = (
+                let candidate_cost = nbr_cost.saturating_add(edge.local_cost);
+                if let Some(cur) = best_vec[sw_idx]
+                    && candidate_cost > cur.0
+                {
+                    continue;
+                }
+                let (r_prio, r_id) = comp_bids[edge.remote_idx];
+                let candidate_vec: PathVectorRef<'_> = (
                     candidate_cost,
-                    bids[&remote_ep.node].clone(),
-                    port_priority(snapshot, remote_ep),
-                    remote_ep.interface.clone(),
-                    port_priority(snapshot, local_ep),
-                    local_ep.interface.clone(),
+                    r_prio,
+                    r_id,
+                    edge.remote_prio,
+                    edge.remote_ep.interface.as_str(),
+                    edge.local_prio,
+                    edge.local_ep.interface.as_str(),
                 );
-                let is_better = best_vec
-                    .get(sw.as_str())
-                    .is_none_or(|cur| candidate_vec < *cur);
+                let is_better = best_vec[sw_idx].is_none_or(|cur| candidate_vec < cur);
                 if is_better {
-                    root_cost.insert(sw.as_str(), candidate_cost);
-                    best_vec.insert(sw.as_str(), candidate_vec);
-                    root_port.insert(sw.as_str(), local_ep.clone());
+                    root_cost[sw_idx] = Some(candidate_cost);
+                    best_vec[sw_idx] = Some(candidate_vec);
+                    root_port[sw_idx] = Some(edge.local_ep);
                     changed = true;
                 }
             }
@@ -444,31 +516,25 @@ fn solve_component_stp(
     }
 
     // 3. Assign Root / Designated / Blocked roles on every link segment.
-    for &(ep1, ep2) in comp_links {
-        let c1 = root_cost
-            .get(ep1.node.as_str())
-            .copied()
-            .unwrap_or(u32::MAX);
-        let c2 = root_cost
-            .get(ep2.node.as_str())
-            .copied()
-            .unwrap_or(u32::MAX);
-        let p1 = port_priority(snapshot, ep1);
-        let p2 = port_priority(snapshot, ep2);
-        let bpdu1: SegmentBpdu = (c1, bids[&ep1.node].clone(), p1, ep1.interface.clone());
-        let bpdu2: SegmentBpdu = (c2, bids[&ep2.node].clone(), p2, ep2.interface.clone());
+    for &(ep1, ep2, i1, i2) in comp_links {
+        let c1 = root_cost[i1].unwrap_or(u32::MAX);
+        let c2 = root_cost[i2].unwrap_or(u32::MAX);
+        let (pc1, p1, _) = lookup_info(ep1);
+        let (pc2, p2, _) = lookup_info(ep2);
+        let (b1_prio, b1_id) = comp_bids[i1];
+        let (b2_prio, b2_id) = comp_bids[i2];
+        let bpdu1: SegmentBpduRef<'_> = (c1, b1_prio, b1_id, p1, ep1.interface.as_str());
+        let bpdu2: SegmentBpduRef<'_> = (c2, b2_prio, b2_id, p2, ep2.interface.as_str());
 
         let (role1, role2) = if bpdu1 < bpdu2 {
-            // ep1 sends superior BPDU -> ep1 is Designated.
-            // ep2 is Root if it was selected as ep2.node's root port; otherwise Blocked.
-            let r2 = if root_port.get(ep2.node.as_str()) == Some(ep2) {
+            let r2 = if root_port[i2] == Some(ep2) {
                 StpPortRole::Root
             } else {
                 StpPortRole::Blocked
             };
             (StpPortRole::Designated, r2)
         } else {
-            let r1 = if root_port.get(ep1.node.as_str()) == Some(ep1) {
+            let r1 = if root_port[i1] == Some(ep1) {
                 StpPortRole::Root
             } else {
                 StpPortRole::Blocked
@@ -476,19 +542,20 @@ fn solve_component_stp(
             (r1, StpPortRole::Designated)
         };
 
-        record_port_state(snapshot, vlan, ep1, ep2, role1, c1, ports, blocked_ports);
-        record_port_state(snapshot, vlan, ep2, ep1, role2, c2, ports, blocked_ports);
+        record_port_state(vlan, ep1, ep2, role1, c1, pc1, p1, ports, blocked_ports);
+        record_port_state(vlan, ep2, ep1, role2, c2, pc2, p2, ports, blocked_ports);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn record_port_state(
-    snapshot: &NetworkSnapshot,
     vlan: u16,
     local_ep: &NodeInterface,
     peer_ep: &NodeInterface,
     role: StpPortRole,
     path_cost: u32,
+    p_cost: u32,
+    p_priority: u8,
     ports: &mut BTreeMap<NodeInterface, StpPortState>,
     blocked_ports: &mut BTreeSet<NodeInterface>,
 ) {
@@ -503,8 +570,8 @@ fn record_port_state(
             interface: local_ep.interface.clone(),
             role,
             path_cost,
-            port_cost: port_cost(snapshot, local_ep),
-            port_priority: port_priority(snapshot, local_ep),
+            port_cost: p_cost,
+            port_priority: p_priority,
             peer_node: Some(peer_ep.node.clone()),
             peer_interface: Some(peer_ep.interface.clone()),
         },
