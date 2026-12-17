@@ -87,27 +87,28 @@ use hier_config_questions::{
     FilterLineReachabilityQuestion, FilterTableQuestion, FindMatchingFilterLinesQuestion,
     FleetUnknownsSummaryQuestion, HeaderConstraint, InitIssuesQuestion, InterfaceMtuQuestion,
     InterfacePropertiesQuestion, IpOwnersQuestion, IpsecEdgesQuestion, IpsecSessionStatusQuestion,
-    IsisEdgesQuestion, IsisSessionCompatibilityQuestion, LinuxTcQosQuestion,
+    IsisEdgesQuestion, IsisSessionCompatibilityQuestion, Layer3EdgesQuestion, LinuxTcQosQuestion,
     LoopbackMultipathConsistencyQuestion, LpmRoutesQuestion, MlagPropertiesQuestion, MtuComparator,
-    MultipathConsistencyQuestion, NamedStructuresQuestion, NatRulesQuestion, NetworkAuditSuite,
-    NfvChainsQuestion, NodePropertiesQuestion, OspfAreaConfigurationQuestion, OspfEdgesQuestion,
-    OspfInterfaceConfigurationQuestion, OspfProcessConfigurationQuestion,
+    MultipathConsistencyQuestion, NamedStructuresQuestion, NatRulesQuestion, NetworkAssertion,
+    NetworkAuditSuite, NfvChainsQuestion, NodePropertiesQuestion, OspfAreaConfigurationQuestion,
+    OspfEdgesQuestion, OspfInterfaceConfigurationQuestion, OspfProcessConfigurationQuestion,
     OspfSessionCompatibilityQuestion, OutliersQuestion, ParseWarningQuestion, PrefixTracerQuestion,
-    ReachabilityQuestion, ReferencedStructuresQuestion, ResolveFilterSpecifierQuestion,
-    ResolveInterfaceSpecifierQuestion, ResolveIpSpecifierQuestion,
+    ReachabilityQuestion, ReferencedStructuresQuestion, ResidualCategory,
+    ResolveFilterSpecifierQuestion, ResolveInterfaceSpecifierQuestion, ResolveIpSpecifierQuestion,
     ResolveIpsOfLocationSpecifierQuestion, ResolveLocationSpecifierQuestion,
     ResolveNodeSpecifierQuestion, RoutePolicyDirection, RoutesQuestion, SdWanPathsQuestion,
     SearchFiltersQuestion, SearchRoutePoliciesQuestion, SnmpCommunityClientsQuestion,
     StpTopologyQuestion, SubnetMultipathConsistencyQuestion, SwitchedVlanPropertiesQuestion,
-    TestFiltersQuestion, TestRoutePoliciesQuestion, TracerouteQuestion,
-    TransferBddValidationQuestion, UndefinedReferencesQuestion, UniqueIpAssignmentsQuestion,
-    UnknownsLedger, UnusedStructuresQuestion, UserProvidedLayer1EdgesQuestion,
-    ViConversionStatusQuestion, ViConversionWarningQuestion, ViModelQuestion,
-    VirtualServersQuestion, VrrpHsrpPropertiesQuestion, VrrpPropertiesQuestion, VxlanEdgesQuestion,
-    VxlanVniPropertiesQuestion, ZonePoliciesQuestion, assert_all_flows_accepted,
-    assert_no_flows_accepted, assert_no_shadowed_filter_lines, assert_qos_class,
-    assert_stateful_bidirectional_reachability, assert_stp_port_state, assert_stp_root_bridge,
-    assert_traffic_traverses_nfv, assert_vip_reaches_backends, assert_zero_undefined_references,
+    TableFilterOp, TablePredicate, TestFiltersQuestion, TestRoutePoliciesQuestion,
+    TracerouteQuestion, TransferBddValidationQuestion, UndefinedReferencesQuestion,
+    UniqueIpAssignmentsQuestion, UnknownsLedger, UnknownsLedgerQuestion, UnusedStructuresQuestion,
+    UserProvidedLayer1EdgesQuestion, ViConversionStatusQuestion, ViConversionWarningQuestion,
+    ViModelQuestion, VirtualServersQuestion, VrrpHsrpPropertiesQuestion, VrrpPropertiesQuestion,
+    VxlanEdgesQuestion, VxlanVniPropertiesQuestion, ZonePoliciesQuestion,
+    assert_all_flows_accepted, assert_no_flows_accepted, assert_no_shadowed_filter_lines,
+    assert_qos_class, assert_stateful_bidirectional_reachability, assert_stp_port_state,
+    assert_stp_root_bridge, assert_traffic_traverses_nfv, assert_vip_reaches_backends,
+    assert_zero_undefined_references, epistemic_verdict_for_devices, parse_specifier,
 };
 use hier_config_topology::{
     ExternalBgpAnnouncement, HostEndpoint, IsdbServiceEndpoint, Layer1Edge, Layer1Topology,
@@ -3385,6 +3386,10 @@ fn run_core_and_answer_check(
             run_answer_and_questions_invariants_check(scenario_name, snapshot, dataplane, p);
             true
         }
+        "questions_deep_surface_invariants" => {
+            run_questions_deep_surface_invariants_check(scenario_name, snapshot, dataplane, p);
+            true
+        }
         "hier_config_core_remediation" => {
             run_hier_config_core_remediation_check(scenario_name, p);
             true
@@ -3691,6 +3696,1092 @@ fn run_answer_and_questions_invariants_check(
     let _ = EdgesQuestion::new(EdgeType::Eigrp)
         .with_limit(5)
         .execute_dataplane(dataplane);
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn run_questions_deep_surface_invariants_check(
+    scenario_name: &str,
+    snapshot: &NetworkSnapshot,
+    dataplane: &Dataplane,
+    _p: &serde_json::Value,
+) {
+    use std::fmt::Write as _;
+
+    // ------------------------------------------------------------------
+    // A. Bulk 2-router topology (>= 4,096 FIB entries) to exercise
+    //    prune_loop_free_ipv4_intervals parallel Phase 1/2/3,
+    //    collect_shared_group_chunk, sweep_bucket_events,
+    //    collect_suspect_ipv6_prefixes, PackedRoutesSegmentProvider::fmt,
+    //    cmp_tie, decode_nh, and Columnar-backed AnswerRow mutations/Ord.
+    // ------------------------------------------------------------------
+    let mut r1_cfg = String::from(concat!(
+        "hostname bulk-r1\n",
+        "vrf definition cust-a\n",
+        " address-family ipv4\n",
+        " exit-address-family\n",
+        "!\n",
+        "interface Loopback0\n",
+        " ip address 10.99.255.1 255.255.255.255\n",
+        " ipv6 address 2001:db8:ff::1/128\n",
+        "!\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.99.0.1 255.255.255.252\n",
+        " ipv6 address 2001:db8:99::1/64\n",
+        " no shutdown\n",
+        "!\n",
+        "interface GigabitEthernet0/1\n",
+        " vrf forwarding cust-a\n",
+        " ip address 10.98.0.1 255.255.255.0\n",
+        " no shutdown\n",
+        "!\n",
+        "ip route 0.0.0.0 0.0.0.0 10.99.0.2\n",
+        "ip route 198.51.100.0 255.255.255.0 10.99.0.2\n",
+        "ip route 10.0.0.0 255.255.255.0 10.99.0.2 10\n",
+        "ip route 10.0.0.0 255.255.255.0 10.99.0.2 20\n",
+        "ip route 10.0.0.0 255.255.255.0 GigabitEthernet0/0 10.99.0.2\n",
+        "ip route 10.0.0.0 255.255.255.0 GigabitEthernet0/0\n",
+        "ip route 10.0.0.0 255.255.255.0 Null0\n",
+        "ipv6 route 2001:db8:dead::/48 2001:db8:99::2\n",
+        "ipv6 route 2001:db8:beef::/48 Null0\n",
+    ));
+    for i in 0..4_200usize {
+        let a = (i / 256) % 256;
+        let b = i % 256;
+        let _ = writeln!(
+            r1_cfg,
+            "ip route 172.{}.{b}.0 255.255.255.0 10.99.0.2",
+            16 + a
+        );
+    }
+    let r2_cfg = concat!(
+        "hostname bulk-r2\n",
+        "interface Loopback0\n",
+        " ip address 10.99.255.2 255.255.255.255\n",
+        " ipv6 address 2001:db8:ff::2/128\n",
+        "!\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.99.0.2 255.255.255.252\n",
+        " ipv6 address 2001:db8:99::2/64\n",
+        " no shutdown\n",
+        "!\n",
+        "ip route 198.51.100.0 255.255.255.0 10.99.0.1\n",
+        "ipv6 route 2001:db8:dead::/48 2001:db8:99::1\n",
+    );
+    let r1_ndc =
+        lower_tree(&Tree::from_str(Platform::CiscoIos, &r1_cfg).expect("r1")).expect("r1 ndc");
+    let r2_ndc =
+        lower_tree(&Tree::from_str(Platform::CiscoIos, r2_cfg).expect("r2")).expect("r2 ndc");
+    let mut bulk_snap = NetworkSnapshot::new();
+    bulk_snap.insert_devices([
+        ("bulk-r1".to_string(), r1_ndc),
+        ("bulk-r2".to_string(), r2_ndc),
+    ]);
+    let bulk_dp = Dataplane::from_snapshot(&bulk_snap);
+
+    let loops_tbl = DetectLoopsQuestion::new()
+        .execute(&bulk_dp)
+        .expect("detect loops on bulk 4200-route topology");
+    assert!(
+        !loops_tbl.is_empty(),
+        "scenario '{scenario_name}': expected forwarding loop on 198.51.100.0/24"
+    );
+    let _loops_scoped = DetectLoopsQuestion::new()
+        .with_start_location(StartLocation::node_vrf("bulk-r1", "default"))
+        .with_headers(HeaderConstraint::ipv4())
+        .with_max_hops(8)
+        .with_max_bdd_nodes(200_000)
+        .execute(&bulk_dp)
+        .expect("scoped detect loops");
+
+    // Exercise RoutesQuestion lazy segmented table Debug, full materialization,
+    // cache hits, truncate edge cases, cross-storage PartialEq, and Columnar AnswerRow ops.
+    let lazy_routes = RoutesQuestion::new().execute(&bulk_dp);
+    assert!(lazy_routes.len() > 4_096);
+    assert_ne!(format!("{lazy_routes:?}"), "");
+    let first_col_row = lazy_routes.row_at(0).expect("row 0");
+    let second_col_row = lazy_routes.row_at(1).expect("row 1");
+    let far_col_row = lazy_routes.row_at(2_500).expect("row 2500");
+    let _ = first_col_row.cmp(&second_col_row);
+    let _ = first_col_row.cmp(&far_col_row);
+    let mut mutated_col_row = first_col_row.clone();
+    mutated_col_row.insert("node", AnswerValue::from("mutated-node"));
+    mutated_col_row.insert("extra_col", AnswerValue::from(42_u64));
+    assert_eq!(
+        mutated_col_row.get("extra_col"),
+        Some(&AnswerValue::UInt(42))
+    );
+    let _ = first_col_row.cmp(&mutated_col_row);
+    let _ = mutated_col_row.cmp(&first_col_row);
+    // Multi-chunk LazySegmentedColumnar sort, serialize, iter, and cross-chunk truncate
+    let mut lazy_multi_sort = lazy_routes.clone();
+    lazy_multi_sort.sort_rows();
+    assert_eq!(lazy_multi_sort.iter().count(), lazy_routes.len());
+    let mut lazy_multi_trunc = lazy_routes.clone();
+    lazy_multi_trunc.truncate_rows(2_100);
+    assert_eq!(lazy_multi_trunc.len(), 2_100);
+    let _ = lazy_multi_trunc.to_json().expect("lazy multi json");
+    // Materialize all chunks (hits cmp_tie, decode_nh, fmt_pfx_stack, lazy_get_chunk)
+    assert_eq!(lazy_routes.rows().len(), lazy_routes.len());
+    // Second call hits cached materialized rows
+    assert_eq!(lazy_routes.rows().len(), lazy_routes.len());
+    // Protocol-filtered lazy table exercises fallback select_nth_unstable_by + cmp_tie + decode_nh
+    let static_lazy = RoutesQuestion::new()
+        .with_protocols(vec![RouteProtocol::Static])
+        .execute(&bulk_dp);
+    assert!(static_lazy.len() > 2_048);
+    for idx in [0usize, 1, 2, 3, 4, 5, 100, static_lazy.len() - 1] {
+        assert!(static_lazy.row_at(idx).is_some());
+    }
+    assert!(static_lazy.row_at(static_lazy.len() + 5).is_none());
+    // PrefixTracerQuestion on static routes with ip, interface, interface+ip, and discard
+    let _pt_static =
+        PrefixTracerQuestion::new("10.0.0.0/24".parse().expect("v4 pfx")).execute(&bulk_dp);
+    let _pt_loop =
+        PrefixTracerQuestion::new("198.51.100.0/24".parse().expect("v4 pfx")).execute(&bulk_dp);
+    let mut trunc_zero = lazy_routes.clone();
+    trunc_zero.truncate_rows(0);
+    assert!(trunc_zero.is_empty());
+    let mut trunc_noop = lazy_routes.clone();
+    trunc_noop.truncate_rows(lazy_routes.len() + 100);
+    assert_eq!(trunc_noop.len(), lazy_routes.len());
+    let diff_name_tbl = AnswerTable::new("other_question", lazy_routes.columns().to_vec());
+    assert_ne!(lazy_routes, diff_name_tbl);
+    assert_ne!(lazy_routes, trunc_zero);
+
+    // ------------------------------------------------------------------
+    // B. 4-router diamond ECMP topology (symmetric + asymmetric + IPv6)
+    //    to exercise is_symmetric_ecmp_entry, run_multipath_consistency,
+    //    LoopbackMultipathConsistencyQuestion, SubnetMultipathConsistencyQuestion,
+    //    BidirectionalReachabilityQuestion, BidirectionalTracerouteQuestion.
+    // ------------------------------------------------------------------
+    let d_r1 = concat!(
+        "hostname ecmp-r1\n",
+        "interface Loopback0\n",
+        " ip address 10.1.1.1 255.255.255.255\n",
+        " ipv6 address 2001:db8:1::1/128\n",
+        "!\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.12.0.1 255.255.255.252\n",
+        " ipv6 address 2001:db8:12::1/64\n",
+        " no shutdown\n",
+        "!\n",
+        "interface GigabitEthernet0/1\n",
+        " ip address 10.13.0.1 255.255.255.252\n",
+        " ipv6 address 2001:db8:13::1/64\n",
+        " no shutdown\n",
+        "!\n",
+        "ip route 10.4.4.4 255.255.255.255 10.12.0.2\n",
+        "ip route 10.4.4.4 255.255.255.255 10.13.0.2\n",
+        "ip route 10.40.0.0 255.255.255.0 10.12.0.2\n",
+        "ip route 10.40.0.0 255.255.255.0 10.13.0.2\n",
+        "ip route 10.41.0.0 255.255.255.0 10.12.0.2\n",
+        "ip route 10.41.0.0 255.255.255.0 10.13.0.2\n",
+        "ipv6 route 2001:db8:4::/64 2001:db8:12::2\n",
+        "ipv6 route 2001:db8:4::/64 2001:db8:13::2\n",
+    );
+    let d_r2 = concat!(
+        "hostname ecmp-r2\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.12.0.2 255.255.255.252\n",
+        " ipv6 address 2001:db8:12::2/64\n",
+        " no shutdown\n",
+        "!\n",
+        "interface GigabitEthernet0/1\n",
+        " ip address 10.24.0.1 255.255.255.252\n",
+        " ipv6 address 2001:db8:24::1/64\n",
+        " no shutdown\n",
+        "!\n",
+        "ip route 10.1.1.1 255.255.255.255 10.12.0.1\n",
+        "ip route 10.4.4.4 255.255.255.255 10.24.0.2\n",
+        "ip route 10.40.0.0 255.255.255.0 10.24.0.2\n",
+        "ip route 10.41.0.0 255.255.255.0 10.24.0.2\n",
+        "ipv6 route 2001:db8:4::/64 2001:db8:24::2\n",
+    );
+    let d_r3 = concat!(
+        "hostname ecmp-r3\n",
+        "ip access-list extended BLOCK-41\n",
+        " deny ip any 10.41.0.0 0.0.0.255\n",
+        " permit ip any any\n",
+        "!\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.13.0.2 255.255.255.252\n",
+        " ip access-group BLOCK-41 in\n",
+        " ipv6 address 2001:db8:13::2/64\n",
+        " no shutdown\n",
+        "!\n",
+        "interface GigabitEthernet0/1\n",
+        " ip address 10.34.0.1 255.255.255.252\n",
+        " ipv6 address 2001:db8:34::1/64\n",
+        " no shutdown\n",
+        "!\n",
+        "ip route 10.1.1.1 255.255.255.255 10.13.0.1\n",
+        "ip route 10.4.4.4 255.255.255.255 10.34.0.2\n",
+        "ip route 10.40.0.0 255.255.255.0 10.34.0.2\n",
+        "ip route 10.41.0.0 255.255.255.0 10.34.0.2\n",
+        "ipv6 route 2001:db8:4::/64 2001:db8:34::2\n",
+    );
+    let d_r4 = concat!(
+        "hostname ecmp-r4\n",
+        "interface Loopback0\n",
+        " ip address 10.4.4.4 255.255.255.255\n",
+        " ipv6 address 2001:db8:4::1/64\n",
+        "!\n",
+        "interface Loopback1\n",
+        " ip address 10.40.0.1 255.255.255.0\n",
+        "!\n",
+        "interface Loopback2\n",
+        " ip address 10.41.0.1 255.255.255.0\n",
+        "!\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.24.0.2 255.255.255.252\n",
+        " ipv6 address 2001:db8:24::2/64\n",
+        " no shutdown\n",
+        "!\n",
+        "interface GigabitEthernet0/1\n",
+        " ip address 10.34.0.2 255.255.255.252\n",
+        " ipv6 address 2001:db8:34::2/64\n",
+        " no shutdown\n",
+        "!\n",
+        "ip route 10.1.1.1 255.255.255.255 10.24.0.1\n",
+        "ip route 10.12.0.0 255.255.255.252 10.24.0.1\n",
+    );
+    let mut ecmp_snap = NetworkSnapshot::new();
+    for (name, text) in [
+        ("ecmp-r1", d_r1),
+        ("ecmp-r2", d_r2),
+        ("ecmp-r3", d_r3),
+        ("ecmp-r4", d_r4),
+    ] {
+        let ndc = lower_tree(&Tree::from_str(Platform::CiscoIos, text).expect("ecmp parse"))
+            .expect("ecmp lower");
+        ecmp_snap.insert_devices([(name.to_string(), ndc)]);
+    }
+    let ecmp_dp = Dataplane::from_snapshot(&ecmp_snap);
+
+    let mp_all = MultipathConsistencyQuestion::new()
+        .execute(&ecmp_dp)
+        .expect("multipath consistency");
+    assert!(!mp_all.is_empty());
+    let _mp_scoped = MultipathConsistencyQuestion::new()
+        .with_start_location(StartLocation::node_vrf("ecmp-r1", "default"))
+        .with_headers(HeaderConstraint::ipv4())
+        .with_max_hops(16)
+        .with_max_bdd_nodes(200_000)
+        .execute(&ecmp_dp)
+        .expect("scoped multipath");
+    let _mp_lo = LoopbackMultipathConsistencyQuestion::new()
+        .execute(&ecmp_dp)
+        .expect("loopback multipath");
+    let _mp_sub = SubnetMultipathConsistencyQuestion::new()
+        .execute(&ecmp_dp)
+        .expect("subnet multipath");
+
+    // BidirectionalReachabilityQuestion builders + execute
+    let _bi_req = BidirectionalReachabilityQuestion::new()
+        .with_start_location(StartLocation::node_vrf("ecmp-r1", "default"))
+        .with_headers(
+            HeaderConstraint::ipv4()
+                .with_src_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 1, 1, 1), 32).expect("v4"))
+                .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 4, 4, 4), 32).expect("v4")),
+        )
+        .with_require_return_success(true)
+        .with_max_hops(12)
+        .with_max_bdd_nodes(200_000)
+        .execute(&ecmp_dp)
+        .expect("bidirectional reachability");
+
+    // BidirectionalTracerouteQuestion success + forward-fail + reverse-fail
+    let fwd_ok = Flow {
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 4, 4, 4)),
+        ip_protocol: 6,
+        src_port: 50000,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
+    };
+    let bi_ok =
+        BidirectionalTracerouteQuestion::new(StartLocation::node_vrf("ecmp-r1", "default"), fwd_ok)
+            .execute(&ecmp_dp);
+    assert!(!bi_ok.is_empty());
+    let fwd_fail = Flow {
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
+        ..fwd_ok
+    };
+    let _bi_fail = BidirectionalTracerouteQuestion::new(
+        StartLocation::node_vrf("ecmp-r1", "default"),
+        fwd_fail,
+    )
+    .execute(&ecmp_dp);
+
+    // ------------------------------------------------------------------
+    // C. SearchFiltersQuestion (IPv4 + IPv6 BDD fallback paths),
+    //    CompareFiltersQuestion (same-snapshot errors + differential),
+    //    FindMatchingFilterLinesQuestion builders, FilterTableQuestion,
+    //    ReachabilityQuestion::execute_with_epistemic (factored + parallel).
+    // ------------------------------------------------------------------
+    let acl_cfg_a = concat!(
+        "hostname fw-a\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.0.0.1 255.255.255.0\n",
+        " ipv6 address 2001:db8:1::1/64\n",
+        " ip access-group EDGE-V4 in\n",
+        " ipv6 traffic-filter EDGE-V6 in\n",
+        " no shutdown\n",
+        "!\n",
+        "ip access-list extended EDGE-V4\n",
+        " deny ip any host 10.0.0.10\n",
+        " permit ip any 10.0.0.0 0.0.0.255\n",
+        "!\n",
+        "ip access-list extended EDGE-V4-ALT\n",
+        " deny ip any host 10.0.0.11\n",
+        " permit ip any 10.0.0.0 0.0.0.255\n",
+        "!\n",
+        "ipv6 access-list EDGE-V6\n",
+        " deny ipv6 any host 2001:db8:1::10\n",
+        " permit ipv6 any 2001:db8:1::/64\n",
+        "!\n",
+    );
+    let acl_cfg_b = concat!(
+        "hostname fw-a\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.0.0.1 255.255.255.0\n",
+        " ipv6 address 2001:db8:1::1/64\n",
+        " ip access-group EDGE-V4 in\n",
+        " no shutdown\n",
+        "!\n",
+        "ip access-list extended EDGE-V4\n",
+        " deny ip any host 10.0.0.10\n",
+        " deny ip any host 10.0.0.20\n",
+        " permit ip any 10.0.0.0 0.0.0.255\n",
+        "!\n",
+    );
+    let mut snap_acl_a = NetworkSnapshot::new();
+    snap_acl_a.insert_devices([(
+        "fw-a".to_string(),
+        lower_tree(&Tree::from_str(Platform::CiscoIos, acl_cfg_a).expect("acl a"))
+            .expect("acl a ndc"),
+    )]);
+    let mut snap_acl_b = NetworkSnapshot::new();
+    snap_acl_b.insert_devices([(
+        "fw-a".to_string(),
+        lower_tree(&Tree::from_str(Platform::CiscoIos, acl_cfg_b).expect("acl b"))
+            .expect("acl b ndc"),
+    )]);
+
+    // SearchFiltersQuestion IPv4 BDD fallback: Permit after leading Deny,
+    // Deny hitting implicit deny after Permit, Deny unsat after Permit.
+    let v4_24 = HeaderConstraint::ipv4()
+        .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24).expect("v4"));
+    let v4_23 = HeaderConstraint::ipv4()
+        .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 23).expect("v4"));
+    let v4_32 = HeaderConstraint::ipv4()
+        .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 0, 2), 32).expect("v4"));
+    let sf_v4_permit = SearchFiltersQuestion::new(AclAction::Permit)
+        .with_headers(v4_24)
+        .with_filters(vec!["EDGE-V4".to_string()])
+        .execute(&snap_acl_a)
+        .expect("search v4 permit");
+    assert_eq!(sf_v4_permit.len(), 1);
+    let sf_v4_imp_deny = SearchFiltersQuestion::new(AclAction::Deny)
+        .with_headers(v4_23)
+        .with_filters(vec!["EDGE-V4".to_string()])
+        .execute(&snap_acl_a)
+        .expect("search v4 implicit deny");
+    assert_eq!(sf_v4_imp_deny.len(), 1);
+    let sf_v4_unsat = SearchFiltersQuestion::new(AclAction::Deny)
+        .with_headers(v4_32)
+        .with_filters(vec!["EDGE-V4".to_string()])
+        .execute(&snap_acl_a)
+        .expect("search v4 unsat deny");
+    assert!(sf_v4_unsat.is_empty());
+
+    // SearchFiltersQuestion IPv6 BDD fallback: Permit after leading Deny,
+    // Deny hitting implicit deny after Permit, Deny unsat after Permit.
+    let v6_64 = HeaderConstraint::ipv6()
+        .with_dst_ipv6(HsIpv6Prefix::new("2001:db8:1::".parse().expect("v6"), 64).expect("v6 pfx"));
+    let v6_48 = HeaderConstraint::ipv6()
+        .with_dst_ipv6(HsIpv6Prefix::new("2001:db8::".parse().expect("v6"), 48).expect("v6 pfx"));
+    let v6_128 = HeaderConstraint::ipv6().with_dst_ipv6(
+        HsIpv6Prefix::new("2001:db8:1::2".parse().expect("v6"), 128).expect("v6 pfx"),
+    );
+    let sf_v6_permit = SearchFiltersQuestion::new(AclAction::Permit)
+        .with_headers(v6_64)
+        .with_filters(vec!["EDGE-V6".to_string()])
+        .execute(&snap_acl_a)
+        .expect("search v6 permit");
+    assert_eq!(sf_v6_permit.len(), 1);
+    let sf_v6_imp_deny = SearchFiltersQuestion::new(AclAction::Deny)
+        .with_headers(v6_48)
+        .with_filters(vec!["EDGE-V6".to_string()])
+        .execute(&snap_acl_a)
+        .expect("search v6 implicit deny");
+    assert_eq!(sf_v6_imp_deny.len(), 1);
+    let sf_v6_unsat = SearchFiltersQuestion::new(AclAction::Deny)
+        .with_headers(v6_128)
+        .with_filters(vec!["EDGE-V6".to_string()])
+        .execute(&snap_acl_a)
+        .expect("search v6 unsat deny");
+    assert!(sf_v6_unsat.is_empty());
+
+    // CompareFiltersQuestion: error paths + same-snapshot + differential
+    assert!(
+        CompareFiltersQuestion::new()
+            .execute_same_snapshot(&snap_acl_a)
+            .is_err()
+    );
+    assert!(
+        CompareFiltersQuestion::new()
+            .with_reference_filter("EDGE-V4")
+            .execute_same_snapshot(&snap_acl_a)
+            .is_err()
+    );
+    let cmp_same = CompareFiltersQuestion::new()
+        .with_reference_filter("EDGE-V4")
+        .with_filters(vec!["EDGE-V4-ALT".to_string()])
+        .with_max_bdd_nodes(100_000)
+        .execute_same_snapshot(&snap_acl_a)
+        .expect("compare same snapshot");
+    assert!(!cmp_same.is_empty());
+    let cmp_diff = CompareFiltersQuestion::new()
+        .with_nodes(vec!["fw-a".to_string()])
+        .with_filters(vec!["EDGE-V4".to_string()])
+        .with_max_bdd_nodes(100_000)
+        .execute_differential(&snap_acl_a, &snap_acl_b)
+        .expect("compare differential");
+    assert!(!cmp_diff.is_empty());
+
+    // FindMatchingFilterLinesQuestion builders
+    let _fm_p = FindMatchingFilterLinesQuestion::new()
+        .with_action(AclAction::Permit)
+        .with_max_bdd_nodes(100_000)
+        .execute(&snap_acl_a)
+        .expect("find matching permit");
+    let _fm_d = FindMatchingFilterLinesQuestion::new()
+        .with_action(AclAction::Deny)
+        .execute(&snap_acl_a)
+        .expect("find matching deny");
+
+    // TablePredicate & FilterTableQuestion (valid + error paths)
+    assert!(TablePredicate::parse("no_operator_here").is_err());
+    assert!(TablePredicate::parse("== value_without_col").is_err());
+    let pred_eq = TablePredicate::parse("Node == 'fw-a'").expect("pred eq");
+    let pred_ne = TablePredicate::parse("Filter_Name != \"NONE\"").expect("pred ne");
+    let pred_regex = TablePredicate::parse("Filter_Name ~= EDGE-.*").expect("pred re");
+    assert_eq!(pred_eq.op, TableFilterOp::Equals);
+    assert_eq!(pred_ne.op, TableFilterOp::NotEquals);
+    assert_eq!(pred_regex.op, TableFilterOp::RegexMatch);
+    let filtered = FilterTableQuestion::new()
+        .with_columns(vec!["Node".to_string(), "Filter_Name".to_string()])
+        .with_filter("Filter_Name ~= EDGE-V4")
+        .with_predicate(pred_eq)
+        .with_predicate(pred_ne)
+        .execute(&cmp_diff)
+        .expect("filterTable valid");
+    assert!(!filtered.is_empty());
+    assert!(
+        FilterTableQuestion::new()
+            .with_columns(vec!["does_not_exist".to_string()])
+            .execute(&cmp_diff)
+            .is_err()
+    );
+    assert!(
+        FilterTableQuestion::new()
+            .with_filter("Filter_Name ~= [unclosed")
+            .execute(&cmp_diff)
+            .is_err()
+    );
+
+    // ReachabilityQuestion::execute_with_epistemic (factored single-start + parallel >=16 starts)
+    let (_reach_ep, _ledger_ep) = ReachabilityQuestion::new()
+        .with_start_location(StartLocation::node_vrf("ecmp-r1", "default"))
+        .with_headers(HeaderConstraint::any())
+        .with_actions(vec![FlowDisposition::Accepted])
+        .execute_with_epistemic(&ecmp_dp)
+        .expect("execute_with_epistemic factored");
+
+    let mut starts_16 = Vec::new();
+    for i in 0..16usize {
+        let node = match i % 4 {
+            0 => "ecmp-r1",
+            1 => "ecmp-r2",
+            2 => "ecmp-r3",
+            _ => "ecmp-r4",
+        };
+        starts_16.push(StartLocation::node_vrf(node, "default"));
+    }
+    let mut reach_par = ReachabilityQuestion::new().with_headers(HeaderConstraint::ipv4());
+    for s in starts_16 {
+        reach_par = reach_par.with_start_location(s);
+    }
+    let (_reach_par_tbl, _reach_par_ledger) = reach_par
+        .execute_with_epistemic(&ecmp_dp)
+        .expect("execute_with_epistemic parallel");
+
+    // EdgesQuestion::execute_with_topology across Layer3
+    let _ =
+        EdgesQuestion::new(EdgeType::Layer3).execute_with_topology(&ecmp_snap, ecmp_dp.topology());
+
+    // ------------------------------------------------------------------
+    // D. audit.rs: NetworkAuditSuite::evaluate_differential,
+    //    eval_no_regression (pass, regression fail, empty src/dst),
+    //    len/is_empty, CanReach/CannotReach/Multipath/OSPF/ISIS/All/Any fail paths.
+    // ------------------------------------------------------------------
+    let mut cand_snap = ecmp_snap.clone();
+    let blocked_r4 = concat!(
+        "hostname ecmp-r4\n",
+        "ip access-list extended DENY-ALL\n",
+        " deny ip any any\n",
+        "!\n",
+        "interface Loopback0\n",
+        " ip address 10.4.4.4 255.255.255.255\n",
+        "!\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.24.0.2 255.255.255.252\n",
+        " ip access-group DENY-ALL in\n",
+        " no shutdown\n",
+        "!\n",
+        "interface GigabitEthernet0/1\n",
+        " ip address 10.34.0.2 255.255.255.252\n",
+        " ip access-group DENY-ALL in\n",
+        " no shutdown\n",
+        "!\n",
+    );
+    cand_snap.insert_devices([(
+        "ecmp-r4".to_string(),
+        lower_tree(&Tree::from_str(Platform::CiscoIos, blocked_r4).expect("blocked r4"))
+            .expect("blocked r4 ndc"),
+    )]);
+    let cand_dp = Dataplane::from_snapshot(&cand_snap);
+
+    let empty_suite = NetworkAuditSuite::new();
+    assert!(empty_suite.is_empty());
+    assert_eq!(empty_suite.len(), 0);
+
+    let diff_pass_suite = NetworkAuditSuite::new()
+        .with_assertion(
+            "no-regression-pass",
+            NetworkAssertion::NoConnectivityRegression {
+                protected_flows: vec![(
+                    EndpointSelector::device("ecmp-r1"),
+                    EndpointSelector::interface("ecmp-r4", "Loopback0"),
+                    Some(HeaderConstraint::ipv4()),
+                )],
+            },
+        )
+        .with_assertion(
+            "l3-adj",
+            NetworkAssertion::L3Adjacency {
+                device_a: "ecmp-r1".to_string(),
+                device_b: "ecmp-r2".to_string(),
+            },
+        );
+    assert!(!diff_pass_suite.is_empty());
+    assert_eq!(diff_pass_suite.len(), 2);
+    let pass_report = diff_pass_suite.evaluate_differential(&ecmp_dp, &ecmp_dp);
+    assert!(pass_report.all_passed());
+
+    let fail_report = diff_pass_suite.evaluate_differential(&ecmp_dp, &cand_dp);
+    assert!(!fail_report.all_passed());
+
+    let edge_audit_suite = NetworkAuditSuite::new()
+        .with_assertion(
+            "no-reg-missing-src",
+            NetworkAssertion::NoConnectivityRegression {
+                protected_flows: vec![(
+                    EndpointSelector::device("ghost-src"),
+                    EndpointSelector::device("ecmp-r4"),
+                    None,
+                )],
+            },
+        )
+        .with_assertion(
+            "no-reg-missing-dst",
+            NetworkAssertion::NoConnectivityRegression {
+                protected_flows: vec![(
+                    EndpointSelector::device("ecmp-r1"),
+                    EndpointSelector::device("ghost-dst"),
+                    None,
+                )],
+            },
+        )
+        .with_assertion(
+            "cannot-reach-violated",
+            NetworkAssertion::NetworkCannotReach {
+                src: EndpointSelector::device("ecmp-r1"),
+                dst: EndpointSelector::device("ecmp-r4"),
+                headers: Some(HeaderConstraint::ipv4()),
+            },
+        )
+        .with_assertion(
+            "cannot-reach-missing-src",
+            NetworkAssertion::NetworkCannotReach {
+                src: EndpointSelector::device("ghost-src"),
+                dst: EndpointSelector::device("ecmp-r4"),
+                headers: None,
+            },
+        )
+        .with_assertion(
+            "can-reach-all-fail",
+            NetworkAssertion::NetworkCanReach {
+                src: EndpointSelector::device("ecmp-r1"),
+                dst: EndpointSelector::parse_network("10.41.0.0/24").expect("v4"),
+                headers: Some(HeaderConstraint::ipv4()),
+                require_all_headers: true,
+            },
+        )
+        .with_assertion(
+            "can-reach-any-fail",
+            NetworkAssertion::NetworkCanReach {
+                src: EndpointSelector::device("ecmp-r1"),
+                dst: EndpointSelector::parse_network("203.0.113.0/24").expect("v4"),
+                headers: Some(HeaderConstraint::ipv4()),
+                require_all_headers: false,
+            },
+        )
+        .with_assertion(
+            "can-reach-missing-dst",
+            NetworkAssertion::NetworkCanReach {
+                src: EndpointSelector::device("ecmp-r1"),
+                dst: EndpointSelector::device("ghost-dst"),
+                headers: None,
+                require_all_headers: false,
+            },
+        )
+        .with_assertion(
+            "mp-fail",
+            NetworkAssertion::MultipathConsistency {
+                src: EndpointSelector::device("ecmp-r1"),
+                dst: EndpointSelector::parse_network("10.41.0.0/24").expect("v4"),
+                headers: Some(HeaderConstraint::ipv4()),
+            },
+        )
+        .with_assertion(
+            "ospf-missing",
+            NetworkAssertion::OspfAdjacency {
+                device_a: "ecmp-r1".to_string(),
+                device_b: "ecmp-r2".to_string(),
+                expected_area: Some(0),
+            },
+        )
+        .with_assertion(
+            "isis-missing",
+            NetworkAssertion::IsisAdjacency {
+                device_a: "ecmp-r1".to_string(),
+                device_b: "ecmp-r2".to_string(),
+                expected_level: Some(IsisLevel::Level2),
+            },
+        );
+    let edge_report = edge_audit_suite.evaluate_differential(&ecmp_dp, &ecmp_dp);
+    assert!(!edge_report.all_passed());
+
+    // OSPF area-match pass & wrong-area fail on main scenario dataplane
+    let ospf_audit = NetworkAuditSuite::new()
+        .with_assertion(
+            "ospf-area-ok",
+            NetworkAssertion::OspfAdjacency {
+                device_a: "edge1".to_string(),
+                device_b: "core1".to_string(),
+                expected_area: Some(0),
+            },
+        )
+        .with_assertion(
+            "ospf-area-mismatch",
+            NetworkAssertion::OspfAdjacency {
+                device_a: "edge1".to_string(),
+                device_b: "core1".to_string(),
+                expected_area: Some(99),
+            },
+        )
+        .with_assertion(
+            "can-reach-all-pass",
+            NetworkAssertion::NetworkCanReach {
+                src: EndpointSelector::device("edge1"),
+                dst: EndpointSelector::device("core1"),
+                headers: Some(HeaderConstraint::ipv4()),
+                require_all_headers: true,
+            },
+        )
+        .with_assertion(
+            "cannot-reach-net-pass",
+            NetworkAssertion::NetworkCannotReach {
+                src: EndpointSelector::parse_network("10.200.1.1/32").expect("v4"),
+                dst: EndpointSelector::parse_network("198.51.100.0/24").expect("v4"),
+                headers: Some(HeaderConstraint::ipv4()),
+            },
+        )
+        .with_assertion(
+            "mp-missing-src",
+            NetworkAssertion::MultipathConsistency {
+                src: EndpointSelector::device("ghost-src"),
+                dst: EndpointSelector::device("core1"),
+                headers: None,
+            },
+        )
+        .with_assertion(
+            "mp-missing-dst",
+            NetworkAssertion::MultipathConsistency {
+                src: EndpointSelector::device("edge1"),
+                dst: EndpointSelector::device("ghost-dst"),
+                headers: None,
+            },
+        );
+    let ospf_audit_report = ospf_audit.evaluate(snapshot, dataplane);
+    assert!(!ospf_audit_report.all_passed());
+
+    // IS-IS adjacency pass + level-mismatch fail
+    let isis_r1 = concat!(
+        "hostname isis-r1\n",
+        "router isis CORE\n",
+        " net 49.0001.0000.0000.0001.00\n",
+        " is-type level-2-only\n",
+        "!\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.77.0.1 255.255.255.252\n",
+        " ip router isis CORE\n",
+        " no shutdown\n",
+    );
+    let isis_r2 = concat!(
+        "hostname isis-r2\n",
+        "router isis CORE\n",
+        " net 49.0001.0000.0000.0002.00\n",
+        " is-type level-2-only\n",
+        "!\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.77.0.2 255.255.255.252\n",
+        " ip router isis CORE\n",
+        " no shutdown\n",
+    );
+    let mut isis_snap = NetworkSnapshot::new();
+    isis_snap.insert_devices([
+        (
+            "isis-r1".to_string(),
+            lower_tree(&Tree::from_str(Platform::CiscoIos, isis_r1).expect("isis r1"))
+                .expect("isis r1 ndc"),
+        ),
+        (
+            "isis-r2".to_string(),
+            lower_tree(&Tree::from_str(Platform::CiscoIos, isis_r2).expect("isis r2"))
+                .expect("isis r2 ndc"),
+        ),
+    ]);
+    let isis_dp = Dataplane::from_snapshot(&isis_snap);
+    let isis_audit = NetworkAuditSuite::new()
+        .with_assertion(
+            "isis-l2-ok",
+            NetworkAssertion::IsisAdjacency {
+                device_a: "isis-r1".to_string(),
+                device_b: "isis-r2".to_string(),
+                expected_level: Some(IsisLevel::Level2),
+            },
+        )
+        .with_assertion(
+            "isis-l1-mismatch",
+            NetworkAssertion::IsisAdjacency {
+                device_a: "isis-r1".to_string(),
+                device_b: "isis-r2".to_string(),
+                expected_level: Some(IsisLevel::Level1),
+            },
+        );
+    let isis_report = isis_audit.evaluate(&isis_snap, &isis_dp);
+    assert!(!isis_report.all_passed());
+
+    // ------------------------------------------------------------------
+    // E. vrrp_and_compat_questions.rs: Layer3EdgesQuestion,
+    //    BgpEdgesQuestion::execute_snapshot, OspfEdgesQuestion::execute_snapshot,
+    //    TransferBddValidationQuestion::with_retain_all_paths.
+    // ------------------------------------------------------------------
+    let l3_all = Layer3EdgesQuestion::new().execute(&ecmp_snap);
+    assert!(!l3_all.is_empty());
+    let l3_filtered = Layer3EdgesQuestion::new()
+        .with_nodes(vec!["ecmp-r1".to_string()])
+        .with_remote_nodes(vec!["ecmp-r2".to_string()])
+        .with_limit(1)
+        .execute_dataplane(&ecmp_dp);
+    assert_eq!(l3_filtered.len(), 1);
+    let _bgp_e_snap = BgpEdgesQuestion::new().execute_snapshot(snapshot);
+    let _ospf_e_snap = OspfEdgesQuestion::new().execute_snapshot(snapshot);
+    let _tbdd = TransferBddValidationQuestion::new()
+        .with_retain_all_paths(true)
+        .execute(snapshot);
+
+    // ------------------------------------------------------------------
+    // F. introspection_questions.rs & unknowns.rs:
+    //    FileParseStatusQuestion (with_file_names, with_iptables_files, with_include_hosts),
+    //    InitIssuesQuestion (unknown L1 endpoint + residual + undefined ref),
+    //    ParseWarningQuestion, ViConversionWarningQuestion, MtuComparator,
+    //    InterfaceMtuQuestion::default + with_default_mtu, OutliersQuestion,
+    //    CompareSameNameQuestion::with_only_different, A10VirtualServerConfigurationQuestion,
+    //    UnknownsLedgerQuestion, UnknownsLedger::from_device/to_answer_table,
+    //    epistemic_verdict_for_devices, EpistemicVerdict/ResidualCategory Display,
+    //    FleetUnknownsSummaryQuestion, PrefixTracerQuestion.
+    // ------------------------------------------------------------------
+    let res_cfg_1 = concat!(
+        "hostname cohort-1\n",
+        "ip access-list extended SHARED-ACL\n",
+        " permit ip any 10.0.0.0 0.0.0.255\n",
+        "!\n",
+        "ip prefix-list SHARED-PL seq 10 permit 10.50.0.0/24\n",
+        "!\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.50.0.1 255.255.255.0\n",
+        " ip access-group UNDEF-ACL in\n",
+        " mtu 1400\n",
+        " no shutdown\n",
+        "!\n",
+        "interface GigabitEthernet0/1\n",
+        " vrf forwarding UNDEF-VRF\n",
+        " ip address 10.51.0.1 255.255.255.0\n",
+        " no shutdown\n",
+        "!\n",
+        "router bgp 65050\n",
+        " neighbor 10.50.0.99 description orphan-peer\n",
+        "!\n",
+        "mpls ip\n",
+        "mystery-vendor-knob foo bar\n",
+    );
+    let res_cfg_2 = concat!(
+        "hostname cohort-2\n",
+        "ip access-list extended SHARED-ACL\n",
+        " permit ip any 10.0.0.0 0.0.0.255\n",
+        "!\n",
+        "ip prefix-list SHARED-PL seq 10 permit 10.50.0.0/24\n",
+        "!\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.50.0.2 255.255.255.0\n",
+        " mtu 1500\n",
+        " no shutdown\n",
+        "!\n",
+    );
+    let res_cfg_3 = concat!(
+        "hostname cohort-3\n",
+        "ip access-list extended SHARED-ACL\n",
+        " deny ip any any\n",
+        "!\n",
+        "ip prefix-list SHARED-PL seq 10 permit 10.99.0.0/24\n",
+        "!\n",
+        "interface GigabitEthernet0/0\n",
+        " ip address 10.50.0.3 255.255.255.0\n",
+        " mtu 9000\n",
+        " no shutdown\n",
+        "!\n",
+    );
+    let fgt_runtime_unk = concat!(
+        "config system global\n",
+        " set hostname fgt-unk\n",
+        "end\n",
+        "config firewall address\n",
+        " edit \"FQDN-HOST\"\n",
+        "  set type fqdn\n",
+        "  set fqdn \"api.example.invalid\"\n",
+        " next\n",
+        "end\n",
+        "config firewall addrgrp\n",
+        " edit \"FQDN-GRP\"\n",
+        "  set member \"FQDN-HOST\"\n",
+        " next\n",
+        "end\n",
+        "config firewall policy\n",
+        " edit 1\n",
+        "  set name \"ALLOW-CLOUD\"\n",
+        "  set srcintf \"port1\"\n",
+        "  set dstintf \"port2\"\n",
+        "  set srcaddr \"all\"\n",
+        "  set dstaddr \"FQDN-GRP\"\n",
+        "  set internet-service enable\n",
+        "  set internet-service-id 65536\n",
+        "  set action accept\n",
+        "  set webfilter-profile \"strict-web\"\n",
+        " next\n",
+        "end\n",
+    );
+    let f5_undef_pool = concat!(
+        "ltm virtual /Common/vs-orphan {\n",
+        "    destination /Common/10.50.0.50:443\n",
+        "    pool /Common/MISSING-POOL\n",
+        "}\n",
+    );
+    let mut intro_snap = NetworkSnapshot::new();
+    for (name, text) in [
+        ("cohort-1", res_cfg_1),
+        ("cohort-2", res_cfg_2),
+        ("cohort-3", res_cfg_3),
+    ] {
+        let ndc = lower_tree(&Tree::from_str(Platform::CiscoIos, text).expect("cohort parse"))
+            .expect("cohort lower");
+        intro_snap.insert_devices([(name.to_string(), ndc)]);
+    }
+    let fgt_ndc =
+        lower_tree(&Tree::from_str(Platform::FortinetFortios, fgt_runtime_unk).expect("fgt parse"))
+            .expect("fgt lower");
+    let mut f5_ndc =
+        lower_tree(&Tree::from_str(Platform::Generic, "hostname f5-orphan\n").expect("f5 generic"))
+            .expect("f5 ndc");
+    parse_f5_bigip_lb(f5_undef_pool, &mut f5_ndc.model);
+    intro_snap.insert_devices([
+        ("fgt-unk".to_string(), fgt_ndc),
+        ("f5-orphan".to_string(), f5_ndc),
+    ]);
+    intro_snap = intro_snap.with_host(
+        HostEndpoint::new("web-host-1", "eth0")
+            .with_ipv4("10.50.0.10/24".parse().expect("host v4"))
+            .with_gateway_ipv4(Ipv4Addr::new(10, 50, 0, 1)),
+    );
+    let mut raw_l1 = Layer1Topology::new();
+    raw_l1.add_edge(Layer1Edge::new(
+        NodeInterface::new("cohort-1", "GigabitEthernet0/0"),
+        NodeInterface::new("nonexistent-node", "Ethernet99"),
+    ));
+    intro_snap = intro_snap.with_layer1(raw_l1);
+
+    let fps_tbl = FileParseStatusQuestion::new()
+        .with_file_names(BTreeMap::from([(
+            "cohort-1".to_string(),
+            "configs/cohort-1.cfg".to_string(),
+        )]))
+        .with_iptables_files(BTreeMap::from([(
+            "web-host-1".to_string(),
+            "iptables/web-host-1.iptables".to_string(),
+        )]))
+        .with_include_hosts(true)
+        .execute(&intro_snap);
+    assert!(fps_tbl.len() >= 5);
+
+    let init_tbl = InitIssuesQuestion::new().execute(&intro_snap);
+    assert!(!init_tbl.is_empty());
+    let _pw_tbl = ParseWarningQuestion::new().execute(&intro_snap);
+    let _vi_warn = ViConversionWarningQuestion::new().execute(&intro_snap);
+
+    for (raw, expected) in [
+        ("<", MtuComparator::Lt),
+        ("<=", MtuComparator::Le),
+        ("==", MtuComparator::Eq),
+        (">=", MtuComparator::Ge),
+        (">", MtuComparator::Gt),
+    ] {
+        let parsed = MtuComparator::parse(raw).expect("valid comparator");
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.as_str(), raw);
+    }
+    assert!(MtuComparator::parse("!=").is_err());
+    let mtu_tbl = InterfaceMtuQuestion::default()
+        .with_default_mtu(1500)
+        .execute(&intro_snap);
+    assert!(!mtu_tbl.is_empty());
+
+    let _outliers = OutliersQuestion::new()
+        .with_min_cohort_size(2)
+        .execute(&intro_snap);
+    let _cmp_same_name = CompareSameNameQuestion::new()
+        .with_only_different(true)
+        .execute(&intro_snap);
+    let _a10_vips = A10VirtualServerConfigurationQuestion::new()
+        .with_vips(vec![IpAddr::V4(Ipv4Addr::new(10, 200, 1, 1))])
+        .execute(dataplane);
+
+    // UnknownsLedger & UnknownsLedgerQuestion & Display impls
+    let dev_ledger = UnknownsLedger::from_device(&intro_snap, "cohort-1");
+    assert!(!dev_ledger.to_answer_table().is_empty());
+    let (verdict, _reasons) =
+        epistemic_verdict_for_devices(&intro_snap, &BTreeSet::from(["cohort-1".to_string()]));
+    assert_ne!(verdict.to_string(), "");
+    for v in [
+        EpistemicVerdict::Proven,
+        EpistemicVerdict::Conditional,
+        EpistemicVerdict::Unverifiable,
+    ] {
+        assert_ne!(v.to_string(), "");
+    }
+    for cat in [
+        ResidualCategory::RoutingProtocol,
+        ResidualCategory::AclOrFirewall,
+        ResidualCategory::NatOrPbr,
+        ResidualCategory::InterfaceOrL2,
+        ResidualCategory::QosOrTrafficControl,
+        ResidualCategory::SystemOrManagement,
+        ResidualCategory::Other,
+    ] {
+        assert_ne!(cat.to_string(), "");
+    }
+    let ulq_all = UnknownsLedgerQuestion::new()
+        .with_include_dormant(true)
+        .execute(&intro_snap);
+    assert!(!ulq_all.is_empty());
+    let _ulq_scoped = UnknownsLedgerQuestion::new()
+        .with_nodes(["cohort-1".to_string()])
+        .with_include_dormant(false)
+        .execute(&intro_snap);
+    let _fleet_unk = FleetUnknownsSummaryQuestion::new()
+        .with_include_benign(true)
+        .execute(&intro_snap);
+
+    // PrefixTracerQuestion on the main scenario dataplane (BGP + OSPF + route-maps)
+    let _pt_tbl =
+        PrefixTracerQuestion::new("10.200.1.1/32".parse().expect("v4 pfx")).execute(dataplane);
+    let _pt_tbl2 =
+        PrefixTracerQuestion::new("10.200.3.3/32".parse().expect("v4 pfx")).execute(dataplane);
+
+    // ------------------------------------------------------------------
+    // G. specifiers.rs: parser error paths, regex classes/quantifiers/escapes,
+    //    IP ranges (v4 + v6), interface/location/filter/node specifiers.
+    // ------------------------------------------------------------------
+    for bad in [
+        "",
+        "   ",
+        "r1 r2",
+        "(r1",
+        "/unterminated",
+        "@unknownFunc(r1)",
+        "@vrf(",
+        "r1[",
+        "/[a-z/",
+        "/a{99,1}/",
+        "/a{bad}/",
+        "/(unclosed/",
+        "/*leading-star/",
+        "/+leading-plus/",
+        "/?leading-q/",
+    ] {
+        assert!(
+            parse_specifier(bad).is_err(),
+            "scenario '{scenario_name}': expected parse_specifier({bad:?}) to fail"
+        );
+    }
+    for good in [
+        "/^cohort-[0-9]{1,2}$/",
+        "/^cohort-[^a-z]+$/",
+        "/\\w+-\\d+\\.?\\s*/",
+        "/(cohort-1|cohort-2)/",
+        "/a{2}/",
+        "/a{2,}/",
+        "cohort-1, cohort-2",
+        "cohort-1 & cohort-1",
+        "cohort-1 \\ cohort-2",
+        "@vrf(default)",
+        "@enter(cohort-1[GigabitEthernet0/0])",
+        "10.50.0.1-10.50.0.5",
+        "2001:db8::1-2001:db8::5",
+    ] {
+        assert!(
+            parse_specifier(good).is_ok(),
+            "scenario '{scenario_name}': expected parse_specifier({good:?}) to succeed"
+        );
+    }
+    let _ = ResolveNodeSpecifierQuestion::new("/^cohort-[1-3]{1}$/").execute(&intro_snap);
+    let _ = ResolveNodeSpecifierQuestion::new("/(cohort-1|cohort-2)/").execute(&intro_snap);
+    let _ = ResolveInterfaceSpecifierQuestion::new("cohort-1[/GigabitEthernet0\\/[0-9]+/]")
+        .execute(&intro_snap);
+    let _ = ResolveInterfaceSpecifierQuestion::new("@vrf(default)").execute(&intro_snap);
+    let _ = ResolveIpSpecifierQuestion::new("10.50.0.1-10.50.0.5, 2001:db8::1-2001:db8::5")
+        .execute(&intro_snap);
+    let _ = ResolveIpSpecifierQuestion::new("cohort-1[GigabitEthernet0/0]").execute(&intro_snap);
+    let _ = ResolveIpSpecifierQuestion::new("10.50.0.0/24 & 10.50.0.0/25 \\ 10.50.0.1")
+        .execute(&intro_snap);
+    let _ = ResolveLocationSpecifierQuestion::new("@enter(cohort-1[GigabitEthernet0/0])")
+        .execute(&intro_snap);
+    let _ = ResolveIpsOfLocationSpecifierQuestion::new("cohort-1").execute(&intro_snap);
+    let _ = ResolveFilterSpecifierQuestion::new("cohort-1[/SHARED-.*/]").execute(&intro_snap);
 }
 
 #[allow(clippy::too_many_lines)]

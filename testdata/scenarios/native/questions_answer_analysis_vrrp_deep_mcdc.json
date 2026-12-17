@@ -1,0 +1,74 @@
+{
+  "schema_version": 2,
+  "name": "questions_answer_analysis_vrrp_deep_mcdc",
+  "description": "Deep Schema v2 MC/DC scenario exercising hier_config_questions answer storage, parallel detectLoops sweep, symmetric/asymmetric ECMP multipath, differential compareFilters & NetworkAuditSuite, SearchFilters IPv4/IPv6 BDD fallback, VRRP/compat edge questions, introspection, unknowns, and specifiers.",
+  "devices": [
+    {
+      "name": "edge1",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge1\nip prefix-list ALLOW-CORE seq 10 permit 10.200.0.0/16 le 32\nroute-map RM-IN permit 10\n  match ip address prefix-list ALLOW-CORE\n  set local-preference 200\nroute-map RM-OUT permit 10\n  match ip address prefix-list ALLOW-CORE\n  set metric 50\ninterface GigabitEthernet0/0\n  ip address 10.200.12.1 255.255.255.252\n  ip ospf 1 area 0\ninterface GigabitEthernet0/1\n  ip address 10.200.13.1 255.255.255.252\ninterface Loopback0\n  ip address 10.200.1.1 255.255.255.255\nrouter ospf 1\n  router-id 10.200.1.1\nrouter bgp 65001\n  bgp router-id 10.200.1.1\n  neighbor 10.200.13.2 remote-as 65003\n  neighbor 10.200.13.2 route-map RM-IN in\n  neighbor 10.200.13.2 route-map RM-OUT out\n  network 10.200.1.1 mask 255.255.255.255\n"
+    },
+    {
+      "name": "core1",
+      "platform": "CISCO_IOS",
+      "config": "hostname core1\ninterface GigabitEthernet0/0\n  ip address 10.200.12.2 255.255.255.252\n  ip ospf 1 area 0\ninterface Loopback0\n  ip address 10.200.2.2 255.255.255.255\nrouter ospf 1\n  router-id 10.200.2.2\n"
+    },
+    {
+      "name": "peer1",
+      "platform": "CISCO_IOS",
+      "config": "hostname peer1\ninterface GigabitEthernet0/0\n  ip address 10.200.13.2 255.255.255.252\ninterface Loopback0\n  ip address 10.200.3.3 255.255.255.255\nrouter bgp 65003\n  bgp router-id 10.200.3.3\n  neighbor 10.200.13.1 remote-as 65001\n  network 10.200.3.3 mask 255.255.255.255\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "questions_deep_surface_invariants",
+      "params": {},
+      "expect": {}
+    },
+    {
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "prefix_tracer",
+      "params": {
+        "prefix": "10.200.1.1/32"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "deny_bgp_export_policy",
+      "condition": "Flip RM-OUT from permit to deny so peer1 loses edge1 loopback via BGP",
+      "replace_cli": {
+        "device": "edge1",
+        "target": "route-map RM-OUT permit 10",
+        "replacement": "route-map RM-OUT deny 10"
+      },
+      "checks": [
+        {
+          "question": "prefix_tracer",
+          "params": {
+            "prefix": "10.200.1.1/32"
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}
