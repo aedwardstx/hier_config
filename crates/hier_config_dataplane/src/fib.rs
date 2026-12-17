@@ -2062,14 +2062,14 @@ impl VrfFib {
             return compile_trie_bdd_partition(
                 &self.relative.v4,
                 &self.resolved_action_sets,
+                &[],
                 false,
                 arena,
             );
         }
         let mut merged_trie = self.relative.v4.clone();
-        let mut merged_sets = self.resolved_action_sets.clone();
-        let local_offset = u32::try_from(merged_sets.len()).unwrap_or_else(|_| unreachable!());
-        merged_sets.extend(self.local_action_sets.iter().cloned());
+        let local_offset =
+            u32::try_from(self.resolved_action_sets.len()).unwrap_or_else(|_| unreachable!());
         for &(prefix, local_id) in &self.local_connected_v4 {
             merged_trie.insert_v4(
                 prefix.network().to_bits(),
@@ -2078,13 +2078,19 @@ impl VrfFib {
             );
         }
         if !self.binding.local_v4.is_empty() {
-            let accept_id = u32::try_from(merged_sets.len()).unwrap_or_else(|_| unreachable!());
-            merged_sets.push(vec![FibAction::Accept]);
+            let accept_id = local_offset
+                + u32::try_from(self.local_action_sets.len()).unwrap_or_else(|_| unreachable!());
             for &ip in &self.binding.local_v4 {
                 merged_trie.insert_v4(ip.to_bits(), 32, accept_id);
             }
         }
-        compile_trie_bdd_partition(&merged_trie, &merged_sets, false, arena)
+        compile_trie_bdd_partition(
+            &merged_trie,
+            &self.resolved_action_sets,
+            &self.local_action_sets,
+            false,
+            arena,
+        )
     }
 
     pub(crate) fn compile_ipv6_bdd_partition(
@@ -2095,14 +2101,14 @@ impl VrfFib {
             return compile_trie_bdd_partition(
                 &self.relative.v6,
                 &self.resolved_action_sets,
+                &[],
                 true,
                 arena,
             );
         }
         let mut merged_trie = self.relative.v6.clone();
-        let mut merged_sets = self.resolved_action_sets.clone();
-        let local_offset = u32::try_from(merged_sets.len()).unwrap_or_else(|_| unreachable!());
-        merged_sets.extend(self.local_action_sets.iter().cloned());
+        let local_offset =
+            u32::try_from(self.resolved_action_sets.len()).unwrap_or_else(|_| unreachable!());
         for &(prefix, local_id) in &self.local_connected_v6 {
             merged_trie.insert_v6(
                 prefix.network().to_bits(),
@@ -2111,13 +2117,19 @@ impl VrfFib {
             );
         }
         if !self.binding.local_v6.is_empty() {
-            let accept_id = u32::try_from(merged_sets.len()).unwrap_or_else(|_| unreachable!());
-            merged_sets.push(vec![FibAction::Accept]);
+            let accept_id = local_offset
+                + u32::try_from(self.local_action_sets.len()).unwrap_or_else(|_| unreachable!());
             for &ip in &self.binding.local_v6 {
                 merged_trie.insert_v6(ip.to_bits(), 128, accept_id);
             }
         }
-        compile_trie_bdd_partition(&merged_trie, &merged_sets, true, arena)
+        compile_trie_bdd_partition(
+            &merged_trie,
+            &self.resolved_action_sets,
+            &self.local_action_sets,
+            true,
+            arena,
+        )
     }
 
     /// Returns all IPv4 FIB entries sorted from most-specific (`/32`) to least-specific (`/0`).
@@ -3459,9 +3471,25 @@ fn resolved_to_fib_action(resolved: ResolvedNextHop) -> FibAction {
     }
 }
 
+fn lookup_bdd_action_set<'a>(
+    set_id: u32,
+    resolved_sets: &'a [Vec<FibAction>],
+    local_sets: &'a [Vec<FibAction>],
+) -> &'a [FibAction] {
+    let idx = set_id as usize;
+    if idx < resolved_sets.len() {
+        &resolved_sets[idx]
+    } else if idx < resolved_sets.len() + local_sets.len() {
+        &local_sets[idx - resolved_sets.len()]
+    } else {
+        &ACCEPT_ACTIONS
+    }
+}
+
 fn compile_trie_bdd_partition(
     trie: &PrefixTrie,
-    action_sets: &[Vec<FibAction>],
+    resolved_sets: &[Vec<FibAction>],
+    local_sets: &[Vec<FibAction>],
     is_v6: bool,
     arena: &mut BddArena,
 ) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError> {
@@ -3472,10 +3500,12 @@ fn compile_trie_bdd_partition(
     for (opt_id, raw_bdd) in root_entries {
         let wrapped = arena.conj_var_above(VAR_IP_VERSION, is_v6, raw_bdd)?;
         if let Some(set_id) = opt_id {
-            for action in &action_sets[set_id as usize] {
-                let prev = by_action.get(action).copied().unwrap_or(BddId::FALSE);
-                let combined = arena.or(prev, wrapped)?;
-                by_action.insert(action.clone(), combined);
+            for action in lookup_bdd_action_set(set_id, resolved_sets, local_sets) {
+                if let Some(slot) = by_action.get_mut(action) {
+                    *slot = arena.or(*slot, wrapped)?;
+                } else {
+                    by_action.insert(action.clone(), wrapped);
+                }
             }
         } else {
             no_route = wrapped;
@@ -3483,6 +3513,42 @@ fn compile_trie_bdd_partition(
     }
 
     Ok((by_action.into_iter().collect(), no_route))
+}
+
+fn wrap_unary_trie_bdd(
+    arena: &mut BddArena,
+    entries: &mut Vec<(Option<u32>, BddId)>,
+    var: u16,
+    effective: Option<u32>,
+    child_is_right: bool,
+) -> Result<(), BddLimitError> {
+    let mut found_effective = false;
+    for (k, bdd) in entries.iter_mut() {
+        if *k == effective {
+            found_effective = true;
+            *bdd = if child_is_right {
+                arena.mk_above(var, BddId::TRUE, *bdd)?
+            } else {
+                arena.mk_above(var, *bdd, BddId::TRUE)?
+            };
+        } else {
+            *bdd = if child_is_right {
+                arena.mk_above(var, BddId::FALSE, *bdd)?
+            } else {
+                arena.mk_above(var, *bdd, BddId::FALSE)?
+            };
+        }
+    }
+    if !found_effective {
+        let bdd = if child_is_right {
+            arena.mk_above(var, BddId::TRUE, BddId::FALSE)?
+        } else {
+            arena.mk_above(var, BddId::FALSE, BddId::TRUE)?
+        };
+        let pos = entries.partition_point(|&(k, _)| k < effective);
+        entries.insert(pos, (effective, bdd));
+    }
+    Ok(())
 }
 
 fn eval_trie_bdd(
@@ -3503,18 +3569,21 @@ fn eval_trie_bdd(
         return Ok(vec![(effective, BddId::TRUE)]);
     }
 
-    let left = if c0 == NO_CHILD {
-        vec![(effective, BddId::TRUE)]
-    } else {
-        eval_trie_bdd(arena, trie, c0 as usize, bit_pos + 1, effective)?
-    };
-    let right = if c1 == NO_CHILD {
-        vec![(effective, BddId::TRUE)]
-    } else {
-        eval_trie_bdd(arena, trie, c1 as usize, bit_pos + 1, effective)?
-    };
-
     let var = HeaderSpace::dst_ip_var(u16::from(bit_pos));
+    if c0 == NO_CHILD {
+        let mut right = eval_trie_bdd(arena, trie, c1 as usize, bit_pos + 1, effective)?;
+        wrap_unary_trie_bdd(arena, &mut right, var, effective, true)?;
+        return Ok(right);
+    }
+    if c1 == NO_CHILD {
+        let mut left = eval_trie_bdd(arena, trie, c0 as usize, bit_pos + 1, effective)?;
+        wrap_unary_trie_bdd(arena, &mut left, var, effective, false)?;
+        return Ok(left);
+    }
+
+    let left = eval_trie_bdd(arena, trie, c0 as usize, bit_pos + 1, effective)?;
+    let right = eval_trie_bdd(arena, trie, c1 as usize, bit_pos + 1, effective)?;
+
     let mut merged = Vec::with_capacity(left.len().max(right.len()));
     let mut i = 0usize;
     let mut j = 0usize;

@@ -19,11 +19,11 @@ use std::sync::Arc;
 
 use hier_config_core::regex_cache::MatchRegex;
 use hier_config_dataplane::{
-    BddArena, BddId, BddLimitError, BgpRoute, DEFAULT_MAX_BDD_NODES, Dataplane, FibAction, Flow,
-    FlowDisposition, HeaderSpace, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
-    Ipv6Prefix as HsIpv6Prefix, MAX_TRACEROUTE_HOPS, RibNextHop, RouteProtocol, StartLocation,
-    SymbolicReachabilityEngine, Trace, TracerouteEngine, VrfFib, canonical_prefix,
-    compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups_cow,
+    BddArena, BddId, BddLimitError, BgpRoute, CompactNextHop, DEFAULT_MAX_BDD_NODES, Dataplane,
+    FibAction, Flow, FlowDisposition, HeaderSpace, IpPrefix as HsIpPrefix,
+    Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, MAX_TRACEROUTE_HOPS, PrefixId,
+    RouteProtocol, StartLocation, SymbolicReachabilityEngine, Trace, TracerouteEngine, VrfFib,
+    canonical_prefix, compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups_cow,
 };
 use hier_config_ir::{
     AclAction, AclLine, BgpNeighbor, BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix as IrIpPrefix,
@@ -260,17 +260,6 @@ fn format_ipv6_acl_line(line: &Ipv6AclLine) -> String {
     out
 }
 
-fn format_rib_next_hop(nh: &RibNextHop) -> String {
-    match nh {
-        RibNextHop::Connected { interface } => format!("connected:{interface}"),
-        RibNextHop::Interface { interface } => interface.clone(),
-        RibNextHop::Ip { address } => address.to_string(),
-        RibNextHop::InterfaceAndIp { interface, address } => format!("{address}@{interface}"),
-        RibNextHop::Discard => "discard".to_string(),
-        RibNextHop::NextVrf { vrf } => format!("vrf:{vrf}"),
-    }
-}
-
 fn format_static_next_hop(nh: &StaticRouteNextHop) -> String {
     match nh {
         StaticRouteNextHop::Ip { address } => address.to_string(),
@@ -372,43 +361,77 @@ impl DetectLoopsQuestion {
         let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
         let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
 
-        let mut rows = Vec::new();
-        for chunk in starts.chunks(LOOP_BATCH_SIZE) {
-            let mut arena = BddArena::with_max_nodes(max_bdd_nodes);
-            let mut header_bdd = self.headers.encode(&mut arena)?;
-            if let Some(ref plan) = prune {
-                let mut scope_bdd = BddId::FALSE;
-                for &prefix in &plan.suspect_v4_prefixes {
-                    let p_bdd = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, prefix)?;
-                    scope_bdd = arena.or(scope_bdd, p_bdd)?;
+        let eval_chunk = |chunk: &[StartLocation]| -> Result<Vec<AnswerRow>, QuestionError> {
+            let mut local_rows = Vec::new();
+            for subchunk in chunk.chunks(LOOP_BATCH_SIZE) {
+                let mut arena = BddArena::with_max_nodes(max_bdd_nodes);
+                let mut header_bdd = self.headers.encode(&mut arena)?;
+                if let Some(ref plan) = prune {
+                    let mut scope_bdd = BddId::FALSE;
+                    for &prefix in &plan.suspect_v4_prefixes {
+                        let p_bdd = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, prefix)?;
+                        scope_bdd = arena.or(scope_bdd, p_bdd)?;
+                    }
+                    for &prefix in &plan.suspect_v6_prefixes {
+                        let p_bdd = HeaderSpace::encode_dst_ipv6_prefix(&mut arena, prefix)?;
+                        scope_bdd = arena.or(scope_bdd, p_bdd)?;
+                    }
+                    header_bdd = arena.and(header_bdd, scope_bdd)?;
+                    if header_bdd.is_false() {
+                        continue;
+                    }
                 }
-                for &prefix in &plan.suspect_v6_prefixes {
-                    let p_bdd = HeaderSpace::encode_dst_ipv6_prefix(&mut arena, prefix)?;
-                    scope_bdd = arena.or(scope_bdd, p_bdd)?;
-                }
-                header_bdd = arena.and(header_bdd, scope_bdd)?;
-                if header_bdd.is_false() {
-                    continue;
-                }
-            }
-            let loop_bdds = sym_engine.loop_flows_many(&mut arena, chunk, header_bdd)?;
+                let loop_bdds = sym_engine.loop_flows_many(&mut arena, subchunk, header_bdd)?;
 
-            for (start, &loop_bdd) in chunk.iter().zip(loop_bdds.iter()) {
-                if let Some(witness) = HeaderSpace::sat_flow(&arena, loop_bdd) {
-                    let loop_traces: Vec<Trace> = trace_engine
-                        .trace(start, witness)
-                        .into_iter()
-                        .filter(|t| t.disposition == FlowDisposition::Loop)
-                        .collect();
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("Flow", flow_to_value(witness))
-                            .with_value("Traces", traces_to_value(&loop_traces))
-                            .with_value("TraceCount", loop_traces.len()),
-                    );
+                for (start, &loop_bdd) in subchunk.iter().zip(loop_bdds.iter()) {
+                    if !loop_bdd.is_false()
+                        && let Some(witness) = HeaderSpace::sat_flow(&arena, loop_bdd)
+                    {
+                        let loop_traces: Vec<Trace> = trace_engine
+                            .trace(start, witness)
+                            .into_iter()
+                            .filter(|t| t.disposition == FlowDisposition::Loop)
+                            .collect();
+                        local_rows.push(
+                            AnswerRow::new()
+                                .with_value("Flow", flow_to_value(witness))
+                                .with_value("Traces", traces_to_value(&loop_traces))
+                                .with_value("TraceCount", loop_traces.len()),
+                        );
+                    }
                 }
             }
-        }
+            Ok(local_rows)
+        };
+
+        let workers = if starts.len() >= 16 {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(starts.len() / 8)
+                .max(1)
+        } else {
+            1
+        };
+
+        let rows = if workers <= 1 {
+            eval_chunk(&starts)?
+        } else {
+            let chunk_len = starts.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = starts
+                    .chunks(chunk_len)
+                    .map(|chunk| scope.spawn(move || eval_chunk(chunk)))
+                    .collect();
+                let mut combined = Vec::new();
+                for handle in handles {
+                    let part = handle
+                        .join()
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                    combined.extend(part);
+                }
+                Ok::<Vec<AnswerRow>, QuestionError>(combined)
+            })?
+        };
 
         Ok(AnswerTable::new("detect_loops", flow_traces_columns()).with_rows(rows))
     }
@@ -2213,6 +2236,7 @@ fn run_multipath_consistency(
     max_hops: Option<usize>,
     max_bdd_nodes: Option<usize>,
 ) -> Result<AnswerTable, QuestionError> {
+    const MP_BATCH_SIZE: usize = 64;
     // Quick soundness pre-check: multipath inconsistency requires at least one
     // non-symmetric ECMP FIB entry (2+ next-hops) or load-balancer VIP.
     let mut has_ecmp_or_lb = dataplane
@@ -2262,22 +2286,11 @@ fn run_multipath_consistency(
                     .all(|(s, hops)| s.len() <= 1 || hops.is_some());
                 if all_ecmp_policy_free {
                     let cache_key = (rel_ptr, first_hops_key);
-                    let scan = shared_v4_cache.entry(cache_key).or_insert_with(|| {
+                    if !shared_v4_cache.contains_key(&cache_key) {
                         let mut asymmetric = Vec::new();
                         let mut by_meeting_node: HashMap<String, Vec<hier_config_ir::Ipv4Prefix>> =
                             HashMap::new();
-                        let hops_by_id: Vec<Option<Vec<(String, String)>>> = resolved_sets
-                            .iter()
-                            .map(|s| {
-                                if s.len() > 1 {
-                                    resolve_policy_free_ecmp_first_hops(
-                                        dataplane, node_name, false, s,
-                                    )
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
+                        let hops_by_id = &cache_key.1;
                         fib.for_each_shared_v4_entry(|pfx, id| {
                             if let Some(Some(hops)) = hops_by_id.get(id as usize) {
                                 if let Some(meeting) = ecmp_reconvergence_node(
@@ -2292,11 +2305,15 @@ fn run_multipath_consistency(
                                 }
                             }
                         });
-                        SharedEcmpV4ScanResult {
-                            asymmetric,
-                            by_meeting_node,
-                        }
-                    });
+                        shared_v4_cache.insert(
+                            cache_key.clone(),
+                            SharedEcmpV4ScanResult {
+                                asymmetric,
+                                by_meeting_node,
+                            },
+                        );
+                    }
+                    let scan = &shared_v4_cache[&cache_key];
                     for &pfx in &scan.asymmetric {
                         if let Some(acts) = fib.lookup(IpAddr::V4(pfx.addr()))
                             && acts.len() > 1
@@ -2390,9 +2407,14 @@ fn run_multipath_consistency(
         }
         (local_has, local_pfxs)
     };
-    let ecmp_workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(ecmp_fibs.len());
+    let ecmp_workers = if ecmp_fibs.len() >= 16 {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(ecmp_fibs.len() / 8)
+            .max(1)
+    } else {
+        1
+    };
     if ecmp_workers <= 1 {
         let (h, pfxs) = check_ecmp_chunk(&ecmp_fibs);
         has_ecmp_or_lb |= h;
@@ -2450,39 +2472,37 @@ fn run_multipath_consistency(
     };
 
     let eval_chunk = |chunk: &[StartLocation]| -> Result<Vec<AnswerRow>, QuestionError> {
-        let mut arena = BddArena::with_max_nodes(budget);
-        let mut header_bdd = effective_headers.encode(&mut arena)?;
         let mut local_rows = Vec::new();
-        for start in chunk {
-            // Periodically recycle the append-only arena on large topologies so
-            // independent start locations never exhaust the node budget.
-            if arena.node_count() > budget / 2 {
-                arena = BddArena::with_max_nodes(budget);
-                header_bdd = effective_headers.encode(&mut arena)?;
-            }
-            let result = sym_engine.reachability(&mut arena, start, header_bdd)?;
-            let success_bdd = result.union_for(&mut arena, &SUCCESS_DISPOSITIONS)?;
-            if success_bdd.is_false() {
-                continue;
-            }
-            let failure_bdd = result.union_for(&mut arena, &FAILURE_DISPOSITIONS)?;
-            if failure_bdd.is_false() {
-                continue;
-            }
-            let inconsistent_bdd = arena.and(success_bdd, failure_bdd)?;
-            if let Some(witness) = HeaderSpace::sat_flow(&arena, inconsistent_bdd) {
-                let traces = trace_engine.trace(start, witness);
-                let has_success = traces.iter().any(|t| t.disposition.is_successful());
-                let has_failure = traces
-                    .iter()
-                    .any(|t| FAILURE_DISPOSITIONS.contains(&t.disposition));
-                if has_success && has_failure {
-                    local_rows.push(
-                        AnswerRow::new()
-                            .with_value("Flow", flow_to_value(witness))
-                            .with_value("Traces", traces_to_value(&traces))
-                            .with_value("TraceCount", traces.len()),
-                    );
+        for subchunk in chunk.chunks(MP_BATCH_SIZE) {
+            let mut arena = BddArena::with_max_nodes(budget);
+            let header_bdd = effective_headers.encode(&mut arena)?;
+            let results = sym_engine.reachability_many(&mut arena, subchunk, header_bdd)?;
+            for (start, result) in subchunk.iter().zip(results.iter()) {
+                let success_bdd = result.union_for(&mut arena, &SUCCESS_DISPOSITIONS)?;
+                if success_bdd.is_false() {
+                    continue;
+                }
+                let failure_bdd = result.union_for(&mut arena, &FAILURE_DISPOSITIONS)?;
+                if failure_bdd.is_false() {
+                    continue;
+                }
+                let inconsistent_bdd = arena.and(success_bdd, failure_bdd)?;
+                if !inconsistent_bdd.is_false()
+                    && let Some(witness) = HeaderSpace::sat_flow(&arena, inconsistent_bdd)
+                {
+                    let traces = trace_engine.trace(start, witness);
+                    let has_success = traces.iter().any(|t| t.disposition.is_successful());
+                    let has_failure = traces
+                        .iter()
+                        .any(|t| FAILURE_DISPOSITIONS.contains(&t.disposition));
+                    if has_success && has_failure {
+                        local_rows.push(
+                            AnswerRow::new()
+                                .with_value("Flow", flow_to_value(witness))
+                                .with_value("Traces", traces_to_value(&traces))
+                                .with_value("TraceCount", traces.len()),
+                        );
+                    }
                 }
             }
         }
@@ -3472,9 +3492,19 @@ fn trace_backup_bgp_for_vrf(
     node_name: &str,
     vrf: &str,
     target: IrIpPrefix,
+    target_prefix_id: Option<PrefixId>,
     target_str: &str,
     rows: &mut Vec<AnswerRow>,
 ) {
+    let Some(pid) = target_prefix_id else {
+        return;
+    };
+    let has_bgp_best = dataplane
+        .packed_bgp_routes(node_name, vrf)
+        .is_some_and(|tbl| !tbl.lookup_prefix_id(pid).is_empty());
+    if !has_bgp_best {
+        return;
+    }
     let Some(backup_map) = dataplane.backup_bgp_routes(node_name, vrf) else {
         return;
     };
@@ -3493,6 +3523,38 @@ fn trace_backup_bgp_for_vrf(
                 .with_value("Decision", "backup")
                 .with_value("Reason", "lost_bgp_best_path"),
         );
+    }
+}
+
+fn format_compact_next_hop(
+    nh: CompactNextHop,
+    ifaces: &[String],
+    neighbors: &[IpAddr],
+    next_vrfs: &[String],
+) -> Option<String> {
+    match nh {
+        CompactNextHop::Connected { iface } => {
+            let name = ifaces.get(usize::from(iface.0)).map_or("", String::as_str);
+            Some(format!("connected:{name}"))
+        }
+        CompactNextHop::Forward { iface, neighbor } => {
+            let name = ifaces.get(usize::from(iface.0)).map_or("", String::as_str);
+            if neighbor.is_none() {
+                Some(name.to_owned())
+            } else if let Some(&addr) = neighbors.get(usize::from(neighbor.0)) {
+                Some(format!("{addr}@{name}"))
+            } else {
+                Some(name.to_owned())
+            }
+        }
+        CompactNextHop::Ip { neighbor } => neighbors
+            .get(usize::from(neighbor.0))
+            .map(ToString::to_string),
+        CompactNextHop::Discard => Some("discard".to_string()),
+        CompactNextHop::NextVrf { vrf } => {
+            let name = next_vrfs.get(usize::from(vrf.0)).map_or("", String::as_str);
+            Some(format!("vrf:{name}"))
+        }
     }
 }
 
@@ -3515,29 +3577,49 @@ fn trace_rib_routes_for_node(
             if !matches_filter_list(vrf_filter, vrf) {
                 continue;
             }
-            if let Some(pid) = target_prefix_id
-                && !packed_rib.lookup_prefix_id(pid).is_empty()
-            {
-                let vrf_rib = packed_rib.to_vrf_rib(arena);
-                if let Some(rib_routes) = vrf_rib.routes().get(&target) {
-                    for route in rib_routes {
-                        if route.protocol == RouteProtocol::Static {
-                            installed_static_vrfs.insert(vrf.clone());
+            if let Some(pid) = target_prefix_id {
+                let entries = packed_rib.lookup_prefix_id(pid);
+                if !entries.is_empty() {
+                    let ifaces = packed_rib.ifaces();
+                    let neighbors = packed_rib.neighbors();
+                    let next_vrfs = packed_rib.next_vrfs();
+                    for entry in entries {
+                        let proto = entry.protocol();
+                        let Some(nhs) = arena.next_hop_groups.get(entry.nh_group) else {
+                            continue;
+                        };
+                        for &nh in nhs {
+                            let Some(nh_str) =
+                                format_compact_next_hop(nh, ifaces, neighbors, next_vrfs)
+                            else {
+                                continue;
+                            };
+                            if proto == RouteProtocol::Static {
+                                installed_static_vrfs.insert(vrf.clone());
+                            }
+                            rows.push(
+                                AnswerRow::new()
+                                    .with_value("Node", node_name)
+                                    .with_value("VRF", vrf.as_str())
+                                    .with_value("Prefix", target_str)
+                                    .with_value("Protocol", route_protocol_name(proto))
+                                    .with_value("Next_Hop", nh_str)
+                                    .with_value("Decision", "installed")
+                                    .with_value("Reason", rib_install_reason(proto)),
+                            );
                         }
-                        rows.push(
-                            AnswerRow::new()
-                                .with_value("Node", node_name)
-                                .with_value("VRF", vrf.as_str())
-                                .with_value("Prefix", target_str)
-                                .with_value("Protocol", route_protocol_name(route.protocol))
-                                .with_value("Next_Hop", format_rib_next_hop(&route.next_hop))
-                                .with_value("Decision", "installed")
-                                .with_value("Reason", rib_install_reason(route.protocol)),
-                        );
                     }
                 }
             }
-            trace_backup_bgp_for_vrf(dataplane, node_name, vrf, target, target_str, rows);
+            trace_backup_bgp_for_vrf(
+                dataplane,
+                node_name,
+                vrf,
+                target,
+                target_prefix_id,
+                target_str,
+                rows,
+            );
         }
     }
 

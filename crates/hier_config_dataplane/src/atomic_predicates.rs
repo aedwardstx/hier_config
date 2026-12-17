@@ -16,7 +16,7 @@
 //!    of base atoms touched by modified policies without mutating `production` or
 //!    `intended/composite`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -75,9 +75,9 @@ impl DecTableV4 {
     /// trie at most once.
     pub fn from_dataplane(dataplane: &Dataplane) -> Self {
         let mut seen_rel: FxHashSet<usize> = FxHashSet::default();
-        let mut cut_set: FxHashSet<u64> = FxHashSet::default();
-        cut_set.insert(0);
-        cut_set.insert(u64::from(u32::MAX) + 1);
+        let mut cuts: Vec<u64> = Vec::with_capacity(256);
+        cuts.push(0);
+        cuts.push(u64::from(u32::MAX) + 1);
 
         for vrf_fibs in dataplane.fibs().values() {
             for fib in vrf_fibs.values() {
@@ -85,27 +85,27 @@ impl DecTableV4 {
                 if seen_rel.insert(rel_ptr) {
                     fib.for_each_shared_v4_entry(|pfx, _| {
                         let (lo, hi) = ipv4_bounds(pfx);
-                        cut_set.insert(u64::from(lo));
-                        cut_set.insert(u64::from(hi) + 1);
+                        cuts.push(u64::from(lo));
+                        cuts.push(u64::from(hi) + 1);
                     });
                 }
                 for (pfx, _) in fib.local_v4_overlay_entries() {
                     let (lo, hi) = ipv4_bounds(pfx);
-                    cut_set.insert(u64::from(lo));
-                    cut_set.insert(u64::from(hi) + 1);
+                    cuts.push(u64::from(lo));
+                    cuts.push(u64::from(hi) + 1);
                 }
             }
         }
         for host in dataplane.snapshot().hosts().values() {
             for pfx in &host.ipv4_addresses {
                 let bits = u64::from(pfx.addr().to_bits());
-                cut_set.insert(bits);
-                cut_set.insert(bits + 1);
+                cuts.push(bits);
+                cuts.push(bits + 1);
             }
         }
 
-        let mut cuts: Vec<u64> = cut_set.into_iter().collect();
         cuts.sort_unstable();
+        cuts.dedup();
 
         let mut intervals = Vec::with_capacity(cuts.len().saturating_sub(1));
         for pair in cuts.windows(2) {
@@ -160,14 +160,14 @@ impl DecTableV6 {
     /// walking each unique shared [`crate::fib::RelativeVrfFib`] trie at most once.
     pub fn from_dataplane(dataplane: &Dataplane) -> Self {
         let mut seen_rel: FxHashSet<usize> = FxHashSet::default();
-        let mut start_set: FxHashSet<u128> = FxHashSet::default();
-        start_set.insert(0);
+        let mut starts: Vec<u128> = Vec::with_capacity(256);
+        starts.push(0);
 
         let mut push_pfx = |pfx: IrIpv6Prefix| {
             let (lo, hi) = ipv6_bounds(pfx);
-            start_set.insert(lo);
+            starts.push(lo);
             if let Some(after) = hi.checked_add(1) {
-                start_set.insert(after);
+                starts.push(after);
             }
         };
 
@@ -195,8 +195,8 @@ impl DecTableV6 {
             }
         }
 
-        let mut starts: Vec<u128> = start_set.into_iter().collect();
         starts.sort_unstable();
+        starts.dedup();
 
         let mut intervals = Vec::with_capacity(starts.len());
         for i in 0..starts.len() {
@@ -662,9 +662,9 @@ impl<'a> FactoredReachabilityEngine<'a> {
 
         let dec_table = DecTableV4::from_dataplane(self.dataplane);
 
-        let mut unique_acls: BTreeMap<usize, Vec<AclCacheEntry>> = BTreeMap::new();
+        let mut unique_acls: FxHashMap<usize, Vec<AclCacheEntry>> = FxHashMap::default();
         let mut acl_pred_ids: Vec<FddId> = Vec::new();
-        let mut device_acl_pred_idx: FxHashMap<(String, String), usize> = FxHashMap::default();
+        let mut device_acl_pred_idx: FxHashMap<(&str, &str), usize> = FxHashMap::default();
 
         for (node_name, dev) in self.dataplane.snapshot().devices() {
             let applied: FxHashSet<&str> = dev
@@ -695,7 +695,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                     bucket.push((expanded.lines.clone(), idx));
                     idx
                 };
-                device_acl_pred_idx.insert((node_name.clone(), acl_name.clone()), pred_idx);
+                device_acl_pred_idx.insert((node_name.as_str(), acl_name.as_str()), pred_idx);
             }
         }
 
@@ -733,9 +733,9 @@ impl<'a> FactoredReachabilityEngine<'a> {
 
         let dec_table = DecTableV6::from_dataplane(self.dataplane);
 
-        let mut unique_acls: BTreeMap<usize, Vec<Ipv6AclCacheEntry>> = BTreeMap::new();
+        let mut unique_acls: FxHashMap<usize, Vec<Ipv6AclCacheEntry>> = FxHashMap::default();
         let mut acl_pred_ids: Vec<FddId> = Vec::new();
-        let mut device_acl_pred_idx: FxHashMap<(String, String), usize> = FxHashMap::default();
+        let mut device_acl_pred_idx: FxHashMap<(&str, &str), usize> = FxHashMap::default();
 
         for (node_name, dev) in self.dataplane.snapshot().devices() {
             let applied: FxHashSet<&str> = dev
@@ -766,7 +766,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                     bucket.push((expanded.lines.clone(), idx));
                     idx
                 };
-                device_acl_pred_idx.insert((node_name.clone(), acl_name.clone()), pred_idx);
+                device_acl_pred_idx.insert((node_name.as_str(), acl_name.as_str()), pred_idx);
             }
         }
 
@@ -792,7 +792,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
         fdd_arena: FddArena,
         header_fdd: FddId,
         acl_pred_ids: &[FddId],
-        device_acl_pred_idx: &FxHashMap<(String, String), usize>,
+        device_acl_pred_idx: &FxHashMap<(&str, &str), usize>,
     ) -> FactoredReachabilityResult {
         let mut witnesses = BTreeMap::new();
 
@@ -805,7 +805,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
         // Propagate `(DecBitSet, AtomBitSet)` across the L3 forwarding graph.
         let mut disp_pairs: BTreeMap<FlowDisposition, Vec<(AtomBitSet, AtomBitSet)>> =
             BTreeMap::new();
-        let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut visited: Vec<(String, String)> = Vec::with_capacity(8);
         let mut seen_decs: FxHashMap<(String, String, Option<String>, AtomBitSet), AtomBitSet> =
             FxHashMap::default();
 
@@ -859,32 +859,25 @@ impl<'a> FactoredReachabilityEngine<'a> {
         decs: &AtomBitSet,
         atoms: &AtomBitSet,
         depth: usize,
-        visited: &mut BTreeSet<(String, String)>,
+        visited: &mut Vec<(String, String)>,
         seen_decs: &mut FxHashMap<(String, String, Option<String>, AtomBitSet), AtomBitSet>,
         dec_table: DecTableRef<'_>,
         all_owned_decs: &AtomBitSet,
         basis: &PolicyApBasis,
-        device_acl_pred_idx: &FxHashMap<(String, String), usize>,
+        device_acl_pred_idx: &FxHashMap<(&str, &str), usize>,
         disp_pairs: &mut BTreeMap<FlowDisposition, Vec<(AtomBitSet, AtomBitSet)>>,
     ) {
         if decs.is_empty() || atoms.is_empty() {
             return;
         }
-        if depth >= self.max_hops {
+        if depth >= self.max_hops || visited.iter().any(|(n, v)| n == node && v == vrf) {
             disp_pairs
                 .entry(FlowDisposition::Loop)
                 .or_default()
                 .push((decs.clone(), atoms.clone()));
             return;
         }
-        let visit_key = (node.to_owned(), vrf.to_owned());
-        if !visited.insert(visit_key.clone()) {
-            disp_pairs
-                .entry(FlowDisposition::Loop)
-                .or_default()
-                .push((decs.clone(), atoms.clone()));
-            return;
-        }
+        visited.push((node.to_owned(), vrf.to_owned()));
 
         // Skip DECs already explored at this `(node, vrf, ingress_iface, atoms)`
         // state (checked after `visited` so true routing loops are still detected).
@@ -897,7 +890,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
         let active_decs = if let Some(prev) = seen_decs.get_mut(&memo_key) {
             let novel = decs.diff(prev);
             if novel.is_empty() {
-                visited.remove(&visit_key);
+                visited.pop();
                 return;
             }
             prev.union_with(&novel);
@@ -916,8 +909,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                 .device(node)
                 .and_then(|d| d.model.interfaces.get(in_if))
                 .and_then(|i| dec_table.ingress_acl_name(i))
-            && let Some(&pred_idx) =
-                device_acl_pred_idx.get(&(node.to_owned(), acl_name.to_owned()))
+            && let Some(&pred_idx) = device_acl_pred_idx.get(&(node, acl_name))
         {
             let permit_bits = basis.predicate_bitset(pred_idx);
             let denied = active_atoms.diff(permit_bits);
@@ -929,7 +921,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
             }
             active_atoms = active_atoms.and(permit_bits);
             if active_atoms.is_empty() {
-                visited.remove(&visit_key);
+                visited.pop();
                 return;
             }
         }
@@ -1108,7 +1100,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                 .push((unmatched, active_atoms));
         }
 
-        visited.remove(&visit_key);
+        visited.pop();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1120,7 +1112,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
         atoms: &AtomBitSet,
         dec_table: DecTableRef<'_>,
         basis: &PolicyApBasis,
-        device_acl_pred_idx: &FxHashMap<(String, String), usize>,
+        device_acl_pred_idx: &FxHashMap<(&str, &str), usize>,
         disp_pairs: &mut BTreeMap<FlowDisposition, Vec<(AtomBitSet, AtomBitSet)>>,
     ) -> AtomBitSet {
         if let Some(acl_name) = self
@@ -1129,8 +1121,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
             .device(node)
             .and_then(|d| d.model.interfaces.get(egress_iface))
             .and_then(|i| dec_table.egress_acl_name(i))
-            && let Some(&pred_idx) =
-                device_acl_pred_idx.get(&(node.to_owned(), acl_name.to_owned()))
+            && let Some(&pred_idx) = device_acl_pred_idx.get(&(node, acl_name))
         {
             let permit_bits = basis.predicate_bitset(pred_idx);
             let denied = atoms.diff(permit_bits);

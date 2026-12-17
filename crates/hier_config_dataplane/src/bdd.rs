@@ -19,15 +19,13 @@
 use std::error::Error;
 use std::fmt;
 
-use hier_config_simd::{
-    CTRL_EMPTY, SWISSTABLE_GROUP_WIDTH, probe_empty_group16_simd, probe_h2_group16_simd,
-};
 use rustc_hash::FxHashMap;
 
-const INITIAL_BUCKET_CAP: usize = 1024;
-const INITIAL_APPLY_CAP: usize = 1 << 12;
+const INITIAL_BUCKET_CAP: usize = 256;
+const INITIAL_APPLY_CAP: usize = 1 << 10;
 const MAX_APPLY_CAP: usize = 1 << 19; // 524,288 entries (~6 MiB hard cap)
 const EMPTY_SLOT: u32 = u32::MAX;
+const CTRL_EMPTY_WORD: u64 = 0x8080_8080_8080_8080;
 
 /// Variable index in a [`BddArena`]. Smaller indices appear closer to the root.
 pub type BddVar = u16;
@@ -156,7 +154,7 @@ impl IteCacheEntry {
 #[derive(Debug, Clone)]
 pub struct BddArena {
     nodes: Vec<BddNode>,
-    ctrl: Vec<u8>,
+    ctrl: Vec<u64>,
     slots: Vec<u32>,
     free_slots: Vec<u32>,
     live_nodes: usize,
@@ -199,7 +197,7 @@ impl BddArena {
         let apply_cap = INITIAL_APPLY_CAP.min(max_nodes.next_power_of_two().max(64));
         Self {
             nodes,
-            ctrl: vec![CTRL_EMPTY; table_cap],
+            ctrl: vec![CTRL_EMPTY_WORD; table_cap >> 3],
             slots: vec![EMPTY_SLOT; table_cap],
             free_slots: Vec::new(),
             live_nodes: 0,
@@ -266,7 +264,7 @@ impl BddArena {
         let epoch = self.advance_gc_epoch();
         self.mark_reachable_slots(pinned_prefix, roots, epoch);
 
-        self.ctrl.fill(CTRL_EMPTY);
+        self.ctrl.fill(CTRL_EMPTY_WORD);
         self.slots.fill(EMPTY_SLOT);
         self.clear_apply_caches();
 
@@ -306,9 +304,16 @@ impl BddArena {
     fn mark_reachable_slots(&mut self, pinned_prefix: usize, roots: &[BddId], epoch: u16) {
         let mut stack: Vec<u32> = Vec::with_capacity(roots.len().saturating_mul(2));
         if pinned_prefix > 1 {
-            for (i, &c) in self.ctrl.iter().enumerate() {
-                if c != CTRL_EMPTY && (self.slots[i] as usize) < pinned_prefix {
-                    stack.push(self.slots[i]);
+            for (g, &w) in self.ctrl.iter().enumerate() {
+                let mut occ = (!w) & CTRL_EMPTY_WORD;
+                let base = g << 3;
+                while occ != 0 {
+                    let offset = (occ.trailing_zeros() >> 3) as usize;
+                    occ &= occ - 1;
+                    let slot = self.slots[base + offset];
+                    if (slot as usize) < pinned_prefix {
+                        stack.push(slot);
+                    }
                 }
             }
         }
@@ -477,28 +482,75 @@ impl BddArena {
     /// # Errors
     /// Returns [`BddLimitError`] if allocating new nodes would exceed `max_nodes`.
     pub fn and(&mut self, a: BddId, b: BddId) -> Result<BddId, BddLimitError> {
-        if a.is_false() || b.is_false() || a == b.negate() {
+        if a.0 == 0 || b.0 == 0 || (a.0 ^ b.0) == 1 {
             return Ok(BddId::FALSE);
         }
-        if a.is_true() {
+        if a.0 == 1 {
             return Ok(b);
         }
-        if b.is_true() || a == b {
+        if b.0 == 1 || a.0 == b.0 {
             return Ok(a);
         }
-        let (ka, kb) = ordered_pair(a, b);
-        let slot = hash_pair(ka, kb) & (self.and_cache.len() - 1);
+        let (ka, kb) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        let h = hash_pair(ka, kb);
+        let slot = h & (self.and_cache.len() - 1);
         let entry = self.and_cache[slot];
         if entry.a == ka && entry.b == kb {
             return Ok(entry.res);
         }
-        let top = self.top_var_two(a, b);
-        let (a_lo, a_hi) = self.split(a, top);
-        let (b_lo, b_hi) = self.split(b, top);
-        let low = self.and(a_lo, b_lo)?;
-        let high = self.and(a_hi, b_hi)?;
+        let na = self.nodes[(a.0 >> 1) as usize];
+        let nb = self.nodes[(b.0 >> 1) as usize];
+        let (top, a_lo, a_hi, b_lo, b_hi) = match na.var.cmp(&nb.var) {
+            std::cmp::Ordering::Less => {
+                let (al, ah) = if (a.0 & 1) != 0 {
+                    (BddId(na.low.0 ^ 1), BddId(na.high.0 ^ 1))
+                } else {
+                    (na.low, na.high)
+                };
+                (na.var, al, ah, b, b)
+            }
+            std::cmp::Ordering::Greater => {
+                let (bl, bh) = if (b.0 & 1) != 0 {
+                    (BddId(nb.low.0 ^ 1), BddId(nb.high.0 ^ 1))
+                } else {
+                    (nb.low, nb.high)
+                };
+                (nb.var, a, a, bl, bh)
+            }
+            std::cmp::Ordering::Equal => {
+                let (al, ah) = if (a.0 & 1) != 0 {
+                    (BddId(na.low.0 ^ 1), BddId(na.high.0 ^ 1))
+                } else {
+                    (na.low, na.high)
+                };
+                let (bl, bh) = if (b.0 & 1) != 0 {
+                    (BddId(nb.low.0 ^ 1), BddId(nb.high.0 ^ 1))
+                } else {
+                    (nb.low, nb.high)
+                };
+                (na.var, al, ah, bl, bh)
+            }
+        };
+        let low = if a_lo.0 == 0 || b_lo.0 == 0 || (a_lo.0 ^ b_lo.0) == 1 {
+            BddId::FALSE
+        } else if a_lo.0 == 1 {
+            b_lo
+        } else if b_lo.0 == 1 || a_lo.0 == b_lo.0 {
+            a_lo
+        } else {
+            self.and(a_lo, b_lo)?
+        };
+        let high = if a_hi.0 == 0 || b_hi.0 == 0 || (a_hi.0 ^ b_hi.0) == 1 {
+            BddId::FALSE
+        } else if a_hi.0 == 1 {
+            b_hi
+        } else if b_hi.0 == 1 || a_hi.0 == b_hi.0 {
+            a_hi
+        } else {
+            self.and(a_hi, b_hi)?
+        };
         let res = self.mk(top, low, high)?;
-        let write_slot = hash_pair(ka, kb) & (self.and_cache.len() - 1);
+        let write_slot = h & (self.and_cache.len() - 1);
         self.and_cache[write_slot] = BinaryCacheEntry { a: ka, b: kb, res };
         Ok(res)
     }
@@ -622,6 +674,9 @@ impl BddArena {
         var: BddVar,
         value: bool,
     ) -> Result<BddId, BddLimitError> {
+        if id.is_terminal() || self.nodes[id.index()].var > var {
+            return Ok(id);
+        }
         let mut cache = FxHashMap::default();
         self.restrict_inner(id, var, value, &mut cache)
     }
@@ -631,7 +686,25 @@ impl BddArena {
     /// # Errors
     /// Returns [`BddLimitError`] if allocating new nodes would exceed `max_nodes`.
     pub fn exists_var(&mut self, id: BddId, var: BddVar) -> Result<BddId, BddLimitError> {
-        self.exists(id, &[var])
+        self.exists_range(id, var, var.saturating_add(1))
+    }
+
+    /// Existentially quantifies all variables in the contiguous half-open range
+    /// `start_var..end_var` out of `id` without allocating or sorting a variable slice.
+    ///
+    /// # Errors
+    /// Returns [`BddLimitError`] if allocating new nodes would exceed `max_nodes`.
+    pub(crate) fn exists_range(
+        &mut self,
+        id: BddId,
+        start_var: BddVar,
+        end_var: BddVar,
+    ) -> Result<BddId, BddLimitError> {
+        if id.is_terminal() || start_var >= end_var || self.nodes[id.index()].var >= end_var {
+            return Ok(id);
+        }
+        let mut cache = FxHashMap::default();
+        self.exists_range_inner(id, start_var, end_var, &mut cache)
     }
 
     /// Existentially quantifies all variables in `vars` out of `id`.
@@ -643,6 +716,9 @@ impl BddArena {
     pub fn exists(&mut self, id: BddId, vars: &[BddVar]) -> Result<BddId, BddLimitError> {
         if id.is_terminal() || vars.is_empty() {
             return Ok(id);
+        }
+        if is_contiguous_ascending(vars) {
+            return self.exists_range(id, vars[0], vars[vars.len() - 1].saturating_add(1));
         }
         let mut sorted = vars.to_vec();
         sorted.sort_unstable();
@@ -822,6 +898,49 @@ impl BddArena {
         Ok(res)
     }
 
+    fn exists_range_inner(
+        &mut self,
+        id: BddId,
+        start_var: BddVar,
+        end_var: BddVar,
+        cache: &mut FxHashMap<BddId, BddId>,
+    ) -> Result<BddId, BddLimitError> {
+        if id.is_terminal() {
+            return Ok(id);
+        }
+        let node = self.nodes[(id.0 >> 1) as usize];
+        if node.var >= end_var {
+            return Ok(id);
+        }
+        if let Some(&cached) = cache.get(&id) {
+            return Ok(cached);
+        }
+        let (node_low, node_high) = if (id.0 & 1) != 0 {
+            (BddId(node.low.0 ^ 1), BddId(node.high.0 ^ 1))
+        } else {
+            (node.low, node.high)
+        };
+        let res = if node.var >= start_var {
+            if node_low.0 == 1 || node_high.0 == 1 {
+                BddId::TRUE
+            } else {
+                let low = self.exists_range_inner(node_low, start_var, end_var, cache)?;
+                if low.0 == 1 {
+                    BddId::TRUE
+                } else {
+                    let high = self.exists_range_inner(node_high, start_var, end_var, cache)?;
+                    self.or(low, high)?
+                }
+            }
+        } else {
+            let low = self.exists_range_inner(node_low, start_var, end_var, cache)?;
+            let high = self.exists_range_inner(node_high, start_var, end_var, cache)?;
+            self.mk(node.var, low, high)?
+        };
+        cache.insert(id, res);
+        Ok(res)
+    }
+
     fn exists_sorted(
         &mut self,
         id: BddId,
@@ -912,12 +1031,19 @@ impl BddArena {
             });
         }
 
-        if self.live_nodes.saturating_mul(4) >= self.ctrl.len().saturating_mul(3) {
+        if self.live_nodes.saturating_mul(4) >= self.slots.len().saturating_mul(3) {
             self.rehash_unique_table();
             self.maybe_grow_apply_caches();
         }
 
+        let new_node = BddNode {
+            var,
+            mark_gen: self.gc_gen,
+            low: c_low,
+            high: c_high,
+        };
         let slot = if let Some(recycled) = self.free_slots.pop() {
+            self.nodes[recycled as usize] = new_node;
             recycled
         } else {
             let next_idx = self.nodes.len();
@@ -934,20 +1060,8 @@ impl BddArena {
                     attempted: self.live_nodes.saturating_add(1),
                 });
             }
-            self.nodes.push(BddNode {
-                var: 0,
-                mark_gen: 0,
-                low: BddId::FALSE,
-                high: BddId::FALSE,
-            });
+            self.nodes.push(new_node);
             raw_slot
-        };
-
-        self.nodes[slot as usize] = BddNode {
-            var,
-            mark_gen: self.gc_gen,
-            low: c_low,
-            high: c_high,
         };
         Self::insert_unique_slot(&mut self.ctrl, &mut self.slots, hash, slot);
         self.live_nodes += 1;
@@ -958,26 +1072,25 @@ impl BddArena {
 
     fn find_unique_slot(&self, hash: u64, var: BddVar, low: BddId, high: BddId) -> Option<u32> {
         let tag = h2_tag(hash);
-        let group_mask = (self.ctrl.len() / SWISSTABLE_GROUP_WIDTH) - 1;
+        let tag_splat = u64::from(tag).wrapping_mul(0x0101_0101_0101_0101);
+        let group_mask = self.ctrl.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
-        let mut group = ((hash as usize) >> 4) & group_mask;
+        let mut group = ((hash as usize) >> 3) & group_mask;
         let mut step = 0usize;
         loop {
-            let base = group * SWISSTABLE_GROUP_WIDTH;
-            let ctrl_group: &[u8; 16] = self.ctrl[base..base + SWISSTABLE_GROUP_WIDTH]
-                .try_into()
-                .unwrap_or_else(|_| unreachable!());
-            let mut matches = probe_h2_group16_simd(ctrl_group, tag);
-            while matches != 0 {
-                let offset = matches.trailing_zeros() as usize;
-                matches &= matches - 1;
+            let w = self.ctrl[group];
+            let base = group << 3;
+            let mut m = swar_eq_mask_8(w, tag_splat);
+            while m != 0 {
+                let offset = (m.trailing_zeros() >> 3) as usize;
+                m &= m - 1;
                 let slot = self.slots[base + offset];
                 let n = self.nodes[slot as usize];
                 if n.var == var && n.low == low && n.high == high {
                     return Some(slot);
                 }
             }
-            if probe_empty_group16_simd(ctrl_group) != 0 {
+            if (w & CTRL_EMPTY_WORD) != 0 {
                 return None;
             }
             step += 1;
@@ -985,22 +1098,20 @@ impl BddArena {
         }
     }
 
-    fn insert_unique_slot(ctrl: &mut [u8], slots: &mut [u32], hash: u64, slot: u32) {
+    fn insert_unique_slot(ctrl: &mut [u64], slots: &mut [u32], hash: u64, slot: u32) {
         let tag = h2_tag(hash);
-        let group_mask = (ctrl.len() / SWISSTABLE_GROUP_WIDTH) - 1;
+        let group_mask = ctrl.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
-        let mut group = ((hash as usize) >> 4) & group_mask;
+        let mut group = ((hash as usize) >> 3) & group_mask;
         let mut step = 0usize;
         loop {
-            let base = group * SWISSTABLE_GROUP_WIDTH;
-            let ctrl_group: &[u8; 16] = ctrl[base..base + SWISSTABLE_GROUP_WIDTH]
-                .try_into()
-                .unwrap_or_else(|_| unreachable!());
-            let empty_mask = probe_empty_group16_simd(ctrl_group);
-            if empty_mask != 0 {
-                let offset = empty_mask.trailing_zeros() as usize;
-                ctrl[base + offset] = tag;
-                slots[base + offset] = slot;
+            let w = ctrl[group];
+            let empty = w & CTRL_EMPTY_WORD;
+            if empty != 0 {
+                let offset = (empty.trailing_zeros() >> 3) as usize;
+                let shift = offset << 3;
+                ctrl[group] = (w & !(0xFFu64 << shift)) | (u64::from(tag) << shift);
+                slots[(group << 3) + offset] = slot;
                 return;
             }
             step += 1;
@@ -1009,12 +1120,16 @@ impl BddArena {
     }
 
     fn rehash_unique_table(&mut self) {
-        let new_len = self.ctrl.len().saturating_mul(2);
-        let mut new_ctrl = vec![CTRL_EMPTY; new_len];
-        let mut new_slots = vec![EMPTY_SLOT; new_len];
-        for (i, &c) in self.ctrl.iter().enumerate() {
-            if c != CTRL_EMPTY {
-                let slot = self.slots[i];
+        let new_slots_len = self.slots.len().saturating_mul(2);
+        let mut new_ctrl = vec![CTRL_EMPTY_WORD; new_slots_len >> 3];
+        let mut new_slots = vec![EMPTY_SLOT; new_slots_len];
+        for (g, &w) in self.ctrl.iter().enumerate() {
+            let mut occ = (!w) & CTRL_EMPTY_WORD;
+            let base = g << 3;
+            while occ != 0 {
+                let offset = (occ.trailing_zeros() >> 3) as usize;
+                occ &= occ - 1;
+                let slot = self.slots[base + offset];
                 let node = self.nodes[slot as usize];
                 let hash = hash_node(node.var, node.low, node.high);
                 Self::insert_unique_slot(&mut new_ctrl, &mut new_slots, hash, slot);
@@ -1083,6 +1198,25 @@ impl BddArena {
             (id, id)
         }
     }
+}
+
+const fn swar_eq_mask_8(word: u64, tag_splat: u64) -> u64 {
+    let x = word ^ tag_splat;
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+fn is_contiguous_ascending(vars: &[BddVar]) -> bool {
+    if vars.is_empty() {
+        return false;
+    }
+    let start = vars[0];
+    for (i, &v) in vars.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        if i > usize::from(BddVar::MAX) || v != start.saturating_add(i as BddVar) {
+            return false;
+        }
+    }
+    true
 }
 
 const fn ordered_pair(a: BddId, b: BddId) -> (BddId, BddId) {

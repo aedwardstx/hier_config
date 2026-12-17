@@ -1949,6 +1949,8 @@ struct CachedBgpNhLpm {
 struct BgpNhResolutionCache {
     igp_cost: FxHashMap<IpAddr, Option<u32>>,
     lpm: FxHashMap<IpAddr, Option<CachedBgpNhLpm>>,
+    local_active_ip: FxHashMap<IpAddr, bool>,
+    egress_iface: FxHashMap<IpAddr, Option<String>>,
 }
 
 impl BgpNhResolutionCache {
@@ -1956,12 +1958,39 @@ impl BgpNhResolutionCache {
         Self {
             igp_cost: FxHashMap::default(),
             lpm: FxHashMap::default(),
+            local_active_ip: FxHashMap::default(),
+            egress_iface: FxHashMap::default(),
         }
     }
 
     fn clear(&mut self) {
         self.igp_cost.clear();
         self.lpm.clear();
+        self.local_active_ip.clear();
+        self.egress_iface.clear();
+    }
+
+    fn is_local_active_ip(&mut self, config: &NeutralConfig, vrf: &str, ip: IpAddr) -> bool {
+        *self
+            .local_active_ip
+            .entry(ip)
+            .or_insert_with(|| is_local_active_interface_ip(config, vrf, ip))
+    }
+
+    fn resolve_egress_iface(
+        &mut self,
+        local_rib: Option<&PackedVrfRib>,
+        route_arena: &RouteArena,
+        ip: IpAddr,
+    ) -> Option<&str> {
+        self.egress_iface
+            .entry(ip)
+            .or_insert_with(|| {
+                local_rib
+                    .and_then(|rib| resolve_ip_egress_interface(rib, route_arena, ip))
+                    .map(str::to_owned)
+            })
+            .as_deref()
     }
 }
 
@@ -4363,7 +4392,7 @@ fn export_peer_active_rib_routes(
             continue;
         }
         let advertised_nh = ctx.next_hop.unwrap_or(nbr.peer_ip);
-        if is_local_active_interface_ip(device_model, &bgp.vrf, advertised_nh) {
+        if nh_cache.is_local_active_ip(device_model, &bgp.vrf, advertised_nh) {
             continue;
         }
         ctx.next_hop = Some(advertised_nh);
@@ -4377,23 +4406,24 @@ fn export_peer_active_rib_routes(
         {
             continue;
         }
-        let in_iface =
-            local_rib.and_then(|rib| resolve_ip_egress_interface(rib, route_arena, advertised_nh));
-        if !apply_neighbor_policy(
-            device_model,
-            nbr.import_policy.as_deref(),
-            &nbr.import_policy_chain,
-            &mut ctx,
-            in_iface,
-        ) {
-            continue;
+        if nbr.import_policy.is_some() || !nbr.import_policy_chain.is_empty() {
+            let in_iface = nh_cache.resolve_egress_iface(local_rib, route_arena, advertised_nh);
+            if !apply_neighbor_policy(
+                device_model,
+                nbr.import_policy.as_deref(),
+                &nbr.import_policy_chain,
+                &mut ctx,
+                in_iface,
+            ) {
+                continue;
+            }
         }
         let final_nh = ctx.next_hop.unwrap_or(advertised_nh);
         if !next_hop_family_compatible(prefix, final_nh, nbr, &peer.nbr) {
             continue;
         }
         if final_nh != advertised_nh
-            && is_local_active_interface_ip(device_model, &bgp.vrf, final_nh)
+            && nh_cache.is_local_active_ip(device_model, &bgp.vrf, final_nh)
         {
             continue;
         }
@@ -4446,6 +4476,7 @@ fn ingest_peer_advertisements<'a>(
 ) {
     let mut fast_attr_memo: FxHashMap<PathAttrId, Option<SharedBgpAttrsHandle>> =
         FxHashMap::default();
+    let mut ibgp_src_memo: FxHashMap<IpAddr, (bool, bool)> = FxHashMap::default();
     for (peer_table, entry) in routes {
         if let Some(learned) = evaluate_bgp_advertisement(
             peer_table,
@@ -4467,6 +4498,7 @@ fn ingest_peer_advertisements<'a>(
             nh_cache,
             attr_cache,
             &mut fast_attr_memo,
+            &mut ibgp_src_memo,
         ) {
             candidates.entry(learned.prefix).or_default().push(learned);
         }
@@ -4820,7 +4852,7 @@ fn evaluate_default_originate(
     }
 
     let advertised_nh = ctx.next_hop.unwrap_or(nbr.peer_ip);
-    if is_local_active_interface_ip(device_model, &bgp.vrf, advertised_nh) {
+    if nh_cache.is_local_active_ip(device_model, &bgp.vrf, advertised_nh) {
         return None;
     }
     ctx.next_hop = Some(advertised_nh);
@@ -4836,23 +4868,24 @@ fn evaluate_default_originate(
         return None;
     }
 
-    let nh_iface =
-        local_rib.and_then(|rib| resolve_ip_egress_interface(rib, route_arena, advertised_nh));
-    if !apply_neighbor_policy(
-        device_model,
-        nbr.import_policy.as_deref(),
-        &nbr.import_policy_chain,
-        &mut ctx,
-        nh_iface,
-    ) {
-        return None;
+    if nbr.import_policy.is_some() || !nbr.import_policy_chain.is_empty() {
+        let nh_iface = nh_cache.resolve_egress_iface(local_rib, route_arena, advertised_nh);
+        if !apply_neighbor_policy(
+            device_model,
+            nbr.import_policy.as_deref(),
+            &nbr.import_policy_chain,
+            &mut ctx,
+            nh_iface,
+        ) {
+            return None;
+        }
     }
 
     let final_nh = ctx.next_hop.unwrap_or(advertised_nh);
     if !next_hop_family_compatible(default_prefix, final_nh, nbr, peer_nbr) {
         return None;
     }
-    if final_nh != advertised_nh && is_local_active_interface_ip(device_model, &bgp.vrf, final_nh) {
+    if final_nh != advertised_nh && nh_cache.is_local_active_ip(device_model, &bgp.vrf, final_nh) {
         return None;
     }
     resolve_bgp_next_hop_cost_with_policy(
@@ -5292,7 +5325,7 @@ fn evaluate_bgp_advertisement_no_policy(
     if !next_hop_family_compatible(prefix, final_nh, nbr, peer_nbr) {
         return None;
     }
-    if is_local_active_interface_ip(device_model, &bgp.vrf, final_nh) {
+    if nh_cache.is_local_active_ip(device_model, &bgp.vrf, final_nh) {
         return None;
     }
 
@@ -5435,6 +5468,7 @@ fn evaluate_bgp_advertisement(
     nh_cache: &mut BgpNhResolutionCache,
     attr_cache: &mut BgpAttrCache,
     fast_attr_memo: &mut FxHashMap<PathAttrId, Option<SharedBgpAttrsHandle>>,
+    ibgp_src_memo: &mut FxHashMap<IpAddr, (bool, bool)>,
 ) -> Option<ConvBgpRoute> {
     let prefix = route_arena.prefixes.get(entry.prefix)?;
     let route_attrs = route_arena.path_attrs.get(entry.attr)?;
@@ -5462,17 +5496,22 @@ fn evaluate_bgp_advertisement(
         && !route_attrs.locally_originated
         && !route_attrs.is_ebgp
     {
-        let learned_from_same_sub_as = peer_bgp.neighbors.get(&route_peer_ip).is_none_or(|src| {
-            peer_bgp.effective_neighbor(src).remote_as == Some(peer_bgp.local_as)
-        });
+        let (learned_from_same_sub_as, received_from_rr_client) = *ibgp_src_memo
+            .entry(route_peer_ip)
+            .or_insert_with(|| match peer_bgp.neighbors.get(&route_peer_ip) {
+                Some(src) => {
+                    let eff = peer_bgp.effective_neighbor(src);
+                    (
+                        eff.remote_as == Some(peer_bgp.local_as),
+                        eff.route_reflector_client,
+                    )
+                }
+                None => (true, false),
+            });
         if learned_from_same_sub_as {
             if route_peer_ip == local_ip || route_origin_router_id == local_router_id {
                 return None;
             }
-            let received_from_rr_client = peer_bgp
-                .neighbors
-                .get(&route_peer_ip)
-                .is_some_and(|src| peer_bgp.effective_neighbor(src).route_reflector_client);
             if !received_from_rr_client && !peer_nbr.route_reflector_client {
                 return None;
             }
@@ -5584,7 +5623,7 @@ fn evaluate_bgp_advertisement(
     } else {
         route_next_hop
     };
-    if is_local_active_interface_ip(device_model, &bgp.vrf, advertised_nh) {
+    if nh_cache.is_local_active_ip(device_model, &bgp.vrf, advertised_nh) {
         return None;
     }
     ctx.next_hop = Some(advertised_nh);
@@ -5600,23 +5639,24 @@ fn evaluate_bgp_advertisement(
         return None;
     }
 
-    let nh_iface =
-        local_rib.and_then(|rib| resolve_ip_egress_interface(rib, route_arena, advertised_nh));
-    if !apply_neighbor_policy(
-        device_model,
-        nbr.import_policy.as_deref(),
-        &nbr.import_policy_chain,
-        &mut ctx,
-        nh_iface,
-    ) {
-        return None;
+    if has_import_policy {
+        let nh_iface = nh_cache.resolve_egress_iface(local_rib, route_arena, advertised_nh);
+        if !apply_neighbor_policy(
+            device_model,
+            nbr.import_policy.as_deref(),
+            &nbr.import_policy_chain,
+            &mut ctx,
+            nh_iface,
+        ) {
+            return None;
+        }
     }
 
     let final_nh = ctx.next_hop.unwrap_or(advertised_nh);
     if !next_hop_family_compatible(prefix, final_nh, nbr, peer_nbr) {
         return None;
     }
-    if final_nh != advertised_nh && is_local_active_interface_ip(device_model, &bgp.vrf, final_nh) {
+    if final_nh != advertised_nh && nh_cache.is_local_active_ip(device_model, &bgp.vrf, final_nh) {
         return None;
     }
     resolve_bgp_next_hop_cost_with_policy(
@@ -5766,7 +5806,7 @@ fn evaluate_cached_bgp_advertisement(
     if !next_hop_family_compatible(prefix, final_nh, nbr, peer_nbr) {
         return None;
     }
-    if is_local_active_interface_ip(device_model, &bgp.vrf, final_nh) {
+    if nh_cache.is_local_active_ip(device_model, &bgp.vrf, final_nh) {
         return None;
     }
     if let Some(dl) = &nbr.distribute_list_in
@@ -5882,7 +5922,7 @@ fn evaluate_cached_bgp_advertisement_with_import(
     } else {
         cached.route_next_hop
     };
-    if is_local_active_interface_ip(device_model, &bgp.vrf, advertised_nh) {
+    if nh_cache.is_local_active_ip(device_model, &bgp.vrf, advertised_nh) {
         return None;
     }
     ctx.next_hop = Some(advertised_nh);
@@ -5898,8 +5938,7 @@ fn evaluate_cached_bgp_advertisement_with_import(
         return None;
     }
 
-    let nh_iface =
-        local_rib.and_then(|rib| resolve_ip_egress_interface(rib, route_arena, advertised_nh));
+    let nh_iface = nh_cache.resolve_egress_iface(local_rib, route_arena, advertised_nh);
     if !apply_neighbor_policy(
         device_model,
         nbr.import_policy.as_deref(),
@@ -5914,7 +5953,7 @@ fn evaluate_cached_bgp_advertisement_with_import(
     if !next_hop_family_compatible(prefix, final_nh, nbr, peer_nbr) {
         return None;
     }
-    if final_nh != advertised_nh && is_local_active_interface_ip(device_model, &bgp.vrf, final_nh) {
+    if final_nh != advertised_nh && nh_cache.is_local_active_ip(device_model, &bgp.vrf, final_nh) {
         return None;
     }
     resolve_bgp_next_hop_cost_with_policy(

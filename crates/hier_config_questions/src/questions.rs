@@ -909,8 +909,7 @@ impl ReachabilityQuestion {
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
     pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
-        self.execute_with_epistemic(dataplane)
-            .map(|(table, _)| table)
+        self.execute_inner(dataplane, false).map(|(table, _)| table)
     }
 
     /// Executes symbolic reachability over `dataplane` and returns both the sorted
@@ -919,11 +918,23 @@ impl ReachabilityQuestion {
     ///
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
-    #[allow(clippy::too_many_lines)]
     pub fn execute_with_epistemic(
         &self,
         dataplane: &Dataplane,
     ) -> Result<(AnswerTable, UnknownsLedger), QuestionError> {
+        let (table, ledger) = self.execute_inner(dataplane, true)?;
+        Ok((
+            table,
+            ledger.unwrap_or_else(|| UnknownsLedger::for_traces(dataplane.snapshot(), &[])),
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_inner(
+        &self,
+        dataplane: &Dataplane,
+        build_ledger: bool,
+    ) -> Result<(AnswerTable, Option<UnknownsLedger>), QuestionError> {
         let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
         let snapshot = dataplane.snapshot();
         let starts = if self.start_locations.is_empty() {
@@ -931,6 +942,12 @@ impl ReachabilityQuestion {
         } else {
             self.start_locations.clone()
         };
+        let has_any_residuals = snapshot.devices().values().any(|d| {
+            d.residual
+                .tree
+                .get(d.residual.tree.root)
+                .is_some_and(|root| !root.children.is_empty())
+        });
 
         let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
 
@@ -953,21 +970,27 @@ impl ReachabilityQuestion {
         {
             let start = &starts[0];
             let start_label = format_start_location(start);
-            let mut rows = Vec::new();
+            let mut rows = Vec::with_capacity(witnesses.len());
             let mut all_traces = Vec::new();
             for (&disp, &witness) in &witnesses {
                 if !self.actions.is_empty() && !self.actions.contains(&disp) {
                     continue;
                 }
                 let traces = trace_engine.trace(start, witness);
-                let row_verdict = UnknownsLedger::for_traces(snapshot, &traces).verdict;
+                let row_verdict = if has_any_residuals {
+                    UnknownsLedger::for_traces(snapshot, &traces).verdict
+                } else {
+                    EpistemicVerdict::Proven
+                };
                 let sample_hops = traces
                     .iter()
                     .find(|t| t.disposition == disp)
                     .or_else(|| traces.first())
                     .map_or(AnswerValue::Null, trace_hops_to_value);
                 let trace_count = traces.len();
-                all_traces.extend(traces);
+                if build_ledger {
+                    all_traces.extend(traces);
+                }
                 rows.push(
                     AnswerRow::new()
                         .with_value("start_location", start_label.clone())
@@ -978,7 +1001,7 @@ impl ReachabilityQuestion {
                         .with_value("epistemic_verdict", row_verdict.as_str()),
                 );
             }
-            let ledger = UnknownsLedger::for_traces(snapshot, &all_traces);
+            let ledger = build_ledger.then(|| UnknownsLedger::for_traces(snapshot, &all_traces));
             return Ok((
                 AnswerTable::new("reachability", columns).with_rows(rows),
                 ledger,
@@ -1011,14 +1034,20 @@ impl ReachabilityQuestion {
                         }
                         if let Some(witness) = HeaderSpace::sat_flow(&arena, bdd) {
                             let traces = trace_engine.trace(start, witness);
-                            let row_verdict = UnknownsLedger::for_traces(snapshot, &traces).verdict;
+                            let row_verdict = if has_any_residuals {
+                                UnknownsLedger::for_traces(snapshot, &traces).verdict
+                            } else {
+                                EpistemicVerdict::Proven
+                            };
                             let sample_hops = traces
                                 .iter()
                                 .find(|t| t.disposition == disp)
                                 .or_else(|| traces.first())
                                 .map_or(AnswerValue::Null, trace_hops_to_value);
                             let trace_count = traces.len();
-                            local_traces.extend(traces);
+                            if build_ledger {
+                                local_traces.extend(traces);
+                            }
                             local_rows.push(
                                 AnswerRow::new()
                                     .with_value("start_location", start_label.clone())
@@ -1050,13 +1079,15 @@ impl ReachabilityQuestion {
                         .join()
                         .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
                     combined_rows.extend(part_rows);
-                    combined_traces.extend(part_traces);
+                    if build_ledger {
+                        combined_traces.extend(part_traces);
+                    }
                 }
                 Ok::<(Vec<AnswerRow>, Vec<Trace>), QuestionError>((combined_rows, combined_traces))
             })?
         };
 
-        let ledger = UnknownsLedger::for_traces(snapshot, &all_traces);
+        let ledger = build_ledger.then(|| UnknownsLedger::for_traces(snapshot, &all_traces));
         Ok((
             AnswerTable::new("reachability", columns).with_rows(rows),
             ledger,
@@ -1199,15 +1230,15 @@ impl DifferentialReachabilityQuestion {
     ///
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    #[allow(clippy::too_many_lines)]
     pub fn execute(
         &self,
         reference: &Dataplane,
         candidate: &Dataplane,
     ) -> Result<AnswerTable, QuestionError> {
+        const DIFF_BATCH_SIZE: usize = 64;
         let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
-        let mut arena =
-            BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
-        let header_bdd = self.headers.encode(&mut arena)?;
+        let max_bdd_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
 
         let starts = if self.start_locations.is_empty() {
             let mut merged = BTreeSet::new();
@@ -1222,11 +1253,6 @@ impl DifferentialReachabilityQuestion {
             self.start_locations.clone()
         };
 
-        let ref_sym = SymbolicReachabilityEngine::new(reference).with_max_hops(max_hops);
-        let cand_sym = SymbolicReachabilityEngine::new(candidate).with_max_hops(max_hops);
-        let ref_trace = TracerouteEngine::new(reference).with_max_hops(max_hops);
-        let cand_trace = TracerouteEngine::new(candidate).with_max_hops(max_hops);
-
         let columns = vec![
             AnswerColumn::new("start_location", AnswerColumnType::String),
             AnswerColumn::new("change", AnswerColumnType::String),
@@ -1235,39 +1261,99 @@ impl DifferentialReachabilityQuestion {
             AnswerColumn::new("witness_flow", AnswerColumnType::Object),
         ];
 
-        let mut rows = Vec::new();
-        for start in &starts {
-            let ref_res = ref_sym.reachability(&mut arena, start, header_bdd)?;
-            let cand_res = cand_sym.reachability(&mut arena, start, header_bdd)?;
-
-            let ref_target = ref_res.union_for(&mut arena, &self.target_dispositions)?;
-            let cand_target = cand_res.union_for(&mut arena, &self.target_dispositions)?;
-
-            let increased = arena.diff(cand_target, ref_target)?;
-            let decreased = arena.diff(ref_target, cand_target)?;
-            let start_label = format_start_location(start);
-
-            if let Some(witness) = HeaderSpace::sat_flow(&arena, increased) {
-                rows.push(build_diff_row(
-                    &start_label,
-                    "increased",
-                    witness,
-                    start,
-                    &ref_trace,
-                    &cand_trace,
-                ));
-            }
-            if let Some(witness) = HeaderSpace::sat_flow(&arena, decreased) {
-                rows.push(build_diff_row(
-                    &start_label,
-                    "decreased",
-                    witness,
-                    start,
-                    &ref_trace,
-                    &cand_trace,
-                ));
-            }
+        if starts.is_empty() {
+            let mut arena = BddArena::with_max_nodes(max_bdd_nodes);
+            let _ = self.headers.encode(&mut arena)?;
+            return Ok(AnswerTable::new("differential_reachability", columns));
         }
+
+        let ref_sym = SymbolicReachabilityEngine::new(reference).with_max_hops(max_hops);
+        let cand_sym = SymbolicReachabilityEngine::new(candidate).with_max_hops(max_hops);
+        let ref_trace = TracerouteEngine::new(reference).with_max_hops(max_hops);
+        let cand_trace = TracerouteEngine::new(candidate).with_max_hops(max_hops);
+
+        let eval_chunk = |chunk: &[StartLocation]| -> Result<Vec<AnswerRow>, QuestionError> {
+            let mut arena = BddArena::with_max_nodes(max_bdd_nodes);
+            let header_bdd = self.headers.encode(&mut arena)?;
+            let ref_results = ref_sym.reachability_many(&mut arena, chunk, header_bdd)?;
+            let cand_results = cand_sym.reachability_many(&mut arena, chunk, header_bdd)?;
+
+            let mut local_rows = Vec::new();
+            for ((start, ref_res), cand_res) in chunk
+                .iter()
+                .zip(ref_results.iter())
+                .zip(cand_results.iter())
+            {
+                let ref_target = ref_res.union_for(&mut arena, &self.target_dispositions)?;
+                let cand_target = cand_res.union_for(&mut arena, &self.target_dispositions)?;
+                if ref_target == cand_target {
+                    continue;
+                }
+
+                let increased = arena.diff(cand_target, ref_target)?;
+                let decreased = arena.diff(ref_target, cand_target)?;
+                let start_label = format_start_location(start);
+
+                if !increased.is_false()
+                    && let Some(witness) = HeaderSpace::sat_flow(&arena, increased)
+                {
+                    local_rows.push(build_diff_row(
+                        &start_label,
+                        "increased",
+                        witness,
+                        start,
+                        &ref_trace,
+                        &cand_trace,
+                    ));
+                }
+                if !decreased.is_false()
+                    && let Some(witness) = HeaderSpace::sat_flow(&arena, decreased)
+                {
+                    local_rows.push(build_diff_row(
+                        &start_label,
+                        "decreased",
+                        witness,
+                        start,
+                        &ref_trace,
+                        &cand_trace,
+                    ));
+                }
+            }
+            Ok(local_rows)
+        };
+
+        let workers = if starts.len() >= 16 {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(starts.len() / 8)
+                .max(1)
+        } else {
+            1
+        };
+
+        let rows = if workers <= 1 {
+            let mut combined = Vec::new();
+            for chunk in starts.chunks(DIFF_BATCH_SIZE) {
+                combined.extend(eval_chunk(chunk)?);
+            }
+            combined
+        } else {
+            let chunk_len = starts.len().div_ceil(workers).min(DIFF_BATCH_SIZE);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = starts
+                    .chunks(chunk_len)
+                    .map(|chunk| scope.spawn(move || eval_chunk(chunk)))
+                    .collect();
+                let mut combined = Vec::new();
+                for handle in handles {
+                    let part = handle
+                        .join()
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                    combined.extend(part);
+                }
+                Ok::<Vec<AnswerRow>, QuestionError>(combined)
+            })?
+        };
 
         Ok(AnswerTable::new("differential_reachability", columns).with_rows(rows))
     }
@@ -3438,12 +3524,18 @@ fn build_routes_columnar_chunk(
         None => chunk.iter().map(|&(_, _, _, c)| c).sum(),
     };
 
+    let net_cap = est_rows.min(1_024);
+    let ip_cap = est_rows.min(256);
+    let iface_cap = est_rows.min(64);
+    let metric_cap = est_rows.min(32);
+    let small_cap = est_rows.min(16);
+
     let mut pools: [Vec<AnswerValue>; ROUTE_ADAPTIVE_COL_COUNT] = [
-        Vec::with_capacity(16),    // 0: admin_distance
-        Vec::with_capacity(32),    // 1: metric
-        Vec::with_capacity(1_024), // 2: network
-        vec![AnswerValue::Null],   // 3: next_hop_interface
-        vec![AnswerValue::Null],   // 4: next_hop_ip
+        Vec::with_capacity(small_cap),  // 0: admin_distance
+        Vec::with_capacity(metric_cap), // 1: metric
+        Vec::with_capacity(net_cap),    // 2: network
+        vec![AnswerValue::Null],        // 3: next_hop_interface
+        vec![AnswerValue::Null],        // 4: next_hop_ip
         vec![
             // 5: next_hop_type
             AnswerValue::String("connected".to_owned()),
@@ -3453,9 +3545,9 @@ fn build_routes_columnar_chunk(
             AnswerValue::String("discard".to_owned()),
             AnswerValue::String("next_vrf".to_owned()),
         ],
-        vec![AnswerValue::Null], // 6: next_vrf
-        Vec::with_capacity(14),  // 7: protocol
-        vec![AnswerValue::Null], // 8: tag
+        vec![AnswerValue::Null],              // 6: next_vrf
+        Vec::with_capacity(est_rows.min(14)), // 7: protocol
+        vec![AnswerValue::Null],              // 8: tag
     ];
 
     let mut adaptive: [AdaptiveIndices; ROUTE_ADAPTIVE_COL_COUNT] = [
@@ -3472,25 +3564,25 @@ fn build_routes_columnar_chunk(
 
     let mut node_rle_ends: Vec<usize> = Vec::with_capacity(chunk.len());
     let mut node_rle_values: Vec<AnswerValue> = Vec::with_capacity(chunk.len());
-    let mut vrf_rle_ends: Vec<usize> = Vec::with_capacity(16);
-    let mut vrf_rle_values: Vec<AnswerValue> = Vec::with_capacity(16);
+    let mut vrf_rle_ends: Vec<usize> = Vec::with_capacity(chunk.len().min(16));
+    let mut vrf_rle_values: Vec<AnswerValue> = Vec::with_capacity(chunk.len().min(16));
 
     let mut protocol_ids = [u32::MAX; 14];
     let mut admin_dist_ids = [u32::MAX; 256];
-    let mut prefix_ids: HashMap<IrIpPrefix, u32, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(1_024, FastBuildHasher);
+    let mut prefix_ids: HashMap<PrefixId, u32, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(net_cap, FastBuildHasher);
     let mut ip_ids: HashMap<IpAddr, u32, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(256, FastBuildHasher);
+        HashMap::with_capacity_and_hasher(ip_cap, FastBuildHasher);
     let mut iface_ids: HashMap<String, u32, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(64, FastBuildHasher);
+        HashMap::with_capacity_and_hasher(iface_cap, FastBuildHasher);
     let mut next_vrf_ids: HashMap<String, u32, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(16, FastBuildHasher);
+        HashMap::with_capacity_and_hasher(small_cap, FastBuildHasher);
     let mut metric_ids: HashMap<u32, u32, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(32, FastBuildHasher);
+        HashMap::with_capacity_and_hasher(metric_cap, FastBuildHasher);
     let mut tag_ids: HashMap<u32, u32, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(16, FastBuildHasher);
+        HashMap::with_capacity_and_hasher(small_cap, FastBuildHasher);
 
-    let mut batch: Vec<[u32; ROUTE_ADAPTIVE_COL_COUNT]> = Vec::with_capacity(1_024);
+    let mut batch: Vec<[u32; ROUTE_ADAPTIVE_COL_COUNT]> = Vec::with_capacity(net_cap);
     let mut row_count = 0usize;
 
     for &(node_name, vrf_name, packed_rib, _) in chunk {
@@ -3535,7 +3627,7 @@ fn build_routes_columnar_chunk(
                 id
             });
 
-            let net_id = *prefix_ids.entry(prefix).or_insert_with(|| {
+            let net_id = *prefix_ids.entry(entry.prefix).or_insert_with(|| {
                 let id = u32::try_from(pools[2].len()).unwrap_or(u32::MAX);
                 pools[2].push(AnswerValue::String(format_ip_prefix_fast(prefix)));
                 id
