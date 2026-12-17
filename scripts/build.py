@@ -235,27 +235,31 @@ def rust_coverage(*, fail_under: int = 90) -> None:
 
 @app.command()
 def scenario_coverage(
-    *, pure_fail_under: int = 87, combined_fail_under: int = 92
+    *, pure_fail_under: int = 88, combined_fail_under: int = 92
 ) -> None:
-    """Run pure declarative JSON scenario + combined invariants Rust coverage."""
+    """Run pure declarative JSON (6 modeling crates) + combined (all 8 crates) coverage."""
     _run("cargo llvm-cov clean --workspace")
     _run(
         "cargo llvm-cov --no-report --locked"
         " --package hier_config_questions --test declarative_scenarios"
     )
-    ignore = (
-        "(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/)"
+    pure_ignore = (
+        "(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/"
+        "|crates/hier_config_core/|crates/hier_config_simd/)"
     )
     _run(
-        f"cargo llvm-cov report --ignore-filename-regex '{ignore}'"
+        f"cargo llvm-cov report --ignore-filename-regex '{pure_ignore}'"
         f" --fail-under-lines={pure_fail_under}"
     )
     _run(
         "cargo llvm-cov --no-report --locked"
         " --package hier_config_questions --test engine_and_api_invariants"
     )
+    combined_ignore = (
+        "(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/)"
+    )
     _run(
-        f"cargo llvm-cov report --ignore-filename-regex '{ignore}'"
+        f"cargo llvm-cov report --ignore-filename-regex '{combined_ignore}'"
         f" --fail-under-lines={combined_fail_under}"
     )
 
