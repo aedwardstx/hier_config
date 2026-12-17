@@ -358,17 +358,27 @@ impl ConvBgpRoute {
     }
 }
 
-#[derive(Clone, Copy)]
-enum BgpTableSource<'a> {
-    Flat(&'a PackedBgpTableMap),
-    Grouped(&'a BTreeMap<String, BTreeMap<String, PackedBgpTable>>),
+fn bgp_table_get<'a>(
+    map: &'a PackedBgpTableMap,
+    node: &str,
+    vrf: &str,
+) -> Option<&'a PackedBgpTable> {
+    map.get(node).and_then(|m| m.get(vrf))
 }
 
-impl<'a> BgpTableSource<'a> {
-    fn get(self, node: &str, vrf: &str) -> Option<&'a PackedBgpTable> {
-        match self {
-            Self::Flat(map) => map.get(&(node.to_string(), vrf.to_string())),
-            Self::Grouped(map) => map.get(node).and_then(|m| m.get(vrf)),
+fn bgp_table_insert(map: &mut PackedBgpTableMap, node: String, vrf: String, table: PackedBgpTable) {
+    if table.is_empty() {
+        bgp_table_remove(map, &node, &vrf);
+    } else {
+        map.entry(node).or_default().insert(vrf, table);
+    }
+}
+
+fn bgp_table_remove(map: &mut PackedBgpTableMap, node: &str, vrf: &str) {
+    if let Some(vrfs) = map.get_mut(node) {
+        vrfs.remove(vrf);
+        if vrfs.is_empty() {
+            map.remove(node);
         }
     }
 }
@@ -400,7 +410,7 @@ const RIB_CHUNK_SIZE: usize = 256;
 /// `BgpProcessOutcome` memory stays `O(BGP_CHUNK_SIZE)` instead of `O(num_devices)`.
 const BGP_CHUNK_SIZE: usize = 64;
 
-type PackedBgpTableMap = BTreeMap<NodeVrfKey, PackedBgpTable>;
+type PackedBgpTableMap = BTreeMap<String, BTreeMap<String, PackedBgpTable>>;
 
 #[allow(dead_code)]
 struct ActiveProtocolFlags<'a> {
@@ -1025,7 +1035,8 @@ fn apply_device_iteration(
                     packed_vrfs
                 }
                 EvaluatedDeviceRibs::Direct(direct_vrfs) => {
-                    pack_device_direct_vrfs(direct_vrfs, route_arena, rib_cache)
+                    let cache_opt = (snapshot.devices().len() >= 64).then_some(&mut *rib_cache);
+                    pack_device_direct_vrfs_opt(direct_vrfs, route_arena, cache_opt)
                 }
                 EvaluatedDeviceRibs::Fallback(vrf_ribs) => {
                     pack_device_vrfs(&vrf_ribs, route_arena, rib_cache)
@@ -1137,7 +1148,8 @@ pub(crate) fn compute_initial_packed_ribs(
                     packed_vrfs
                 }
                 EvaluatedDeviceRibs::Direct(direct_vrfs) => {
-                    pack_device_direct_vrfs(direct_vrfs, &mut route_arena, &mut rib_cache)
+                    let cache_opt = (snapshot.devices().len() >= 64).then_some(&mut rib_cache);
+                    pack_device_direct_vrfs_opt(direct_vrfs, &mut route_arena, cache_opt)
                 }
                 EvaluatedDeviceRibs::Fallback(vrf_ribs) => {
                     pack_device_vrfs(&vrf_ribs, &mut route_arena, &mut rib_cache)
@@ -1790,14 +1802,14 @@ fn converge_control_plane_with_tracks_and_opts_seeded(
             &mut tables.bgp_all_overrides,
             &mut route_arena,
             &mut rib_cache,
+            snapshot.devices().len() >= 64,
         );
     }
     drop(rib_cache);
 
-    let packed_bgp_loc = group_packed_bgp_by_node_vrf(tables.bgp_tables);
-    let packed_bgp_multipath_overrides =
-        group_packed_bgp_by_node_vrf(tables.bgp_multipath_overrides);
-    let packed_backup_bgp_overrides = group_packed_bgp_by_node_vrf(tables.bgp_all_overrides);
+    let packed_bgp_loc = tables.bgp_tables;
+    let packed_bgp_multipath_overrides = tables.bgp_multipath_overrides;
+    let packed_backup_bgp_overrides = tables.bgp_all_overrides;
     let total_rib_routes = count_packed_rib_routes(&packed_ribs, &route_arena);
 
     ControlPlaneOutput {
@@ -1826,20 +1838,18 @@ fn merge_bgp_v6_into_packed_tables(
     bgp_all_overrides: &mut PackedBgpTableMap,
     route_arena: &mut RouteArena,
     rib_cache: &mut SharedRibCache,
+    intern_shared: bool,
 ) {
-    for (nv_key, v6_routes) in bgp_v6_tables {
+    for ((node, vrf), v6_routes) in bgp_v6_tables {
         if v6_routes.is_empty() {
             continue;
         }
-        let mut loc_map = bgp_tables
-            .get(&nv_key)
+        let mut loc_map = bgp_table_get(bgp_tables, &node, &vrf)
             .map_or_else(BTreeMap::new, |t| t.to_bgp_loc_rib(route_arena));
-        let mut mp_map = bgp_multipath_overrides
-            .get(&nv_key)
+        let mut mp_map = bgp_table_get(bgp_multipath_overrides, &node, &vrf)
             .map(|t| t.to_bgp_multi_rib(route_arena));
-        let mut all_map = bgp_all_overrides
-            .get(&nv_key)
-            .map(|t| t.to_bgp_multi_rib(route_arena));
+        let mut all_map =
+            bgp_table_get(bgp_all_overrides, &node, &vrf).map(|t| t.to_bgp_multi_rib(route_arena));
 
         for (prefix, route) in v6_routes {
             loc_map.insert(prefix, route.to_bgp_route());
@@ -1852,40 +1862,39 @@ fn merge_bgp_v6_into_packed_tables(
         }
 
         let mut packed_loc = PackedBgpTable::from_bgp_loc_rib(&loc_map, route_arena);
-        rib_cache.intern_bgp(&mut packed_loc);
-        bgp_tables.insert(nv_key.clone(), packed_loc);
+        if intern_shared {
+            rib_cache.intern_bgp(&mut packed_loc);
+        }
+        bgp_table_insert(bgp_tables, node.clone(), vrf.clone(), packed_loc);
 
         if let Some(mp) = mp_map {
             if mp.is_empty() {
-                bgp_multipath_overrides.remove(&nv_key);
+                bgp_table_remove(bgp_multipath_overrides, &node, &vrf);
             } else {
                 let mut packed_mp = PackedBgpTable::from_bgp_multi_rib(&mp, route_arena);
-                rib_cache.intern_bgp(&mut packed_mp);
-                bgp_multipath_overrides.insert(nv_key.clone(), packed_mp);
+                if intern_shared {
+                    rib_cache.intern_bgp(&mut packed_mp);
+                }
+                bgp_table_insert(
+                    bgp_multipath_overrides,
+                    node.clone(),
+                    vrf.clone(),
+                    packed_mp,
+                );
             }
         }
         if let Some(all) = all_map {
             if all.is_empty() {
-                bgp_all_overrides.remove(&nv_key);
+                bgp_table_remove(bgp_all_overrides, &node, &vrf);
             } else {
                 let mut packed_all = PackedBgpTable::from_bgp_multi_rib(&all, route_arena);
-                rib_cache.intern_bgp(&mut packed_all);
-                bgp_all_overrides.insert(nv_key, packed_all);
+                if intern_shared {
+                    rib_cache.intern_bgp(&mut packed_all);
+                }
+                bgp_table_insert(bgp_all_overrides, node, vrf, packed_all);
             }
         }
     }
-}
-
-fn group_packed_bgp_by_node_vrf(
-    flat: PackedBgpTableMap,
-) -> BTreeMap<String, BTreeMap<String, PackedBgpTable>> {
-    let mut out: BTreeMap<String, BTreeMap<String, PackedBgpTable>> = BTreeMap::new();
-    for ((node, vrf), table) in flat {
-        if !table.is_empty() {
-            out.entry(node).or_default().insert(vrf, table);
-        }
-    }
-    out
 }
 
 /// Maps `ip` -> list of `(vrf, device_name)` owners for O(1) same-VRF and cross-VRF lookup.
@@ -2063,7 +2072,7 @@ fn compute_peer_export_entries(
 ) -> Option<Vec<CachedExportEntry>> {
     let peer_dev = snapshot.devices().get(&key.node)?;
     let peer_model = &peer_dev.model;
-    let peer_table = prev_bgp.get(&(key.node.clone(), key.vrf.clone()))?;
+    let peer_table = bgp_table_get(prev_bgp, &key.node, &key.vrf)?;
     if peer_table.is_empty() {
         return None;
     }
@@ -2192,12 +2201,37 @@ fn build_peer_export_cache(
     PeerExportCache { by_node_vrf }
 }
 
+struct PrecomputedPeerMatch {
+    local_ip: IpAddr,
+    peer_node: String,
+    peer_vrf: String,
+    peer_session_vrf: String,
+    peer_proc_idx: usize,
+    peer_nbr: BgpNeighbor,
+    peer_router_id: Ipv4Addr,
+    session_kind: BgpSessionKind,
+    local_as_seen: u32,
+    peer_as_seen: u32,
+    cross_vrf_direct: bool,
+}
+
+enum StaticPeerResolution {
+    Dynamic,
+    NoPeer,
+    Matched(Box<PrecomputedPeerMatch>),
+}
+
+struct PrecomputedBgpNeighbor {
+    nbr: BgpNeighbor,
+    static_peer: StaticPeerResolution,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 struct PrecomputedBgpProcess {
     device_name: String,
     proc_idx: usize,
     router_id: Ipv4Addr,
-    effective_neighbors: Vec<BgpNeighbor>,
+    effective_neighbors: Vec<PrecomputedBgpNeighbor>,
     /// `true` only when Add-Path send is enabled on this BGP process, so peer
     /// advertisements require `bgp_all_overrides` during convergence.
     needs_all_overrides: bool,
@@ -2365,11 +2399,25 @@ impl BgpPrecomputedContext {
                             })
                         })
                     });
+                let precomputed_neighbors: Vec<PrecomputedBgpNeighbor> = effective_neighbors
+                    .into_iter()
+                    .map(|nbr| {
+                        let static_peer = precompute_static_peer_resolution(
+                            device_name,
+                            model,
+                            bgp,
+                            &nbr,
+                            snapshot,
+                            &ip_owner_index,
+                        );
+                        PrecomputedBgpNeighbor { nbr, static_peer }
+                    })
+                    .collect();
                 processes.push(PrecomputedBgpProcess {
                     device_name: device_name.clone(),
                     proc_idx,
                     router_id,
-                    effective_neighbors,
+                    effective_neighbors: precomputed_neighbors,
                     needs_all_overrides,
                     is_pure_stub,
                     bgp_rib_self_sensitive,
@@ -2419,7 +2467,8 @@ impl BgpPrecomputedContext {
             if bgp.redistribute_ospf || bgp.redistribute_rip || bgp.redistribute_eigrp {
                 return false;
             }
-            for nbr in &proc.effective_neighbors {
+            for pn in &proc.effective_neighbors {
+                let nbr = &pn.nbr;
                 if !nbr.enabled || nbr.remote_as.is_none() {
                     continue;
                 }
@@ -2471,7 +2520,8 @@ fn collect_shared_export_specs(
             continue;
         };
         let bgp = &device.model.bgp_processes[p.proc_idx];
-        for nbr in &p.effective_neighbors {
+        for pn in &p.effective_neighbors {
+            let nbr = &pn.nbr;
             if !nbr.enabled || nbr.remote_as.is_none() {
                 continue;
             }
@@ -2564,19 +2614,20 @@ fn evaluate_bgp_process(
         );
     }
 
-    for nbr in &p.effective_neighbors {
+    for pn in &p.effective_neighbors {
         collect_peer_bgp_routes(
             device_name,
             &device.model,
             bgp,
             router_id,
-            nbr,
+            &pn.nbr,
+            Some(&pn.static_peer),
             local_rib,
             snapshot,
             packed_ribs,
             route_arena,
-            BgpTableSource::Flat(prev_bgp),
-            BgpTableSource::Flat(prev_bgp_all_overrides),
+            prev_bgp,
+            prev_bgp_all_overrides,
             peer_export_cache,
             &bctx.ip_owner_index,
             &bctx.direct_l3_pairs,
@@ -2587,11 +2638,16 @@ fn evaluate_bgp_process(
     }
 
     if bctx.has_external_announcements {
+        let nbrs: Vec<BgpNeighbor> = p
+            .effective_neighbors
+            .iter()
+            .map(|pn| pn.nbr.clone())
+            .collect();
         collect_external_bgp_announcements(
             device_name,
             &device.model,
             bgp,
-            &p.effective_neighbors,
+            &nbrs,
             snapshot,
             attr_cache,
             &mut candidates,
@@ -2632,12 +2688,28 @@ fn evaluate_bgp_process(
     })
 }
 
+/// Cached topology/IP-ownership indices reused across lazy per-VRF backup BGP queries.
+#[derive(Debug)]
+pub(crate) struct BgpBackupIndex {
+    ip_owner_index: IpOwnerIndex,
+    direct_l3_pairs: DirectL3Pairs,
+}
+
+impl BgpBackupIndex {
+    pub(crate) fn new(snapshot: &NetworkSnapshot, topology: &SynthesizedTopology) -> Self {
+        Self {
+            ip_owner_index: build_ip_owner_index(snapshot),
+            direct_l3_pairs: build_direct_l3_pairs(topology),
+        }
+    }
+}
+
 /// Lazily computes the full ranked BGP candidate table (`best + backups`) for a single
 /// `(node, vrf)` on demand when `packed_backup_bgp` was not populated during convergence.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn compute_single_vrf_bgp_backup_rib(
     snapshot: &NetworkSnapshot,
-    topology: &SynthesizedTopology,
+    backup_index: &BgpBackupIndex,
     packed_ribs: &PackedRibMap,
     packed_bgp_loc: &BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
     packed_backup_bgp: &BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
@@ -2649,6 +2721,9 @@ pub(crate) fn compute_single_vrf_bgp_backup_rib(
         .get(node)
         .and_then(|m| m.get(vrf))
         .map_or_else(BTreeMap::new, |loc| loc.to_bgp_multi_rib(route_arena));
+    if out.is_empty() {
+        return out;
+    }
 
     let Some(device) = snapshot.devices().get(node) else {
         return out;
@@ -2663,8 +2738,8 @@ pub(crate) fn compute_single_vrf_bgp_backup_rib(
         return out;
     }
 
-    let ip_owner_index = build_ip_owner_index(snapshot);
-    let direct_l3_pairs = build_direct_l3_pairs(topology);
+    let ip_owner_index = &backup_index.ip_owner_index;
+    let direct_l3_pairs = &backup_index.direct_l3_pairs;
     let has_external_announcements = !snapshot.external_bgp_announcements().is_empty();
     let local_rib = packed_ribs.get(node).and_then(|m| m.get(vrf));
     let mut nh_cache = BgpNhResolutionCache::new();
@@ -2695,15 +2770,16 @@ pub(crate) fn compute_single_vrf_bgp_backup_rib(
                 bgp,
                 router_id,
                 nbr,
+                None,
                 local_rib,
                 snapshot,
                 packed_ribs,
                 route_arena,
-                BgpTableSource::Grouped(packed_bgp_loc),
-                BgpTableSource::Grouped(packed_backup_bgp),
+                packed_bgp_loc,
+                packed_backup_bgp,
                 None,
-                &ip_owner_index,
-                &direct_l3_pairs,
+                ip_owner_index,
+                direct_l3_pairs,
                 &mut nh_cache,
                 &mut attr_cache,
                 &mut candidates,
@@ -2828,13 +2904,16 @@ fn pack_optional_bgp_multi(
     routes: BTreeMap<IpPrefix, Vec<ConvBgpRoute>>,
     route_arena: &mut RouteArena,
     rib_cache: &mut SharedRibCache,
+    intern_shared: bool,
 ) -> Option<PackedBgpTable> {
     if routes.is_empty() {
         return None;
     }
     let mut table = PackedBgpTable::from_conv_bgp_multi_rib(&routes, route_arena);
     drop(routes);
-    rib_cache.intern_bgp(&mut table);
+    if intern_shared {
+        rib_cache.intern_bgp(&mut table);
+    }
     Some(table)
 }
 
@@ -2842,11 +2921,11 @@ fn apply_optional_bgp_updates(
     target: &mut PackedBgpTableMap,
     updates: Vec<(NodeVrfKey, Option<PackedBgpTable>)>,
 ) {
-    for (key, maybe_table) in updates {
+    for ((node, vrf), maybe_table) in updates {
         if let Some(table) = maybe_table {
-            target.insert(key, table);
+            bgp_table_insert(target, node, vrf, table);
         } else {
-            target.remove(&key);
+            bgp_table_remove(target, &node, &vrf);
         }
     }
 }
@@ -2892,7 +2971,7 @@ fn select_dirty_bgp_indices(
             if prev_non_bgp_changed_devices.contains(key.0.as_str()) {
                 set.extend_from_slice(deps);
             } else {
-                let existing_tbl = bgp_tables.get(key);
+                let existing_tbl = bgp_table_get(bgp_tables, &key.0, &key.1);
                 let device = snapshot.devices().get(&key.0);
                 for &idx in deps {
                     let proc = &bctx.processes[idx];
@@ -2959,8 +3038,7 @@ fn build_active_peer_export_cache(
         .shared_export_specs
         .iter()
         .filter(|spec| {
-            bgp_tables
-                .get(&(spec.key.node.clone(), spec.key.vrf.clone()))
+            bgp_table_get(bgp_tables, &spec.key.node, &spec.key.vrf)
                 .is_some_and(|tbl| !tbl.is_empty())
                 && spec
                     .consumer_procs
@@ -3043,20 +3121,38 @@ fn step_bgp_tables_dirty(
             peer_export_cache.as_ref(),
         );
 
+        let intern_shared = snapshot.devices().len() >= 64;
         for outcome in outcomes {
             let mut packed_best =
                 PackedBgpTable::from_conv_bgp_loc_rib(&outcome.best_table, route_arena);
             drop(outcome.best_table);
-            if snapshot.devices().len() >= 64 {
+            if intern_shared {
                 rib_cache.intern_bgp(&mut packed_best);
             }
 
-            let packed_mp = pack_optional_bgp_multi(outcome.mp_overrides, route_arena, rib_cache);
-            let packed_all = pack_optional_bgp_multi(outcome.all_overrides, route_arena, rib_cache);
+            let packed_mp = pack_optional_bgp_multi(
+                outcome.mp_overrides,
+                route_arena,
+                rib_cache,
+                intern_shared,
+            );
+            let packed_all = pack_optional_bgp_multi(
+                outcome.all_overrides,
+                route_arena,
+                rib_cache,
+                intern_shared,
+            );
 
-            let best_changed = bgp_tables.get(&outcome.key) != Some(&packed_best);
-            let all_changed = bgp_all_overrides.get(&outcome.key) != packed_all.as_ref();
-            let mp_changed = bgp_multipath_overrides.get(&outcome.key) != packed_mp.as_ref();
+            let prev_best = bgp_table_get(bgp_tables, &outcome.key.0, &outcome.key.1);
+            let best_changed = if packed_best.is_empty() {
+                prev_best.is_some()
+            } else {
+                prev_best != Some(&packed_best)
+            };
+            let all_changed = bgp_table_get(bgp_all_overrides, &outcome.key.0, &outcome.key.1)
+                != packed_all.as_ref();
+            let mp_changed = bgp_table_get(bgp_multipath_overrides, &outcome.key.0, &outcome.key.1)
+                != packed_mp.as_ref();
 
             if best_changed || all_changed {
                 changed_vrfs.insert(outcome.key.clone());
@@ -3073,8 +3169,8 @@ fn step_bgp_tables_dirty(
         }
     }
 
-    for (key, table) in next_bgp_tables {
-        bgp_tables.insert(key, table);
+    for ((node, vrf), table) in next_bgp_tables {
+        bgp_table_insert(bgp_tables, node, vrf, table);
     }
     apply_optional_bgp_updates(bgp_multipath_overrides, next_mp_overrides);
     apply_optional_bgp_updates(bgp_all_overrides, next_all_overrides);
@@ -3975,15 +4071,66 @@ fn find_peer_neighbor_including_dynamic(
 }
 
 struct MatchedBgpPeer<'a> {
-    node: String,
-    vrf: String,
-    session_vrf: String,
+    node: &'a str,
+    vrf: &'a str,
+    session_vrf: &'a str,
     dev: &'a hier_config_ir::NeutralDeviceConfig,
     bgp: &'a BgpProcess,
-    nbr: BgpNeighbor,
+    nbr: std::borrow::Cow<'a, BgpNeighbor>,
     session_kind: BgpSessionKind,
     local_as_seen: u32,
     peer_as_seen: u32,
+}
+
+fn precompute_static_peer_resolution(
+    device_name: &str,
+    device_model: &NeutralConfig,
+    bgp: &BgpProcess,
+    nbr: &BgpNeighbor,
+    snapshot: &NetworkSnapshot,
+    ip_owner_index: &IpOwnerIndex,
+) -> StaticPeerResolution {
+    if !nbr.enabled || nbr.remote_as.is_none() {
+        return StaticPeerResolution::NoPeer;
+    }
+    let local_session_vrf = nbr.session_vrf.as_deref().unwrap_or(bgp.vrf.as_str());
+    let Some(local_ip) = resolve_static_local_bgp_ip(device_model, local_session_vrf, nbr) else {
+        return StaticPeerResolution::Dynamic;
+    };
+    let Some(peer) = find_matching_bgp_peer(
+        device_name,
+        local_session_vrf,
+        local_ip,
+        bgp,
+        nbr,
+        snapshot,
+        ip_owner_index,
+    ) else {
+        return StaticPeerResolution::NoPeer;
+    };
+    let peer_proc_idx = peer
+        .dev
+        .model
+        .bgp_processes
+        .iter()
+        .position(|p| std::ptr::eq(p, peer.bgp))
+        .unwrap_or(0);
+    let peer_router_id = effective_bgp_router_id(&peer.dev.model, peer.bgp);
+    let cross_vrf_direct = peer.session_vrf != local_session_vrf
+        && ip_in_same_subnet(device_model, local_session_vrf, local_ip, nbr.peer_ip);
+    StaticPeerResolution::Matched(Box::new(PrecomputedPeerMatch {
+        local_ip,
+        peer_node: peer.node.to_string(),
+        peer_vrf: peer.vrf.to_string(),
+        peer_session_vrf: peer.session_vrf.to_string(),
+        peer_proc_idx,
+        peer_nbr: peer.nbr.into_owned(),
+        peer_router_id,
+        session_kind: peer.session_kind,
+        local_as_seen: peer.local_as_seen,
+        peer_as_seen: peer.peer_as_seen,
+        cross_vrf_direct,
+    }))
 }
 
 fn find_matching_bgp_peer<'a>(
@@ -3993,7 +4140,7 @@ fn find_matching_bgp_peer<'a>(
     bgp: &BgpProcess,
     nbr: &BgpNeighbor,
     snapshot: &'a NetworkSnapshot,
-    ip_owner_index: &IpOwnerIndex,
+    ip_owner_index: &'a IpOwnerIndex,
 ) -> Option<MatchedBgpPeer<'a>> {
     let owners = ip_owner_index.get(&nbr.peer_ip)?;
     let local_presented_as = nbr
@@ -4015,7 +4162,7 @@ fn find_matching_bgp_peer<'a>(
             if candidate_node == device_name {
                 return None;
             }
-            let dev = snapshot.devices().get(candidate_node)?;
+            let (node_key, dev) = snapshot.devices().get_key_value(candidate_node)?;
             for p_bgp in &dev.model.bgp_processes {
                 let Some(resolved_p_nbr) =
                     find_peer_neighbor_including_dynamic(p_bgp, local_ip, local_presented_as)
@@ -4035,13 +4182,18 @@ fn find_matching_bgp_peer<'a>(
                 if let Some((session_kind, local_as_seen, peer_as_seen)) =
                     classify_bgp_session(bgp, nbr, p_bgp, &resolved_p_nbr)
                 {
+                    let session_vrf = if resolved_p_nbr.session_vrf.is_some() {
+                        candidate_vrf
+                    } else {
+                        p_bgp.vrf.as_str()
+                    };
                     return Some(MatchedBgpPeer {
-                        node: candidate_node.to_string(),
-                        vrf: p_bgp.vrf.clone(),
-                        session_vrf: peer_session_vrf.to_string(),
+                        node: node_key.as_str(),
+                        vrf: p_bgp.vrf.as_str(),
+                        session_vrf,
                         dev,
                         bgp: p_bgp,
-                        nbr: resolved_p_nbr,
+                        nbr: std::borrow::Cow::Owned(resolved_p_nbr),
                         session_kind,
                         local_as_seen,
                         peer_as_seen,
@@ -4053,20 +4205,21 @@ fn find_matching_bgp_peer<'a>(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn collect_peer_bgp_routes(
+fn collect_peer_bgp_routes<'a>(
     device_name: &str,
     device_model: &NeutralConfig,
     bgp: &BgpProcess,
     local_router_id: Ipv4Addr,
     nbr: &BgpNeighbor,
+    static_peer: Option<&'a StaticPeerResolution>,
     local_rib: Option<&PackedVrfRib>,
-    snapshot: &NetworkSnapshot,
+    snapshot: &'a NetworkSnapshot,
     packed_ribs: &PackedRibMap,
     route_arena: &RouteArena,
-    prev_bgp: BgpTableSource<'_>,
-    prev_bgp_all_overrides: BgpTableSource<'_>,
+    prev_bgp: &PackedBgpTableMap,
+    prev_bgp_all_overrides: &PackedBgpTableMap,
     peer_export_cache: Option<&PeerExportCache>,
-    ip_owner_index: &IpOwnerIndex,
+    ip_owner_index: &'a IpOwnerIndex,
     direct_l3_pairs: &DirectL3Pairs,
     nh_cache: &mut BgpNhResolutionCache,
     attr_cache: &mut BgpAttrCache,
@@ -4084,38 +4237,72 @@ fn collect_peer_bgp_routes(
             .get(device_name)
             .and_then(|m| m.get(local_session_vrf))
     };
-    let Some(local_ip) = resolve_local_bgp_ip_packed(
-        device_model,
-        local_session_vrf,
-        nbr,
-        local_session_rib,
-        route_arena,
-    ) else {
-        return;
-    };
-    let Some(peer) = find_matching_bgp_peer(
-        device_name,
-        local_session_vrf,
-        local_ip,
-        bgp,
-        nbr,
-        snapshot,
-        ip_owner_index,
-    ) else {
-        return;
+
+    let (local_ip, peer, peer_router_id, cross_vrf_direct) = match static_peer {
+        Some(StaticPeerResolution::NoPeer) => return,
+        Some(StaticPeerResolution::Matched(m)) => {
+            let Some(dev) = snapshot.devices().get(&m.peer_node) else {
+                return;
+            };
+            let peer_bgp = &dev.model.bgp_processes[m.peer_proc_idx];
+            let peer = MatchedBgpPeer {
+                node: m.peer_node.as_str(),
+                vrf: m.peer_vrf.as_str(),
+                session_vrf: m.peer_session_vrf.as_str(),
+                dev,
+                bgp: peer_bgp,
+                nbr: std::borrow::Cow::Borrowed(&m.peer_nbr),
+                session_kind: m.session_kind,
+                local_as_seen: m.local_as_seen,
+                peer_as_seen: m.peer_as_seen,
+            };
+            (m.local_ip, peer, m.peer_router_id, m.cross_vrf_direct)
+        }
+        Some(StaticPeerResolution::Dynamic) | None => {
+            let Some(local_ip) = resolve_local_bgp_ip_packed(
+                device_model,
+                local_session_vrf,
+                nbr,
+                local_session_rib,
+                route_arena,
+            ) else {
+                return;
+            };
+            let Some(peer) = find_matching_bgp_peer(
+                device_name,
+                local_session_vrf,
+                local_ip,
+                bgp,
+                nbr,
+                snapshot,
+                ip_owner_index,
+            ) else {
+                return;
+            };
+            let peer_router_id = effective_bgp_router_id(&peer.dev.model, peer.bgp);
+            let cross_vrf_direct = peer.session_vrf != local_session_vrf
+                && ip_in_same_subnet(device_model, local_session_vrf, local_ip, nbr.peer_ip);
+            (local_ip, peer, peer_router_id, cross_vrf_direct)
+        }
     };
 
+    let peer_loc_opt = bgp_table_get(prev_bgp, peer.node, peer.vrf);
+    if !peer.nbr.default_originate
+        && !peer.bgp.export_active_rib_routes
+        && peer_loc_opt.is_none_or(PackedBgpTable::is_empty)
+    {
+        return;
+    }
+
     let is_ebgp = peer.session_kind != BgpSessionKind::Ibgp;
-    let peer_rib = packed_ribs.get(&peer.node).and_then(|m| m.get(&peer.vrf));
+    let peer_rib = packed_ribs.get(peer.node).and_then(|m| m.get(peer.vrf));
     let peer_session_rib = if peer.session_vrf == peer.vrf {
         peer_rib
     } else {
         packed_ribs
-            .get(&peer.node)
-            .and_then(|m| m.get(&peer.session_vrf))
+            .get(peer.node)
+            .and_then(|m| m.get(peer.session_vrf))
     };
-    let cross_vrf_direct = peer.session_vrf != local_session_vrf
-        && ip_in_same_subnet(device_model, local_session_vrf, local_ip, nbr.peer_ip);
     let mut session_igp_cache = FxHashMap::default();
     let reachable_cache = if local_session_vrf == vrf.as_str() {
         &mut nh_cache.igp_cost
@@ -4139,8 +4326,6 @@ fn collect_peer_bgp_routes(
         return;
     }
 
-    let peer_router_id = effective_bgp_router_id(&peer.dev.model, peer.bgp);
-
     if peer.nbr.default_originate
         && let Some(default_route) = evaluate_default_originate(
             peer.session_kind,
@@ -4156,7 +4341,7 @@ fn collect_peer_bgp_routes(
             local_rib,
             peer_rib,
             route_arena,
-            prev_bgp.get(&peer.node, &peer.vrf),
+            peer_loc_opt,
             nh_cache,
             attr_cache,
         )
@@ -4167,9 +4352,9 @@ fn collect_peer_bgp_routes(
             .push(default_route);
     }
 
-    if peer.nbr.add_path_send && nbr.add_path_receive {
-        if let Some(peer_loc) = prev_bgp.get(&peer.node, &peer.vrf) {
-            let peer_all = prev_bgp_all_overrides.get(&peer.node, &peer.vrf);
+    if let Some(peer_loc) = peer_loc_opt {
+        if peer.nbr.add_path_send && nbr.add_path_receive {
+            let peer_all = bgp_table_get(prev_bgp_all_overrides, peer.node, peer.vrf);
             ingest_peer_advertisements(
                 peer_loc.iter().flat_map(|entry| {
                     let (tbl, slice) = peer_all
@@ -4193,10 +4378,8 @@ fn collect_peer_bgp_routes(
                 attr_cache,
                 candidates,
             );
-        }
-    } else if peer.session_kind == BgpSessionKind::Ibgp && peer.nbr.advertise_external {
-        if let Some(peer_loc) = prev_bgp.get(&peer.node, &peer.vrf) {
-            let peer_all = prev_bgp_all_overrides.get(&peer.node, &peer.vrf);
+        } else if peer.session_kind == BgpSessionKind::Ibgp && peer.nbr.advertise_external {
+            let peer_all = bgp_table_get(prev_bgp_all_overrides, peer.node, peer.vrf);
             ingest_peer_advertisements(
                 peer_loc.iter().flat_map(|&entry| {
                     let extra_ebgp = route_arena
@@ -4232,52 +4415,52 @@ fn collect_peer_bgp_routes(
                 attr_cache,
                 candidates,
             );
+        } else if let Some(cached_entries) = peer_export_cache.and_then(|cache| {
+            if (peer.nbr.export_policy.is_none() && peer.nbr.export_policy_chain.is_empty())
+                || peer.nbr.filter_list_out.is_some()
+                || !peer.nbr.conditional_advertisements.is_empty()
+            {
+                return None;
+            }
+            cache.get(
+                peer.node,
+                peer.vrf,
+                peer.nbr.export_policy.as_deref(),
+                &peer.nbr.export_policy_chain,
+            )
+        }) {
+            ingest_cached_peer_advertisements(
+                cached_entries,
+                &peer,
+                local_ip,
+                local_router_id,
+                bgp,
+                nbr,
+                device_model,
+                peer_router_id,
+                local_rib,
+                route_arena,
+                nh_cache,
+                attr_cache,
+                candidates,
+            );
+        } else {
+            ingest_peer_advertisements(
+                peer_loc.iter().map(|&e| (peer_loc, e)),
+                &peer,
+                local_ip,
+                local_router_id,
+                bgp,
+                nbr,
+                device_model,
+                peer_router_id,
+                local_rib,
+                route_arena,
+                nh_cache,
+                attr_cache,
+                candidates,
+            );
         }
-    } else if let Some(cached_entries) = peer_export_cache.and_then(|cache| {
-        if (peer.nbr.export_policy.is_none() && peer.nbr.export_policy_chain.is_empty())
-            || peer.nbr.filter_list_out.is_some()
-            || !peer.nbr.conditional_advertisements.is_empty()
-        {
-            return None;
-        }
-        cache.get(
-            &peer.node,
-            &peer.vrf,
-            peer.nbr.export_policy.as_deref(),
-            &peer.nbr.export_policy_chain,
-        )
-    }) {
-        ingest_cached_peer_advertisements(
-            cached_entries,
-            &peer,
-            local_ip,
-            local_router_id,
-            bgp,
-            nbr,
-            device_model,
-            peer_router_id,
-            local_rib,
-            route_arena,
-            nh_cache,
-            attr_cache,
-            candidates,
-        );
-    } else if let Some(peer_map) = prev_bgp.get(&peer.node, &peer.vrf) {
-        ingest_peer_advertisements(
-            peer_map.iter().map(|&e| (peer_map, e)),
-            &peer,
-            local_ip,
-            local_router_id,
-            bgp,
-            nbr,
-            device_model,
-            peer_router_id,
-            local_rib,
-            route_arena,
-            nh_cache,
-            attr_cache,
-            candidates,
-        );
     }
 
     if peer.bgp.export_active_rib_routes
@@ -6644,12 +6827,10 @@ fn resolve_egress_iface_packed<'a>(
     None
 }
 
-fn resolve_local_bgp_ip_packed(
+fn resolve_static_local_bgp_ip(
     config: &NeutralConfig,
     vrf: &str,
     nbr: &BgpNeighbor,
-    local_rib: Option<&PackedVrfRib>,
-    route_arena: &RouteArena,
 ) -> Option<IpAddr> {
     if let Some(ip) = nbr.local_address {
         return Some(ip);
@@ -6663,7 +6844,6 @@ fn resolve_local_bgp_ip_packed(
             IpAddr::V6(_) => iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr())),
         };
     }
-
     for iface in config.interfaces.values() {
         if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
             continue;
@@ -6684,6 +6864,19 @@ fn resolve_local_bgp_ip_packed(
                 }
             }
         }
+    }
+    None
+}
+
+fn resolve_local_bgp_ip_packed(
+    config: &NeutralConfig,
+    vrf: &str,
+    nbr: &BgpNeighbor,
+    local_rib: Option<&PackedVrfRib>,
+    route_arena: &RouteArena,
+) -> Option<IpAddr> {
+    if let Some(ip) = resolve_static_local_bgp_ip(config, vrf, nbr) {
+        return Some(ip);
     }
 
     if let Some(packed) = local_rib {
@@ -6808,13 +7001,13 @@ fn collect_dynamic_rib_routes(
 
     append_isis_rib_routes(device_name, isis_tables, &mut dynamic_by_vrf);
 
-    let lower = (device_name.to_string(), String::new());
-    for ((_, vrf), loc_table) in bgp_loc_tables
-        .range(lower..)
-        .take_while(|((node, _), _)| node == device_name)
+    for (vrf, loc_table) in bgp_loc_tables
+        .get(device_name)
+        .into_iter()
+        .flat_map(BTreeMap::iter)
     {
         let (ebgp_ad, ibgp_ad, local_ad) = bgp_admin_distances(config, vrf);
-        let vrf_mp_overrides = bgp_mp_overrides.get(&(device_name.to_string(), vrf.clone()));
+        let vrf_mp_overrides = bgp_table_get(bgp_mp_overrides, device_name, vrf);
         let bucket = dynamic_by_vrf.entry(vrf.clone()).or_default();
         for entry in loc_table.iter() {
             let (src_table, slice) = vrf_mp_overrides
@@ -7578,7 +7771,11 @@ fn collect_device_vrf_names_direct(
         });
     }
     extend_vrf_names_from_node_vrf_map(device_name, tables.isis_tables, &mut vrf_names);
-    extend_vrf_names_from_node_vrf_map(device_name, tables.bgp_loc_tables, &mut vrf_names);
+    if let Some(dev_vrfs) = tables.bgp_loc_tables.get(device_name) {
+        for vrf in dev_vrfs.keys() {
+            vrf_names.insert(vrf.clone());
+        }
+    }
     if flags.has_eigrp() {
         extend_vrf_names_from_node_vrf_map(device_name, tables.eigrp_tables, &mut vrf_names);
     }
@@ -7767,15 +7964,14 @@ fn populate_direct_bgp(
     route_arena: &RouteArena,
     vrfs: &mut BTreeMap<String, DirectVrfRib>,
 ) {
-    let lower = (device_name.to_string(), String::new());
-    for ((_, vrf), loc_table) in bgp_loc_tables
-        .range(lower..)
-        .take_while(|((node, _), _)| node == device_name)
-    {
+    let Some(dev_vrfs) = bgp_loc_tables.get(device_name) else {
+        return;
+    };
+    for (vrf, loc_table) in dev_vrfs {
         let Some(rib) = vrfs.get_mut(vrf) else {
             continue;
         };
-        let vrf_mp_overrides = bgp_mp_overrides.get(&(device_name.to_string(), vrf.clone()));
+        let vrf_mp_overrides = bgp_table_get(bgp_mp_overrides, device_name, vrf);
         let loc_nh_slots: Vec<NeighborSlot> = loc_table
             .next_hops()
             .iter()
@@ -8528,14 +8724,6 @@ fn try_pack_device_direct_vrfs_readonly(
     Some(packed_vrfs)
 }
 
-fn pack_direct_vrf_rib(
-    direct: DirectVrfRib,
-    route_arena: &mut RouteArena,
-    rib_cache: &mut SharedRibCache,
-) -> PackedVrfRib {
-    pack_direct_vrf_rib_opt(direct, route_arena, Some(rib_cache))
-}
-
 fn pack_direct_vrf_rib_opt(
     mut direct: DirectVrfRib,
     route_arena: &mut RouteArena,
@@ -8615,19 +8803,6 @@ fn pack_device_direct_vrfs_opt(
     packed
 }
 
-fn pack_device_direct_vrfs(
-    direct_vrfs: BTreeMap<String, DirectVrfRib>,
-    route_arena: &mut RouteArena,
-    rib_cache: &mut SharedRibCache,
-) -> BTreeMap<String, PackedVrfRib> {
-    let mut packed_vrfs = BTreeMap::new();
-    for (vrf, direct) in direct_vrfs {
-        let packed = pack_direct_vrf_rib(direct, route_arena, rib_cache);
-        packed_vrfs.insert(vrf, packed);
-    }
-    packed_vrfs
-}
-
 #[allow(clippy::too_many_lines, clippy::type_complexity)]
 fn precompute_stub_remote_templates(
     devices: &[(&str, &NeutralConfig)],
@@ -8673,11 +8848,10 @@ fn precompute_stub_remote_templates(
             {
                 return;
             }
-            let bgp_key = (device_name.to_string(), vrf.to_string());
-            if tables.bgp_mp_overrides.contains_key(&bgp_key) {
+            if bgp_table_get(tables.bgp_mp_overrides, device_name, vrf).is_some() {
                 return;
             }
-            let rep_bgp = match tables.bgp_loc_tables.get(&bgp_key) {
+            let rep_bgp = match bgp_table_get(tables.bgp_loc_tables, device_name, vrf) {
                 Some(bgp) => {
                     if let Some(peer_slot) =
                         bgp.next_hops().iter().position(|&ip| ip == ospf_peer_ip)
@@ -9003,7 +9177,7 @@ fn try_build_device_stub_template_ribs(
         let Some((ospf_key, (ospf_iface, ospf_peer_ip), ospf_local_prefixes)) =
             ospf_stubs.get(&vrf)
         else {
-            if tables.bgp_loc_tables.contains_key(&key_pair) {
+            if bgp_table_get(tables.bgp_loc_tables, device_name, &vrf).is_some() {
                 return None;
             }
             let packed = try_pack_direct_vrf_rib_readonly(&direct_local, route_arena)?;
@@ -9011,7 +9185,7 @@ fn try_build_device_stub_template_ribs(
             continue;
         };
 
-        if tables.bgp_mp_overrides.contains_key(&key_pair)
+        if bgp_table_get(tables.bgp_mp_overrides, device_name, &vrf).is_some()
             || model
                 .bgp_processes
                 .iter()
@@ -9019,7 +9193,7 @@ fn try_build_device_stub_template_ribs(
         {
             return None;
         }
-        let bgp_opt = tables.bgp_loc_tables.get(&key_pair);
+        let bgp_opt = bgp_table_get(tables.bgp_loc_tables, device_name, &vrf);
         let mut bgp_remote_overrides: Vec<(crate::route_arena::PrefixId, CompactRoute)> =
             Vec::new();
         let bgp_shared_ptr = if let Some(bgp) = bgp_opt {
@@ -9449,13 +9623,17 @@ mod direct_rib_parity_tests {
         mp_map.insert(ebgp_1.prefix, vec![ebgp_1, ebgp_2]);
 
         let mut bgp_loc_tables: PackedBgpTableMap = BTreeMap::new();
-        bgp_loc_tables.insert(
-            ("r1".into(), DEFAULT_VRF.into()),
+        bgp_table_insert(
+            &mut bgp_loc_tables,
+            "r1".into(),
+            DEFAULT_VRF.into(),
             PackedBgpTable::from_bgp_loc_rib(&loc_map, &mut seed_arena),
         );
         let mut bgp_mp_overrides: PackedBgpTableMap = BTreeMap::new();
-        bgp_mp_overrides.insert(
-            ("r1".into(), DEFAULT_VRF.into()),
+        bgp_table_insert(
+            &mut bgp_mp_overrides,
+            "r1".into(),
+            DEFAULT_VRF.into(),
             PackedBgpTable::from_bgp_multi_rib(&mp_map, &mut seed_arena),
         );
 
@@ -9486,10 +9664,10 @@ mod direct_rib_parity_tests {
         let init_direct_vrfs = build_initial_device_direct_ribs(&r1);
         let mut init_direct_arena = RouteArena::new();
         let mut init_direct_cache = SharedRibCache::new();
-        let init_direct_packed = pack_device_direct_vrfs(
+        let init_direct_packed = pack_device_direct_vrfs_opt(
             init_direct_vrfs,
             &mut init_direct_arena,
-            &mut init_direct_cache,
+            Some(&mut init_direct_cache),
         );
         assert_eq!(init_direct_packed, init_ref_packed);
 
@@ -9520,7 +9698,7 @@ mod direct_rib_parity_tests {
         };
         let direct_vrfs = build_device_direct_ribs("r1", &r1, &flags, &iter_tables, &direct_arena);
         let direct_packed =
-            pack_device_direct_vrfs(direct_vrfs, &mut direct_arena, &mut direct_cache);
+            pack_device_direct_vrfs_opt(direct_vrfs, &mut direct_arena, Some(&mut direct_cache));
 
         assert_eq!(direct_packed, ref_packed);
         for (vrf, expected_rib) in &ref_vrf_ribs {
@@ -9780,7 +9958,7 @@ mod direct_rib_parity_tests {
         let mut direct_arena = RouteArena::new();
         let mut direct_cache = SharedRibCache::new();
         let direct_packed =
-            pack_device_direct_vrfs(direct_vrfs, &mut direct_arena, &mut direct_cache);
+            pack_device_direct_vrfs_opt(direct_vrfs, &mut direct_arena, Some(&mut direct_cache));
 
         assert_eq!(direct_packed, ref_packed);
         for (vrf, expected_rib) in &ref_vrf_ribs {

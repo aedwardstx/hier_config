@@ -46,40 +46,48 @@ impl BddId {
     pub const TRUE: Self = Self(1);
 
     /// Returns `true` if this handle is the `FALSE` terminal.
+    #[inline]
     pub const fn is_false(self) -> bool {
         self.0 == 0
     }
 
     /// Returns `true` if this handle is the `TRUE` terminal.
+    #[inline]
     pub const fn is_true(self) -> bool {
         self.0 == 1
     }
 
     /// Returns `true` if this handle is either `FALSE` or `TRUE`.
+    #[inline]
     pub const fn is_terminal(self) -> bool {
         self.0 < 2
     }
 
     /// Returns `true` if the complement (negation) bit is set.
+    #[inline]
     pub const fn is_complemented(self) -> bool {
         (self.0 & 1) != 0
     }
 
     /// Returns the logical negation `!self` in `O(1)` (zero allocation).
+    #[inline]
     #[must_use]
     pub const fn negate(self) -> Self {
         Self(self.0 ^ 1)
     }
 
     /// Returns the underlying uncomplemented arena slot index.
+    #[inline]
     pub const fn index(self) -> usize {
         (self.0 >> 1) as usize
     }
 
+    #[inline]
     const fn from_slot(slot: u32) -> Self {
         Self(slot << 1)
     }
 
+    #[inline]
     const fn slot(self) -> u32 {
         self.0 >> 1
     }
@@ -986,7 +994,7 @@ impl BddArena {
         if tail.is_false() {
             return Ok(BddId::FALSE);
         }
-        debug_assert!(self.node_var(tail).is_none_or(|tv| var < tv));
+        debug_assert!(tail.is_terminal() || var < self.nodes[tail.index()].var);
         if value {
             self.mk(var, BddId::FALSE, tail)
         } else {
@@ -1002,8 +1010,8 @@ impl BddArena {
         low: BddId,
         high: BddId,
     ) -> Result<BddId, BddLimitError> {
-        debug_assert!(self.node_var(low).is_none_or(|tv| var < tv));
-        debug_assert!(self.node_var(high).is_none_or(|tv| var < tv));
+        debug_assert!(low.is_terminal() || var < self.nodes[low.index()].var);
+        debug_assert!(high.is_terminal() || var < self.nodes[high.index()].var);
         self.mk(var, low, high)
     }
 
@@ -1200,6 +1208,7 @@ impl BddArena {
     }
 }
 
+#[inline]
 const fn swar_eq_mask_8(word: u64, tag_splat: u64) -> u64 {
     let x = word ^ tag_splat;
     x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
@@ -1219,10 +1228,12 @@ fn is_contiguous_ascending(vars: &[BddVar]) -> bool {
     true
 }
 
+#[inline]
 const fn ordered_pair(a: BddId, b: BddId) -> (BddId, BddId) {
     if a.0 <= b.0 { (a, b) } else { (b, a) }
 }
 
+#[inline]
 const fn hash_node(var: BddVar, low: BddId, high: BddId) -> u64 {
     let mut h = (var as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^= (low.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1232,11 +1243,13 @@ const fn hash_node(var: BddVar, low: BddId, high: BddId) -> u64 {
     h
 }
 
+#[inline]
 #[allow(clippy::cast_possible_truncation)]
 const fn h2_tag(hash: u64) -> u8 {
     ((hash >> 57) as u8) & 0x7F
 }
 
+#[inline]
 #[allow(clippy::cast_possible_truncation)]
 const fn hash_pair(a: BddId, b: BddId) -> usize {
     let mut h = ((a.0 as u64) << 32) | (b.0 as u64);
@@ -1246,6 +1259,7 @@ const fn hash_pair(a: BddId, b: BddId) -> usize {
     h as usize
 }
 
+#[inline]
 #[allow(clippy::cast_possible_truncation)]
 const fn hash_triple(a: BddId, b: BddId, c: BddId) -> usize {
     let mut h = (a.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);

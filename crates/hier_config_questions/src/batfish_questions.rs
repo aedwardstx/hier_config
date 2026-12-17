@@ -12,10 +12,14 @@
 //! - [`DifferentialRoutesQuestion`]: compares main RIB routes between a candidate
 //!   snapshot [`Dataplane`] and a reference [`Dataplane`] (`routes differential=true`).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use hier_config_dataplane::{BgpRoute, Dataplane, RibNextHop, RibRoute, RouteProtocol};
+use hier_config_dataplane::{
+    BgpRoute, CompactNextHop, Dataplane, PackedVrfRib, RibNextHop, RibRoute, RouteArena,
+    RouteProtocol,
+};
 use hier_config_ir::{
     BgpOrigin, FhrpProtocol, IpPrefix, RoutePolicyContext, evaluate_route_policy_full,
 };
@@ -514,25 +518,15 @@ impl BgpRibQuestion {
         ];
 
         let mut rows = Vec::new();
-        for (node, device) in dataplane.snapshot().devices() {
+        for (node, vrf_tables) in dataplane.packed_bgp_loc_ribs() {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            let mut vrfs: BTreeSet<String> = device
-                .model
-                .bgp_processes
-                .iter()
-                .map(|p| p.vrf.clone())
-                .collect();
-            if let Some(node_ribs) = dataplane.packed_ribs().get(node) {
-                vrfs.extend(node_ribs.keys().cloned());
-            }
-
-            for vrf in vrfs {
-                if !self.vrfs.is_empty() && !self.vrfs.iter().any(|v| v == &vrf) {
+            for vrf in vrf_tables.keys() {
+                if !self.vrfs.is_empty() && !self.vrfs.iter().any(|fv| fv == vrf) {
                     continue;
                 }
-                self.collect_vrf_rows(dataplane, node, &vrf, &mut rows);
+                self.collect_vrf_rows(dataplane, node, vrf, &mut rows);
             }
         }
 
@@ -546,65 +540,182 @@ impl BgpRibQuestion {
         vrf: &str,
         rows: &mut Vec<AnswerRow>,
     ) {
-        let best_map = dataplane.bgp_multipath_routes(node, vrf);
-        let loc_map = dataplane.bgp_routes(node, vrf);
-        let backup_map = dataplane.backup_bgp_routes(node, vrf);
+        let Some(loc_map) = dataplane.bgp_routes(node, vrf) else {
+            return;
+        };
+        let best_map = if dataplane.has_bgp_multipath_override(node, vrf) {
+            dataplane.bgp_multipath_routes(node, vrf)
+        } else {
+            None
+        };
+        let backup_map = if self.include_backup {
+            dataplane.backup_bgp_routes(node, vrf)
+        } else {
+            None
+        };
 
-        let mut prefixes: BTreeSet<IpPrefix> = BTreeSet::new();
+        let mut ip_cache: Vec<(IpAddr, String)> = Vec::new();
+        let mut rid_cache: Vec<(std::net::Ipv4Addr, String)> = Vec::new();
+
+        if let Some(filter_prefix) = self.prefix {
+            emit_bgp_prefix_rows(
+                node,
+                vrf,
+                filter_prefix,
+                loc_map,
+                best_map,
+                backup_map,
+                &mut ip_cache,
+                &mut rid_cache,
+                rows,
+            );
+            return;
+        }
+
+        let same_keys = best_map.is_none_or(|m| m.len() == loc_map.len())
+            && backup_map.is_none_or(|m| m.len() == loc_map.len());
+        if same_keys {
+            for &prefix in loc_map.keys() {
+                emit_bgp_prefix_rows(
+                    node,
+                    vrf,
+                    prefix,
+                    loc_map,
+                    best_map,
+                    backup_map,
+                    &mut ip_cache,
+                    &mut rid_cache,
+                    rows,
+                );
+            }
+            return;
+        }
+
+        let mut prefixes: BTreeSet<IpPrefix> = loc_map.keys().copied().collect();
         if let Some(m) = best_map {
             prefixes.extend(m.keys().copied());
         }
-        if let Some(m) = loc_map {
+        if let Some(m) = backup_map {
             prefixes.extend(m.keys().copied());
         }
-        if self.include_backup
-            && let Some(m) = backup_map
-        {
-            prefixes.extend(m.keys().copied());
-        }
-
         for prefix in prefixes {
-            if let Some(filter_prefix) = self.prefix
-                && prefix != filter_prefix
-            {
-                continue;
-            }
-
-            let mut best_routes: Vec<&BgpRoute> = Vec::new();
-            if let Some(mp) = best_map.and_then(|m| m.get(&prefix)) {
-                best_routes.extend(mp.iter());
-            } else if let Some(best) = loc_map.and_then(|m| m.get(&prefix)) {
-                best_routes.push(best);
-            }
-
-            let single_best = loc_map.and_then(|m| m.get(&prefix));
-            let best_idx = single_best
-                .and_then(|best| best_routes.iter().position(|r| *r == best))
-                .unwrap_or(0);
-
-            for (idx, route) in best_routes.iter().enumerate() {
-                rows.push(bgp_route_row(node, vrf, route, "BEST", idx == best_idx));
-            }
-
-            if self.include_backup
-                && let Some(candidates) = backup_map.and_then(|m| m.get(&prefix))
-            {
-                for cand in candidates {
-                    if !best_routes.contains(&cand) {
-                        rows.push(bgp_route_row(node, vrf, cand, "BACKUP", false));
-                    }
-                }
-            }
+            emit_bgp_prefix_rows(
+                node,
+                vrf,
+                prefix,
+                loc_map,
+                best_map,
+                backup_map,
+                &mut ip_cache,
+                &mut rid_cache,
+                rows,
+            );
         }
     }
 }
 
+fn cached_ip_str(cache: &mut Vec<(IpAddr, String)>, ip: IpAddr) -> String {
+    if let Some((_, s)) = cache.iter().find(|(k, _)| *k == ip) {
+        return s.clone();
+    }
+    let s = ip.to_string();
+    if cache.len() < 32 {
+        cache.push((ip, s.clone()));
+    }
+    s
+}
+
+fn cached_rid_str(
+    cache: &mut Vec<(std::net::Ipv4Addr, String)>,
+    rid: std::net::Ipv4Addr,
+) -> String {
+    if let Some((_, s)) = cache.iter().find(|(k, _)| *k == rid) {
+        return s.clone();
+    }
+    let s = rid.to_string();
+    if cache.len() < 32 {
+        cache.push((rid, s.clone()));
+    }
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_bgp_prefix_rows(
+    node: &str,
+    vrf: &str,
+    prefix: IpPrefix,
+    loc_map: &BTreeMap<IpPrefix, BgpRoute>,
+    best_map: Option<&BTreeMap<IpPrefix, Vec<BgpRoute>>>,
+    backup_map: Option<&BTreeMap<IpPrefix, Vec<BgpRoute>>>,
+    ip_cache: &mut Vec<(IpAddr, String)>,
+    rid_cache: &mut Vec<(std::net::Ipv4Addr, String)>,
+    rows: &mut Vec<AnswerRow>,
+) {
+    let single_best = loc_map.get(&prefix);
+    let mp_slice = best_map.and_then(|m| m.get(&prefix)).map(Vec::as_slice);
+    let backup_slice = backup_map.and_then(|m| m.get(&prefix)).map(Vec::as_slice);
+    if mp_slice.is_none() && single_best.is_none() && backup_slice.is_none() {
+        return;
+    }
+    let network = prefix.to_string();
+
+    if let Some(mp) = mp_slice {
+        let best_idx = single_best
+            .and_then(|best| mp.iter().position(|r| r == best))
+            .unwrap_or(0);
+        for (idx, route) in mp.iter().enumerate() {
+            rows.push(bgp_route_row(
+                node,
+                vrf,
+                &network,
+                route,
+                "BEST",
+                idx == best_idx,
+                ip_cache,
+                rid_cache,
+            ));
+        }
+        if let Some(candidates) = backup_slice {
+            for cand in candidates {
+                if !mp.contains(cand) {
+                    rows.push(bgp_route_row(
+                        node, vrf, &network, cand, "BACKUP", false, ip_cache, rid_cache,
+                    ));
+                }
+            }
+        }
+    } else if let Some(best) = single_best {
+        rows.push(bgp_route_row(
+            node, vrf, &network, best, "BEST", true, ip_cache, rid_cache,
+        ));
+        if let Some(candidates) = backup_slice {
+            for cand in candidates {
+                if cand != best {
+                    rows.push(bgp_route_row(
+                        node, vrf, &network, cand, "BACKUP", false, ip_cache, rid_cache,
+                    ));
+                }
+            }
+        }
+    } else if let Some(candidates) = backup_slice {
+        for cand in candidates {
+            rows.push(bgp_route_row(
+                node, vrf, &network, cand, "BACKUP", false, ip_cache, rid_cache,
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn bgp_route_row(
     node: &str,
     vrf: &str,
+    network: &str,
     route: &BgpRoute,
     status: &str,
     best_path: bool,
+    ip_cache: &mut Vec<(IpAddr, String)>,
+    rid_cache: &mut Vec<(std::net::Ipv4Addr, String)>,
 ) -> AnswerRow {
     let proto = if route.locally_originated {
         "local"
@@ -628,11 +739,11 @@ fn bgp_route_row(
     AnswerRow::new()
         .with_value("node", node)
         .with_value("vrf", vrf)
-        .with_value("network", route.prefix.to_string())
+        .with_value("network", network)
         .with_value("status", status)
         .with_value("best_path", best_path)
         .with_value("protocol", proto)
-        .with_value("next_hop_ip", route.next_hop.to_string())
+        .with_value("next_hop_ip", cached_ip_str(ip_cache, route.next_hop))
         .with_value("weight", i64::from(route.weight))
         .with_value("local_preference", i64::from(route.local_preference))
         .with_value("as_path", AnswerValue::List(as_path_vals))
@@ -640,8 +751,11 @@ fn bgp_route_row(
         .with_value("med", i64::from(route.med))
         .with_value("communities", AnswerValue::List(communities))
         .with_value("tag", route.tag.map(i64::from))
-        .with_value("originator_id", route.origin_router_id.to_string())
-        .with_value("peer_ip", route.peer_ip.to_string())
+        .with_value(
+            "originator_id",
+            cached_rid_str(rid_cache, route.origin_router_id),
+        )
+        .with_value("peer_ip", cached_ip_str(ip_cache, route.peer_ip))
 }
 
 // ---------------------------------------------------------------------------
@@ -899,125 +1013,514 @@ impl DifferentialRoutesQuestion {
             AnswerColumn::new("reference_tag", AnswerColumnType::Integer),
         ];
 
-        let snap_map = self.collect_filtered_routes(snapshot_dp);
-        let ref_map = self.collect_filtered_routes(reference_dp);
-
-        let mut all_keys: BTreeSet<(String, String, IpPrefix)> = BTreeSet::new();
-        all_keys.extend(snap_map.keys().cloned());
-        all_keys.extend(ref_map.keys().cloned());
-
+        let snap_arena = snapshot_dp.route_arena().as_ref();
+        let ref_arena = reference_dp.route_arena().as_ref();
+        let mut equal_shared_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
         let mut rows = Vec::new();
-        for (node, vrf, prefix) in all_keys {
-            let snap_routes = snap_map
-                .get(&(node.clone(), vrf.clone(), prefix))
-                .map_or(&[][..], Vec::as_slice);
-            let ref_routes = ref_map
-                .get(&(node.clone(), vrf.clone(), prefix))
-                .map_or(&[][..], Vec::as_slice);
 
-            if snap_routes == ref_routes {
+        let mut snap_nodes = snapshot_dp.packed_ribs().iter().peekable();
+        let mut ref_nodes = reference_dp.packed_ribs().iter().peekable();
+        loop {
+            let next_node = match (snap_nodes.peek(), ref_nodes.peek()) {
+                (Some(&(sn, _)), Some(&(rn, _))) => match sn.cmp(rn) {
+                    Ordering::Less => {
+                        let (n, sv) = snap_nodes.next().unwrap_or_else(|| unreachable!());
+                        (n.as_str(), Some(sv), None)
+                    }
+                    Ordering::Greater => {
+                        let (n, rv) = ref_nodes.next().unwrap_or_else(|| unreachable!());
+                        (n.as_str(), None, Some(rv))
+                    }
+                    Ordering::Equal => {
+                        let (n, sv) = snap_nodes.next().unwrap_or_else(|| unreachable!());
+                        let (_, rv) = ref_nodes.next().unwrap_or_else(|| unreachable!());
+                        (n.as_str(), Some(sv), Some(rv))
+                    }
+                },
+                (Some(_), None) => {
+                    let (n, sv) = snap_nodes.next().unwrap_or_else(|| unreachable!());
+                    (n.as_str(), Some(sv), None)
+                }
+                (None, Some(_)) => {
+                    let (n, rv) = ref_nodes.next().unwrap_or_else(|| unreachable!());
+                    (n.as_str(), None, Some(rv))
+                }
+                (None, None) => break,
+            };
+
+            let (node, snap_vrfs_opt, ref_vrfs_opt) = next_node;
+            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-
-            match (snap_routes.is_empty(), ref_routes.is_empty()) {
-                (false, true) => {
-                    for sr in snap_routes {
-                        rows.push(diff_route_row(
-                            &node,
-                            &vrf,
-                            prefix,
-                            "Only in Snapshot",
-                            Some(sr),
-                            None,
-                        ));
-                    }
-                }
-                (true, false) => {
-                    for rr in ref_routes {
-                        rows.push(diff_route_row(
-                            &node,
-                            &vrf,
-                            prefix,
-                            "Only in Reference",
-                            None,
-                            Some(rr),
-                        ));
-                    }
-                }
-                (false, false) => {
-                    // Pair up changed entries deterministically; emit unmatched tails if ECMP cardinality changed.
-                    let max_len = snap_routes.len().max(ref_routes.len());
-                    for idx in 0..max_len {
-                        let sr = snap_routes.get(idx);
-                        let rr = ref_routes.get(idx);
-                        if sr == rr {
-                            continue;
-                        }
-                        let presence = match (sr, rr) {
-                            (Some(_), Some(_)) => "Changed",
-                            (Some(_), None) => "Only in Snapshot",
-                            (None, Some(_)) => "Only in Reference",
-                            (None, None) => continue,
-                        };
-                        rows.push(diff_route_row(&node, &vrf, prefix, presence, sr, rr));
-                    }
-                }
-                (true, true) => {}
-            }
+            self.diff_node_vrfs(
+                node,
+                snap_vrfs_opt,
+                ref_vrfs_opt,
+                snap_arena,
+                ref_arena,
+                &mut equal_shared_pairs,
+                &mut rows,
+            );
         }
 
         AnswerTable::new("differential_routes", columns).with_rows(rows)
     }
 
-    fn collect_filtered_routes(
+    #[allow(clippy::too_many_arguments)]
+    fn diff_node_vrfs(
         &self,
-        dataplane: &Dataplane,
-    ) -> BTreeMap<(String, String, IpPrefix), Vec<RibRoute>> {
-        let arena = dataplane.route_arena();
-        let target_prefix_id = if let Some(filter_prefix) = self.prefix {
-            let Some(pid) = arena.prefixes.lookup(filter_prefix) else {
-                return BTreeMap::new();
-            };
-            Some(pid)
-        } else {
-            None
-        };
+        node: &str,
+        snap_vrfs_opt: Option<&BTreeMap<String, PackedVrfRib>>,
+        ref_vrfs_opt: Option<&BTreeMap<String, PackedVrfRib>>,
+        snap_arena: &RouteArena,
+        ref_arena: &RouteArena,
+        equal_shared_pairs: &mut BTreeSet<(usize, usize)>,
+        rows: &mut Vec<AnswerRow>,
+    ) {
+        let empty = BTreeMap::new();
+        let mut snap_vrfs = snap_vrfs_opt.unwrap_or(&empty).iter().peekable();
+        let mut ref_vrfs = ref_vrfs_opt.unwrap_or(&empty).iter().peekable();
 
-        let mut map: BTreeMap<(String, String, IpPrefix), Vec<RibRoute>> = BTreeMap::new();
-        for (node, vrf_map) in dataplane.packed_ribs() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
+        loop {
+            let (vrf, sp_opt, rp_opt) = match (snap_vrfs.peek(), ref_vrfs.peek()) {
+                (Some(&(sv, _)), Some(&(rv, _))) => match sv.cmp(rv) {
+                    Ordering::Less => {
+                        let (v, sp) = snap_vrfs.next().unwrap_or_else(|| unreachable!());
+                        (v.as_str(), Some(sp), None)
+                    }
+                    Ordering::Greater => {
+                        let (v, rp) = ref_vrfs.next().unwrap_or_else(|| unreachable!());
+                        (v.as_str(), None, Some(rp))
+                    }
+                    Ordering::Equal => {
+                        let (v, sp) = snap_vrfs.next().unwrap_or_else(|| unreachable!());
+                        let (_, rp) = ref_vrfs.next().unwrap_or_else(|| unreachable!());
+                        (v.as_str(), Some(sp), Some(rp))
+                    }
+                },
+                (Some(_), None) => {
+                    let (v, sp) = snap_vrfs.next().unwrap_or_else(|| unreachable!());
+                    (v.as_str(), Some(sp), None)
+                }
+                (None, Some(_)) => {
+                    let (v, rp) = ref_vrfs.next().unwrap_or_else(|| unreachable!());
+                    (v.as_str(), None, Some(rp))
+                }
+                (None, None) => break,
+            };
+
+            if !self.vrfs.is_empty() && !self.vrfs.iter().any(|fv| fv == vrf) {
                 continue;
             }
-            for (vrf, packed_rib) in vrf_map {
-                if !self.vrfs.is_empty() && !self.vrfs.iter().any(|v| v == vrf) {
-                    continue;
-                }
-                if let Some(pid) = target_prefix_id
-                    && packed_rib.lookup_prefix_id(pid).is_empty()
-                {
-                    continue;
-                }
-                let rib = packed_rib.to_vrf_rib(arena);
-                for (&prefix, routes) in rib.routes() {
-                    if let Some(filter_prefix) = self.prefix
-                        && prefix != filter_prefix
-                    {
-                        continue;
-                    }
-                    let filtered: Vec<RibRoute> = routes
-                        .iter()
-                        .filter(|r| {
-                            self.protocols.is_empty() || self.protocols.contains(&r.protocol)
-                        })
-                        .cloned()
-                        .collect();
-                    if !filtered.is_empty() {
-                        map.insert((node.clone(), vrf.clone(), prefix), filtered);
-                    }
+            self.diff_single_vrf(
+                node,
+                vrf,
+                sp_opt,
+                rp_opt,
+                snap_arena,
+                ref_arena,
+                equal_shared_pairs,
+                rows,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diff_single_vrf(
+        &self,
+        node: &str,
+        vrf: &str,
+        snap_packed: Option<&PackedVrfRib>,
+        ref_packed: Option<&PackedVrfRib>,
+        snap_arena: &RouteArena,
+        ref_arena: &RouteArena,
+        equal_shared_pairs: &mut BTreeSet<(usize, usize)>,
+        rows: &mut Vec<AnswerRow>,
+    ) {
+        if let (Some(sp), Some(rp)) = (snap_packed, ref_packed)
+            && packed_ribs_semantically_equal(sp, snap_arena, rp, ref_arena, equal_shared_pairs)
+        {
+            return;
+        }
+
+        if let Some(filter_prefix) = self.prefix {
+            let snap_routes = snap_packed.map_or_else(Vec::new, |sp| {
+                unpack_packed_prefix_routes(sp, snap_arena, filter_prefix, &self.protocols)
+            });
+            let ref_routes = ref_packed.map_or_else(Vec::new, |rp| {
+                unpack_packed_prefix_routes(rp, ref_arena, filter_prefix, &self.protocols)
+            });
+            emit_diff_prefix_routes(
+                node,
+                vrf,
+                filter_prefix,
+                &snap_routes,
+                &ref_routes,
+                &[],
+                rows,
+            );
+            return;
+        }
+
+        match (snap_packed, ref_packed) {
+            (Some(sp), Some(rp)) => {
+                let snap_rib = sp.to_vrf_rib(snap_arena);
+                let ref_rib = rp.to_vrf_rib(ref_arena);
+                let mut si = snap_rib.routes().iter().peekable();
+                let mut ri = ref_rib.routes().iter().peekable();
+                loop {
+                    let (prefix, sr_slice, rr_slice) = match (si.peek(), ri.peek()) {
+                        (Some(&(&sp_pfx, _)), Some(&(&rp_pfx, _))) => match sp_pfx.cmp(&rp_pfx) {
+                            Ordering::Less => {
+                                let (&p, sr) = si.next().unwrap_or_else(|| unreachable!());
+                                (p, sr.as_slice(), &[][..])
+                            }
+                            Ordering::Greater => {
+                                let (&p, rr) = ri.next().unwrap_or_else(|| unreachable!());
+                                (p, &[][..], rr.as_slice())
+                            }
+                            Ordering::Equal => {
+                                let (&p, sr) = si.next().unwrap_or_else(|| unreachable!());
+                                let (_, rr) = ri.next().unwrap_or_else(|| unreachable!());
+                                (p, sr.as_slice(), rr.as_slice())
+                            }
+                        },
+                        (Some(_), None) => {
+                            let (&p, sr) = si.next().unwrap_or_else(|| unreachable!());
+                            (p, sr.as_slice(), &[][..])
+                        }
+                        (None, Some(_)) => {
+                            let (&p, rr) = ri.next().unwrap_or_else(|| unreachable!());
+                            (p, &[][..], rr.as_slice())
+                        }
+                        (None, None) => break,
+                    };
+                    emit_diff_prefix_routes(
+                        node,
+                        vrf,
+                        prefix,
+                        sr_slice,
+                        rr_slice,
+                        &self.protocols,
+                        rows,
+                    );
                 }
             }
+            (Some(sp), None) => {
+                let snap_rib = sp.to_vrf_rib(snap_arena);
+                for (&prefix, sr) in snap_rib.routes() {
+                    emit_diff_prefix_routes(node, vrf, prefix, sr, &[], &self.protocols, rows);
+                }
+            }
+            (None, Some(rp)) => {
+                let ref_rib = rp.to_vrf_rib(ref_arena);
+                for (&prefix, rr) in ref_rib.routes() {
+                    emit_diff_prefix_routes(node, vrf, prefix, &[], rr, &self.protocols, rows);
+                }
+            }
+            (None, None) => {}
         }
-        map
+    }
+}
+
+fn packed_entries_semantically_equal(
+    snap: &PackedVrfRib,
+    snap_arena: &RouteArena,
+    reference: &PackedVrfRib,
+    ref_arena: &RouteArena,
+    snap_entries: &[hier_config_dataplane::PackedRibEntry],
+    ref_entries: &[hier_config_dataplane::PackedRibEntry],
+) -> (bool, bool) {
+    if snap_entries.len() != ref_entries.len() {
+        return (false, false);
+    }
+    let mut had_overflow = false;
+    for (se, re) in snap_entries.iter().zip(ref_entries.iter()) {
+        if ((se.metric_slot | re.metric_slot) & 0x8000) != 0 {
+            had_overflow = true;
+        }
+        if se.proto_ad != re.proto_ad
+            || snap.decode_metric_tag(*se) != reference.decode_metric_tag(*re)
+            || snap_arena.prefixes.get(se.prefix) != ref_arena.prefixes.get(re.prefix)
+            || snap_arena.next_hop_groups.get(se.nh_group)
+                != ref_arena.next_hop_groups.get(re.nh_group)
+        {
+            return (false, had_overflow);
+        }
+    }
+    (true, had_overflow)
+}
+
+fn packed_ribs_semantically_equal(
+    snap: &PackedVrfRib,
+    snap_arena: &RouteArena,
+    reference: &PackedVrfRib,
+    ref_arena: &RouteArena,
+    equal_shared_pairs: &mut BTreeSet<(usize, usize)>,
+) -> bool {
+    if std::ptr::eq(snap_arena, ref_arena) {
+        return snap == reference;
+    }
+    if snap.len() != reference.len()
+        || snap.ifaces() != reference.ifaces()
+        || snap.neighbors() != reference.neighbors()
+        || snap.next_vrfs() != reference.next_vrfs()
+    {
+        return false;
+    }
+    if snap.shadowed_remote().is_empty() && reference.shadowed_remote().is_empty() {
+        let pair = (
+            std::sync::Arc::as_ptr(snap.shared_remote()).cast::<()>() as usize,
+            std::sync::Arc::as_ptr(reference.shared_remote()).cast::<()>() as usize,
+        );
+        let remote_ok = if equal_shared_pairs.contains(&pair) {
+            true
+        } else {
+            let (eq, had_overflow) = packed_entries_semantically_equal(
+                snap,
+                snap_arena,
+                reference,
+                ref_arena,
+                snap.shared_remote(),
+                reference.shared_remote(),
+            );
+            if eq && !had_overflow {
+                equal_shared_pairs.insert(pair);
+            }
+            eq
+        };
+        return remote_ok
+            && packed_entries_semantically_equal(
+                snap,
+                snap_arena,
+                reference,
+                ref_arena,
+                snap.local_entries(),
+                reference.local_entries(),
+            )
+            .0;
+    }
+    for (se, re) in snap.iter().zip(reference.iter()) {
+        if se.proto_ad != re.proto_ad
+            || snap.decode_metric_tag(*se) != reference.decode_metric_tag(*re)
+            || snap_arena.prefixes.get(se.prefix) != ref_arena.prefixes.get(re.prefix)
+            || snap_arena.next_hop_groups.get(se.nh_group)
+                != ref_arena.next_hop_groups.get(re.nh_group)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn unpack_packed_prefix_routes(
+    packed: &PackedVrfRib,
+    arena: &RouteArena,
+    prefix: IpPrefix,
+    protocols: &[RouteProtocol],
+) -> Vec<RibRoute> {
+    let entries = packed.lookup_prefix(prefix, arena);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in entries {
+        let proto = entry.protocol();
+        if !protocols.is_empty() && !protocols.contains(&proto) {
+            continue;
+        }
+        let Some(nhs) = arena.next_hop_groups.get(entry.nh_group) else {
+            continue;
+        };
+        let (metric, tag) = packed.decode_metric_tag(*entry);
+        let ifaces = packed.ifaces();
+        let neighbors = packed.neighbors();
+        let next_vrfs = packed.next_vrfs();
+        for &nh in nhs {
+            let next_hop = match nh {
+                CompactNextHop::Connected { iface } => RibNextHop::Connected {
+                    interface: ifaces
+                        .get(usize::from(iface.0))
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                CompactNextHop::Forward { iface, neighbor } => {
+                    let interface = ifaces
+                        .get(usize::from(iface.0))
+                        .cloned()
+                        .unwrap_or_default();
+                    if neighbor.is_none() {
+                        RibNextHop::Interface { interface }
+                    } else if let Some(&address) = neighbors.get(usize::from(neighbor.0)) {
+                        RibNextHop::InterfaceAndIp { interface, address }
+                    } else {
+                        RibNextHop::Interface { interface }
+                    }
+                }
+                CompactNextHop::Ip { neighbor } => {
+                    let Some(&address) = neighbors.get(usize::from(neighbor.0)) else {
+                        continue;
+                    };
+                    RibNextHop::Ip { address }
+                }
+                CompactNextHop::Discard => RibNextHop::Discard,
+                CompactNextHop::NextVrf { vrf } => RibNextHop::NextVrf {
+                    vrf: next_vrfs
+                        .get(usize::from(vrf.0))
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+            };
+            out.push(RibRoute {
+                prefix,
+                protocol: proto,
+                admin_distance: entry.admin_distance(),
+                metric,
+                next_hop,
+                tag,
+            });
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn emit_diff_prefix_routes(
+    node: &str,
+    vrf: &str,
+    prefix: IpPrefix,
+    snap_slice: &[RibRoute],
+    ref_slice: &[RibRoute],
+    protocols: &[RouteProtocol],
+    rows: &mut Vec<AnswerRow>,
+) {
+    if protocols.is_empty() {
+        if snap_slice == ref_slice {
+            return;
+        }
+        emit_diff_slices(node, vrf, prefix, snap_slice, ref_slice, rows);
+        return;
+    }
+    let snap_filtered: Vec<&RibRoute> = snap_slice
+        .iter()
+        .filter(|r| protocols.contains(&r.protocol))
+        .collect();
+    let ref_filtered: Vec<&RibRoute> = ref_slice
+        .iter()
+        .filter(|r| protocols.contains(&r.protocol))
+        .collect();
+    if snap_filtered == ref_filtered {
+        return;
+    }
+    emit_diff_ref_slices(node, vrf, prefix, &snap_filtered, &ref_filtered, rows);
+}
+
+fn emit_diff_slices(
+    node: &str,
+    vrf: &str,
+    prefix: IpPrefix,
+    snap_routes: &[RibRoute],
+    ref_routes: &[RibRoute],
+    rows: &mut Vec<AnswerRow>,
+) {
+    match (snap_routes.is_empty(), ref_routes.is_empty()) {
+        (false, true) => {
+            for sr in snap_routes {
+                rows.push(diff_route_row(
+                    node,
+                    vrf,
+                    prefix,
+                    "Only in Snapshot",
+                    Some(sr),
+                    None,
+                ));
+            }
+        }
+        (true, false) => {
+            for rr in ref_routes {
+                rows.push(diff_route_row(
+                    node,
+                    vrf,
+                    prefix,
+                    "Only in Reference",
+                    None,
+                    Some(rr),
+                ));
+            }
+        }
+        (false, false) => {
+            let max_len = snap_routes.len().max(ref_routes.len());
+            for idx in 0..max_len {
+                let sr = snap_routes.get(idx);
+                let rr = ref_routes.get(idx);
+                if sr == rr {
+                    continue;
+                }
+                let presence = match (sr, rr) {
+                    (Some(_), Some(_)) => "Changed",
+                    (Some(_), None) => "Only in Snapshot",
+                    (None, Some(_)) => "Only in Reference",
+                    (None, None) => continue,
+                };
+                rows.push(diff_route_row(node, vrf, prefix, presence, sr, rr));
+            }
+        }
+        (true, true) => {}
+    }
+}
+
+fn emit_diff_ref_slices(
+    node: &str,
+    vrf: &str,
+    prefix: IpPrefix,
+    snap_routes: &[&RibRoute],
+    ref_routes: &[&RibRoute],
+    rows: &mut Vec<AnswerRow>,
+) {
+    match (snap_routes.is_empty(), ref_routes.is_empty()) {
+        (false, true) => {
+            for &sr in snap_routes {
+                rows.push(diff_route_row(
+                    node,
+                    vrf,
+                    prefix,
+                    "Only in Snapshot",
+                    Some(sr),
+                    None,
+                ));
+            }
+        }
+        (true, false) => {
+            for &rr in ref_routes {
+                rows.push(diff_route_row(
+                    node,
+                    vrf,
+                    prefix,
+                    "Only in Reference",
+                    None,
+                    Some(rr),
+                ));
+            }
+        }
+        (false, false) => {
+            let max_len = snap_routes.len().max(ref_routes.len());
+            for idx in 0..max_len {
+                let sr = snap_routes.get(idx).copied();
+                let rr = ref_routes.get(idx).copied();
+                if sr == rr {
+                    continue;
+                }
+                let presence = match (sr, rr) {
+                    (Some(_), Some(_)) => "Changed",
+                    (Some(_), None) => "Only in Snapshot",
+                    (None, Some(_)) => "Only in Reference",
+                    (None, None) => continue,
+                };
+                rows.push(diff_route_row(node, vrf, prefix, presence, sr, rr));
+            }
+        }
+        (true, true) => {}
     }
 }
 

@@ -205,6 +205,7 @@ struct ConvergedState {
     unpacked_bgp_loc: OnceLock<LazyBgpLocMap>,
     unpacked_bgp_multipath: OnceLock<LazyBgpMultiMap>,
     unpacked_backup_bgp: OnceLock<LazyBgpMultiMap>,
+    bgp_backup_index: OnceLock<control_plane::BgpBackupIndex>,
     isis_adjacencies: Vec<IsisAdjacency>,
     eigrp_adjacencies: Vec<EigrpAdjacency>,
     compact_evpn: CompactEvpnTables,
@@ -377,6 +378,7 @@ impl Dataplane {
                     unpacked_bgp_loc: OnceLock::new(),
                     unpacked_bgp_multipath: OnceLock::new(),
                     unpacked_backup_bgp: OnceLock::new(),
+                    bgp_backup_index: OnceLock::new(),
                     isis_adjacencies: cp.isis_adjacencies,
                     eigrp_adjacencies: cp.eigrp_adjacencies,
                     compact_evpn: cp.evpn_ribs,
@@ -416,6 +418,15 @@ impl Dataplane {
         }
         let lazy_fibs = self.inner.converged.fibs.get().is_none()
             && !self.inner.converged.lazy_fib_slots.is_empty();
+        if topology_inputs_equal(&self.inner.snapshot, delta_snapshot) {
+            return Self::from_snapshot_arc_with_options(
+                Arc::new(delta_snapshot.clone()),
+                Arc::clone(&self.inner.converged.topology),
+                MAX_CONTROL_PLANE_ITERATIONS,
+                &self.inner.converged.tracks,
+                lazy_fibs,
+            );
+        }
         Self::from_snapshot_with_options(
             delta_snapshot,
             MAX_CONTROL_PLANE_ITERATIONS,
@@ -538,6 +549,17 @@ impl Dataplane {
             .and_then(|vrfs| vrfs.get(vrf))
     }
 
+    /// Returns `true` if `(node, vrf)` has a sparse multipath/ECMP BGP override table
+    /// (prefixes with `> 1` winning path).
+    #[must_use]
+    pub fn has_bgp_multipath_override(&self, node: &str, vrf: &str) -> bool {
+        self.inner
+            .converged
+            .packed_bgp_multipath
+            .get(node)
+            .is_some_and(|vrfs| vrfs.contains_key(vrf))
+    }
+
     /// Returns the control-plane convergence report for this dataplane.
     pub fn report(&self) -> &DataplaneReport {
         &self.inner.converged.report
@@ -628,9 +650,12 @@ impl Dataplane {
                     &conv.route_arena,
                 )
             } else {
+                let backup_index = conv.bgp_backup_index.get_or_init(|| {
+                    control_plane::BgpBackupIndex::new(&self.inner.snapshot, &conv.topology)
+                });
                 control_plane::compute_single_vrf_bgp_backup_rib(
                     &self.inner.snapshot,
-                    &conv.topology,
+                    backup_index,
                     &conv.packed_ribs,
                     &conv.packed_bgp_loc,
                     &conv.packed_backup_bgp,
@@ -1171,6 +1196,51 @@ fn neutral_config_routing_equal(
         }
     }
     routing_referenced_acls_equal(a, b)
+}
+
+fn neutral_config_topology_equal(
+    a: &hier_config_ir::NeutralConfig,
+    b: &hier_config_ir::NeutralConfig,
+) -> bool {
+    let base_ok = a.stp == b.stp
+        && a.vrfs == b.vrfs
+        && a.vlans == b.vlans
+        && a.vxlan_vnis == b.vxlan_vnis
+        && a.interfaces.len() == b.interfaces.len();
+    let overlay_ok = a.mlag == b.mlag
+        && a.transparent_bridges == b.transparent_bridges
+        && a.sdwan_overlay == b.sdwan_overlay;
+    if !base_ok || !overlay_ok {
+        return false;
+    }
+    for (if_name, if_a) in &a.interfaces {
+        let Some(if_b) = b.interfaces.get(if_name) else {
+            return false;
+        };
+        if !interface_routing_equal(if_a, if_b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn topology_inputs_equal(a: &NetworkSnapshot, b: &NetworkSnapshot) -> bool {
+    if a.hosts() != b.hosts()
+        || a.raw_layer1() != b.raw_layer1()
+        || a.endpoint_locations() != b.endpoint_locations()
+        || a.devices().len() != b.devices().len()
+    {
+        return false;
+    }
+    for (name, dev_a) in a.devices() {
+        let Some(dev_b) = b.devices().get(name) else {
+            return false;
+        };
+        if !neutral_config_topology_equal(&dev_a.model, &dev_b.model) {
+            return false;
+        }
+    }
+    true
 }
 
 fn routing_inputs_equal(a: &NetworkSnapshot, b: &NetworkSnapshot) -> bool {

@@ -507,6 +507,18 @@ impl Layer2Topology {
             .and_then(|idx| u32::try_from(idx).ok())
     }
 
+    fn endpoint_id_parts(&self, node: &str, interface: &str) -> Option<u32> {
+        self.endpoints
+            .binary_search_by(|e| {
+                e.node
+                    .as_str()
+                    .cmp(node)
+                    .then_with(|| e.interface.as_str().cmp(interface))
+            })
+            .ok()
+            .and_then(|idx| u32::try_from(idx).ok())
+    }
+
     fn endpoint_domain_slice(&self, ep_id: u32) -> &[u32] {
         let idx = ep_id as usize;
         if idx + 1 >= self.endpoint_domain_offsets.len() {
@@ -626,8 +638,13 @@ impl Layer2Topology {
         self.endpoint_domain_slice(ep_id).first().copied()
     }
 
-    pub(crate) fn for_each_broadcast_domain_id(&self, ep: &NodeInterface, mut f: impl FnMut(u32)) {
-        let Some(ep_id) = self.endpoint_id(ep) else {
+    pub(crate) fn for_each_broadcast_domain_id_parts(
+        &self,
+        node: &str,
+        interface: &str,
+        mut f: impl FnMut(u32),
+    ) {
+        let Some(ep_id) = self.endpoint_id_parts(node, interface) else {
             return;
         };
         for &dom_id in self.endpoint_domain_slice(ep_id) {
@@ -702,9 +719,12 @@ fn synthesize_stp_from_compact(
     if raw_edges.is_empty() {
         return StpTopology::new();
     }
-    let mut stp_edges = BTreeSet::new();
+    let mut stp_pairs = Vec::new();
     for edge in raw_edges {
-        if edge.src >= edge.dst || edge.src_vlan.is_none() || edge.src_vlan != edge.dst_vlan {
+        let Some(vlan) = edge.src_vlan else {
+            continue;
+        };
+        if edge.src >= edge.dst || edge.dst_vlan != Some(vlan) {
             continue;
         }
         let ep1 = interner.get(edge.src);
@@ -712,15 +732,12 @@ fn synthesize_stp_from_compact(
         if ep1.node == ep2.node {
             continue;
         }
-        stp_edges.insert(Layer2Edge::new(
-            Layer2Node::from_endpoint(ep1, edge.src_vlan),
-            Layer2Node::from_endpoint(ep2, edge.dst_vlan),
-        ));
+        stp_pairs.push((ep1, ep2, vlan));
     }
-    if stp_edges.is_empty() {
+    if stp_pairs.is_empty() {
         return StpTopology::new();
     }
-    StpTopology::synthesize(snapshot, &stp_edges)
+    StpTopology::synthesize_from_pairs(snapshot, &stp_pairs)
 }
 
 fn finalize_layer2_topology(
@@ -988,11 +1005,17 @@ pub fn is_svi_operationally_up(
 /// Parses an SVI VLAN ID from canonical vendor SVI interface names such as
 /// `Vlan10`, `vlan100`, `vlan.10`, or `irb.20`.
 pub fn parse_svi_vlan(interface_name: &str) -> Option<u16> {
-    let lower = interface_name.trim().to_ascii_lowercase();
-    let digits = lower
-        .strip_prefix("vlan.")
-        .or_else(|| lower.strip_prefix("vlan"))
-        .or_else(|| lower.strip_prefix("irb."))?;
+    let s = interface_name.trim();
+    let bytes = s.as_bytes();
+    let digits = if bytes.len() > 5 && bytes[..5].eq_ignore_ascii_case(b"vlan.") {
+        &s[5..]
+    } else if bytes.len() > 4
+        && (bytes[..4].eq_ignore_ascii_case(b"vlan") || bytes[..4].eq_ignore_ascii_case(b"irb."))
+    {
+        &s[4..]
+    } else {
+        return None;
+    };
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -1086,25 +1109,62 @@ fn dot1q_subinterface_vlans(
     let Some(device) = snapshot.device(device_name) else {
         return BTreeSet::new();
     };
-    let parent_canon = canonicalize_interface_name(parent_name);
-    device
-        .model
-        .interfaces
-        .values()
-        .filter(|child| child.enabled && child.bundle_id.is_none())
-        .filter_map(|child| {
-            let (parent, vlan) = parse_dot1q_subinterface(child)?;
-            let matches_parent = parent.eq_ignore_ascii_case(parent_name)
-                || canonical_interfaces_match(&canonicalize_interface_name(parent), &parent_canon);
-            (matches_parent && !snapshot.is_vlan_explicitly_inactive(device_name, vlan))
-                .then_some(vlan)
-        })
-        .collect()
+    let mut parent_canon: Option<String> = None;
+    let mut vlans = BTreeSet::new();
+    for child in device.model.interfaces.values() {
+        if !child.enabled || child.bundle_id.is_some() || child.native_vlan.is_none() {
+            continue;
+        }
+        let Some((parent, vlan)) = parse_dot1q_subinterface(child) else {
+            continue;
+        };
+        let matches_parent = parent.eq_ignore_ascii_case(parent_name) || {
+            let pc = parent_canon.get_or_insert_with(|| canonicalize_interface_name(parent_name));
+            canonical_interfaces_match(&canonicalize_interface_name(parent), pc)
+        };
+        if matches_parent && device.model.vlans.get(&vlan).is_none_or(|v| v.active) {
+            vlans.insert(vlan);
+        }
+    }
+    vlans
+}
+
+fn device_vlan_is_active(
+    device: &hier_config_ir::NeutralDeviceConfig,
+    explicit_vlans: bool,
+    vlan_id: u16,
+) -> bool {
+    if explicit_vlans {
+        device
+            .model
+            .vlans
+            .get(&vlan_id)
+            .is_some_and(|vlan| vlan.active)
+    } else {
+        device
+            .model
+            .vlans
+            .get(&vlan_id)
+            .is_none_or(|vlan| vlan.active)
+    }
 }
 
 fn interface_framing(
     snapshot: &NetworkSnapshot,
     device_name: &str,
+    iface: &NeutralInterface,
+) -> Option<PortFraming> {
+    let device = snapshot.device(device_name);
+    let explicit_vlans =
+        device.is_some_and(|d| snapshot.device_requires_explicit_vlan_definition(device_name, d));
+    interface_framing_with_device(snapshot, device_name, device, explicit_vlans, iface)
+}
+
+fn interface_framing_with_device(
+    snapshot: &NetworkSnapshot,
+    device_name: &str,
+    device: Option<&hier_config_ir::NeutralDeviceConfig>,
+    explicit_vlans: bool,
     iface: &NeutralInterface,
 ) -> Option<PortFraming> {
     match iface.switchport_mode {
@@ -1120,23 +1180,22 @@ fn interface_framing(
         }
         Some(SwitchportMode::Access) => {
             let vlan = iface.access_vlan.unwrap_or(1);
-            snapshot
-                .is_vlan_active(device_name, vlan)
-                .then_some(PortFraming::Access { vlan })
+            let active = device.is_none_or(|d| device_vlan_is_active(d, explicit_vlans, vlan));
+            active.then_some(PortFraming::Access { vlan })
         }
         Some(SwitchportMode::Trunk) => {
             let raw_native = iface.native_vlan.unwrap_or(1);
             let native_vlan =
                 if iface.allowed_vlans.is_empty() || iface.allowed_vlans.contains(&raw_native) {
-                    snapshot
-                        .is_vlan_active(device_name, raw_native)
+                    device
+                        .is_none_or(|d| device_vlan_is_active(d, explicit_vlans, raw_native))
                         .then_some(raw_native)
                 } else {
                     None
                 };
 
             let tagged_vlans = if iface.allowed_vlans.is_empty() {
-                snapshot.device(device_name).map_or_default(|dev| {
+                device.map_or_default(|dev| {
                     dev.model
                         .vlans
                         .values()
@@ -1149,7 +1208,10 @@ fn interface_framing(
                     .allowed_vlans
                     .iter()
                     .copied()
-                    .filter(|&v| Some(v) != native_vlan && snapshot.is_vlan_active(device_name, v))
+                    .filter(|&v| {
+                        Some(v) != native_vlan
+                            && device.is_none_or(|d| device_vlan_is_active(d, explicit_vlans, v))
+                    })
                     .collect()
             };
 
@@ -1206,15 +1268,19 @@ fn register_dot1q_subinterface(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_switchport_vlans(
     snapshot: &NetworkSnapshot,
     device_name: &str,
+    device: &hier_config_ir::NeutralDeviceConfig,
+    explicit_vlans: bool,
     iface: &NeutralInterface,
     interner: &mut EndpointInterner,
     uf: &mut UnionFind,
     vlan_members: &mut BTreeMap<u16, Vec<CompactL2Node>>,
 ) {
-    match interface_framing(snapshot, device_name, iface) {
+    match interface_framing_with_device(snapshot, device_name, Some(device), explicit_vlans, iface)
+    {
         Some(PortFraming::Access { vlan }) => {
             let ep = interner.intern(NodeInterface::new(device_name, iface.name.as_str()));
             let node = CompactL2Node {
@@ -1252,6 +1318,7 @@ fn register_intra_device_vlans(
 ) {
     for (device_name, device) in snapshot.devices() {
         let mut vlan_members: BTreeMap<u16, Vec<CompactL2Node>> = BTreeMap::new();
+        let explicit_vlans = snapshot.device_requires_explicit_vlan_definition(device_name, device);
 
         for iface in device.model.interfaces.values() {
             if !iface.enabled || iface.bundle_id.is_some() {
@@ -1259,7 +1326,7 @@ fn register_intra_device_vlans(
             }
 
             if let Some(svi_vlan) = parse_svi_vlan(&iface.name) {
-                if snapshot.is_vlan_active(device_name, svi_vlan) {
+                if device_vlan_is_active(device, explicit_vlans, svi_vlan) {
                     let ep = interner.intern(NodeInterface::new(device_name, iface.name.as_str()));
                     let node = CompactL2Node {
                         endpoint: ep,
@@ -1291,6 +1358,8 @@ fn register_intra_device_vlans(
                 register_switchport_vlans(
                     snapshot,
                     device_name,
+                    device,
+                    explicit_vlans,
                     iface,
                     interner,
                     uf,
