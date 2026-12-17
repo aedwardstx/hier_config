@@ -414,17 +414,38 @@ pub fn parse_gcp_snapshot_json(json_str: &str) -> Result<GcpSnapshot, serde_json
     serde_json::from_str(json_str)
 }
 
-/// Lowers a GCP JSON document directly into `snapshot`.
+/// Lowers a GCP JSON document directly into `snapshot`, recording a `"GCP"`
+/// [`hier_config_topology::SnapshotFileParseStatus`] entry under
+/// `"gcp_configs/gcp.json"`.
 ///
 /// # Errors
-/// Returns [`serde_json::Error`] if the JSON is malformed.
+/// Returns [`serde_json::Error`] if the JSON is malformed (after recording a
+/// `"FAILED"` parse-status entry on `snapshot`).
 pub fn load_gcp_json_into_snapshot(
     snapshot: &mut NetworkSnapshot,
     json_str: &str,
 ) -> Result<(), serde_json::Error> {
-    let gcp = parse_gcp_snapshot_json(json_str)?;
-    lower_gcp_into_snapshot(snapshot, &gcp);
-    Ok(())
+    load_gcp_json_with_source_into_snapshot(snapshot, "gcp_configs/gcp.json", json_str)
+}
+
+/// Lowers a GCP JSON document into `snapshot` and records a `"GCP"`
+/// [`hier_config_topology::SnapshotFileParseStatus`] entry under `file_name`.
+///
+/// # Errors
+/// Returns [`serde_json::Error`] if the JSON is malformed (after recording a
+/// `"FAILED"` parse-status entry on `snapshot`).
+pub fn load_gcp_json_with_source_into_snapshot(
+    snapshot: &mut NetworkSnapshot,
+    file_name: &str,
+    json_str: &str,
+) -> Result<(), serde_json::Error> {
+    crate::record_cloud_parse_result(
+        snapshot,
+        file_name,
+        "GCP",
+        parse_gcp_snapshot_json(json_str),
+        lower_gcp_into_snapshot,
+    )
 }
 
 /// Extracts the short resource name from either a plain name or a full GCP

@@ -56,6 +56,6 @@ pub use nfv_sdwan::{
 pub use snapshot::{
     DeviceModelingCoverage, DeviceSource, ExternalBgpAnnouncement, HostEndpoint,
     IsdbServiceEndpoint, ModelingCoverageSummary, NetworkSnapshot, NodeInterface,
-    RuntimeResolutions, SynthesizedTopology,
+    RuntimeResolutions, SnapshotFileParseStatus, SynthesizedTopology,
 };
 pub use stp::{StpPortRole, StpPortState, StpTopology, StpVlanTopology};
