@@ -15,7 +15,7 @@ Achieve **`>99%` line coverage** on `stable` Rust/Python CI while incorporating 
 
 ```mermaid
 flowchart LR
-    S["Declarative Scenario JSON\n(Realistic Base + N Single-Flip Perturbations)"] --> R["Scenario Runner v2\n(declarative_scenarios.rs)"]
+    S["Declarative Scenario JSON\n(Realistic Base + N Single-Flip Perturbations)"] --> R["Modular Scenario Runner v2\n(tests/declarative_scenarios/*.rs)"]
     R --> E["Strict NeutralConfig-Only\nIdentical Emission Check"]
     R --> B["Base Snapshot\n(All Conditions Hold)"]
     R --> P["N Single-Flip Forks\n(1 Config/Link/Flow Delta Each)"]
@@ -31,7 +31,7 @@ For an OSPF adjacency gate `mtu_ok && mask_ok && net_type_ok && timers_ok && !pa
 - Encoding those $N$ flips as `perturbations` in each scenario JSON enforces **behavioral MC/DC on `stable` CI** on every PR, while `./scripts/build.py mcdc` (`cargo +nightly llvm-cov --branch`) remains an **optional local diagnostic** to spot any missed compound conditions in `src/`.
 
 ### Automatic 5x Invariant Multiplier (Per Base & Perturbation)
-Every scenario executed by `crates/hier_config_questions/tests/declarative_scenarios.rs` automatically verifies:
+Every scenario executed by `crates/hier_config_questions/tests/declarative_scenarios/` automatically verifies:
 1. **Strict `NeutralConfig`-Only Identical Emission:** Lower raw CLI → strip/assert empty `residual_config` → render from `NeutralConfig` alone → assert emitted CLI is **identical** to the input CLI (and yields zero `WorkflowRemediation` diff).
 2. **Explicit Domain Assertions:** All `checks` (`routes`, `bgp_rib`, `reachability`, non-reachability, `traceroute`, session status, loops, ACL shadowing, audit suites, etc.).
 3. **Concrete ↔ Symbolic Witness Replay:** Sample concrete flows from every symbolic `reachability` / `search_filters` BDD and replay through `TracerouteEngine` / `TestFiltersQuestion` to prove identical verdicts.
@@ -53,7 +53,7 @@ Every scenario executed by `crates/hier_config_questions/tests/declarative_scena
 
 ## 4. Declarative Scenario Schema v2 (Base + Single-Flip Perturbations)
 
-`crates/hier_config_questions/tests/declarative_scenarios.rs` supports `perturbations`, `layer1_edges`, `cloud`, `external_bgp_announcements`, `operational_facts`, 26 vendor platforms, 69 native question types, and strict emission verification (default `require_identical_neutral_emit: true`):
+`crates/hier_config_questions/tests/declarative_scenarios/` supports `perturbations`, `layer1_edges`, `cloud`, `external_bgp_announcements`, `operational_facts`, `generated_static_routes`, 27 vendor/schema platforms (including `OPENCONFIG`), 70+ native question types, and strict emission verification (default `require_identical_neutral_emit: true`):
 
 ```json
 {
@@ -134,5 +134,6 @@ Every scenario executed by `crates/hier_config_questions/tests/declarative_scena
 | :--- | :--- | :--- | :--- | :--- |
 | **Phase 1: Runner v2 & Local MC/DC CLI** | **Completed** | Upgraded `declarative_scenarios.rs` with `perturbations`, `layer1_edges`, `cloud`, `external_bgp_announcements`, mandatory `NeutralConfig`-only identical emission check, and 5x multiplier (threshold = `2`). Added optional `./scripts/build.py mcdc` wrapper. | `90%` line (baseline) | First Tier A branch/MC/DC baseline report |
 | **Phase 2: Decision Hygiene** | **Completed** | Refactored all 14 Tier A compound predicates (`<= 5` conditions), eliminated all 3 coupled redundant checks, and wired `scripts/check_decision_hygiene.py` into `./scripts/build.py lint`. | **`94%` line** | **`>= 90%` Tier A MC/DC** |
-| **Phase 3: 12 Realistic Matrices + Broad Scenario Expansion + Batfish Import** | **Completed** | Authored all 12 mixed-vendor MC/DC matrices + 67 additional multi-vendor/OpenConfig/cloud/Clos/ISP/NFV/SD-WAN/NAC/Panorama/FortiManager/core/dataplane/questions scenarios (**85 scenarios total**, hitting **`92.42%` clean scenarios-only Rust line coverage** — `119,369 / 129,164` lines and `91.11%` functions across all 8 production crates) + enforced an independent **`92%` CI coverage floor** (`rust-scenario-coverage` in `.github/workflows/build-and-test.yml` & `./scripts/build.py scenario-coverage`) + synced 4 Batfish `.ref` scenarios into `testdata/scenarios/batfish_imported/` with `manifest.json` & sidecar overrides. | **`92%` scenarios-only CI floor** (`90%` workspace) | **`>= 96%` Tier A MC/DC** |
-| **Phase 4: Lock In `>99%` on Stable CI** | **Next** | Close remaining uncovered lines via negative scenarios + targeted `proptest` suites for `hier_config_simd`, `BddArena`, and `RouteArena`. Ratchet stable CI floor to `--fail-under-lines 99`. | **`>99%` Rust + Python** | **`>= 98%` Tier A MC/DC (local opt-in)** |
+| **Phase 3: 12 Realistic Matrices + Broad Scenario Expansion + Batfish Import** | **Completed** | Authored all 12 mixed-vendor MC/DC matrices + 79 additional multi-vendor/OpenConfig/cloud/Clos/ISP/NFV/SD-WAN/NAC/Panorama/FortiManager scenarios (**91 scenarios total**), separated pure declarative JSON scenarios (`tests/declarative_scenarios/*.rs`) from low-level Rust unit/API invariants (`tests/engine_and_api_invariants.rs`), enforced dual CI coverage floors (**`>= 87%` pure declarative JSON** across all 8 Rust crates / `~88%` across the 6 modeling crates + **`>= 92%` combined**), and synced 4 Batfish `.ref` scenarios into `testdata/scenarios/batfish_imported/` with `manifest.json` & sidecar overrides. | **`87%` pure JSON + `92%` combined CI floors** | **`>= 96%` Tier A MC/DC** |
+| **Phase 4: Lock In `>99%` on Stable CI** | **Next** | Close remaining uncovered lines via negative scenarios + targeted `proptest` suites for `hier_config_simd`, `BddArena`, and `RouteArena`. Ratchet stable CI workspace floor toward `--fail-under-lines 99` and pure JSON floor toward `~90%`. | **`>99%` Rust + Python** | **`>= 98%` Tier A MC/DC (local opt-in)** |
+| **Phase 5: Integrated Cross-Layer Seam & Question-Confidence Gates** | **Planned** | Enforce semantic round-trip invariance (`Answer(Q, Raw) == Answer(Q, Emit(Lower(Raw)))`), exhaustive concrete ↔ symbolic witness replay across all symbolic questions (`BidirectionalReachability`, `SearchFilters`, `Minesweeper`), relational cross-question `proptest` laws, PyO3 scenario parity, reason-code provenance assertions, and scheduled `cargo-mutants` seam-mutation checks (see [Trust, Fidelity & Oracles Section 7](fidelity-and-oracles.md#7-integrated-cross-layer-testing-strategy-securing-the-seams-behind-question-answers)). | **Zero surviving seam mutants + 100% cross-engine parity** | **Containerlab real-NOS scenario oracle** |

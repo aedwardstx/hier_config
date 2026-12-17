@@ -208,3 +208,18 @@ A naive `commit_devices(commit_hash, node_id, blob_hash)` join table would inser
 - **O(1) Branch Creation**: Updating or creating `branches` is a single primary-key `INSERT` / `UPDATE ... WHERE commit_hash = $expected_old_hash` (< 0.5 ms in PostgreSQL, < 50 us in SQLite WAL mode).
 - **O(k log_256 N) Commit Writes**: Modifying $k = 10$ devices out of $N = 1,000,000$ writes at most $\le 40$ radix nodes (~32 KB total) regardless of fleet size.
 - **O(k log_256 N) Sub-Millisecond Tree Diffs**: Finding every device whose routing or security policy changed between *any* two commits (`production` vs. `pr/sec-policy#418`) simply walks `tree_entries` skipping any radix subtree where `routing_rollup_hash` and `policy_rollup_hash` are equal—identifying 5 changed devices among 1,000,000 in **microseconds**.
+
+---
+
+## 6. Lazy External Git & Object-Store Commit Mounting ("Zero-Ingest Queries")
+
+Pushing every historical and feature-branch commit from Git, S3, and NetBox/Dolt into `blobs` eagerly wastes storage and blocks engineers who want to query an arbitrary commit SHA immediately after `git push` (see [Service Exposure — Demand-Driven Commit Queries](service-exposure.md#7-demand-driven-branch-commit-query-service-working-in-reverse)).
+
+The 4-table schema supports **lazy, pull-on-demand commit mounting** via `blobs.external_uri`:
+
+1. **Tree-Only Shallow Mount (`< 20 ms`):**
+   When a query references `git://repo@branch#commit_sha` for the first time, the server fetches only the Git tree manifest (`git ls-tree -r` or `diff-tree` against the nearest already-mounted ancestor commit) and inserts `ExternalBlobRef` rows (`inline_data = NULL`, `external_uri = "git://repo#blob_sha"`) for the $k$ changed files.
+2. **Lazy Derived-Blob Materialization:**
+   Derived artifacts (`kind = 2` `NeutralIr`, `kind = 3` `ResidualTree`, `kind = 5` `FibShard`, `kind = 6` `BddPack`) are computed **only when a Question's dependency cone touches that device or shard**, and are then memoized in `blobs` keyed by `BLAKE3(raw_blob_bytes, codec_version)`.
+3. **Federated Multi-Artifact Pinning in `commits.metadata_json`:**
+   A virtual commit mounted from multiple upstream repositories records the exact tuple `{ configs_git_sha, inventory_git_sha, facts_snapshot_id, ownership_manifest_sha }`, guaranteeing deterministic replay and auditability without duplicating upstream Git object packs.

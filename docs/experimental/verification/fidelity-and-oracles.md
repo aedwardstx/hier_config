@@ -132,3 +132,91 @@ Rather than chasing dozens of low-usage legacy CLI dialects, prioritize adapters
   - *Why Terraform Plan JSON first:* Ingesting `terraform show -json` planned resource trees avoids SCM/Panorama REST API rate limits, requires zero live firewall credentials in CI, and evaluates **proposed pre-apply PR changes** natively.
   - *Modeled Semantics:* Security zones, address/service object groups, App-ID/service rules, pre/post rulebases, and source/destination NAT lower cleanly into `NeutralConfig`'s existing `security_zones`, `zone_policies`, `nat_rules`, and object-group structures.
 - **Cloud & Kubernetes Policy Adapters:** Extend the same plan-JSON ingestion pattern to AWS VPC / Security Groups / Transit Gateway, Azure NSGs / vWAN, and Kubernetes `NetworkPolicy` / Gateway API manifests so on-prem and cloud changes verify in a single unified snapshot.
+
+---
+
+## 7. Integrated Cross-Layer Testing Strategy: Securing the Seams Behind Question Answers
+
+High line coverage inside individual crates (`hier_config_codecs`, `hier_config_topology`, `hier_config_dataplane`, `hier_config_questions`) does **not** by itself guarantee trustworthy answers to user-facing Questions. In a layered verification pipeline, the highest-severity defects almost always hide **at the seams between crates**, where Layer $L$ and Layer $L+1$ each pass their own unit tests while disagreeing on field population, scoping, or defaults:
+
+| Seam Boundary | Classic Siloed-Test Blind Spot |
+| :--- | :--- |
+| **`Raw CLI / Cloud JSON` ↔ `hier_config_codecs`** | Dataplane unit tests construct `NeutralConfig` structs directly in Rust while vendor CLI lowering/emission for that field is missing, incomplete, or silently marks unmodeled lines `consumed`. |
+| **`NeutralConfig + Facts` ↔ `hier_config_topology`** | Codec populates an interface attribute (`peer-unit`, `channel-group`, VLAN trunk list, VRF), but L2/L3/tunnel edge synthesis ignores or mis-scopes it. |
+| **`Topology + IR` ↔ `Control Plane`** | Codec parses a routing knob (`GRACEFUL_SHUTDOWN`, `default-metric`, `rib-scale`, `deterministic-med`) into IR, but `Dataplane::from_snapshot` omits wiring it into convergence. |
+| **`Concrete Walk` ↔ `Symbolic ROBDD / DEC×AP`** | Concrete `TracerouteEngine` and symbolic `SymbolicReachabilityEngine` diverge on custom `service_object_groups`, inline virtual-wire zones, NAT66, or host-bound `lo0` filters. |
+| **`Dataplane` ↔ `hier_config_questions` ↔ `PyO3`** | Engine implements a capability (`trace_bidirectional`, `PathConstraints`, `ignore_filters`, `ActiveOnly` auto-hydration), while the Question wrapper or Python FFI drops a flag or calls a stale helper. |
+
+To maximize confidence in **the actual answers returned by Questions**, the testing strategy shifts from horizontal per-crate silos to **six integrated cross-layer guarantees**:
+
+```mermaid
+flowchart TD
+    IN["Raw Vendor CLI + Cloud JSON + L1/LLDP/ARP/BMP Facts\n(Declarative Scenario JSON + Single-Flip MC/DC Perturbations)"]
+    S1["Tree & Codec Layer\n(hier_config_core -> hier_config_codecs -> NeutralConfig + ResidualConfig)"]
+    S2["Topology & Cloud Layer\n(hier_config_topology + hier_config_cloud)"]
+    S3["Control-Plane Convergence\n(OSPF / IS-IS / EIGRP / RIP / BGP / EVPN)"]
+    S4A["Concrete Engine\n(Traceroute / TestFilters / PolicyEval)"]
+    S4B["Symbolic Engines\n(ROBDD / Factored DECxAP / Minesweeper)"]
+    S5["Question & Epistemic Layer\n(AnswerTable + Reason Provenance + EpistemicVerdict + PyO3)"]
+
+    IN --> S1 --> S2 --> S3
+    S3 --> S4A & S4B --> S5
+
+    O1["1. Semantic Round-Trip Oracle:\nAnswer(Q, Raw) == Answer(Q, Emit(Lower(Raw)))"] -.-> S1 & S5
+    O2["2. Cross-Engine Equivalence:\nConcrete Witnesses == Symbolic BDD == DECxAP"] -.-> S4A & S4B
+    O3["3. Mode & Incremental Invariance:\nFull == ActiveOnly == LazyFIB == Fork == PyO3"] -.-> S2 & S3 & S5
+    O4["4. Relational Question Laws &\nSeam-Mutation Gates + Containerlab NOS"] -.-> S5
+```
+
+### 7.1 Mandatory Vertical-Slice Acceptance Rule ("Raw-Artifact-In, Question-Answer-Out")
+
+No protocol knob, firewall/NAT behavior, or Question capability is considered complete on IR-struct unit tests alone. Every feature requires at least one **pure declarative vertical scenario** (`testdata/scenarios/`) that:
+
+1. Ingests **raw vendor CLI text / OpenConfig / cloud JSON** (plus `layer1_edges` or `operational_facts` where relevant).
+2. Evaluates a user-facing **Question** (`routes`, `bgp_rib`, `reachability`, `bidirectional_traceroute`, `search_route_policies`, `filter_line_reachability`, etc.).
+3. Includes at least one **single-condition MC/DC perturbation** (`replace_cli` or link flip) proving that toggling that exact CLI line flips the Question's `AnswerTable` output as expected.
+
+### 7.2 Four-Way Cross-Engine Invariance Oracles on Every Question
+
+Instead of trusting a single code path, every vertical scenario automatically cross-checks independent evaluators against one another:
+
+1. **Semantic Round-Trip Invariance (`Answer(Q, Raw) == Answer(Q, Emit(Lower(Raw)))`):**
+   Re-emit vendor CLI from `NeutralDeviceConfig`, re-parse it into a fresh `NetworkSnapshot`, re-execute every Question in the scenario, and assert **row-for-row `AnswerTable` equality**. Any silent `consumed.mark` drop or asymmetric codec bug that alters network behavior fails immediately.
+2. **Bidirectional Concrete ↔ Symbolic Witness & Counterexample Replay:**
+   Extend witness replay beyond forward `ReachabilityQuestion` to **every symbolic/concrete pair**:
+   - `ReachabilityQuestion` (ROBDD & Factored `DEC×AP`) ↔ `TracerouteQuestion`
+   - `BidirectionalReachabilityQuestion` ↔ `BidirectionalTracerouteQuestion`
+   - `SearchFiltersQuestion` / `CompareFiltersQuestion` ↔ `TestFiltersQuestion`
+   - `SearchRoutePoliciesQuestion` / `CompareRoutePoliciesQuestion` (Minesweeper) ↔ `TestRoutePoliciesQuestion`
+3. **Execution-Mode & Incremental Invariance (`Full == ActiveOnly == LazyFIB == Parallel == Fork`):**
+   Every Question must produce identical rows and identical `EpistemicVerdict` across eager `LoweringMode::Full`, demand-driven `LoweringMode::ActiveOnly` (verifying that Questions referencing dormant ACLs/policies trigger transparent auto-hydration instead of returning empty tables), `from_snapshot_lazy`, and incremental `fork_with_snapshot()`.
+4. **Cross-Language Boundary Parity (`Rust AnswerTable == Python PyO3 == Service JSON/Arrow`):**
+   Execute a shared vertical scenario slice through Python `hier_config.experimental.NetworkSnapshot` (and future Arrow Flight / REST endpoints) to verify that parameter defaults, specifier resolution, column types, and `EpistemicVerdict` metadata never drift across FFI or RPC boundaries.
+
+### 7.3 Relational & Algebraic Question Laws (Property-Based Cross-Question Checks)
+
+Even without external ground truth, different Questions obey strict mathematical identities over *any* generated or real topology (`proptest` + fleet corpus):
+
+- **Projection Consistency:** `DestinationReachability(P)` must equal the destination projection of `Reachability(dst = P)` for all prefixes $P$.
+- **Dead-Line Elimination Equivalence:** Removing every line flagged unreachable by `FilterLineReachabilityQuestion` from an ACL or zone policy must yield `CompareFiltersQuestion == ∅` and leave `ReachabilityQuestion` invariant.
+- **Policy Tightening Monotonicity:** Changing a pure ACL `permit` line to `deny` (with no PBR/NAT coupling) must satisfy $\text{AcceptedFlows}_{\text{after}} \subseteq \text{AcceptedFlows}_{\text{before}}$ (`DifferentialReachabilityQuestion` `increased_reachability == ∅`).
+- **Dormant-Structure Independence:** Appending an unreferenced ACL, object-group, prefix-list, or route-map must increment `UnusedStructuresQuestion` by `1` while leaving `RoutesQuestion`, `BgpRibQuestion`, and `ReachabilityQuestion` **100% unchanged**.
+- **Epistemic Soundness:** Injecting an unmodeled routing or firewall residual command onto an active transit interface on path $\pi$ must **never** return `EpistemicVerdict::Proven` for queries traversing $\pi$.
+
+### 7.4 Seam-Mutation Testing ("Proving Tests Observe the Wires")
+
+Line coverage only proves a line executed—not that any downstream Question actually depended on its effect. Scheduled **seam-mutation runs** (`cargo-mutants` scoped to boundary adapters: `codec -> IR` field assignments, `IR -> ControlPlane` builders, `Dataplane -> Question` option builders, and `UnknownsLedger` classifiers) verify that mutating any cross-layer wire causes at least one vertical Question assertion to fail. Surviving mutants pinpoint "dead wires" directly.
+
+### 7.5 Reason-Code & Provenance Assertions ("Right Answer for the Right Reason")
+
+Coincidental correctness—such as a flow being `Denied` by a missing route or wrong zone default rather than by ACL line 20—hides cancelling bugs across layers. Vertical scenarios should assert **structured answer provenance** alongside verdicts:
+
+- **Routing Questions:** Assert `winning_reason` (e.g., `BgpTieBreak::LocalPreference`, `OspfIntraOverInter`, `AdminDistance`) and `originating_protocol` rather than next-hop IP alone.
+- **Security & Traceroute Questions:** Assert the exact `(node, filter_name, line_sequence_or_rule_name, pre_nat_flow -> post_nat_flow)` hop trace and `EpistemicVerdict` alongside `FlowDisposition`.
+
+### 7.6 Unified External-Oracle Harness over Declarative Scenarios
+
+Because `testdata/scenarios/` is now a clean, engine-agnostic JSON format (`configs + layer1_edges + facts + checks`), the **exact same scenario files** can drive three runners:
+1. `hier_config` (`declarative_scenarios` — `< 5s` on every PR),
+2. **Batfish Differential Runner** (`scripts/diff_batfish_oracle.py` — nightly A/B schema & answer comparison), and
+3. **Containerlab Real-NOS Runner** (booting `cEOS`, `FRR`, `SR Linux`, `vJunos` on the scenario's configs + `layer1_edges`, collecting live RIB/BGP/ping/traceroute/counter state, and grading `hier_config`'s Question answers directly against real NOS behavior).

@@ -227,3 +227,99 @@ A recurring operational bottleneck in large multi-firewall enterprises (hybrid c
 2. **Pre-NAT vs. Post-NAT Address Awareness:** Automatically reports the exact translated source/destination IPs and ports seen at *each* downstream firewall hop (critical when traffic crosses SNAT/DNAT/VIP/Twice-NAT boundaries).
 3. **Asymmetric Return-Path Detection:** Runs bidirectional trace to catch stateful firewalls where forward traffic crosses `FW-A` but return traffic routes through `FW-B` (stateful drop risk).
 4. **Minimal Cut / Choke-Point Recommendation:** Identifies which enforcement points form a complete cut across all forward paths (so operators know whether a single perimeter/hub firewall suffices or multiple distributed firewalls require synchronized rules), while noting any `Conditional` / `Unverifiable` hops from `UnknownsLedger`.
+
+---
+
+## 7. Demand-Driven Branch & Commit Query Service ("Working in Reverse")
+
+Traditional network verification engines operate **eagerly and forward**: a caller packages an entire snapshot archive (`configs/`, `hosts/`, `layer1_topology.json`, `isp_config.json`), uploads it (`init_snapshot`), and waits while the server parses *every* file, builds *every* L1/L2/L3 adjacency, converges *every* router's RIB/FIB, and compiles *every* ACL before answering a single question.
+
+In an engineering organization with dozens of active branches, hundreds of daily Git commits, and separate repositories for configurations, inventory, and live operational facts, eager per-commit ingestion is inverted. Engineers want to ask a stateless question directly against any historical or candidate coordinate:
+
+> *"On `intended-configs` branch `feat/dc2-fw-cleanup` at commit `938bb13b` (paired with `netbox-inventory@main` and last night's `production` LLDP/BMP facts), can `10.42.1.10` reach `198.51.100.20:443`, and did any ACL lines become shadowed?"*
+
+To answer that in milliseconds without pre-building every commit, `hier_config_server` **works in reverse**—starting from the **Question** and the **Commit Coordinate**, and pulling only the minimal dependency cone of artifacts on demand.
+
+```mermaid
+flowchart LR
+    Q["Engineer / CI / MCP Query\n(Question + ArtifactBundleRef\nbranch@commit_sha)"] --> IDX["1. Commit Tree & Incremental Index\n(git diff-tree O(k) delta vs. parent)"]
+    IDX --> PLAN["2. Reverse Dependency Planner\n(Classify Question -> Cost Tier 0..3)"]
+    PLAN -->|Tier 0: Single-Node Policy| T0["Fetch k Config Blobs Only\n(Zero Topology / Zero RIB)"]
+    PLAN -->|Tier 1: Adjacency / L2| T1["Fetch Target + 1-Hop Peers\n+ Scoped LLDP/Oper Facts"]
+    PLAN -->|Tier 2: Scoped Flow / Trace| T2["IP Index -> Source/Sink ->\nRouting CoI Wavefront Hydration"]
+    PLAN -->|Tier 3: Differential / Fleet| T3["Merkle Rollup Diff ->\nRecompute Dirty Shards Only"]
+    T0 & T1 & T2 & T3 --> CAS["Content-Addressed BLAKE3 Cache\n(Shared Across All Branches & Commits)"]
+    CAS --> ANS["AnswerTable + EpistemicVerdict\n+ Commit-Pinned Receipt"]
+```
+
+### 7.1 Multi-Source Commit Coordinates (`ArtifactBundleRef`)
+
+Real networks split artifacts across multiple systems moving at different cadences. Every read RPC, Arrow Flight descriptor, REST query, and MCP tool accepts an immutable, composable **`ArtifactBundleRef`**:
+
+```json
+{
+  "configs":   { "source": "git://github.com/org/network-configs.git", "ref": "feat/fw-912", "commit": "e4a91c8" },
+  "inventory": { "source": "git://github.com/org/netbox-export.git",   "ref": "main",        "commit": "71b02d4" },
+  "topology":  { "source": "s3://net-facts/prod/lldp-l1",              "snapshot_id": "2026-12-17T08:00:00Z" },
+  "facts":     { "source": "s3://net-facts/prod/arp-bmp-dns",          "snapshot_id": "2026-12-17T08:00:00Z" }
+}
+```
+
+- **Ergonomic Defaults, Exact Pinning:** Callers may pass just `branch="feat/fw-912"` (or `commit="e4a91c8"`), and the server resolves current branch heads for unspecified companion sources (`inventory`, `topology`, `facts`)—then **returns the exact resolved SHA/timestamp tuple in the response metadata** so any query can be replayed deterministically months later.
+- **Zero-Clone Blob Fetching:** Using Git protocol v2 blobless/partial fetches (`--filter=blob:none`), GitHub/GitLab raw-blob APIs, or S3 byte-range GETs, `hier_config_server` reads a commit's directory tree (`git ls-tree`) in milliseconds without checking out untouched device files.
+
+### 7.2 Incremental Commit Indexing (`O(k)` Delta From Parent Commit)
+
+To know *which* files to fetch for an IP address, hostname glob, role, or VRF without parsing all `N` configs on a new commit, the server maintains a lightweight **Commit Routing & Ownership Directory (`CommitIndex`, ~2–4 MiB per 10,000 devices)**:
+
+- Maps `hostname -> (config_blob_sha, platform, site, role)`
+- Maps `ip_prefix -> smallvec[(node_id, vrf, iface)]` (interface & VIP ownership directory)
+- Maps `node_id -> 1-hop L1/subnet neighbor node_ids`
+- Stores per-device `(routing_inputs_hash, policy_inputs_hash)`
+
+When a brand-new commit `C_new` arrives on any branch, the server computes `diff_tree(C_parent, C_new)`:
+- If `3` files changed out of `50,000`, it fetches and indexes **only those `3` blobs** (`< 15 ms`), structurally sharing the other `49,997` entries from `CommitIndex(C_parent)`.
+
+### 7.3 Four-Tier Goal-Directed Pull Execution
+
+Rather than materializing a monolithic `NetworkSnapshot`, the query planner inspects the requested `Question` and works backward through four strict cost tiers:
+
+| Cost Tier | Example Questions | Artifacts Pulled on Demand | What Is Skipped | Target Latency (Cold Commit) |
+| :--- | :--- | :--- | :--- | ---: |
+| **Tier 0: Node-Local Syntax & Policy** | `test_filters`, `filter_line_reachability`, `search_filters`, `compare_filters`, `search_route_policies`, `defined_structures`, `unused_structures`, `nat_rules(nodes=...)` | Only the $k$ matched `config` blobs (hydrated with `ActiveOnly`, or `Full` for structure-hygiene questions) + referenced Panorama/FortiManager template slice | **100%** of other devices, L1/L2/L3 topology, operational facts, and RIB/FIB convergence | **5 – 25 ms** |
+| **Tier 1: Neighborhood & Session Compatibility** | `bgp_session_compatibility(nodes=...)`, `ospf_session_compatibility`, `isis_session_compatibility`, `stp_topology(site=...)`, `mlag_properties`, `vrrp_hsrp_properties` | Target $k$ nodes + their **1-hop L1/L2/peering neighbors** from `CommitIndex` + scoped `lldp` / `interface_state` fact records | Unrelated sites/pods, global RIB/FIB fixed-point convergence, and ACL/BDD compilation | **20 – 80 ms** |
+| **Tier 2: Scoped Path, Traceroute & Policy Placement** | `traceroute`, `bidirectional_traceroute`, `reachability(src, dst)`, `analyze_firewall_policy_placement` | 1) Resolve `src`/`dst` owners via `CommitIndex` IP map; 2) Pull cached **Domain Border Summaries** (`Adj-RIB-Out` / Lightyear contracts) to bound the **Cone of Influence** ($50\text{–}500$ transit nodes); 3) Hydrate configs, `arp`/`nd`, and `fqdn`/`isdb` facts **only** for CoI nodes | Non-transit leaf/access switches (`95–99%` of fleet configs and ACLs stay cold in Git/S3) | **50 – 250 ms** |
+| **Tier 3: Differential Commit Gate & Fleet Sweeps** | `differential_reachability(base_commit, pr_commit)`, `differential_routes`, `detect_loops`, fleet `NetworkAuditSuite` | Walk Merkle `routing_rollup_hash` & `policy_rollup_hash` diff between `base_commit` and `pr_commit`; reuse parent's cached Arrow/packed FIBs if `routing_inputs_hash` is unchanged, or reconverge only dirty routing shards | Re-parsing unchanged configs (`99.9%` cache hit) and reconverging unaffected routing domains | **50 – 400 ms** *(incremental)* |
+
+### 7.4 Content-Addressed Caching Across Branches & Commits
+
+Crucially, internal memoization caches are **never keyed by `(branch, commit_sha)`**—they are keyed by **artifact `BLAKE3` content digests**:
+
+- `NeutralDevice(config_blob_sha, lowering_mode)`
+- `CanonicalAclBdd(acl_ir_sha, object_groups_sha)`
+- `ConvergedShardRib(shard_topology_sha, shard_routing_inputs_sha, border_rib_in_sha)`
+
+Consequence: when 30 engineers push 30 commits across 30 feature branches, **99.9% of device models, ACL BDDs, and routing shards are already warm in memory/NVMe** before the first query on a new commit even arrives.
+
+### 7.5 Stateless Commit-Addressed API Ergonomics
+
+```bash
+# Ask a question directly against any branch/commit without `init_snapshot`:
+curl -X POST https://twin.corp.example/api/v1/query \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{
+    "bundle": {
+      "configs": { "ref": "pr/sec-policy#418", "commit": "938bb13b" },
+      "facts":   { "snapshot_id": "production/latest" }
+    },
+    "question": "reachability",
+    "params": {
+      "src_ip": "10.42.1.0/24",
+      "dst_ip": "198.51.100.20/32",
+      "ip_protocol": "tcp",
+      "dst_port": 443
+    }
+  }'
+```
+
+The response includes `resolved_bundle_digests`, `hydrated_devices_count` (e.g., `14 / 48,200`), `cache_hit_ratio`, `epistemic_verdict`, and the `AnswerTable`—giving engineers an "instant Git time-machine" over network behavior.
