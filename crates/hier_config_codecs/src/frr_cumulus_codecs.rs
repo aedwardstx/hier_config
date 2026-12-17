@@ -726,6 +726,7 @@ fn parse_frr_conf(input: &str) -> NeutralConfig {
     let mut section = Section::None;
     let mut datacenter_defaults = false;
     let mut explicit_no_multipath_relax: Vec<usize> = Vec::new();
+    let mut explicit_no_deterministic_med: Vec<usize> = Vec::new();
 
     for raw in input.lines() {
         let trimmed = raw.trim();
@@ -778,6 +779,7 @@ fn parse_frr_conf(input: &str) -> NeutralConfig {
                     let proc = ensure_bgp_vrf(&mut model, vrf, asn);
                     if datacenter_defaults {
                         proc.multipath_relax = true;
+                        proc.deterministic_med = true;
                     }
                     if let Some(idx) = model.bgp_processes.iter().position(|p| p.vrf == vrf) {
                         section = Section::Bgp(idx);
@@ -823,6 +825,7 @@ fn parse_frr_conf(input: &str) -> NeutralConfig {
                     trimmed,
                     &mut model,
                     &mut explicit_no_multipath_relax,
+                    &mut explicit_no_deterministic_med,
                 );
             }
             Section::Ospf(idx) => {
@@ -862,6 +865,9 @@ fn parse_frr_conf(input: &str) -> NeutralConfig {
     for (idx, proc) in model.bgp_processes.iter_mut().enumerate() {
         if datacenter_defaults && !explicit_no_multipath_relax.contains(&idx) {
             proc.multipath_relax = true;
+        }
+        if datacenter_defaults && !explicit_no_deterministic_med.contains(&idx) {
+            proc.deterministic_med = true;
         }
         let groups = proc.peer_groups.clone();
         for nbr in proc.neighbors.values_mut() {
@@ -1051,45 +1057,86 @@ fn parse_frr_interface_line(ifname: &str, trimmed: &str, model: &mut NeutralConf
     }
 }
 
+fn parse_frr_bgp_bestpath_flag(
+    bgp_idx: usize,
+    trimmed: &str,
+    model: &mut NeutralConfig,
+    explicit_no_multipath_relax: &mut Vec<usize>,
+    explicit_no_deterministic_med: &mut Vec<usize>,
+) -> bool {
+    match trimmed {
+        "no bgp bestpath as-path multipath-relax" => {
+            explicit_no_multipath_relax.push(bgp_idx);
+            if let Some(proc) = model.bgp_processes.get_mut(bgp_idx) {
+                proc.multipath_relax = false;
+            }
+            true
+        }
+        "bgp bestpath as-path multipath-relax" => {
+            if let Some(proc) = model.bgp_processes.get_mut(bgp_idx) {
+                proc.multipath_relax = true;
+            }
+            true
+        }
+        "no bgp deterministic-med" => {
+            explicit_no_deterministic_med.push(bgp_idx);
+            if let Some(proc) = model.bgp_processes.get_mut(bgp_idx) {
+                proc.deterministic_med = false;
+            }
+            true
+        }
+        "bgp deterministic-med" => {
+            if let Some(proc) = model.bgp_processes.get_mut(bgp_idx) {
+                proc.deterministic_med = true;
+            }
+            true
+        }
+        "bgp always-compare-med" => {
+            if let Some(proc) = model.bgp_processes.get_mut(bgp_idx) {
+                proc.always_compare_med = true;
+            }
+            true
+        }
+        "bgp graceful-shutdown" => {
+            // RFC 8326: ensure a canonical GRACEFUL_SHUTDOWN policy tagging 65535:0 exists.
+            let policy = model
+                .route_policies
+                .entry("GRACEFUL_SHUTDOWN".to_string())
+                .or_insert_with(|| RoutePolicy {
+                    name: "GRACEFUL_SHUTDOWN".to_string(),
+                    statements: Vec::new(),
+                });
+            if policy.statements.is_empty() {
+                let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
+                stmt.sequence = Some(10);
+                stmt.add_communities.push("65535:0".to_string());
+                stmt.set_local_preference = Some(0);
+                policy.statements.push(stmt);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn parse_frr_bgp_line(
     bgp_idx: usize,
     trimmed: &str,
     model: &mut NeutralConfig,
     explicit_no_multipath_relax: &mut Vec<usize>,
+    explicit_no_deterministic_med: &mut Vec<usize>,
 ) {
     let toks: Vec<&str> = trimmed.split_whitespace().collect();
     if toks.is_empty() {
         return;
     }
-    if trimmed == "no bgp bestpath as-path multipath-relax" {
-        explicit_no_multipath_relax.push(bgp_idx);
-        if let Some(proc) = model.bgp_processes.get_mut(bgp_idx) {
-            proc.multipath_relax = false;
-        }
-        return;
-    }
-    if trimmed == "bgp bestpath as-path multipath-relax" {
-        if let Some(proc) = model.bgp_processes.get_mut(bgp_idx) {
-            proc.multipath_relax = true;
-        }
-        return;
-    }
-    if trimmed == "bgp graceful-shutdown" {
-        // RFC 8326: ensure a canonical GRACEFUL_SHUTDOWN policy tagging 65535:0 exists.
-        let policy = model
-            .route_policies
-            .entry("GRACEFUL_SHUTDOWN".to_string())
-            .or_insert_with(|| RoutePolicy {
-                name: "GRACEFUL_SHUTDOWN".to_string(),
-                statements: Vec::new(),
-            });
-        if policy.statements.is_empty() {
-            let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-            stmt.sequence = Some(10);
-            stmt.add_communities.push("65535:0".to_string());
-            stmt.set_local_preference = Some(0);
-            policy.statements.push(stmt);
-        }
+    if parse_frr_bgp_bestpath_flag(
+        bgp_idx,
+        trimmed,
+        model,
+        explicit_no_multipath_relax,
+        explicit_no_deterministic_med,
+    ) {
         return;
     }
 
@@ -1252,6 +1299,10 @@ fn apply_frr_neighbor_attrs(nbr: &mut BgpNeighbor, attrs: &[&str], local_as: u32
         ["send-community", ..] => nbr.send_community = true,
         ["activate", ..] => nbr.activated = Some(true),
         ["shutdown", ..] => nbr.enabled = false,
+        ["default-originate", "route-map", rm, ..] => {
+            nbr.default_originate = true;
+            nbr.default_originate_route_map = Some((*rm).to_string());
+        }
         ["default-originate", ..] => nbr.default_originate = true,
         ["route-map", rm, "in", ..] => nbr.import_policy = Some((*rm).to_string()),
         ["route-map", rm, "out", ..] => nbr.export_policy = Some((*rm).to_string()),
@@ -1286,6 +1337,10 @@ fn apply_frr_peer_group_attrs(pg: &mut BgpPeerGroup, attrs: &[&str], local_as: u
         ["route-reflector-client", ..] => pg.route_reflector_client = true,
         ["send-community", ..] => pg.send_community = true,
         ["shutdown", ..] => pg.enabled = false,
+        ["default-originate", "route-map", rm, ..] => {
+            pg.default_originate = true;
+            pg.default_originate_route_map = Some((*rm).to_string());
+        }
         ["default-originate", ..] => pg.default_originate = true,
         ["route-map", rm, "in", ..] => pg.import_policy = Some((*rm).to_string()),
         ["route-map", rm, "out", ..] => pg.export_policy = Some((*rm).to_string()),

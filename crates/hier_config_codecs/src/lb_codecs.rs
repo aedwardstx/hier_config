@@ -166,6 +166,10 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             let mut parts = header.split_whitespace();
             if let (Some(kind), Some(raw_name)) = (parts.next(), parts.next()) {
                 let mon_name = strip_f5_partition(raw_name).to_string();
+                model.defined_structures.insert(StructureId::new(
+                    StructureKind::ServiceObjectGroup,
+                    format!("f5-monitor:{mon_name}"),
+                ));
                 monitors.insert(mon_name, kind.to_ascii_lowercase());
             }
             let (_block, next_idx) = if trimmed.contains('{') {
@@ -174,7 +178,36 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
                 (Vec::new(), idx + 1)
             };
             idx = next_idx;
-        } else if trimmed.starts_with("ltm profile ") || trimmed.starts_with("ltm persistence ") {
+        } else if let Some(rest) = trimmed.strip_prefix("ltm profile ") {
+            let header = rest.trim_end_matches('{').trim();
+            let mut parts = header.split_whitespace();
+            if let (Some(_kind), Some(raw_name)) = (parts.next(), parts.next()) {
+                let prof_name = strip_f5_partition(raw_name);
+                if !prof_name.is_empty() {
+                    model.defined_structures.insert(StructureId::new(
+                        StructureKind::ServiceObjectGroup,
+                        format!("f5-profile:{prof_name}"),
+                    ));
+                }
+            }
+            let (_block, next_idx) = if trimmed.contains('{') {
+                collect_brace_block(&lines, idx)
+            } else {
+                (Vec::new(), idx + 1)
+            };
+            idx = next_idx;
+        } else if let Some(rest) = trimmed.strip_prefix("ltm persistence ") {
+            let header = rest.trim_end_matches('{').trim();
+            let mut parts = header.split_whitespace();
+            if let (Some(_kind), Some(raw_name)) = (parts.next(), parts.next()) {
+                let pers_name = strip_f5_partition(raw_name);
+                if !pers_name.is_empty() {
+                    model.defined_structures.insert(StructureId::new(
+                        StructureKind::ServiceObjectGroup,
+                        format!("f5-persistence:{pers_name}"),
+                    ));
+                }
+            }
             let (_block, next_idx) = if trimmed.contains('{') {
                 collect_brace_block(&lines, idx)
             } else {
@@ -202,6 +235,20 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
             let (block, next_idx) = collect_brace_block(&lines, idx);
             let pool = parse_f5_pool_block(&name, &block, &monitors);
+            if let Some(mon) = &pool.health_monitor {
+                let mon_id = StructureId::new(
+                    StructureKind::ServiceObjectGroup,
+                    format!("f5-monitor:{mon}"),
+                );
+                if is_f5_builtin_monitor(mon) {
+                    model.defined_structures.insert(mon_id.clone());
+                }
+                model.structure_references.push(StructureRef {
+                    target: mon_id,
+                    context: format!("lb_pool {name} monitor"),
+                    line_text: None,
+                });
+            }
             model
                 .defined_structures
                 .insert(StructureId::new(StructureKind::LbPool, &name));
@@ -218,6 +265,7 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
         if let Some(rest) = trimmed.strip_prefix("ltm virtual ") {
             let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
             let (block, next_idx) = collect_brace_block(&lines, idx);
+            record_f5_virtual_profile_and_persist_refs(&name, &block, model);
             if let Some((vs, nat_rules)) =
                 parse_f5_virtual_block(&name, &block, &snatpools, &irule_pools, &model.lb_pools)
             {
@@ -231,6 +279,65 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
                     line_text: None,
                 });
                 model.virtual_servers.insert(name, vs);
+            }
+            idx = next_idx;
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+fn record_f5_virtual_profile_and_persist_refs(
+    vs_name: &str,
+    block: &[&str],
+    model: &mut NeutralConfig,
+) {
+    let mut idx = 0;
+    while idx < block.len() {
+        let trimmed = block[idx].trim();
+        let kind = if trimmed.starts_with("profiles") && trimmed.contains('{') {
+            Some("profile")
+        } else if trimmed.starts_with("persist") && trimmed.contains('{') {
+            Some("persistence")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            let (sub_block, next_idx) = collect_brace_block(block, idx);
+            let mut sub_idx = 0;
+            while sub_idx < sub_block.len() {
+                let line = sub_block[sub_idx].trim();
+                if line.is_empty() || line == "}" {
+                    sub_idx += 1;
+                    continue;
+                }
+                let raw_name = line.split_whitespace().next().unwrap_or("");
+                let name = strip_f5_partition(raw_name.trim_end_matches('{').trim());
+                if !name.is_empty() && name != "{" && name != "}" {
+                    let target = StructureId::new(
+                        StructureKind::ServiceObjectGroup,
+                        format!("f5-{kind}:{name}"),
+                    );
+                    let is_builtin = if kind == "profile" {
+                        is_f5_builtin_profile(name)
+                    } else {
+                        is_f5_builtin_persistence(name)
+                    };
+                    if is_builtin {
+                        model.defined_structures.insert(target.clone());
+                    }
+                    model.structure_references.push(StructureRef {
+                        target,
+                        context: format!("virtual_server {vs_name} {kind}"),
+                        line_text: None,
+                    });
+                }
+                if line.contains('{') && !line.contains('}') {
+                    let (_nested, after_nested) = collect_brace_block(&sub_block, sub_idx);
+                    sub_idx = after_nested;
+                } else {
+                    sub_idx += 1;
+                }
             }
             idx = next_idx;
         } else {

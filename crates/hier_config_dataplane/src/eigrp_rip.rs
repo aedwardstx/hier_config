@@ -727,6 +727,37 @@ fn originate_eigrp_routes<'a, S: V4RedistRibSource>(
     proc_index
 }
 
+fn apply_eigrp_rib_scale(metric: u32, rib_scale: Option<u8>) -> u32 {
+    match rib_scale {
+        Some(scale) if scale > 0 => (metric / u32::from(scale)).max(1),
+        _ => metric,
+    }
+}
+
+fn classful_major_prefix(prefix: IpPrefix) -> Option<IpPrefix> {
+    let IpPrefix::V4(v4) = prefix else {
+        return None;
+    };
+    let first = v4.addr().octets()[0];
+    let class_len = if first < 128 {
+        8
+    } else if first < 192 {
+        16
+    } else if first < 224 {
+        24
+    } else {
+        return None;
+    };
+    if v4.prefix_len() <= class_len {
+        return None;
+    }
+    let mask = u32::MAX << (32 - class_len);
+    let masked = std::net::Ipv4Addr::from_bits(v4.addr().to_bits() & mask);
+    hier_config_ir::Ipv4Prefix::new(masked, class_len)
+        .ok()
+        .map(IpPrefix::V4)
+}
+
 fn originate_eigrp_internal(
     model: &NeutralConfig,
     proc: &EigrpProcess,
@@ -738,7 +769,10 @@ fn originate_eigrp_internal(
             continue;
         }
         let (bw, delay) = effective_interface_bw_delay(iface);
-        let metric = eigrp_composite_metric(bw, delay, proc.k_values);
+        let metric = apply_eigrp_rib_scale(
+            eigrp_composite_metric(bw, delay, proc.k_values),
+            proc.rib_scale,
+        );
         for addr in &iface.ipv4_addresses {
             let prefix = canonical_prefix(IpPrefix::V4(*addr));
             internal_prefixes.insert(prefix);
@@ -756,6 +790,25 @@ fn originate_eigrp_internal(
                     next_hop_ip: None,
                     advertiser_node: None,
                 });
+            if proc.auto_summary
+                && let Some(summary) = classful_major_prefix(prefix)
+            {
+                internal_prefixes.insert(summary);
+                table
+                    .entry((proc.asn, summary))
+                    .or_default()
+                    .push(EigrpRouteEntry {
+                        prefix: summary,
+                        is_external: false,
+                        admin_distance: proc.internal_ad,
+                        min_bw_kbps: bw,
+                        total_delay_tens_usec: delay,
+                        metric,
+                        egress_iface: None,
+                        next_hop_ip: None,
+                        advertiser_node: None,
+                    });
+            }
         }
     }
     internal_prefixes
@@ -779,12 +832,15 @@ fn originate_eigrp_external<S: V4RedistRibSource>(
                 && bgp_allows_redistribute_internal(model, &proc.vrf),
         };
         let seed = proc.effective_seed_metric(None);
-        let seed_metric = eigrp_composite_metric_full(
-            seed.bandwidth_kbps,
-            seed.delay_tens_usec,
-            seed.load,
-            seed.reliability,
-            proc.k_values,
+        let seed_metric = apply_eigrp_rib_scale(
+            eigrp_composite_metric_full(
+                seed.bandwidth_kbps,
+                seed.delay_tens_usec,
+                seed.load,
+                seed.reliability,
+                proc.k_values,
+            ),
+            proc.rib_scale,
         );
         ribs.for_each_redist_v4(device_name, &proc.vrf, sources, |prefix| {
             if internal_prefixes.contains(&prefix) {
@@ -882,12 +938,15 @@ fn originate_eigrp_inter_as_redistribution(
         let src_candidates =
             collect_eigrp_source_as_prefixes(model, &proc.vrf, src_asn, prev_node_table);
         let seed = proc.effective_seed_metric(entry.metric);
-        let seed_metric = eigrp_composite_metric_full(
-            seed.bandwidth_kbps,
-            seed.delay_tens_usec,
-            seed.load,
-            seed.reliability,
-            proc.k_values,
+        let seed_metric = apply_eigrp_rib_scale(
+            eigrp_composite_metric_full(
+                seed.bandwidth_kbps,
+                seed.delay_tens_usec,
+                seed.load,
+                seed.reliability,
+                proc.k_values,
+            ),
+            proc.rib_scale,
         );
 
         for (prefix, src_metric) in src_candidates {
@@ -964,8 +1023,10 @@ fn propagate_eigrp_routes(
                 let new_total_delay = remote_route
                     .total_delay_tens_usec
                     .saturating_add(adj.delay_tens_usec);
-                let new_metric =
-                    eigrp_composite_metric(new_min_bw, new_total_delay, local_proc.k_values);
+                let new_metric = apply_eigrp_rib_scale(
+                    eigrp_composite_metric(new_min_bw, new_total_delay, local_proc.k_values),
+                    local_proc.rib_scale,
+                );
                 let ad = if remote_route.is_external {
                     local_proc.external_ad
                 } else {
@@ -1255,8 +1316,9 @@ fn originate_rip_routes<'a, S: V4RedistRibSource>(
             {
                 continue;
             }
-            let configured_default_metric =
-                default_metric_by_node_vrf.and_then(|m| m.get(&key).copied());
+            let configured_default_metric = default_metric_by_node_vrf
+                .and_then(|m| m.get(&key).copied())
+                .or_else(|| proc.default_metric.map(u32::from));
             ad_by_node_vrf.insert(
                 (device_name.as_str(), proc.vrf.as_str()),
                 proc.admin_distance,

@@ -511,6 +511,11 @@ fn issue_9670_panos_set_static_route_nexthop_ip_address() {
     );
     assert_eq!(model.static_routes[0].admin_distance, Some(10));
     assert_eq!(model.static_routes[1].next_hop, StaticRouteNextHop::Discard);
+
+    // Bidirectional round-trip via emit_palo_alto_set -> parse_palo_alto_config
+    let emitted = emit_palo_alto_set(&model);
+    let reparsed = parse_palo_alto_config(&emitted);
+    assert_eq!(reparsed.static_routes, model.static_routes);
 }
 
 // ---------------------------------------------------------------------------

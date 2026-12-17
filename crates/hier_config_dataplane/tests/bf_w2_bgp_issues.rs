@@ -1128,3 +1128,101 @@ fn bf_1810_aggregate_discard_route_and_ad_from_explicit_ir_fields() {
     assert_eq!(run(Some(130), Some(true)), (true, Some(130)));
     assert_eq!(run(Some(130), Some(false)), (true, None));
 }
+
+// ---------------------------------------------------------------------------
+// #10557: RFC 8326 GRACEFUL_SHUTDOWN (65535:0) lowers eBGP local-pref to 0
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bf_10557_rfc8326_graceful_shutdown_lowers_ebgp_local_pref_post_import() {
+    // r_gshut (AS 65001) advertises 198.51.100.0/24 tagged with 65535:0 (GRACEFUL_SHUTDOWN).
+    // r_norm  (AS 65002) advertises 198.51.100.0/24 without 65535:0.
+    // r_rx    (AS 65003) has an inbound route-map on r_gshut that sets local-pref 250 without
+    //                    stripping 65535:0; RFC 8326 must still lower local-pref to 0 post-policy,
+    //                    so r_rx selects r_norm (local-pref 100) over r_gshut (local-pref 0).
+    let mut r_gshut = make_device("r_gshut");
+    add_iface(&mut r_gshut, "GigabitEthernet0/0", "10.0.13.1/30");
+    add_iface(&mut r_gshut, "Loopback0", "198.51.100.1/24");
+    r_gshut.model.route_policies.insert(
+        "TAG_GSHUT".to_string(),
+        make_policy(
+            "TAG_GSHUT",
+            vec![RoutePolicyStatement {
+                add_communities: vec!["65535:0".to_string()],
+                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
+            }],
+        ),
+    );
+    let mut b_g = BgpProcess::new(65001);
+    b_g.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
+    b_g.networks.push(pfx("198.51.100.0/24"));
+    let mut ng = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 2)));
+    ng.remote_as = Some(65003);
+    ng.send_community = true;
+    ng.export_policy = Some("TAG_GSHUT".to_string());
+    b_g.neighbors.insert(ng.peer_ip, ng);
+    r_gshut.model.bgp_processes.push(b_g);
+
+    let mut r_norm = make_device("r_norm");
+    add_iface(&mut r_norm, "GigabitEthernet0/0", "10.0.23.1/30");
+    add_iface(&mut r_norm, "Loopback0", "198.51.100.1/24");
+    let mut b_n = BgpProcess::new(65002);
+    b_n.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
+    b_n.networks.push(pfx("198.51.100.0/24"));
+    let mut nn = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 23, 2)));
+    nn.remote_as = Some(65003);
+    nn.send_community = true;
+    b_n.neighbors.insert(nn.peer_ip, nn);
+    r_norm.model.bgp_processes.push(b_n);
+
+    let mut r_rx = make_device("r_rx");
+    add_iface(&mut r_rx, "GigabitEthernet0/0", "10.0.13.2/30");
+    add_iface(&mut r_rx, "GigabitEthernet0/1", "10.0.23.2/30");
+    r_rx.model.route_policies.insert(
+        "BOOST_LP".to_string(),
+        make_policy(
+            "BOOST_LP",
+            vec![RoutePolicyStatement {
+                set_local_preference: Some(250),
+                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
+            }],
+        ),
+    );
+    let mut b_rx = BgpProcess::new(65003);
+    b_rx.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
+    let mut n1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 1)));
+    n1.remote_as = Some(65001);
+    n1.import_policy = Some("BOOST_LP".to_string());
+    b_rx.neighbors.insert(n1.peer_ip, n1);
+    let mut n2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 23, 1)));
+    n2.remote_as = Some(65002);
+    b_rx.neighbors.insert(n2.peer_ip, n2);
+    r_rx.model.bgp_processes.push(b_rx);
+
+    // When only r_gshut is present, r_rx installs the route with local_preference == 0 post-policy.
+    let single_snap = NetworkSnapshot::new()
+        .with_device("r_gshut", r_gshut.clone())
+        .with_device("r_rx", r_rx.clone());
+    let single_dp = Dataplane::from_snapshot(&single_snap);
+    let gshut_only = single_dp
+        .bgp_routes("r_rx", DEFAULT_VRF)
+        .and_then(|t| t.get(&pfx("198.51.100.0/24")))
+        .expect("gshut route on r_rx");
+    assert_eq!(gshut_only.local_preference, 0);
+
+    let snap = NetworkSnapshot::new()
+        .with_device("r_gshut", r_gshut)
+        .with_device("r_norm", r_norm)
+        .with_device("r_rx", r_rx);
+    let dp = Dataplane::from_snapshot(&snap);
+    let best = dp
+        .bgp_routes("r_rx", DEFAULT_VRF)
+        .and_then(|t| t.get(&pfx("198.51.100.0/24")))
+        .expect("route on r_rx");
+    assert_eq!(
+        best.next_hop,
+        IpAddr::V4(Ipv4Addr::new(10, 0, 23, 1)),
+        "r_rx must prefer non-gshut peer over GRACEFUL_SHUTDOWN peer"
+    );
+    assert_eq!(best.local_preference, 100);
+}

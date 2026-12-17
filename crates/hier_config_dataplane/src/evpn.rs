@@ -1368,7 +1368,7 @@ mod tests {
             cfg.interfaces.insert("Ethernet1/2".into(), eth2);
 
             cfg.static_routes.push(StaticRoute {
-                vrf: hier_config_ir::DEFAULT_VRF.into(),
+                vrf: DEFAULT_VRF.into(),
                 prefix: remote_vtep.parse().expect("remote vtep"),
                 next_hop: StaticRouteNextHop::Ip {
                     address: IpAddr::V4(underlay_peer),
@@ -1412,7 +1412,7 @@ mod tests {
         let snapshot = NetworkSnapshot::new()
             .with_device("r1", NeutralDeviceConfig::from_model(r1))
             .with_device("r2", NeutralDeviceConfig::from_model(r2));
-        let dp = crate::Dataplane::from_snapshot(&snapshot);
+        let dp = Dataplane::from_snapshot(&snapshot);
         assert!(dp.report().converged);
 
         let pfx_r2: IpPrefix = "10.0.2.0/24".parse().expect("pfx");

@@ -171,6 +171,42 @@ pub struct NeutralInterface {
     /// Optional per-switchport Network Access Control (802.1X / MAB) policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nac_policy: Option<SwitchportNacPolicy>,
+    /// Whether intra-subnet local proxy ARP (`ip local-proxy-arp`) is enabled on this interface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_proxy_arp: bool,
+    /// Optional EVPN Ethernet Segment Identifier (ESI) configuration on LAG/AE interfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evpn_esi: Option<EvpnEsiConfig>,
+    /// Static ARP entries configured on this interface (e.g. Junos IRB `arp <ip> l2-interface <if> mac <mac>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_arp_entries: Vec<StaticArpEntry>,
+    /// Optional intra-device logical peer interface (e.g. Junos `lt-*` `peer-unit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_interface: Option<String>,
+}
+
+/// EVPN Ethernet Segment Identifier (ESI) configuration on an aggregated interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvpnEsiConfig {
+    /// 10-byte Ethernet Segment Identifier (e.g. `"00:11:22:33:44:55:66:77:88:99"` or `"auto-derive"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esi: Option<String>,
+    /// Explicit multi-homing redundancy mode (`Some(true)` = `all-active`, `Some(false)` = `single-active`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_active: Option<bool>,
+}
+
+/// Static ARP binding configured on an interface (optionally pinned to an L2 interface).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticArpEntry {
+    /// Resolved IP address.
+    pub ip: IpAddr,
+    /// Optional hardware MAC address (e.g. `"00:11:22:33:44:55"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    /// Optional L2 egress interface binding (e.g. Junos IRB `l2-interface xe-0/0/1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_interface: Option<String>,
 }
 
 impl NeutralInterface {
@@ -202,6 +238,10 @@ impl NeutralInterface {
             stp: None,
             ospfv3: None,
             nac_policy: None,
+            local_proxy_arp: false,
+            evpn_esi: None,
+            static_arp_entries: Vec::new(),
+            peer_interface: None,
         }
     }
 }

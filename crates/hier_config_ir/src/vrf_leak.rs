@@ -223,6 +223,12 @@ pub struct OspfAdvancedConfig {
     /// Whether `max-metric router-lsa` (RFC 3137 stub-router / 65535 transit cost) is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub max_metric_router_lsa: bool,
+    /// Whether `max-metric router-lsa include-stub` inflates directly attached stub networks to `65535`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub max_metric_include_stub: bool,
+    /// Optional `max-metric router-lsa summary-lsa <cost>` override for Type-3 summary LSAs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_metric_summary_lsa: Option<u32>,
     /// Process-level default seed metric (`default-metric <n>`) for redistributed routes
     /// when a per-source `metric` override is omitted (defaults to `20`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,6 +282,8 @@ impl OspfAdvancedConfig {
             && self.nssa_default_originate.is_empty()
             && self.default_information_originate.is_none()
             && !self.max_metric_router_lsa
+            && !self.max_metric_include_stub
+            && self.max_metric_summary_lsa.is_none()
             && self.default_metric.is_none()
             && self.admin_distance.is_none()
             && self.external_admin_distance.is_none()

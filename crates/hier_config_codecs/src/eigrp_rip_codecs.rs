@@ -194,6 +194,35 @@ where
             }
             false
         }
+        ["metric", "weights", tos, k1, k2, k3, k4, k5, k6] => {
+            if *tos == "0"
+                && let (Ok(k1), Ok(k2), Ok(k3), Ok(k4), Ok(k5), Ok(k6)) = (
+                    k1.parse::<u8>(),
+                    k2.parse::<u8>(),
+                    k3.parse::<u8>(),
+                    k4.parse::<u8>(),
+                    k5.parse::<u8>(),
+                    k6.parse::<u8>(),
+                )
+            {
+                proc.k_values = EigrpKValues::new_wide(k1, k2, k3, k4, k5, k6);
+                return true;
+            }
+            false
+        }
+        ["metric", "rib-scale", scale] => {
+            if let Ok(val) = scale.parse::<u8>()
+                && val > 0
+            {
+                proc.rib_scale = Some(val);
+                return true;
+            }
+            false
+        }
+        ["auto-summary"] => {
+            proc.auto_summary = true;
+            true
+        }
         ["network", rest @ ..] => {
             if let Some(prefix) = parse_network_prefix(rest) {
                 let net = EigrpNetwork::new(prefix);
@@ -318,6 +347,15 @@ where
         ["distance", ad] => {
             if let Ok(dist) = ad.parse::<u8>() {
                 proc.admin_distance = dist;
+                return true;
+            }
+            false
+        }
+        ["default-metric", metric] => {
+            if let Ok(hops) = metric.parse::<u8>()
+                && (1..=16).contains(&hops)
+            {
+                proc.default_metric = Some(hops);
                 return true;
             }
             false
@@ -447,6 +485,14 @@ pub fn emit_eigrp_and_rip_processes(
                 check_dup,
             )?;
         }
+        if let Some(metric) = proc.default_metric {
+            tree.add_child(
+                rip_id,
+                &format!("default-metric {metric}"),
+                check_dup,
+                check_dup,
+            )?;
+        }
     }
 
     Ok(())
@@ -468,15 +514,29 @@ fn emit_eigrp_children(
     }
     if !proc.k_values.is_default() {
         let k = proc.k_values;
-        tree.add_child(
-            parent_id,
-            &format!(
+        let line = if k.k6 != 0 {
+            format!(
+                "metric weights 0 {} {} {} {} {} {}",
+                k.k1, k.k2, k.k3, k.k4, k.k5, k.k6
+            )
+        } else {
+            format!(
                 "metric weights 0 {} {} {} {} {}",
                 k.k1, k.k2, k.k3, k.k4, k.k5
-            ),
+            )
+        };
+        tree.add_child(parent_id, &line, check_dup, check_dup)?;
+    }
+    if let Some(scale) = proc.rib_scale {
+        tree.add_child(
+            parent_id,
+            &format!("metric rib-scale {scale}"),
             check_dup,
             check_dup,
         )?;
+    }
+    if proc.auto_summary {
+        tree.add_child(parent_id, "auto-summary", check_dup, check_dup)?;
     }
     for net in &proc.networks {
         let wildcard = prefix_len_to_wildcard(net.prefix.prefix_len());

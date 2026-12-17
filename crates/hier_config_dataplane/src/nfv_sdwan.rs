@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::Dataplane;
 use crate::acl::{compile_acl_to_bdds, compile_ipv6_acl_to_bdds, test_filter, test_ipv6_filter};
 use crate::bdd::{BddArena, BddId, BddLimitError};
+use crate::firewall::{
+    compile_zone_policy_to_bdds_with_resolutions, evaluate_zone_transition_with_context,
+    interface_security_zone,
+};
 use crate::header_space::{Flow, HeaderSpace};
 use crate::nat_pbr::expand_object_groups;
 use crate::traceroute::{TraceHop, TraceHopStep};
@@ -87,6 +91,42 @@ pub fn eval_concrete_inline_nfv_chain(
             }
         }
 
+        if let Some(device) = dataplane.snapshot().device(&nfv_hop.node)
+            && let Some(decision) = evaluate_zone_transition_with_context(
+                &nfv_hop.node,
+                &device.model,
+                Some(&nfv_hop.ingress_iface),
+                &nfv_hop.egress_iface,
+                flow,
+                None,
+                Some(dataplane.snapshot().resolutions()),
+                None,
+            )
+        {
+            if decision.action == AclAction::Deny {
+                steps.push(TraceHopStep::DeniedByZonePolicy {
+                    src_zone: decision.src_zone,
+                    dst_zone: decision.dst_zone,
+                    rule_name: decision.rule_name,
+                });
+                hops.push(TraceHop {
+                    node: nfv_hop.node.clone(),
+                    vrf: DEFAULT_VRF.to_string(),
+                    steps,
+                });
+                return InlineNfvEvalResult {
+                    hops,
+                    permitted: false,
+                };
+            }
+            steps.push(TraceHopStep::PermittedByZonePolicy {
+                src_zone: decision.src_zone,
+                dst_zone: decision.dst_zone,
+                rule_name: decision.rule_name,
+                matched_session: decision.matched_session,
+            });
+        }
+
         steps.push(TraceHopStep::TransparentNfvBridge {
             chain_name: nfv_hop.chain_name.clone(),
             ingress_iface: nfv_hop.ingress_iface.clone(),
@@ -152,21 +192,40 @@ pub fn apply_symbolic_inline_nfv_chain(
         if remaining.is_false() {
             break;
         }
-        let Some(acl_name) = &nfv_hop.inline_acl else {
-            continue;
-        };
+        if let Some(acl_name) = &nfv_hop.inline_acl {
+            let v4_in = arena.and(remaining, ipv4_only)?;
+            let v6_in = arena.and(remaining, ipv6_only)?;
 
-        let v4_in = arena.and(remaining, ipv4_only)?;
-        let v6_in = arena.and(remaining, ipv6_only)?;
+            let (v4_perm, v4_deny) =
+                apply_symbolic_nfv_v4_acl(arena, dataplane, nfv_hop, acl_name, v4_in)?;
+            let (v6_perm, v6_deny) =
+                apply_symbolic_nfv_v6_acl(arena, dataplane, nfv_hop, acl_name, v6_in)?;
 
-        let (v4_perm, v4_deny) =
-            apply_symbolic_nfv_v4_acl(arena, dataplane, nfv_hop, acl_name, v4_in)?;
-        let (v6_perm, v6_deny) =
-            apply_symbolic_nfv_v6_acl(arena, dataplane, nfv_hop, acl_name, v6_in)?;
+            remaining = arena.or(v4_perm, v6_perm)?;
+            let hop_denied = arena.or(v4_deny, v6_deny)?;
+            total_denied = arena.or(total_denied, hop_denied)?;
+        }
 
-        remaining = arena.or(v4_perm, v6_perm)?;
-        let hop_denied = arena.or(v4_deny, v6_deny)?;
-        total_denied = arena.or(total_denied, hop_denied)?;
+        if !remaining.is_false()
+            && let Some(device) = dataplane.snapshot().device(&nfv_hop.node)
+            && (!device.model.security_zones.is_empty() || !device.model.zone_policies.is_empty())
+            && let (Some(src_zone), Some(dst_zone)) = (
+                interface_security_zone(&device.model, &nfv_hop.ingress_iface),
+                interface_security_zone(&device.model, &nfv_hop.egress_iface),
+            )
+        {
+            let compiled = compile_zone_policy_to_bdds_with_resolutions(
+                arena,
+                &device.model,
+                &src_zone.name,
+                &dst_zone.name,
+                Some(dataplane.snapshot().resolutions()),
+            )?;
+            let zone_perm = arena.and(remaining, compiled.permit_bdd)?;
+            let zone_deny = arena.and(remaining, compiled.deny_bdd)?;
+            remaining = zone_perm;
+            total_denied = arena.or(total_denied, zone_deny)?;
+        }
     }
 
     Ok((remaining, total_denied))

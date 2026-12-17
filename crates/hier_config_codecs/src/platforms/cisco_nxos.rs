@@ -1232,6 +1232,9 @@ fn lower_interface_stanza(
             consumed.mark(child_id);
         } else if text == "spanning-tree port type network" {
             has_stp_network = true;
+            let stp = iface.stp.get_or_insert_with(StpInterfaceConfig::default);
+            stp.network_port = true;
+            stp.portfast = false;
             consumed.mark(child_id);
         } else if text == "vpc peer-link" {
             vpc_peer_link = true;
@@ -1427,28 +1430,30 @@ fn lower_interface_leaf(
 fn lower_nxos_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     match tokens.as_slice() {
-        [
-            "spanning-tree",
-            "port",
-            "type",
-            "edge",
-            "trunk" | "bpdufilter",
-        ] => {
-            iface
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .portfast = true;
+        ["spanning-tree", "port", "type", "edge", "trunk"] => {
+            let stp = iface.stp.get_or_insert_with(StpInterfaceConfig::default);
+            stp.portfast = true;
+            stp.network_port = false;
+            true
+        }
+        ["spanning-tree", "port", "type", "edge", "bpdufilter"] => {
+            let stp = iface.stp.get_or_insert_with(StpInterfaceConfig::default);
+            stp.portfast = true;
+            stp.bpdu_filter = true;
+            stp.network_port = false;
             true
         }
         ["spanning-tree", "port", "type", "edge", "bpduguard"] => {
             let stp = iface.stp.get_or_insert_with(StpInterfaceConfig::default);
             stp.portfast = true;
             stp.bpdu_guard = true;
+            stp.network_port = false;
             true
         }
         ["spanning-tree", "port", "type", "normal"] => {
             if let Some(stp) = iface.stp.as_mut() {
                 stp.portfast = false;
+                stp.network_port = false;
             }
             true
         }
@@ -1461,6 +1466,7 @@ fn lower_nxos_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> bo
         ["spanning-tree", "guard", "none"] => {
             if let Some(stp) = iface.stp.as_mut() {
                 stp.root_guard = false;
+                stp.loop_guard = false;
             }
             true
         }
@@ -2932,6 +2938,12 @@ fn lower_nxos_bgp(
         } else if line == "bestpath med missing-as-worst" {
             proc.bestpath_med_missing_as_worst = true;
             consumed.mark(cid);
+        } else if line == "bestpath med deterministic" || line == "bgp deterministic-med" {
+            proc.deterministic_med = true;
+            consumed.mark(cid);
+        } else if line == "bestpath med always-compare-med" || line == "bgp always-compare-med" {
+            proc.always_compare_med = true;
+            consumed.mark(cid);
         } else if let Some(lp_s) = line.strip_prefix("default-local-preference ")
             && let Ok(lp) = lp_s.trim().parse::<u32>()
         {
@@ -3025,6 +3037,12 @@ fn lower_nxos_bgp_vrf(
             consumed.mark(vcid);
         } else if vline == "bestpath med missing-as-worst" {
             vrf_proc.bestpath_med_missing_as_worst = true;
+            consumed.mark(vcid);
+        } else if vline == "bestpath med deterministic" || vline == "bgp deterministic-med" {
+            vrf_proc.deterministic_med = true;
+            consumed.mark(vcid);
+        } else if vline == "bestpath med always-compare-med" || vline == "bgp always-compare-med" {
+            vrf_proc.always_compare_med = true;
             consumed.mark(vcid);
         } else if let Some(lp_s) = vline.strip_prefix("default-local-preference ")
             && let Ok(lp) = lp_s.trim().parse::<u32>()
@@ -3148,6 +3166,17 @@ fn lower_nxos_bgp_af(
                 .find_map(|w| (w[0] == "route-map").then_some(w[1]))
             {
                 proc.redistribute_static_policy = Some(rm.to_string());
+            }
+            consumed.mark(af_cid);
+        } else if af_line == "redistribute ospf" || af_line.starts_with("redistribute ospf ") {
+            proc.redistribute_ospf = true;
+            if let Some(rm) = af_line
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .find_map(|w| (w[0] == "route-map").then_some(w[1]))
+            {
+                proc.redistribute_ospf_policy = Some(rm.to_string());
             }
             consumed.mark(af_cid);
         } else if af_line == "redistribute rip" || af_line.starts_with("redistribute rip ") {
@@ -3325,6 +3354,31 @@ fn lower_nxos_bgp_neighbor_af(
     af_ok
 }
 
+fn emit_nxos_bgp_med_and_lp(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+) -> Result<(), RenderError> {
+    if proc.bestpath_med_missing_as_worst {
+        tree.add_child(parent_id, "bestpath med missing-as-worst", false, false)?;
+    }
+    if proc.deterministic_med {
+        tree.add_child(parent_id, "bestpath med deterministic", false, false)?;
+    }
+    if proc.always_compare_med {
+        tree.add_child(parent_id, "bestpath med always-compare-med", false, false)?;
+    }
+    if let Some(lp) = proc.default_local_preference {
+        tree.add_child(
+            parent_id,
+            &format!("default-local-preference {lp}"),
+            false,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::cognitive_complexity)]
 fn emit_nxos_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), RenderError> {
     for proc in procs {
@@ -3365,17 +3419,7 @@ fn emit_nxos_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), 
         if proc.multipath_relax {
             tree.add_child(bgp_id, "bestpath as-path multipath-relax", false, false)?;
         }
-        if proc.bestpath_med_missing_as_worst {
-            tree.add_child(bgp_id, "bestpath med missing-as-worst", false, false)?;
-        }
-        if let Some(lp) = proc.default_local_preference {
-            tree.add_child(
-                bgp_id,
-                &format!("default-local-preference {lp}"),
-                false,
-                false,
-            )?;
-        }
+        emit_nxos_bgp_med_and_lp(tree, bgp_id, proc)?;
         emit_nxos_bgp_ipv4_af(tree, bgp_id, proc)?;
         crate::ipv6_routing_codecs::emit_nxos_bgp_ipv6_af(tree, bgp_id, proc)?;
         for nbr in proc.neighbors.values() {
@@ -3393,17 +3437,7 @@ fn emit_nxos_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), 
             if let Some(rid) = vrf_proc.router_id {
                 tree.add_child(vrf_id, &format!("router-id {rid}"), false, false)?;
             }
-            if vrf_proc.bestpath_med_missing_as_worst {
-                tree.add_child(vrf_id, "bestpath med missing-as-worst", false, false)?;
-            }
-            if let Some(lp) = vrf_proc.default_local_preference {
-                tree.add_child(
-                    vrf_id,
-                    &format!("default-local-preference {lp}"),
-                    false,
-                    false,
-                )?;
-            }
+            emit_nxos_bgp_med_and_lp(tree, vrf_id, vrf_proc)?;
             emit_nxos_bgp_ipv4_af(tree, vrf_id, vrf_proc)?;
             crate::ipv6_routing_codecs::emit_nxos_bgp_ipv6_af(tree, vrf_id, vrf_proc)?;
             for nbr in vrf_proc.neighbors.values() {
@@ -3433,6 +3467,7 @@ fn emit_nxos_bgp_ipv4_af(
         && !has_distance
         && !proc.redistribute_connected
         && !proc.redistribute_static
+        && !proc.redistribute_ospf
         && !proc.redistribute_rip
     {
         return Ok(());
@@ -3472,6 +3507,13 @@ fn emit_nxos_bgp_ipv4_af(
         let line = proc.redistribute_static_policy.as_ref().map_or_else(
             || "redistribute static".to_string(),
             |rm| format!("redistribute static route-map {rm}"),
+        );
+        tree.add_child(af_id, &line, false, false)?;
+    }
+    if proc.redistribute_ospf {
+        let line = proc.redistribute_ospf_policy.as_ref().map_or_else(
+            || "redistribute ospf 1".to_string(),
+            |rm| format!("redistribute ospf 1 route-map {rm}"),
         );
         tree.add_child(af_id, &line, false, false)?;
     }
@@ -4145,22 +4187,21 @@ fn apply_nxos_eigrp_block_extras(
 }
 
 fn parse_nxos_eigrp_k_values(tokens: &[&str]) -> Option<hier_config_ir::EigrpKValues> {
-    let (tos, k1, k2, k3, k4, k5) = match tokens {
-        ["metric", "weights", tos, k1, k2, k3, k4, k5] => (*tos, *k1, *k2, *k3, *k4, *k5),
-        ["metric", "weights", tos, k1, k2, k3, k4, k5, k6] if k6.parse::<u8>().is_ok() => {
-            (*tos, *k1, *k2, *k3, *k4, *k5)
-        }
+    let (tos, k1, k2, k3, k4, k5, k6) = match tokens {
+        ["metric", "weights", tos, k1, k2, k3, k4, k5] => (*tos, *k1, *k2, *k3, *k4, *k5, "0"),
+        ["metric", "weights", tos, k1, k2, k3, k4, k5, k6] => (*tos, *k1, *k2, *k3, *k4, *k5, *k6),
         _ => return None,
     };
     if tos != "0" {
         return None;
     }
-    Some(hier_config_ir::EigrpKValues::new(
+    Some(hier_config_ir::EigrpKValues::new_wide(
         k1.parse::<u8>().ok()?,
         k2.parse::<u8>().ok()?,
         k3.parse::<u8>().ok()?,
         k4.parse::<u8>().ok()?,
         k5.parse::<u8>().ok()?,
+        k6.parse::<u8>().ok()?,
     ))
 }
 
@@ -4180,12 +4221,30 @@ fn apply_nxos_eigrp_leaf_extra(line: &str, proc: &mut hier_config_ir::EigrpProce
                 false
             }
         }
+        ["metric", "rib-scale", scale] => {
+            if let Ok(val) = scale.parse::<u8>()
+                && val > 0
+            {
+                proc.rib_scale = Some(val);
+                true
+            } else {
+                false
+            }
+        }
+        ["auto-summary"] => {
+            proc.auto_summary = true;
+            true
+        }
         ["redistribute", "direct" | "connected"] => {
             proc.redistribute_connected = true;
             true
         }
         ["redistribute", "static"] => {
             proc.redistribute_static = true;
+            true
+        }
+        ["redistribute", "bgp", asn_s] if asn_s.parse::<u32>().is_ok() => {
+            proc.redistribute_bgp = true;
             true
         }
         _ => false,

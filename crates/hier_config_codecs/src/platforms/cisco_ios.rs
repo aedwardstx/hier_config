@@ -32,9 +32,10 @@ use hier_config_ir::primitives::{
 };
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
-    AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpDynamicPeerRange, BgpNeighbor,
-    BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, OspfArea, OspfNetwork,
-    OspfProcess, TrackKind, TrackObject, parse_ospf_area,
+    AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpConditionalAdvertisement,
+    BgpConditionalInjection, BgpDynamicPeerRange, BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess,
+    CommunityList, CommunityListEntry, OspfArea, OspfNetwork, OspfProcess, TrackKind, TrackObject,
+    parse_ospf_area,
 };
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
@@ -966,14 +967,17 @@ fn lower_interface_child(
         iface.enabled = true;
         return true;
     }
+    if trimmed == "ip local-proxy-arp" {
+        iface.local_proxy_arp = true;
+        return true;
+    }
+    if trimmed == "no ip local-proxy-arp" {
+        iface.local_proxy_arp = false;
+        return true;
+    }
     if matches!(
         trimmed,
-        "ip local-proxy-arp"
-            | "no ip local-proxy-arp"
-            | "ip proxy-arp"
-            | "no ip proxy-arp"
-            | "no snmp trap link-status"
-            | "snmp trap link-status"
+        "ip proxy-arp" | "no ip proxy-arp" | "no snmp trap link-status" | "snmp trap link-status"
     ) {
         // Not stored on `NeutralInterface`; preserve in residual for lossless round-trip.
         return false;
@@ -2287,6 +2291,9 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         emit_stp_interface_lines(tree, iface_id, iface)?;
         emit_ios_nac_interface_lines(tree, iface_id, iface)?;
 
+        if iface.local_proxy_arp {
+            tree.add_child(iface_id, "ip local-proxy-arp", true, true)?;
+        }
         if !iface.enabled {
             tree.add_child(iface_id, "shutdown", true, true)?;
         }
@@ -3265,6 +3272,57 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
         proc.bestpath_med_missing_as_worst = false;
         return true;
     }
+    if child == "bgp deterministic-med" {
+        proc.deterministic_med = true;
+        return true;
+    }
+    if child == "no bgp deterministic-med" {
+        proc.deterministic_med = false;
+        return true;
+    }
+    if child == "bgp always-compare-med" {
+        proc.always_compare_med = true;
+        return true;
+    }
+    if child == "no bgp always-compare-med" {
+        proc.always_compare_med = false;
+        return true;
+    }
+    if child == "auto-summary" {
+        proc.auto_summary = true;
+        return true;
+    }
+    if child == "no auto-summary" {
+        proc.auto_summary = false;
+        return true;
+    }
+    if let Some(rest) = child.strip_prefix("bgp inject-map ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        match tokens.as_slice() {
+            [inject_map, "exist-map", exist_map]
+            | [inject_map, "exist-map", exist_map, "copy-attributes"] => {
+                let copy_attributes = tokens.len() == 4;
+                proc.conditional_injections.push(BgpConditionalInjection {
+                    inject_map: (*inject_map).to_string(),
+                    exist_map: (*exist_map).to_string(),
+                    copy_attributes,
+                });
+                let local_as = proc.local_as;
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, *inject_map),
+                    context: format!("router bgp {local_as} bgp inject-map"),
+                    line_text: Some(child.to_string()),
+                });
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, *exist_map),
+                    context: format!("router bgp {local_as} bgp inject-map exist-map"),
+                    line_text: Some(child.to_string()),
+                });
+                return true;
+            }
+            _ => {}
+        }
+    }
     if child == "bgp redistribute-internal" {
         proc.redistribute_internal = true;
         return true;
@@ -3969,6 +4027,30 @@ fn apply_bgp_peer_group_tokens(
             });
             true
         }
+        [
+            "advertise-map",
+            adv_map,
+            kind @ ("exist-map" | "non-exist-map"),
+            cond_map,
+        ] => {
+            pg.conditional_advertisements
+                .push(BgpConditionalAdvertisement {
+                    advertise_map: (*adv_map).to_string(),
+                    condition_map: (*cond_map).to_string(),
+                    advertise_when_exists: *kind == "exist-map",
+                });
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *adv_map),
+                context: format!("router bgp {local_as} neighbor {pg_name} advertise-map"),
+                line_text: Some(full_line.to_string()),
+            });
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *cond_map),
+                context: format!("router bgp {local_as} neighbor {pg_name} {kind}"),
+                line_text: Some(full_line.to_string()),
+            });
+            true
+        }
         ["weight", w_s] => {
             if let Ok(w) = w_s.parse::<u32>() {
                 pg.weight = Some(w);
@@ -4148,6 +4230,30 @@ fn apply_bgp_neighbor_tokens(
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::AsPathAccessList, *list_name),
                 context: format!("router bgp {local_as} neighbor {peer_ip} filter-list {dir}"),
+                line_text: Some(full_line.to_string()),
+            });
+            true
+        }
+        [
+            "advertise-map",
+            adv_map,
+            kind @ ("exist-map" | "non-exist-map"),
+            cond_map,
+        ] => {
+            nbr.conditional_advertisements
+                .push(BgpConditionalAdvertisement {
+                    advertise_map: (*adv_map).to_string(),
+                    condition_map: (*cond_map).to_string(),
+                    advertise_when_exists: *kind == "exist-map",
+                });
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *adv_map),
+                context: format!("router bgp {local_as} neighbor {peer_ip} advertise-map"),
+                line_text: Some(full_line.to_string()),
+            });
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *cond_map),
+                context: format!("router bgp {local_as} neighbor {peer_ip} {kind}"),
                 line_text: Some(full_line.to_string()),
             });
             true
@@ -4692,6 +4798,34 @@ fn emit_bgp_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
     Ok(())
 }
 
+fn emit_bgp_bestpath_knobs(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+) -> Result<(), RenderError> {
+    if proc.multipath_relax {
+        tree.add_child(
+            parent_id,
+            "bgp bestpath as-path multipath-relax",
+            true,
+            true,
+        )?;
+    }
+    if proc.bestpath_med_missing_as_worst {
+        tree.add_child(parent_id, "bgp bestpath med missing-as-worst", true, true)?;
+    }
+    if proc.deterministic_med {
+        tree.add_child(parent_id, "bgp deterministic-med", true, true)?;
+    }
+    if proc.always_compare_med {
+        tree.add_child(parent_id, "bgp always-compare-med", true, true)?;
+    }
+    if proc.auto_summary {
+        tree.add_child(parent_id, "auto-summary", true, true)?;
+    }
+    Ok(())
+}
+
 fn emit_bgp_process_knobs(
     tree: &mut Tree,
     parent_id: NodeId,
@@ -4733,16 +4867,20 @@ fn emit_bgp_process_knobs(
             true,
         )?;
     }
-    if proc.multipath_relax {
-        tree.add_child(
-            parent_id,
-            "bgp bestpath as-path multipath-relax",
-            true,
-            true,
-        )?;
-    }
-    if proc.bestpath_med_missing_as_worst {
-        tree.add_child(parent_id, "bgp bestpath med missing-as-worst", true, true)?;
+    emit_bgp_bestpath_knobs(tree, parent_id, proc)?;
+    for inj in &proc.conditional_injections {
+        let line = if inj.copy_attributes {
+            format!(
+                "bgp inject-map {} exist-map {} copy-attributes",
+                inj.inject_map, inj.exist_map
+            )
+        } else {
+            format!(
+                "bgp inject-map {} exist-map {}",
+                inj.inject_map, inj.exist_map
+            )
+        };
+        tree.add_child(parent_id, &line, true, true)?;
     }
     if proc.redistribute_internal {
         tree.add_child(parent_id, "bgp redistribute-internal", true, true)?;
@@ -5033,6 +5171,22 @@ fn emit_bgp_peer_group(
             true,
         )?;
     }
+    for cond in &pg.conditional_advertisements {
+        let kind = if cond.advertise_when_exists {
+            "exist-map"
+        } else {
+            "non-exist-map"
+        };
+        tree.add_child(
+            parent_id,
+            &format!(
+                "neighbor {name} advertise-map {} {kind} {}",
+                cond.advertise_map, cond.condition_map
+            ),
+            true,
+            true,
+        )?;
+    }
     if let Some(w) = pg.weight {
         tree.add_child(
             parent_id,
@@ -5273,6 +5427,25 @@ fn emit_bgp_neighbor_flags(
         tree.add_child(
             parent_id,
             &format!("neighbor {ip} filter-list {fl} out"),
+            true,
+            true,
+        )?;
+    }
+    for cond in &nbr.conditional_advertisements {
+        if pg.is_some_and(|g| g.conditional_advertisements.contains(cond)) {
+            continue;
+        }
+        let kind = if cond.advertise_when_exists {
+            "exist-map"
+        } else {
+            "non-exist-map"
+        };
+        tree.add_child(
+            parent_id,
+            &format!(
+                "neighbor {ip} advertise-map {} {kind} {}",
+                cond.advertise_map, cond.condition_map
+            ),
             true,
             true,
         )?;

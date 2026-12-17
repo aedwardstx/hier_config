@@ -3338,6 +3338,22 @@ fn lower_eos_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<Struct
         proc.bestpath_med_missing_as_worst = false;
         return true;
     }
+    if child == "bgp deterministic-med" {
+        proc.deterministic_med = true;
+        return true;
+    }
+    if child == "no bgp deterministic-med" {
+        proc.deterministic_med = false;
+        return true;
+    }
+    if child == "bgp always-compare-med" {
+        proc.always_compare_med = true;
+        return true;
+    }
+    if child == "no bgp always-compare-med" {
+        proc.always_compare_med = false;
+        return true;
+    }
     if let Some(lp_s) = child.strip_prefix("bgp default local-preference ")
         && let Ok(lp) = lp_s.trim().parse::<u32>()
     {
@@ -4258,6 +4274,12 @@ fn emit_bgp_processes(
             }
             if proc.bestpath_med_missing_as_worst {
                 tree.add_child(parent_id, "bgp bestpath med missing-as-worst", false, false)?;
+            }
+            if proc.deterministic_med {
+                tree.add_child(parent_id, "bgp deterministic-med", false, false)?;
+            }
+            if proc.always_compare_med {
+                tree.add_child(parent_id, "bgp always-compare-med", false, false)?;
             }
             if let Some(lp) = proc.default_local_preference {
                 tree.add_child(

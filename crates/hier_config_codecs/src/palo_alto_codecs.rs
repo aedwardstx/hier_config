@@ -136,9 +136,35 @@ fn emit_panos_routes_and_apps(model: &NeutralConfig, lines: &mut Vec<String>) {
             lines.push(format!(
                 "set network virtual-router {vr} routing-table ip static-route {rname} destination {v4}"
             ));
-            if let StaticRouteNextHop::Ip { address } = route.next_hop {
+            match &route.next_hop {
+                StaticRouteNextHop::Ip { address } => {
+                    lines.push(format!(
+                        "set network virtual-router {vr} routing-table ip static-route {rname} nexthop ip-address {address}"
+                    ));
+                }
+                StaticRouteNextHop::InterfaceAndIp { interface, address } => {
+                    lines.push(format!(
+                        "set network virtual-router {vr} routing-table ip static-route {rname} nexthop ip-address {address}"
+                    ));
+                    lines.push(format!(
+                        "set network virtual-router {vr} routing-table ip static-route {rname} interface {interface}"
+                    ));
+                }
+                StaticRouteNextHop::Interface { interface } => {
+                    lines.push(format!(
+                        "set network virtual-router {vr} routing-table ip static-route {rname} interface {interface}"
+                    ));
+                }
+                StaticRouteNextHop::Discard => {
+                    lines.push(format!(
+                        "set network virtual-router {vr} routing-table ip static-route {rname} nexthop discard"
+                    ));
+                }
+                StaticRouteNextHop::NextVrf { .. } => {}
+            }
+            if let Some(metric) = route.admin_distance {
                 lines.push(format!(
-                    "set network virtual-router {vr} routing-table ip static-route {rname} nexthop ip-address {address}"
+                    "set network virtual-router {vr} routing-table ip static-route {rname} metric {metric}"
                 ));
             }
         }

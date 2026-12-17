@@ -619,3 +619,33 @@ fn bf_3543_fast_coarse_grained_reachability_filters_tunnel_convergence() {
             .all(|e| e.node1.node != "r4" && e.node2.node != "r4")
     );
 }
+
+#[test]
+fn bf_4850_logical_tunnel_peer_interface_synthesizes_cross_vrf_l3_edges() {
+    let mut r1 = NeutralConfig::default();
+    let mut lt0 = NeutralInterface::new("lt-0/0/0.0");
+    lt0.vrf = Some("VRF_A".to_string());
+    lt0.ipv4_addresses.push(pfx4("10.0.0.1/30"));
+    lt0.peer_interface = Some("lt-0/0/0.1".to_string());
+    r1.interfaces.insert(lt0.name.clone(), lt0);
+
+    let mut lt1 = NeutralInterface::new("lt-0/0/0.1");
+    lt1.vrf = Some("VRF_B".to_string());
+    lt1.ipv4_addresses.push(pfx4("10.0.0.2/30"));
+    lt1.peer_interface = Some("lt-0/0/0.0".to_string());
+    r1.interfaces.insert(lt1.name.clone(), lt1);
+
+    let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1));
+    let topo = snap.synthesize();
+
+    let ep0 = NodeInterface::new("r1", "lt-0/0/0.0");
+    let ep1 = NodeInterface::new("r1", "lt-0/0/0.1");
+    assert!(
+        topo.layer3.contains_endpoints(&ep0, &ep1),
+        "lt-0/0/0.0 -> lt-0/0/0.1 L3 edge must be synthesized"
+    );
+    assert!(
+        topo.layer3.contains_endpoints(&ep1, &ep0),
+        "lt-0/0/0.1 -> lt-0/0/0.0 L3 edge must be synthesized"
+    );
+}

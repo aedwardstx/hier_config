@@ -190,9 +190,19 @@ set interfaces xe-0/0/1 unit 0 family inet address 10.0.2.1/30
     assert_eq!(xe0.mtu, Some(9192));
     assert!(xe0.enabled);
 
-    // Explicit MTU on xe-0/0/1 must not be overwritten by apply-groups.
+    // Explicit MTU on xe-0/0/1 must not be overwritten by apply-groups (nor on its logical unit).
     let xe1_phys = lowered.model.interfaces.get("xe-0/0/1").expect("xe-0/0/1");
     assert_eq!(xe1_phys.mtu, Some(1500));
+    let xe1_unit = lowered
+        .model
+        .interfaces
+        .get("xe-0/0/1.0")
+        .expect("xe-0/0/1.0");
+    assert_ne!(
+        xe1_unit.mtu,
+        Some(9192),
+        "apply-groups physical MTU must not override explicit physical MTU on logical unit"
+    );
 }
 
 #[test]
@@ -446,6 +456,19 @@ set interfaces irb unit 10 family inet address 10.10.10.1/24 arp 10.10.10.50 l2-
         irb.ipv4_addresses,
         vec!["10.10.10.1/24".parse::<Ipv4Prefix>().unwrap()]
     );
+    assert_eq!(irb.static_arp_entries.len(), 1);
+    assert_eq!(
+        irb.static_arp_entries[0].ip,
+        IpAddr::V4(Ipv4Addr::new(10, 10, 10, 50))
+    );
+    assert_eq!(
+        irb.static_arp_entries[0].mac.as_deref(),
+        Some("00:11:22:33:44:55")
+    );
+    assert_eq!(
+        irb.static_arp_entries[0].l2_interface.as_deref(),
+        Some("xe-0/0/1.0")
+    );
     assert!(
         lowered
             .model
@@ -655,8 +678,18 @@ set protocols connections interface-switch XC1 interface ge-0/0/1.0
 set protocols connections interface-switch XC1 interface ge-0/0/2.0
 ";
     let lowered = lower_junos(cfg);
-    assert!(lowered.model.interfaces.contains_key("lt-0/0/0.0"));
-    assert!(lowered.model.interfaces.contains_key("lt-0/0/0.1"));
+    assert_eq!(
+        lowered.model.interfaces["lt-0/0/0.0"]
+            .peer_interface
+            .as_deref(),
+        Some("lt-0/0/0.1")
+    );
+    assert_eq!(
+        lowered.model.interfaces["lt-0/0/0.1"]
+            .peer_interface
+            .as_deref(),
+        Some("lt-0/0/0.0")
+    );
     assert!(
         lowered
             .model
@@ -766,5 +799,72 @@ set applications application-set WEB_APPS application CUSTOM_DNS
         lines
             .iter()
             .any(|l| l == "set applications application-set WEB_APPS application CUSTOM_HTTPS")
+    );
+}
+
+#[test]
+fn test_junos_bgp_10535_7611_10482_4297_5631_codec_wiring_and_roundtrip() {
+    let cfg = "\
+set routing-options autonomous-system 65001
+set routing-options router-id 10.0.0.1
+set routing-options resolution rib inet.0 import RES_POL
+set policy-options policy-statement P_BLOCK term T1 then reject
+set policy-options policy-statement P_CALLER term T1 from policy ( ! P_BLOCK )
+set policy-options policy-statement P_CALLER term T1 then accept
+set policy-options policy-statement RES_POL term T1 then accept
+set protocols bgp group EBGP type external
+set protocols bgp group EBGP peer-as 65002
+set protocols bgp group EBGP neighbor 192.0.2.2 peer-as 65002
+set protocols bgp group EBGP neighbor 192.0.2.3 advertise-peer-as
+";
+    let lowered = lower_junos(cfg);
+    assert!(
+        lowered.residual.is_empty(),
+        "expected zero residual, got: {:?}",
+        lowered.residual
+    );
+    let bgp = &lowered.model.bgp_processes[0];
+    assert!(bgp.deterministic_med);
+    assert!(bgp.export_active_rib_routes);
+    assert_eq!(bgp.resolution_import_policy.as_deref(), Some("RES_POL"));
+
+    let n2 = &bgp.neighbors[&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))];
+    assert!(!n2.advertise_peer_as);
+    assert!(n2.suppress_peer_as_on_export);
+
+    let n3 = &bgp.neighbors[&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))];
+    assert!(n3.advertise_peer_as);
+    assert!(!n3.suppress_peer_as_on_export);
+
+    let caller = &lowered.model.route_policies["P_CALLER"];
+    assert_eq!(
+        caller.statements[0].call_policy.as_deref(),
+        Some("! P_BLOCK")
+    );
+
+    let lines = render_lines(&lowered);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "set routing-options resolution rib inet.0 import RES_POL")
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("from policy ( ! P_BLOCK )"))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("neighbor 192.0.2.3 advertise-peer-as"))
+    );
+
+    let rendered =
+        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("strict render");
+    let re_lowered = lower_tree(&rendered.tree).expect("re-lower");
+    assert_eq!(lowered.model.bgp_processes, re_lowered.model.bgp_processes);
+    assert_eq!(
+        lowered.model.route_policies["P_CALLER"],
+        re_lowered.model.route_policies["P_CALLER"]
     );
 }

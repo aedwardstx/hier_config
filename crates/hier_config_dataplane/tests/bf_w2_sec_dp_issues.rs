@@ -18,6 +18,7 @@ use hier_config_dataplane::acl::{compile_acl_to_bdds_for_interface, test_filter_
 use hier_config_dataplane::bdd::BddArena;
 use hier_config_dataplane::firewall::{
     FirewallSessionTable, ZonePolicyBddCache, ZonePolicyIndex, build_return_flow,
+    compile_zone_policy_to_bdds, evaluate_zone_transition,
 };
 use hier_config_dataplane::header_space::{
     Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, PortRange as HsPortRange, TcpFlags,
@@ -28,14 +29,14 @@ use hier_config_dataplane::symbolic::{
 use hier_config_dataplane::traceroute::{
     FlowDisposition, StartLocation, TraceHopStep, TracerouteEngine, UrpfConfig, UrpfMode,
 };
-use hier_config_ir::firewall::{FilterInterfaceMatch, InterfaceFilterContext};
+use hier_config_ir::firewall::{ApplicationGroup, FilterInterfaceMatch, InterfaceFilterContext};
 use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, NatDirection,
     NatKind, NatRule, NeutralConfig, NeutralDeviceConfig, NeutralInterface, PbrEntry, PbrPolicy,
-    PortRange, SecurityZone, StaticRoute, StaticRouteNextHop, TcpFlags as IrTcpFlags,
-    ZonePolicyRule,
+    PortRange, SecurityZone, ServiceObjectEntry, ServiceObjectGroup, StaticRoute,
+    StaticRouteNextHop, TcpFlags as IrTcpFlags, TransparentBridgeChain, ZonePolicyRule,
 };
-use hier_config_topology::{HostEndpoint, NetworkSnapshot};
+use hier_config_topology::{HostEndpoint, Layer1Topology, NetworkSnapshot, NodeInterface};
 
 const fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(a, b, c, d))
@@ -1111,4 +1112,285 @@ fn issue_2292_omitted_src_ip_selects_egress_interface_or_loopback() {
     assert_eq!(resolved, Some(v4(10, 0, 1, 1)));
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].disposition, FlowDisposition::ExitsNetwork);
+}
+
+// ============================================================================
+// #2837: Custom service-object applications & application-sets concrete+symbolic
+// ============================================================================
+
+#[test]
+fn issue_2837_junos_custom_application_and_application_set_concrete_and_symbolic_parity() {
+    let mut fw = NeutralConfig::new();
+    fw.security_zones.insert(
+        "trust".to_string(),
+        SecurityZone::new("trust").with_interface("ge-0/0/0.0"),
+    );
+    fw.security_zones.insert(
+        "untrust".to_string(),
+        SecurityZone::new("untrust").with_interface("ge-0/0/1.0"),
+    );
+    fw.service_object_groups.insert(
+        "CUSTOM_HTTPS".to_string(),
+        Arc::new(ServiceObjectGroup {
+            name: "CUSTOM_HTTPS".to_string(),
+            entries: vec![ServiceObjectEntry {
+                protocol: IpProtocol::Tcp,
+                src_ports: vec![],
+                dst_ports: vec![PortRange::single(8443)],
+                icmp_type: None,
+                icmp_code: None,
+            }],
+            nested_groups: vec![],
+        }),
+    );
+    fw.service_object_groups.insert(
+        "CUSTOM_DNS".to_string(),
+        Arc::new(ServiceObjectGroup {
+            name: "CUSTOM_DNS".to_string(),
+            entries: vec![ServiceObjectEntry {
+                protocol: IpProtocol::Udp,
+                src_ports: vec![],
+                dst_ports: vec![PortRange::single(53)],
+                icmp_type: None,
+                icmp_code: None,
+            }],
+            nested_groups: vec![],
+        }),
+    );
+    fw.application_groups.insert(
+        "WEB_APPS".to_string(),
+        ApplicationGroup {
+            name: "WEB_APPS".to_string(),
+            members: vec!["CUSTOM_HTTPS".to_string(), "CUSTOM_DNS".to_string()],
+        },
+    );
+    let mut rule = ZonePolicyRule::new("ALLOW_CUSTOM_WEB", AclAction::Permit)
+        .with_src_zone("trust")
+        .with_dst_zone("untrust");
+    rule.applications.insert("WEB_APPS".to_string());
+    fw.zone_policies.push(Arc::new(rule));
+
+    let https_8443 = tcp_syn(v4(10, 0, 0, 10), v4(198, 51, 100, 10), 50000, 8443);
+    let dns_53 = Flow {
+        src_ip: v4(10, 0, 0, 10),
+        dst_ip: v4(198, 51, 100, 10),
+        ip_protocol: 17,
+        src_port: 50001,
+        dst_port: 53,
+        tcp_flags: TcpFlags::NONE,
+        icmp_type: 0,
+        icmp_code: 0,
+    };
+    let ssh_22 = tcp_syn(v4(10, 0, 0, 10), v4(198, 51, 100, 10), 50002, 22);
+
+    // Concrete zone policy evaluation
+    let d_https = evaluate_zone_transition(
+        "srx1",
+        &fw,
+        Some("ge-0/0/0.0"),
+        "ge-0/0/1.0",
+        https_8443,
+        None,
+    )
+    .expect("decision for CUSTOM_HTTPS");
+    assert_eq!(d_https.action, AclAction::Permit);
+    assert_eq!(d_https.rule_name.as_deref(), Some("ALLOW_CUSTOM_WEB"));
+
+    let d_dns =
+        evaluate_zone_transition("srx1", &fw, Some("ge-0/0/0.0"), "ge-0/0/1.0", dns_53, None)
+            .expect("decision for CUSTOM_DNS");
+    assert_eq!(d_dns.action, AclAction::Permit);
+
+    let d_ssh =
+        evaluate_zone_transition("srx1", &fw, Some("ge-0/0/0.0"), "ge-0/0/1.0", ssh_22, None)
+            .expect("decision for SSH");
+    assert_eq!(d_ssh.action, AclAction::Deny);
+
+    // Symbolic BDD parity
+    let mut arena = BddArena::new();
+    let compiled = compile_zone_policy_to_bdds(&mut arena, &fw, "trust", "untrust")
+        .expect("compile zone policy");
+    assert!(HeaderSpace::eval_flow(
+        &arena,
+        compiled.permit_bdd,
+        https_8443
+    ));
+    assert!(HeaderSpace::eval_flow(&arena, compiled.permit_bdd, dns_53));
+    assert!(!HeaderSpace::eval_flow(&arena, compiled.permit_bdd, ssh_22));
+    assert!(HeaderSpace::eval_flow(&arena, compiled.deny_bdd, ssh_22));
+}
+
+// ============================================================================
+// #5371: PAN-OS virtual-wire transparent firewall zone policy enforcement
+// ============================================================================
+
+#[test]
+fn issue_5371_panos_virtual_wire_zone_policy_concrete_and_symbolic() {
+    let mut r_a = NeutralConfig::new();
+    let mut ra_e1 = NeutralInterface::new("Eth1");
+    ra_e1.ipv4_addresses.push(pfx4("10.0.0.1/30"));
+    r_a.interfaces.insert("Eth1".to_string(), ra_e1);
+
+    let mut r_z = NeutralConfig::new();
+    let mut rz_e1 = NeutralInterface::new("Eth1");
+    rz_e1.ipv4_addresses.push(pfx4("10.0.0.2/30"));
+    r_z.interfaces.insert("Eth1".to_string(), rz_e1);
+
+    let mut vfw = NeutralConfig::new();
+    vfw.interfaces.insert(
+        "ethernet1/1".to_string(),
+        NeutralInterface::new("ethernet1/1"),
+    );
+    vfw.interfaces.insert(
+        "ethernet1/2".to_string(),
+        NeutralInterface::new("ethernet1/2"),
+    );
+    vfw.transparent_bridges.push(TransparentBridgeChain::new(
+        "vw-inline",
+        "ethernet1/1",
+        "ethernet1/2",
+    ));
+    vfw.security_zones.insert(
+        "VW_TRUST".to_string(),
+        SecurityZone::new("VW_TRUST").with_interface("ethernet1/1"),
+    );
+    vfw.security_zones.insert(
+        "VW_UNTRUST".to_string(),
+        SecurityZone::new("VW_UNTRUST").with_interface("ethernet1/2"),
+    );
+    vfw.zone_policies.push(Arc::new(
+        ZonePolicyRule::new("allow-vw-https", AclAction::Permit)
+            .with_src_zone("VW_TRUST")
+            .with_dst_zone("VW_UNTRUST")
+            .with_ip_protocol(IpProtocol::Tcp)
+            .with_dst_port(PortRange::single(443)),
+    ));
+
+    let l1 = Layer1Topology::new()
+        .with_bidirectional_edge(
+            NodeInterface::new("r_a", "Eth1"),
+            NodeInterface::new("vfw", "ethernet1/1"),
+        )
+        .with_bidirectional_edge(
+            NodeInterface::new("vfw", "ethernet1/2"),
+            NodeInterface::new("r_z", "Eth1"),
+        );
+
+    let snap = NetworkSnapshot::new()
+        .with_device("r_a", NeutralDeviceConfig::from_model(r_a))
+        .with_device("vfw", NeutralDeviceConfig::from_model(vfw))
+        .with_device("r_z", NeutralDeviceConfig::from_model(r_z))
+        .with_layer1(l1);
+    let dp = Dataplane::from_snapshot(&snap);
+
+    let start = StartLocation::node_vrf("r_a", DEFAULT_VRF);
+    let https_flow = tcp_syn(v4(10, 0, 0, 1), v4(10, 0, 0, 2), 51000, 443);
+    let ssh_flow = tcp_syn(v4(10, 0, 0, 1), v4(10, 0, 0, 2), 51001, 22);
+
+    // Concrete traceroute
+    let tracer = TracerouteEngine::new(&dp);
+    let https_traces = tracer.trace(&start, https_flow);
+    assert_eq!(https_traces.len(), 1);
+    assert_eq!(https_traces[0].disposition, FlowDisposition::Accepted);
+    let vfw_hop = https_traces[0]
+        .hops
+        .iter()
+        .find(|h| h.node == "vfw")
+        .expect("vfw transparent hop");
+    assert!(vfw_hop.steps.iter().any(|s| matches!(
+        s,
+        TraceHopStep::PermittedByZonePolicy {
+            src_zone,
+            dst_zone,
+            rule_name,
+            ..
+        } if src_zone == "VW_TRUST"
+            && dst_zone == "VW_UNTRUST"
+            && rule_name.as_deref() == Some("allow-vw-https")
+    )));
+
+    let ssh_traces = tracer.trace(&start, ssh_flow);
+    assert_eq!(ssh_traces.len(), 1);
+    assert_eq!(ssh_traces[0].disposition, FlowDisposition::DeniedIn);
+    let vfw_deny_hop = ssh_traces[0]
+        .hops
+        .iter()
+        .find(|h| h.node == "vfw")
+        .expect("vfw deny hop");
+    assert!(vfw_deny_hop.steps.iter().any(|s| matches!(
+        s,
+        TraceHopStep::DeniedByZonePolicy {
+            src_zone,
+            dst_zone,
+            ..
+        } if src_zone == "VW_TRUST" && dst_zone == "VW_UNTRUST"
+    )));
+
+    // Symbolic BDD parity
+    let mut arena = BddArena::new();
+    let dst_bdd = HeaderSpace::encode_dst_ipv4_prefix(
+        &mut arena,
+        HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 0, 2), 32).unwrap(),
+    )
+    .unwrap();
+    let sym = SymbolicReachabilityEngine::new(&dp)
+        .reachability(&mut arena, &start, dst_bdd)
+        .unwrap();
+    assert!(HeaderSpace::eval_flow(
+        &arena,
+        sym.bdd_for(FlowDisposition::Accepted),
+        https_flow
+    ));
+    assert!(!HeaderSpace::eval_flow(
+        &arena,
+        sym.bdd_for(FlowDisposition::Accepted),
+        ssh_flow
+    ));
+    assert!(HeaderSpace::eval_flow(
+        &arena,
+        sym.bdd_for(FlowDisposition::DeniedIn),
+        ssh_flow
+    ));
+}
+
+// ============================================================================
+// #8943: FortiOS secondary IP & unset 0.0.0.0/0 subnet traceroute reachability
+// ============================================================================
+
+#[test]
+fn issue_8943_fortios_secondary_ip_subnet_traceroute_no_false_neighbor_unreachable() {
+    let mut fgt = NeutralConfig::new();
+    let mut port1 = NeutralInterface::new("port1");
+    port1.ipv4_addresses.push(pfx4("10.1.0.1/24"));
+    port1.ipv4_addresses.push(pfx4("10.2.0.1/24"));
+    fgt.interfaces.insert("port1".to_string(), port1);
+
+    // Unset mgmt interface (0.0.0.0/0 ignored by codec) has no ipv4_addresses.
+    let mgmt = NeutralInterface::new("mgmt");
+    fgt.interfaces.insert("mgmt".to_string(), mgmt);
+
+    let host_primary = HostEndpoint::new("host1", "eth0")
+        .with_ipv4(pfx4("10.1.0.10/24"))
+        .with_gateway_ipv4(Ipv4Addr::new(10, 1, 0, 1));
+    let host_secondary = HostEndpoint::new("host2", "eth0")
+        .with_ipv4(pfx4("10.2.0.20/24"))
+        .with_gateway_ipv4(Ipv4Addr::new(10, 2, 0, 1));
+
+    let snap = NetworkSnapshot::new()
+        .with_device("fgt1", NeutralDeviceConfig::from_model(fgt))
+        .with_host(host_primary)
+        .with_host(host_secondary);
+    let dp = Dataplane::from_snapshot(&snap);
+    let tracer = TracerouteEngine::new(&dp);
+
+    let traces = tracer.trace(
+        &StartLocation::node_vrf("host1", DEFAULT_VRF),
+        tcp_syn(v4(10, 1, 0, 10), v4(10, 2, 0, 20), 50000, 443),
+    );
+    assert_eq!(traces.len(), 1);
+    assert_eq!(
+        traces[0].disposition,
+        FlowDisposition::Accepted,
+        "secondary-IP subnet on FortiGate port1 must not yield false NEIGHBOR_UNREACHABLE"
+    );
 }

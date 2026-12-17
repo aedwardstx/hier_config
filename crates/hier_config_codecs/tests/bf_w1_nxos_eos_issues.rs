@@ -436,16 +436,23 @@ interface Ethernet1/4
 
     let e2 = ir.model.interfaces["Ethernet1/2"].stp.expect("e2 stp");
     assert!(e2.portfast);
+    assert!(e2.bpdu_filter, "bpdufilter enable must set bpdu_filter");
 
     let e3 = ir.model.interfaces["Ethernet1/3"].stp.expect("e3 stp");
     assert!(!e3.portfast, "port type normal must clear edge/portfast");
     assert!(!e3.bpdu_guard, "bpduguard disable must clear bpdu_guard");
     assert!(!e3.root_guard, "guard none must clear root_guard");
+    assert!(!e3.loop_guard, "guard none must clear loop_guard");
+
+    let e4 = ir.model.interfaces["Ethernet1/4"].stp.expect("e4 stp");
+    assert!(e4.network_port, "port type network must set network_port");
+    assert!(e4.loop_guard, "guard loop must set loop_guard");
 
     let rendered = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
     let rendered_text = tree_text(&rendered.tree);
     assert!(rendered_text.contains("spanning-tree bpdufilter enable"));
     assert!(rendered_text.contains("spanning-tree guard loop"));
+    assert!(rendered_text.contains("spanning-tree port type network"));
 }
 
 // ---------------------------------------------------------------------------
@@ -459,7 +466,7 @@ hostname nxos-eigrp
 router eigrp 100
   router-id 10.0.0.1
   address-family ipv4 unicast
-    metric weights 0 1 0 2 0 0 0
+    metric weights 0 1 0 2 0 0 3
     metric rib-scale 128
     auto-summary
     redistribute static
@@ -477,7 +484,9 @@ router eigrp CORE
         .find(|p| p.asn == 100)
         .expect("EIGRP 100");
     assert_eq!(p100.router_id, Some(Ipv4Addr::new(10, 0, 0, 1)));
-    assert_eq!(p100.k_values, EigrpKValues::new(1, 0, 2, 0, 0));
+    assert_eq!(p100.k_values, EigrpKValues::new_wide(1, 0, 2, 0, 0, 3));
+    assert_eq!(p100.rib_scale, Some(128));
+    assert!(p100.auto_summary);
     assert!(p100.redistribute_static);
 
     let p200 = ir
@@ -491,6 +500,7 @@ router eigrp CORE
 
     let rendered = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
     let rendered_text = tree_text(&rendered.tree);
+    assert!(rendered_text.contains("metric weights 0 1 0 2 0 0 3"));
     assert!(rendered_text.contains("metric rib-scale 128"));
     assert!(rendered_text.contains("auto-summary"));
 }
@@ -606,4 +616,49 @@ interface Ethernet1
     assert_eq!(rule.match_acl.as_deref(), Some("ACL_VALID_SRC"));
     assert_eq!(rule.pool_name.as_deref(), Some("NAT_POOL1"));
     assert!(rule.overload);
+}
+
+#[test]
+fn nxos_6397_10535_bgp_redistribute_ospf_and_deterministic_med_roundtrip() {
+    let cfg = "\
+hostname nxos-bgp-1
+route-map OSPF_TO_BGP permit 10
+router bgp 65001
+  router-id 10.0.0.1
+  bestpath med deterministic
+  bestpath med always-compare-med
+  address-family ipv4 unicast
+    redistribute ospf 1 route-map OSPF_TO_BGP
+";
+    let ir = lower_raw(Platform::CiscoNxos, cfg);
+    assert!(ir.residual.is_empty(), "expected zero residual");
+    let bgp = &ir.model.bgp_processes[0];
+    assert!(bgp.deterministic_med);
+    assert!(bgp.always_compare_med);
+    assert!(bgp.redistribute_ospf);
+    assert_eq!(bgp.redistribute_ospf_policy.as_deref(), Some("OSPF_TO_BGP"));
+
+    let rendered = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
+    let ir2 = lower_tree(&rendered.tree).expect("re-lower");
+    assert_eq!(ir.model.bgp_processes, ir2.model.bgp_processes);
+}
+
+#[test]
+fn eos_10535_bgp_deterministic_med_and_always_compare_med_roundtrip() {
+    let cfg = "\
+hostname eos-bgp-med
+router bgp 65001
+   router-id 10.0.0.1
+   bgp deterministic-med
+   bgp always-compare-med
+";
+    let ir = lower_raw(Platform::AristaEos, cfg);
+    assert!(ir.residual.is_empty(), "expected zero residual");
+    let bgp = &ir.model.bgp_processes[0];
+    assert!(bgp.deterministic_med);
+    assert!(bgp.always_compare_med);
+
+    let rendered = render_tree(&ir, Platform::AristaEos, RenderMode::Strict).expect("render");
+    let ir2 = lower_tree(&rendered.tree).expect("re-lower");
+    assert_eq!(ir.model.bgp_processes, ir2.model.bgp_processes);
 }

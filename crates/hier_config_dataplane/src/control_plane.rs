@@ -3189,6 +3189,15 @@ const fn effective_default_local_pref(bgp: &BgpProcess) -> u32 {
     }
 }
 
+/// Returns `true` if `communities` carries RFC 8326 `GRACEFUL_SHUTDOWN` (`65535:0`).
+fn has_graceful_shutdown_community(communities: &BTreeSet<String>) -> bool {
+    communities.iter().any(|c| {
+        c == "65535:0"
+            || c.eq_ignore_ascii_case("graceful-shutdown")
+            || c.eq_ignore_ascii_case("gshut")
+    })
+}
+
 #[inline]
 const fn effective_bgp_med(med: u32, missing_as_worst: bool) -> u32 {
     if missing_as_worst && med == 0 {
@@ -3689,8 +3698,55 @@ fn apply_bgp_conditional_injections(
     }
 }
 
+fn apply_external_bgp_import_filters(
+    device_model: &NeutralConfig,
+    nbr: &BgpNeighbor,
+    canonical_net: IpPrefix,
+    ctx: &mut RoutePolicyContext,
+) -> bool {
+    if let Some(dl_in) = &nbr.distribute_list_in {
+        let permitted = device_model
+            .ipv4_acls
+            .get(dl_in)
+            .is_some_and(|acl| acl_matches_route_prefix(acl, canonical_net));
+        if !permitted {
+            return false;
+        }
+    }
+    if let Some(fl_in) = &nbr.filter_list_in
+        && !filter_list_permits(device_model, fl_in, &ctx.as_path)
+    {
+        return false;
+    }
+    if !nbr.import_policy_chain.is_empty() {
+        return evaluate_policy_chain(
+            &nbr.import_policy_chain,
+            ctx,
+            &device_model.prefix_lists,
+            &device_model.community_lists,
+            &device_model.as_path_lists,
+            &device_model.ipv4_acls,
+            &device_model.route_policies,
+        );
+    }
+    if let Some(pol_name) = &nbr.import_policy {
+        let Some(pol) = device_model.route_policies.get(pol_name) else {
+            return false;
+        };
+        return evaluate_route_policy_full(
+            pol,
+            ctx,
+            &device_model.prefix_lists,
+            &device_model.community_lists,
+            &device_model.as_path_lists,
+            &device_model.ipv4_acls,
+            &device_model.route_policies,
+        );
+    }
+    true
+}
+
 /// Collects explicit neighbors plus dynamically matched peers from `bgp.dynamic_peer_ranges`.
-#[allow(clippy::cognitive_complexity)]
 fn collect_external_bgp_announcements(
     device_name: &str,
     device_model: &NeutralConfig,
@@ -3737,51 +3793,15 @@ fn collect_external_bgp_announcements(
             tag: ann.tag,
         };
 
-        if let Some(nbr) = matching_nbr {
-            if let Some(dl_in) = &nbr.distribute_list_in {
-                let permitted = device_model
-                    .ipv4_acls
-                    .get(dl_in)
-                    .is_some_and(|acl| acl_matches_route_prefix(acl, canonical_net));
-                if !permitted {
-                    continue;
-                }
-            }
-            if let Some(fl_in) = &nbr.filter_list_in
-                && !filter_list_permits(device_model, fl_in, &ctx.as_path)
-            {
-                continue;
-            }
-            if !nbr.import_policy_chain.is_empty() {
-                if !evaluate_policy_chain(
-                    &nbr.import_policy_chain,
-                    &mut ctx,
-                    &device_model.prefix_lists,
-                    &device_model.community_lists,
-                    &device_model.as_path_lists,
-                    &device_model.ipv4_acls,
-                    &device_model.route_policies,
-                ) {
-                    continue;
-                }
-            } else if let Some(pol_name) = &nbr.import_policy {
-                let Some(pol) = device_model.route_policies.get(pol_name) else {
-                    continue;
-                };
-                if !evaluate_route_policy_full(
-                    pol,
-                    &mut ctx,
-                    &device_model.prefix_lists,
-                    &device_model.community_lists,
-                    &device_model.as_path_lists,
-                    &device_model.ipv4_acls,
-                    &device_model.route_policies,
-                ) {
-                    continue;
-                }
-            }
+        if let Some(nbr) = matching_nbr
+            && !apply_external_bgp_import_filters(device_model, nbr, canonical_net, &mut ctx)
+        {
+            continue;
         }
 
+        if ann.is_ebgp && has_graceful_shutdown_community(&ctx.communities) {
+            ctx.local_preference = 0;
+        }
         let final_nh = ctx.next_hop.unwrap_or(ann.next_hop_ip);
         if is_local_active_interface_ip(device_model, &bgp.vrf, final_nh) {
             continue;
@@ -4601,6 +4621,11 @@ fn export_peer_active_rib_routes(
                 continue;
             }
         }
+        if peer.session_kind == BgpSessionKind::ExternalEbgp
+            && has_graceful_shutdown_community(&ctx.communities)
+        {
+            ctx.local_preference = 0;
+        }
         let final_nh = ctx.next_hop.unwrap_or(advertised_nh);
         if !next_hop_family_compatible(prefix, final_nh, nbr, &peer.nbr) {
             continue;
@@ -5062,6 +5087,12 @@ fn evaluate_default_originate(
         ) {
             return None;
         }
+    }
+
+    if session_kind == BgpSessionKind::ExternalEbgp
+        && has_graceful_shutdown_community(&ctx.communities)
+    {
+        ctx.local_preference = 0;
     }
 
     let final_nh = ctx.next_hop.unwrap_or(advertised_nh);
@@ -5834,6 +5865,11 @@ fn evaluate_bgp_advertisement(
             return None;
         }
     }
+    if session_kind == BgpSessionKind::ExternalEbgp
+        && has_graceful_shutdown_community(&ctx.communities)
+    {
+        ctx.local_preference = 0;
+    }
 
     let final_nh = ctx.next_hop.unwrap_or(advertised_nh);
     if !next_hop_family_compatible(prefix, final_nh, nbr, peer_nbr) {
@@ -6017,7 +6053,11 @@ fn evaluate_cached_bgp_advertisement(
         is_ebgp: session_kind == BgpSessionKind::ExternalEbgp,
         weight: nbr.weight.unwrap_or(0),
         local_preference: if session_kind == BgpSessionKind::ExternalEbgp {
-            effective_default_local_pref(bgp)
+            if has_graceful_shutdown_community(&attrs.communities) {
+                0
+            } else {
+                effective_default_local_pref(bgp)
+            }
         } else {
             cached.local_preference
         },
@@ -6130,6 +6170,11 @@ fn evaluate_cached_bgp_advertisement_with_import(
         nh_iface,
     ) {
         return None;
+    }
+    if session_kind == BgpSessionKind::ExternalEbgp
+        && has_graceful_shutdown_community(&ctx.communities)
+    {
+        ctx.local_preference = 0;
     }
 
     let final_nh = ctx.next_hop.unwrap_or(advertised_nh);

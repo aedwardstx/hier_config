@@ -51,9 +51,14 @@ const fn default_rip_admin_distance() -> u8 {
     DEFAULT_RIP_ADMIN_DISTANCE
 }
 
-/// EIGRP composite metric weight coefficients (`metric weights 0 k1 k2 k3 k4 k5`).
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// EIGRP composite metric weight coefficients (`metric weights 0 k1 k2 k3 k4 k5 [k6]`).
 ///
-/// Defaults to Cisco/RFC 7868 standard weights (`k1 = 1, k2 = 0, k3 = 1, k4 = 0, k5 = 0`).
+/// Defaults to Cisco/RFC 7868 standard weights (`k1 = 1, k2 = 0, k3 = 1, k4 = 0, k5 = 0, k6 = 0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EigrpKValues {
     /// Bandwidth weight (default `1`).
@@ -66,6 +71,9 @@ pub struct EigrpKValues {
     pub k4: u8,
     /// MTU / reliability divisor weight (default `0`).
     pub k5: u8,
+    /// Extended attribute (jitter/energy) weight for RFC 7868 wide metrics (default `0`).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub k6: u8,
 }
 
 impl Default for EigrpKValues {
@@ -76,21 +84,42 @@ impl Default for EigrpKValues {
             k3: 1,
             k4: 0,
             k5: 0,
+            k6: 0,
         }
     }
 }
 
 impl EigrpKValues {
-    /// Creates an [`EigrpKValues`] with explicit `k1..=k5` coefficients.
+    /// Creates an [`EigrpKValues`] with explicit `k1..=k5` coefficients (`k6 = 0`).
     #[must_use]
     pub const fn new(k1: u8, k2: u8, k3: u8, k4: u8, k5: u8) -> Self {
-        Self { k1, k2, k3, k4, k5 }
+        Self {
+            k1,
+            k2,
+            k3,
+            k4,
+            k5,
+            k6: 0,
+        }
     }
 
-    /// Returns `true` if all five K-values equal the RFC 7868 defaults (`1, 0, 1, 0, 0`).
+    /// Creates an [`EigrpKValues`] with explicit `k1..=k6` wide-metric coefficients.
+    #[must_use]
+    pub const fn new_wide(k1: u8, k2: u8, k3: u8, k4: u8, k5: u8, k6: u8) -> Self {
+        Self {
+            k1,
+            k2,
+            k3,
+            k4,
+            k5,
+            k6,
+        }
+    }
+
+    /// Returns `true` if all six K-values equal the RFC 7868 defaults (`1, 0, 1, 0, 0, 0`).
     #[must_use]
     pub const fn is_default(&self) -> bool {
-        self.k1 == 1 && self.k2 == 0 && self.k3 == 1 && self.k4 == 0 && self.k5 == 0
+        self.k1 == 1 && self.k2 == 0 && self.k3 == 1 && self.k4 == 0 && self.k5 == 0 && self.k6 == 0
     }
 }
 
@@ -233,6 +262,12 @@ pub struct EigrpProcess {
     /// Administrative distance for external EIGRP routes (default `170`).
     #[serde(default = "default_eigrp_external_ad")]
     pub external_ad: u8,
+    /// Optional EIGRP `metric rib-scale <scale>` divisor applied when installing metrics into the RIB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rib_scale: Option<u8>,
+    /// Whether EIGRP classful `auto-summary` aggregation is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_summary: bool,
 }
 
 impl EigrpProcess {
@@ -255,6 +290,8 @@ impl EigrpProcess {
             redistribute_eigrp: BTreeMap::new(),
             internal_ad: DEFAULT_EIGRP_INTERNAL_AD,
             external_ad: DEFAULT_EIGRP_EXTERNAL_AD,
+            rib_scale: None,
+            auto_summary: false,
         }
     }
 
@@ -327,6 +364,9 @@ pub struct RipProcess {
     /// Administrative distance for RIP routes (default `120`).
     #[serde(default = "default_rip_admin_distance")]
     pub admin_distance: u8,
+    /// Optional `default-metric <1..=16>` seed hop count for redistributed routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_metric: Option<u8>,
 }
 
 impl Default for RipProcess {
@@ -349,6 +389,7 @@ impl RipProcess {
             redistribute_connected: false,
             redistribute_static: false,
             admin_distance: DEFAULT_RIP_ADMIN_DISTANCE,
+            default_metric: None,
         }
     }
 

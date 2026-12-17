@@ -13,6 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
+use hier_config_codecs::{lower_tree, render_tree};
+use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::eigrp_rip::{
     EigrpAdjacency, EigrpExternalRouteMatchRule, EigrpMetricMatch, EigrpRouteEntry,
     EigrpSourceProtocol, RipTables, compute_eigrp_adjacencies,
@@ -30,9 +32,9 @@ use hier_config_ir::{
     AclAction, BgpNeighbor, BgpProcess, DEFAULT_VRF, EigrpInterfaceConfig, EigrpKValues,
     EigrpNetwork, EigrpProcess, EigrpRedistributeEntry, EigrpSeedMetric, IpPrefix, Ipv4Prefix,
     NeutralConfig, NeutralDeviceConfig, NeutralInterface, OspfAdvancedConfig, OspfArea,
-    OspfNetwork, OspfProcess, PrefixList, PrefixListEntry, ResidualConfig, RipProcess, RoutePolicy,
-    RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop, TunnelConfig,
-    ospf_advanced_key,
+    OspfNetwork, OspfProcess, PrefixList, PrefixListEntry, RenderMode, ResidualConfig, RipProcess,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
+    TunnelConfig, ospf_advanced_key,
 };
 use hier_config_topology::NetworkSnapshot;
 
@@ -774,4 +776,120 @@ fn bf_1946_eigrp_k1_to_k6_composite_metric_and_neighbor_mismatch() {
         compute_eigrp_adjacencies(&snap, &topo).is_empty(),
         "mismatched EIGRP K-values must prevent adjacency formation"
     );
+}
+
+#[test]
+fn bf_936_8315_8312_6336_6337_6070_6071_cli_to_dataplane_e2e_fixes() {
+    // 1. #936: Cisco IOS `router rip` + `default-metric 5` propagates through CLI -> IR -> Dataplane
+    let rip_r1 = "\
+hostname r1
+interface GigabitEthernet0/0
+ ip address 10.1.12.1 255.255.255.252
+ip route 198.51.100.0 255.255.255.0 Null0
+router rip
+ version 2
+ network 10.0.0.0
+ redistribute static
+ default-metric 5
+";
+    let rip_r2 = "\
+hostname r2
+interface GigabitEthernet0/0
+ ip address 10.1.12.2 255.255.255.252
+router rip
+ version 2
+ network 10.0.0.0
+";
+    let r1_dev =
+        lower_tree(&Tree::from_str(Platform::CiscoIos, rip_r1).expect("parse")).expect("lower");
+    assert_eq!(r1_dev.model.rip_processes[0].default_metric, Some(5));
+    let r1_rt = render_tree(&r1_dev, Platform::CiscoIos, RenderMode::Strict).expect("render");
+    let r1_re = lower_tree(&r1_rt.tree).expect("relower");
+    assert_eq!(r1_re.model.rip_processes, r1_dev.model.rip_processes);
+    let r2_dev =
+        lower_tree(&Tree::from_str(Platform::CiscoIos, rip_r2).expect("parse")).expect("lower");
+    let rip_snap = NetworkSnapshot::new()
+        .with_device("r1", r1_dev)
+        .with_device("r2", r2_dev);
+    let rip_dp = Dataplane::from_snapshot(&rip_snap);
+    let rip_static = rip_dp
+        .vrf_rib("r2", DEFAULT_VRF)
+        .expect("r2 rib")
+        .routes_for_prefix(IpPrefix::V4(v4("198.51.100.0/24")))
+        .expect("r2 must learn redistributed static via RIP");
+    assert_eq!(rip_static[0].protocol, RouteProtocol::Rip);
+    assert_eq!(rip_static[0].metric, 5);
+
+    // 2. #8315 & #8312 & #1946: EIGRP rib-scale divisor, auto-summary classful aggregation, and K6 matching
+    let eigrp_r1 = "\
+hostname e1
+interface Loopback0
+ ip address 10.50.1.1 255.255.255.0
+interface GigabitEthernet0/0
+ ip address 192.0.2.1 255.255.255.252
+router eigrp 100
+ network 10.50.1.0 0.0.0.255
+ network 192.0.2.0 0.0.0.3
+ auto-summary
+ metric weights 0 1 0 1 0 0 2
+ metric rib-scale 128
+";
+    let eigrp_r2 = "\
+hostname e2
+interface GigabitEthernet0/0
+ ip address 192.0.2.2 255.255.255.252
+router eigrp 100
+ network 192.0.2.0 0.0.0.3
+ metric weights 0 1 0 1 0 0 2
+ metric rib-scale 128
+";
+    let e1_dev =
+        lower_tree(&Tree::from_str(Platform::CiscoIos, eigrp_r1).expect("parse")).expect("lower");
+    let e2_dev =
+        lower_tree(&Tree::from_str(Platform::CiscoIos, eigrp_r2).expect("parse")).expect("lower");
+    assert_eq!(e1_dev.model.eigrp_processes[0].rib_scale, Some(128));
+    assert!(e1_dev.model.eigrp_processes[0].auto_summary);
+    assert_eq!(e1_dev.model.eigrp_processes[0].k_values.k6, 2);
+    let eigrp_snap = NetworkSnapshot::new()
+        .with_device("e1", e1_dev)
+        .with_device("e2", e2_dev);
+    let eigrp_dp = Dataplane::from_snapshot(&eigrp_snap);
+    let e2_rib = eigrp_dp.vrf_rib("e2", DEFAULT_VRF).expect("e2 rib");
+    let classful = e2_rib
+        .routes_for_prefix(IpPrefix::V4(v4("10.0.0.0/8")))
+        .expect("auto-summary must originate classful 10.0.0.0/8");
+    let unscaled = eigrp_composite_metric(1_000_000, 20, EigrpKValues::default());
+    assert_eq!(classful[0].metric, unscaled / 128);
+
+    // 3. #6336, #6337, #6070, #6071: OSPF CLI parsing & lossless round-trip for default-metric,
+    //    ip ospf priority 0, ip ospf network non-broadcast, and max-metric router-lsa options.
+    let ospf_cfg = "\
+hostname o1
+interface GigabitEthernet0/0
+ ip address 10.0.12.1 255.255.255.252
+ ip ospf network non-broadcast
+ ip ospf priority 0
+interface GigabitEthernet0/1
+ ip address 192.0.2.1 255.255.255.0
+router ospf 1
+ network 10.0.12.0 0.0.0.3 area 0
+ default-metric 55
+ redistribute connected
+ max-metric router-lsa include-stub summary-lsa 16711680
+";
+    let o1_dev =
+        lower_tree(&Tree::from_str(Platform::CiscoIos, ospf_cfg).expect("parse")).expect("lower");
+    let adv = &o1_dev.model.ospf_advanced[&ospf_advanced_key(DEFAULT_VRF, "1")];
+    assert_eq!(adv.default_metric, Some(55));
+    assert_eq!(adv.ospf_priority.get("GigabitEthernet0/0"), Some(&0));
+    assert!(
+        adv.ospf_non_broadcast_interfaces
+            .contains("GigabitEthernet0/0")
+    );
+    assert!(adv.max_metric_router_lsa);
+    assert!(adv.max_metric_include_stub);
+    assert_eq!(adv.max_metric_summary_lsa, Some(16_711_680));
+    let o1_rt = render_tree(&o1_dev, Platform::CiscoIos, RenderMode::Strict).expect("render");
+    let o1_re = lower_tree(&o1_rt.tree).expect("relower");
+    assert_eq!(o1_re.model.ospf_advanced, o1_dev.model.ospf_advanced);
 }

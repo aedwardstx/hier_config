@@ -198,6 +198,10 @@ interface Vlan10
  ip local-proxy-arp
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
+    assert!(
+        ir.model.interfaces["Vlan10"].local_proxy_arp,
+        "ip local-proxy-arp must be modeled in NeutralInterface.local_proxy_arp"
+    );
     let out = render_tree(&ir, Platform::CiscoIos, RenderMode::Strict).expect("render");
     let rendered = out.tree.lines(out.tree.root, false).join("\n");
     assert!(
@@ -749,4 +753,52 @@ router eigrp 100
         .expect("interface EIGRP metrics");
     assert_eq!(eigrp_if.bandwidth_kbps, Some(100_000));
     assert_eq!(eigrp_if.delay_tens_usec, Some(10));
+}
+
+#[test]
+fn ios_bgp_deterministic_med_auto_summary_inject_and_advertise_map_roundtrip() {
+    let cfg = "\
+hostname ios-bgp-adv
+route-map ADV_RM permit 10
+route-map EXIST_RM permit 10
+route-map NON_EXIST_RM permit 10
+route-map INJ_RM permit 10
+route-map AGG_EXIST permit 10
+router bgp 65001
+ bgp router-id 10.0.0.1
+ bgp deterministic-med
+ bgp always-compare-med
+ auto-summary
+ bgp inject-map INJ_RM exist-map AGG_EXIST copy-attributes
+ neighbor 192.0.2.2 remote-as 65002
+ neighbor 192.0.2.2 advertise-map ADV_RM exist-map EXIST_RM
+ neighbor 192.0.2.3 remote-as 65003
+ neighbor 192.0.2.3 advertise-map ADV_RM non-exist-map NON_EXIST_RM
+";
+    let ir = lower_raw(Platform::CiscoIos, cfg);
+    assert!(ir.residual.is_empty(), "expected zero residual");
+    let bgp = &ir.model.bgp_processes[0];
+    assert!(bgp.deterministic_med);
+    assert!(bgp.always_compare_med);
+    assert!(bgp.auto_summary);
+    assert_eq!(bgp.conditional_injections.len(), 1);
+    assert_eq!(bgp.conditional_injections[0].inject_map, "INJ_RM");
+    assert_eq!(bgp.conditional_injections[0].exist_map, "AGG_EXIST");
+    assert!(bgp.conditional_injections[0].copy_attributes);
+
+    let n2 = &bgp.neighbors[&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))];
+    assert_eq!(n2.conditional_advertisements.len(), 1);
+    assert!(n2.conditional_advertisements[0].advertise_when_exists);
+    assert_eq!(n2.conditional_advertisements[0].advertise_map, "ADV_RM");
+    assert_eq!(n2.conditional_advertisements[0].condition_map, "EXIST_RM");
+
+    let n3 = &bgp.neighbors[&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))];
+    assert_eq!(n3.conditional_advertisements.len(), 1);
+    assert!(!n3.conditional_advertisements[0].advertise_when_exists);
+    assert_eq!(
+        n3.conditional_advertisements[0].condition_map,
+        "NON_EXIST_RM"
+    );
+
+    assert_strict_roundtrip(Platform::CiscoIos, &ir);
 }

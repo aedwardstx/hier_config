@@ -1003,7 +1003,7 @@ pub fn zone_rule_matches_flow_with_context(
     let app_ok = rule.applications.is_empty()
         || rule.applications.iter().any(|app| {
             let mut visited = BTreeSet::new();
-            application_or_group_matches_flow(app, flow, &config.application_groups, &mut visited)
+            application_or_group_matches_flow_with_config(app, flow, config, &mut visited)
         });
     let service_matched = proto_ok && port_ok && app_ok;
     if rule.negate_services {
@@ -1110,6 +1110,55 @@ fn collect_expanded_applications<'a>(
     } else {
         leaves.push(name.to_string());
     }
+}
+
+fn application_or_group_matches_flow_with_config<'a>(
+    app: &'a str,
+    flow: Flow,
+    config: &'a NeutralConfig,
+    visited: &mut BTreeSet<&'a str>,
+) -> bool {
+    if let Some(group) = config.application_groups.get(app) {
+        if !visited.insert(group.name.as_str()) {
+            return false;
+        }
+        return group
+            .members
+            .iter()
+            .any(|m| application_or_group_matches_flow_with_config(m, flow, config, visited));
+    }
+    if application_matches_flow(app, flow) {
+        return true;
+    }
+    if config.service_object_groups.contains_key(app) {
+        return resolve_service_object_group(config, app)
+            .into_iter()
+            .any(|entry| service_object_entry_matches_flow(&entry, flow));
+    }
+    false
+}
+
+fn service_object_entry_matches_flow(entry: &ServiceObjectEntry, flow: Flow) -> bool {
+    if !protocol_matches(entry.protocol, flow.ip_protocol) {
+        return false;
+    }
+    if !entry.src_ports.is_empty() {
+        if !matches!(flow.ip_protocol, 6 | 17) {
+            return false;
+        }
+        if !entry.src_ports.iter().any(|r| r.contains(flow.src_port)) {
+            return false;
+        }
+    }
+    if !entry.dst_ports.is_empty() {
+        if !matches!(flow.ip_protocol, 6 | 17) {
+            return false;
+        }
+        if !entry.dst_ports.iter().any(|r| r.contains(flow.dst_port)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn application_or_group_matches_flow<'a>(

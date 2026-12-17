@@ -63,6 +63,21 @@ set security policies global policy GLOBAL_WEB then log session-init
         vec![IpPrefix::V4("10.10.0.0/24".parse::<Ipv4Prefix>().unwrap())]
     );
     assert!(global_rule.applications.contains("junos-http"));
+
+    // Lossless round-trip must preserve `no-services-offload` and `then count` (no silent drop).
+    let rendered =
+        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("render");
+    let lines = rendered.tree.lines(rendered.tree.root, false);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("permit no-services-offload")),
+        "SRX `permit no-services-offload` must not be silently dropped on round-trip"
+    );
+    assert!(
+        lines.iter().any(|l| l.ends_with("then count")),
+        "SRX `then count` must not be silently dropped on round-trip"
+    );
 }
 
 #[test]
@@ -305,10 +320,14 @@ set interfaces ae0 aggregated-ether-options lacp active
 set interfaces ae0 unit 0 family ethernet-switching interface-mode trunk
 ";
     let lowered = lower_junos(cfg);
-    assert!(
-        lowered.model.interfaces.contains_key("ae0"),
-        "ae0 must be defined in model.interfaces"
-    );
+    let ae0 = lowered
+        .model
+        .interfaces
+        .get("ae0")
+        .expect("ae0 must be defined in model.interfaces");
+    let esi = ae0.evpn_esi.as_ref().expect("ae0 EVPN ESI must be parsed");
+    assert_eq!(esi.esi.as_deref(), Some("00:11:22:33:44:55:66:77:88:99"));
+    assert_eq!(esi.all_active, Some(true));
     assert!(
         lowered
             .model

@@ -158,6 +158,7 @@ impl StpConfig {
 }
 
 /// Per-interface Spanning Tree Protocol configuration.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StpInterfaceConfig {
     /// Optional STP port priority (`0..=240`, typically multiples of 16; default `128`).
@@ -172,9 +173,18 @@ pub struct StpInterfaceConfig {
     /// Whether BPDU Guard is enabled on this interface.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bpdu_guard: bool,
+    /// Whether BPDU Filter is enabled on this interface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bpdu_filter: bool,
     /// Whether Root Guard is enabled on this interface.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root_guard: bool,
+    /// Whether Loop Guard is enabled on this interface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loop_guard: bool,
+    /// Whether NX-OS STP Bridge Assurance (`spanning-tree port type network`) is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_port: bool,
 }
 
 impl StpInterfaceConfig {
@@ -185,7 +195,10 @@ impl StpInterfaceConfig {
             && self.cost.is_none()
             && !self.portfast
             && !self.bpdu_guard
+            && !self.bpdu_filter
             && !self.root_guard
+            && !self.loop_guard
+            && !self.network_port
     }
 
     /// Returns the effective port priority (falling back to [`DEFAULT_STP_PORT_PRIORITY`]).
@@ -258,7 +271,10 @@ mod tests {
             cost: Some(19),
             portfast: true,
             bpdu_guard: true,
+            bpdu_filter: false,
             root_guard: true,
+            loop_guard: false,
+            network_port: false,
         };
         assert!(!tuned.is_empty());
         assert_eq!(tuned.effective_port_priority(), 64);

@@ -195,11 +195,29 @@ pub fn lower_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> boo
                 .bpdu_guard = true;
             true
         }
-        ["spanning-tree", "guard", "root"] => {
+        ["spanning-tree", "bpdufilter"] | ["spanning-tree", "bpdufilter", "enable"] => {
             iface
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default)
-                .root_guard = true;
+                .bpdu_filter = true;
+            true
+        }
+        ["spanning-tree", "bpdufilter", "disable"] => {
+            if let Some(stp) = iface.stp.as_mut() {
+                stp.bpdu_filter = false;
+            }
+            true
+        }
+        ["spanning-tree", "guard", "root"] => {
+            let stp = iface.stp.get_or_insert_with(StpInterfaceConfig::default);
+            stp.root_guard = true;
+            stp.loop_guard = false;
+            true
+        }
+        ["spanning-tree", "guard", "loop"] => {
+            let stp = iface.stp.get_or_insert_with(StpInterfaceConfig::default);
+            stp.loop_guard = true;
+            stp.root_guard = false;
             true
         }
         _ => false,
@@ -236,8 +254,17 @@ pub fn emit_stp_interface_lines(
     if stp.bpdu_guard {
         tree.add_child(parent, "spanning-tree bpduguard enable", false, false)?;
     }
+    if stp.bpdu_filter {
+        tree.add_child(parent, "spanning-tree bpdufilter enable", false, false)?;
+    }
     if stp.root_guard {
         tree.add_child(parent, "spanning-tree guard root", false, false)?;
+    }
+    if stp.loop_guard {
+        tree.add_child(parent, "spanning-tree guard loop", false, false)?;
+    }
+    if stp.network_port {
+        tree.add_child(parent, "spanning-tree port type network", false, false)?;
     }
     Ok(())
 }

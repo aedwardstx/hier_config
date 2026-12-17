@@ -252,8 +252,39 @@ pub fn lower_ios_eos_ospf_advanced_child(
         return lower_default_information_originate(child, proc, model);
     }
 
+    if let Some(rest) = child.strip_prefix("default-metric ") {
+        if let Ok(metric) = rest.trim().parse::<u32>() {
+            ensure_ospf_advanced(model, proc).default_metric = Some(metric);
+            return true;
+        }
+        return false;
+    }
+
     if child == "max-metric router-lsa" || child.starts_with("max-metric router-lsa ") {
-        ensure_ospf_advanced(model, proc).max_metric_router_lsa = true;
+        let tokens: Vec<&str> = child.split_whitespace().collect();
+        let mut include_stub = false;
+        let mut summary_lsa: Option<u32> = None;
+        let mut idx = 2;
+        while idx < tokens.len() {
+            match tokens[idx] {
+                "include-stub" => {
+                    include_stub = true;
+                    idx += 1;
+                }
+                "summary-lsa" => {
+                    let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u32>().ok()) else {
+                        return false;
+                    };
+                    summary_lsa = Some(val);
+                    idx += 2;
+                }
+                _ => return false,
+            }
+        }
+        let adv = ensure_ospf_advanced(model, proc);
+        adv.max_metric_router_lsa = true;
+        adv.max_metric_include_stub = include_stub;
+        adv.max_metric_summary_lsa = summary_lsa;
         return true;
     }
 
@@ -505,13 +536,22 @@ pub fn lower_ios_eos_ospf_interface_network_types(
                 "ip ospf network loopback" => Some(OspfNetworkType::Loopback),
                 _ => None,
             };
+            let is_non_broadcast = child == "ip ospf network non-broadcast";
+            let priority = child
+                .strip_prefix("ip ospf priority ")
+                .and_then(|s| s.trim().parse::<u8>().ok());
             let hello_interval = child
                 .strip_prefix("ip ospf hello-interval ")
                 .and_then(|s| s.trim().parse::<u16>().ok());
             let dead_interval = child
                 .strip_prefix("ip ospf dead-interval ")
                 .and_then(|s| s.trim().parse::<u16>().ok());
-            if net_type.is_none() && hello_interval.is_none() && dead_interval.is_none() {
+            if net_type.is_none()
+                && !is_non_broadcast
+                && priority.is_none()
+                && hello_interval.is_none()
+                && dead_interval.is_none()
+            {
                 continue;
             }
             let iface_name =
@@ -533,6 +573,12 @@ pub fn lower_ios_eos_ospf_interface_network_types(
                 let adv = model.ospf_advanced.entry(key).or_default();
                 if let Some(nt) = net_type {
                     adv.ospf_network_type.insert(iface_name.clone(), nt);
+                }
+                if is_non_broadcast {
+                    adv.ospf_non_broadcast_interfaces.insert(iface_name.clone());
+                }
+                if let Some(prio) = priority {
+                    adv.ospf_priority.insert(iface_name.clone(), prio);
                 }
                 if let Some(hello) = hello_interval {
                     adv.ospf_hello_interval.insert(iface_name.clone(), hello);
@@ -581,13 +627,23 @@ pub fn emit_ios_eos_ospf_advanced_children(
             }
             tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
         }
-        if a.max_metric_router_lsa {
+        if let Some(metric) = a.default_metric {
             tree.add_child(
                 ospf_id,
-                "max-metric router-lsa",
+                &format!("default-metric {metric}"),
                 check_idempotency,
                 check_idempotency,
             )?;
+        }
+        if a.max_metric_router_lsa {
+            let mut line = String::from("max-metric router-lsa");
+            if a.max_metric_include_stub {
+                line.push_str(" include-stub");
+            }
+            if let Some(cost) = a.max_metric_summary_lsa {
+                let _ = write!(line, " summary-lsa {cost}");
+            }
+            tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
         }
     }
 
@@ -768,6 +824,24 @@ pub fn emit_ios_eos_interface_ospf_network_type(
             tree.add_child(
                 iface_id,
                 &format!("ip ospf network {suffix}"),
+                check_idempotency,
+                check_idempotency,
+            )?;
+            emitted_any = true;
+        }
+        if adv.ospf_non_broadcast_interfaces.contains(iface_name) {
+            tree.add_child(
+                iface_id,
+                "ip ospf network non-broadcast",
+                check_idempotency,
+                check_idempotency,
+            )?;
+            emitted_any = true;
+        }
+        if let Some(&prio) = adv.ospf_priority.get(iface_name) {
+            tree.add_child(
+                iface_id,
+                &format!("ip ospf priority {prio}"),
                 check_idempotency,
                 check_idempotency,
             )?;

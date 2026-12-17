@@ -185,6 +185,8 @@ struct JunosLowerState {
     confederation_id: Option<(u32, NodeId)>,
     /// Global confederation member ASNs (`set routing-options confederation members <asn>`).
     confederation_peers: Vec<(u32, NodeId)>,
+    /// Global resolution RIB import policy (`set routing-options resolution rib inet.0 import <policy>`).
+    resolution_import_policy: Option<(String, NodeId)>,
     /// Policy-statement builders keyed by policy name.
     policies: BTreeMap<String, PolicyBuilder>,
     /// OSPF process builder for default VRF.
@@ -365,6 +367,7 @@ struct JunosBgpGroup {
     route_reflector_client: bool,
     local_as: Option<u32>,
     remove_private_as: bool,
+    advertise_peer_as: bool,
     add_path_send: bool,
     add_path_receive: bool,
     family_inet6_unicast: bool,
@@ -1231,9 +1234,11 @@ fn lower_interface_tokens(
                 false
             }
         }
-        ["esi", ..] | ["aggregated-ether-options", "lacp", ..] => {
-            // Ensure the aggregated Ethernet interface exists in the model & defined_structures,
-            // while preserving exact EVPN ESI / LACP lines losslessly in residual (#6303).
+        ["esi", esi_rest @ ..] => {
+            lower_junos_interface_esi(phys_name, esi_rest, model);
+            false
+        }
+        ["aggregated-ether-options", "lacp", ..] => {
             ensure_interface(model, phys_name);
             false
         }
@@ -1294,14 +1299,16 @@ fn lower_unit_tokens(
         }
         ["peer-unit", peer_u] => {
             // `lt-*` logical tunnel peer-unit binding (#4850).
-            ensure_interface(model, logical_name);
             if let Some((phys, _)) = logical_name.split_once('.') {
                 let peer_iface = format!("{phys}.{peer_u}");
+                ensure_interface(model, logical_name).peer_interface = Some(peer_iface.clone());
                 model.structure_references.push(StructureRef {
                     target: StructureId::new(StructureKind::Interface, peer_iface),
                     context: format!("interface {logical_name} peer-unit"),
                     line_text: Some(line_text.to_string()),
                 });
+            } else {
+                ensure_interface(model, logical_name);
             }
             false
         }
@@ -1339,6 +1346,74 @@ fn lower_unit_tokens(
     }
 }
 
+fn lower_junos_interface_esi(phys_name: &str, esi_rest: &[&str], model: &mut NeutralConfig) {
+    let iface = ensure_interface(model, phys_name);
+    let cfg = iface
+        .evpn_esi
+        .get_or_insert_with(hier_config_ir::EvpnEsiConfig::default);
+    match esi_rest {
+        ["all-active"] => cfg.all_active = Some(true),
+        ["single-active"] => cfg.all_active = Some(false),
+        [val] if val.contains(':') || *val == "auto-derive" => {
+            cfg.esi = Some((*val).to_string());
+        }
+        ["auto-derive", ..] => {
+            cfg.esi = Some("auto-derive".to_string());
+        }
+        _ => {}
+    }
+}
+
+fn lower_junos_static_arp(
+    logical_name: &str,
+    cidr: &str,
+    arp_ip: &str,
+    arp_rest: &[&str],
+    line_text: &str,
+    model: &mut NeutralConfig,
+) {
+    let iface = ensure_interface(model, logical_name);
+    if let Ok(prefix) = cidr.parse::<Ipv4Prefix>()
+        && !iface.ipv4_addresses.contains(&prefix)
+    {
+        iface.ipv4_addresses.push(prefix);
+    }
+    let l2_iface = arp_rest
+        .iter()
+        .position(|&t| t == "l2-interface")
+        .and_then(|pos| arp_rest.get(pos + 1).copied());
+    let mac_addr = arp_rest
+        .iter()
+        .position(|&t| t == "mac")
+        .and_then(|pos| arp_rest.get(pos + 1).copied());
+    if let Ok(ip) = arp_ip.parse::<IpAddr>() {
+        if let Some(existing) = iface.static_arp_entries.iter_mut().find(|e| e.ip == ip) {
+            if let Some(m) = mac_addr {
+                existing.mac = Some(m.to_string());
+            }
+            if let Some(l2) = l2_iface {
+                existing.l2_interface = Some(l2.to_string());
+            }
+        } else {
+            iface
+                .static_arp_entries
+                .push(hier_config_ir::StaticArpEntry {
+                    ip,
+                    mac: mac_addr.map(str::to_string),
+                    l2_interface: l2_iface.map(str::to_string),
+                });
+        }
+    }
+    if let Some(l2_if) = l2_iface {
+        ensure_interface(model, l2_if);
+        model.structure_references.push(StructureRef {
+            target: StructureId::new(StructureKind::Interface, l2_if),
+            context: format!("interface {logical_name} static arp l2-interface"),
+            line_text: Some(line_text.to_string()),
+        });
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn lower_unit_family_tokens(
     logical_name: &str,
@@ -1360,25 +1435,8 @@ fn lower_unit_family_tokens(
                 false
             }
         }
-        ("inet", ["address", cidr, "arp", _arp_ip, arp_rest @ ..]) => {
-            // Static ARP entry with optional `l2-interface <if>` on IRB (#6185).
-            let iface = ensure_interface(model, logical_name);
-            if let Ok(prefix) = cidr.parse::<Ipv4Prefix>()
-                && !iface.ipv4_addresses.contains(&prefix)
-            {
-                iface.ipv4_addresses.push(prefix);
-            }
-            if let Some(pos) = arp_rest.iter().position(|&t| t == "l2-interface")
-                && let Some(&l2_if) = arp_rest.get(pos + 1)
-            {
-                ensure_interface(model, l2_if);
-                model.structure_references.push(StructureRef {
-                    target: StructureId::new(StructureKind::Interface, l2_if),
-                    context: format!("interface {logical_name} static arp l2-interface"),
-                    line_text: Some(line_text.to_string()),
-                });
-            }
-            // Keep static ARP line in residual for lossless round-tripping.
+        ("inet", ["address", cidr, "arp", arp_ip, arp_rest @ ..]) => {
+            lower_junos_static_arp(logical_name, cidr, arp_ip, arp_rest, line_text, model);
             false
         }
         ("inet6", ["address", cidr]) => {
@@ -1789,6 +1847,15 @@ fn lower_routing_options_tokens(
                 }
                 return false;
             }
+            ["resolution", "rib", "inet.0", "import", pol] => {
+                state.resolution_import_policy = Some(((*pol).to_string(), node_id));
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, *pol),
+                    context: "routing-options resolution rib inet.0 import".to_string(),
+                    line_text: None,
+                });
+                return false;
+            }
             _ => {}
         }
     }
@@ -2077,6 +2144,7 @@ fn finalize_junos_state(
         state.autonomous_system,
         state.confederation_id,
         state.confederation_peers,
+        state.resolution_import_policy,
         state.bgp_dynamic_ranges,
         state.bgp_multipath_relax,
         state.ospf,
@@ -3860,6 +3928,15 @@ fn lower_policy_statement_term(
             }
             true
         }
+        ["from", "policy", "(", "!", callee, ")"] | ["from", "policy", "!", callee] => {
+            term.call_policy = Some(format!("! {callee}"));
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *callee),
+                context: format!("policy-statement {pol_name} term {term_name}"),
+                line_text: Some(line_text.to_string()),
+            });
+            true
+        }
         ["from", "policy", callee] => {
             term.call_policy = Some((*callee).to_string());
             model.structure_references.push(StructureRef {
@@ -4177,6 +4254,10 @@ fn lower_bgp_tokens(
             group.remove_private_as = true;
             true
         }
+        ["advertise-peer-as"] => {
+            group.advertise_peer_as = true;
+            true
+        }
         ["allow", cidr] => {
             if let Ok(listen_range) = cidr.parse::<IpPrefix>() {
                 state.bgp_dynamic_ranges.push(BgpDynamicPeerRange {
@@ -4310,6 +4391,10 @@ fn lower_bgp_neighbor_tokens(
         }
         ["remove-private"] => {
             nbr.remove_private_as = true;
+            true
+        }
+        ["advertise-peer-as"] => {
+            nbr.advertise_peer_as = true;
             true
         }
         ["authentication-key", key] => {
@@ -4512,6 +4597,7 @@ fn finalize_routing_protocols(
     autonomous_system: Option<(u32, NodeId)>,
     confederation_id: Option<(u32, NodeId)>,
     confederation_peers: Vec<(u32, NodeId)>,
+    resolution_import_policy: Option<(String, NodeId)>,
     bgp_dynamic_ranges: Vec<BgpDynamicPeerRange>,
     bgp_multipath_relax: bool,
     ospf_opt: Option<OspfProcess>,
@@ -4544,6 +4630,13 @@ fn finalize_routing_protocols(
             consumed.mark(nid);
         }
         let mut bgp = BgpProcess::new(local_as);
+        // Junos always applies deterministic-med and active main-RIB export semantics by default (#10535, #7611).
+        bgp.deterministic_med = true;
+        bgp.export_active_rib_routes = true;
+        if let Some((pol, nid)) = resolution_import_policy {
+            bgp.resolution_import_policy = Some(pol);
+            consumed.mark(nid);
+        }
         if let Some(rid) = rid_val {
             bgp.router_id = Some(rid);
             rid_used = true;
@@ -4625,6 +4718,8 @@ fn apply_junos_group_advanced(nbr: &mut BgpNeighbor, group: &JunosBgpGroup, grou
         nbr.local_as = group.local_as;
     }
     nbr.remove_private_as |= group.remove_private_as;
+    nbr.advertise_peer_as |= group.advertise_peer_as;
+    nbr.suppress_peer_as_on_export = !nbr.advertise_peer_as;
     nbr.add_path_send |= group.add_path_send;
     nbr.add_path_receive |= group.add_path_receive;
     if nbr.peer_group.is_none() {
@@ -4669,6 +4764,14 @@ fn emit_routing_options_globals(tree: &mut Tree, model: &NeutralConfig) -> Resul
             tree.add_child(
                 tree.root,
                 &format!("set routing-options confederation members {asn}"),
+                false,
+                false,
+            )?;
+        }
+        if let Some(pol) = &bgp.resolution_import_policy {
+            tree.add_child(
+                tree.root,
+                &format!("set routing-options resolution rib inet.0 import {pol}"),
                 false,
                 false,
             )?;
@@ -4862,9 +4965,12 @@ fn emit_policy_statement_term_tail(
         tree.add_child(tree.root, &format!("{base} then tag {tag}"), false, false)?;
     }
     if let Some(callee) = &stmt.call_policy {
+        let rendered_callee = callee
+            .strip_prefix('!')
+            .map_or_else(|| callee.clone(), |inner| format!("( ! {} )", inner.trim()));
         tree.add_child(
             tree.root,
-            &format!("{base} from policy {callee}"),
+            &format!("{base} from policy {rendered_callee}"),
             false,
             false,
         )?;
@@ -5061,6 +5167,14 @@ fn emit_junos_bgp_neighbor_policies(
     }
     if nbr.remove_private_as {
         tree.add_child(tree.root, &format!("{base} remove-private"), false, false)?;
+    }
+    if nbr.advertise_peer_as {
+        tree.add_child(
+            tree.root,
+            &format!("{base} advertise-peer-as"),
+            false,
+            false,
+        )?;
     }
     if let Some(pw) = &nbr.password {
         tree.add_child(
@@ -6040,6 +6154,7 @@ fn lower_junos_security_extended(
             }
             ["then", "permit", _modifier, ..] => {
                 // Support SRX modifiers like `then permit no-services-offload` (#9348).
+                // Return `false` so the exact modifier line is preserved losslessly in residual.
                 let base = [
                     "policies",
                     "from-zone",
@@ -6051,11 +6166,12 @@ fn lower_junos_security_extended(
                     "then",
                     "permit",
                 ];
-                crate::firewall_codecs::lower_junos_security_tokens(
+                let _ = crate::firewall_codecs::lower_junos_security_tokens(
                     &base,
                     model,
                     &mut state.firewall,
-                )
+                );
+                false
             }
             ["then", "deny" | "reject", _modifier, ..] => {
                 let base = [
@@ -6069,13 +6185,14 @@ fn lower_junos_security_extended(
                     "then",
                     "deny",
                 ];
-                crate::firewall_codecs::lower_junos_security_tokens(
+                let _ = crate::firewall_codecs::lower_junos_security_tokens(
                     &base,
                     model,
                     &mut state.firewall,
-                )
+                );
+                false
             }
-            ["then", "count"] => true,
+            ["then", "count"] => false,
             _ => crate::firewall_codecs::lower_junos_security_tokens(
                 rest,
                 model,
@@ -6338,7 +6455,10 @@ fn apply_group_statements_globally(stmts: &[Vec<String>], model: &mut NeutralCon
                         let phys = iface_name
                             .split_once('.')
                             .map_or(iface_name.as_str(), |(p, _)| p);
-                        if junos_wildcard_matches(if_pat, phys)
+                        let phys_has_explicit_mtu = phys != iface_name.as_str()
+                            && model.interfaces.get(phys).and_then(|p| p.mtu).is_some();
+                        if !phys_has_explicit_mtu
+                            && junos_wildcard_matches(if_pat, phys)
                             && let Some(iface) = model.interfaces.get_mut(iface_name)
                             && iface.mtu.is_none()
                         {
@@ -6402,7 +6522,10 @@ fn apply_group_statements_to_interface(
                 if let Ok(mtu) = mtu_s.parse::<u32>() {
                     for name in &target_names {
                         let phys = name.split_once('.').map_or(name.as_str(), |(p, _)| p);
-                        if junos_wildcard_matches(if_pat, phys)
+                        let phys_has_explicit_mtu = phys != name.as_str()
+                            && model.interfaces.get(phys).and_then(|p| p.mtu).is_some();
+                        if !phys_has_explicit_mtu
+                            && junos_wildcard_matches(if_pat, phys)
                             && let Some(iface) = model.interfaces.get_mut(name)
                             && iface.mtu.is_none()
                         {

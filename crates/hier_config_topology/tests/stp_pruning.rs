@@ -255,9 +255,7 @@ fn per_vlan_root_election_and_tie_breakers() {
     sw1.model.interfaces.get_mut("Ethernet1").expect("e1").stp = Some(StpInterfaceConfig {
         cost: Some(20),
         port_priority: Some(64),
-        portfast: false,
-        bpdu_guard: false,
-        root_guard: false,
+        ..StpInterfaceConfig::default()
     });
 
     let l1 = Layer1Topology::new()

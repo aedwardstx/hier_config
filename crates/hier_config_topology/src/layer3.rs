@@ -148,6 +148,8 @@ impl Layer3Topology {
             }
         }
 
+        synthesize_peer_interface_l3_edges(snapshot, &mut edges);
+
         Self { edges }
     }
 
@@ -416,6 +418,95 @@ fn insert_l3_edge_pair(
         canonical_prefix,
         vrf.to_string(),
     ));
+}
+
+fn synthesize_peer_interface_l3_edges(
+    snapshot: &NetworkSnapshot,
+    edges: &mut BTreeSet<Layer3Edge>,
+) {
+    for (dev_name, device) in snapshot.devices() {
+        for (iface_name, iface_a) in &device.model.interfaces {
+            if !iface_a.enabled {
+                continue;
+            }
+            let Some(peer_name) = iface_a.peer_interface.as_deref() else {
+                continue;
+            };
+            if iface_name.as_str() >= peer_name {
+                continue;
+            }
+            let Some(iface_b) = device.model.interfaces.get(peer_name) else {
+                continue;
+            };
+            if !iface_b.enabled || iface_b.peer_interface.as_deref() != Some(iface_name.as_str()) {
+                continue;
+            }
+            let vrf_a = iface_a.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            let vrf_b = iface_b.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            let ep_a = NodeInterface::new(dev_name, iface_name);
+            let ep_b = NodeInterface::new(dev_name, peer_name);
+
+            for pfx_a in &iface_a.ipv4_addresses {
+                for pfx_b in &iface_b.ipv4_addresses {
+                    if pfx_a.prefix_len() == pfx_b.prefix_len()
+                        && pfx_a.network() == pfx_b.network()
+                        && pfx_a.addr() != pfx_b.addr()
+                    {
+                        let Ok(canon) = Ipv4Prefix::new(pfx_a.network(), pfx_a.prefix_len()) else {
+                            continue;
+                        };
+                        let prefix = IpPrefix::V4(canon);
+                        edges.insert(Layer3Edge::new(
+                            ep_a.clone(),
+                            ep_b.clone(),
+                            IpAddr::V4(pfx_a.addr()),
+                            IpAddr::V4(pfx_b.addr()),
+                            prefix,
+                            vrf_a.to_string(),
+                        ));
+                        edges.insert(Layer3Edge::new(
+                            ep_b.clone(),
+                            ep_a.clone(),
+                            IpAddr::V4(pfx_b.addr()),
+                            IpAddr::V4(pfx_a.addr()),
+                            prefix,
+                            vrf_b.to_string(),
+                        ));
+                    }
+                }
+            }
+
+            for pfx_a in &iface_a.ipv6_addresses {
+                for pfx_b in &iface_b.ipv6_addresses {
+                    if pfx_a.prefix_len() == pfx_b.prefix_len()
+                        && pfx_a.network() == pfx_b.network()
+                        && pfx_a.addr() != pfx_b.addr()
+                    {
+                        let Ok(canon) = Ipv6Prefix::new(pfx_a.network(), pfx_a.prefix_len()) else {
+                            continue;
+                        };
+                        let prefix = IpPrefix::V6(canon);
+                        edges.insert(Layer3Edge::new(
+                            ep_a.clone(),
+                            ep_b.clone(),
+                            IpAddr::V6(pfx_a.addr()),
+                            IpAddr::V6(pfx_b.addr()),
+                            prefix,
+                            vrf_a.to_string(),
+                        ));
+                        edges.insert(Layer3Edge::new(
+                            ep_b.clone(),
+                            ep_a.clone(),
+                            IpAddr::V6(pfx_b.addr()),
+                            IpAddr::V6(pfx_a.addr()),
+                            prefix,
+                            vrf_b.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn parent_physical_interface(interface: &str) -> Option<&str> {

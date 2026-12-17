@@ -314,10 +314,26 @@ frr defaults datacenter
 hostname dc-leaf
 router bgp 65010
  bgp router-id 10.1.0.1
+ neighbor 192.0.2.2 remote-as 65020
+ neighbor 192.0.2.2 default-originate route-map ORIG_DEF
 !
 ";
     let model = parse_frr_cumulus_sonic_config(cfg);
     assert!(model.bgp_processes[0].multipath_relax);
+    assert!(model.bgp_processes[0].deterministic_med);
+    let nbr = &model.bgp_processes[0].neighbors[&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))];
+    assert!(nbr.default_originate);
+    assert_eq!(nbr.default_originate_route_map.as_deref(), Some("ORIG_DEF"));
+
+    let override_no_det = "\
+frr defaults datacenter
+router bgp 65010
+ no bgp deterministic-med
+!
+";
+    let ov_model = parse_frr_cumulus_sonic_config(override_no_det);
+    assert!(ov_model.bgp_processes[0].multipath_relax);
+    assert!(!ov_model.bgp_processes[0].deterministic_med);
 
     let traditional = "\
 frr defaults traditional
@@ -326,6 +342,7 @@ router bgp 65010
 ";
     let trad_model = parse_frr_cumulus_sonic_config(traditional);
     assert!(!trad_model.bgp_processes[0].multipath_relax);
+    assert!(!trad_model.bgp_processes[0].deterministic_med);
 }
 
 #[test]
@@ -444,6 +461,9 @@ fn bf_3199_f5_builtin_monitors_profiles_and_persistence() {
     assert!(is_f5_builtin_persistence("/Common/cookie"));
 
     let cfg = "\
+ltm profile http /Common/custom_http {
+    defaults-from /Common/http
+}
 ltm pool /Common/app-pool {
     monitor /Common/gateway_icmp
     members {
@@ -457,7 +477,7 @@ ltm virtual /Common/app-vip {
     ip-protocol tcp
     pool /Common/app-pool
     profiles {
-        /Common/http { }
+        /Common/custom_http { }
         /Common/tcp { }
     }
     persist {
@@ -474,6 +494,27 @@ ltm virtual /Common/app-vip {
         Some("gateway_icmp")
     );
     assert!(model.virtual_servers.contains_key("app-vip"));
+
+    // Built-in monitor/profile/persistence are defined (not flagged undefined) AND referenced.
+    for expected in [
+        "f5-monitor:gateway_icmp",
+        "f5-profile:tcp",
+        "f5-profile:custom_http",
+        "f5-persistence:source_addr",
+    ] {
+        let id = hier_config_ir::StructureId::new(
+            hier_config_ir::StructureKind::ServiceObjectGroup,
+            expected,
+        );
+        assert!(
+            model.defined_structures.contains(&id),
+            "expected defined structure {expected}"
+        );
+        assert!(
+            model.structure_references.iter().any(|r| r.target == id),
+            "expected structure reference {expected}"
+        );
+    }
 }
 
 #[test]

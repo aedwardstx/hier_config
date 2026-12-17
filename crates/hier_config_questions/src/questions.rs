@@ -19,6 +19,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use hier_config_dataplane::RibNextHop;
 use hier_config_dataplane::firewall::expand_application_name;
+use hier_config_dataplane::symbolic::PathConstraints;
 use hier_config_dataplane::{
     BddArena, BddId, BddLimitError, CompactNextHop, DEFAULT_MAX_BDD_NODES, Dataplane,
     FactoredReachabilityEngine, FddArena, FddField, FddId, Flow, FlowDisposition, HeaderError,
@@ -566,32 +567,6 @@ fn trace_hops_to_value(trace: &Trace) -> AnswerValue {
     AnswerValue::List(hops)
 }
 
-const fn build_reverse_flow(flow: Flow) -> Flow {
-    let icmp_type = match (flow.ip_protocol, flow.icmp_type) {
-        (1, 8) => 0,
-        (58, 128) => 129,
-        (_, other) => other,
-    };
-    let tcp_flags = if flow.ip_protocol == 6
-        && (flow.tcp_flags.bits() & TcpFlags::SYN) != 0
-        && (flow.tcp_flags.bits() & TcpFlags::ACK) == 0
-    {
-        TcpFlags::from_bits(flow.tcp_flags.bits() | TcpFlags::ACK)
-    } else {
-        flow.tcp_flags
-    };
-    Flow {
-        src_ip: flow.dst_ip,
-        dst_ip: flow.src_ip,
-        ip_protocol: flow.ip_protocol,
-        src_port: flow.dst_port,
-        dst_port: flow.src_port,
-        icmp_type,
-        icmp_code: flow.icmp_code,
-        tcp_flags,
-    }
-}
-
 fn matches_filter_list(allowed: &[String], candidate: &str) -> bool {
     allowed.is_empty() || allowed.iter().any(|item| item == candidate)
 }
@@ -623,6 +598,10 @@ pub struct TracerouteQuestion {
     pub flow: Flow,
     /// Optional hop-count cap override (defaults to [`MAX_TRACEROUTE_HOPS`]).
     pub max_hops: Option<usize>,
+    /// When `true`, skips ACL/firewall filters and records `FilterSkipped` hop steps (#7884).
+    pub ignore_filters: bool,
+    /// When `true`, infers `flow.src_ip` from the matching egress interface or loopback (#2292).
+    pub infer_src_ip: bool,
 }
 
 impl TracerouteQuestion {
@@ -632,6 +611,50 @@ impl TracerouteQuestion {
             start_location,
             flow,
             max_hops: None,
+            ignore_filters: false,
+            infer_src_ip: false,
+        }
+    }
+
+    /// Creates a [`TracerouteQuestion`] with an optional `src_ip`; when `None`,
+    /// `src_ip` is inferred from the egress interface of the matching route or
+    /// loopback at execution time (#2292).
+    #[must_use]
+    pub const fn from_optional_src(
+        start_location: StartLocation,
+        src_ip: Option<IpAddr>,
+        dst_ip: IpAddr,
+        ip_protocol: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> Self {
+        let placeholder = match dst_ip {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        };
+        let flow = Flow {
+            src_ip: match src_ip {
+                Some(ip) => ip,
+                None => placeholder,
+            },
+            dst_ip,
+            ip_protocol,
+            src_port,
+            dst_port,
+            icmp_type: 0,
+            icmp_code: 0,
+            tcp_flags: if ip_protocol == 6 {
+                TcpFlags::from_bits(TcpFlags::SYN)
+            } else {
+                TcpFlags::NONE
+            },
+        };
+        Self {
+            start_location,
+            flow,
+            max_hops: None,
+            ignore_filters: false,
+            infer_src_ip: src_ip.is_none(),
         }
     }
 
@@ -642,11 +665,40 @@ impl TracerouteQuestion {
         self
     }
 
+    /// Controls whether ACL and firewall filters are bypassed and reported as
+    /// `FilterSkipped` hop steps (#7884).
+    #[must_use]
+    pub const fn with_ignore_filters(mut self, ignore_filters: bool) -> Self {
+        self.ignore_filters = ignore_filters;
+        self
+    }
+
+    /// Resolves the concrete [`Flow`] (inferring `src_ip` when `infer_src_ip` is enabled).
+    #[must_use]
+    pub fn resolved_flow(&self, dataplane: &Dataplane) -> Option<Flow> {
+        if !self.infer_src_ip {
+            return Some(self.flow);
+        }
+        let engine = TracerouteEngine::new(dataplane);
+        let src_ip = engine.infer_source_ip(&self.start_location, self.flow.dst_ip)?;
+        Some(Flow {
+            src_ip,
+            ..self.flow
+        })
+    }
+
     /// Executes the traceroute and returns the raw ECMP [`Trace`] branches.
     pub fn execute_traces(&self, dataplane: &Dataplane) -> Vec<Trace> {
         let engine = TracerouteEngine::new(dataplane)
-            .with_max_hops(self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS));
-        engine.trace(&self.start_location, self.flow)
+            .with_max_hops(self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS))
+            .with_ignore_filters(self.ignore_filters);
+        let Some(flow) = self.resolved_flow(dataplane) else {
+            return vec![Trace {
+                disposition: FlowDisposition::InsufficientInfo,
+                hops: Vec::new(),
+            }];
+        };
+        engine.trace(&self.start_location, flow)
     }
 
     /// Executes the traceroute and formats all branches into a sorted [`AnswerTable`].
@@ -658,11 +710,12 @@ impl TracerouteQuestion {
     /// (including a per-branch path-scoped `epistemic_verdict` column) and the
     /// combined path-scoped [`UnknownsLedger`] across all returned traces.
     pub fn execute_with_epistemic(&self, dataplane: &Dataplane) -> (AnswerTable, UnknownsLedger) {
+        let effective_flow = self.resolved_flow(dataplane).unwrap_or(self.flow);
         let traces = self.execute_traces(dataplane);
         let snapshot = dataplane.snapshot();
         let ledger = UnknownsLedger::for_traces(snapshot, &traces);
         let start_label = format_start_location(&self.start_location);
-        let flow_val = flow_to_value(self.flow);
+        let flow_val = flow_to_value(effective_flow);
 
         let columns = vec![
             AnswerColumn::new("start_location", AnswerColumnType::String),
@@ -729,6 +782,8 @@ pub struct BidirectionalTracerouteQuestion {
     pub flow: Flow,
     /// Optional hop-count cap override.
     pub max_hops: Option<usize>,
+    /// When `true`, skips ACL/firewall filters and records `FilterSkipped` hop steps (#7884).
+    pub ignore_filters: bool,
 }
 
 impl BidirectionalTracerouteQuestion {
@@ -738,6 +793,7 @@ impl BidirectionalTracerouteQuestion {
             start_location,
             flow,
             max_hops: None,
+            ignore_filters: false,
         }
     }
 
@@ -748,41 +804,29 @@ impl BidirectionalTracerouteQuestion {
         self
     }
 
+    /// Controls whether ACL and firewall filters are bypassed and reported as
+    /// `FilterSkipped` hop steps (#7884).
+    #[must_use]
+    pub const fn with_ignore_filters(mut self, ignore_filters: bool) -> Self {
+        self.ignore_filters = ignore_filters;
+        self
+    }
+
     /// Executes forward and (when accepted) reverse traces, returning structured [`BidirectionalTrace`] entries.
     pub fn execute_bidirectional(&self, dataplane: &Dataplane) -> Vec<BidirectionalTrace> {
         let engine = TracerouteEngine::new(dataplane)
-            .with_max_hops(self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS));
-        let mut sessions = hier_config_dataplane::FirewallSessionTable::new();
-        let forward_traces =
-            engine.trace_with_sessions(&self.start_location, self.flow, &mut sessions);
-        let mut results = Vec::with_capacity(forward_traces.len());
-
-        for fwd in forward_traces {
-            if fwd.disposition == FlowDisposition::Accepted
-                && let Some(last_hop) = fwd.hops.last()
-            {
-                let rev_flow = build_reverse_flow(self.flow);
-                let rev_start =
-                    StartLocation::node_vrf(last_hop.node.clone(), last_hop.vrf.clone());
-                let mut rev_sessions = sessions.clone();
-                let rev_traces =
-                    engine.trace_with_sessions(&rev_start, rev_flow, &mut rev_sessions);
-                results.push(BidirectionalTrace {
-                    forward_flow: self.flow,
-                    forward_trace: fwd,
-                    reverse_flow: Some(rev_flow),
-                    reverse_traces: rev_traces,
-                });
-            } else {
-                results.push(BidirectionalTrace {
-                    forward_flow: self.flow,
-                    forward_trace: fwd,
-                    reverse_flow: None,
-                    reverse_traces: Vec::new(),
-                });
-            }
-        }
-        results
+            .with_max_hops(self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS))
+            .with_ignore_filters(self.ignore_filters);
+        engine
+            .trace_bidirectional(&self.start_location, self.flow)
+            .into_iter()
+            .map(|res| BidirectionalTrace {
+                forward_flow: res.forward_flow,
+                forward_trace: res.forward_trace,
+                reverse_flow: res.reverse_flow,
+                reverse_traces: res.reverse_traces,
+            })
+            .collect()
     }
 
     /// Executes the bidirectional traceroute and formats results into a sorted [`AnswerTable`].
@@ -861,6 +905,10 @@ pub struct ReachabilityQuestion {
     pub max_hops: Option<usize>,
     /// Optional BDD node budget override.
     pub max_bdd_nodes: Option<usize>,
+    /// When `true`, skips ACL/firewall filters during symbolic reachability (#7884).
+    pub ignore_filters: bool,
+    /// Optional required/forbidden transit-node path constraints (#5233).
+    pub path_constraints: PathConstraints,
 }
 
 impl ReachabilityQuestion {
@@ -901,6 +949,53 @@ impl ReachabilityQuestion {
     #[must_use]
     pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
         self.max_bdd_nodes = Some(max_bdd_nodes);
+        self
+    }
+
+    /// Controls whether ACL and firewall filters are bypassed during reachability (#7884).
+    #[must_use]
+    pub const fn with_ignore_filters(mut self, ignore_filters: bool) -> Self {
+        self.ignore_filters = ignore_filters;
+        self
+    }
+
+    /// Sets required/forbidden transit-node [`PathConstraints`] (#5233).
+    #[must_use]
+    pub fn with_path_constraints(mut self, constraints: PathConstraints) -> Self {
+        self.path_constraints = constraints;
+        self
+    }
+
+    /// Adds a required transit node to the path constraints (#5233).
+    #[must_use]
+    pub fn with_required_transit_node(mut self, node: impl Into<String>) -> Self {
+        self.path_constraints
+            .required_transit_nodes
+            .insert(node.into());
+        self
+    }
+
+    /// Adds multiple required transit nodes to the path constraints (#5233).
+    #[must_use]
+    pub fn with_required_transit_nodes<I, S>(mut self, nodes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for node in nodes {
+            self.path_constraints
+                .required_transit_nodes
+                .insert(node.into());
+        }
+        self
+    }
+
+    /// Adds a forbidden transit node to the path constraints (#5233).
+    #[must_use]
+    pub fn with_forbidden_transit_node(mut self, node: impl Into<String>) -> Self {
+        self.path_constraints
+            .forbidden_transit_nodes
+            .insert(node.into());
         self
     }
 
@@ -949,7 +1044,9 @@ impl ReachabilityQuestion {
                 .is_some_and(|root| !root.children.is_empty())
         });
 
-        let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
+        let trace_engine = TracerouteEngine::new(dataplane)
+            .with_max_hops(max_hops)
+            .with_ignore_filters(self.ignore_filters);
 
         let columns = vec![
             AnswerColumn::new("start_location", AnswerColumnType::String),
@@ -963,7 +1060,9 @@ impl ReachabilityQuestion {
         // Fast path: unconstrained IPv4, IPv6, or dual-stack destination (`* -> *`)
         // uses the factored `DEC × Policy-AP` engine backed by 8-level FDDs to avoid
         // BDD blowup over large FIB tables.
-        if self.headers.dst_prefixes.is_empty()
+        if !self.ignore_filters
+            && self.path_constraints.is_empty()
+            && self.headers.dst_prefixes.is_empty()
             && starts.len() == 1
             && FactoredReachabilityEngine::is_eligible(dataplane)
             && let Some(witnesses) = self.try_factored_witnesses(dataplane, &starts[0], max_hops)
@@ -1022,7 +1121,12 @@ impl ReachabilityQuestion {
             |chunk: &[StartLocation]| -> Result<(Vec<AnswerRow>, Vec<Trace>), QuestionError> {
                 let mut arena = BddArena::with_max_nodes(max_bdd_nodes);
                 let header_bdd = self.headers.encode(&mut arena)?;
-                let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
+                let mut sym_engine = SymbolicReachabilityEngine::new(dataplane)
+                    .with_max_hops(max_hops)
+                    .with_ignore_filters(self.ignore_filters);
+                if !self.path_constraints.is_empty() {
+                    sym_engine = sym_engine.with_path_constraints(&self.path_constraints);
+                }
                 let all_results = sym_engine.reachability_many(&mut arena, chunk, header_bdd)?;
                 let mut local_rows = Vec::with_capacity(chunk.len());
                 let mut local_traces = Vec::new();
@@ -4903,7 +5007,7 @@ mod tests {
             icmp_code: 0,
             tcp_flags: TcpFlags::NONE,
         };
-        let rev = build_reverse_flow(icmp_req);
+        let rev = hier_config_dataplane::firewall::build_return_flow(icmp_req);
         assert_eq!(rev.icmp_type, 0);
         assert_eq!(rev.src_ip, icmp_req.dst_ip);
 
@@ -4912,7 +5016,10 @@ mod tests {
             icmp_type: 128,
             ..icmp_req
         };
-        assert_eq!(build_reverse_flow(icmpv6_req).icmp_type, 129);
+        assert_eq!(
+            hier_config_dataplane::firewall::build_return_flow(icmpv6_req).icmp_type,
+            129
+        );
     }
 
     #[test]

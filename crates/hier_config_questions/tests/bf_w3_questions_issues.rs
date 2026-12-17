@@ -14,8 +14,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_core::{Driver, Platform, Tree};
 use hier_config_dataplane::{
-    Dataplane, Flow, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix, PortRange as HsPortRange,
-    StartLocation, TcpFlags,
+    Dataplane, Flow, FlowDisposition, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
+    PortRange as HsPortRange, StartLocation, TcpFlags, TraceHopStep,
 };
 use hier_config_ir::{
     AclAction, AclLine, AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess,
@@ -23,16 +23,18 @@ use hier_config_ir::{
     IpProtocol, Ipv4Prefix as IrIpv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
     PortRange as IrPortRange, PrefixList, PrefixListEntry, ResidualConfig, RoutePolicy,
     RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId,
-    StructureKind, StructureRef, TunnelConfig,
+    StructureKind, StructureRef, TcpFlags as IrTcpFlags, TunnelConfig,
 };
 use hier_config_questions::{
-    AnswerValue, BgpPeerConfigurationQuestion, BgpRibQuestion, DefinedStructuresQuestion,
-    DestinationReachabilityQuestion, FileParseStatusQuestion, HeaderConstraint, InitIssuesQuestion,
-    InterfacePropertiesQuestion, QuestionError, ReferencedStructuresQuestion, TestFiltersQuestion,
+    AnswerValue, BgpPeerConfigurationQuestion, BgpRibQuestion, BidirectionalTracerouteQuestion,
+    DefinedStructuresQuestion, DestinationReachabilityQuestion, FileParseStatusQuestion,
+    HeaderConstraint, InitIssuesQuestion, InterfacePropertiesQuestion, QuestionError,
+    ReachabilityQuestion, ReferencedStructuresQuestion, TestFiltersQuestion, TracerouteQuestion,
     UndefinedReferencesQuestion, UnusedStructuresQuestion,
 };
 use hier_config_topology::{
-    Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, SnapshotFileParseStatus,
+    HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
+    SnapshotFileParseStatus,
 };
 
 fn named_config(hostname: &str) -> NeutralConfig {
@@ -884,5 +886,197 @@ fn bf_2719_file_parse_status_includes_snapshot_cloud_statuses() {
             .get("File_Name")
             .and_then(AnswerValue::as_str),
         Some("aws/us-east-1/vpcs.json")
+    );
+}
+
+// ============================================================================
+// Audit fixes: Question-layer wiring for #8904, #7884, #5233, #2292
+// ============================================================================
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn audit_question_wiring_for_8904_7884_5233_and_2292() {
+    // Topology: client (10.0.1.10/24) <-> fw (eth0 10.0.1.1/24, eth1 10.0.2.1/24) <-> server (10.0.2.10/24)
+    // fw has an established-only ingress ACL on eth1 (requires TCP ACK).
+    let mut fw = named_config("fw");
+    let mut eth0 = v4_iface("eth0", Ipv4Addr::new(10, 0, 1, 1), 24);
+    eth0.ingress_ipv4_acl = Some("ALLOW_TCP".to_string());
+    fw.interfaces.insert("eth0".to_string(), eth0);
+
+    let mut eth1 = v4_iface("eth1", Ipv4Addr::new(10, 0, 2, 1), 24);
+    eth1.ingress_ipv4_acl = Some("ESTABLISHED_ONLY".to_string());
+    fw.interfaces.insert("eth1".to_string(), eth1);
+
+    let mut lo0 = v4_iface("Loopback0", Ipv4Addr::new(192, 0, 2, 1), 32);
+    lo0.enabled = true;
+    fw.interfaces.insert("Loopback0".to_string(), lo0);
+
+    fw.ipv4_acls.insert(
+        "ALLOW_TCP".to_string(),
+        IpAccessList {
+            name: "ALLOW_TCP".to_string(),
+            lines: vec![AclLine {
+                sequence: Some(10),
+                name: Some("allow-443".to_string()),
+                action: AclAction::Permit,
+                protocol: IpProtocol::Tcp,
+                src_prefix: None,
+                dst_prefix: None,
+                src_ports: Vec::new(),
+                dst_ports: vec![IrPortRange::single(443)],
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
+                icmp_type: None,
+                icmp_code: None,
+                tcp_flags: None,
+                log: false,
+            }],
+        },
+    );
+    fw.ipv4_acls.insert(
+        "ESTABLISHED_ONLY".to_string(),
+        IpAccessList {
+            name: "ESTABLISHED_ONLY".to_string(),
+            lines: vec![AclLine {
+                sequence: Some(10),
+                name: Some("allow-ack".to_string()),
+                action: AclAction::Permit,
+                protocol: IpProtocol::Tcp,
+                src_prefix: None,
+                dst_prefix: None,
+                src_ports: Vec::new(),
+                dst_ports: Vec::new(),
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
+                icmp_type: None,
+                icmp_code: None,
+                tcp_flags: Some(IrTcpFlags::require_all(TcpFlags::ACK)),
+                log: false,
+            }],
+        },
+    );
+
+    let client = HostEndpoint::new("client", "eth0")
+        .with_ipv4(IrIpv4Prefix::new(Ipv4Addr::new(10, 0, 1, 10), 24).expect("client"))
+        .with_gateway_ipv4(Ipv4Addr::new(10, 0, 1, 1));
+    let server = HostEndpoint::new("server", "eth0")
+        .with_ipv4(IrIpv4Prefix::new(Ipv4Addr::new(10, 0, 2, 10), 24).expect("server"))
+        .with_gateway_ipv4(Ipv4Addr::new(10, 0, 2, 1));
+
+    let snap = NetworkSnapshot::new()
+        .with_device("fw", NeutralDeviceConfig::from_model(fw))
+        .with_host(client)
+        .with_host(server);
+    let dp = Dataplane::from_snapshot(&snap);
+
+    // #8904: BidirectionalTracerouteQuestion transforms unflagged TCP (TcpFlags::NONE)
+    // into return ACK so ESTABLISHED_ONLY permits the reverse flow.
+    let unflagged_tcp = Flow {
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 10)),
+        ip_protocol: 6,
+        src_port: 50000,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    };
+    let bidir = BidirectionalTracerouteQuestion::new(
+        StartLocation::node_vrf("client", DEFAULT_VRF),
+        unflagged_tcp,
+    )
+    .execute_bidirectional(&dp);
+    assert_eq!(bidir.len(), 1);
+    assert_eq!(
+        bidir[0].forward_trace.disposition,
+        FlowDisposition::Accepted
+    );
+    assert_eq!(
+        bidir[0].reverse_flow.expect("reverse flow").tcp_flags,
+        TcpFlags::from_bits(TcpFlags::ACK)
+    );
+    assert_eq!(
+        bidir[0].reverse_traces[0].disposition,
+        FlowDisposition::Accepted
+    );
+
+    // #7884: TracerouteQuestion & ReachabilityQuestion with_ignore_filters(true) bypass
+    // ALLOW_TCP deny for port 80 and emit TraceHopStep::FilterSkipped.
+    let denied_http = Flow {
+        dst_port: 80,
+        ..unflagged_tcp
+    };
+    let normal_traces =
+        TracerouteQuestion::new(StartLocation::node_vrf("client", DEFAULT_VRF), denied_http)
+            .execute_traces(&dp);
+    assert_eq!(normal_traces[0].disposition, FlowDisposition::DeniedIn);
+
+    let ignored_traces =
+        TracerouteQuestion::new(StartLocation::node_vrf("client", DEFAULT_VRF), denied_http)
+            .with_ignore_filters(true)
+            .execute_traces(&dp);
+    assert_eq!(ignored_traces[0].disposition, FlowDisposition::Accepted);
+    assert!(ignored_traces[0].hops.iter().any(|h| {
+        h.steps
+            .iter()
+            .any(|s| matches!(s, TraceHopStep::FilterSkipped { .. }))
+    }));
+
+    let reach_http_ignored = ReachabilityQuestion::new()
+        .with_start_location(StartLocation::node_vrf("client", DEFAULT_VRF))
+        .with_headers(
+            HeaderConstraint::ipv4()
+                .with_ip_protocol(6)
+                .with_dst_port(HsPortRange::single(80)),
+        )
+        .with_actions(vec![FlowDisposition::Accepted])
+        .with_ignore_filters(true)
+        .execute(&dp)
+        .expect("reachability with ignore_filters");
+    assert!(!reach_http_ignored.is_empty());
+
+    // #5233: ReachabilityQuestion enforces required_transit_node / forbidden_transit_node.
+    let mut dst_server = HeaderConstraint::ipv4();
+    dst_server.dst_prefixes.push(HsIpPrefix::V4(
+        HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 2, 10), 32).expect("server dst"),
+    ));
+    let reach_req_fw = ReachabilityQuestion::new()
+        .with_start_location(StartLocation::node_vrf("client", DEFAULT_VRF))
+        .with_headers(dst_server.clone())
+        .with_actions(vec![FlowDisposition::Accepted])
+        .with_required_transit_node("fw")
+        .execute(&dp)
+        .expect("reachability with required transit node");
+    assert!(!reach_req_fw.is_empty());
+
+    let reach_forbid_fw = ReachabilityQuestion::new()
+        .with_start_location(StartLocation::node_vrf("client", DEFAULT_VRF))
+        .with_headers(dst_server)
+        .with_actions(vec![FlowDisposition::Accepted])
+        .with_forbidden_transit_node("fw")
+        .execute(&dp)
+        .expect("reachability with forbidden transit node");
+    assert!(reach_forbid_fw.is_empty());
+
+    // #2292: TracerouteQuestion::from_optional_src(None) infers egress interface IP.
+    let inferred_q = TracerouteQuestion::from_optional_src(
+        StartLocation::node_vrf("fw", DEFAULT_VRF),
+        None,
+        IpAddr::V4(Ipv4Addr::new(10, 0, 2, 10)),
+        6,
+        40000,
+        443,
+    );
+    let resolved = inferred_q.resolved_flow(&dp).expect("resolved flow");
+    assert_eq!(resolved.src_ip, IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1)));
+    let inferred_table = inferred_q.execute(&dp);
+    assert_eq!(inferred_table.len(), 1);
+    assert_eq!(
+        inferred_table.rows()[0]
+            .get("disposition")
+            .and_then(AnswerValue::as_str),
+        Some("accepted")
     );
 }

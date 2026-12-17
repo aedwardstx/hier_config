@@ -1083,6 +1083,8 @@ fn interface_routing_equal(
         && a.tunnel == b.tunnel
         && a.stp == b.stp
         && a.ospfv3 == b.ospfv3
+        && a.local_proxy_arp == b.local_proxy_arp
+        && a.peer_interface == b.peer_interface
 }
 
 fn routing_referenced_acls_equal(
