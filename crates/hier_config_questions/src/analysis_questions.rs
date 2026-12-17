@@ -8,6 +8,7 @@
 //! - [`CompareFiltersQuestion`] (`compareFilters`)
 //! - [`FindMatchingFilterLinesQuestion`] (`findMatchingFilterLines`)
 //! - [`BidirectionalReachabilityQuestion`] (`bidirectionalReachability`)
+//! - [`DestinationReachabilityQuestion`] (`destinationReachability`)
 //! - [`PrefixTracerQuestion`] (`prefixTracer`)
 //! - [`FilterTableQuestion`] (`filterTable`)
 
@@ -34,6 +35,7 @@ use hier_config_topology::NetworkSnapshot;
 
 use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
 use crate::questions::{HeaderConstraint, QuestionError, disposition_name};
+use crate::unknowns::UnknownsLedger;
 
 const SUCCESS_DISPOSITIONS: [FlowDisposition; 3] = [
     FlowDisposition::Accepted,
@@ -3994,6 +3996,190 @@ impl FilterTableQuestion {
         }
 
         Ok(AnswerTable::new(table.question(), projected_columns).with_rows(rows))
+    }
+}
+
+/// Destination-focused reachability assurance check (#5147) verifying that **only**
+/// explicitly allowed flows can reach a target destination header space.
+///
+/// Computes the symbolic complement `destination ∧ ¬(⋃ allowed_flows)` over a
+/// [`BddArena`] and runs [`SymbolicReachabilityEngine`] across `start_locations`.
+/// Any flow in the complement that achieves a reaching disposition
+/// (`Accepted`, `DeliveredToSubnet`, or `ExitsNetwork` by default) is reported
+/// with a concrete counterexample `witness_flow` and `traces`. An empty
+/// [`AnswerTable`] mathematically proves that no unauthorized flow can reach
+/// the target destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationReachabilityQuestion {
+    /// Target destination header space to protect (e.g. `dst_prefix = 10.20.0.10/32`).
+    pub destination: HeaderConstraint,
+    /// Explicitly allowed flow header constraints permitted to reach `destination`.
+    pub allowed_flows: Vec<HeaderConstraint>,
+    /// Start locations to evaluate (empty evaluates all snapshot VRFs).
+    pub start_locations: Vec<StartLocation>,
+    /// Dispositions considered as reaching the destination (empty defaults to
+    /// `Accepted`, `DeliveredToSubnet`, and `ExitsNetwork`).
+    pub success_dispositions: Vec<FlowDisposition>,
+    /// Optional maximum hop count per symbolic path.
+    pub max_hops: Option<usize>,
+    /// Optional BDD node allocation budget.
+    pub max_bdd_nodes: Option<usize>,
+}
+
+impl DestinationReachabilityQuestion {
+    /// Creates a new [`DestinationReachabilityQuestion`] protecting `destination`
+    /// with an initially empty allowlist (meaning no flow is allowed until added).
+    #[must_use]
+    pub const fn new(destination: HeaderConstraint) -> Self {
+        Self {
+            destination,
+            allowed_flows: Vec::new(),
+            start_locations: Vec::new(),
+            success_dispositions: Vec::new(),
+            max_hops: None,
+            max_bdd_nodes: None,
+        }
+    }
+
+    /// Adds an explicitly allowed flow constraint to the destination allowlist.
+    #[must_use]
+    pub fn with_allowed_flow(mut self, allowed: HeaderConstraint) -> Self {
+        self.allowed_flows.push(allowed);
+        self
+    }
+
+    /// Sets the list of explicitly allowed flow constraints.
+    #[must_use]
+    pub fn with_allowed_flows(mut self, allowed: Vec<HeaderConstraint>) -> Self {
+        self.allowed_flows = allowed;
+        self
+    }
+
+    /// Adds a [`StartLocation`] to inspect.
+    #[must_use]
+    pub fn with_start_location(mut self, start: StartLocation) -> Self {
+        self.start_locations.push(start);
+        self
+    }
+
+    /// Sets the list of [`StartLocation`]s to inspect.
+    #[must_use]
+    pub fn with_start_locations(mut self, starts: Vec<StartLocation>) -> Self {
+        self.start_locations = starts;
+        self
+    }
+
+    /// Overrides which [`FlowDisposition`]s count as reaching the destination.
+    #[must_use]
+    pub fn with_success_dispositions(mut self, dispositions: Vec<FlowDisposition>) -> Self {
+        self.success_dispositions = dispositions;
+        self
+    }
+
+    /// Overrides the maximum hop count per symbolic path.
+    #[must_use]
+    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
+        self.max_hops = Some(max_hops);
+        self
+    }
+
+    /// Overrides the BDD node allocation budget.
+    #[must_use]
+    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
+        self.max_bdd_nodes = Some(max_bdd_nodes);
+        self
+    }
+
+    /// Returns `true` when zero unauthorized flows can reach [`Self::destination`].
+    ///
+    /// # Errors
+    /// Propagates header encoding or BDD budget errors from [`Self::execute`].
+    pub fn is_compliant(&self, dataplane: &Dataplane) -> Result<bool, QuestionError> {
+        Ok(self.execute(dataplane)?.is_empty())
+    }
+
+    /// Executes the allowlist-complement destination reachability check over `dataplane`.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::Header`] on invalid header constraints or
+    /// [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
+        let columns = vec![
+            AnswerColumn::new("start_location", AnswerColumnType::String),
+            AnswerColumn::new("disposition", AnswerColumnType::String),
+            AnswerColumn::new("status", AnswerColumnType::String),
+            AnswerColumn::new("witness_flow", AnswerColumnType::Object),
+            AnswerColumn::new("traces", AnswerColumnType::List),
+            AnswerColumn::new("trace_count", AnswerColumnType::Integer),
+            AnswerColumn::new("epistemic_verdict", AnswerColumnType::String),
+        ];
+
+        let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
+        let max_bdd_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
+        let snapshot = dataplane.snapshot();
+        let starts = if self.start_locations.is_empty() {
+            all_snapshot_start_locations(snapshot)
+        } else {
+            self.start_locations.clone()
+        };
+        let success_disps: &[FlowDisposition] = if self.success_dispositions.is_empty() {
+            &SUCCESS_DISPOSITIONS
+        } else {
+            self.success_dispositions.as_slice()
+        };
+
+        let mut arena = BddArena::with_max_nodes(max_bdd_nodes);
+        let target_bdd = self.destination.encode(&mut arena)?;
+        let mut allowed_bdd = BddId::FALSE;
+        for allow in &self.allowed_flows {
+            let bdd = allow.encode(&mut arena)?;
+            allowed_bdd = arena.or(allowed_bdd, bdd)?;
+        }
+        let not_allowed = arena.not(allowed_bdd)?;
+        let disallowed_bdd = arena.and(target_bdd, not_allowed)?;
+        if disallowed_bdd.is_false() {
+            return Ok(AnswerTable::new("destination_reachability", columns));
+        }
+
+        let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
+        let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
+        let results = sym_engine.reachability_many(&mut arena, &starts, disallowed_bdd)?;
+
+        let mut rows = Vec::new();
+        for (start, result) in starts.iter().zip(results.iter()) {
+            let start_label = format_start_location(start);
+            for (&disp, &bdd) in result.dispositions() {
+                if !success_disps.contains(&disp) {
+                    continue;
+                }
+                if let Some(witness) = HeaderSpace::sat_flow(&arena, bdd) {
+                    let traces = trace_engine.trace(start, witness);
+                    let verdict = UnknownsLedger::for_traces(snapshot, &traces).verdict;
+                    let matching_traces: Vec<Trace> = traces
+                        .iter()
+                        .filter(|t| t.disposition == disp)
+                        .cloned()
+                        .collect();
+                    let reported_traces = if matching_traces.is_empty() {
+                        traces
+                    } else {
+                        matching_traces
+                    };
+                    rows.push(
+                        AnswerRow::new()
+                            .with_value("start_location", start_label.clone())
+                            .with_value("disposition", disposition_name(disp))
+                            .with_value("status", "UNAUTHORIZED_REACHABLE")
+                            .with_value("witness_flow", flow_to_value(witness))
+                            .with_value("traces", traces_to_value(&reported_traces))
+                            .with_value("trace_count", reported_traces.len())
+                            .with_value("epistemic_verdict", verdict.as_str()),
+                    );
+                }
+            }
+        }
+
+        Ok(AnswerTable::new("destination_reachability", columns).with_rows(rows))
     }
 }
 

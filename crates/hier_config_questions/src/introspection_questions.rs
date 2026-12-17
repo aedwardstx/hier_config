@@ -42,8 +42,7 @@ use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, healthy_pool_members, resolve_local_bgp_ip};
 use hier_config_ir::{
     BgpNeighbor, BgpProcess, DEFAULT_VRF, NeutralConfig, NeutralDeviceConfig, SnatMode,
-    StructureId, StructureKind, SwitchportMode, TunnelConfig, format_ospf_area_dotted,
-    redact_lineage,
+    StructureKind, SwitchportMode, TunnelConfig, format_ospf_area_dotted, redact_lineage,
 };
 use hier_config_topology::{NetworkSnapshot, resolve_vtep_ip};
 use serde::{Deserialize, Serialize};
@@ -160,16 +159,42 @@ fn collect_device_warnings(device: &NeutralDeviceConfig) -> Vec<(String, String)
     warnings
 }
 
-fn is_structure_defined(model: &NeutralConfig, target: &StructureId) -> bool {
-    model.defined_structures.contains(target) || model.dormant_structures.contains(target)
+fn count_undefined_references(device: &NeutralDeviceConfig) -> usize {
+    let (f5_trunks, effective_refs) = crate::questions::effective_structure_analysis(device);
+    effective_refs
+        .iter()
+        .filter(|r| {
+            !crate::questions::is_effective_structure_defined(device, &f5_trunks, &r.target)
+        })
+        .count()
 }
 
-fn count_undefined_references(model: &NeutralConfig) -> usize {
-    model
-        .structure_references
-        .iter()
-        .filter(|r| !is_structure_defined(model, &r.target))
-        .count()
+fn append_undefined_reference_init_issues(
+    node: &str,
+    device: &NeutralDeviceConfig,
+    rows: &mut Vec<AnswerRow>,
+) {
+    let (f5_trunks, effective_refs) = crate::questions::effective_structure_analysis(device);
+    for sref in &effective_refs {
+        if !crate::questions::is_effective_structure_defined(device, &f5_trunks, &sref.target) {
+            rows.push(
+                AnswerRow::new()
+                    .with_value("nodes", AnswerValue::List(vec![AnswerValue::from(node)]))
+                    .with_value("source_lines", AnswerValue::List(Vec::new()))
+                    .with_value("type", "undefined_reference")
+                    .with_value(
+                        "details",
+                        format!(
+                            "undefined {} '{}'",
+                            structure_kind_str(sref.target.kind),
+                            sref.target.name
+                        ),
+                    )
+                    .with_value("line_text", sref.line_text.clone())
+                    .with_value("parser_context", sref.context.clone()),
+            );
+        }
+    }
 }
 
 // ===========================================================================
@@ -236,6 +261,7 @@ impl FileParseStatusQuestion {
             AnswerColumn::new("File_Format", AnswerColumnType::String),
             AnswerColumn::new("Nodes", AnswerColumnType::List),
             AnswerColumn::new("Residual_Lines", AnswerColumnType::Integer),
+            AnswerColumn::new("Error_Message", AnswerColumnType::String),
         ];
 
         let mut rows = Vec::new();
@@ -264,7 +290,8 @@ impl FileParseStatusQuestion {
                         "Nodes",
                         AnswerValue::List(vec![AnswerValue::from(node.as_str())]),
                     )
-                    .with_value("Residual_Lines", residual_lines),
+                    .with_value("Residual_Lines", residual_lines)
+                    .with_value("Error_Message", None::<String>),
             );
         }
 
@@ -288,7 +315,8 @@ impl FileParseStatusQuestion {
                             "Nodes",
                             AnswerValue::List(vec![AnswerValue::from(host_name.as_str())]),
                         )
-                        .with_value("Residual_Lines", 0_usize),
+                        .with_value("Residual_Lines", 0_usize)
+                        .with_value("Error_Message", None::<String>),
                 );
 
                 if host.ingress_ipv4_acl.is_some()
@@ -309,14 +337,48 @@ impl FileParseStatusQuestion {
                                 "Nodes",
                                 AnswerValue::List(vec![AnswerValue::from(ipt_file)]),
                             )
-                            .with_value("Residual_Lines", 0_usize),
+                            .with_value("Residual_Lines", 0_usize)
+                            .with_value("Error_Message", None::<String>),
                     );
                 }
             }
             rows.extend(host_iptables_rows);
         }
 
+        append_snapshot_file_parse_status_rows(snapshot, &self.nodes, &mut rows);
+
         AnswerTable::new("file_parse_status", columns).with_rows(rows)
+    }
+}
+
+fn append_snapshot_file_parse_status_rows(
+    snapshot: &NetworkSnapshot,
+    node_filter: &[String],
+    rows: &mut Vec<AnswerRow>,
+) {
+    for entry in snapshot.file_parse_statuses() {
+        if !node_filter.is_empty()
+            && !entry
+                .nodes
+                .iter()
+                .any(|n| node_filter.iter().any(|filter| filter == n))
+        {
+            continue;
+        }
+        let entry_nodes: Vec<AnswerValue> = entry
+            .nodes
+            .iter()
+            .map(|n| AnswerValue::from(n.as_str()))
+            .collect();
+        rows.push(
+            AnswerRow::new()
+                .with_value("File_Name", entry.file_name.as_str())
+                .with_value("Status", entry.status.as_str())
+                .with_value("File_Format", entry.file_format.as_str())
+                .with_value("Nodes", AnswerValue::List(entry_nodes))
+                .with_value("Residual_Lines", 0_usize)
+                .with_value("Error_Message", entry.error_message.clone()),
+        );
     }
 }
 
@@ -386,29 +448,7 @@ impl InitIssuesQuestion {
                         .with_value("parser_context", context),
                 );
             }
-            for sref in &device.model.structure_references {
-                if !is_structure_defined(&device.model, &sref.target) {
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value(
-                                "nodes",
-                                AnswerValue::List(vec![AnswerValue::from(node.as_str())]),
-                            )
-                            .with_value("source_lines", AnswerValue::List(Vec::new()))
-                            .with_value("type", "undefined_reference")
-                            .with_value(
-                                "details",
-                                format!(
-                                    "undefined {} '{}'",
-                                    structure_kind_str(sref.target.kind),
-                                    sref.target.name
-                                ),
-                            )
-                            .with_value("line_text", sref.line_text.clone())
-                            .with_value("parser_context", sref.context.clone()),
-                    );
-                }
-            }
+            append_undefined_reference_init_issues(node, device, &mut rows);
         }
 
         if let Some(l1) = snapshot.raw_layer1() {
@@ -553,7 +593,7 @@ impl ViConversionStatusQuestion {
                 continue;
             }
             let residual_lines = active_residual_leaf_lineages(&device.residual).len();
-            let undefined_refs = count_undefined_references(&device.model);
+            let undefined_refs = count_undefined_references(device);
             let warnings = collect_device_warnings(device);
             let status = if warnings.is_empty() && undefined_refs == 0 {
                 "PASS"
@@ -742,7 +782,15 @@ impl DefinedStructuresQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for (stype, sname) in collect_all_defined_structures(&device.model) {
+            let (f5_trunks, _) = crate::questions::effective_structure_analysis(device);
+            let mut defined = collect_all_defined_structures(&device.model);
+            for trunk in &f5_trunks {
+                defined.insert((
+                    structure_kind_str(trunk.kind).to_string(),
+                    trunk.name.clone(),
+                ));
+            }
+            for (stype, sname) in defined {
                 if !matches_filter(&self.structure_types, &stype)
                     || !matches_filter(&self.names, &sname)
                 {
@@ -818,14 +866,20 @@ impl ReferencedStructuresQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for sref in &device.model.structure_references {
+            let (f5_trunks, effective_refs) =
+                crate::questions::effective_structure_analysis(device);
+            for sref in &effective_refs {
                 let stype = structure_kind_str(sref.target.kind);
                 if !matches_filter(&self.structure_types, stype)
                     || !matches_filter(&self.names, &sref.target.name)
                 {
                     continue;
                 }
-                let is_defined = is_structure_defined(&device.model, &sref.target);
+                let is_defined = crate::questions::is_effective_structure_defined(
+                    device,
+                    &f5_trunks,
+                    &sref.target,
+                );
                 rows.push(
                     AnswerRow::new()
                         .with_value("node", node.as_str())
@@ -1593,6 +1647,7 @@ impl BgpPeerConfigurationQuestion {
             AnswerColumn::new("vrf", AnswerColumnType::String),
             AnswerColumn::new("local_as", AnswerColumnType::Integer),
             AnswerColumn::new("local_ip", AnswerColumnType::String),
+            AnswerColumn::new("local_interface", AnswerColumnType::String),
             AnswerColumn::new("remote_as", AnswerColumnType::Integer),
             AnswerColumn::new("remote_ip", AnswerColumnType::String),
             AnswerColumn::new("peer_group", AnswerColumnType::String),
@@ -1631,6 +1686,12 @@ fn build_bgp_peer_row(
 ) -> AnswerRow {
     let local_as = nbr.local_as.unwrap_or(bgp.local_as);
     let local_ip = resolve_local_bgp_ip(model, &bgp.vrf, nbr, None).map(|ip| ip.to_string());
+    let local_interface = nbr
+        .update_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut import_policies = Vec::new();
     if let Some(pol) = &nbr.import_policy {
         import_policies.push(AnswerValue::String(pol.clone()));
@@ -1651,6 +1712,7 @@ fn build_bgp_peer_row(
         .with_value("vrf", bgp.vrf.as_str())
         .with_value("local_as", local_as)
         .with_value("local_ip", local_ip)
+        .with_value("local_interface", local_interface)
         .with_value("remote_as", nbr.remote_as)
         .with_value("remote_ip", nbr.peer_ip.to_string())
         .with_value("peer_group", nbr.peer_group.clone())
