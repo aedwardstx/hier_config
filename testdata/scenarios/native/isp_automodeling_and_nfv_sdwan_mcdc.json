@@ -1,0 +1,877 @@
+{
+  "schema_version": 2,
+  "name": "isp_automodeling_and_nfv_sdwan_mcdc",
+  "description": "End-to-end enterprise WAN/campus/DC scenario exercising Batfish ISP auto-modeling (borderInterfaces, bgpPeers, ispNodeInfo, ispPeerings, internet transit + private backbone), transparent L2 bump-in-the-wire NFV chaining (inline ACL + DSCP rewrite), SD-WAN HubAndSpoke overlay with SLA failover, 3-switch STP ring with L1/L2 edges, FortiOS stateful firewall, F5 BIG-IP load balancer, Linux tc QoS, all 10 declarative assertion kinds, epistemic traceroute/reachability, and 2 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "wan-border",
+      "platform": "CISCO_IOS",
+      "config": "hostname wan-border\ninterface Loopback0\n  ip address 192.0.2.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 198.51.100.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 198.51.100.6 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 198.51.100.10 255.255.255.252\ninterface GigabitEthernet0/3\n  ip address 10.0.10.1 255.255.255.252\nip route 10.100.0.0 255.255.255.0 10.0.10.2\nrouter bgp 65001\n  bgp router-id 192.0.2.1\n  neighbor 198.51.100.1 remote-as 65501\n  neighbor 198.51.100.5 remote-as 65502\n  neighbor 198.51.100.9 remote-as 65503\n  network 10.100.0.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "nfv-vfw1",
+      "platform": "CISCO_IOS",
+      "config": "hostname nfv-vfw1\ninterface Loopback0\n  ip address 192.0.2.99 255.255.255.255\n  ip access-group VFW_INLINE in\ninterface GigabitEthernet0/1\n  no shutdown\ninterface GigabitEthernet0/2\n  no shutdown\nip access-list extended VFW_INLINE\n  permit tcp any any eq 443\n  permit icmp any any\n  deny tcp any any eq 23\n",
+      "transparent_bridges": [
+        {
+          "name": "vfw-inline-wire",
+          "ingress_iface": "GigabitEthernet0/1",
+          "egress_iface": "GigabitEthernet0/2",
+          "inline_acl": "VFW_INLINE",
+          "rewrite_dscp": 46,
+          "fail_open": false
+        }
+      ]
+    },
+    {
+      "name": "sdwan-hub",
+      "platform": "CISCO_IOS",
+      "config": "hostname sdwan-hub\ninterface Loopback0\n  ip address 192.0.2.10 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 172.16.1.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 172.16.2.1 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.0.10.2 255.255.255.252\ninterface GigabitEthernet0/3\n  ip address 10.100.0.1 255.255.255.0\nip route 0.0.0.0 0.0.0.0 10.0.10.1\n",
+      "sdwan_overlay": {
+        "site_id": 100,
+        "system_ip": "192.0.2.10",
+        "topology_mode": {
+          "mode": "hub_and_spoke",
+          "hubs": ["sdwan-hub"]
+        },
+        "tunnel_colors": {
+          "GigabitEthernet0/0": "mpls",
+          "GigabitEthernet0/1": "biz-internet"
+        },
+        "sla_classes": {
+          "voice": {
+            "name": "voice",
+            "max_latency_ms": 50,
+            "max_loss_pct_x100": 100,
+            "max_jitter_ms": 15
+          }
+        },
+        "path_policies": [
+          {
+            "name": "voice-sla",
+            "sla_class": "voice",
+            "preferred_colors": ["mpls"],
+            "backup_colors": ["biz-internet"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sdwan-spoke1",
+      "platform": "CISCO_IOS",
+      "config": "hostname sdwan-spoke1\ninterface Loopback0\n  ip address 192.0.2.11 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 172.16.1.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 172.16.2.2 255.255.255.252\n",
+      "sdwan_overlay": {
+        "site_id": 200,
+        "system_ip": "192.0.2.11",
+        "topology_mode": {
+          "mode": "hub_and_spoke",
+          "hubs": ["sdwan-hub"]
+        },
+        "tunnel_colors": {
+          "GigabitEthernet0/0": "mpls",
+          "GigabitEthernet0/1": "biz-internet"
+        },
+        "sla_classes": {
+          "voice": {
+            "name": "voice",
+            "max_latency_ms": 50,
+            "max_loss_pct_x100": 100,
+            "max_jitter_ms": 15
+          }
+        },
+        "path_policies": [
+          {
+            "name": "voice-sla",
+            "sla_class": "voice",
+            "preferred_colors": ["mpls"],
+            "backup_colors": ["biz-internet"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sdwan-spoke2",
+      "platform": "CISCO_IOS",
+      "config": "hostname sdwan-spoke2\ninterface Loopback0\n  ip address 192.0.2.12 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 172.16.1.6 255.255.255.252\n",
+      "sdwan_overlay": {
+        "site_id": 300,
+        "system_ip": "192.0.2.12",
+        "topology_mode": {
+          "mode": "hub_and_spoke",
+          "hubs": ["sdwan-hub"]
+        },
+        "tunnel_colors": {
+          "GigabitEthernet0/0": "mpls"
+        }
+      }
+    },
+    {
+      "name": "dist-sw1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname dist-sw1\nvlan 10\n  name USERS\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 4096\ninterface Ethernet1\n  switchport mode trunk\n  switchport trunk allowed vlan 10\ninterface Ethernet2\n  switchport mode trunk\n  switchport trunk allowed vlan 10\ninterface Vlan10\n  ip address 10.10.10.1/24\n"
+    },
+    {
+      "name": "dist-sw2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname dist-sw2\nvlan 10\n  name USERS\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 8192\ninterface Ethernet1\n  switchport mode trunk\n  switchport trunk allowed vlan 10\ninterface Ethernet2\n  switchport mode trunk\n  switchport trunk allowed vlan 10\ninterface Vlan10\n  ip address 10.10.10.2/24\n"
+    },
+    {
+      "name": "access-sw3",
+      "platform": "CISCO_IOS",
+      "config": "hostname access-sw3\nvlan 10\n  name USERS\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 32768\nspanning-tree extend system-id\ninterface GigabitEthernet0/1\n  switchport mode trunk\n  switchport trunk allowed vlan 10\ninterface GigabitEthernet0/2\n  switchport mode trunk\n  switchport trunk allowed vlan 10\n"
+    },
+    {
+      "name": "fgt-edge",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname \"fgt-edge\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.50.1.1 255.255.255.0\n        set status up\n    next\n    edit \"port2\"\n        set ip 10.50.2.1 255.255.255.0\n        set status up\n    next\nend\nconfig system zone\n    edit \"LAN\"\n        set interface \"port1\"\n    next\n    edit \"DMZ\"\n        set interface \"port2\"\n    next\nend\nconfig firewall address\n    edit \"lan-net\"\n        set subnet 10.50.1.0 255.255.255.0\n    next\n    edit \"dmz-net\"\n        set subnet 10.50.2.0 255.255.255.0\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-lan-to-dmz-https\"\n        set srcintf \"LAN\"\n        set dstintf \"DMZ\"\n        set srcaddr \"lan-net\"\n        set dstaddr \"dmz-net\"\n        set service \"HTTPS\"\n        set action accept\n    next\nend\n"
+    },
+    {
+      "name": "linux-qos1",
+      "platform": "LINUX",
+      "config": "ip link set dev eth0 up\nip link set dev eth1 up\nip addr add 10.60.1.1/24 dev eth0\nip addr add 10.60.2.1/24 dev eth1\nip route add 203.0.115.0/24 via 10.60.2.2 dev eth1\nip route add 10.60.3.0/24 via 10.60.2.2 dev eth1\ntc qdisc add dev eth1 root handle 1: htb default 30\ntc class add dev eth1 parent 1: classid 1:1 htb rate 1gbit ceil 1gbit\ntc class add dev eth1 parent 1:1 classid 1:10 htb rate 100mbit ceil 200mbit prio 1\ntc class add dev eth1 parent 1:1 classid 1:20 htb rate 200mbit ceil 500mbit prio 2\ntc class add dev eth1 parent 1:1 classid 1:30 htb rate 20mbit ceil 1gbit prio 3\ntc filter add dev eth1 parent 1: protocol ip pref 5 flower dscp ef flowid 1:10\ntc filter add dev eth1 parent 1: protocol ip pref 10 flower ip_proto tcp dst_port 443 flowid 1:10\n"
+    },
+    {
+      "name": "f5-lb1",
+      "platform": "F5_TMSH",
+      "config": "sys global-settings {\n    hostname f5-lb1\n}\nnet self /Common/self-ext {\n    address 10.60.2.2/24\n}\nnet self /Common/self-int {\n    address 10.60.3.1/24\n}\nnet route /Common/default-gw {\n    network default\n    gw 10.60.2.1\n}\nltm monitor http /Common/mon_http {\n}\nltm pool /Common/pool_web {\n    load-balancing-mode round-robin\n    monitor /Common/mon_http\n    members {\n        /Common/10.60.3.10:443 {\n            address 10.60.3.10\n        }\n        /Common/10.60.3.11:443 {\n            address 10.60.3.11\n        }\n    }\n}\nltm virtual /Common/vs_web {\n    destination /Common/203.0.115.10:443\n    ip-protocol tcp\n    pool /Common/pool_web\n    source-address-translation {\n        type automap\n    }\n}\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "wan-border",
+      "iface1": "GigabitEthernet0/3",
+      "node2": "nfv-vfw1",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "nfv-vfw1",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "sdwan-hub",
+      "iface2": "GigabitEthernet0/2"
+    },
+    {
+      "node1": "sdwan-hub",
+      "iface1": "GigabitEthernet0/3",
+      "node2": "dc-app",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "dist-sw1",
+      "iface1": "Ethernet1",
+      "node2": "access-sw3",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "access-sw3",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "dist-sw2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "dist-sw1",
+      "iface1": "Ethernet2",
+      "node2": "dist-sw2",
+      "iface2": "Ethernet2"
+    },
+    {
+      "node1": "corp-client",
+      "iface1": "eth0",
+      "node2": "fgt-edge",
+      "iface2": "port1"
+    },
+    {
+      "node1": "fgt-edge",
+      "iface1": "port2",
+      "node2": "dmz-server",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "web-client",
+      "iface1": "eth0",
+      "node2": "linux-qos1",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "linux-qos1",
+      "iface1": "eth1",
+      "node2": "f5-lb1",
+      "iface2": "self-ext"
+    },
+    {
+      "node1": "f5-lb1",
+      "iface1": "self-int",
+      "node2": "web-backend-1",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "f5-lb1",
+      "iface1": "self-int",
+      "node2": "web-backend-2",
+      "iface2": "eth0"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "dc-app",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.100.0.10/24"],
+      "gateway_ipv4": "10.100.0.1"
+    },
+    {
+      "name": "corp-client",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.50.1.10/24"],
+      "gateway_ipv4": "10.50.1.1"
+    },
+    {
+      "name": "dmz-server",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.50.2.10/24"],
+      "gateway_ipv4": "10.50.2.1"
+    },
+    {
+      "name": "web-client",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.60.1.10/24"],
+      "gateway_ipv4": "10.60.1.1"
+    },
+    {
+      "name": "web-backend-1",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.60.3.10/24"],
+      "gateway_ipv4": "10.60.3.1"
+    },
+    {
+      "name": "web-backend-2",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.60.3.11/24"],
+      "gateway_ipv4": "10.60.3.1"
+    }
+  ],
+  "isp_configuration": {
+    "borderInterfaces": [
+      {
+        "borderInterface": {
+          "hostname": "wan-border",
+          "interface": "GigabitEthernet0/0"
+        }
+      }
+    ],
+    "bgpPeers": [
+      {
+        "hostname": "wan-border",
+        "peerAddress": "198.51.100.5",
+        "ispAttachment": {
+          "interface": "GigabitEthernet0/1"
+        }
+      },
+      {
+        "hostname": "wan-border",
+        "peerAddress": "198.51.100.9"
+      }
+    ],
+    "ispNodeInfo": [
+      {
+        "asn": 65501,
+        "name": "isp_transit_a",
+        "role": "TRANSIT",
+        "ispAnnouncements": [
+          { "prefix": "203.0.113.0/24" }
+        ]
+      },
+      {
+        "asn": 65502,
+        "role": "TRANSIT",
+        "ispAnnouncements": [
+          { "prefix": "203.0.114.0/24" }
+        ]
+      },
+      {
+        "asn": 65503,
+        "name": "isp_private_bb",
+        "role": "PRIVATE_BACKBONE",
+        "ispAnnouncements": [
+          { "prefix": "10.250.0.0/16" }
+        ]
+      }
+    ],
+    "ispPeerings": [
+      {
+        "peer1": { "asn": 65501 },
+        "peer2": { "asn": 65502 }
+      }
+    ],
+    "filter": {
+      "onlyRemoteAsns": [65501, 65502, 65503]
+    }
+  },
+  "checks": [
+    {
+      "question": "routes",
+      "params": { "nodes": ["wan-border"] },
+      "expect": {
+        "mode": "subset",
+        "rows": [
+          { "node": "wan-border", "network": "0.0.0.0/0", "protocol": "ebgp" },
+          { "node": "wan-border", "network": "203.0.113.0/24", "protocol": "ebgp" },
+          { "node": "wan-border", "network": "203.0.114.0/24", "protocol": "ebgp" },
+          { "node": "wan-border", "network": "10.250.0.0/16", "protocol": "ebgp" }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": { "nodes": ["wan-border", "isp_transit_a", "internet"] },
+      "expect": {
+        "mode": "subset",
+        "min_rows": 3,
+        "rows": [
+          { "node": "wan-border", "network": "203.0.113.0/24" },
+          { "node": "isp_transit_a", "network": "10.100.0.0/24" },
+          { "node": "internet", "network": "10.100.0.0/24" }
+        ]
+      }
+    },
+    {
+      "question": "nfv_chains",
+      "params": { "nodes": ["nfv-vfw1"] },
+      "expect": {
+        "mode": "subset",
+        "row_count": 2,
+        "rows": [
+          {
+            "src_node": "wan-border",
+            "dst_node": "sdwan-hub",
+            "nfv_node": "nfv-vfw1",
+            "chain_name": "vfw-inline-wire",
+            "inline_acl": "VFW_INLINE",
+            "rewrite_dscp": 46,
+            "fail_open": false
+          },
+          {
+            "src_node": "sdwan-hub",
+            "dst_node": "wan-border",
+            "nfv_node": "nfv-vfw1",
+            "chain_name": "vfw-inline-wire",
+            "inline_acl": "VFW_INLINE",
+            "rewrite_dscp": 46,
+            "fail_open": false
+          }
+        ]
+      }
+    },
+    {
+      "question": "sdwan_paths",
+      "params": {
+        "src_nodes": ["sdwan-spoke1"],
+        "dst_nodes": ["sdwan-hub"],
+        "edge_metrics": [
+          {
+            "src_node": "sdwan-spoke1",
+            "dst_node": "sdwan-hub",
+            "color": "mpls",
+            "latency_ms": 15,
+            "loss_pct_x100": 10,
+            "jitter_ms": 3
+          },
+          {
+            "src_node": "sdwan-spoke1",
+            "dst_node": "sdwan-hub",
+            "color": "biz-internet",
+            "latency_ms": 30,
+            "loss_pct_x100": 20,
+            "jitter_ms": 6
+          }
+        ]
+      },
+      "expect": {
+        "mode": "subset",
+        "row_count": 1,
+        "rows": [
+          {
+            "src_node": "sdwan-spoke1",
+            "dst_node": "sdwan-hub",
+            "policy_name": "voice-sla",
+            "sla_class": "voice",
+            "selected_color": "mpls",
+            "selected_iface": "GigabitEthernet0/0",
+            "sla_compliant": true,
+            "used_backup": false
+          }
+        ]
+      }
+    },
+    {
+      "question": "sdwan_paths",
+      "params": {
+        "src_nodes": ["sdwan-spoke1"],
+        "dst_nodes": ["sdwan-hub"],
+        "edge_metrics": [
+          {
+            "src_node": "sdwan-spoke1",
+            "dst_node": "sdwan-hub",
+            "color": "mpls",
+            "latency_ms": 120,
+            "loss_pct_x100": 250,
+            "jitter_ms": 30
+          },
+          {
+            "src_node": "sdwan-spoke1",
+            "dst_node": "sdwan-hub",
+            "color": "biz-internet",
+            "latency_ms": 25,
+            "loss_pct_x100": 15,
+            "jitter_ms": 5
+          }
+        ]
+      },
+      "expect": {
+        "mode": "subset",
+        "row_count": 1,
+        "rows": [
+          {
+            "src_node": "sdwan-spoke1",
+            "dst_node": "sdwan-hub",
+            "selected_color": "biz-internet",
+            "selected_iface": "GigabitEthernet0/1",
+            "sla_compliant": true,
+            "used_backup": true
+          }
+        ]
+      }
+    },
+    {
+      "question": "sdwan_paths",
+      "params": {
+        "src_nodes": ["sdwan-spoke1"],
+        "dst_nodes": ["sdwan-hub"],
+        "edge_metrics": [
+          {
+            "src_node": "sdwan-spoke1",
+            "dst_node": "sdwan-hub",
+            "color": "mpls",
+            "latency_ms": 200,
+            "loss_pct_x100": 500,
+            "jitter_ms": 40
+          },
+          {
+            "src_node": "sdwan-spoke1",
+            "dst_node": "sdwan-hub",
+            "color": "biz-internet",
+            "latency_ms": 250,
+            "loss_pct_x100": 600,
+            "jitter_ms": 50
+          }
+        ]
+      },
+      "expect": {
+        "mode": "subset",
+        "row_count": 1,
+        "rows": [
+          {
+            "src_node": "sdwan-spoke1",
+            "dst_node": "sdwan-hub",
+            "selected_color": "mpls",
+            "sla_compliant": false,
+            "used_backup": false
+          }
+        ]
+      }
+    },
+    {
+      "question": "sdwan_paths",
+      "params": {
+        "src_nodes": ["sdwan-spoke1"],
+        "dst_nodes": ["sdwan-spoke2"]
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "layer1_edges",
+      "params": { "limit": 50 },
+      "expect": {
+        "mode": "subset",
+        "min_rows": 12
+      }
+    },
+    {
+      "question": "layer2_edges",
+      "params": { "nodes": ["dist-sw1", "dist-sw2", "access-sw3"], "limit": 50 },
+      "expect": {
+        "mode": "subset",
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "layer2_summary_edges",
+      "params": { "nodes": ["dist-sw1", "dist-sw2", "access-sw3"], "limit": 50 },
+      "expect": {
+        "mode": "subset",
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute_question",
+      "params": {
+        "start_node": "wan-border",
+        "src_ip": "192.0.2.1",
+        "dst_ip": "10.100.0.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "mode": "subset",
+        "min_rows": 1,
+        "rows": [
+          { "disposition": "accepted" }
+        ]
+      }
+    },
+    {
+      "question": "reachability_epistemic",
+      "params": {
+        "start_node": "wan-border",
+        "src_ip": "192.0.2.1/32",
+        "dst_ip": "10.100.0.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "mode": "subset",
+        "min_rows": 1,
+        "rows": [
+          { "disposition": "accepted" }
+        ]
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "all_flows_accepted",
+        "start_node": "wan-border",
+        "src_ip": "192.0.2.1/32",
+        "dst_ip": "10.100.0.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "no_flows_accepted",
+        "start_node": "wan-border",
+        "src_ip": "192.0.2.1/32",
+        "dst_ip": "10.100.0.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "no_shadowed_filter_lines"
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "zero_undefined_references"
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "traffic_traverses_nfv",
+        "start_node": "wan-border",
+        "src_ip": "192.0.2.1",
+        "dst_ip": "10.100.0.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "nfv_node": "nfv-vfw1"
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "traffic_traverses_nfv",
+        "start_node": "wan-border",
+        "src_ip": "192.0.2.1",
+        "dst_ip": "10.100.0.10",
+        "ip_protocol": "tcp",
+        "dst_port": 23,
+        "nfv_node": "nfv-vfw1"
+      },
+      "expect": { "passed": false }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "stp_root_bridge",
+        "vlan": 10,
+        "expected_root": "dist-sw1"
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "stp_port_state",
+        "vlan": 10,
+        "node": "dist-sw1",
+        "interface": "Ethernet1",
+        "expected_role": "designated"
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "stp_port_state",
+        "vlan": 10,
+        "node": "access-sw3",
+        "interface": "GigabitEthernet0/1",
+        "expected_role": "root"
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "stp_port_state",
+        "vlan": 10,
+        "node": "access-sw3",
+        "interface": "GigabitEthernet0/2",
+        "expected_role": "blocked"
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "stateful_bidirectional_reachability",
+        "start_node": "corp-client",
+        "src_ip": "10.50.1.10",
+        "dst_ip": "10.50.2.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "vip_reaches_backends",
+        "start_node": "web-client",
+        "src_ip": "10.60.1.10",
+        "dst_ip": "203.0.115.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "expected_backends": ["10.60.3.10", "10.60.3.11"]
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "qos_class",
+        "node": "linux-qos1",
+        "interface": "eth1",
+        "src_ip": "10.60.1.10",
+        "dst_ip": "203.0.115.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "dscp": 46,
+        "expected_class": "1:10",
+        "max_priority": 1,
+        "min_rate_bps": 100000000
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "all_flows_accepted",
+        "source_question": "traceroute",
+        "start_node": "wan-border",
+        "src_ip": "192.0.2.1",
+        "dst_ip": "10.100.0.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "all_flows_accepted",
+        "start_node": "wan-border",
+        "src_ip": "192.0.2.1/32",
+        "dst_ip": "10.100.0.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": { "passed": false }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "no_flows_accepted",
+        "start_node": "wan-border",
+        "src_ip": "192.0.2.1/32",
+        "dst_ip": "10.100.0.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "passed": false }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "stp_root_bridge",
+        "vlan": 10,
+        "expected_root": "dist-sw2"
+      },
+      "expect": { "passed": false }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "stp_port_state",
+        "vlan": 10,
+        "node": "access-sw3",
+        "interface": "GigabitEthernet0/2",
+        "expected_role": "designated"
+      },
+      "expect": { "passed": false }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "stateful_bidirectional_reachability",
+        "start_node": "dmz-server",
+        "src_ip": "10.50.2.10",
+        "dst_ip": "10.50.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "passed": false }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "vip_reaches_backends",
+        "start_node": "web-client",
+        "src_ip": "10.60.1.10",
+        "dst_ip": "203.0.115.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "expected_backends": ["10.60.3.10", "10.60.3.99"]
+      },
+      "expect": { "passed": false }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "qos_class",
+        "node": "linux-qos1",
+        "interface": "eth1",
+        "src_ip": "10.60.1.10",
+        "dst_ip": "203.0.115.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "dscp": 46,
+        "expected_class": "1:20",
+        "max_priority": 1,
+        "min_rate_bps": 100000000
+      },
+      "expect": { "passed": false }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "fail_primary_sdwan_mpls_path",
+      "condition": "Shutting down GigabitEthernet0/0 (mpls) on sdwan-spoke1 forces SD-WAN path selection onto backup biz-internet (GigabitEthernet0/1)",
+      "replace_cli": {
+        "device": "sdwan-spoke1",
+        "target": "interface GigabitEthernet0/0\n  ip address 172.16.1.2 255.255.255.252\n",
+        "replacement": "interface GigabitEthernet0/0\n  ip address 172.16.1.2 255.255.255.252\n  shutdown\n"
+      },
+      "checks": [
+        {
+          "question": "sdwan_paths",
+          "params": {
+            "src_nodes": ["sdwan-spoke1"],
+            "dst_nodes": ["sdwan-hub"],
+            "edge_metrics": [
+              {
+                "src_node": "sdwan-spoke1",
+                "dst_node": "sdwan-hub",
+                "color": "biz-internet",
+                "latency_ms": 25,
+                "loss_pct_x100": 15,
+                "jitter_ms": 5
+              }
+            ]
+          },
+          "expect": {
+            "mode": "subset",
+            "row_count": 1,
+            "rows": [
+              {
+                "src_node": "sdwan-spoke1",
+                "dst_node": "sdwan-hub",
+                "selected_color": "biz-internet",
+                "selected_iface": "GigabitEthernet0/1",
+                "sla_compliant": true,
+                "used_backup": true
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "shut_stp_root_uplink",
+      "condition": "Shutting down access-sw3 GigabitEthernet0/1 causes GigabitEthernet0/2 to transition from blocked to root",
+      "replace_cli": {
+        "device": "access-sw3",
+        "target": "interface GigabitEthernet0/1\n  switchport mode trunk\n  switchport trunk allowed vlan 10\n",
+        "replacement": "interface GigabitEthernet0/1\n  switchport mode trunk\n  switchport trunk allowed vlan 10\n  shutdown\n"
+      },
+      "checks": [
+        {
+          "question": "assertions",
+          "params": {
+            "kind": "stp_root_bridge",
+            "vlan": 10,
+            "expected_root": "dist-sw1"
+          },
+          "expect": { "passed": true }
+        },
+        {
+          "question": "assertions",
+          "params": {
+            "kind": "stp_port_state",
+            "vlan": 10,
+            "node": "access-sw3",
+            "interface": "GigabitEthernet0/2",
+            "expected_role": "root"
+          },
+          "expect": { "passed": true }
+        }
+      ]
+    }
+  ]
+}
