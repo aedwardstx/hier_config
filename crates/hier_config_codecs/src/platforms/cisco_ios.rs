@@ -23,7 +23,9 @@ use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::eigrp_rip::{EigrpRedistributeEntry, EigrpSeedMetric};
 use hier_config_ir::isis::{
-    IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess,
+    IsisAddressFamily, IsisInterfaceConfig, IsisL2ToL1LeakPolicy, IsisLevel, IsisMetricStyle,
+    IsisNetAddress, IsisNetworkType, IsisProcess, IsisRedistributeProtocol, IsisRedistributeRule,
+    IsisSummaryAddress,
 };
 use hier_config_ir::primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
@@ -5417,11 +5419,14 @@ const fn format_ios_isis_level(level: IsisLevel) -> &'static str {
 }
 
 fn lower_interface_isis(trimmed: &str, iface: &mut NeutralInterface) -> bool {
-    if trimmed == "ip router isis" {
+    if trimmed == "ip router isis" || trimmed == "ipv6 router isis" {
         iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
         return true;
     }
-    if let Some(tag) = trimmed.strip_prefix("ip router isis ") {
+    if let Some(tag) = trimmed
+        .strip_prefix("ip router isis ")
+        .or_else(|| trimmed.strip_prefix("ipv6 router isis "))
+    {
         let tag = tag.trim();
         if !tag.is_empty() && !tag.contains(char::is_whitespace) {
             let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
@@ -5493,6 +5498,20 @@ fn lower_interface_isis(trimmed: &str, iface: &mut NeutralInterface) -> bool {
     false
 }
 
+fn parse_ios_isis_header(text: &str) -> Option<(String, Option<String>)> {
+    if text == "router isis" {
+        return Some((String::new(), None));
+    }
+    let rest = text.strip_prefix("router isis ")?;
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    match tokens.as_slice() {
+        [tag] => Some(((*tag).to_string(), None)),
+        ["vrf", vrf] => Some((String::new(), Some((*vrf).to_string()))),
+        [tag, "vrf", vrf] => Some(((*tag).to_string(), Some((*vrf).to_string()))),
+        _ => None,
+    }
+}
+
 fn lower_isis_process(
     tree: &Tree,
     isis_id: NodeId,
@@ -5500,25 +5519,29 @@ fn lower_isis_process(
     consumed: &mut ConsumedNodes,
 ) {
     let text = tree.arena[isis_id].text.as_ref().trim();
-    let tag = if text == "router isis" {
-        String::new()
-    } else if let Some(rest) = text.strip_prefix("router isis ") {
-        let trimmed = rest.trim();
-        if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
-            return;
-        }
-        trimmed.to_string()
-    } else {
+    let Some((tag, inline_vrf)) = parse_ios_isis_header(text) else {
         return;
     };
 
     consumed.mark(isis_id);
     let mut proc = IsisProcess::new(tag);
+    if let Some(vrf_name) = inline_vrf {
+        model.structure_references.push(StructureRef {
+            target: StructureId::new(StructureKind::Vrf, &vrf_name),
+            context: format!("router isis {} vrf", proc.tag),
+            line_text: Some(text.to_string()),
+        });
+        proc.vrf = vrf_name;
+    }
 
     for child_id in tree.arena[isis_id].children.iter() {
         let child = tree.arena[child_id].text.trim();
         if lower_isis_child(child, &mut proc, model) {
             consumed.mark(child_id);
+        } else if child == "address-family ipv6" || child == "address-family ipv6 unicast" {
+            proc.ipv6_enabled = true;
+            consumed.mark(child_id);
+            lower_isis_ipv6_af(tree, child_id, &mut proc, model, consumed);
         } else if child.starts_with("address-family ") {
             for grand_id in tree.arena[child_id].children.iter() {
                 let grand = tree.arena[grand_id].text.trim();
@@ -5534,6 +5557,264 @@ fn lower_isis_process(
     model.isis_processes.push(proc);
 }
 
+fn lower_isis_ipv6_af(
+    tree: &Tree,
+    af_id: NodeId,
+    proc: &mut IsisProcess,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for grand_id in tree.arena[af_id].children.iter() {
+        let grand = tree.arena[grand_id].text.trim();
+        if grand == "exit-address-family" {
+            consumed.mark(grand_id);
+        } else if grand == "multi-topology" {
+            proc.ipv6_multi_topology = true;
+            consumed.mark(grand_id);
+        } else if let Some(summary) = parse_ios_isis_summary(grand, true) {
+            proc.summary_addresses.push(summary);
+            consumed.mark(grand_id);
+        } else if grand.starts_with("redistribute ") {
+            if lower_isis_redistribute(grand, IsisAddressFamily::Ipv6, proc, model) {
+                consumed.mark(grand_id);
+            } else {
+                record_isis_route_map_refs(grand, &proc.tag, "redistribute", model);
+            }
+        } else if grand.starts_with("fast-reroute per-prefix ") {
+            record_isis_route_map_refs(grand, &proc.tag, "fast-reroute", model);
+        }
+    }
+}
+
+fn parse_ios_isis_metric_style(child: &str) -> Option<IsisMetricStyle> {
+    let rest = child.strip_prefix("metric-style ")?;
+    let first = rest.split_whitespace().next()?;
+    match first {
+        "narrow" => Some(IsisMetricStyle::Narrow),
+        "wide" => Some(IsisMetricStyle::Wide),
+        "transition" => Some(IsisMetricStyle::Transition),
+        _ => None,
+    }
+}
+
+fn parse_ios_isis_summary(line: &str, ipv6: bool) -> Option<IsisSummaryAddress> {
+    let rest = line
+        .strip_prefix("summary-address ")
+        .or_else(|| line.strip_prefix("summary-prefix "))?;
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if ipv6 {
+        let pfx: Ipv6Prefix = tokens.first()?.parse().ok()?;
+        let level = tokens
+            .get(1)
+            .and_then(|t| parse_ios_isis_level(t))
+            .unwrap_or(IsisLevel::Level2);
+        return Some(IsisSummaryAddress {
+            prefix: IpPrefix::V6(pfx.canonical()),
+            level,
+        });
+    }
+    if let Some(first) = tokens.first()
+        && let Ok(pfx) = first.parse::<Ipv4Prefix>()
+    {
+        let level = tokens
+            .get(1)
+            .and_then(|t| parse_ios_isis_level(t))
+            .unwrap_or(IsisLevel::Level2);
+        return Some(IsisSummaryAddress {
+            prefix: IpPrefix::V4(pfx.canonical()),
+            level,
+        });
+    }
+    if tokens.len() >= 2
+        && let Ok(ip) = tokens[0].parse::<Ipv4Addr>()
+        && let Ok(mask) = tokens[1].parse::<Ipv4Addr>()
+        && let Some(pfx_len) = ipv4_mask_to_prefix_len(mask)
+        && let Ok(pfx) = Ipv4Prefix::new(ip, pfx_len)
+    {
+        let level = tokens
+            .get(2)
+            .and_then(|t| parse_ios_isis_level(t))
+            .unwrap_or(IsisLevel::Level2);
+        return Some(IsisSummaryAddress {
+            prefix: IpPrefix::V4(pfx.canonical()),
+            level,
+        });
+    }
+    None
+}
+
+fn ipv4_mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
+    let bits = u32::from(mask);
+    let len = bits.leading_ones();
+    let expected = if len == 0 { 0 } else { !0u32 << (32 - len) };
+    (bits == expected).then(|| u8::try_from(len).ok()).flatten()
+}
+
+fn parse_ios_isis_l2_to_l1_leak(
+    tokens: &[&str],
+    default_af: IsisAddressFamily,
+    proc: &mut IsisProcess,
+    model: &mut NeutralConfig,
+    line: &str,
+) -> bool {
+    // Matches forms:
+    //   redistribute isis [ip|ipv6] level-2 into level-1 [route-map RM | distribute-list ...]
+    let mut idx = 2; // after "redistribute", "isis"
+    let mut af = default_af;
+    if tokens.get(idx) == Some(&"ip") {
+        af = IsisAddressFamily::Ipv4;
+        idx += 1;
+    } else if tokens.get(idx) == Some(&"ipv6") {
+        af = IsisAddressFamily::Ipv6;
+        idx += 1;
+    }
+    if tokens.get(idx..idx + 3) != Some(&["level-2", "into", "level-1"][..]) {
+        return false;
+    }
+    idx += 3;
+    let mut policy = IsisL2ToL1LeakPolicy {
+        address_family: af,
+        ..IsisL2ToL1LeakPolicy::default()
+    };
+    while idx < tokens.len() {
+        match tokens[idx] {
+            "route-map" if idx + 1 < tokens.len() => {
+                let name = tokens[idx + 1];
+                policy.route_map = Some(name.to_string());
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, name),
+                    context: format!("router isis {} redistribute", proc.tag),
+                    line_text: Some(line.to_string()),
+                });
+                idx += 2;
+            }
+            "distribute-list" if idx + 2 < tokens.len() && tokens[idx + 1] == "prefix-list" => {
+                let name = tokens[idx + 2];
+                policy.prefix_list = Some(name.to_string());
+                model.structure_references.push(StructureRef {
+                    target: StructureId::new(StructureKind::PrefixList, name),
+                    context: format!("router isis {} redistribute", proc.tag),
+                    line_text: Some(line.to_string()),
+                });
+                idx += 3;
+            }
+            "distribute-list" if idx + 1 < tokens.len() => {
+                let name = tokens[idx + 1];
+                policy.acl = Some(name.to_string());
+                idx += 2;
+            }
+            _ => idx += 1,
+        }
+    }
+    proc.l2_to_l1_leaks.push(policy);
+    true
+}
+
+fn parse_ios_isis_redist_tail(
+    tokens: &[&str],
+    mut idx: usize,
+) -> (IsisLevel, Option<u32>, Option<String>) {
+    let mut level = IsisLevel::Level2;
+    let mut metric = None;
+    let mut route_map = None;
+    while idx < tokens.len() {
+        if let Some(lvl) = parse_ios_isis_level(tokens[idx]) {
+            level = lvl;
+            idx += 1;
+        } else if tokens[idx] == "metric" && idx + 1 < tokens.len() {
+            metric = tokens[idx + 1].parse::<u32>().ok();
+            idx += 2;
+        } else if tokens[idx] == "route-map" && idx + 1 < tokens.len() {
+            route_map = Some(tokens[idx + 1].to_string());
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    (level, metric, route_map)
+}
+
+fn lower_isis_redistribute(
+    line: &str,
+    af: IsisAddressFamily,
+    proc: &mut IsisProcess,
+    model: &mut NeutralConfig,
+) -> bool {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 2 || tokens[0] != "redistribute" {
+        return false;
+    }
+    if tokens[1] == "isis" && parse_ios_isis_l2_to_l1_leak(&tokens, af, proc, model, line) {
+        return true;
+    }
+    record_isis_route_map_refs(line, &proc.tag, "redistribute", model);
+
+    let (protocol, source_process, tail_idx) = match tokens[1] {
+        "connected" => {
+            if af != IsisAddressFamily::Ipv6 {
+                proc.redistribute_connected = true;
+                if tokens.len() == 2 {
+                    return true;
+                }
+            }
+            (IsisRedistributeProtocol::Connected, None, 2)
+        }
+        "static" => {
+            if af != IsisAddressFamily::Ipv6 {
+                proc.redistribute_static = true;
+                if tokens.len() == 2 {
+                    return true;
+                }
+            }
+            (IsisRedistributeProtocol::Static, None, 2)
+        }
+        "bgp" => {
+            proc.redistribute_bgp = true;
+            let (src, next) = match tokens.get(2) {
+                Some(t) if t.chars().all(|c| c.is_ascii_digit()) => (Some((*t).to_string()), 3),
+                _ => (None, 2),
+            };
+            (IsisRedistributeProtocol::Bgp, src, next)
+        }
+        "ospf" | "ospfv3" => {
+            proc.redistribute_ospf = true;
+            let (src, next) = match tokens.get(2) {
+                Some(t) if t.chars().all(|c| c.is_ascii_digit()) => (Some((*t).to_string()), 3),
+                _ => (None, 2),
+            };
+            (IsisRedistributeProtocol::Ospf, src, next)
+        }
+        "isis" => {
+            // Inter-process redistribution: `redistribute isis [<src_tag>] [level-*] [metric M] [route-map RM]`
+            let (src, next) = match tokens.get(2) {
+                Some(t)
+                    if parse_ios_isis_level(t).is_none()
+                        && *t != "metric"
+                        && *t != "route-map"
+                        && *t != "ip"
+                        && *t != "ipv6" =>
+                {
+                    (Some((*t).to_string()), 3)
+                }
+                _ => (None, 2),
+            };
+            (IsisRedistributeProtocol::Isis, src, next)
+        }
+        _ => return false,
+    };
+
+    let (level, metric, route_map) = parse_ios_isis_redist_tail(&tokens, tail_idx);
+    proc.redistributions.push(IsisRedistributeRule {
+        protocol,
+        source_process,
+        level,
+        metric,
+        route_map,
+        address_family: af,
+    });
+    true
+}
+
 fn lower_isis_child(child: &str, proc: &mut IsisProcess, model: &mut NeutralConfig) -> bool {
     if let Some(net_s) = child.strip_prefix("net ")
         && let Some(net) = IsisNetAddress::parse(net_s.trim())
@@ -5545,6 +5826,14 @@ fn lower_isis_child(child: &str, proc: &mut IsisProcess, model: &mut NeutralConf
         && let Some(level) = parse_ios_isis_level(lvl_s.trim())
     {
         proc.level = level;
+        return true;
+    }
+    if let Some(style) = parse_ios_isis_metric_style(child) {
+        proc.metric_style = style;
+        return true;
+    }
+    if let Some(summary) = parse_ios_isis_summary(child, false) {
+        proc.summary_addresses.push(summary);
         return true;
     }
     if let Some(vrf_s) = child.strip_prefix("vrf ") {
@@ -5577,19 +5866,8 @@ fn lower_isis_child(child: &str, proc: &mut IsisProcess, model: &mut NeutralConf
             return true;
         }
     }
-    if child == "redistribute connected" || child.starts_with("redistribute connected ") {
-        record_isis_route_map_refs(child, &proc.tag, "redistribute", model);
-        proc.redistribute_connected = true;
-        return true;
-    }
-    if child == "redistribute static" || child.starts_with("redistribute static ") {
-        record_isis_route_map_refs(child, &proc.tag, "redistribute", model);
-        proc.redistribute_static = true;
-        return true;
-    }
     if child.starts_with("redistribute ") {
-        record_isis_route_map_refs(child, &proc.tag, "redistribute", model);
-        return false;
+        return lower_isis_redistribute(child, IsisAddressFamily::Ipv4, proc, model);
     }
     if child.starts_with("fast-reroute per-prefix ") {
         record_isis_route_map_refs(child, &proc.tag, "fast-reroute", model);
@@ -5619,9 +5897,15 @@ fn emit_interface_isis(
     let Some(cfg) = &iface.isis else {
         return Ok(());
     };
+    let v6_only = iface.ipv4_addresses.is_empty() && !iface.ipv6_addresses.is_empty();
+    let enable_prefix = if v6_only {
+        "ipv6 router isis"
+    } else {
+        "ip router isis"
+    };
     let enable_line = match cfg.process_tag.as_deref() {
-        Some(tag) if !tag.is_empty() && tag != DEFAULT_VRF => format!("ip router isis {tag}"),
-        _ => "ip router isis".to_string(),
+        Some(tag) if !tag.is_empty() && tag != DEFAULT_VRF => format!("{enable_prefix} {tag}"),
+        _ => enable_prefix.to_string(),
     };
     tree.add_child(iface_id, &enable_line, true, true)?;
     if let Some(level) = cfg.level {
@@ -5666,6 +5950,169 @@ fn emit_interface_isis(
     Ok(())
 }
 
+fn format_ios_isis_redist_rule(rule: &IsisRedistributeRule) -> String {
+    let mut parts = vec!["redistribute".to_string()];
+    match rule.protocol {
+        IsisRedistributeProtocol::Connected => parts.push("connected".to_string()),
+        IsisRedistributeProtocol::Static => parts.push("static".to_string()),
+        IsisRedistributeProtocol::Bgp => {
+            parts.push("bgp".to_string());
+            if let Some(src) = &rule.source_process {
+                parts.push(src.clone());
+            }
+        }
+        IsisRedistributeProtocol::Ospf => {
+            parts.push("ospf".to_string());
+            if let Some(src) = &rule.source_process {
+                parts.push(src.clone());
+            }
+        }
+        IsisRedistributeProtocol::Isis => {
+            parts.push("isis".to_string());
+            if let Some(src) = &rule.source_process {
+                parts.push(src.clone());
+            }
+        }
+    }
+    if rule.level != IsisLevel::Level2 {
+        parts.push(format_ios_isis_level(rule.level).to_string());
+    }
+    if let Some(m) = rule.metric {
+        parts.push("metric".to_string());
+        parts.push(m.to_string());
+    }
+    if let Some(rm) = &rule.route_map {
+        parts.push("route-map".to_string());
+        parts.push(rm.clone());
+    }
+    parts.join(" ")
+}
+
+fn format_ios_isis_leak(leak: &IsisL2ToL1LeakPolicy, ipv6_af: bool) -> String {
+    let mut parts = vec![
+        "redistribute".to_string(),
+        "isis".to_string(),
+        if ipv6_af {
+            "ipv6".to_string()
+        } else {
+            "ip".to_string()
+        },
+        "level-2".to_string(),
+        "into".to_string(),
+        "level-1".to_string(),
+    ];
+    if let Some(rm) = &leak.route_map {
+        parts.push("route-map".to_string());
+        parts.push(rm.clone());
+    }
+    if let Some(pl) = &leak.prefix_list {
+        parts.push("distribute-list".to_string());
+        parts.push("prefix-list".to_string());
+        parts.push(pl.clone());
+    }
+    if let Some(acl) = &leak.acl {
+        parts.push("distribute-list".to_string());
+        parts.push(acl.clone());
+    }
+    parts.join(" ")
+}
+
+fn emit_isis_ipv4_body(
+    tree: &mut Tree,
+    isis_id: NodeId,
+    proc: &IsisProcess,
+) -> Result<(), RenderError> {
+    for summary in &proc.summary_addresses {
+        if let IpPrefix::V4(v4) = summary.prefix {
+            let mut line = format!("summary-address {} {}", v4.addr(), v4.mask());
+            if summary.level != IsisLevel::Level2 {
+                line.push(' ');
+                line.push_str(format_ios_isis_level(summary.level));
+            }
+            tree.add_child(isis_id, &line, true, true)?;
+        }
+    }
+    let has_v4_conn_rule = proc.redistributions.iter().any(|r| {
+        r.address_family != IsisAddressFamily::Ipv6
+            && r.protocol == IsisRedistributeProtocol::Connected
+    });
+    let has_v4_static_rule = proc.redistributions.iter().any(|r| {
+        r.address_family != IsisAddressFamily::Ipv6
+            && r.protocol == IsisRedistributeProtocol::Static
+    });
+    if proc.redistribute_connected && !has_v4_conn_rule {
+        tree.add_child(isis_id, "redistribute connected", true, true)?;
+    }
+    if proc.redistribute_static && !has_v4_static_rule {
+        tree.add_child(isis_id, "redistribute static", true, true)?;
+    }
+    for rule in &proc.redistributions {
+        if rule.address_family != IsisAddressFamily::Ipv6 {
+            let line = format_ios_isis_redist_rule(rule);
+            tree.add_child(isis_id, &line, true, true)?;
+        }
+    }
+    for leak in &proc.l2_to_l1_leaks {
+        if leak.address_family != IsisAddressFamily::Ipv6 {
+            let line = format_ios_isis_leak(leak, false);
+            tree.add_child(isis_id, &line, true, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_isis_ipv6_af(
+    tree: &mut Tree,
+    isis_id: NodeId,
+    proc: &IsisProcess,
+) -> Result<(), RenderError> {
+    let has_v6_content = proc.ipv6_enabled
+        || proc.ipv6_multi_topology
+        || proc
+            .summary_addresses
+            .iter()
+            .any(|s| matches!(s.prefix, IpPrefix::V6(_)))
+        || proc
+            .redistributions
+            .iter()
+            .any(|r| r.address_family == IsisAddressFamily::Ipv6)
+        || proc
+            .l2_to_l1_leaks
+            .iter()
+            .any(|l| l.address_family == IsisAddressFamily::Ipv6);
+    if !has_v6_content {
+        return Ok(());
+    }
+    let af_id = tree.add_child(isis_id, "address-family ipv6", true, true)?;
+    if proc.ipv6_multi_topology {
+        tree.add_child(af_id, "multi-topology", true, true)?;
+    }
+    for summary in &proc.summary_addresses {
+        if let IpPrefix::V6(v6) = summary.prefix {
+            let mut line = format!("summary-prefix {v6}");
+            if summary.level != IsisLevel::Level2 {
+                line.push(' ');
+                line.push_str(format_ios_isis_level(summary.level));
+            }
+            tree.add_child(af_id, &line, true, true)?;
+        }
+    }
+    for rule in &proc.redistributions {
+        if rule.address_family == IsisAddressFamily::Ipv6 {
+            let line = format_ios_isis_redist_rule(rule);
+            tree.add_child(af_id, &line, true, true)?;
+        }
+    }
+    for leak in &proc.l2_to_l1_leaks {
+        if leak.address_family == IsisAddressFamily::Ipv6 {
+            let line = format_ios_isis_leak(leak, true);
+            tree.add_child(af_id, &line, true, true)?;
+        }
+    }
+    tree.add_child(af_id, "exit-address-family", true, true)?;
+    Ok(())
+}
+
 fn emit_isis_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for proc in &model.isis_processes {
         let header = if proc.tag.is_empty() || proc.tag == DEFAULT_VRF {
@@ -5688,6 +6135,14 @@ fn emit_isis_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
                 true,
             )?;
         }
+        if proc.metric_style != IsisMetricStyle::Wide {
+            tree.add_child(
+                isis_id,
+                &format!("metric-style {}", proc.metric_style.as_str()),
+                true,
+                true,
+            )?;
+        }
         if proc.passive_interface_default {
             tree.add_child(isis_id, "passive-interface default", true, true)?;
         }
@@ -5702,12 +6157,8 @@ fn emit_isis_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
                 true,
             )?;
         }
-        if proc.redistribute_connected {
-            tree.add_child(isis_id, "redistribute connected", true, true)?;
-        }
-        if proc.redistribute_static {
-            tree.add_child(isis_id, "redistribute static", true, true)?;
-        }
+        emit_isis_ipv4_body(tree, isis_id, proc)?;
+        emit_isis_ipv6_af(tree, isis_id, proc)?;
     }
     Ok(())
 }

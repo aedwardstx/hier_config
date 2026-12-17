@@ -1337,6 +1337,67 @@ impl TestFiltersQuestion {
         self
     }
 
+    /// Validates that port constraints (`src_port` / `dst_port`) on [`Self::flow`]
+    /// are paired with a port-bearing IP protocol (`TCP` = 6, `UDP` = 17, or
+    /// `SCTP` = 132).
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::InvalidParameter`] with an actionable diagnostic
+    /// when non-zero ports are supplied for a non-TCP/UDP/SCTP protocol.
+    pub fn validate(&self) -> Result<(), QuestionError> {
+        if let Some(msg) = flow_port_protocol_diagnostic(self.flow) {
+            return Err(QuestionError::InvalidParameter(msg));
+        }
+        Ok(())
+    }
+
+    /// Validates a [`HeaderConstraint`] intended for `testFilters`, rejecting
+    /// port constraints (`src_ports` / `dst_ports`) that do not narrow
+    /// `ip_protocols` exclusively to `TCP` (6), `UDP` (17), or `SCTP` (132).
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::InvalidParameter`] with an actionable diagnostic
+    /// when ports are constrained without narrowing IP protocols to TCP/UDP/SCTP.
+    pub fn validate_header_constraint(headers: &HeaderConstraint) -> Result<(), QuestionError> {
+        let has_ports = !headers.src_ports.is_empty() || !headers.dst_ports.is_empty();
+        if !has_ports {
+            return Ok(());
+        }
+        if headers.ip_protocols.is_empty() {
+            return Err(QuestionError::InvalidParameter(
+                "testFilters port constraint (src_ports/dst_ports) requires narrowing \
+                 ip_protocols to TCP (6), UDP (17), or SCTP (132)"
+                    .to_string(),
+            ));
+        }
+        let non_port_protos: Vec<u8> = headers
+            .ip_protocols
+            .iter()
+            .copied()
+            .filter(|&p| !is_port_bearing_protocol(p))
+            .collect();
+        if !non_port_protos.is_empty() {
+            return Err(QuestionError::InvalidParameter(format!(
+                "testFilters port constraint (src_ports/dst_ports) is incompatible with \
+                 IP protocol(s) {non_port_protos:?}; narrow ip_protocols to TCP (6), UDP (17), or SCTP (132)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates [`Self::flow`] via [`Self::validate`] and then evaluates matching ACLs.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::InvalidParameter`] if port constraints are given
+    /// without narrowing `ip_protocol` to `TCP` (6), `UDP` (17), or `SCTP` (132).
+    pub fn execute_checked(
+        &self,
+        snapshot: &NetworkSnapshot,
+    ) -> Result<AnswerTable, QuestionError> {
+        self.validate()?;
+        Ok(self.execute(snapshot))
+    }
+
     /// Evaluates matching ACLs across `snapshot` and returns a sorted [`AnswerTable`].
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let columns = vec![
@@ -1347,8 +1408,10 @@ impl TestFiltersQuestion {
             AnswerColumn::new("matched_line", AnswerColumnType::Integer),
             AnswerColumn::new("matched_line_name", AnswerColumnType::String),
             AnswerColumn::new("flow", AnswerColumnType::Object),
+            AnswerColumn::new("diagnostic", AnswerColumnType::String),
         ];
 
+        let diagnostic = flow_port_protocol_diagnostic(self.flow);
         let is_v4 = matches!(
             (self.flow.src_ip, self.flow.dst_ip),
             (IpAddr::V4(_), IpAddr::V4(_))
@@ -1379,7 +1442,8 @@ impl TestFiltersQuestion {
                             .with_value("action", acl_action_name(res.action))
                             .with_value("matched_line", res.matched_line)
                             .with_value("matched_line_name", res.matched_line_name)
-                            .with_value("flow", flow_val.clone()),
+                            .with_value("flow", flow_val.clone())
+                            .with_value("diagnostic", diagnostic.clone()),
                     );
                 }
             }
@@ -1398,13 +1462,31 @@ impl TestFiltersQuestion {
                             .with_value("action", acl_action_name(res.action))
                             .with_value("matched_line", res.matched_line)
                             .with_value("matched_line_name", res.matched_line_name)
-                            .with_value("flow", flow_val.clone()),
+                            .with_value("flow", flow_val.clone())
+                            .with_value("diagnostic", diagnostic.clone()),
                     );
                 }
             }
         }
 
         AnswerTable::new("test_filters", columns).with_rows(rows)
+    }
+}
+
+const fn is_port_bearing_protocol(ip_protocol: u8) -> bool {
+    matches!(ip_protocol, 6 | 17 | 132)
+}
+
+fn flow_port_protocol_diagnostic(flow: Flow) -> Option<String> {
+    let has_ports = flow.src_port != 0 || flow.dst_port != 0;
+    if has_ports && !is_port_bearing_protocol(flow.ip_protocol) {
+        Some(format!(
+            "port constraint (src_port={}, dst_port={}) given without narrowing ip_protocol \
+             (currently {}); narrow ip_protocol to TCP (6), UDP (17), or SCTP (132)",
+            flow.src_port, flow.dst_port, flow.ip_protocol
+        ))
+    } else {
+        None
     }
 }
 
@@ -4017,6 +4099,7 @@ impl InterfacePropertiesQuestion {
         let columns = vec![
             AnswerColumn::new("node", AnswerColumnType::String),
             AnswerColumn::new("interface", AnswerColumnType::String),
+            AnswerColumn::new("interface_type", AnswerColumnType::String),
             AnswerColumn::new("active", AnswerColumnType::Boolean),
             AnswerColumn::new("vrf", AnswerColumnType::String),
             AnswerColumn::new("description", AnswerColumnType::String),
@@ -4070,6 +4153,7 @@ impl InterfacePropertiesQuestion {
                     AnswerRow::new()
                         .with_value("node", node_name.clone())
                         .with_value("interface", iface_name.clone())
+                        .with_value("interface_type", classify_interface_type(iface_name, iface))
                         .with_value("active", iface.enabled)
                         .with_value("vrf", effective_vrf)
                         .with_value("description", iface.description.clone())
@@ -4094,6 +4178,98 @@ impl InterfacePropertiesQuestion {
 
         AnswerTable::new("interface_properties", columns).with_rows(rows)
     }
+}
+
+fn has_prefix_followed_by_digit(lower: &str, prefix: &str) -> bool {
+    lower
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|ch| ch.is_ascii_digit())
+}
+
+fn is_loopback_interface_name(lower: &str) -> bool {
+    if lower.starts_with("loopback") {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("lo") {
+        return rest.is_empty()
+            || rest.starts_with('.')
+            || rest.chars().next().is_some_and(|ch| ch.is_ascii_digit());
+    }
+    false
+}
+
+fn is_tunnel_interface_name(lower: &str) -> bool {
+    const TUNNEL_PREFIXES: &[&str] = &[
+        "tunnel", "tun", "gre", "ipsec", "vti", "nve", "vxlan", "gr-", "ip-", "lt-", "st0",
+    ];
+    TUNNEL_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn is_svi_interface_name(lower: &str) -> bool {
+    const SVI_PREFIXES: &[&str] = &["vlan", "irb", "bvi", "bdi", "rvi"];
+    SVI_PREFIXES.iter().any(|p| lower.starts_with(p)) || has_prefix_followed_by_digit(lower, "ve")
+}
+
+fn is_lag_interface_name(lower: &str) -> bool {
+    const LAG_PREFIXES: &[&str] = &[
+        "port-channel",
+        "bundle-ether",
+        "bond",
+        "bridge-aggregation",
+        "eth-trunk",
+        "lag",
+        "trk",
+    ];
+    LAG_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || has_prefix_followed_by_digit(lower, "po")
+        || has_prefix_followed_by_digit(lower, "be")
+        || has_prefix_followed_by_digit(lower, "ae")
+}
+
+fn is_virtual_interface_name(lower: &str) -> bool {
+    const VIRTUAL_PREFIXES: &[&str] = &[
+        "null",
+        "discard",
+        "virtual",
+        "veth",
+        "dummy",
+        "bridge",
+        "br",
+        "docker",
+        "self",
+        "mgmt",
+        "management",
+        "fxp",
+        "em",
+    ];
+    VIRTUAL_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn classify_interface_type(
+    iface_name: &str,
+    iface: &hier_config_ir::NeutralInterface,
+) -> &'static str {
+    let lower = iface_name.trim().to_ascii_lowercase();
+    if is_loopback_interface_name(&lower) {
+        return "loopback";
+    }
+    if iface.tunnel.is_some() || is_tunnel_interface_name(&lower) {
+        return "tunnel";
+    }
+    if is_svi_interface_name(&lower) {
+        return "svi";
+    }
+    if lower.contains('.') {
+        return "subinterface";
+    }
+    if is_lag_interface_name(&lower) {
+        return "lag";
+    }
+    if is_virtual_interface_name(&lower) {
+        return "virtual";
+    }
+    "physical"
 }
 
 // ============================================================================
@@ -4145,15 +4321,14 @@ impl UndefinedReferencesQuestion {
             if !matches_filter_list(&self.nodes, node_name) {
                 continue;
             }
-            for sref in &device.model.structure_references {
+            let (f5_trunks, effective_refs) = effective_structure_analysis(device);
+            for sref in &effective_refs {
                 if !self.structure_kinds.is_empty()
                     && !self.structure_kinds.contains(&sref.target.kind)
                 {
                     continue;
                 }
-                if !device.model.defined_structures.contains(&sref.target)
-                    && !device.model.dormant_structures.contains(&sref.target)
-                {
+                if !is_effective_structure_defined(device, &f5_trunks, &sref.target) {
                     rows.push(
                         AnswerRow::new()
                             .with_value("node", node_name.clone())
@@ -4213,24 +4388,34 @@ impl UnusedStructuresQuestion {
             if !matches_filter_list(&self.nodes, node_name) {
                 continue;
             }
-            let referenced: BTreeSet<&StructureId> = device
-                .model
-                .structure_references
-                .iter()
-                .map(|r| &r.target)
-                .collect();
+            let (f5_trunks, effective_refs) = effective_structure_analysis(device);
+            let mut referenced: BTreeSet<StructureId> = BTreeSet::new();
+            for sref in &effective_refs {
+                referenced.insert(sref.target.clone());
+                if sref.target.kind == StructureKind::Interface {
+                    let norm = strip_f5_partition(&sref.target.name);
+                    if norm != sref.target.name {
+                        referenced.insert(StructureId::new(StructureKind::Interface, norm));
+                    }
+                }
+            }
 
-            let mut unused: BTreeSet<&StructureId> = BTreeSet::new();
-            for defined in &device.model.defined_structures {
-                if !referenced.contains(defined) {
-                    unused.insert(defined);
+            let mut unused: BTreeSet<StructureId> = BTreeSet::new();
+            for defined in device
+                .model
+                .defined_structures
+                .iter()
+                .chain(f5_trunks.iter())
+            {
+                if !is_structure_referenced(&referenced, defined) {
+                    unused.insert(defined.clone());
                 }
             }
             for dormant in &device.model.dormant_structures {
-                unused.insert(dormant);
+                unused.insert(dormant.clone());
             }
 
-            for structure in unused {
+            for structure in &unused {
                 if !self.structure_kinds.is_empty()
                     && !self.structure_kinds.contains(&structure.kind)
                 {
@@ -4247,6 +4432,341 @@ impl UnusedStructuresQuestion {
 
         AnswerTable::new("unused_structures", columns).with_rows(rows)
     }
+}
+
+/// Returns `true` when `target` is a Cisco Catalyst system-predefined `CoPP` ACL
+/// (e.g. `system-cpp-police-*`, `system-cpp-default`) that is implicitly present
+/// on the device without an explicit `ip access-list` stanza (#8653).
+pub(crate) fn is_system_predefined_structure(target: &StructureId) -> bool {
+    matches!(target.kind, StructureKind::Ipv4Acl | StructureKind::Ipv6Acl)
+        && target
+            .name
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("system-cpp-")
+}
+
+/// Strips a leading F5 BIG-IP partition prefix such as `/Common/` from `name`.
+pub(crate) fn strip_f5_partition(name: &str) -> &str {
+    let trimmed = name.trim();
+    if let Some(rest) = trimmed.strip_prefix('/')
+        && let Some((_, leaf)) = rest.split_once('/')
+    {
+        return leaf;
+    }
+    trimmed
+}
+
+fn is_f5_physical_port_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let has_digit = trimmed.chars().any(|ch| ch.is_ascii_digit());
+    let has_sep = trimmed.contains('.') || trimmed.contains('/');
+    let all_port_chars = trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '/' | '-'));
+    has_digit && has_sep && all_port_chars
+}
+
+fn is_f5_vlan_keyword(token: &str) -> bool {
+    matches!(
+        token,
+        "interfaces" | "tagged" | "untagged" | "tag-mode" | "{" | "}" | "none"
+    )
+}
+
+fn extract_f5_trunk_structures(
+    device: &hier_config_ir::NeutralDeviceConfig,
+) -> (BTreeSet<StructureId>, Vec<hier_config_ir::StructureRef>) {
+    let mut defined_trunks = BTreeSet::new();
+    let mut trunk_refs = Vec::new();
+    let tree = &device.residual.tree;
+
+    for id in tree.descendants(tree.root) {
+        let path = tree.path(id);
+        let Some(last) = path.last().map(|s| s.trim()) else {
+            continue;
+        };
+        if let Some(rest) = last.strip_prefix("net trunk ") {
+            if let Some(raw_name) = rest.split_whitespace().next() {
+                let name = strip_f5_partition(raw_name.trim_end_matches('{'));
+                if !name.is_empty() {
+                    defined_trunks.insert(StructureId::new(StructureKind::Interface, name));
+                }
+            }
+            continue;
+        }
+        collect_f5_vlan_trunk_ref(&path, last, &mut trunk_refs);
+    }
+
+    for (iface_name, iface) in &device.model.interfaces {
+        if let Some(bundle) = &iface.bundle_id {
+            let norm = strip_f5_partition(bundle);
+            let target = StructureId::new(StructureKind::Interface, norm);
+            let known_trunk = defined_trunks.contains(&target)
+                || device.model.defined_structures.contains(&target);
+            if known_trunk {
+                trunk_refs.push(hier_config_ir::StructureRef {
+                    target,
+                    context: format!("interface:{iface_name}:bundle_id"),
+                    line_text: Some(format!("bundle_id {bundle}")),
+                });
+            }
+        }
+    }
+
+    (defined_trunks, trunk_refs)
+}
+
+fn collect_f5_vlan_trunk_ref(
+    path: &[String],
+    last: &str,
+    trunk_refs: &mut Vec<hier_config_ir::StructureRef>,
+) {
+    let Some(vlan_hdr) = path.iter().find(|seg| seg.trim().starts_with("net vlan ")) else {
+        return;
+    };
+    let vlan_name = vlan_hdr
+        .trim()
+        .strip_prefix("net vlan ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .map_or("vlan", |s| strip_f5_partition(s.trim_end_matches('{')));
+
+    let in_interfaces = path.iter().any(|seg| seg.trim().starts_with("interfaces"));
+    if !in_interfaces {
+        return;
+    }
+
+    // Handle inline `interfaces { trunk1 { tagged } }` as well as nested `interfaces {` -> `trunk1 {`.
+    let candidate = if let Some(rest) = last.strip_prefix("interfaces") {
+        rest.trim()
+            .trim_start_matches('{')
+            .split_whitespace()
+            .next()
+    } else {
+        last.split_whitespace().next()
+    };
+
+    let Some(raw_tok) = candidate else {
+        return;
+    };
+    let cleaned = raw_tok.trim_matches(|ch| ch == '{' || ch == '}');
+    let name = strip_f5_partition(cleaned);
+    if name.is_empty() || is_f5_vlan_keyword(name) || is_f5_physical_port_name(name) {
+        return;
+    }
+    trunk_refs.push(hier_config_ir::StructureRef {
+        target: StructureId::new(StructureKind::Interface, name),
+        context: format!("f5_vlan:{vlan_name}:interfaces"),
+        line_text: Some(last.to_string()),
+    });
+}
+
+fn is_literal_community(token: &str) -> bool {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let is_numeric_colon =
+        trimmed.contains(':') && trimmed.chars().all(|ch| ch.is_ascii_digit() || ch == ':');
+    if is_numeric_colon {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "no-export"
+            | "no-advertise"
+            | "local-as"
+            | "no-export-subconfed"
+            | "internet"
+            | "graceful-shutdown"
+            | "blackhole"
+            | "none"
+    )
+}
+
+fn collect_route_policy_references(
+    model: &hier_config_ir::NeutralConfig,
+) -> Vec<hier_config_ir::StructureRef> {
+    let mut refs = Vec::new();
+    for (policy_name, policy) in &model.route_policies {
+        for stmt in &policy.statements {
+            for pl in stmt
+                .match_prefix_lists
+                .iter()
+                .chain(stmt.match_not_prefix_lists.iter())
+            {
+                refs.push(hier_config_ir::StructureRef {
+                    target: StructureId::new(StructureKind::PrefixList, pl.clone()),
+                    context: format!("route_policy:{policy_name}:match_prefix_list"),
+                    line_text: Some(format!("match ip address prefix-list {pl}")),
+                });
+            }
+            for asp in &stmt.match_as_path_lists {
+                refs.push(hier_config_ir::StructureRef {
+                    target: StructureId::new(StructureKind::AsPathAccessList, asp.clone()),
+                    context: format!("route_policy:{policy_name}:match_as_path_list"),
+                    line_text: Some(format!("match as-path {asp}")),
+                });
+            }
+            for comm in stmt
+                .match_communities
+                .iter()
+                .chain(stmt.match_not_communities.iter())
+                .chain(stmt.delete_communities.iter())
+            {
+                if model.community_lists.contains_key(comm) || !is_literal_community(comm) {
+                    refs.push(hier_config_ir::StructureRef {
+                        target: StructureId::new(StructureKind::CommunityList, comm.clone()),
+                        context: format!("route_policy:{policy_name}:match_community_list"),
+                        line_text: Some(format!("match community {comm}")),
+                    });
+                }
+            }
+            for acl in &stmt.match_acls {
+                let kind =
+                    if model.ipv6_acls.contains_key(acl) && !model.ipv4_acls.contains_key(acl) {
+                        StructureKind::Ipv6Acl
+                    } else {
+                        StructureKind::Ipv4Acl
+                    };
+                refs.push(hier_config_ir::StructureRef {
+                    target: StructureId::new(kind, acl.clone()),
+                    context: format!("route_policy:{policy_name}:match_acl"),
+                    line_text: Some(format!("match ip address {acl}")),
+                });
+            }
+            if let Some(sub) = &stmt.call_policy {
+                refs.push(hier_config_ir::StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, sub.clone()),
+                    context: format!("route_policy:{policy_name}:call_policy"),
+                    line_text: Some(format!("call {sub}")),
+                });
+            }
+            for iface in &stmt.match_interfaces {
+                refs.push(hier_config_ir::StructureRef {
+                    target: StructureId::new(StructureKind::Interface, iface.clone()),
+                    context: format!("route_policy:{policy_name}:match_interface"),
+                    line_text: Some(format!("match interface {iface}")),
+                });
+            }
+        }
+    }
+    refs
+}
+
+fn push_unique_ref(
+    out: &mut Vec<hier_config_ir::StructureRef>,
+    seen: &mut BTreeSet<(StructureKind, String)>,
+    sref: hier_config_ir::StructureRef,
+) {
+    let norm_name = if sref.target.kind == StructureKind::Interface {
+        strip_f5_partition(&sref.target.name).to_string()
+    } else {
+        sref.target.name.clone()
+    };
+    if seen.insert((sref.target.kind, norm_name)) {
+        out.push(sref);
+    }
+}
+
+/// Computes effective F5 BIG-IP trunk definitions (#8926) and complete structure
+/// references including routing-policy references (#3367) for `device`.
+pub(crate) fn effective_structure_analysis(
+    device: &hier_config_ir::NeutralDeviceConfig,
+) -> (BTreeSet<StructureId>, Vec<hier_config_ir::StructureRef>) {
+    let (f5_trunks, f5_refs) = extract_f5_trunk_structures(device);
+    let mut out = device.model.structure_references.clone();
+    let mut seen: BTreeSet<(StructureKind, String)> = BTreeSet::new();
+    for existing in &out {
+        let norm_name = if existing.target.kind == StructureKind::Interface {
+            strip_f5_partition(&existing.target.name).to_string()
+        } else {
+            existing.target.name.clone()
+        };
+        seen.insert((existing.target.kind, norm_name));
+    }
+    for sref in collect_route_policy_references(&device.model) {
+        push_unique_ref(&mut out, &mut seen, sref);
+    }
+    for sref in f5_refs {
+        push_unique_ref(&mut out, &mut seen, sref);
+    }
+    (f5_trunks, out)
+}
+
+fn is_defined_in_model_tables(model: &hier_config_ir::NeutralConfig, target: &StructureId) -> bool {
+    let name = &target.name;
+    match target.kind {
+        StructureKind::Ipv4Acl => model.ipv4_acls.contains_key(name),
+        StructureKind::Ipv6Acl => model.ipv6_acls.contains_key(name),
+        StructureKind::PrefixList => model.prefix_lists.contains_key(name),
+        StructureKind::RoutePolicy => model.route_policies.contains_key(name),
+        StructureKind::Vrf => model.vrfs.contains_key(name),
+        StructureKind::Vlan => name
+            .parse::<u16>()
+            .is_ok_and(|vid| model.vlans.contains_key(&vid)),
+        StructureKind::Interface => {
+            model.interfaces.contains_key(name)
+                || model.interfaces.contains_key(strip_f5_partition(name))
+        }
+        StructureKind::NetworkObjectGroup => {
+            model.network_object_groups.contains_key(name.as_str())
+        }
+        StructureKind::ServiceObjectGroup => {
+            model.service_object_groups.contains_key(name.as_str())
+        }
+        StructureKind::CommunityList => model.community_lists.contains_key(name),
+        StructureKind::AsPathAccessList => model.as_path_lists.contains_key(name),
+        StructureKind::NatPool => model.nat_pools.contains_key(name),
+        StructureKind::PbrPolicy => model.pbr_policies.contains_key(name),
+        StructureKind::SecurityZone => model.security_zones.contains_key(name),
+        StructureKind::FirewallPolicy => model.zone_policies.iter().any(|r| &r.name == name),
+        StructureKind::LbPool => model.lb_pools.contains_key(name),
+        StructureKind::VirtualServer => model.virtual_servers.contains_key(name),
+        StructureKind::NacUserRole => model.nac_user_roles.contains_key(name),
+    }
+}
+
+/// Returns `true` when `target` resolves to an explicitly defined, dormant,
+/// F5 BIG-IP trunk, model-table, or system-predefined structure (#8653, #8926, #3367).
+pub(crate) fn is_effective_structure_defined(
+    device: &hier_config_ir::NeutralDeviceConfig,
+    f5_trunks: &BTreeSet<StructureId>,
+    target: &StructureId,
+) -> bool {
+    if is_system_predefined_structure(target) {
+        return true;
+    }
+    if device.model.defined_structures.contains(target)
+        || device.model.dormant_structures.contains(target)
+        || f5_trunks.contains(target)
+    {
+        return true;
+    }
+    if target.kind == StructureKind::Interface {
+        let norm = StructureId::new(StructureKind::Interface, strip_f5_partition(&target.name));
+        if device.model.defined_structures.contains(&norm) || f5_trunks.contains(&norm) {
+            return true;
+        }
+    }
+    is_defined_in_model_tables(&device.model, target)
+}
+
+fn is_structure_referenced(referenced: &BTreeSet<StructureId>, defined: &StructureId) -> bool {
+    if referenced.contains(defined) {
+        return true;
+    }
+    if defined.kind == StructureKind::Interface {
+        let norm = StructureId::new(StructureKind::Interface, strip_f5_partition(&defined.name));
+        if referenced.contains(&norm) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

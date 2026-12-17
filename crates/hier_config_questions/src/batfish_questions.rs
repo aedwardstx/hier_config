@@ -499,6 +499,7 @@ impl BgpRibQuestion {
             AnswerColumn::new("vrf", AnswerColumnType::String),
             AnswerColumn::new("network", AnswerColumnType::String),
             AnswerColumn::new("status", AnswerColumnType::String),
+            AnswerColumn::new("best_path", AnswerColumnType::Boolean),
             AnswerColumn::new("protocol", AnswerColumnType::String),
             AnswerColumn::new("next_hop_ip", AnswerColumnType::String),
             AnswerColumn::new("weight", AnswerColumnType::Integer),
@@ -576,8 +577,13 @@ impl BgpRibQuestion {
                 best_routes.push(best);
             }
 
-            for route in &best_routes {
-                rows.push(bgp_route_row(node, vrf, route, "BEST"));
+            let single_best = loc_map.and_then(|m| m.get(&prefix));
+            let best_idx = single_best
+                .and_then(|best| best_routes.iter().position(|r| *r == best))
+                .unwrap_or(0);
+
+            for (idx, route) in best_routes.iter().enumerate() {
+                rows.push(bgp_route_row(node, vrf, route, "BEST", idx == best_idx));
             }
 
             if self.include_backup
@@ -585,7 +591,7 @@ impl BgpRibQuestion {
             {
                 for cand in candidates {
                     if !best_routes.contains(&cand) {
-                        rows.push(bgp_route_row(node, vrf, cand, "BACKUP"));
+                        rows.push(bgp_route_row(node, vrf, cand, "BACKUP", false));
                     }
                 }
             }
@@ -593,7 +599,13 @@ impl BgpRibQuestion {
     }
 }
 
-fn bgp_route_row(node: &str, vrf: &str, route: &BgpRoute, status: &str) -> AnswerRow {
+fn bgp_route_row(
+    node: &str,
+    vrf: &str,
+    route: &BgpRoute,
+    status: &str,
+    best_path: bool,
+) -> AnswerRow {
     let proto = if route.locally_originated {
         "local"
     } else if route.is_ebgp {
@@ -618,6 +630,7 @@ fn bgp_route_row(node: &str, vrf: &str, route: &BgpRoute, status: &str) -> Answe
         .with_value("vrf", vrf)
         .with_value("network", route.prefix.to_string())
         .with_value("status", status)
+        .with_value("best_path", best_path)
         .with_value("protocol", proto)
         .with_value("next_hop_ip", route.next_hop.to_string())
         .with_value("weight", i64::from(route.weight))

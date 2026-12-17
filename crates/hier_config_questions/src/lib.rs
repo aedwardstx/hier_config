@@ -27,10 +27,10 @@ pub mod unknowns;
 pub mod vrrp_and_compat_questions;
 
 pub use analysis_questions::{
-    BidirectionalReachabilityQuestion, CompareFiltersQuestion, DetectLoopsQuestion,
-    FilterTableQuestion, FindMatchingFilterLinesQuestion, LoopbackMultipathConsistencyQuestion,
-    MultipathConsistencyQuestion, PrefixTracerQuestion, SubnetMultipathConsistencyQuestion,
-    TableFilterOp, TablePredicate,
+    BidirectionalReachabilityQuestion, CompareFiltersQuestion, DestinationReachabilityQuestion,
+    DetectLoopsQuestion, FilterTableQuestion, FindMatchingFilterLinesQuestion,
+    LoopbackMultipathConsistencyQuestion, MultipathConsistencyQuestion, PrefixTracerQuestion,
+    SubnetMultipathConsistencyQuestion, TableFilterOp, TablePredicate,
 };
 pub use answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
 pub use assertions::{
