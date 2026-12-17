@@ -683,6 +683,68 @@ impl BddArena {
         Some(assignment)
     }
 
+    /// Returns `true` if `id` is satisfiable and uniquely fixes all `total_vars`
+    /// variables `0..total_vars` to a single concrete assignment (singleton minterm) (#7511).
+    #[must_use]
+    pub fn is_singleton(&self, id: BddId, total_vars: u16) -> bool {
+        if id.is_false() {
+            return false;
+        }
+        let mut curr = id;
+        let mut fixed = 0u16;
+        while let Some((var, low, high)) = self.node(curr) {
+            if var >= total_vars {
+                return false;
+            }
+            if low.is_false() && !high.is_false() {
+                fixed += 1;
+                curr = high;
+            } else if high.is_false() && !low.is_false() {
+                fixed += 1;
+                curr = low;
+            } else {
+                return false;
+            }
+        }
+        curr.is_true() && fixed == total_vars
+    }
+
+    /// Applies an ordered list of preference constraints to `bdd`, keeping each
+    /// preference whose conjunction with the current set is satisfiable, and
+    /// short-circuiting early as soon as `bdd` is narrowed to a single concrete
+    /// assignment over `total_vars` variables (or is unsatisfiable) (#7511).
+    ///
+    /// Returns `(refined_bdd, preferences_evaluated)`.
+    ///
+    /// # Errors
+    /// Returns [`BddLimitError`] if allocating new nodes would exceed `max_nodes`.
+    pub fn apply_ordered_preferences(
+        &mut self,
+        bdd: BddId,
+        preferences: &[BddId],
+        total_vars: u16,
+    ) -> Result<(BddId, usize), BddLimitError> {
+        if bdd.is_false() {
+            return Ok((BddId::FALSE, 0));
+        }
+        let mut current = bdd;
+        let mut evaluated = 0usize;
+        for &pref in preferences {
+            if total_vars > 0 && self.is_singleton(current, total_vars) {
+                break;
+            }
+            evaluated += 1;
+            if pref.is_true() || pref.is_false() {
+                continue;
+            }
+            let candidate = self.and(current, pref)?;
+            if !candidate.is_false() {
+                current = candidate;
+            }
+        }
+        Ok((current, evaluated))
+    }
+
     /// Evaluates `id` under a concrete variable assignment.
     pub fn eval(&self, id: BddId, assignment: impl Fn(BddVar) -> bool) -> bool {
         let mut curr = id;

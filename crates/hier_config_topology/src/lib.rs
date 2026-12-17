@@ -31,9 +31,10 @@ pub mod stp;
 
 pub use acl_intern::{AclMemoryStats, FleetPolicyStats, FleetPolicyStore, SnapshotAclCache};
 pub use advanced::{
-    FhrpActiveOwner, IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, match_vlan_rewrite_pairs,
+    FhrpActiveOwner, IpOwners, MlagPeerPair, TunnelEdge, VxlanEdge, failed_ipsec_tunnel_interfaces,
+    is_ipsec_tunnel_operationally_up, is_underlay_ip_reachable_fast, match_vlan_rewrite_pairs,
     resolve_fhrp_active_owners, resolve_vtep_ip, synthesize_mlag_pairs, synthesize_tunnel_edges,
-    synthesize_tunnel_l3_edges, synthesize_vxlan_edges,
+    synthesize_tunnel_edges_with_reachability, synthesize_tunnel_l3_edges, synthesize_vxlan_edges,
 };
 pub use fact_bundle::{
     ArpEntry, DeviceFactBundle, EndpointLocation, FactBundleReport, InterfaceOperStatus,
@@ -46,7 +47,8 @@ pub use isp::{
 };
 pub use layer1::{Layer1Edge, Layer1Topology, canonicalize_interface_name};
 pub use layer2::{
-    BroadcastDomainBoundary, Layer2Edge, Layer2Node, Layer2Topology, is_l3_boundary_interface,
+    BroadcastDomainBoundary, EffectiveSwitchportSettings, Layer2Edge, Layer2Node, Layer2Topology,
+    effective_switchport_settings, is_l3_boundary_interface, is_svi_operationally_up,
 };
 pub use layer3::{Layer3Edge, Layer3Topology};
 pub use nfv_sdwan::{
@@ -55,7 +57,8 @@ pub use nfv_sdwan::{
 };
 pub use snapshot::{
     DeviceModelingCoverage, DeviceSource, ExternalBgpAnnouncement, HostEndpoint,
-    IsdbServiceEndpoint, ModelingCoverageSummary, NetworkSnapshot, NodeInterface,
-    RuntimeResolutions, SnapshotFileParseStatus, SynthesizedTopology,
+    InterfaceDependency, InterfaceDependencyType, IsdbServiceEndpoint, ModelingCoverageSummary,
+    NetworkSnapshot, NodeInterface, RuntimeResolutions, SnapshotFileParseStatus,
+    SynthesizedTopology,
 };
 pub use stp::{StpPortRole, StpPortState, StpTopology, StpVlanTopology};

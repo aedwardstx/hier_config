@@ -6,10 +6,12 @@ use std::net::IpAddr;
 
 use hier_config_ir::firewall::ApplicationGroup;
 use hier_config_ir::{
-    AclAction, IpPrefix, IpProtocol, NeutralConfig, PortRange as IrPortRange, SecurityZone,
-    ServiceObjectEntry, WebfilterUrlAction, ZonePolicyRule, resolve_firewall_application,
+    AclAction, IpPrefix, IpProtocol, NatDirection, NeutralConfig, PortRange as IrPortRange,
+    SecurityZone, ServiceObjectEntry, WebfilterUrlAction, ZonePolicyRule,
+    resolve_firewall_application,
 };
 use hier_config_topology::{IsdbServiceEndpoint, RuntimeResolutions};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::acl::ShadowedLine;
@@ -106,7 +108,16 @@ impl FirewallSessionEntry {
         if !zones_match || !l3_proto_match {
             return false;
         }
-        if matches!(self.ip_protocol, 6 | 17) {
+        if self.ip_protocol == 6 {
+            let bits = return_flow.tcp_flags.bits();
+            // Reject unsolicited pure TCP SYN (SYN without ACK) as a stateful return packet (#8904).
+            let is_unsolicited_syn = (bits & TcpFlags::SYN) != 0 && (bits & TcpFlags::ACK) == 0;
+            if is_unsolicited_syn {
+                return false;
+            }
+            return self.src_port == return_flow.dst_port && self.dst_port == return_flow.src_port;
+        }
+        if self.ip_protocol == 17 {
             self.src_port == return_flow.dst_port && self.dst_port == return_flow.src_port
         } else {
             true
@@ -114,10 +125,34 @@ impl FirewallSessionEntry {
     }
 }
 
+/// A stateful NAT translation session recorded during forward traversal so reverse
+/// traffic in bidirectional reachability cleanly undoes SNAT/DNAT (#8859).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NatSessionEntry {
+    /// Device name where the forward NAT translation occurred.
+    pub node: String,
+    /// Forward NAT direction (`Source` = SNAT, `Destination` = DNAT).
+    pub forward_direction: NatDirection,
+    /// Original (pre-NAT) IP address in the forward direction.
+    pub original_ip: IpAddr,
+    /// Translated (post-NAT) IP address in the forward direction.
+    pub translated_ip: IpAddr,
+    /// Original (pre-NAT) L4 port in the forward direction.
+    pub original_port: u16,
+    /// Translated (post-NAT) L4 port in the forward direction.
+    pub translated_port: u16,
+    /// IP protocol number (e.g. 6 = TCP, 17 = UDP, 1 = ICMP).
+    pub ip_protocol: u8,
+    /// Name of the NAT rule or virtual server that performed the forward translation.
+    pub rule_name: String,
+}
+
 /// Table of active stateful firewall sessions across devices in a [`crate::Dataplane`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallSessionTable {
     entries: Vec<FirewallSessionEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    nat_entries: Vec<NatSessionEntry>,
 }
 
 impl FirewallSessionTable {
@@ -125,12 +160,18 @@ impl FirewallSessionTable {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            nat_entries: Vec::new(),
         }
     }
 
     /// Returns all active session entries.
     pub fn entries(&self) -> &[FirewallSessionEntry] {
         &self.entries
+    }
+
+    /// Returns all active stateful NAT session entries.
+    pub fn nat_entries(&self) -> &[NatSessionEntry] {
+        &self.nat_entries
     }
 
     /// Returns the number of active session entries.
@@ -141,6 +182,44 @@ impl FirewallSessionTable {
     /// Returns `true` if no sessions are recorded.
     pub const fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Inserts a forward stateful NAT session entry if not already present (#8859).
+    pub fn insert_nat_session(&mut self, entry: NatSessionEntry) {
+        if !self.nat_entries.contains(&entry) {
+            self.nat_entries.push(entry);
+        }
+    }
+
+    /// Searches for an active NAT session whose reverse translation applies on `node`
+    /// in `reverse_direction` (`Destination` undoes forward SNAT; `Source` undoes forward DNAT).
+    #[must_use]
+    pub fn find_reverse_nat(
+        &self,
+        node: &str,
+        reverse_direction: NatDirection,
+        flow: Flow,
+    ) -> Option<&NatSessionEntry> {
+        let is_l4 = matches!(flow.ip_protocol, 6 | 17);
+        self.nat_entries.iter().rev().find(|entry| {
+            if entry.node != node || entry.ip_protocol != flow.ip_protocol {
+                return false;
+            }
+            match reverse_direction {
+                // Return ingress: undo forward Source NAT (dst_ip == translated_src_ip).
+                NatDirection::Destination => {
+                    entry.forward_direction == NatDirection::Source
+                        && entry.translated_ip == flow.dst_ip
+                        && (!is_l4 || entry.translated_port == flow.dst_port)
+                }
+                // Return egress: undo forward Destination NAT (src_ip == translated_dst_ip).
+                NatDirection::Source => {
+                    entry.forward_direction == NatDirection::Destination
+                        && entry.translated_ip == flow.src_ip
+                        && (!is_l4 || entry.translated_port == flow.src_port)
+                }
+            }
+        })
     }
 
     /// Inserts a forward stateful session entry if an identical entry is not already present.
@@ -219,18 +298,31 @@ pub fn interface_security_zone<'a>(
 }
 
 /// Constructs the canonical reverse [`Flow`] for a forward packet (swapping IPs,
-/// L4 ports, ICMP echo request -> reply, and adding ACK to TCP SYN).
+/// L4 ports, ICMP echo request -> reply, and transforming TCP flags: SYN -> SYN-ACK,
+/// SYN-ACK -> ACK, established/unflagged -> ACK) (#8904).
 pub const fn build_return_flow(flow: Flow) -> Flow {
     let icmp_type = match (flow.ip_protocol, flow.icmp_type) {
         (1, 8) => 0,
         (58, 128) => 129,
         (_, other) => other,
     };
-    let tcp_flags = if flow.ip_protocol == 6
-        && (flow.tcp_flags.bits() & TcpFlags::SYN) != 0
-        && (flow.tcp_flags.bits() & TcpFlags::ACK) == 0
-    {
-        TcpFlags::from_bits(flow.tcp_flags.bits() | TcpFlags::ACK)
+    let tcp_flags = if flow.ip_protocol == 6 {
+        let bits = flow.tcp_flags.bits();
+        let has_syn = (bits & TcpFlags::SYN) != 0;
+        let has_ack = (bits & TcpFlags::ACK) != 0;
+        let has_rst = (bits & TcpFlags::RST) != 0;
+        if has_syn && !has_ack {
+            // Forward SYN -> reverse SYN-ACK.
+            TcpFlags::from_bits(bits | TcpFlags::ACK)
+        } else if has_syn && has_ack {
+            // Forward SYN-ACK -> reverse ACK (clear SYN).
+            TcpFlags::from_bits((bits & !TcpFlags::SYN) | TcpFlags::ACK)
+        } else if !has_rst {
+            // Forward established / unflagged TCP -> reverse ACK.
+            TcpFlags::from_bits(bits | TcpFlags::ACK)
+        } else {
+            flow.tcp_flags
+        }
     } else {
         flow.tcp_flags
     };
@@ -244,6 +336,344 @@ pub const fn build_return_flow(flow: Flow) -> Flow {
         icmp_code: flow.icmp_code,
         tcp_flags,
     }
+}
+
+/// Canonical policy signature key deduplicating compiled zone-pair BDDs across
+/// `(src_zone, dst_zone)` pairs that share the exact same applicable rule list and
+/// default action (#8764).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ZonePolicySignature {
+    rule_indices: Vec<usize>,
+    default_action: AclAction,
+}
+
+/// Signature-deduplicated cache of [`CompiledZonePolicy`] BDDs avoiding `O(Z^2)`
+/// compilation blowup on devices with hundreds or thousands of security zones (#8764).
+#[derive(Debug, Clone, Default)]
+pub struct ZonePolicyBddCache {
+    by_signature: FxHashMap<ZonePolicySignature, CompiledZonePolicy>,
+}
+
+impl ZonePolicyBddCache {
+    /// Creates an empty [`ZonePolicyBddCache`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of distinct non-trivial zone-policy signatures compiled.
+    #[must_use]
+    pub fn compiled_signature_count(&self) -> usize {
+        self.by_signature.len()
+    }
+
+    /// Appends all cached BDD roots into `roots` for arena garbage collection.
+    pub fn collect_roots(&self, roots: &mut Vec<BddId>) {
+        for compiled in self.by_signature.values() {
+            roots.push(compiled.permit_bdd);
+            roots.push(compiled.deny_bdd);
+        }
+    }
+}
+
+/// Linear-time `O(Z + R + I)` index over a device's [`SecurityZone`]s and
+/// [`ZonePolicyRule`]s, avoiding `O(Z^2)` zone-pair enumeration and per-lookup
+/// linear scans on large multi-zone firewalls (#8764).
+#[derive(Debug, Clone, Default)]
+pub struct ZonePolicyIndex {
+    iface_to_zone: FxHashMap<String, String>,
+    zone_intra_action: FxHashMap<String, AclAction>,
+    by_src_zone: FxHashMap<String, Vec<usize>>,
+    wildcard_src: Vec<usize>,
+    by_dst_zone: FxHashMap<String, Vec<usize>>,
+    wildcard_dst: Vec<usize>,
+}
+
+impl ZonePolicyIndex {
+    /// Builds a [`ZonePolicyIndex`] from `config` in `O(Z + R + I)` time and memory.
+    #[must_use]
+    pub fn from_config(config: &NeutralConfig) -> Self {
+        let mut iface_to_zone = FxHashMap::default();
+        let mut zone_intra_action = FxHashMap::default();
+        for zone in config.security_zones.values() {
+            zone_intra_action.insert(zone.name.clone(), zone.intra_zone_action);
+            for iface in &zone.interfaces {
+                iface_to_zone
+                    .entry(iface.clone())
+                    .or_insert_with(|| zone.name.clone());
+            }
+        }
+
+        let mut by_src_zone: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut wildcard_src = Vec::new();
+        let mut by_dst_zone: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut wildcard_dst = Vec::new();
+
+        for (idx, rule) in config.zone_policies.iter().enumerate() {
+            if !rule.enabled {
+                continue;
+            }
+            let src_wild = rule.src_zones.is_empty()
+                || rule.src_zones.iter().any(|z| z.eq_ignore_ascii_case("any"));
+            if src_wild {
+                wildcard_src.push(idx);
+            } else {
+                for z in &rule.src_zones {
+                    by_src_zone.entry(z.to_string()).or_default().push(idx);
+                }
+            }
+
+            let dst_wild = rule.dst_zones.is_empty()
+                || rule.dst_zones.iter().any(|z| z.eq_ignore_ascii_case("any"));
+            if dst_wild {
+                wildcard_dst.push(idx);
+            } else {
+                for z in &rule.dst_zones {
+                    by_dst_zone.entry(z.to_string()).or_default().push(idx);
+                }
+            }
+        }
+
+        Self {
+            iface_to_zone,
+            zone_intra_action,
+            by_src_zone,
+            wildcard_src,
+            by_dst_zone,
+            wildcard_dst,
+        }
+    }
+
+    /// Returns the security zone name containing `iface` in `O(1)`.
+    #[must_use]
+    pub fn interface_zone(&self, iface: &str) -> Option<&str> {
+        self.iface_to_zone.get(iface).map(String::as_str)
+    }
+
+    /// Returns the default action for traffic transitioning from `src_zone` to `dst_zone`.
+    #[must_use]
+    pub fn default_action(&self, src_zone: &str, dst_zone: &str) -> AclAction {
+        if src_zone == dst_zone {
+            self.zone_intra_action
+                .get(src_zone)
+                .copied()
+                .unwrap_or(AclAction::Permit)
+        } else {
+            AclAction::Deny
+        }
+    }
+
+    /// Returns the sorted indices of enabled [`ZonePolicyRule`]s applicable to
+    /// `(src_zone, dst_zone)` without scanning unrelated rules (#8764).
+    #[must_use]
+    pub fn applicable_rule_indices(&self, src_zone: &str, dst_zone: &str) -> Vec<usize> {
+        let src_specific = self
+            .by_src_zone
+            .get(src_zone)
+            .map_or(&[][..], Vec::as_slice);
+        let dst_specific = self
+            .by_dst_zone
+            .get(dst_zone)
+            .map_or(&[][..], Vec::as_slice);
+        if src_specific.is_empty() && self.wildcard_src.is_empty() {
+            return Vec::new();
+        }
+        if dst_specific.is_empty() && self.wildcard_dst.is_empty() {
+            return Vec::new();
+        }
+        let src_all = merge_sorted_dedup(src_specific, &self.wildcard_src);
+        let dst_all = merge_sorted_dedup(dst_specific, &self.wildcard_dst);
+        intersect_sorted(&src_all, &dst_all)
+    }
+
+    /// Compiles `(src_zone, dst_zone)` into permit/deny BDDs using `cache` so zone pairs
+    /// with identical applicable rules share a single compiled BDD and default-only pairs
+    /// return in `O(1)` without BDD allocation (#8764).
+    ///
+    /// # Errors
+    /// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+    pub fn compile_zone_policy_cached(
+        &self,
+        arena: &mut BddArena,
+        config: &NeutralConfig,
+        src_zone: &str,
+        dst_zone: &str,
+        resolutions: Option<&RuntimeResolutions>,
+        cache: &mut ZonePolicyBddCache,
+    ) -> Result<CompiledZonePolicy, BddLimitError> {
+        let rule_indices = self.applicable_rule_indices(src_zone, dst_zone);
+        let default_action = self.default_action(src_zone, dst_zone);
+        if rule_indices.is_empty() {
+            return Ok(match default_action {
+                AclAction::Permit => CompiledZonePolicy {
+                    permit_bdd: BddId::TRUE,
+                    deny_bdd: BddId::FALSE,
+                },
+                AclAction::Deny => CompiledZonePolicy {
+                    permit_bdd: BddId::FALSE,
+                    deny_bdd: BddId::TRUE,
+                },
+            });
+        }
+        let sig = ZonePolicySignature {
+            rule_indices,
+            default_action,
+        };
+        if let Some(&cached) = cache.by_signature.get(&sig) {
+            return Ok(cached);
+        }
+
+        let mut matched = BddId::FALSE;
+        let mut permit_bdd = BddId::FALSE;
+        let mut deny_bdd = BddId::FALSE;
+        for &idx in &sig.rule_indices {
+            let Some(rule) = config.zone_policies.get(idx) else {
+                continue;
+            };
+            let rule_bdd = encode_zone_rule_bdd(arena, rule, config, resolutions)?;
+            let effective = arena.diff(rule_bdd, matched)?;
+            match rule.action {
+                AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
+                AclAction::Deny => deny_bdd = arena.or(deny_bdd, effective)?,
+            }
+            matched = arena.or(matched, rule_bdd)?;
+        }
+        let remaining = arena.diff(BddId::TRUE, matched)?;
+        match default_action {
+            AclAction::Permit => permit_bdd = arena.or(permit_bdd, remaining)?,
+            AclAction::Deny => deny_bdd = arena.or(deny_bdd, remaining)?,
+        }
+        let compiled = CompiledZonePolicy {
+            permit_bdd,
+            deny_bdd,
+        };
+        cache.by_signature.insert(sig, compiled);
+        Ok(compiled)
+    }
+
+    /// Evaluates a concrete [`Flow`] transition on `(ingress_iface, egress_iface)` in
+    /// `O(|applicable_rules|)` time using the inverted zone index (#8764).
+    #[expect(clippy::too_many_arguments)]
+    pub fn evaluate_transition(
+        &self,
+        node: &str,
+        config: &NeutralConfig,
+        ingress_iface: Option<&str>,
+        egress_iface: &str,
+        flow: Flow,
+        sessions: Option<&mut FirewallSessionTable>,
+        resolutions: Option<&RuntimeResolutions>,
+        l7: Option<&L7FlowContext>,
+    ) -> Option<ZonePolicyDecision> {
+        let ingress = ingress_iface?;
+        let src_zone = self.interface_zone(ingress)?;
+        let dst_zone = self.interface_zone(egress_iface)?;
+
+        if config.firewall_sessions.enabled
+            && config.firewall_sessions.match_return_flows
+            && let Some(table) = sessions.as_deref()
+            && let Some(hit) = table.find_return_session(node, flow, src_zone, dst_zone)
+        {
+            return Some(ZonePolicyDecision {
+                src_zone: src_zone.to_string(),
+                dst_zone: dst_zone.to_string(),
+                action: AclAction::Permit,
+                rule_name: Some(hit.rule_name.clone()),
+                matched_session: true,
+            });
+        }
+
+        let rule_indices = self.applicable_rule_indices(src_zone, dst_zone);
+        for idx in rule_indices {
+            let Some(rule) = config.zone_policies.get(idx) else {
+                continue;
+            };
+            if !zone_rule_matches_flow_with_context(rule, flow, config, resolutions) {
+                continue;
+            }
+            let mut effective_action = rule.action;
+            if effective_action == AclAction::Permit
+                && let (Some(profile_name), Some(l7_ctx)) = (&rule.webfilter_profile, l7)
+                && let Some(profile) = config.webfilter_profiles.get(profile_name)
+                && matches!(
+                    profile.evaluate_l7(l7_ctx.effective_host(), l7_ctx.http_url.as_deref()),
+                    Some(WebfilterUrlAction::Block)
+                )
+            {
+                effective_action = AclAction::Deny;
+            }
+            if effective_action == AclAction::Permit
+                && rule.stateful
+                && config.firewall_sessions.enabled
+                && let Some(table) = sessions
+            {
+                table.insert_forward_session(node, flow, src_zone, dst_zone, &rule.name);
+            }
+            return Some(ZonePolicyDecision {
+                src_zone: src_zone.to_string(),
+                dst_zone: dst_zone.to_string(),
+                action: effective_action,
+                rule_name: Some(rule.name.clone()),
+                matched_session: false,
+            });
+        }
+
+        Some(ZonePolicyDecision {
+            src_zone: src_zone.to_string(),
+            dst_zone: dst_zone.to_string(),
+            action: self.default_action(src_zone, dst_zone),
+            rule_name: None,
+            matched_session: false,
+        })
+    }
+}
+
+fn merge_sorted_dedup(a: &[usize], b: &[usize]) -> Vec<usize> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    if b.is_empty() {
+        return a.to_vec();
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+fn intersect_sorted(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Evaluates security-zone policies for a packet on `node` entering `ingress_iface`

@@ -4,7 +4,7 @@
 
 use crate::advanced::{TunnelEdge, synthesize_tunnel_edges, synthesize_tunnel_l3_edges};
 use crate::layer1::Layer1Topology;
-use crate::layer2::Layer2Topology;
+use crate::layer2::{Layer2Topology, parse_svi_vlan};
 use crate::nfv_sdwan::{InlineNfvHop, synthesize_transparent_nfv_l3_edges};
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, SwitchportMode};
@@ -222,6 +222,11 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> BTreeMap<SubnetKey, Vec
                 iface.switchport_mode,
                 Some(SwitchportMode::Access | SwitchportMode::Trunk)
             ) {
+                continue;
+            }
+            if let Some(svi_vlan) = parse_svi_vlan(&iface.name)
+                && !snapshot.is_vlan_active(device_name, svi_vlan)
+            {
                 continue;
             }
 

@@ -12,10 +12,8 @@ use hier_config_topology::{NetworkSnapshot, resolve_vtep_ip};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::control_plane::{decode_packed_rib_next_hop, longest_prefix_match_packed};
-use crate::rib::{
-    EVPN_ADMIN_DISTANCE, MAX_RECURSION_DEPTH, ResolvedNextHop, RibNextHop, RibRoute, RouteProtocol,
-};
+use crate::control_plane::longest_prefix_match_packed;
+use crate::rib::{EVPN_ADMIN_DISTANCE, MAX_RECURSION_DEPTH, RibNextHop, RibRoute, RouteProtocol};
 use crate::route_arena::{CompactNextHop, PackedRibEntry, PackedVrfRib, RouteArena};
 
 /// Per-device converged EVPN Routing Information Base holding Type-2, Type-3,
@@ -709,87 +707,56 @@ pub(crate) fn append_evpn_type5_rib_routes(
     }
 }
 
-fn unpack_prefix_entries(
+/// Fast coarse-grained underlay reachability lookup directly on [`PackedVrfRib`].
+///
+/// Short-circuits on the first accepted connected/forward egress interface
+/// without unpacking [`RibRoute`]s or expanding full next-hop trace trees.
+fn resolve_underlay_entries_fast(
     packed: &PackedVrfRib,
     route_arena: &RouteArena,
-    prefix: IpPrefix,
     entries: &[PackedRibEntry],
-) -> Vec<RibRoute> {
-    let mut routes = Vec::new();
+    depth: usize,
+    visited: &mut [IpPrefix; MAX_RECURSION_DEPTH + 2],
+    visited_len: usize,
+) -> Option<String> {
+    if depth > MAX_RECURSION_DEPTH {
+        return None;
+    }
     for entry in entries {
         let Some(nhs) = route_arena.next_hop_groups.get(entry.nh_group) else {
             continue;
         };
-        let (metric, tag) = packed.decode_metric_tag(*entry);
         for &nh in nhs {
-            if let Some(next_hop) = decode_packed_rib_next_hop(packed, nh) {
-                routes.push(RibRoute {
-                    prefix,
-                    protocol: entry.protocol(),
-                    admin_distance: entry.admin_distance(),
-                    metric,
-                    next_hop,
-                    tag,
-                });
+            match nh {
+                CompactNextHop::Connected { iface } | CompactNextHop::Forward { iface, .. } => {
+                    if let Some(name) = packed.ifaces().get(usize::from(iface.0)) {
+                        return Some(name.clone());
+                    }
+                }
+                CompactNextHop::Ip { neighbor } => {
+                    if let Some(&addr) = packed.neighbors().get(usize::from(neighbor.0))
+                        && let Some((next_prefix, next_entries)) =
+                            longest_prefix_match_packed(packed, route_arena, addr)
+                        && !visited[..visited_len].contains(&next_prefix)
+                    {
+                        visited[visited_len] = next_prefix;
+                        if let Some(egress) = resolve_underlay_entries_fast(
+                            packed,
+                            route_arena,
+                            next_entries,
+                            depth + 1,
+                            visited,
+                            visited_len + 1,
+                        ) {
+                            return Some(egress);
+                        }
+                    }
+                }
+                CompactNextHop::Discard | CompactNextHop::NextVrf { .. } => {}
             }
         }
     }
-    routes.sort();
-    routes.dedup();
-    routes
-}
-
-fn resolve_recursive_ip_packed(
-    packed: &PackedVrfRib,
-    route_arena: &RouteArena,
-    target_ip: IpAddr,
-    depth: usize,
-    visited: &mut [IpPrefix; MAX_RECURSION_DEPTH + 2],
-    visited_len: usize,
-    out: &mut Vec<ResolvedNextHop>,
-) {
-    if depth >= MAX_RECURSION_DEPTH {
-        return;
-    }
-    let Some((matched_prefix, entries)) =
-        longest_prefix_match_packed(packed, route_arena, target_ip)
-    else {
-        return;
-    };
-    if visited[..visited_len].contains(&matched_prefix) {
-        return;
-    }
-    visited[visited_len] = matched_prefix;
-    let routes = unpack_prefix_entries(packed, route_arena, matched_prefix, entries);
-    for route in &routes {
-        match &route.next_hop {
-            RibNextHop::Connected { interface } | RibNextHop::Interface { interface } => {
-                out.push(ResolvedNextHop::Forward {
-                    egress_iface: interface.clone(),
-                    arp_ip: Some(target_ip),
-                });
-            }
-            RibNextHop::InterfaceAndIp { interface, address } => {
-                out.push(ResolvedNextHop::Forward {
-                    egress_iface: interface.clone(),
-                    arp_ip: Some(*address),
-                });
-            }
-            RibNextHop::Discard => out.push(ResolvedNextHop::DropNullRoute),
-            RibNextHop::NextVrf { vrf } => out.push(ResolvedNextHop::NextVrf { vrf: vrf.clone() }),
-            RibNextHop::Ip { address } => {
-                resolve_recursive_ip_packed(
-                    packed,
-                    route_arena,
-                    *address,
-                    depth + 1,
-                    visited,
-                    visited_len + 1,
-                    out,
-                );
-            }
-        }
-    }
+    None
 }
 
 fn resolve_underlay_egress_packed(
@@ -799,58 +766,8 @@ fn resolve_underlay_egress_packed(
 ) -> Option<String> {
     let packed = underlay_rib?;
     let (matched_prefix, entries) = longest_prefix_match_packed(packed, route_arena, vtep_ip)?;
-    let routes = unpack_prefix_entries(packed, route_arena, matched_prefix, entries);
-    let mut resolved = Vec::new();
-    for route in &routes {
-        resolved.clear();
-        match &route.next_hop {
-            RibNextHop::Connected { interface } => {
-                resolved.push(ResolvedNextHop::DeliverToSubnet {
-                    iface: interface.clone(),
-                });
-            }
-            RibNextHop::Interface { interface } => {
-                resolved.push(ResolvedNextHop::Forward {
-                    egress_iface: interface.clone(),
-                    arp_ip: None,
-                });
-            }
-            RibNextHop::InterfaceAndIp { interface, address } => {
-                resolved.push(ResolvedNextHop::Forward {
-                    egress_iface: interface.clone(),
-                    arp_ip: Some(*address),
-                });
-            }
-            RibNextHop::Discard => resolved.push(ResolvedNextHop::DropNullRoute),
-            RibNextHop::NextVrf { vrf } => {
-                resolved.push(ResolvedNextHop::NextVrf { vrf: vrf.clone() });
-            }
-            RibNextHop::Ip { address } => {
-                let mut visited = [route.prefix; MAX_RECURSION_DEPTH + 2];
-                resolve_recursive_ip_packed(
-                    packed,
-                    route_arena,
-                    *address,
-                    0,
-                    &mut visited,
-                    1,
-                    &mut resolved,
-                );
-            }
-        }
-        if resolved.len() > 1 {
-            resolved.sort();
-            resolved.dedup();
-        }
-        for res in resolved.drain(..) {
-            match res {
-                ResolvedNextHop::Forward { egress_iface, .. } => return Some(egress_iface),
-                ResolvedNextHop::DeliverToSubnet { iface } => return Some(iface),
-                ResolvedNextHop::DropNullRoute | ResolvedNextHop::NextVrf { .. } => {}
-            }
-        }
-    }
-    None
+    let mut visited = [matched_prefix; MAX_RECURSION_DEPTH + 2];
+    resolve_underlay_entries_fast(packed, route_arena, entries, 0, &mut visited, 1)
 }
 
 fn effective_rd(model: &NeutralConfig, cfg: &VxlanVniConfig, vtep_ip: IpAddr) -> String {

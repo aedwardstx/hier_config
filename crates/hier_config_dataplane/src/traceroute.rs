@@ -5,21 +5,27 @@
 //! evaluation, L3 neighbor hopping, visited-state loop detection, and a hard
 //! [`MAX_TRACEROUTE_HOPS`] cap.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use hier_config_ir::firewall::InterfaceFilterContext;
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpAccessList, IpPrefix, Ipv6AccessList, NatDirection, TcDirection,
+    is_loopback_interface_name,
 };
 use hier_config_topology::{Layer3Edge, NodeInterface, resolve_vtep_ip};
 use serde::{Deserialize, Serialize};
 
 use crate::Dataplane;
-use crate::acl::{FilterResult, test_filter, test_ipv6_filter};
+use crate::acl::{
+    FilterResult, test_filter, test_filter_on_interface, test_ipv6_filter,
+    test_ipv6_filter_on_interface,
+};
 use crate::evpn::resolve_remote_vtep_vrf;
 use crate::fib::FibAction;
 use crate::firewall::{
-    FirewallSessionTable, L7FlowContext, build_return_flow, evaluate_zone_transition_with_context,
+    FirewallSessionTable, L7FlowContext, NatSessionEntry, build_return_flow,
+    evaluate_zone_transition_with_context, interface_security_zone,
 };
 use crate::header_space::{Flow, TcpFlags};
 use crate::linux_tc::{
@@ -105,6 +111,91 @@ impl StartLocation {
             node: node.into(),
             interface: interface.into(),
         }
+    }
+}
+
+/// Unicast Reverse Path Forwarding (uRPF) verification mode (#8078).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UrpfMode {
+    /// uRPF checking is disabled.
+    #[default]
+    Disabled,
+    /// Strict uRPF (RFC 3704): source IP must have a FIB route whose egress interface
+    /// matches the packet's ingress interface.
+    Strict,
+    /// Loose uRPF (RFC 3704): source IP must have any non-discard FIB route in the VRF.
+    Loose,
+}
+
+/// Per-interface and default Unicast Reverse Path Forwarding (uRPF) configuration (#8078).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UrpfConfig {
+    /// Fallback uRPF mode for interfaces without an explicit entry in `interface_modes`.
+    #[serde(default)]
+    pub default_mode: UrpfMode,
+    /// Explicit `(node, interface) -> UrpfMode` overrides.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_modes: BTreeMap<(String, String), UrpfMode>,
+}
+
+impl UrpfConfig {
+    /// Creates an empty [`UrpfConfig`] with `UrpfMode::Disabled` as default.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the default [`UrpfMode`] applied to all interfaces without an explicit override.
+    #[must_use]
+    pub const fn with_default_mode(mut self, mode: UrpfMode) -> Self {
+        self.default_mode = mode;
+        self
+    }
+
+    /// Configures `mode` for `(node, interface)`.
+    #[must_use]
+    pub fn with_interface_mode(
+        mut self,
+        node: impl Into<String>,
+        interface: impl Into<String>,
+        mode: UrpfMode,
+    ) -> Self {
+        self.interface_modes
+            .insert((node.into(), interface.into()), mode);
+        self
+    }
+
+    /// Returns the effective [`UrpfMode`] for `(node, interface)`.
+    #[must_use]
+    pub fn mode_for(&self, node: &str, interface: &str) -> UrpfMode {
+        self.interface_modes
+            .get(&(node.to_string(), interface.to_string()))
+            .copied()
+            .unwrap_or(self.default_mode)
+    }
+}
+
+/// Returns `true` if a FIB lookup returning `actions` for `src_ip` satisfies uRPF `mode`
+/// on `ingress_iface` (#8078).
+#[must_use]
+pub(crate) fn urpf_actions_pass(
+    actions: &[FibAction],
+    ingress_iface: &str,
+    mode: UrpfMode,
+) -> bool {
+    match mode {
+        UrpfMode::Disabled => true,
+        UrpfMode::Loose => actions
+            .iter()
+            .any(|action| !matches!(action, FibAction::DropNullRoute)),
+        UrpfMode::Strict => actions.iter().any(|action| match action {
+            FibAction::Forward { egress_iface, .. } => egress_iface == ingress_iface,
+            FibAction::DeliverToSubnet { iface } => iface == ingress_iface,
+            FibAction::Accept | FibAction::DropNullRoute | FibAction::NextVrf(_) => false,
+        }),
     }
 }
 
@@ -290,6 +381,22 @@ pub enum TraceHopStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         table: Option<String>,
     },
+    /// Packet failed Unicast Reverse Path Forwarding (uRPF) check on ingress (#8078).
+    DeniedByUrpf {
+        /// Ingress interface on which the uRPF check failed.
+        interface: String,
+        /// Effective uRPF mode (`strict` or `loose`).
+        mode: UrpfMode,
+        /// Source IP address that failed the reverse-path FIB check.
+        src_ip: IpAddr,
+    },
+    /// Packet bypassed a configured ACL or firewall filter because `ignore_filters` was enabled (#7884).
+    FilterSkipped {
+        /// Name of the skipped ACL or zone policy.
+        filter_name: String,
+        /// Filter stage (`"ingress"`, `"egress"`, `"protect_re"`, or `"zone_policy"`).
+        direction: String,
+    },
     /// Forwarding loop or max-hop limit was encountered.
     LoopDetected,
 }
@@ -338,6 +445,9 @@ pub struct TracerouteEngine<'a> {
     dataplane: &'a Dataplane,
     max_hops: usize,
     l7_context: Option<&'a L7FlowContext>,
+    ignore_filters: bool,
+    urpf: Option<&'a UrpfConfig>,
+    interface_filter_ctx: Option<&'a InterfaceFilterContext>,
 }
 
 impl<'a> TracerouteEngine<'a> {
@@ -347,6 +457,9 @@ impl<'a> TracerouteEngine<'a> {
             dataplane,
             max_hops: MAX_TRACEROUTE_HOPS,
             l7_context: None,
+            ignore_filters: false,
+            urpf: None,
+            interface_filter_ctx: None,
         }
     }
 
@@ -358,11 +471,197 @@ impl<'a> TracerouteEngine<'a> {
         self
     }
 
+    /// Configures whether configured ACLs and zone policies are bypassed during
+    /// tracing and reported as [`TraceHopStep::FilterSkipped`] (#7884).
+    #[must_use]
+    pub const fn with_ignore_filters(mut self, ignore_filters: bool) -> Self {
+        self.ignore_filters = ignore_filters;
+        self
+    }
+
+    /// Enables Unicast Reverse Path Forwarding (uRPF) verification using `urpf` (#8078).
+    #[must_use]
+    pub const fn with_urpf(mut self, urpf: &'a UrpfConfig) -> Self {
+        self.urpf = Some(urpf);
+        self
+    }
+
+    /// Attaches Junos `from interface` / `from interface-group` filter match context (#6186).
+    #[must_use]
+    pub const fn with_interface_filter_context(mut self, ctx: &'a InterfaceFilterContext) -> Self {
+        self.interface_filter_ctx = Some(ctx);
+        self
+    }
+
     /// Overrides the maximum hop cap per trace branch.
     #[must_use]
     pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
         self.max_hops = max_hops;
         self
+    }
+
+    /// Infers the source IP address for a packet originating at `start` toward `dst_ip`
+    /// when `src_ip` is omitted (#2292).
+    ///
+    /// Selection precedence:
+    /// 1. If `start` is [`StartLocation::Interface`], that interface's primary IP matching
+    ///    `dst_ip`'s address family.
+    /// 2. The primary IP of the egress interface chosen by the matching FIB route for
+    ///    `dst_ip` in the start `(node, vrf)`.
+    /// 3. An enabled loopback interface IP in the same VRF.
+    /// 4. Any enabled interface IP in the same VRF (or host IP if `start` is a host).
+    #[must_use]
+    pub fn infer_source_ip(&self, start: &StartLocation, dst_ip: IpAddr) -> Option<IpAddr> {
+        let is_v6 = dst_ip.is_ipv6();
+        let (node, vrf, start_iface) = self.resolve_start(start)?;
+
+        if let Some(host) = self.dataplane.snapshot().host(&node) {
+            return if is_v6 {
+                host.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr()))
+            } else {
+                host.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr()))
+            };
+        }
+
+        let device = self.dataplane.snapshot().device(&node)?;
+        let iface_primary_ip = |iface_name: &str| -> Option<IpAddr> {
+            let iface = device.model.interfaces.get(iface_name)?;
+            if !iface.enabled {
+                return None;
+            }
+            if is_v6 {
+                iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr()))
+            } else {
+                iface.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr()))
+            }
+        };
+
+        // 1. Explicit start interface IP if starting on an interface.
+        if let Some(iface_name) = start_iface.as_deref()
+            && let Some(ip) = iface_primary_ip(iface_name)
+        {
+            return Some(ip);
+        }
+
+        // 2. Egress interface IP of the matching FIB route in (node, vrf).
+        if let Some(egress_ip) = self.fib_egress_source_ip(&node, &vrf, dst_ip, iface_primary_ip) {
+            return Some(egress_ip);
+        }
+
+        // 3. Enabled loopback interface IP in the same VRF.
+        let mut fallback_ip: Option<IpAddr> = None;
+        for iface in device.model.interfaces.values() {
+            if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+                continue;
+            }
+            let ip = if is_v6 {
+                iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr()))
+            } else {
+                iface.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr()))
+            };
+            let Some(ip) = ip else {
+                continue;
+            };
+            if is_loopback_interface_name(&iface.name) {
+                return Some(ip);
+            }
+            if fallback_ip.is_none() {
+                fallback_ip = Some(ip);
+            }
+        }
+
+        // 4. Arbitrary enabled interface IP in the same VRF.
+        fallback_ip
+    }
+
+    fn fib_egress_source_ip(
+        &self,
+        node: &str,
+        start_vrf: &str,
+        dst_ip: IpAddr,
+        iface_primary_ip: impl Fn(&str) -> Option<IpAddr>,
+    ) -> Option<IpAddr> {
+        let mut curr_vrf = start_vrf.to_string();
+        let mut visited_vrfs = BTreeSet::new();
+        while visited_vrfs.insert(curr_vrf.clone()) {
+            let actions = self
+                .dataplane
+                .vrf_fib(node, &curr_vrf)
+                .and_then(|fib| fib.lookup(dst_ip))?;
+            let mut next_vrf_candidate: Option<String> = None;
+            for action in actions {
+                match action {
+                    FibAction::Forward { egress_iface, .. } => {
+                        if let Some(ip) = iface_primary_ip(egress_iface) {
+                            return Some(ip);
+                        }
+                    }
+                    FibAction::DeliverToSubnet { iface } => {
+                        if let Some(ip) = iface_primary_ip(iface) {
+                            return Some(ip);
+                        }
+                    }
+                    FibAction::NextVrf(next) => {
+                        if next_vrf_candidate.is_none() {
+                            next_vrf_candidate = Some(next.clone());
+                        }
+                    }
+                    FibAction::Accept | FibAction::DropNullRoute => {}
+                }
+            }
+            if let Some(next) = next_vrf_candidate {
+                curr_vrf = next;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Traces a flow from `start` toward `dst_ip`, inferring `src_ip` via
+    /// [`Self::infer_source_ip`] when `src_ip` is `None` (#2292).
+    ///
+    /// Returns `(resolved_src_ip, traces)`. If `src_ip` cannot be inferred, returns
+    /// `(None, vec![Trace { disposition: InsufficientInfo, hops: vec![] }])`.
+    pub fn trace_with_optional_src(
+        &self,
+        start: &StartLocation,
+        src_ip: Option<IpAddr>,
+        dst_ip: IpAddr,
+        ip_protocol: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> (Option<IpAddr>, Vec<Trace>) {
+        let Some(resolved_src) = src_ip.or_else(|| self.infer_source_ip(start, dst_ip)) else {
+            return (
+                None,
+                vec![Trace {
+                    disposition: FlowDisposition::InsufficientInfo,
+                    hops: Vec::new(),
+                }],
+            );
+        };
+        let flow = Flow {
+            src_ip: resolved_src,
+            dst_ip,
+            ip_protocol,
+            src_port,
+            dst_port,
+            icmp_type: if ip_protocol == 1 {
+                8
+            } else if ip_protocol == 58 {
+                128
+            } else {
+                0
+            },
+            icmp_code: 0,
+            tcp_flags: if ip_protocol == 6 {
+                TcpFlags::from_bits(TcpFlags::SYN)
+            } else {
+                TcpFlags::NONE
+            },
+        };
+        (Some(resolved_src), self.trace(start, flow))
     }
 
     /// Traces `flow` starting at `start`, returning all deterministic ECMP [`Trace`] branches.
@@ -396,9 +695,10 @@ impl<'a> TracerouteEngine<'a> {
         self.trace_internal(start, flow, PacketMeta::default(), Some(sessions))
     }
 
-    /// Traces `flow` in the forward direction, captures stateful firewall sessions created
-    /// along the forward path, and automatically traces the return flow so stateful return
-    /// traffic succeeds even without an explicit reverse zone policy.
+    /// Traces `flow` in the forward direction, captures stateful firewall and NAT sessions
+    /// created along the forward path, and automatically traces the return flow using the
+    /// post-NAT final packet header so stateful return traffic and reverse NAT translation
+    /// succeed cleanly (#8859, #8904).
     pub fn trace_bidirectional(
         &self,
         start: &StartLocation,
@@ -410,7 +710,8 @@ impl<'a> TracerouteEngine<'a> {
 
         for fwd in forward_traces {
             if let Some(rev_start) = reverse_start_for_trace(&fwd) {
-                let rev_flow = build_return_flow(flow);
+                let effective_fwd = effective_final_flow_for_trace(flow, &fwd, &sessions);
+                let rev_flow = build_return_flow(effective_fwd);
                 let mut rev_sessions = sessions.clone();
                 let rev_traces = self.trace_with_sessions(&rev_start, rev_flow, &mut rev_sessions);
                 out.push(BidirectionalTraceResult {
@@ -598,7 +899,23 @@ impl<'a> TracerouteEngine<'a> {
                 meta = eval_linux_mangle(&device.model, Some(iface), flow, meta);
             }
 
-            if let Some((acl_name, res)) = self.eval_interface_acl(node, iface, true, flow) {
+            if !self.check_urpf(node, vrf, iface, flow, &mut steps) {
+                push_terminal(results, hops, node, vrf, steps, FlowDisposition::DeniedIn);
+                return;
+            }
+
+            if self.ignore_filters {
+                if let Some(acl_name) =
+                    self.lookup_acl_name(node, iface, true, flow.dst_ip.is_ipv6())
+                {
+                    steps.push(TraceHopStep::FilterSkipped {
+                        filter_name: acl_name,
+                        direction: "ingress".to_string(),
+                    });
+                }
+            } else if let Some((acl_name, res)) =
+                self.eval_interface_acl(node, iface, true, flow, None)
+            {
                 if res.action == AclAction::Deny {
                     steps.push(TraceHopStep::DeniedByIngressAcl {
                         acl_name,
@@ -633,6 +950,7 @@ impl<'a> TracerouteEngine<'a> {
             ingress_iface,
             NatDirection::Destination,
             flow,
+            sessions.as_deref_mut(),
             &mut steps,
         );
 
@@ -960,7 +1278,7 @@ impl<'a> TracerouteEngine<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn execute_fib_action(
         &self,
         node: &str,
@@ -984,7 +1302,19 @@ impl<'a> TracerouteEngine<'a> {
 
         match action {
             FibAction::Accept => {
-                if let Some((acl_name, res)) =
+                if self.ignore_filters {
+                    if let Some(acl_name) = self.junos_protect_re_acl_name(
+                        node,
+                        vrf,
+                        ingress_iface,
+                        flow.dst_ip.is_ipv6(),
+                    ) {
+                        steps.push(TraceHopStep::FilterSkipped {
+                            filter_name: acl_name,
+                            direction: "protect_re".to_string(),
+                        });
+                    }
+                } else if let Some((acl_name, res)) =
                     self.eval_junos_protect_re_filter(node, vrf, ingress_iface, flow)
                 {
                     if res.action == AclAction::Deny {
@@ -1103,6 +1433,7 @@ impl<'a> TracerouteEngine<'a> {
             Some(iface),
             NatDirection::Source,
             flow,
+            sessions.as_deref_mut(),
             &mut steps,
         );
         if !self.check_egress_acl(node, iface, flow, &mut steps) {
@@ -1207,6 +1538,7 @@ impl<'a> TracerouteEngine<'a> {
             Some(egress_iface),
             NatDirection::Source,
             flow,
+            sessions.as_deref_mut(),
             &mut steps,
         );
         if !self.check_egress_acl(node, egress_iface, flow, &mut steps) {
@@ -1563,6 +1895,37 @@ impl<'a> TracerouteEngine<'a> {
         }
     }
 
+    fn check_urpf(
+        &self,
+        node: &str,
+        vrf: &str,
+        ingress_iface: &str,
+        flow: Flow,
+        steps: &mut Vec<TraceHopStep>,
+    ) -> bool {
+        let Some(urpf) = self.urpf else {
+            return true;
+        };
+        let mode = urpf.mode_for(node, ingress_iface);
+        if mode == UrpfMode::Disabled {
+            return true;
+        }
+        let passed = self
+            .dataplane
+            .vrf_fib(node, vrf)
+            .and_then(|fib| fib.lookup(flow.src_ip))
+            .is_some_and(|actions| urpf_actions_pass(actions, ingress_iface, mode));
+        if !passed {
+            steps.push(TraceHopStep::DeniedByUrpf {
+                interface: ingress_iface.to_string(),
+                mode,
+                src_ip: flow.src_ip,
+            });
+            return false;
+        }
+        true
+    }
+
     fn check_zone_policy(
         &self,
         node: &str,
@@ -1575,6 +1938,22 @@ impl<'a> TracerouteEngine<'a> {
         let Some(device) = self.dataplane.snapshot().device(node) else {
             return true;
         };
+        if self.ignore_filters {
+            if let Some(ingress) = ingress_iface
+                && (!device.model.security_zones.is_empty()
+                    || !device.model.zone_policies.is_empty())
+                && let (Some(src_zone), Some(dst_zone)) = (
+                    interface_security_zone(&device.model, ingress),
+                    interface_security_zone(&device.model, egress_iface),
+                )
+            {
+                steps.push(TraceHopStep::FilterSkipped {
+                    filter_name: format!("zone_policy:{}->{}", src_zone.name, dst_zone.name),
+                    direction: "zone_policy".to_string(),
+                });
+            }
+            return true;
+        }
         let Some(decision) = evaluate_zone_transition_with_context(
             node,
             &device.model,
@@ -1611,7 +1990,17 @@ impl<'a> TracerouteEngine<'a> {
         flow: Flow,
         steps: &mut Vec<TraceHopStep>,
     ) -> bool {
-        if let Some((acl_name, res)) = self.eval_interface_acl(node, iface, false, flow) {
+        if self.ignore_filters {
+            if let Some(acl_name) = self.lookup_acl_name(node, iface, false, flow.dst_ip.is_ipv6())
+            {
+                steps.push(TraceHopStep::FilterSkipped {
+                    filter_name: acl_name,
+                    direction: "egress".to_string(),
+                });
+            }
+            return true;
+        }
+        if let Some((acl_name, res)) = self.eval_interface_acl(node, iface, false, flow, None) {
             if res.action == AclAction::Deny {
                 steps.push(TraceHopStep::DeniedByEgressAcl {
                     acl_name,
@@ -1627,6 +2016,7 @@ impl<'a> TracerouteEngine<'a> {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_nat_step(
         &self,
         node: &str,
@@ -1634,12 +2024,55 @@ impl<'a> TracerouteEngine<'a> {
         iface: Option<&str>,
         direction: NatDirection,
         flow: Flow,
+        sessions: Option<&mut FirewallSessionTable>,
         steps: &mut Vec<TraceHopStep>,
     ) -> Flow {
         let Some(device) = self.dataplane.snapshot().device(node) else {
             return flow;
         };
+        if let Some(table) = sessions.as_deref()
+            && let Some(entry) = table.find_reverse_nat(node, direction, flow)
+        {
+            let mut rewritten = flow;
+            match direction {
+                NatDirection::Destination => {
+                    rewritten.dst_ip = entry.original_ip;
+                    if matches!(flow.ip_protocol, 6 | 17) {
+                        rewritten.dst_port = entry.original_port;
+                    }
+                }
+                NatDirection::Source => {
+                    rewritten.src_ip = entry.original_ip;
+                    if matches!(flow.ip_protocol, 6 | 17) {
+                        rewritten.src_port = entry.original_port;
+                    }
+                }
+            }
+            steps.push(TraceHopStep::Transformed {
+                rule_name: format!("reverse_nat:{}", entry.rule_name),
+                direction,
+                original_ip: entry.translated_ip,
+                translated_ip: entry.original_ip,
+            });
+            return rewritten;
+        }
         if let Some(tr) = apply_concrete_nat(&device.model, vrf, iface, direction, flow) {
+            if let Some(table) = sessions {
+                let (orig_port, trans_port) = match direction {
+                    NatDirection::Source => (flow.src_port, tr.flow.src_port),
+                    NatDirection::Destination => (flow.dst_port, tr.flow.dst_port),
+                };
+                table.insert_nat_session(NatSessionEntry {
+                    node: node.to_string(),
+                    forward_direction: direction,
+                    original_ip: tr.original_ip,
+                    translated_ip: tr.translated_ip,
+                    original_port: orig_port,
+                    translated_port: trans_port,
+                    ip_protocol: flow.ip_protocol,
+                    rule_name: tr.rule_name.clone(),
+                });
+            }
             steps.push(TraceHopStep::Transformed {
                 rule_name: tr.rule_name,
                 direction: tr.direction,
@@ -1649,6 +2082,47 @@ impl<'a> TracerouteEngine<'a> {
             return tr.flow;
         }
         flow
+    }
+
+    fn lookup_acl_name(
+        &self,
+        node: &str,
+        iface: &str,
+        ingress: bool,
+        is_v6: bool,
+    ) -> Option<String> {
+        if is_v6 {
+            self.lookup_ipv6_acl(node, iface, ingress)
+                .map(|acl| acl.name.clone())
+        } else {
+            self.lookup_ipv4_acl(node, iface, ingress)
+                .map(|acl| acl.name.clone())
+        }
+    }
+
+    fn junos_protect_re_acl_name(
+        &self,
+        node: &str,
+        vrf: &str,
+        ingress_iface: Option<&str>,
+        is_v6: bool,
+    ) -> Option<String> {
+        let device = self.dataplane.snapshot().device(node)?;
+        let lo_iface = device.model.interfaces.values().find(|iface| {
+            let is_lo0 = iface.name == "lo0" || iface.name.starts_with("lo0.");
+            let same_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vrf;
+            let has_acl = if is_v6 {
+                iface.ingress_ipv6_acl.is_some()
+            } else {
+                iface.ingress_ipv4_acl.is_some()
+            };
+            iface.enabled
+                && is_lo0
+                && ingress_iface != Some(iface.name.as_str())
+                && same_vrf
+                && has_acl
+        })?;
+        self.lookup_acl_name(node, &lo_iface.name, true, is_v6)
     }
 
     /// Evaluates Junos `lo0` / `lo0.<unit>` input firewall filter (protect-RE) for
@@ -1680,7 +2154,7 @@ impl<'a> TracerouteEngine<'a> {
                 iface.ingress_ipv6_acl.is_some()
             }
         })?;
-        self.eval_interface_acl(node, &lo_iface.name, true, flow)
+        self.eval_interface_acl(node, &lo_iface.name, true, flow, ingress_iface)
     }
 
     fn eval_interface_acl(
@@ -1689,10 +2163,19 @@ impl<'a> TracerouteEngine<'a> {
         iface: &str,
         ingress: bool,
         flow: Flow,
+        match_iface: Option<&str>,
     ) -> Option<(String, FilterResult)> {
+        let effective_iface = match_iface.unwrap_or(iface);
         if flow.dst_ip.is_ipv4() {
             let acl = self.lookup_ipv4_acl(node, iface, ingress)?;
-            let res = if let Some(device) = self.dataplane.snapshot().device(node) {
+            let res = if let Some(ctx) = self.interface_filter_ctx {
+                if let Some(device) = self.dataplane.snapshot().device(node) {
+                    let expanded = expand_object_groups(&device.model, acl);
+                    test_filter_on_interface(&expanded, flow, effective_iface, ctx)
+                } else {
+                    test_filter_on_interface(acl, flow, effective_iface, ctx)
+                }
+            } else if let Some(device) = self.dataplane.snapshot().device(node) {
                 let expanded = expand_object_groups(&device.model, acl);
                 test_filter(&expanded, flow)
             } else {
@@ -1701,7 +2184,12 @@ impl<'a> TracerouteEngine<'a> {
             Some((acl.name.clone(), res))
         } else {
             let acl = self.lookup_ipv6_acl(node, iface, ingress)?;
-            Some((acl.name.clone(), test_ipv6_filter(acl, flow)))
+            let res = if let Some(ctx) = self.interface_filter_ctx {
+                test_ipv6_filter_on_interface(acl, flow, effective_iface, ctx)
+            } else {
+                test_ipv6_filter(acl, flow)
+            };
+            Some((acl.name.clone(), res))
         }
     }
 
@@ -1748,6 +2236,65 @@ impl<'a> TracerouteEngine<'a> {
         }
         None
     }
+}
+
+/// Reconstructs the effective post-NAT [`Flow`] that arrived at the final hop of `trace`
+/// by replaying any [`TraceHopStep::Transformed`] and [`TraceHopStep::LoadBalanced`] steps
+/// (including L4 port translations recorded in `sessions`) (#8859).
+fn effective_final_flow_for_trace(
+    initial: Flow,
+    trace: &Trace,
+    sessions: &FirewallSessionTable,
+) -> Flow {
+    let mut flow = initial;
+    for hop in &trace.hops {
+        for step in &hop.steps {
+            match step {
+                TraceHopStep::Transformed {
+                    rule_name,
+                    direction,
+                    original_ip,
+                    translated_ip,
+                } => {
+                    let nat_port = sessions.nat_entries().iter().find(|e| {
+                        e.node == hop.node
+                            && e.rule_name == *rule_name
+                            && e.forward_direction == *direction
+                            && e.original_ip == *original_ip
+                            && e.translated_ip == *translated_ip
+                    });
+                    match direction {
+                        NatDirection::Source => {
+                            flow.src_ip = *translated_ip;
+                            if let Some(entry) = nat_port {
+                                flow.src_port = entry.translated_port;
+                            }
+                        }
+                        NatDirection::Destination => {
+                            flow.dst_ip = *translated_ip;
+                            if let Some(entry) = nat_port {
+                                flow.dst_port = entry.translated_port;
+                            }
+                        }
+                    }
+                }
+                TraceHopStep::LoadBalanced {
+                    member_ip,
+                    member_port,
+                    snat_ip,
+                    ..
+                } => {
+                    flow.dst_ip = *member_ip;
+                    flow.dst_port = *member_port;
+                    if let Some(snat) = snat_ip {
+                        flow.src_ip = *snat;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    flow
 }
 
 fn reverse_start_for_trace(trace: &Trace) -> Option<StartLocation> {

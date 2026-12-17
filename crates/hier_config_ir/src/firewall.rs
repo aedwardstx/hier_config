@@ -5,7 +5,7 @@ use crate::catalog::SharedStrSet;
 use crate::primitives::{IpPrefix, IpProtocol, PortRange};
 use crate::schema::AclAction;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const fn default_true() -> bool {
     true
@@ -489,6 +489,154 @@ impl FirewallSessionConfig {
     /// Returns `true` when this configuration matches [`Self::default`].
     pub const fn is_default(&self) -> bool {
         self.enabled && self.match_return_flows
+    }
+}
+
+/// Junos stateless firewall filter `from interface` / `from interface-group` match
+/// conditions for an ACL term (#6186).
+///
+/// Empty `interfaces` and `interface_groups` selectors act as wildcards for their
+/// respective dimension. Interface patterns support exact names and Junos `*` / `?`
+/// glob wildcards (e.g. `ge-0/0/*`, `xe-*`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterInterfaceMatch {
+    /// Exact interface names or glob patterns (`from interface <name-or-pattern>`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub interfaces: BTreeSet<String>,
+    /// Included Junos `family inet filter group` IDs (`from interface-group <0..255>`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub interface_groups: BTreeSet<u8>,
+    /// Excluded Junos `family inet filter group` IDs (`from interface-group-except <0..255>`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub interface_group_except: BTreeSet<u8>,
+}
+
+impl FilterInterfaceMatch {
+    /// Creates an empty (unconstrained) [`FilterInterfaceMatch`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds an interface name or glob pattern (`from interface <pattern>`).
+    #[must_use]
+    pub fn with_interface(mut self, iface: impl Into<String>) -> Self {
+        self.interfaces.insert(iface.into());
+        self
+    }
+
+    /// Adds an interface-group ID (`from interface-group <id>`).
+    #[must_use]
+    pub fn with_interface_group(mut self, group_id: u8) -> Self {
+        self.interface_groups.insert(group_id);
+        self
+    }
+
+    /// Adds an excluded interface-group ID (`from interface-group-except <id>`).
+    #[must_use]
+    pub fn with_interface_group_except(mut self, group_id: u8) -> Self {
+        self.interface_group_except.insert(group_id);
+        self
+    }
+
+    /// Returns `true` if this selector has no interface or interface-group constraints.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.interfaces.is_empty()
+            && self.interface_groups.is_empty()
+            && self.interface_group_except.is_empty()
+    }
+
+    /// Evaluates whether `iface` (belonging to `iface_groups`, if any) satisfies this
+    /// Junos `from interface` / `from interface-group` selector.
+    #[must_use]
+    pub fn matches(&self, iface: &str, iface_groups: Option<&BTreeSet<u8>>) -> bool {
+        if !self.interfaces.is_empty() {
+            let iface_lower = iface.to_ascii_lowercase();
+            let iface_ok = self.interfaces.iter().any(|pat| {
+                let pat_lower = pat.to_ascii_lowercase();
+                if pat_lower.contains('*') || pat_lower.contains('?') {
+                    wildcard_match(&pat_lower, &iface_lower)
+                } else {
+                    pat_lower == iface_lower
+                }
+            });
+            if !iface_ok {
+                return false;
+            }
+        }
+        if !self.interface_groups.is_empty() {
+            let group_ok = iface_groups
+                .is_some_and(|groups| groups.iter().any(|g| self.interface_groups.contains(g)));
+            if !group_ok {
+                return false;
+            }
+        }
+        if !self.interface_group_except.is_empty() {
+            let excluded = iface_groups.is_some_and(|groups| {
+                groups
+                    .iter()
+                    .any(|g| self.interface_group_except.contains(g))
+            });
+            if excluded {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Device-scoped Junos interface-group memberships and per-filter-line
+/// `from interface` / `from interface-group` selectors (#6186).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceFilterContext {
+    /// Configured `family inet/inet6 filter group <id>` memberships keyed by interface name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_groups: BTreeMap<String, BTreeSet<u8>>,
+    /// Per-`(acl_name, line_index)` interface/interface-group match selectors.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub line_matches: BTreeMap<(String, usize), FilterInterfaceMatch>,
+}
+
+impl InterfaceFilterContext {
+    /// Creates an empty [`InterfaceFilterContext`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Assigns `iface` to Junos filter interface-group `group_id`.
+    #[must_use]
+    pub fn with_interface_group(mut self, iface: impl Into<String>, group_id: u8) -> Self {
+        self.interface_groups
+            .entry(iface.into())
+            .or_default()
+            .insert(group_id);
+        self
+    }
+
+    /// Attaches a [`FilterInterfaceMatch`] to `(acl_name, line_index)`.
+    #[must_use]
+    pub fn with_line_match(
+        mut self,
+        acl_name: impl Into<String>,
+        line_index: usize,
+        matcher: FilterInterfaceMatch,
+    ) -> Self {
+        self.line_matches
+            .insert((acl_name.into(), line_index), matcher);
+        self
+    }
+
+    /// Returns `true` if line `line_index` of `acl_name` matches packets on `iface`.
+    ///
+    /// Lines without an explicit entry in `line_matches` match any interface.
+    #[must_use]
+    pub fn line_matches_interface(&self, acl_name: &str, line_index: usize, iface: &str) -> bool {
+        let Some(matcher) = self.line_matches.get(&(acl_name.to_string(), line_index)) else {
+            return true;
+        };
+        matcher.matches(iface, self.interface_groups.get(iface))
     }
 }
 

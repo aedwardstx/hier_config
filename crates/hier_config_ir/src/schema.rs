@@ -785,6 +785,73 @@ pub struct NeutralConfig {
     /// Modeled SNMP v1/v2c community entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snmp_communities: Vec<SnmpCommunity>,
+    /// Optional VTP (VLAN Trunking Protocol) mode (e.g. Cisco `vtp mode transparent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vtp_mode: Option<VtpMode>,
+    /// Ordered DNS name-server addresses/hostnames in configured priority order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_servers: Vec<String>,
+    /// Ordered NTP server addresses/hostnames in configured priority order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ntp_servers: Vec<String>,
+    /// Ordered AAA (TACACS+/RADIUS/LDAP) server entries in configured priority order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aaa_servers: Vec<AaaServer>,
+}
+
+/// VLAN Trunking Protocol (VTP) operating mode on Cisco/compatible switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VtpMode {
+    /// VTP server mode.
+    Server,
+    /// VTP client mode.
+    Client,
+    /// VTP transparent mode (only locally defined VLANs are forwarded).
+    Transparent,
+    /// VTP disabled/off.
+    Off,
+}
+
+/// AAA server protocol type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AaaServerProtocol {
+    /// TACACS+ server.
+    TacacsPlus,
+    /// RADIUS server.
+    Radius,
+    /// LDAP directory server.
+    Ldap,
+    /// Other/vendor-specific AAA server protocol.
+    Other,
+}
+
+/// Ordered AAA server entry preserving configured failover priority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AaaServer {
+    /// Server IP address or hostname.
+    pub address: String,
+    /// AAA protocol used to contact this server.
+    pub protocol: AaaServerProtocol,
+    /// Optional server-group name (e.g. `"TACACS-CORP"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Optional VRF used to reach this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
+}
+
+impl AaaServer {
+    /// Creates a new [`AaaServer`] entry with the given address and protocol.
+    pub fn new(address: impl Into<String>, protocol: AaaServerProtocol) -> Self {
+        Self {
+            address: address.into(),
+            protocol,
+            group: None,
+            vrf: None,
+        }
+    }
 }
 
 /// Vendor-neutral AAA login authentication method list.
@@ -980,6 +1047,9 @@ impl NeutralConfig {
             entry.methods.shrink_to_fit();
         }
         self.snmp_communities.shrink_to_fit();
+        self.dns_servers.shrink_to_fit();
+        self.ntp_servers.shrink_to_fit();
+        self.aaa_servers.shrink_to_fit();
     }
 
     /// Serializes this model to JSON, redacting [`SecretValue`] fields unless
