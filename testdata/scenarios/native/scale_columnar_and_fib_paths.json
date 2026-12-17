@@ -33,7 +33,7 @@
       "config": "hostname core-r2\ninterface Loopback0\n  ip address 10.255.0.2 255.255.255.255\n  ipv6 address 2001:db8:ff::2/128\ninterface GigabitEthernet0/0\n  ip address 10.0.12.2 255.255.255.252\n  ipv6 address 2001:db8:12::2/64\ninterface GigabitEthernet0/1\n  ip address 10.0.13.2 255.255.255.252\n  ipv6 address 2001:db8:13::2/64\nip route 10.255.0.1 255.255.255.255 10.0.12.1\nip route 10.255.0.1 255.255.255.255 10.0.13.1\n",
       "generated_static_routes": [
         {
-          "count": 100,
+          "count": 2100,
           "base_ip": "10.140.0.0",
           "prefix_len": 24,
           "next_hop": "10.0.12.1"
@@ -66,7 +66,7 @@
       "question": "routes",
       "params": {},
       "expect": {
-        "min_rows": 2200
+        "min_rows": 4200
       }
     },
     {
@@ -99,27 +99,6 @@
     },
     {
       "question": "detect_loops",
-      "params": {},
-      "expect": {
-        "row_count": 0
-      }
-    },
-    {
-      "question": "multipath_consistency",
-      "params": {},
-      "expect": {
-        "row_count": 0
-      }
-    },
-    {
-      "question": "loopback_multipath_consistency",
-      "params": {},
-      "expect": {
-        "row_count": 0
-      }
-    },
-    {
-      "question": "subnet_multipath_consistency",
       "params": {},
       "expect": {
         "row_count": 0

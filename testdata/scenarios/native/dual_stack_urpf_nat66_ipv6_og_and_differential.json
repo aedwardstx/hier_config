@@ -1,0 +1,77 @@
+{
+  "schema_version": 2,
+  "name": "dual_stack_urpf_nat66_ipv6_og_and_differential",
+  "description": "Dual-stack uRPF, NAT, IPv6 object-group ACL, and single-flip ACL perturbation scenario exercising compile_urpf_permit_bdd, partition_symbolic_nat, expand_ipv6_object_groups_with_resolutions, CompareFiltersQuestion::execute_differential, and DifferentialReachabilityQuestion.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "edge-v6",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge-v6\ninterface Loopback0\n  ip address 10.92.0.1 255.255.255.255\n  ipv6 address 2001:db8:92::1/128\ninterface GigabitEthernet0/0\n  ip address 10.92.12.1 255.255.255.252\n  ipv6 address 2001:db8:92:12::1/64\n  ip verify unicast source reachable-via rx\n  ip nat inside\n  ip access-group EDGE_V4_IN in\n  ipv6 traffic-filter EDGE_V6_IN in\ninterface GigabitEthernet0/1\n  ip address 198.51.100.1 255.255.255.252\n  ipv6 address 2001:db8:92:13::1/64\n  ip nat outside\nobject-group network V6_CLIENTS\n  2001:db8:92:12::/64\nip access-list extended EDGE_V4_IN\n  10 permit tcp 10.92.0.0 0.0.255.255 any eq 443\n  20 permit tcp 10.92.0.0 0.0.255.255 any eq 80\n  30 deny ip any any\nipv6 access-list EDGE_V6_IN\n  10 permit tcp object-group V6_CLIENTS any eq 443\n  20 deny ipv6 any any\nip nat inside source static 10.92.12.2 198.51.100.10\nip route 10.92.99.0 255.255.255.0 198.51.100.2\nipv6 route 2001:db8:92:99::/64 2001:db8:92:13::2\n"
+    },
+    {
+      "name": "peer-v6",
+      "platform": "CISCO_IOS",
+      "config": "hostname peer-v6\ninterface Loopback0\n  ip address 10.92.99.1 255.255.255.255\n  ipv6 address 2001:db8:92:99::1/128\ninterface GigabitEthernet0/0\n  ip address 198.51.100.2 255.255.255.252\n  ipv6 address 2001:db8:92:13::2/64\nip route 10.92.0.0 255.255.0.0 198.51.100.1\nip route 198.51.100.10 255.255.255.255 198.51.100.1\nipv6 route 2001:db8:92::/48 2001:db8:92:13::1\n"
+    }
+  ],
+  "layer1_edges": [
+    { "node1": "edge-v6", "iface1": "GigabitEthernet0/1", "node2": "peer-v6", "iface2": "GigabitEthernet0/0" }
+  ],
+  "checks": [
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "edge-v6",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.92.12.2/32",
+        "dst_ip": "10.92.99.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "family": "ipv6",
+        "start_node": "edge-v6",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ipv6": "2001:db8:92:12::2/128",
+        "dst_ipv6": "2001:db8:92:99::1/128",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "min_rows": 1 }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "tighten_http_port_80",
+      "condition": "acl_permit_80",
+      "replace_cli": {
+        "device": "edge-v6",
+        "target": "  20 permit tcp 10.92.0.0 0.0.255.255 any eq 80",
+        "replacement": "  20 deny tcp 10.92.0.0 0.0.255.255 any eq 80"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "edge-v6",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.92.12.2/32",
+            "dst_ip": "10.92.99.1/32",
+            "ip_protocol": "tcp",
+            "dst_port": 80
+          },
+          "expect": { "min_rows": 1 }
+        }
+      ]
+    }
+  ]
+}

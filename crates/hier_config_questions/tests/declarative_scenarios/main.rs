@@ -890,6 +890,8 @@ fn execute_work_item(
             let t_diff = Instant::now();
             let _diff_routes =
                 DifferentialRoutesQuestion::new().execute(&ref_dataplane, &ps.base_dp);
+            let _diff_filters = CompareFiltersQuestion::new()
+                .execute_differential(&ps.base_ref_snapshot, &ref_snapshot);
             for check in &pert.checks {
                 if check.question == "reachability" {
                     let start = parse_start_location(&check.params);
