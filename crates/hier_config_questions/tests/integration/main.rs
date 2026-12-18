@@ -20,6 +20,7 @@ mod linux_tc_qos;
 mod metamorphic_invariants;
 mod minesweeper_questions;
 mod nat_rules_question;
+mod network_api;
 mod nfv_and_sdwan;
 mod policy_path;
 mod questions_and_assertions;

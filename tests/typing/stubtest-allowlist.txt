@@ -18,6 +18,14 @@
 # Unused entries are an error, so this list stays honest: when a divergence is
 # fixed the entry must be deleted. Do not add an entry to silence a genuine
 # signature mismatch - fix the Rust binding or the stub instead.
+hier_config.experimental.network.BgpSessionRecord.__init__
+hier_config.experimental.network.HydrationStats.__init__
+hier_config.experimental.network.Layer3LinkRecord.__init__
+hier_config.experimental.network.Packet.__init__
+hier_config.experimental.network.ReachabilityDiff.__init__
+hier_config.experimental.network.RouteRecord.__init__
+hier_config.experimental.network.ShadowedRuleRecord.__init__
+hier_config.experimental.network.StructureRecord.__init__
 hier_config.formats.JsonValue
 hier_config.models.BaseModel.__init__
 hier_config.models.ChangeDetail.__init__

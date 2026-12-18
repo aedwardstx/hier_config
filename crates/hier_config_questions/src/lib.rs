@@ -19,6 +19,7 @@ pub mod linux_tc;
 pub mod load_balancer;
 pub mod minesweeper;
 pub mod nat;
+pub mod network;
 pub mod nfv_sdwan;
 pub mod policy_path;
 pub mod questions;
@@ -78,6 +79,9 @@ pub use minesweeper::{
     assert_route_policies_equivalent, assert_route_policy_never_permits,
 };
 pub use nat::NatRulesQuestion;
+pub use network::{
+    HygieneApi, Network, NodeTarget, Packet, RoutingApi, SecurityApi, StagedNetwork, TopologyApi,
+};
 pub use nfv_sdwan::{NfvChainsQuestion, SdWanPathsQuestion, assert_traffic_traverses_nfv};
 pub use policy_path::{
     PolicyFlowTuple, PolicyHopAction, PolicyPathHop, PolicyPathQuestion, PolicyPathReport,

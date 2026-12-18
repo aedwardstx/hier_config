@@ -318,7 +318,7 @@ impl LazySnapshot {
     pub fn materialize(&mut self) -> Result<NetworkSnapshot, QuestionError> {
         let all_names: Vec<String> = self.sources.keys().cloned().collect();
         self.hydrate_devices(&all_names, self.default_lowering_mode)?;
-        self.build_scoped_snapshot(&all_names)
+        Ok(self.build_scoped_snapshot(&all_names))
     }
 
     // ---------------------------------------------------------------------
@@ -697,12 +697,12 @@ impl LazySnapshot {
             self.stats.tier3_queries += 1;
             let all_names: Vec<String> = self.sources.keys().cloned().collect();
             self.hydrate_devices(&all_names, mode)?;
-            return self.build_scoped_snapshot(&all_names);
+            return Ok(self.build_scoped_snapshot(&all_names));
         }
         self.stats.tier0_queries += 1;
         let present = self.filter_existing_nodes(nodes);
         self.hydrate_devices(&present, mode)?;
-        self.build_scoped_snapshot(&present)
+        Ok(self.build_scoped_snapshot(&present))
     }
 
     fn prepare_neighborhood(&mut self, nodes: &[String]) -> Result<NetworkSnapshot, QuestionError> {
@@ -739,7 +739,7 @@ impl LazySnapshot {
 
         let ordered: Vec<String> = scope.into_iter().collect();
         self.hydrate_devices(&ordered, self.default_lowering_mode)?;
-        self.build_scoped_snapshot(&ordered)
+        Ok(self.build_scoped_snapshot(&ordered))
     }
 
     fn prepare_flow_cone(
@@ -797,7 +797,7 @@ impl LazySnapshot {
 
         let ordered: Vec<String> = visited.into_iter().collect();
         self.hydrate_devices(&ordered, self.default_lowering_mode)?;
-        self.build_scoped_snapshot(&ordered)
+        Ok(self.build_scoped_snapshot(&ordered))
     }
 
     fn filter_existing_nodes(&self, nodes: &[String]) -> Vec<String> {
@@ -834,7 +834,6 @@ impl LazySnapshot {
             })?;
             let opts = LoweringOptions {
                 mode: required_mode,
-                ..LoweringOptions::default()
             };
             let dev = lower_tree_with_opts(&tree, opts).map_err(|err| {
                 QuestionError::InvalidParameter(format!("failed to lower {name}: {err}"))
@@ -849,7 +848,7 @@ impl LazySnapshot {
         Ok(())
     }
 
-    fn build_scoped_snapshot(&self, names: &[String]) -> Result<NetworkSnapshot, QuestionError> {
+    fn build_scoped_snapshot(&self, names: &[String]) -> NetworkSnapshot {
         let mut snap = NetworkSnapshot::new();
         let mut devices = Vec::with_capacity(names.len());
         for name in names {
@@ -864,7 +863,7 @@ impl LazySnapshot {
         if let Some(facts) = &self.facts {
             snap.apply_fact_bundle(facts);
         }
-        Ok(snap)
+        snap
     }
 
     fn build_dataplane(&mut self, snapshot: &NetworkSnapshot) -> Dataplane {

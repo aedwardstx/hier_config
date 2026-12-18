@@ -1130,9 +1130,9 @@ pub(crate) fn compute_initial_packed_ribs(
             );
         }
     } else {
+        const STREAM_BATCH: usize = 16;
         let next_idx = AtomicUsize::new(0);
         let devices_ref = devices.as_slice();
-        const STREAM_BATCH: usize = 16;
         std::thread::scope(|s| {
             let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(String, EvaluatedDeviceRibs)>>(
                 workers.saturating_mul(2),
