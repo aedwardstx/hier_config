@@ -14,6 +14,7 @@ pub mod evpn;
 pub mod firewall;
 pub mod introspection_questions;
 pub mod isis;
+pub mod lazy_snapshot;
 pub mod linux_tc;
 pub mod load_balancer;
 pub mod minesweeper;
@@ -67,6 +68,9 @@ pub use introspection_questions::{
     UserProvidedLayer1EdgesQuestion, ViConversionStatusQuestion, ViConversionWarningQuestion,
 };
 pub use isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
+pub use lazy_snapshot::{
+    LazySnapshot, LazySnapshotStats, QuestionDemand, detect_platform_from_text,
+};
 pub use linux_tc::{LinuxTcQosQuestion, assert_qos_class};
 pub use load_balancer::{VirtualServersQuestion, assert_vip_reaches_backends};
 pub use minesweeper::{

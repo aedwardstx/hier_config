@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+hier_config_codecs.workspace = true
 hier_config_core.workspace = true
 hier_config_ir.workspace = true
 hier_config_simd.workspace = true
@@ -21,7 +22,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 hier_config_cloud.workspace = true
-hier_config_codecs.workspace = true
 
 [lib]
 doctest = false

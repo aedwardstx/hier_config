@@ -15,6 +15,7 @@ mod fortios_fqdn_webfilter;
 mod introspection_and_specifiers;
 mod ipv6_vpnv6_symmetry;
 mod isis_questions;
+mod lazy_snapshot;
 mod linux_tc_qos;
 mod metamorphic_invariants;
 mod minesweeper_questions;

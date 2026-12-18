@@ -31,6 +31,7 @@ __all__ = [
     "HConfigView",
     "HierConfigError",
     "InvalidConfigError",
+    "LazySnapshot",
     "NetworkAuditSuite",
     "NetworkSnapshot",
     "NeutralConfig",
@@ -826,6 +827,119 @@ class HierConfigError(builtins.Exception):
     r"""
     Base exception for hierarchical configuration errors.
     """
+
+@typing.final
+class LazySnapshot:
+    r"""
+    Demand-driven snapshot that reads and parses device configs only when
+    required by a question (Tier 0 node-local through Tier 3 fleet-wide).
+    """
+    @property
+    def device_names(self) -> builtins.list[builtins.str]:
+        r"""
+        Returns the sorted list of registered device names.
+        """
+    @classmethod
+    def from_dir(cls, path: builtins.str) -> LazySnapshot:
+        r"""
+        Registers device configs from a local directory without reading or
+        parsing any config file upfront.
+        """
+    @classmethod
+    def from_files(cls, paths: typing.Sequence[builtins.str]) -> LazySnapshot:
+        r"""
+        Registers an explicit list of config file paths without reading or
+        parsing them upfront.
+        """
+    @classmethod
+    def from_configs(
+        cls, configs: typing.Mapping[builtins.str, builtins.str]
+    ) -> LazySnapshot:
+        r"""
+        Registers an in-memory ``{hostname: raw_config_text}`` map without
+        parsing any config upfront.
+        """
+    def stats_json(self) -> builtins.str:
+        r"""
+        Returns current hydration and pull-tier telemetry as a JSON string.
+        """
+    def materialize(self) -> NetworkSnapshot:
+        r"""
+        Hydrates all remaining unread devices and returns an eager ``NetworkSnapshot``.
+        """
+    def filter_line_reachability(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates shadowed/unreachable ACL lines (Tier 0 when ``nodes`` is given).
+        """
+    def test_filters(
+        self,
+        flow: Flow,
+        *,
+        nodes: list[str] | None = None,
+        filter_name: builtins.str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Tests configured filters against a concrete ``Flow`` (Tier 0 when ``nodes`` is given).
+        """
+    def defined_structures(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Lists defined named structures (Tier 0 when ``nodes`` is given).
+        """
+    def unused_structures(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Lists unused named structures (Tier 0 when ``nodes`` is given).
+        """
+    def undefined_references(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Lists undefined structure references (Tier 0 when ``nodes`` is given).
+        """
+    def bgp_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates BGP session compatibility (Tier 1 when ``nodes`` is given).
+        """
+    def ospf_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates OSPF session compatibility (Tier 1 when ``nodes`` is given).
+        """
+    def layer3_edges(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Synthesizes Layer 3 adjacencies (Tier 1 when ``nodes`` is given).
+        """
+    def traceroute(self, start_node: builtins.str, flow: Flow) -> AnswerTable:
+        r"""
+        Executes concrete ``traceroute`` over the scoped Cone of Influence (Tier 2).
+        """
+    def policy_path_json(self, start_node: builtins.str, flow: Flow) -> builtins.str:
+        r"""
+        Executes ``policy_path`` over the scoped Cone of Influence (Tier 2) and
+        returns the serialized JSON report.
+        """
+    def reachability(
+        self,
+        *,
+        start_node: builtins.str | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Executes symbolic ``reachability`` (Tier 2 when ``start_node`` is given).
+        """
+    def routes(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Evaluates converged RIB routes (Tier 3; reuses already-hydrated devices).
+        """
+    def detect_loops(self) -> AnswerTable:
+        r"""
+        Detects forwarding loops across the fleet (Tier 3).
+        """
 
 @typing.final
 class NetworkAuditSuite:

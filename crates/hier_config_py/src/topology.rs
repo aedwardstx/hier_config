@@ -322,6 +322,14 @@ pub struct PyNetworkSnapshot {
 }
 
 impl PyNetworkSnapshot {
+    pub(crate) fn from_snapshot(snapshot: NetworkSnapshot) -> Self {
+        Self {
+            inner: RwLock::new(Arc::new(snapshot)),
+            cached_topology: RwLock::new(None),
+            cached_dataplane: RwLock::new(None),
+        }
+    }
+
     pub(crate) fn snapshot_clone(&self) -> PyResult<Arc<NetworkSnapshot>> {
         self.inner.read_py().map(|guard| Arc::clone(&*guard))
     }

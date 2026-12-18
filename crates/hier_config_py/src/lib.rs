@@ -16,6 +16,7 @@ pub(crate) mod children;
 pub(crate) mod comments;
 pub(crate) mod errors;
 pub(crate) mod formats;
+pub(crate) mod lazy_snapshot;
 pub(crate) mod neutral;
 pub(crate) mod questions;
 pub(crate) mod root;
@@ -30,6 +31,7 @@ use base::PyHConfigBase;
 use child::PyHConfigChild;
 use children::{PyHConfigChildren, PyHConfigChildrenIter};
 use errors::{DuplicateChildError, HierConfigError, InvalidConfigError, UnmodeledResidualError};
+use lazy_snapshot::PyLazySnapshot;
 use neutral::PyNeutralConfig;
 use questions::{
     PyAnswerTable, PyAssertionResult, PyAuditFinding, PyAuditReport, PyFlow, PyNetworkAuditSuite,
@@ -220,6 +222,7 @@ fn _hier_config_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHConfigChildrenIter>()?;
     m.add_class::<comments::PyNodeComments>()?;
     m.add_class::<PyNeutralConfig>()?;
+    m.add_class::<PyLazySnapshot>()?;
     m.add_class::<PyNetworkSnapshot>()?;
     m.add_class::<PyFlow>()?;
     m.add_class::<PyTrace>()?;

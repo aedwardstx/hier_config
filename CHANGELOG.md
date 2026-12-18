@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Demand-driven ("working in reverse") local `LazySnapshot` (`hier_config_questions`, `hier_config_py`, `hier_config.experimental`):
+  - Points at a local directory (`LazySnapshot.from_dir()`), explicit file list (`LazySnapshot.from_files()`), or in-memory config map (`LazySnapshot.from_configs()` / `from_map()`) with zero upfront file reads or parsing.
+  - Routes questions across four pull tiers (`Tier 0` node-local policy/hygiene, `Tier 1` 1-hop neighborhood/session compatibility, `Tier 2` scoped path / Cone-of-Influence traceroute & `policy_path`, and `Tier 3` fleet-wide queries & `materialize()`), reusing already-hydrated devices across calls and matching eager `NetworkSnapshot` answers bit-for-bit.
 - Tier A Performance & Memory optimizations (`hier_config_ir`, `hier_config_codecs`, `hier_config_topology`, `hier_config_dataplane`, `hier_config_questions`, `hier_config_py`):
   - **Post-ingest `mimalloc` allocator purge (R1):** audited `purge_allocator()` (`mi_collect(true)`) invoked after `load_batch_parallel_inner` so transient parser `Tree` arenas are returned to the OS immediately.
   - **Prefix-independent BGP policy memoization (0.8):** added `RoutePolicy::is_prefix_independent()` and `(PathAttrId)` outcome memoization in `compute_peer_export_entries`, eliminating redundant community reconstruction, AS-path cloning, and policy re-evaluation across routes sharing BGP path attributes.

@@ -408,6 +408,7 @@ def build_probes() -> dict[str, list[object]]:
             "HConfigChild",
             "HConfigChildren",
             "HConfigView",
+            "LazySnapshot",
             "NetworkAuditSuite",
             "NetworkSnapshot",
             "NeutralConfig",
@@ -450,6 +451,7 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     from hier_config import HConfig, Platform
     from hier_config.experimental import (
         Flow,
+        LazySnapshot,
         NetworkAuditSuite,
         NetworkSnapshot,
         assert_all_flows_accepted,
@@ -498,6 +500,9 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     table = snap.traceroute_table("r1", flow)
     assertion_res = assert_all_flows_accepted(table)
     probes["NetworkSnapshot"].append(snap)
+    probes["LazySnapshot"].append(
+        LazySnapshot.from_configs({"r1": "hostname r1\n", "r2": "hostname r2\n"}),
+    )
     probes["Flow"].append(flow)
     probes["Trace"].extend(traces)
     probes["AnswerTable"].extend(

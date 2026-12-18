@@ -13,6 +13,7 @@ from hier_config.experimental import (
     AnswerTable,
     AssertionResult,
     Flow,
+    LazySnapshot,
     NetworkSnapshot,
     NeutralConfig,
     Trace,
@@ -631,3 +632,89 @@ def test_site_symmetry_clusters_isomorphic_sites_and_flags_snowflake() -> None:
     assert [row["site"] for row in mapped_tbl.rows() if row["is_snowflake"]] == [
         "branch-d"
     ]
+
+
+def test_lazy_snapshot_demand_driven_tiers_and_parity(tmp_path: Path) -> None:
+    """LazySnapshot reads only required files per tier and matches NetworkSnapshot."""
+    configs_dir = tmp_path / "configs"
+    configs_dir.mkdir()
+
+    configs: dict[str, str] = {
+        "r1-a": (
+            "hostname r1-a\n"
+            "interface GigabitEthernet0/0\n"
+            " ip address 10.10.0.1 255.255.255.252\n"
+            " no shutdown\n"
+            "router bgp 65001\n"
+            " neighbor 10.10.0.2 remote-as 65002\n"
+        ),
+        "r2-a": (
+            "hostname r2-a\n"
+            "interface GigabitEthernet0/0\n"
+            " ip address 10.10.0.2 255.255.255.252\n"
+            " no shutdown\n"
+            "router bgp 65002\n"
+            " neighbor 10.10.0.1 remote-as 65001\n"
+        ),
+        "fw-a": (
+            "hostname fw-a\n"
+            "ip access-list extended IN_ACL\n"
+            " permit ip any any\n"
+            " deny tcp any any eq 23\n"
+            "interface GigabitEthernet0/0\n"
+            " ip address 10.10.2.1 255.255.255.0\n"
+            " ip access-group IN_ACL in\n"
+            " no shutdown\n"
+        ),
+        "fw-b": (
+            "hostname fw-b\n"
+            "ip access-list extended SITE_B\n"
+            " permit ip any any\n"
+            "interface GigabitEthernet0/0\n"
+            " ip address 10.20.2.1 255.255.255.0\n"
+            " ip access-group SITE_B in\n"
+            " no shutdown\n"
+        ),
+    }
+
+    eager = NetworkSnapshot()
+    for name, raw in configs.items():
+        (configs_dir / f"{name}.cfg").write_text(raw, encoding="utf-8")
+        eager.add_hconfig(name, HConfig.from_text(Platform.CISCO_IOS, raw))
+
+    lazy = LazySnapshot.from_dir(str(tmp_path))
+    assert lazy.device_names == ["fw-a", "fw-b", "r1-a", "r2-a"]
+    assert json.loads(lazy.stats_json())["blobs_read"] == 0
+    assert json.loads(lazy.stats_json())["hydrated_devices"] == 0
+
+    # Tier 0: only fw-a is read and parsed; 0 dataplane builds.
+    assert lazy.filter_line_reachability(nodes=["fw-a"]).rows() == (
+        eager.filter_line_reachability(nodes=["fw-a"]).rows()
+    )
+    t0_stats = json.loads(lazy.stats_json())
+    assert t0_stats["hydrated_devices"] == 1
+    assert t0_stats["dataplane_builds"] == 0
+    assert t0_stats["tier0_queries"] == 1
+
+    # Tier 1: only Site A BGP peers (r1-a, r2-a) are hydrated; fw-b stays unread.
+    assert lazy.bgp_session_compatibility(nodes=["r1-a"]).rows() == (
+        eager.bgp_session_compatibility(nodes=["r1-a"]).rows()
+    )
+    t1_stats = json.loads(lazy.stats_json())
+    assert t1_stats["hydrated_devices"] == 3
+    assert t1_stats["tier1_queries"] == 1
+
+    # Tier 3 / materialize: hydrates remaining fw-b and matches eager routes.
+    assert lazy.routes().rows() == eager.routes().rows()
+    full_snap = lazy.materialize()
+    assert len(full_snap.device_names()) == 4
+
+    # In-memory constructor & from_files constructor smoke check.
+    lazy_mem = LazySnapshot.from_configs(configs)
+    assert lazy_mem.unused_structures(nodes=["fw-b"]).rows() == (
+        eager.unused_structures(nodes=["fw-b"]).rows()
+    )
+    lazy_files = LazySnapshot.from_files(
+        [str(configs_dir / "fw-a.cfg"), str(configs_dir / "fw-b.cfg")],
+    )
+    assert lazy_files.device_names == ["fw-a", "fw-b"]

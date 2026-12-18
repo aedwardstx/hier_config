@@ -67,6 +67,33 @@ for row in edges_table.rows():
     print(row)
 ```
 
+## Demand-Driven `LazySnapshot` ("Working in Reverse")
+
+When querying a large local snapshot directory for scoped checks (e.g. auditing one firewall's ACLs, checking one router's BGP peers, or tracing a path through one site), `LazySnapshot` defers reading and parsing configs until a question actually requires them:
+
+```python
+import json
+from hier_config.experimental import Flow, LazySnapshot
+
+# Scans directory entries only (< 1 ms); reads & parses zero config files upfront
+lazy = LazySnapshot.from_dir("./snapshot_dir")
+
+# Tier 0 (Node-Local): reads & parses ONLY fw-01; skips topology and dataplane
+flr = lazy.filter_line_reachability(nodes=["fw-01"])
+
+# Tier 1 (1-Hop Peers): hydrates edge-01 + immediate L1/subnet peers only
+bgp = lazy.bgp_session_compatibility(nodes=["edge-01"])
+
+# Tier 2 (Scoped Path): hydrates only the connected Cone of Influence
+trace = lazy.traceroute("edge-01", Flow("10.10.1.1", "10.10.2.10", dst_port=443))
+
+# Inspect hydration & pull-tier telemetry, or materialize into an eager NetworkSnapshot
+print(json.loads(lazy.stats_json()))
+full_snapshot = lazy.materialize()
+```
+
+Both `NetworkSnapshot` (eager bulk load) and `LazySnapshot` (on-demand 4-tier pull) execute against the exact same Rust core engine and produce identical `AnswerTable` results.
+
 ## Concrete Traceroute (`Flow` and `Trace`)
 
 Construct a concrete packet header with `Flow` and trace it hop-by-hop across the converged FIBs and ACLs using `traceroute()` (returns `list[Trace]` covering ECMP branches) or `traceroute_table()` (returns an `AnswerTable` suitable for assertions):
