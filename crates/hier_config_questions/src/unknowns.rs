@@ -1117,10 +1117,10 @@ mod tests {
             "r1",
             concat!(
                 "hostname r1\n",
-                "ip multicast-routing\n",
+                "ip wccp 61\n",
                 "interface GigabitEthernet0/0\n",
                 " ip address 192.0.2.1 255.255.255.0\n",
-                " ip pim sparse-mode\n",
+                " ip nhrp network-id 1\n",
                 " no shutdown\n",
             ),
         )]);
@@ -1212,7 +1212,7 @@ mod tests {
                 "r3",
                 concat!(
                     "hostname r3\n",
-                    "ip multicast-routing\n",
+                    "ip wccp 61\n",
                     "interface GigabitEthernet0/0\n",
                     " ip address 192.0.2.3 255.255.255.0\n",
                     " no shutdown\n",

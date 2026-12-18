@@ -111,7 +111,7 @@ fn modeling_coverage_ranks_unmodeled_residual_prefixes_and_computes_percentages(
                 "interface GigabitEthernet0/0\n",
                 " ip address 192.0.2.2 255.255.255.252\n",
                 " no shutdown\n",
-                "ip multicast-routing\n",
+                "ip wccp 61\n",
             ),
         ),
     ]);
@@ -224,7 +224,7 @@ fn epistemic_verdict_for_devices_aggregates_worst_verdict_and_reasons() {
             "crit",
             concat!(
                 "hostname crit\n",
-                "ip multicast-routing\n",
+                "ip wccp 61\n",
                 "interface GigabitEthernet0/0\n",
                 " ip address 192.0.2.3 255.255.255.0\n",
                 " no shutdown\n",
@@ -289,7 +289,7 @@ fn path_scoped_epistemic_verdict_proven_when_only_untraversed_sibling_has_unknow
             "r3",
             concat!(
                 "hostname r3\n",
-                "ip multicast-routing\n",
+                "ip wccp 61\n",
                 "zone-pair security IN-OUT source INSIDE destination OUTSIDE\n",
                 " service-policy type inspect INSPECT_POLICY\n",
                 "interface GigabitEthernet0/0\n",

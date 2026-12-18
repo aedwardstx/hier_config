@@ -1062,8 +1062,12 @@ fn emit_cisco_ios_multicast(
         }
     }
     for (iface_name, icfg) in &mcast.interfaces {
-        let iface_node =
-            tree.add_child(tree.root, &format!("interface {iface_name}"), false, false)?;
+        let hdr = format!("interface {iface_name}");
+        let iface_node = if let Some(existing) = tree.get_child_by_text(tree.root, &hdr) {
+            existing
+        } else {
+            tree.add_child(tree.root, &hdr, false, false)?
+        };
         if let Some(mode) = icfg.pim_mode {
             tree.add_child(
                 iface_node,
@@ -2321,8 +2325,12 @@ fn emit_eos_multicast(
     }
     for (iface_name, icfg) in &mcast.interfaces {
         if let Some(mode) = icfg.pim_mode {
-            let in_node =
-                tree.add_child(tree.root, &format!("interface {iface_name}"), false, false)?;
+            let hdr = format!("interface {iface_name}");
+            let in_node = if let Some(existing) = tree.get_child_by_text(tree.root, &hdr) {
+                existing
+            } else {
+                tree.add_child(tree.root, &hdr, false, false)?
+            };
             tree.add_child(
                 in_node,
                 &format!("pim ipv4 {}", cisco_pim_mode_str(mode)),

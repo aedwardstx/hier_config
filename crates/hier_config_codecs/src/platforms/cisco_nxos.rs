@@ -1552,10 +1552,6 @@ fn lower_nxos_interface_services_leaf(text: &str, iface: &mut NeutralInterface) 
             return true;
         }
     }
-    if text == "ip pim sparse-mode" {
-        iface.services_mut().pim_sparse_mode = true;
-        return true;
-    }
     if text.starts_with("ip flow monitor ") {
         let list = &mut iface.services_mut().flow_monitors;
         if !list.iter().any(|x| x == text) {
@@ -2511,9 +2507,6 @@ fn emit_nxos_interface_services(
     }
     if let Some(sp) = &svc.speed {
         tree.add_child(node, &format!("speed {sp}"), false, false)?;
-    }
-    if svc.pim_sparse_mode {
-        tree.add_child(node, "ip pim sparse-mode", false, false)?;
     }
     for fm in &svc.flow_monitors {
         tree.add_child(node, fm, false, false)?;

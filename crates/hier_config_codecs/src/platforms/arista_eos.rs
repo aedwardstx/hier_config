@@ -1135,10 +1135,6 @@ fn lower_eos_interface_services_leaf(text: &str, iface: &mut NeutralInterface) -
         iface.services_mut().sflow_enabled = Some(false);
         return true;
     }
-    if text == "pim ipv4 sparse-mode" {
-        iface.services_mut().pim_sparse_mode = true;
-        return true;
-    }
     if let Some(li) = text.strip_prefix("pim ipv4 local-interface ") {
         let val = li.trim();
         if !val.is_empty() {
@@ -2439,9 +2435,6 @@ fn emit_eos_interface_services(
             tree.add_child(parent, "no sflow enable", false, false)?;
         }
         None => {}
-    }
-    if svc.pim_sparse_mode {
-        tree.add_child(parent, "pim ipv4 sparse-mode", false, false)?;
     }
     if let Some(li) = &svc.pim_local_interface {
         tree.add_child(

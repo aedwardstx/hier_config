@@ -296,7 +296,13 @@ interface Vlan10
         vlan10.dhcp_helpers[0].source_interface.as_deref(),
         Some("Loopback0")
     );
-    assert!(vlan10.pim_sparse_mode);
+    assert!(
+        lowered
+            .model
+            .multicast
+            .as_deref()
+            .is_some_and(|m| m.interfaces.contains_key("Vlan10"))
+    );
     assert_eq!(vlan10.pim_local_interface.as_deref(), Some("Loopback0"));
 }
 
@@ -340,7 +346,13 @@ interface Vlan10
     assert_eq!(vlan.dhcp_helpers.len(), 1);
     assert_eq!(vlan.ip_redirects, Some(false));
     assert_eq!(vlan.ipv6_redirects, Some(false));
-    assert!(vlan.pim_sparse_mode);
+    assert!(
+        lowered
+            .model
+            .multicast
+            .as_deref()
+            .is_some_and(|m| m.interfaces.contains_key("Vlan10"))
+    );
     assert_eq!(
         vlan.flow_monitors,
         vec!["ip flow monitor NETFLOW_MON input"]
