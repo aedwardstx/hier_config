@@ -88,6 +88,9 @@ pub struct PlatformExtensionData {
     /// Additional typed hardware/OS key-value attributes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_attributes: BTreeMap<String, String>,
+    /// Structured non-secret vendor-specific multi-line hardware/OS stanzas (`header -> lines`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stanzas: BTreeMap<String, Vec<String>>,
 }
 
 impl PlatformExtensionData {
@@ -101,6 +104,7 @@ impl PlatformExtensionData {
             && self.daemons.is_empty()
             && self.event_scripts.is_empty()
             && self.extra_attributes.is_empty()
+            && self.stanzas.is_empty()
     }
 }
 
@@ -309,6 +313,15 @@ impl VendorExtension {
                 key: k.clone(),
                 value: v.clone(),
                 portability: VendorExtDisposition::SafeTargetDefaultDrop,
+            });
+        }
+        for (hdr, lines) in &d.stanzas {
+            rows.push(VendorExtRow {
+                platform: plat.clone(),
+                category: "stanza".to_string(),
+                key: hdr.clone(),
+                value: lines.join(" ; "),
+                portability: VendorExtDisposition::ManualHardwareReview,
             });
         }
         rows

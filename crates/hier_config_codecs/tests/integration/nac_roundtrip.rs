@@ -42,6 +42,7 @@ fn assert_expected_stacked_nac(nac: &SwitchportNacPolicy) {
             controlled_direction: Some("in".to_string()),
             unauth_vlan: Some(200),
             auth_vlan: Some(100),
+            ..SwitchportNacPolicy::default()
         }
     );
 }
@@ -202,6 +203,7 @@ fn cisco_ios_ibns_dot1x_mab_lowers_and_round_trips_losslessly() {
             controlled_direction: None,
             unauth_vlan: Some(200),
             auth_vlan: None,
+            ..SwitchportNacPolicy::default()
         }
     );
 

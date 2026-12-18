@@ -119,6 +119,7 @@ fn lower_procurve_authenticator(tokens: &[&str], model: &mut NeutralConfig) -> b
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_procurve_authenticator_setting(
     ports: &[String],
     subcmd: &str,
@@ -214,6 +215,28 @@ fn apply_procurve_authenticator_setting(
                 let nac = ensure_port_nac(model, port);
                 nac.dot1x_enabled = true;
                 nac.port_control = Some(ctrl);
+            }
+            true
+        }
+        "supplicant-timeout" => {
+            let Ok(secs) = val.parse::<u16>() else {
+                return false;
+            };
+            for port in ports {
+                let nac = ensure_port_nac(model, port);
+                nac.dot1x_enabled = true;
+                nac.supplicant_timeout_secs = Some(secs);
+            }
+            true
+        }
+        "client-limit" => {
+            let Ok(limit) = val.parse::<u16>() else {
+                return false;
+            };
+            for port in ports {
+                let nac = ensure_port_nac(model, port);
+                nac.dot1x_enabled = true;
+                nac.client_limit = Some(limit);
             }
             true
         }
@@ -317,6 +340,28 @@ fn apply_procurve_mac_based_setting(
                 let nac = ensure_port_nac(model, port);
                 nac.mab_enabled = true;
                 nac.max_reauth_req = Some(count);
+            }
+            true
+        }
+        "logoff-period" => {
+            let Ok(secs) = val.parse::<u32>() else {
+                return false;
+            };
+            for port in ports {
+                let nac = ensure_port_nac(model, port);
+                nac.mab_enabled = true;
+                nac.logoff_period_secs = Some(secs);
+            }
+            true
+        }
+        "addr-limit" => {
+            let Ok(limit) = val.parse::<u16>() else {
+                return false;
+            };
+            for port in ports {
+                let nac = ensure_port_nac(model, port);
+                nac.mab_enabled = true;
+                nac.addr_limit = Some(limit);
             }
             true
         }
@@ -461,6 +506,13 @@ pub fn lower_procurve_nac_section(
             } else {
                 false
             }
+        } else if let Some(creauth_s) = line.strip_prefix("cached-reauth-period ") {
+            if let Ok(secs) = creauth_s.trim().parse::<u32>() {
+                role.cached_reauth_period_secs = Some(secs);
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -503,6 +555,9 @@ pub fn emit_procurve_nac(
         }
         if let Some(secs) = role.reauth_period_secs {
             tree.add_child(hdr, &format!("reauth-period {secs}"), false, false)?;
+        }
+        if let Some(secs) = role.cached_reauth_period_secs {
+            tree.add_child(hdr, &format!("cached-reauth-period {secs}"), false, false)?;
         }
     }
 
@@ -603,6 +658,22 @@ fn emit_procurve_port_authenticator(
             false,
         )?;
     }
+    if let Some(secs) = nac.supplicant_timeout_secs {
+        tree.add_child(
+            root,
+            &format!("aaa port-access authenticator {port} supplicant-timeout {secs}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(limit) = nac.client_limit {
+        tree.add_child(
+            root,
+            &format!("aaa port-access authenticator {port} client-limit {limit}"),
+            false,
+            false,
+        )?;
+    }
     Ok(())
 }
 
@@ -618,6 +689,22 @@ fn emit_procurve_port_mac_based(
         false,
         false,
     )?;
+    if let Some(secs) = nac.logoff_period_secs {
+        tree.add_child(
+            root,
+            &format!("aaa port-access mac-based {port} logoff-period {secs}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(limit) = nac.addr_limit {
+        tree.add_child(
+            root,
+            &format!("aaa port-access mac-based {port} addr-limit {limit}"),
+            false,
+            false,
+        )?;
+    }
     if nac.dot1x_enabled {
         return Ok(());
     }
@@ -859,6 +946,13 @@ fn lower_ios_authentication_line(tokens: &[&str], iface: &mut NeutralInterface) 
             true
         }
         "timer" if tokens.len() == 4 && tokens[2].eq_ignore_ascii_case("reauthenticate") => {
+            if tokens[3].eq_ignore_ascii_case("server") {
+                iface
+                    .nac_policy
+                    .get_or_insert_with(SwitchportNacPolicy::default)
+                    .reauth_server = true;
+                return true;
+            }
             let Ok(secs) = tokens[3].parse::<u32>() else {
                 return false;
             };
@@ -867,6 +961,29 @@ fn lower_ios_authentication_line(tokens: &[&str], iface: &mut NeutralInterface) 
                 .get_or_insert_with(SwitchportNacPolicy::default)
                 .reauth_period_secs = Some(secs);
             true
+        }
+        "order" if tokens.len() >= 3 => {
+            let order: Vec<String> = tokens[2..].iter().map(|t| t.to_ascii_lowercase()).collect();
+            iface
+                .nac_policy
+                .get_or_insert_with(SwitchportNacPolicy::default)
+                .auth_order = order;
+            true
+        }
+        "host-mode" if tokens.len() == 3 => {
+            let mode = tokens[2].to_ascii_lowercase();
+            if matches!(
+                mode.as_str(),
+                "multi-auth" | "multi-domain" | "multi-host" | "single-host"
+            ) {
+                iface
+                    .nac_policy
+                    .get_or_insert_with(SwitchportNacPolicy::default)
+                    .host_mode = Some(mode);
+                true
+            } else {
+                false
+            }
         }
         "priority" if tokens.len() >= 3 => {
             let prio: Vec<String> = tokens[2..].iter().map(|t| t.to_ascii_lowercase()).collect();
@@ -925,6 +1042,7 @@ fn lower_ios_authentication_event(tokens: &[&str], iface: &mut NeutralInterface)
 /// # Errors
 ///
 /// Propagates [`RenderError`] if tree insertion fails.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub fn emit_ios_nac_interface_lines(
     tree: &mut Tree,
     iface_id: NodeId,
@@ -974,6 +1092,22 @@ pub fn emit_ios_nac_interface_lines(
             true,
         )?;
     }
+    if !nac.auth_order.is_empty() {
+        tree.add_child(
+            iface_id,
+            &format!("authentication order {}", nac.auth_order.join(" ")),
+            true,
+            true,
+        )?;
+    }
+    if let Some(mode) = &nac.host_mode {
+        tree.add_child(
+            iface_id,
+            &format!("authentication host-mode {mode}"),
+            true,
+            true,
+        )?;
+    }
     if !nac.auth_priority.is_empty() {
         tree.add_child(
             iface_id,
@@ -984,6 +1118,14 @@ pub fn emit_ios_nac_interface_lines(
     }
     if nac.periodic_reauth {
         tree.add_child(iface_id, "authentication periodic", true, true)?;
+    }
+    if nac.reauth_server {
+        tree.add_child(
+            iface_id,
+            "authentication timer reauthenticate server",
+            true,
+            true,
+        )?;
     }
     if let Some(secs) = nac.reauth_period_secs {
         tree.add_child(

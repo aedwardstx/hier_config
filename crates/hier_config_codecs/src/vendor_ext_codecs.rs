@@ -15,6 +15,185 @@
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::{ConsumedNodes, NeutralConfig, RenderError};
 
+fn lower_stanza_children(
+    tree: &Tree,
+    parent_id: NodeId,
+    depth: usize,
+    out: &mut Vec<String>,
+    consumed: &mut ConsumedNodes,
+) {
+    let prefix = "  ".repeat(depth);
+    for cid in tree.arena[parent_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let text = child.text.trim();
+        if !text.is_empty() {
+            out.push(format!("{prefix}{text}"));
+        }
+        consumed.mark(cid);
+        if child.is_branch() {
+            lower_stanza_children(tree, cid, depth + 1, out, consumed);
+        }
+    }
+}
+
+fn lower_stanza_tree(tree: &Tree, top_id: NodeId, consumed: &mut ConsumedNodes) -> Vec<String> {
+    let mut out = Vec::new();
+    lower_stanza_children(tree, top_id, 0, &mut out, consumed);
+    consumed.mark(top_id);
+    out
+}
+
+fn emit_stanza_tree(tree: &mut Tree, header: &str, lines: &[String]) -> Result<(), RenderError> {
+    let top_id = if let Some(existing) = tree.get_child_by_text(tree.root, header) {
+        existing
+    } else {
+        tree.add_child(tree.root, header, false, false)?
+    };
+    let mut stack: Vec<(usize, NodeId)> = vec![(0, top_id)];
+    for raw in lines {
+        let spaces = raw.bytes().take_while(|b| *b == b' ').count();
+        let depth = (spaces / 2) + 1;
+        let text = raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        while stack.len() > 1 && stack.last().is_some_and(|(d, _)| *d >= depth) {
+            stack.pop();
+        }
+        let parent = stack.last().map_or(top_id, |(_, id)| *id);
+        let child_id = tree.add_child(parent, text, false, false)?;
+        stack.push((depth, child_id));
+    }
+    Ok(())
+}
+
+fn line_has_secret_token(line: &str) -> bool {
+    line.split_whitespace().any(|tok| {
+        matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "key"
+                | "encrypted-key"
+                | "key-string"
+                | "password"
+                | "secret"
+                | "community"
+                | "passphrase"
+                | "auth-key"
+                | "priv-key"
+        )
+    })
+}
+
+fn is_procurve_safe_os_cmd(line: &str) -> bool {
+    if line_has_secret_token(line) {
+        return false;
+    }
+    line.starts_with("no ip ssh cipher ")
+        || line.starts_with("no ip ssh mac ")
+        || line.starts_with("ip dns server-address priority ")
+        || line.starts_with("ip dns domain-name ")
+        || line.starts_with("ip default-gateway ")
+        || line.starts_with("ip source-interface ")
+        || line.starts_with("console idle-timeout ")
+        || line.starts_with("time timezone ")
+        || line.starts_with("time daylight-time-rule ")
+        || line.starts_with("activate provision ")
+        || line.starts_with("activate software-update ")
+        || line.starts_with("aaa authentication ")
+        || line.starts_with("aaa accounting ")
+        || line.starts_with("aaa authorization commands ")
+        || line.starts_with("tacacs-server timeout ")
+        || line.starts_with("logging ")
+        || line.starts_with("no dhcp ")
+        || matches!(
+            line,
+            "no autorun"
+                | "no tftp server"
+                | "no telnet-server"
+                | "no web-management"
+                | "encrypt-credentials"
+                | "fastboot"
+                | "allow-unsupported-transceiver"
+                | "timesync ntp"
+                | "ntp enable"
+                | "ntp unicast"
+        )
+}
+
+fn is_eos_safe_os_cmd(line: &str) -> bool {
+    if line_has_secret_token(line) {
+        return false;
+    }
+    line.starts_with("alias ")
+        || line.starts_with("monitor session ")
+        || line.starts_with("ip address virtual source-nat ")
+        || line.starts_with("transceiver qsfp default-mode ")
+        || line.starts_with("vlan internal order ")
+        || line.starts_with("snmp-server enable traps")
+        || line.starts_with("logging facility ")
+        || line.starts_with("logging format ")
+        || line.starts_with("logging synchronous ")
+        || line.starts_with("logging trap ")
+        || matches!(
+            line,
+            "no aaa root" | "no logging console" | "no logging monitor"
+        )
+}
+
+fn is_nxos_safe_os_cmd(line: &str) -> bool {
+    if line_has_secret_token(line) {
+        return false;
+    }
+    line.starts_with("rmon event ")
+        || line.starts_with("snmp-server enable traps")
+        || line.starts_with("no snmp-server ")
+        || line.starts_with("cli alias ")
+        || line.starts_with("spanning-tree port type edge ")
+        || line == "aaa authentication login error-enable"
+}
+
+fn is_xr_safe_os_cmd(line: &str) -> bool {
+    if line_has_secret_token(line) {
+        return false;
+    }
+    line.starts_with("snmp-server traps ")
+        || line.starts_with("cdp ")
+        || line == "cdp"
+        || line == "aaa accounting update newinfo"
+}
+
+fn is_ios_safe_os_cmd(line: &str) -> bool {
+    if line_has_secret_token(line) {
+        return false;
+    }
+    line.starts_with("snmp-server enable traps")
+        || line.starts_with("errdisable recovery cause ")
+        || line.starts_with("errdisable recovery interval ")
+        || line.starts_with("switch ") && line.contains(" provision ")
+        || line.starts_with("hw-switch switch ")
+        || line.starts_with("ip ssh server algorithm ")
+        || line.starts_with("clock summer-time ")
+        || line.starts_with("tacacs-server timeout ")
+        || line.starts_with("aaa accounting ")
+        || matches!(
+            line,
+            "aaa new-model"
+                | "aaa session-id common"
+                | "tacacs-server directed-request"
+                | "no ip gratuitous-arps"
+        )
+}
+
+fn is_procurve_safe_stanza(line: &str) -> bool {
+    line.starts_with("class ipv4 ")
+        || line.starts_with("class ipv6 ")
+        || line == "stacking"
+        || line.starts_with("device-profile name ")
+        || line == "oobm"
+}
+
 /// Lowers Ring 2 vendor-extension stanzas from `tree` into `model.vendor_ext`,
 /// marking all consumed nodes in `consumed`.
 #[allow(clippy::too_many_lines)]
@@ -57,14 +236,41 @@ pub fn lower_platform_vendor_ext(
                         .insert(name, cmds.join(" ; "));
                     consumed.mark(top_id);
                 } else if node.is_branch() && line == "hardware tcam" {
-                    for cid in tree.arena[top_id].children.iter() {
-                        let ctext = tree.arena[cid].text.trim();
-                        if let Some(prof) = ctext.strip_prefix("system profile ") {
-                            model.vendor_ext_mut(platform).data_mut().tcam_profile =
-                                Some(prof.trim().to_string());
+                    let has_nested = tree.arena[top_id]
+                        .children
+                        .iter()
+                        .any(|cid| !tree.arena[cid].children.is_empty());
+                    if has_nested {
+                        let body = lower_stanza_tree(tree, top_id, consumed);
+                        model
+                            .vendor_ext_mut(platform)
+                            .data_mut()
+                            .stanzas
+                            .insert(line.to_string(), body);
+                    } else {
+                        for cid in tree.arena[top_id].children.iter() {
+                            let ctext = tree.arena[cid].text.trim();
+                            if let Some(prof) = ctext.strip_prefix("system profile ") {
+                                model.vendor_ext_mut(platform).data_mut().tcam_profile =
+                                    Some(prof.trim().to_string());
+                            }
+                            consumed.mark(cid);
                         }
-                        consumed.mark(cid);
+                        consumed.mark(top_id);
                     }
+                } else if node.is_branch() && line == "traffic-policies" {
+                    let body = lower_stanza_tree(tree, top_id, consumed);
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .stanzas
+                        .insert(line.to_string(), body);
+                } else if !node.is_branch() && is_eos_safe_os_cmd(line) {
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .features
+                        .insert(format!("cmd:{line}"));
                     consumed.mark(top_id);
                 } else if node.is_branch() && tokens.len() >= 2 && tokens[0] == "event-handler" {
                     let name = tokens[1].to_string();
@@ -123,6 +329,21 @@ pub fn lower_platform_vendor_ext(
                             .insert(parts[0].to_string(), parts[1..].join(" "));
                         consumed.mark(top_id);
                     }
+                } else if node.is_branch() && (line == "vsan database" || line.starts_with("vdc "))
+                {
+                    let body = lower_stanza_tree(tree, top_id, consumed);
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .stanzas
+                        .insert(line.to_string(), body);
+                } else if !node.is_branch() && is_nxos_safe_os_cmd(line) {
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .features
+                        .insert(format!("cmd:{line}"));
+                    consumed.mark(top_id);
                 }
             }
             Platform::CiscoIos => {
@@ -163,6 +384,20 @@ pub fn lower_platform_vendor_ext(
                         .event_scripts
                         .insert(name, body.join(" ; "));
                     consumed.mark(top_id);
+                } else if node.is_branch() && line.starts_with("wsma agent ") {
+                    let body = lower_stanza_tree(tree, top_id, consumed);
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .stanzas
+                        .insert(line.to_string(), body);
+                } else if !node.is_branch() && is_ios_safe_os_cmd(line) {
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .features
+                        .insert(format!("cmd:{line}"));
+                    consumed.mark(top_id);
                 }
             }
             Platform::CiscoXr => {
@@ -176,6 +411,23 @@ pub fn lower_platform_vendor_ext(
                         .data_mut()
                         .features
                         .insert(format!("fpd-auto-upgrade:{}", rest.trim()));
+                    consumed.mark(top_id);
+                } else if node.is_branch()
+                    && (line.starts_with("flow exporter-map ")
+                        || line.starts_with("flow monitor-map "))
+                {
+                    let body = lower_stanza_tree(tree, top_id, consumed);
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .stanzas
+                        .insert(line.to_string(), body);
+                } else if !node.is_branch() && is_xr_safe_os_cmd(line) {
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .features
+                        .insert(format!("cmd:{line}"));
                     consumed.mark(top_id);
                 }
             }
@@ -247,14 +499,69 @@ pub fn lower_platform_vendor_ext(
                     }
                 }
             }
+            Platform::HpProcurve => {
+                if node.is_branch() && is_procurve_safe_stanza(line) {
+                    let body = lower_stanza_tree(tree, top_id, consumed);
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .stanzas
+                        .insert(line.to_string(), body);
+                } else if !node.is_branch() && is_procurve_safe_os_cmd(line) {
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .features
+                        .insert(format!("cmd:{line}"));
+                    consumed.mark(top_id);
+                } else if let Some(rest) = line.strip_prefix("system-max ") {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        model
+                            .vendor_ext_mut(platform)
+                            .data_mut()
+                            .extra_attributes
+                            .insert(parts[0].to_string(), parts[1..].join(" "));
+                        consumed.mark(top_id);
+                    }
+                } else if let Some(rest) = line.strip_prefix("profile ") {
+                    model.vendor_ext_mut(platform).data_mut().tcam_profile =
+                        Some(rest.trim().to_string());
+                    consumed.mark(top_id);
+                } else if let Some(mtu_str) = line.strip_prefix("jumbo max-frame-size ") {
+                    if let Ok(mtu) = mtu_str.trim().parse::<u32>() {
+                        model.vendor_ext_mut(platform).data_mut().system_jumbomtu = Some(mtu);
+                        consumed.mark(top_id);
+                    }
+                }
+            }
             Platform::ArubaAoscx
             | Platform::HpComware5
-            | Platform::HpProcurve
             | Platform::HuaweiVrp
             | Platform::RuckusFastiron
             | Platform::Vyos
             | Platform::Generic => {
-                if let Some(rest) = line.strip_prefix("system-max ") {
+                if platform == Platform::ArubaAoscx
+                    && node.is_branch()
+                    && line.starts_with("system interface-group ")
+                {
+                    let body = lower_stanza_tree(tree, top_id, consumed);
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .stanzas
+                        .insert(line.to_string(), body);
+                } else if platform == Platform::ArubaAoscx
+                    && !node.is_branch()
+                    && line == "ntp enable"
+                {
+                    model
+                        .vendor_ext_mut(platform)
+                        .data_mut()
+                        .features
+                        .insert(format!("cmd:{line}"));
+                    consumed.mark(top_id);
+                } else if let Some(rest) = line.strip_prefix("system-max ") {
                     let parts: Vec<&str> = rest.split_whitespace().collect();
                     if parts.len() >= 2 {
                         model
@@ -324,7 +631,9 @@ pub fn emit_platform_vendor_ext(
     match platform {
         Platform::AristaEos => {
             for feat in &data.features {
-                if let Some(m) = feat.strip_prefix("routing-model:") {
+                if let Some(cmd) = feat.strip_prefix("cmd:") {
+                    tree.add_child(tree.root, cmd, false, false)?;
+                } else if let Some(m) = feat.strip_prefix("routing-model:") {
                     tree.add_child(
                         tree.root,
                         &format!("service routing protocols model {m}"),
@@ -362,10 +671,17 @@ pub fn emit_platform_vendor_ext(
                     }
                 }
             }
+            for (hdr, lines) in &data.stanzas {
+                emit_stanza_tree(tree, hdr, lines)?;
+            }
         }
         Platform::CiscoNxos => {
             for feat in &data.features {
-                tree.add_child(tree.root, &format!("feature {feat}"), false, false)?;
+                if let Some(cmd) = feat.strip_prefix("cmd:") {
+                    tree.add_child(tree.root, cmd, false, false)?;
+                } else {
+                    tree.add_child(tree.root, &format!("feature {feat}"), false, false)?;
+                }
             }
             if let Some(mtu) = data.system_jumbomtu {
                 tree.add_child(tree.root, &format!("system jumbomtu {mtu}"), false, false)?;
@@ -386,10 +702,17 @@ pub fn emit_platform_vendor_ext(
                     false,
                 )?;
             }
+            for (hdr, lines) in &data.stanzas {
+                emit_stanza_tree(tree, hdr, lines)?;
+            }
         }
         Platform::CiscoIos => {
             for feat in &data.features {
-                tree.add_child(tree.root, &format!("service {feat}"), false, false)?;
+                if let Some(cmd) = feat.strip_prefix("cmd:") {
+                    tree.add_child(tree.root, cmd, false, false)?;
+                } else {
+                    tree.add_child(tree.root, &format!("service {feat}"), false, false)?;
+                }
             }
             if let Some(ref prof) = data.tcam_profile {
                 tree.add_child(tree.root, &format!("sdm prefer {prof}"), false, false)?;
@@ -410,6 +733,9 @@ pub fn emit_platform_vendor_ext(
                     }
                 }
             }
+            for (hdr, lines) in &data.stanzas {
+                emit_stanza_tree(tree, hdr, lines)?;
+            }
         }
         Platform::CiscoXr => {
             if let Some(ref prof) = data.tcam_profile {
@@ -421,9 +747,14 @@ pub fn emit_platform_vendor_ext(
                 )?;
             }
             for feat in &data.features {
-                if let Some(rest) = feat.strip_prefix("fpd-auto-upgrade:") {
+                if let Some(cmd) = feat.strip_prefix("cmd:") {
+                    tree.add_child(tree.root, cmd, false, false)?;
+                } else if let Some(rest) = feat.strip_prefix("fpd-auto-upgrade:") {
                     tree.add_child(tree.root, &format!("fpd auto-upgrade {rest}"), false, false)?;
                 }
+            }
+            for (hdr, lines) in &data.stanzas {
+                emit_stanza_tree(tree, hdr, lines)?;
             }
         }
         Platform::JuniperJunos => {
@@ -458,9 +789,36 @@ pub fn emit_platform_vendor_ext(
                 }
             }
         }
+        Platform::HpProcurve => {
+            if let Some(ref prof) = data.tcam_profile {
+                tree.add_child(tree.root, &format!("profile {prof}"), false, false)?;
+            }
+            if let Some(mtu) = data.system_jumbomtu {
+                tree.add_child(
+                    tree.root,
+                    &format!("jumbo max-frame-size {mtu}"),
+                    false,
+                    false,
+                )?;
+            }
+            for feat in &data.features {
+                if let Some(cmd) = feat.strip_prefix("cmd:") {
+                    tree.add_child(tree.root, cmd, false, false)?;
+                } else if let Some(rest) = feat.strip_prefix("irf:") {
+                    tree.add_child(tree.root, &format!("irf {rest}"), false, false)?;
+                } else {
+                    tree.add_child(tree.root, &format!("sysname-profile {feat}"), false, false)?;
+                }
+            }
+            for (k, v) in &data.extra_attributes {
+                tree.add_child(tree.root, &format!("system-max {k} {v}"), false, false)?;
+            }
+            for (hdr, lines) in &data.stanzas {
+                emit_stanza_tree(tree, hdr, lines)?;
+            }
+        }
         Platform::ArubaAoscx
         | Platform::HpComware5
-        | Platform::HpProcurve
         | Platform::HuaweiVrp
         | Platform::RuckusFastiron
         | Platform::Vyos
@@ -477,7 +835,9 @@ pub fn emit_platform_vendor_ext(
                 )?;
             }
             for feat in &data.features {
-                if let Some(rest) = feat.strip_prefix("irf:") {
+                if let Some(cmd) = feat.strip_prefix("cmd:") {
+                    tree.add_child(tree.root, cmd, false, false)?;
+                } else if let Some(rest) = feat.strip_prefix("irf:") {
                     tree.add_child(tree.root, &format!("irf {rest}"), false, false)?;
                 } else {
                     tree.add_child(tree.root, &format!("sysname-profile {feat}"), false, false)?;
@@ -494,6 +854,9 @@ pub fn emit_platform_vendor_ext(
                 } else {
                     tree.add_child(tree.root, &format!("system-max {k} {v}"), false, false)?;
                 }
+            }
+            for (hdr, lines) in &data.stanzas {
+                emit_stanza_tree(tree, hdr, lines)?;
             }
         }
     }

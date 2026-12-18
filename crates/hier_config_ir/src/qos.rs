@@ -109,6 +109,9 @@ pub struct QosClassMap {
     /// Optional explicit class-map type token (e.g. `"qos"`, `"traffic"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_type: Option<String>,
+    /// Optional human-readable description (`description ...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Ordered match and `match not` clauses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clauses: Vec<QosClassMatchClause>,
@@ -121,6 +124,7 @@ impl QosClassMap {
             name: name.into(),
             match_mode,
             class_type: None,
+            description: None,
             clauses: Vec::new(),
         }
     }

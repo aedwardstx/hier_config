@@ -188,6 +188,13 @@ pub fn lower_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> boo
                 .portfast = true;
             true
         }
+        ["spanning-tree", "portfast", "trunk"] => {
+            iface
+                .stp
+                .get_or_insert_with(StpInterfaceConfig::default)
+                .portfast_trunk = true;
+            true
+        }
         ["spanning-tree", "bpduguard"] | ["spanning-tree", "bpduguard", "enable"] => {
             iface
                 .stp
@@ -250,6 +257,9 @@ pub fn emit_stp_interface_lines(
     }
     if stp.portfast {
         tree.add_child(parent, "spanning-tree portfast", false, false)?;
+    }
+    if stp.portfast_trunk {
+        tree.add_child(parent, "spanning-tree portfast trunk", false, false)?;
     }
     if stp.bpdu_guard {
         tree.add_child(parent, "spanning-tree bpduguard enable", false, false)?;

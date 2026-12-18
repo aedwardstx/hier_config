@@ -613,6 +613,17 @@ fn lower_interface_leaf(
     iface: &mut NeutralInterface,
     refs: &mut Vec<StructureRef>,
 ) -> bool {
+    if text.starts_with("flow ipv4 monitor ") || text.starts_with("flow ipv6 monitor ") {
+        let list = &mut iface.services_mut().flow_monitors;
+        if !list.iter().any(|x| x == text) {
+            list.push(text.to_string());
+        }
+        return true;
+    }
+    if text == "cdp" {
+        iface.services_mut().cdp_enabled = Some(true);
+        return true;
+    }
     if lower_interface_pbr_leaf(text, iface, refs) {
         return true;
     }
@@ -1324,6 +1335,14 @@ fn emit_interface_acls_and_pbr(
             false,
             false,
         )?;
+    }
+    if let Some(svc) = iface.services.as_deref() {
+        for fm in &svc.flow_monitors {
+            tree.add_child(node, fm, false, false)?;
+        }
+        if svc.cdp_enabled == Some(true) {
+            tree.add_child(node, "cdp", false, false)?;
+        }
     }
     if let Some(pbr) = &iface.pbr_policy {
         tree.add_child(
@@ -5370,6 +5389,7 @@ fn lower_xr_class_map(
             name: class_name.to_string(),
             match_mode,
             class_type,
+            description: None,
             clauses,
         },
     );

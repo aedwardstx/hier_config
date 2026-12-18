@@ -299,9 +299,8 @@ fn assert_eos_mixed_residuals_model(lowered: &NeutralDeviceConfig) {
     );
 
     let residual_lineages = lowered.residual.leaf_lineages();
-    assert_eq!(residual_lineages.len(), 3);
+    assert_eq!(residual_lineages.len(), 2);
     for expected in [
-        vec!["interface Ethernet1", "storm-control broadcast level 10"],
         vec!["vrf instance CUST", "custom-vrf-knob enabled"],
         vec!["ip access-list INGRESS_V4", "remark preserved as residual"],
     ] {

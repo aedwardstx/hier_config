@@ -155,20 +155,22 @@ interface Gi0/1
     assert!(lowered.model.interfaces.contains_key("GigabitEthernet0/1"));
     assert!(!lowered.model.interfaces.contains_key("Gi0/1"));
 
-    // Residual must hold only the two unmodeled children under canonical header.
+    assert_eq!(
+        lowered.model.interfaces["GigabitEthernet0/1"]
+            .services
+            .as_deref()
+            .and_then(|s| s.service_policy_out.as_deref()),
+        Some("WAN_QOS")
+    );
+
+    // Residual must hold only the unmodeled child under canonical header.
     let lineages = lowered.residual.leaf_lineages();
     assert_eq!(
         lineages,
-        vec![
-            vec![
-                "interface GigabitEthernet0/1".to_string(),
-                "service-policy output WAN_QOS".to_string(),
-            ],
-            vec![
-                "interface GigabitEthernet0/1".to_string(),
-                "storm-control broadcast level 10.00".to_string(),
-            ],
-        ]
+        vec![vec![
+            "interface GigabitEthernet0/1".to_string(),
+            "storm-control broadcast level 10.00".to_string(),
+        ],]
     );
 
     // Ensure rendered tree has exactly one `interface GigabitEthernet0/1` stanza.
