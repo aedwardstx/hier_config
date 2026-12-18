@@ -1908,3 +1908,259 @@ interface GigabitEthernet0/1
     assert_eq!(model_ref.neutral, active_only.neutral);
     assert_eq!(model_owned.neutral, active_only.neutral);
 }
+
+// =========================================================================
+// Milestone C: NeutralConfig::merge, semantic_diff, and JSON Schema v1
+// =========================================================================
+
+#[test]
+fn neutral_config_merge_identity_associativity_and_arc_sharing() {
+    use hier_config_ir::{
+        ListMergePolicy, ManagementConfig, MergeOptions, NeutralVlan, NeutralVrf, PrefixList,
+        PrefixListEntry,
+    };
+    use std::sync::Arc;
+
+    // Layer 1: global fabric baseline
+    let mut fabric = NeutralConfig::default();
+    fabric.system.hostname = Some("fabric-default".to_string());
+    fabric.vrfs.insert(
+        "CORP".to_string(),
+        NeutralVrf {
+            name: "CORP".to_string(),
+            route_distinguisher: Some("65000:10".to_string()),
+            ..NeutralVrf::default()
+        },
+    );
+    fabric.policy_mut().prefix_lists.insert(
+        "FABRIC_LOOPBACKS".to_string(),
+        PrefixList {
+            name: "FABRIC_LOOPBACKS".to_string(),
+            entries: vec![PrefixListEntry {
+                sequence: Some(10),
+                action: AclAction::Permit,
+                prefix: "10.255.0.0/16".parse().expect("v4 prefix"),
+                min_prefix_len: Some(32),
+                max_prefix_len: Some(32),
+            }],
+        },
+    );
+    let mut mgmt = ManagementConfig::default();
+    mgmt.identity.domain_name = Some("fabric.example.com".to_string());
+    fabric.management = Some(Arc::new(mgmt));
+    fabric.custom_mut().insert(
+        "avd".to_string(),
+        serde_json::json!({"fabric": "dc1", "bgp_as_range": "65000-65099"}),
+    );
+
+    // Identity laws: right & left identity
+    assert_eq!(fabric.merge(&NeutralConfig::default()), fabric);
+    assert_eq!(NeutralConfig::default().merge(&fabric), fabric);
+
+    // Layer 2: pod overlay (adds VLAN 100, overrides custom.avd.pod, leaves policy/management empty)
+    let mut pod = NeutralConfig::default();
+    pod.switching_mut().vlans.insert(100, NeutralVlan::new(100));
+    pod.vrfs.insert(
+        "CORP".to_string(),
+        NeutralVrf {
+            name: "CORP".to_string(),
+            description: Some("Pod-1 Corp VRF".to_string()),
+            ..NeutralVrf::default()
+        },
+    );
+    let mut eth1_pod = NeutralInterface::new("Ethernet1");
+    eth1_pod.mtu = Some(9214);
+    eth1_pod.l3_mut().vrf = Some("CORP".to_string());
+    eth1_pod
+        .l3_mut()
+        .ipv4_addresses
+        .push("10.1.0.1/31".parse().expect("v4"));
+    pod.interfaces.insert("Ethernet1".to_string(), eth1_pod);
+    pod.custom_mut()
+        .insert("avd".to_string(), serde_json::json!({"pod": "pod1"}));
+
+    // Arc::ptr_eq fast path: unchanged policy & management share the exact same Arc allocation
+    let fabric_plus_pod = fabric.merge(&pod);
+    assert!(Arc::ptr_eq(&fabric_plus_pod.policy, &fabric.policy));
+    assert!(Arc::ptr_eq(
+        fabric_plus_pod.management.as_ref().expect("mgmt"),
+        fabric.management.as_ref().expect("mgmt"),
+    ));
+    // Deep JSON merge preserved both fabric and pod keys under custom.avd
+    assert_eq!(
+        fabric_plus_pod.custom.as_deref().and_then(|c| c.get("avd")),
+        Some(&serde_json::json!({"fabric": "dc1", "bgp_as_range": "65000-65099", "pod": "pod1"})),
+    );
+
+    // Layer 3: leaf overlay
+    let mut leaf = NeutralConfig::default();
+    leaf.system.hostname = Some("leaf-01".to_string());
+    let mut eth1_leaf = NeutralInterface::new("Ethernet1");
+    eth1_leaf.set_description("to-spine-01");
+    eth1_leaf
+        .l3_mut()
+        .ipv4_addresses
+        .push("10.1.0.3/31".parse().expect("v4"));
+    leaf.interfaces.insert("Ethernet1".to_string(), eth1_leaf);
+
+    // Associativity: (fabric ⊕ pod) ⊕ leaf == fabric ⊕ (pod ⊕ leaf)
+    let left_assoc = fabric.merge(&pod).merge(&leaf);
+    let right_assoc = fabric.merge(&pod.merge(&leaf));
+    assert_eq!(left_assoc, right_assoc);
+    assert_eq!(left_assoc.hostname(), Some("leaf-01"));
+    assert_eq!(left_assoc.interfaces["Ethernet1"].mtu, Some(9214));
+    assert_eq!(
+        left_assoc.interfaces["Ethernet1"].description(),
+        Some("to-spine-01")
+    );
+    assert_eq!(left_assoc.interfaces["Ethernet1"].ipv4_addresses().len(), 2);
+
+    // Replace list policy replaces ipv4_addresses instead of appending
+    let replaced = fabric.merge(&pod).merge_with_opts(
+        &leaf,
+        MergeOptions::with_list_policy(ListMergePolicy::Replace),
+    );
+    assert_eq!(replaced.interfaces["Ethernet1"].ipv4_addresses().len(), 1);
+    assert_eq!(
+        replaced.interfaces["Ethernet1"].ipv4_addresses()[0].to_string(),
+        "10.1.0.3/31"
+    );
+}
+
+#[test]
+fn neutral_config_semantic_diff_domains_and_secret_redaction() {
+    use hier_config_ir::{ChangeKind, SecretValue, StructureId, StructureKind};
+
+    let mut base = NeutralConfig::default();
+    base.set_hostname("leaf-01");
+    let mut eth1 = NeutralInterface::new("Ethernet1");
+    eth1.mtu = Some(1500);
+    base.interfaces.insert("Ethernet1".to_string(), eth1);
+    base.secrets_mut()
+        .insert("bgp_md5".to_string(), SecretValue::new("old-secret-123"));
+
+    // Same semantic intent with different bookkeeping structures => empty diff
+    let mut same = base.clone();
+    same.defined_structures_mut()
+        .insert(StructureId::new(StructureKind::Interface, "Ethernet1"));
+    assert!(base.semantic_diff(&same).is_empty());
+
+    // Target modifies MTU, adds Loopback0, rotates secret
+    let mut target = base.clone();
+    target.interfaces.get_mut("Ethernet1").expect("eth1").mtu = Some(9214);
+    let mut lo0 = NeutralInterface::new("Loopback0");
+    lo0.l3_mut()
+        .ipv4_addresses
+        .push("10.255.0.1/32".parse().expect("v4"));
+    target.interfaces.insert("Loopback0".to_string(), lo0);
+    target
+        .secrets_mut()
+        .insert("bgp_md5".to_string(), SecretValue::new("new-secret-456"));
+
+    // Default semantic_diff redacts secrets (both serialize to "<REDACTED>", so no secret leak!)
+    let diff = base.semantic_diff(&target);
+    assert!(!diff.is_empty());
+    let iface_diffs = diff.by_domain("interfaces");
+    assert!(
+        iface_diffs
+            .iter()
+            .any(|e| e.path == "interfaces.Ethernet1.mtu"
+                && e.change_kind == ChangeKind::Modified
+                && e.before == Some(serde_json::json!(1500))
+                && e.after == Some(serde_json::json!(9214)))
+    );
+    assert!(
+        iface_diffs
+            .iter()
+            .any(|e| e.path == "interfaces.Loopback0" && e.change_kind == ChangeKind::Added)
+    );
+    assert_eq!(diff.by_domain("secrets").len(), 0);
+
+    // Explicit include_secrets=true surfaces the secret rotation
+    let diff_with_secrets = base.semantic_diff_with_options(&target, true);
+    let secret_diffs = diff_with_secrets.by_domain("secrets");
+    assert_eq!(secret_diffs.len(), 1);
+    assert_eq!(secret_diffs[0].path, "secrets.bgp_md5");
+    assert_eq!(secret_diffs[0].change_kind, ChangeKind::Modified);
+    assert_eq!(
+        secret_diffs[0].before,
+        Some(serde_json::json!("old-secret-123"))
+    );
+    assert_eq!(
+        secret_diffs[0].after,
+        Some(serde_json::json!("new-secret-456"))
+    );
+}
+
+#[test]
+fn json_schema_v1_artifact_matches_rust_definition_byte_for_byte() {
+    use hier_config_ir::{NeutralVlan, NeutralVrf, SecretValue};
+    use std::path::PathBuf;
+
+    let schema_str = NeutralConfig::json_schema();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let artifact_path = repo_root.join("schemas/neutral_config.v1.schema.json");
+    let artifact_contents = std::fs::read_to_string(&artifact_path)
+        .expect("read schemas/neutral_config.v1.schema.json");
+    assert_eq!(
+        artifact_contents, schema_str,
+        "schemas/neutral_config.v1.schema.json drifted from NeutralConfig::json_schema()"
+    );
+
+    let schema_json: serde_json::Value =
+        serde_json::from_str(schema_str).expect("schema must be valid JSON");
+    assert_eq!(
+        schema_json
+            .get("$schema")
+            .and_then(serde_json::Value::as_str),
+        Some("https://json-schema.org/draft/2020-12/schema")
+    );
+    assert_eq!(
+        schema_json.get("title").and_then(serde_json::Value::as_str),
+        Some("NeutralConfig")
+    );
+
+    // Every top-level key serialized by a populated NeutralConfig must be declared in `properties`
+    let mut rich = NeutralConfig::default();
+    rich.set_hostname("spine-01");
+    rich.vrfs.insert(
+        "CORP".to_string(),
+        NeutralVrf {
+            name: "CORP".to_string(),
+            ..NeutralVrf::default()
+        },
+    );
+    rich.interfaces
+        .insert("Ethernet1".to_string(), NeutralInterface::new("Ethernet1"));
+    rich.switching_mut().vlans.insert(10, NeutralVlan::new(10));
+    rich.security_mut().ipv4_acls.insert(
+        "IN".to_string(),
+        IpAccessList {
+            name: "IN".to_string(),
+            lines: Vec::new(),
+        },
+    );
+    rich.overlays_mut();
+    rich.services_mut().nac_global_enabled = true;
+    rich.management_mut().identity.domain_name = Some("example.com".to_string());
+    rich.custom_mut()
+        .insert("avd".to_string(), serde_json::json!({"role": "spine"}));
+    rich.secrets_mut()
+        .insert("snmp".to_string(), SecretValue::new("secret"));
+
+    let payload = serde_json::to_value(&rich).expect("serialize rich NeutralConfig");
+    let props = schema_json
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .expect("schema properties object");
+    for key in payload.as_object().expect("payload object").keys() {
+        assert!(
+            props.contains_key(key),
+            "NeutralConfig serialized top-level key '{key}' missing from JSON Schema v1"
+        );
+    }
+}

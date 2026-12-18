@@ -20,9 +20,11 @@ pub mod firewall;
 pub mod interface;
 pub mod ipv6_routing;
 pub mod isis;
+pub mod json_schema;
 pub mod linux_tc;
 pub mod load_balancer;
 pub mod management;
+pub mod merge;
 pub mod mpls;
 pub mod nac;
 pub mod nfv_sdwan;
@@ -35,6 +37,7 @@ pub mod routing;
 pub mod schema;
 pub mod secret;
 pub mod security;
+pub mod semantic_diff;
 pub mod services;
 pub mod srv6;
 pub mod stp;
@@ -93,6 +96,7 @@ pub use isis::{
     DEFAULT_ISIS_METRIC, IsisFlexAlgo, IsisInterfaceConfig, IsisLevel, IsisNetAddress,
     IsisNetworkType, IsisProcess, SrPrefixSid,
 };
+pub use json_schema::NEUTRAL_CONFIG_SCHEMA_V1;
 pub use linux_tc::{
     LinuxMangleRule, LinuxPolicyRule, LinuxRuleAction, LinuxTrafficControl, TcAction, TcClass,
     TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
@@ -106,6 +110,7 @@ pub use management::{
     SnmpV3SecurityLevel, SnmpV3User, SnmpV3View, SshServiceConfig, SyslogTarget,
     SystemIdentityConfig, TelemetrySubscription, TimeAndNamingConfig,
 };
+pub use merge::{ListMergePolicy, MergeOptions};
 pub use mpls::{
     DEFAULT_DYNAMIC_LABEL_END, DEFAULT_DYNAMIC_LABEL_START, DEFAULT_MAXIMUM_SID_DEPTH,
     DEFAULT_SRGB_END, DEFAULT_SRGB_START, DEFAULT_SRLB_END, DEFAULT_SRLB_START, ExplicitPath,
@@ -157,6 +162,7 @@ pub use secret::{
     REDACTION_PLACEHOLDER, SecretValue, redact_lineage, redact_secret_line, serialize_with_secrets,
 };
 pub use security::SecurityConfig;
+pub use semantic_diff::{ChangeKind, SemanticDiff, SemanticDiffEntry};
 pub use services::ServiceConfig;
 pub use srv6::{
     Srv6Behavior, Srv6BgpAllocMode, Srv6CandidatePath, Srv6CandidatePathKind, Srv6Config,
