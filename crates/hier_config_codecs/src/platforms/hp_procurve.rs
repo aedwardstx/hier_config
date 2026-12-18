@@ -18,7 +18,7 @@ use crate::nac_codecs::{
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::eigrp_rip::RipProcess;
-use hier_config_ir::nac::{NacUserRole, SwitchportNacPolicy};
+use hier_config_ir::nac::NacUserRole;
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange};
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{OspfArea, OspfNetwork, OspfProcess, parse_ospf_area};
@@ -276,67 +276,7 @@ fn lower_global_leaf(text: &str, model: &mut NeutralConfig) -> bool {
             return true;
         }
     }
-    lower_procurve_nac_global_leaf(text, model) || lower_procurve_nac_extra_leaf(text, model)
-}
-
-fn lower_procurve_nac_extra_leaf(text: &str, model: &mut NeutralConfig) -> bool {
-    let Some(rest) = text.trim().strip_prefix("aaa port-access ") else {
-        return false;
-    };
-    let tokens: Vec<&str> = rest.split_whitespace().collect();
-    match tokens.as_slice() {
-        [kind, port_spec, subcmd, val]
-            if kind.eq_ignore_ascii_case("authenticator")
-                && subcmd.eq_ignore_ascii_case("client-limit")
-                && val.parse::<u16>().is_ok()
-                && looks_like_port_spec(port_spec) =>
-        {
-            let ports = expand_procurve_port_list(port_spec);
-            if ports.is_empty() {
-                return false;
-            }
-            for port in ports {
-                model
-                    .defined_structures
-                    .insert(StructureId::new(StructureKind::Interface, port.clone()));
-                let iface = model
-                    .interfaces
-                    .entry(port.clone())
-                    .or_insert_with(|| NeutralInterface::new(port));
-                iface
-                    .nac_policy
-                    .get_or_insert_with(SwitchportNacPolicy::default)
-                    .dot1x_enabled = true;
-            }
-            true
-        }
-        [kind, port_spec, subcmd, val]
-            if kind.eq_ignore_ascii_case("mac-based")
-                && subcmd.eq_ignore_ascii_case("addr-limit")
-                && val.parse::<u16>().is_ok()
-                && looks_like_port_spec(port_spec) =>
-        {
-            let ports = expand_procurve_port_list(port_spec);
-            if ports.is_empty() {
-                return false;
-            }
-            for port in ports {
-                model
-                    .defined_structures
-                    .insert(StructureId::new(StructureKind::Interface, port.clone()));
-                let iface = model
-                    .interfaces
-                    .entry(port.clone())
-                    .or_insert_with(|| NeutralInterface::new(port));
-                iface
-                    .nac_policy
-                    .get_or_insert_with(SwitchportNacPolicy::default)
-                    .mab_enabled = true;
-            }
-            true
-        }
-        _ => false,
-    }
+    lower_procurve_nac_global_leaf(text, model)
 }
 
 fn looks_like_port_spec(spec: &str) -> bool {
@@ -528,7 +468,7 @@ fn lower_vlan_ip_address(
     line.eq_ignore_ascii_case("ipv6 enable") && has_static_ipv6
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_interface_section(
     tree: &Tree,
     section_id: NodeId,
@@ -608,6 +548,20 @@ fn lower_interface_section(
                 }
             }
             ok
+        } else if line.eq_ignore_ascii_case("no power-over-ethernet") {
+            for port in ports {
+                if let Some(iface) = model.interfaces.get_mut(port) {
+                    iface.services_mut().poe_enabled = Some(false);
+                }
+            }
+            true
+        } else if line.eq_ignore_ascii_case("power-over-ethernet") {
+            for port in ports {
+                if let Some(iface) = model.interfaces.get_mut(port) {
+                    iface.services_mut().poe_enabled = Some(true);
+                }
+            }
+            true
         } else if let Some(rest) = line.strip_prefix("ip access-group ") {
             ports
                 .iter()
@@ -781,7 +735,7 @@ fn lower_static_route(text: &str, model: &mut NeutralConfig) -> bool {
     true
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.len() == 1 {
@@ -826,6 +780,32 @@ fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
                 false
             }
         }
+        "vlan"
+            if tokens.len() >= 5
+                && tokens[3].eq_ignore_ascii_case("priority")
+                && tokens[2].parse::<u16>().is_ok()
+                && tokens[4].parse::<u16>().is_ok() =>
+        {
+            let vid = tokens[2].parse::<u16>().unwrap_or(1);
+            let prio = tokens[4].parse::<u16>().unwrap_or(8);
+            let stp = model
+                .stp
+                .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
+            stp.vlan_priorities
+                .insert(vid, if prio <= 15 { prio * 4096 } else { prio });
+            true
+        }
+        "bpdu-protection-timeout" if tokens.len() >= 3 => {
+            if let Ok(secs) = tokens[2].parse::<u16>() {
+                let stp = model
+                    .stp
+                    .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
+                stp.bpdu_protection_timeout_secs = Some(secs);
+                true
+            } else {
+                false
+            }
+        }
         port_tok => {
             if !looks_like_port_spec(port_tok) || tokens.len() < 3 {
                 return false;
@@ -861,6 +841,9 @@ fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
                 if parsed.bpdu_guard {
                     cfg.bpdu_guard = true;
                 }
+                if parsed.bpdu_filter {
+                    cfg.bpdu_filter = true;
+                }
                 if parsed.root_guard {
                     cfg.root_guard = true;
                 }
@@ -892,6 +875,10 @@ fn parse_procurve_stp_port_attrs(tokens: &[&str]) -> Option<StpInterfaceConfig> 
             }
             "bpdu-protection" => {
                 cfg.bpdu_guard = true;
+                idx += 1;
+            }
+            "bpdu-filter" => {
+                cfg.bpdu_filter = true;
                 idx += 1;
             }
             "root-guard" => {
@@ -1534,6 +1521,22 @@ fn emit_stp(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(), 
             false,
         )?;
     }
+    for (vid, prio) in &stp.vlan_priorities {
+        tree.add_child(
+            root,
+            &format!("spanning-tree vlan {vid} priority {}", prio / 4096),
+            false,
+            false,
+        )?;
+    }
+    if let Some(secs) = stp.bpdu_protection_timeout_secs {
+        tree.add_child(
+            root,
+            &format!("spanning-tree bpdu-protection-timeout {secs}"),
+            false,
+            false,
+        )?;
+    }
     for (port, iface) in &model.interfaces {
         let Some(cfg) = &iface.stp else {
             continue;
@@ -1566,6 +1569,14 @@ fn emit_stp(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(), 
             tree.add_child(
                 root,
                 &format!("spanning-tree {port} bpdu-protection"),
+                false,
+                false,
+            )?;
+        }
+        if cfg.bpdu_filter {
+            tree.add_child(
+                root,
+                &format!("spanning-tree {port} bpdu-filter"),
                 false,
                 false,
             )?;
@@ -1775,6 +1786,17 @@ fn emit_interfaces(
                 false,
                 false,
             )?;
+        }
+        if let Some(svc) = iface.services.as_deref() {
+            match svc.poe_enabled {
+                Some(false) => {
+                    tree.add_child(ih, "no power-over-ethernet", false, false)?;
+                }
+                Some(true) => {
+                    tree.add_child(ih, "power-over-ethernet", false, false)?;
+                }
+                None => {}
+            }
         }
         if !iface.enabled {
             tree.add_child(ih, "disable", false, false)?;

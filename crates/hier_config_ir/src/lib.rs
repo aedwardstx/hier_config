@@ -145,12 +145,13 @@ pub use routing::{
     prefix_list_matches, route_protocol_token_matches,
 };
 pub use schema::{
-    AaaLoginMethodList, AclAction, AclLine, DEFAULT_VRF, EvpnEsiConfig, FabricRedundancyMode,
-    IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, NeutralVlan, NeutralVrf, PolicyVendorSemantics, PrefixList, PrefixListEntry,
-    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SnmpCommunity, StaticArpEntry,
-    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode,
-    UrpfMode, effective_interface_bandwidth_kbps,
+    AaaLoginMethodList, AclAction, AclLine, DEFAULT_VRF, DhcpHelperAddress, EvpnEsiConfig,
+    FabricRedundancyMode, InterfaceServicesConfig, IpAccessList, Ipv6AccessList, Ipv6AclLine,
+    NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan, NeutralVrf,
+    PolicyVendorSemantics, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
+    RoutePolicyStatement, SnmpCommunity, StaticArpEntry, StaticRoute, StaticRouteNextHop,
+    StructureId, StructureKind, StructureRef, SwitchportMode, UrpfMode,
+    effective_interface_bandwidth_kbps,
 };
 pub use secret::{
     REDACTION_PLACEHOLDER, SecretValue, redact_lineage, redact_secret_line, serialize_with_secrets,

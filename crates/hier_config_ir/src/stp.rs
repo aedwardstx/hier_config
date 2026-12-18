@@ -110,6 +110,12 @@ pub struct StpConfig {
     /// Optional explicit bridge MAC address used as deterministic root-bridge tie-breaker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_mac: Option<String>,
+    /// Optional BPDU protection auto-recovery timeout in seconds (`spanning-tree bpdu-protection-timeout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bpdu_protection_timeout_secs: Option<u16>,
+    /// Per-VLAN STP hello-time overrides in seconds (`spanning-tree vlan <id> hello-time <secs>`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vlan_hello_times: BTreeMap<u16, u8>,
 }
 
 impl StpConfig {
@@ -121,6 +127,8 @@ impl StpConfig {
             bridge_priority: None,
             vlan_priorities: BTreeMap::new(),
             bridge_mac: None,
+            bpdu_protection_timeout_secs: None,
+            vlan_hello_times: BTreeMap::new(),
         }
     }
 
@@ -170,6 +178,9 @@ pub struct StpInterfaceConfig {
     /// Whether STP `PortFast` / edge port mode is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub portfast: bool,
+    /// Whether STP `PortFast` trunk mode (`spanning-tree portfast trunk`) is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub portfast_trunk: bool,
     /// Whether BPDU Guard is enabled on this interface.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bpdu_guard: bool,
@@ -194,6 +205,7 @@ impl StpInterfaceConfig {
         self.port_priority.is_none()
             && self.cost.is_none()
             && !self.portfast
+            && !self.portfast_trunk
             && !self.bpdu_guard
             && !self.bpdu_filter
             && !self.root_guard
@@ -270,6 +282,7 @@ mod tests {
             port_priority: Some(64),
             cost: Some(19),
             portfast: true,
+            portfast_trunk: false,
             bpdu_guard: true,
             bpdu_filter: false,
             root_guard: true,

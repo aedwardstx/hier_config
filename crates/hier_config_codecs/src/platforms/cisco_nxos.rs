@@ -1516,7 +1516,73 @@ fn lower_interface_leaf(
     {
         return true;
     }
-    lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs)
+    if lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs) {
+        return true;
+    }
+    lower_nxos_interface_services_leaf(text, iface)
+}
+
+fn lower_nxos_interface_services_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
+    if let Some(ip_s) = text.strip_prefix("ip dhcp relay address ")
+        && let Ok(ip) = ip_s.trim().parse::<IpAddr>()
+    {
+        let helper = hier_config_ir::DhcpHelperAddress {
+            address: ip,
+            source_interface: None,
+            vrf: None,
+        };
+        let helpers = &mut iface.services_mut().dhcp_helpers;
+        if !helpers.contains(&helper) {
+            helpers.push(helper);
+        }
+        return true;
+    }
+    if text == "no ip redirects" {
+        iface.services_mut().ip_redirects = Some(false);
+        return true;
+    }
+    if text == "no ipv6 redirects" {
+        iface.services_mut().ipv6_redirects = Some(false);
+        return true;
+    }
+    if let Some(sp) = text.strip_prefix("speed ") {
+        let val = sp.trim();
+        if !val.is_empty() {
+            iface.services_mut().speed = Some(val.to_string());
+            return true;
+        }
+    }
+    if text.starts_with("ip flow monitor ") {
+        let list = &mut iface.services_mut().flow_monitors;
+        if !list.iter().any(|x| x == text) {
+            list.push(text.to_string());
+        }
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("bind interface ") {
+        iface
+            .services_mut()
+            .extra_kv
+            .insert("bind interface".to_string(), rest.trim().to_string());
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("fex associate ") {
+        iface
+            .services_mut()
+            .extra_kv
+            .insert("fex associate".to_string(), rest.trim().to_string());
+        return true;
+    }
+    if matches!(
+        text,
+        "switchport mode fex-fabric"
+            | "switchport trunk mode on"
+            | "logging event port link-status"
+    ) {
+        iface.services_mut().extra_flags.insert(text.to_string());
+        return true;
+    }
+    false
 }
 
 fn lower_nxos_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> bool {
@@ -2414,6 +2480,43 @@ fn emit_interface_l2_and_meta(
     emit_stp_interface_lines(tree, node, iface)?;
     crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, node, iface, false)?;
     crate::ipv6_routing_codecs::emit_nxos_interface_ospfv3(tree, node, iface)?;
+    emit_nxos_interface_services(tree, node, iface)
+}
+
+fn emit_nxos_interface_services(
+    tree: &mut Tree,
+    node: NodeId,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    let Some(svc) = iface.services.as_deref() else {
+        return Ok(());
+    };
+    for helper in &svc.dhcp_helpers {
+        tree.add_child(
+            node,
+            &format!("ip dhcp relay address {}", helper.address),
+            false,
+            false,
+        )?;
+    }
+    if svc.ip_redirects == Some(false) {
+        tree.add_child(node, "no ip redirects", false, false)?;
+    }
+    if svc.ipv6_redirects == Some(false) {
+        tree.add_child(node, "no ipv6 redirects", false, false)?;
+    }
+    if let Some(sp) = &svc.speed {
+        tree.add_child(node, &format!("speed {sp}"), false, false)?;
+    }
+    for fm in &svc.flow_monitors {
+        tree.add_child(node, fm, false, false)?;
+    }
+    for (k, v) in &svc.extra_kv {
+        tree.add_child(node, &format!("{k} {v}"), false, false)?;
+    }
+    for flag in &svc.extra_flags {
+        tree.add_child(node, flag, false, false)?;
+    }
     Ok(())
 }
 

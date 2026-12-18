@@ -35,6 +35,7 @@ mod ngfw_nat_and_app_groups;
 mod parser_fuzz_invariants;
 mod policy_fwd_roundtrip;
 mod real_world_codecs;
+mod residual_reduction_roundtrip;
 mod reversibility_invariants;
 mod roundtrip_cisco_ios;
 mod roundtrip_eos_junos;

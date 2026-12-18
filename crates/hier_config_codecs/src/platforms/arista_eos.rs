@@ -1097,7 +1097,82 @@ fn lower_interface_leaf(
     {
         return true;
     }
-    lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs)
+    if lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs) {
+        return true;
+    }
+    lower_eos_interface_services_leaf(text, iface)
+}
+
+fn lower_eos_interface_services_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
+    if let Some(rest) = text.strip_prefix("ip helper-address ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let Some(ip_s) = tokens.first()
+            && let Ok(ip) = ip_s.parse::<IpAddr>()
+        {
+            let source_interface =
+                if tokens.len() >= 3 && tokens[1].eq_ignore_ascii_case("source-interface") {
+                    Some(tokens[2].to_string())
+                } else {
+                    None
+                };
+            let helper = hier_config_ir::DhcpHelperAddress {
+                address: ip,
+                source_interface,
+                vrf: None,
+            };
+            let helpers = &mut iface.services_mut().dhcp_helpers;
+            if !helpers.contains(&helper) {
+                helpers.push(helper);
+            }
+            return true;
+        }
+    }
+    if text == "sflow enable" {
+        iface.services_mut().sflow_enabled = Some(true);
+        return true;
+    }
+    if text == "no sflow enable" {
+        iface.services_mut().sflow_enabled = Some(false);
+        return true;
+    }
+    if let Some(li) = text.strip_prefix("pim ipv4 local-interface ") {
+        let val = li.trim();
+        if !val.is_empty() {
+            iface.services_mut().pim_local_interface = Some(val.to_string());
+            return true;
+        }
+    }
+    if let Some(sp) = text.strip_prefix("speed ") {
+        let val = sp.trim();
+        if !val.is_empty() {
+            iface.services_mut().speed = Some(val.to_string());
+            return true;
+        }
+    }
+    if let Some(rest) = text.strip_prefix("port-channel lacp fallback ") {
+        if let Some(t_s) = rest.strip_prefix("timeout ")
+            && let Ok(secs) = t_s.trim().parse::<u32>()
+        {
+            iface.services_mut().lacp_fallback_timeout = Some(secs);
+            return true;
+        }
+        let mode = rest.trim();
+        if matches!(mode, "individual" | "static") {
+            iface.services_mut().lacp_fallback_mode = Some(mode.to_string());
+            return true;
+        }
+    }
+    if let Some(rest) = text.strip_prefix("storm-control ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.len() >= 3 && tokens[1] == "level" {
+            iface
+                .services_mut()
+                .storm_control
+                .insert(tokens[0].to_string(), tokens[2..].join(" "));
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2334,6 +2409,68 @@ fn emit_interface_l2_and_general(
     emit_fhrp_lines(tree, parent, iface, true)?;
     emit_tunnel_lines(tree, parent, iface)?;
     emit_stp_interface_lines(tree, parent, iface)?;
+    emit_eos_interface_services(tree, parent, iface)
+}
+
+fn emit_eos_interface_services(
+    tree: &mut Tree,
+    parent: NodeId,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    let Some(svc) = iface.services.as_deref() else {
+        return Ok(());
+    };
+    for helper in &svc.dhcp_helpers {
+        let line = match &helper.source_interface {
+            Some(si) => format!("ip helper-address {} source-interface {si}", helper.address),
+            None => format!("ip helper-address {}", helper.address),
+        };
+        tree.add_child(parent, &line, false, false)?;
+    }
+    match svc.sflow_enabled {
+        Some(true) => {
+            tree.add_child(parent, "sflow enable", false, false)?;
+        }
+        Some(false) => {
+            tree.add_child(parent, "no sflow enable", false, false)?;
+        }
+        None => {}
+    }
+    if let Some(li) = &svc.pim_local_interface {
+        tree.add_child(
+            parent,
+            &format!("pim ipv4 local-interface {li}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(sp) = &svc.speed {
+        tree.add_child(parent, &format!("speed {sp}"), false, false)?;
+    }
+    if let Some(mode) = &svc.lacp_fallback_mode {
+        tree.add_child(
+            parent,
+            &format!("port-channel lacp fallback {mode}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(secs) = svc.lacp_fallback_timeout {
+        tree.add_child(
+            parent,
+            &format!("port-channel lacp fallback timeout {secs}"),
+            false,
+            false,
+        )?;
+    }
+    for (kind, lvl) in &svc.storm_control {
+        tree.add_child(
+            parent,
+            &format!("storm-control {kind} level {lvl}"),
+            false,
+            false,
+        )?;
+    }
     Ok(())
 }
 

@@ -56,7 +56,7 @@ def test_unknowns_ledger_proven_conditional_and_unverifiable() -> None:
             "hostname r1\n"
             "interface GigabitEthernet0/0\n"
             " ip address 192.0.2.1 255.255.255.252\n"
-            " service-policy output WAN_QOS\n"
+            " shape average 100000000\n"
             " no shutdown\n"
         ),
     )
@@ -94,7 +94,7 @@ def test_traceroute_unknowns_scopes_to_traversed_interfaces() -> None:
             " no shutdown\n"
             "interface GigabitEthernet0/1\n"
             " ip address 198.51.100.1 255.255.255.252\n"
-            " service-policy output UNRELATED_QOS\n"
+            " shape average 100000000\n"
             " no shutdown\n"
             "ip route 203.0.113.0 255.255.255.0 192.0.2.2\n"
         ),
