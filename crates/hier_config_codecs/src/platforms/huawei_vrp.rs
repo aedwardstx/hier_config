@@ -1886,7 +1886,7 @@ fn emit_vrp_interface_l2(
                 } else {
                     format!(
                         "port trunk allow-pass vlan {}",
-                        format_vrp_vlans(&iface.allowed_vlans)
+                        format_vrp_vlans(&iface.allowed_vlans.to_btree_set())
                     )
                 };
                 tree.add_child(node, &line, false, false)?;

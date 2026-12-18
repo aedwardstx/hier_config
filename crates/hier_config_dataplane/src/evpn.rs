@@ -703,6 +703,7 @@ pub(crate) fn append_evpn_type5_rib_routes(
         return;
     };
 
+    let mut underlay_vtep_cache: FxHashMap<IpAddr, Option<String>> = FxHashMap::default();
     for (id, dst_vrf) in &evpn_rib.type5_entries {
         let Some(r5) = evpn_tables.pool_type5.get(*id as usize) else {
             continue;
@@ -726,9 +727,13 @@ pub(crate) fn append_evpn_type5_rib_routes(
                 });
             continue;
         }
-        let Some(egress_iface) =
-            resolve_underlay_egress_packed(underlay_rib, route_arena, r5.vtep_ip)
-        else {
+        let egress_iface = underlay_vtep_cache
+            .entry(r5.vtep_ip)
+            .or_insert_with(|| {
+                resolve_underlay_egress_packed(underlay_rib, route_arena, r5.vtep_ip)
+            })
+            .clone();
+        let Some(egress_iface) = egress_iface else {
             continue;
         };
         dynamic_by_vrf
@@ -1043,6 +1048,17 @@ pub fn verify_vxlan_underlay_reachability(dataplane: &Dataplane) -> VxlanUnderla
     verify_vxlan_underlay_reachability_with_inner_mtu(dataplane, DEFAULT_VXLAN_INNER_MTU_BYTES)
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct UnderlayMemoKey {
+    node1: String,
+    underlay_vrf: String,
+    vtep1: IpAddr,
+    node2: String,
+    vtep2: IpAddr,
+    udp_port: u16,
+    required_outer_mtu: u32,
+}
+
 /// Verifies outer VTEP-to-VTEP underlay reachability, underlay ACL filtering,
 /// and outer MTU headroom (`inner_mtu + 50` for IPv4 outer VTEPs, `inner_mtu + 70`
 /// for IPv6 outer VTEPs) for all synthesized VXLAN VTEP pairs in `dataplane` (#9190).
@@ -1053,11 +1069,35 @@ pub fn verify_vxlan_underlay_reachability_with_inner_mtu(
 ) -> VxlanUnderlayCheckResult {
     let tracer = TracerouteEngine::new(dataplane);
     let symbolic = SymbolicReachabilityEngine::new(dataplane);
+    let mut underlay_memo: FxHashMap<UnderlayMemoKey, VxlanUnderlayPairResult> =
+        FxHashMap::default();
     let pairs = dataplane
         .topology()
         .vxlan_edges
         .iter()
-        .map(|edge| verify_single_vxlan_edge(dataplane, &tracer, &symbolic, edge, inner_mtu))
+        .map(|edge| {
+            let underlay_vrf = resolve_underlay_vrf(dataplane.snapshot(), &edge.node1, edge.vni);
+            let required_outer_mtu =
+                inner_mtu.saturating_add(vxlan_encap_overhead_bytes(edge.vtep2));
+            let memo_key = UnderlayMemoKey {
+                node1: edge.node1.clone(),
+                underlay_vrf,
+                vtep1: edge.vtep1,
+                node2: edge.node2.clone(),
+                vtep2: edge.vtep2,
+                udp_port: edge.udp_port,
+                required_outer_mtu,
+            };
+            if let Some(cached) = underlay_memo.get(&memo_key) {
+                let mut cloned = cached.clone();
+                cloned.vni = edge.vni;
+                cloned.is_l3 = edge.is_l3;
+                return cloned;
+            }
+            let result = verify_single_vxlan_edge(dataplane, &tracer, &symbolic, edge, inner_mtu);
+            underlay_memo.insert(memo_key, result.clone());
+            result
+        })
         .collect();
 
     VxlanUnderlayCheckResult { inner_mtu, pairs }

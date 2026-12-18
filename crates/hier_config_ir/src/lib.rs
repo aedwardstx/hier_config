@@ -28,6 +28,7 @@ pub mod routing;
 pub mod schema;
 pub mod secret;
 pub mod stp;
+pub mod vlan_set;
 pub mod vrf_leak;
 
 pub use canonical_acl::{
@@ -108,6 +109,7 @@ pub use stp::{
     DEFAULT_STP_BRIDGE_PRIORITY, DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, DeviceRole,
     StpConfig, StpInterfaceConfig, StpMode,
 };
+pub use vlan_set::{VlanSet, VlanSetIter};
 pub use vrf_leak::{
     CrossVrfRouteProvenance, DEFAULT_OSPF_ADMIN_DISTANCE, DEFAULT_OSPF_HELLO_INTERVAL_SECS,
     DEFAULT_OSPF_NBMA_HELLO_INTERVAL_SECS, DEFAULT_OSPF_PRIORITY, OspfAdvancedConfig, OspfAreaType,

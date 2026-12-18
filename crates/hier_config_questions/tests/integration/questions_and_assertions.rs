@@ -915,7 +915,7 @@ fn edges_layer2_summary_mode_returns_compact_broadcast_domains() {
     let mut sw1 = NeutralConfig::new();
     let mut sw1_g1 = NeutralInterface::new("GigabitEthernet0/1");
     sw1_g1.switchport_mode = Some(SwitchportMode::Trunk);
-    sw1_g1.allowed_vlans = BTreeSet::from([10, 20]);
+    sw1_g1.allowed_vlans = hier_config_ir::VlanSet::from([10, 20]);
     sw1.interfaces.insert(sw1_g1.name.clone(), sw1_g1);
 
     let mut sw1_g2 = NeutralInterface::new("GigabitEthernet0/2");
@@ -926,7 +926,7 @@ fn edges_layer2_summary_mode_returns_compact_broadcast_domains() {
     let mut sw2 = NeutralConfig::new();
     let mut sw2_g1 = NeutralInterface::new("GigabitEthernet0/1");
     sw2_g1.switchport_mode = Some(SwitchportMode::Trunk);
-    sw2_g1.allowed_vlans = BTreeSet::from([10, 20]);
+    sw2_g1.allowed_vlans = hier_config_ir::VlanSet::from([10, 20]);
     sw2.interfaces.insert(sw2_g1.name.clone(), sw2_g1);
 
     let mut sw2_g2 = NeutralInterface::new("GigabitEthernet0/2");

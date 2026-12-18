@@ -267,7 +267,7 @@ fn vlan_filter_allows_endpoint(
     if let Some(v) = iface.native_vlan {
         configured_vlans.insert(v);
     }
-    configured_vlans.extend(iface.allowed_vlans.iter().copied());
+    configured_vlans.extend(iface.allowed_vlans.iter());
     if configured_vlans.is_empty() {
         return true;
     }

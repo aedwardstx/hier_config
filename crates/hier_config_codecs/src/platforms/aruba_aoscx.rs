@@ -1513,7 +1513,7 @@ fn emit_aoscx_interface_l2(
         } else {
             format!(
                 "vlan trunk allowed {}",
-                format_vlan_ranges(&iface.allowed_vlans)
+                format_vlan_ranges(&iface.allowed_vlans.to_btree_set())
             )
         };
         tree.add_child(node, &line, false, false)?;

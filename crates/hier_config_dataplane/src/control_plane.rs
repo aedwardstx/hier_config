@@ -2065,6 +2065,37 @@ impl PeerExportCache {
     }
 }
 
+fn neighbor_policy_is_prefix_independent(
+    model: &NeutralConfig,
+    single_policy: Option<&str>,
+    policy_chain: &[String],
+) -> bool {
+    let is_indep = |name: &str| {
+        model
+            .route_policies
+            .get(name)
+            .is_none_or(RoutePolicy::is_prefix_independent)
+    };
+    if !policy_chain.is_empty() {
+        policy_chain.iter().all(|name| is_indep(name))
+    } else if let Some(name) = single_policy {
+        is_indep(name)
+    } else {
+        true
+    }
+}
+
+#[derive(Clone)]
+struct MemoizedExportOutcome {
+    exported_attrs: SharedBgpAttrsHandle,
+    local_preference: u32,
+    med: u32,
+    origin: BgpOrigin,
+    tag: Option<u32>,
+    next_hop_override: Option<IpAddr>,
+    orig_community_suppression: u8,
+}
+
 fn compute_peer_export_entries(
     key: &PeerExportCacheKey,
     snapshot: &NetworkSnapshot,
@@ -2077,7 +2108,13 @@ fn compute_peer_export_entries(
     if peer_table.is_empty() {
         return None;
     }
+    let prefix_indep = neighbor_policy_is_prefix_independent(
+        peer_model,
+        key.export_policy.as_deref(),
+        &key.export_policy_chain,
+    );
     let mut local_attr_cache = BgpAttrCache::new();
+    let mut attr_memo: FxHashMap<PathAttrId, Option<MemoizedExportOutcome>> = FxHashMap::default();
     let mut out = Vec::with_capacity(peer_table.len());
     for &entry in peer_table.iter() {
         let Some(prefix) = route_arena.prefixes.get(entry.prefix) else {
@@ -2092,54 +2129,103 @@ fn compute_peer_export_entries(
         let Some(route_next_hop) = peer_table.next_hop_for(entry) else {
             continue;
         };
-        let orig_communities =
-            if route_attrs.communities.is_empty() && route_attrs.ext_communities.is_empty() {
-                BTreeSet::new()
+
+        let outcome = if prefix_indep {
+            if let Some(cached) = attr_memo.get(&entry.attr) {
+                cached.clone()
             } else {
-                route_arena.path_attrs.reconstruct_communities(route_attrs)
-            };
-        let orig_community_suppression = community_set_suppression_mask(&orig_communities);
-        let mut ctx = RoutePolicyContext {
-            prefix,
-            local_preference: route_attrs.local_pref,
-            metric: route_attrs.med,
-            as_path: route_attrs.as_path.to_vec(),
-            communities: orig_communities,
-            next_hop: None,
-            origin: Some(route_attrs.origin),
-            tag: route_attrs.tag,
+                let computed = evaluate_single_peer_export_policy(
+                    peer_model,
+                    key,
+                    prefix,
+                    route_attrs,
+                    route_arena,
+                    &mut local_attr_cache,
+                );
+                attr_memo.insert(entry.attr, computed.clone());
+                computed
+            }
+        } else {
+            evaluate_single_peer_export_policy(
+                peer_model,
+                key,
+                prefix,
+                route_attrs,
+                route_arena,
+                &mut local_attr_cache,
+            )
         };
-        if !apply_neighbor_policy(
-            peer_model,
-            key.export_policy.as_deref(),
-            &key.export_policy_chain,
-            &mut ctx,
-            None,
-        ) {
+
+        let Some(res) = outcome else {
             continue;
-        }
-        let exported_attrs = local_attr_cache.intern_owned(
-            ctx.as_path,
-            route_attrs.confed_as_path.to_vec(),
-            ctx.communities,
-        );
+        };
         out.push(CachedExportEntry {
             prefix,
-            exported_attrs,
-            local_preference: ctx.local_preference,
-            med: ctx.metric,
-            origin: ctx.origin.unwrap_or(route_attrs.origin),
-            tag: ctx.tag,
-            next_hop_override: ctx.next_hop,
+            exported_attrs: res.exported_attrs,
+            local_preference: res.local_preference,
+            med: res.med,
+            origin: res.origin,
+            tag: res.tag,
+            next_hop_override: res.next_hop_override,
             route_peer_ip,
             route_origin_router_id,
             route_next_hop,
             is_ebgp_orig: route_attrs.is_ebgp,
             locally_originated_orig: route_attrs.locally_originated,
-            orig_community_suppression,
+            orig_community_suppression: res.orig_community_suppression,
         });
     }
     Some(out)
+}
+
+fn evaluate_single_peer_export_policy(
+    peer_model: &NeutralConfig,
+    key: &PeerExportCacheKey,
+    prefix: IpPrefix,
+    route_attrs: &BgpPathAttrs,
+    route_arena: &RouteArena,
+    local_attr_cache: &mut BgpAttrCache,
+) -> Option<MemoizedExportOutcome> {
+    let orig_communities =
+        if route_attrs.communities.is_empty() && route_attrs.ext_communities.is_empty() {
+            BTreeSet::new()
+        } else {
+            route_arena.path_attrs.reconstruct_communities(route_attrs)
+        };
+    let orig_community_suppression = community_set_suppression_mask(&orig_communities);
+    let mut ctx = RoutePolicyContext {
+        prefix,
+        local_preference: route_attrs.local_pref,
+        metric: route_attrs.med,
+        as_path: route_attrs.as_path.to_vec(),
+        communities: orig_communities,
+        next_hop: None,
+        origin: Some(route_attrs.origin),
+        tag: route_attrs.tag,
+    };
+    if !apply_neighbor_policy(
+        peer_model,
+        key.export_policy.as_deref(),
+        &key.export_policy_chain,
+        &mut ctx,
+        None,
+    ) {
+        return None;
+    }
+    let exported_attrs = local_attr_cache.intern_owned(
+        ctx.as_path,
+        route_attrs.confed_as_path.to_vec(),
+        ctx.communities,
+    );
+    Some(MemoizedExportOutcome {
+        exported_attrs,
+        local_preference: ctx.local_preference,
+        med: ctx.metric,
+        origin: ctx.origin.unwrap_or(route_attrs.origin),
+        tag: ctx.tag,
+        next_hop_override: ctx.next_hop,
+        orig_community_suppression,
+    })
 }
 
 fn build_peer_export_cache(

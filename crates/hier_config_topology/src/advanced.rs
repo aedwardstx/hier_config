@@ -161,7 +161,6 @@ fn collect_base_wire_vlans(
                 iface
                     .allowed_vlans
                     .iter()
-                    .copied()
                     .filter(|&v| Some(v) != native_vlan && snapshot.is_vlan_active(device_name, v))
                     .collect()
             };
@@ -348,7 +347,7 @@ fn interface_local_vlans(
                     }
                 }
             } else {
-                for &v in &iface.allowed_vlans {
+                for v in &iface.allowed_vlans {
                     if snapshot.is_vlan_active(device_name, v) {
                         vlans.insert(v);
                     }

@@ -591,7 +591,10 @@ fn parse_switched_vlan(
     Ok(())
 }
 
-fn parse_vlan_range_item(item: &Value, out: &mut BTreeSet<u16>) -> Result<(), OpenConfigError> {
+fn parse_vlan_range_item(
+    item: &Value,
+    out: &mut hier_config_ir::VlanSet,
+) -> Result<(), OpenConfigError> {
     if let Some(n) = item.as_u64() {
         let vid = u16::try_from(n)
             .map_err(|_| OpenConfigError::new(format!("invalid trunk VLAN ID {n}")))?;

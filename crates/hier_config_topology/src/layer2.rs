@@ -5,7 +5,7 @@ use crate::advanced::{match_vlan_rewrite_pairs, mlag_member_l2_edges, synthesize
 use crate::layer1::{Layer1Topology, canonical_interfaces_match, canonicalize_interface_name};
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use crate::stp::StpTopology;
-use hier_config_ir::{NeutralInterface, SwitchportMode};
+use hier_config_ir::{NeutralInterface, SwitchportMode, VlanSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -902,8 +902,8 @@ pub struct EffectiveSwitchportSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_vlan: Option<u16>,
     /// Effective allowed VLANs when in trunk mode.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub allowed_vlans: BTreeSet<u16>,
+    #[serde(default, skip_serializing_if = "VlanSet::is_empty")]
+    pub allowed_vlans: VlanSet,
     /// Resolved parent Port-Channel / LAG name when settings were inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<String>,
@@ -1207,7 +1207,6 @@ fn interface_framing_with_device(
                 iface
                     .allowed_vlans
                     .iter()
-                    .copied()
                     .filter(|&v| {
                         Some(v) != native_vlan
                             && device.is_none_or(|d| device_vlan_is_active(d, explicit_vlans, v))

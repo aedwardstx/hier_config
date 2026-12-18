@@ -4355,11 +4355,8 @@ impl InterfacePropertiesQuestion {
                     .iter()
                     .map(|p| AnswerValue::from(p.to_string()))
                     .collect();
-                let allowed_vlans: Vec<AnswerValue> = iface
-                    .allowed_vlans
-                    .iter()
-                    .map(|&v| AnswerValue::from(v))
-                    .collect();
+                let allowed_vlans: Vec<AnswerValue> =
+                    iface.allowed_vlans.iter().map(AnswerValue::from).collect();
 
                 rows.push(
                     AnswerRow::new()

@@ -1740,7 +1740,7 @@ fn emit_interfaces(
             tree.add_child(ih, &format!("untagged vlan {vid}"), false, false)?;
         }
         for vid in &iface.allowed_vlans {
-            if Some(*vid) != iface.native_vlan {
+            if Some(vid) != iface.native_vlan {
                 tree.add_child(ih, &format!("tagged vlan {vid}"), false, false)?;
             }
         }

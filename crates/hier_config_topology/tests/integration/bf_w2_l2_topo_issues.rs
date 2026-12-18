@@ -174,7 +174,7 @@ fn bf_9045_port_channel_members_inherit_trunk_and_access_switchport_settings() {
     let mut po1 = NeutralInterface::new("Port-Channel1");
     po1.switchport_mode = Some(SwitchportMode::Trunk);
     po1.native_vlan = Some(10);
-    po1.allowed_vlans = BTreeSet::from([10, 20, 30]);
+    po1.allowed_vlans = hier_config_ir::VlanSet::from([10, 20, 30]);
     sw.interfaces.insert(po1.name.clone(), po1);
 
     let mut eth1 = NeutralInterface::new("Ethernet1");
@@ -229,7 +229,7 @@ fn bf_8569_svi_operational_status_consistent_for_standard_and_extended_vlans() {
     // Trunk carrying standard (10, 1005) and extended (1006, 2500), but NOT 4094.
     let mut trunk = NeutralInterface::new("Ethernet1");
     trunk.switchport_mode = Some(SwitchportMode::Trunk);
-    trunk.allowed_vlans = BTreeSet::from([10, 1005, 1006, 2500]);
+    trunk.allowed_vlans = hier_config_ir::VlanSet::from([10, 1005, 1006, 2500]);
     sw.interfaces.insert(trunk.name.clone(), trunk);
 
     let snap = NetworkSnapshot::new().with_device("sw1", NeutralDeviceConfig::from_model(sw));
@@ -263,7 +263,7 @@ fn bf_5867_junos_and_cisco_vtp_transparent_only_forward_defined_vlans() {
     junos_sw.vlans.insert(10, NeutralVlan::new(10));
     let mut j_trunk = NeutralInterface::new("ge-0/0/0");
     j_trunk.switchport_mode = Some(SwitchportMode::Trunk);
-    j_trunk.allowed_vlans = BTreeSet::from([10, 20]);
+    j_trunk.allowed_vlans = hier_config_ir::VlanSet::from([10, 20]);
     junos_sw.interfaces.insert(j_trunk.name.clone(), j_trunk);
     let mut j_svi10 = NeutralInterface::new("irb.10");
     j_svi10.switchport_mode = Some(SwitchportMode::Routed);
@@ -280,7 +280,7 @@ fn bf_5867_junos_and_cisco_vtp_transparent_only_forward_defined_vlans() {
     cisco_sw.vlans.insert(10, NeutralVlan::new(10));
     let mut c_trunk = NeutralInterface::new("GigabitEthernet0/1");
     c_trunk.switchport_mode = Some(SwitchportMode::Trunk);
-    c_trunk.allowed_vlans = BTreeSet::from([10, 20]);
+    c_trunk.allowed_vlans = hier_config_ir::VlanSet::from([10, 20]);
     cisco_sw.interfaces.insert(c_trunk.name.clone(), c_trunk);
     let mut c_svi10 = NeutralInterface::new("Vlan10");
     c_svi10.switchport_mode = Some(SwitchportMode::Routed);

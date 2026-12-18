@@ -22,6 +22,7 @@ use crate::routing::{
 };
 use crate::secret::{SecretValue, serialize_with_secrets};
 use crate::stp::{DeviceRole, StpConfig, StpInterfaceConfig};
+use crate::vlan_set::VlanSet;
 use crate::vrf_leak::{OspfAdvancedConfig, RibGroup, VrfLeakConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -127,8 +128,8 @@ pub struct NeutralInterface {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_vlan: Option<u16>,
     /// Allowed VLAN IDs on a trunk interface.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub allowed_vlans: BTreeSet<u16>,
+    #[serde(default, skip_serializing_if = "VlanSet::is_empty")]
+    pub allowed_vlans: VlanSet,
     /// Parent LAG/bundle interface name (e.g. `Port-Channel1`, `ae0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_id: Option<String>,
@@ -223,7 +224,7 @@ impl NeutralInterface {
             switchport_mode: None,
             access_vlan: None,
             native_vlan: None,
-            allowed_vlans: BTreeSet::new(),
+            allowed_vlans: VlanSet::new(),
             bundle_id: None,
             ingress_ipv4_acl: None,
             egress_ipv4_acl: None,
@@ -539,6 +540,23 @@ pub struct RoutePolicy {
     /// Ordered policy statements.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<RoutePolicyStatement>,
+}
+
+impl RoutePolicy {
+    /// Returns `true` when every statement in this policy is independent of
+    /// destination prefix, ACL, interface, and sub-policy calls, allowing
+    /// callers to memoize evaluation outcomes solely by BGP path attributes
+    /// (`PathAttrId`).
+    #[must_use]
+    pub fn is_prefix_independent(&self) -> bool {
+        self.statements.iter().all(|stmt| {
+            stmt.match_prefix_lists.is_empty()
+                && stmt.match_not_prefix_lists.is_empty()
+                && stmt.match_acls.is_empty()
+                && stmt.match_interfaces.is_empty()
+                && stmt.call_policy.is_none()
+        })
+    }
 }
 
 /// Next-hop target for a [`StaticRoute`].
@@ -1273,7 +1291,7 @@ impl NeutralConfig {
         enqueue_opt(active, worklist, StructureKind::Vrf, iface.vrf.as_deref());
         enqueue_opt_vlan(active, worklist, iface.access_vlan);
         enqueue_opt_vlan(active, worklist, iface.native_vlan);
-        for &vlan in &iface.allowed_vlans {
+        for vlan in &iface.allowed_vlans {
             enqueue_vlan(active, worklist, vlan);
         }
         enqueue_opt(

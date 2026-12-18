@@ -8389,11 +8389,13 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     // ResidualConfig::empty_for_platform zero-rules driver, parallel initial RIB
     // streaming + parallel BGP AtomicUsize work-stealing (>= 64 devices).
     let mut ref_cfg = NeutralConfig::new();
-    ref_cfg.structure_references.push(hier_config_ir::StructureRef {
-        target: hier_config_ir::StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"),
-        context: "interface Gi0/0".to_string(),
-        line_text: Some("ip access-group EDGE_IN in".to_string()),
-    });
+    ref_cfg
+        .structure_references
+        .push(hier_config_ir::StructureRef {
+            target: hier_config_ir::StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"),
+            context: "interface Gi0/0".to_string(),
+            line_text: Some("ip access-group EDGE_IN in".to_string()),
+        });
     ref_cfg.strip_structure_ref_line_text();
     assert!(ref_cfg.structure_references[0].line_text.is_none());
 
@@ -8440,4 +8442,46 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     }
     let par_dp = Dataplane::from_snapshot_lazy(&par_snap);
     assert!(par_dp.ribs().contains_key("par-r0"));
+
+    // Exercise Tier A wins: VlanSet inline/bitmap/serde/remove/clear + RoutePolicy::is_prefix_independent.
+    let mut vs = hier_config_ir::VlanSet::new();
+    assert!(vs.is_empty());
+    for vid in [10u16, 20, 30, 40, 50] {
+        assert!(vs.insert(vid));
+    }
+    assert!(!vs.insert(50));
+    assert!(!vs.insert(5000));
+    assert!(!vs.contains(&5000));
+    assert!(vs.contains(&30));
+    assert_eq!(vs.len(), 5);
+    assert_eq!(vs, BTreeSet::from([10, 20, 30, 40, 50]));
+    assert_eq!(BTreeSet::from([10, 20, 30, 40, 50]), vs);
+    let vs_json = serde_json::to_string(&vs).expect("vlan set json");
+    let vs_back: hier_config_ir::VlanSet = serde_json::from_str(&vs_json).expect("vlan set deser");
+    assert_eq!(vs_back, vs);
+    let mut hasher = DefaultHasher::new();
+    Hash::hash(&vs, &mut hasher);
+    assert!(vs.remove(&30));
+    assert!(!vs.remove(&30));
+    assert!(!vs.remove(&5000));
+    let mut small = hier_config_ir::VlanSet::from([2u16, 1]);
+    assert!(small.remove(&1));
+    assert!(!small.remove(&99));
+    let _ = format!("{small:?} {:?}", small.iter());
+    let from_bt = hier_config_ir::VlanSet::from(BTreeSet::from([7u16, 8]));
+    assert_eq!(from_bt.into_iter().collect::<Vec<_>>(), vec![7, 8]);
+    vs.clear();
+    assert!(vs.is_empty());
+
+    let mut indep_pol = hier_config_ir::RoutePolicy {
+        name: "SET_LP".to_string(),
+        statements: vec![hier_config_ir::RoutePolicyStatement::new(
+            RoutePolicyAction::Permit,
+        )],
+    };
+    assert!(indep_pol.is_prefix_independent());
+    indep_pol.statements[0]
+        .match_prefix_lists
+        .push("PL1".to_string());
+    assert!(!indep_pol.is_prefix_independent());
 }

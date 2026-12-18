@@ -253,6 +253,10 @@ fn load_batch_parallel_inner(
         // unblocking any worker waiting on a full `sync_channel` without deadlock.
     });
 
+    if inserted_any {
+        crate::purge_allocator();
+    }
+
     (inserted_any, failed)
 }
 

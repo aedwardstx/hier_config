@@ -91,6 +91,22 @@ pyo3_stub_gen::module_variable!("hier_config._hier_config_rust", "__version__", 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Triggers a forced `mimalloc` collection pass to return freed transient
+/// parsing and lowering segments to the operating system immediately.
+#[allow(unsafe_code)]
+pub(crate) fn purge_allocator() {
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `mi_collect(true)` is exported by the linked `libmimalloc-sys`
+    // static library and is a thread-safe maintenance call with no pointer
+    // arguments or aliasing preconditions; `MiMalloc` is the active global
+    // allocator in this crate.
+    unsafe {
+        mi_collect(true);
+    }
+}
+
 /// Returns the canonical platform rules JSON for a given platform name or ID.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "hier_config._hier_config_rust")]
 #[pyfunction]

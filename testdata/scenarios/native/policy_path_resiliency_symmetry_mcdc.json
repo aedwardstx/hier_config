@@ -96,7 +96,7 @@
     {
       "name": "mlag-sw1",
       "platform": "arista_eos",
-      "config": "hostname mlag-sw1\nspanning-tree mode rapid-pvst\nspanning-tree vlan 20 priority 4096\nvlan 20\ninterface Port-Channel100\n switchport mode trunk\n spanning-tree guard loop\ninterface Ethernet1\n switchport mode access\n switchport access vlan 20\n spanning-tree portfast\n spanning-tree bpduguard enable\n spanning-tree guard root\ninterface Ethernet2\n channel-group 100 mode active\ninterface Ethernet3\n channel-group 100 mode active\ninterface Vlan20\n ip address 10.50.20.2/24\n vrrp 20 ipv4 10.50.20.1\n vrrp 20 priority-level 90\ninterface Vxlan1\n vxlan source-interface Loopback0\n vxlan vlan 20 vni 10020\n vxlan vrf CORP vni 50010\nmlag configuration\n domain-id MLAG_DOM\n local-interface Vlan4094\n peer-address 169.254.0.2\n peer-link Port-Channel100\n"
+      "config": "hostname mlag-sw1\nspanning-tree mode rapid-pvst\nspanning-tree vlan 20 priority 4096\nvlan 20\ninterface Port-Channel100\n switchport mode trunk\n switchport trunk allowed vlan 10,20,30,40,50\n spanning-tree guard loop\ninterface Ethernet1\n switchport mode access\n switchport access vlan 20\n spanning-tree portfast\n spanning-tree bpduguard enable\n spanning-tree guard root\ninterface Ethernet2\n channel-group 100 mode active\ninterface Ethernet3\n channel-group 100 mode active\ninterface Vlan20\n ip address 10.50.20.2/24\n vrrp 20 ipv4 10.50.20.1\n vrrp 20 priority-level 90\ninterface Vxlan1\n vxlan source-interface Loopback0\n vxlan vlan 20 vni 10020\n vxlan vrf CORP vni 50010\nmlag configuration\n domain-id MLAG_DOM\n local-interface Vlan4094\n peer-address 169.254.0.2\n peer-link Port-Channel100\n"
     },
     {
       "name": "mlag-sw2",
@@ -362,6 +362,15 @@
       "question": "resiliency_issues",
       "params": {
         "min_bandwidth_bps": 10000000000
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {
+        "nodes": ["mlag-sw1"]
       },
       "expect": {
         "min_rows": 1

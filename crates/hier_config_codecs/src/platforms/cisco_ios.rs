@@ -2340,7 +2340,7 @@ fn emit_interface_l2_and_acl(
             iface_id,
             &format!(
                 "switchport trunk allowed vlan {}",
-                format_vlan_list(&iface.allowed_vlans)
+                format_vlan_list(&iface.allowed_vlans.to_btree_set())
             ),
             true,
             true,

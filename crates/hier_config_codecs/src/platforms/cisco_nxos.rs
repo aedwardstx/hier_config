@@ -2269,7 +2269,7 @@ fn emit_interface_l2_and_meta(
             node,
             &format!(
                 "switchport trunk allowed vlan {}",
-                format_vlan_ranges(&iface.allowed_vlans)
+                format_vlan_ranges(&iface.allowed_vlans.to_btree_set())
             ),
             false,
             false,
