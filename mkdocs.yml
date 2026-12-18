@@ -148,6 +148,7 @@ nav:
           - Programmatic Service Exposure: experimental/roadmap/service-exposure.md
           - Compiler, Optimizer & Ecosystem: experimental/roadmap/compiler-optimizer-and-ecosystem.md
           - Topology Visualization: experimental/roadmap/topology-visualization.md
+          - Interactive Leptos UI: experimental/roadmap/interactive-leptos-ui.md
           - Roadmap & Landscape: experimental/roadmap/roadmap-and-landscape.md
           - Remaining Batfish Parity Backlog: experimental/roadmap/batfish-remaining-parity-backlog.md
           - Batfish Open Issues Catalog: experimental/roadmap/batfish-open-issues.md
