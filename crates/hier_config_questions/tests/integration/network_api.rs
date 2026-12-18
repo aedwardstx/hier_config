@@ -236,3 +236,185 @@ interface GigabitEthernet0/0
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scenario_driven_full_network_and_lazy_snapshot_surface() {
+    use hier_config_core::Platform;
+    use hier_config_ir::{AclAction, LoweringMode};
+    use hier_config_questions::{Network, NodeTarget, Packet, Traffic};
+    use hier_config_topology::{Layer1Edge, Layer1Topology, NodeInterface, OperationalFactBundle};
+    use std::path::PathBuf;
+    use std::str::FromStr;
+
+    fn load_scenario_network(filename: &str) -> Network {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/scenarios/native")
+            .join(filename);
+        let raw = std::fs::read_to_string(&path).expect("read scenario json");
+        let val: serde_json::Value = serde_json::from_str(&raw).expect("parse scenario json");
+        let mut cfgs: Vec<(String, (Platform, String))> = Vec::new();
+        for dev in val["devices"].as_array().expect("devices array") {
+            let name = dev["name"].as_str().unwrap().to_string();
+            let plat_str = dev["platform"].as_str().unwrap();
+            let plat = Platform::from_str(plat_str).expect("valid platform");
+            let cfg = dev["config"].as_str().unwrap().to_string();
+            cfgs.push((name, (plat, cfg)));
+        }
+        let mut l1 = Layer1Topology::new();
+        if let Some(edges) = val.get("layer1_edges").and_then(|v| v.as_array()) {
+            for e in edges {
+                l1.add_edge(Layer1Edge::new(
+                    NodeInterface::new(e["node1"].as_str().unwrap(), e["iface1"].as_str().unwrap()),
+                    NodeInterface::new(e["node2"].as_str().unwrap(), e["iface2"].as_str().unwrap()),
+                ));
+            }
+        }
+        Network::from_typed_configs(cfgs)
+            .with_layer1(l1)
+            .with_facts(OperationalFactBundle::default())
+            .with_lowering_mode(LoweringMode::Full)
+    }
+
+    // 1. Multi-vendor EVPN / MLAG / IPsec / Firewall / Introspection scenario
+    let evpn_net = load_scenario_network("questions_introspection_unknowns_evpn_mcdc.json");
+    assert!(!evpn_net.device_names().is_empty());
+    let _ = evpn_net.stats();
+
+    let leaf1 = evpn_net.device("leaf-1");
+    assert_eq!(leaf1.name(), "leaf-1");
+    let _ = leaf1.is_hydrated();
+    assert!(leaf1.hconfig().is_ok());
+    assert!(leaf1.unknowns().is_ok());
+    assert!(leaf1.unknowns_verdict().is_ok());
+    assert!(leaf1.lpm("10.10.1.50".parse().unwrap(), None).is_ok());
+    assert!(leaf1.routes().is_ok());
+    assert!(leaf1.bgp_sessions().is_ok());
+    assert!(leaf1.shadowed_rules().is_ok());
+    assert!(leaf1.interfaces().is_ok());
+
+    let pkt_tcp = Packet::tcp("10.10.1.50", "198.51.100.20", 443).unwrap();
+    let pkt_udp = Packet::udp("10.10.1.50", "198.51.100.20", 53).unwrap();
+    let pkt_icmp = Packet::icmp("10.10.1.50", "198.51.100.20").unwrap();
+    assert!(leaf1.trace(pkt_tcp.clone()).is_ok());
+    assert!(evpn_net.trace("leaf-1", pkt_udp).is_ok());
+    assert!(
+        evpn_net
+            .trace(NodeTarget::interface("leaf-1", "Ethernet1"), pkt_icmp)
+            .is_ok()
+    );
+    assert!(evpn_net.policy_path("leaf-1", pkt_tcp).is_ok());
+
+    let traffic_any = Traffic::any()
+        .src("10.10.1.0/24")
+        .unwrap()
+        .dst("198.51.100.0/24")
+        .unwrap();
+    let traffic_tcp = Traffic::tcp().dport(443).sport(12345);
+    let traffic_udp = Traffic::udp().dport_range(500, 600).unwrap();
+    let traffic_icmp = Traffic::icmp();
+    let _ = traffic_udp.into_header_constraint();
+    let _ = traffic_icmp.into_header_constraint();
+    assert!(evpn_net.reachability(None, traffic_any.clone()).is_ok());
+    assert!(
+        evpn_net
+            .reachability_from("leaf-1", traffic_tcp.clone())
+            .is_ok()
+    );
+
+    // RoutingApi
+    let r = evpn_net.routing();
+    assert!(r.routes("leaf-*").is_ok());
+    assert!(r.bgp_sessions("leaf-*").is_ok());
+    assert!(r.ospf_sessions("leaf-*").is_ok());
+    assert!(r.loops().is_ok());
+    assert!(r.multipath().is_ok());
+    assert!(r.evpn_rib(Some("leaf-1")).is_ok());
+    assert!(r.bgp_rib(Some("leaf-1"), None).is_ok());
+    assert!(r.eigrp_edges().is_ok());
+    assert!(r.prefix_tracer("10.10.1.0/24").is_ok());
+    assert!(
+        r.compare_route_policies("leaf-1", "RM_FABRIC", "RM_FABRIC")
+            .is_ok()
+    );
+
+    // SecurityApi
+    let s = evpn_net.security();
+    assert!(s.shadowed_rules("leaf-*").is_ok());
+    assert!(
+        s.test_filter(
+            "leaf-1",
+            Some("CORP_FILTER"),
+            Packet::tcp("10.10.1.50", "198.51.100.20", 443).unwrap()
+        )
+        .is_ok()
+    );
+    assert!(
+        s.search_filters(
+            "leaf-1",
+            Some("CORP_FILTER"),
+            AclAction::Permit,
+            traffic_tcp
+        )
+        .is_ok()
+    );
+    assert!(s.nat_rules("fw-forti").is_ok());
+    assert!(s.control_plane().is_ok());
+    assert!(s.zone_policies("fw-forti").is_ok());
+    assert!(
+        s.compare_filters("leaf-1", "CORP_FILTER", "CORP_FILTER")
+            .is_ok()
+    );
+
+    // TopologyApi
+    let t = evpn_net.topology();
+    assert!(t.layer3_edges("leaf-*").is_ok());
+    assert!(t.layer3_links(..).is_ok());
+    assert!(t.interfaces("leaf-*").is_ok());
+    assert!(t.stp("leaf-*").is_ok());
+    assert!(t.site_symmetry().is_ok());
+    assert!(t.resiliency().is_ok());
+    assert!(t.ip_owners("leaf-*").is_ok());
+    assert!(t.mlag("leaf-*").is_ok());
+    assert!(t.vrrp_hsrp("leaf-*").is_ok());
+    assert!(t.vxlan_edges().is_ok());
+    assert!(t.ipsec_edges("leaf-*").is_ok());
+    assert!(t.virtual_servers("leaf-*").is_ok());
+    assert!(t.sdwan_paths().is_ok());
+
+    // HygieneApi
+    let h = evpn_net.hygiene();
+    assert!(h.unused_structures("leaf-*").is_ok());
+    assert!(h.undefined_references("leaf-*").is_ok());
+    assert!(h.defined_structures("leaf-*").is_ok());
+    assert!(h.unknowns("leaf-*").is_ok());
+    assert!(h.unknowns_verdict("leaf-*").is_ok());
+    assert!(h.node_properties("leaf-*").is_ok());
+    assert!(h.outliers().is_ok());
+    assert!(h.management_posture("leaf-*", false).is_ok());
+    assert!(h.telemetry_and_flow("leaf-*").is_ok());
+    assert!(h.vendor_extensions("leaf-*").is_ok());
+
+    // Preload & StagedNetwork diff_reachability + ensure_no_new_exposures
+    assert!(evpn_net.preload().is_ok());
+    let staged = evpn_net.stage([("leaf-1", "hostname leaf-1\n")]).unwrap();
+    let diff = staged.diff_reachability(traffic_any).unwrap();
+    let _ = diff.ensure_no_new_exposures();
+
+    // 2. MPLS / IS-IS / TI-LFA scenario
+    let mpls_net = load_scenario_network("mpls_sr_cspf_tilfa_mcdc.json");
+    let mr = mpls_net.routing();
+    assert!(mr.isis_sessions(..).is_ok());
+    assert!(mr.isis_edges(..).is_ok());
+    assert!(mr.isis_process_config(..).is_ok());
+    assert!(mr.mpls_lfib(..).is_ok());
+    assert!(mr.ti_lfa_backups(..).is_ok());
+    assert!(mr.mpls_te_tunnels(..).is_ok());
+
+    // 3. SRv6 uSID / L3VPN / TI-LFA scenario
+    let srv6_net = load_scenario_network("srv6_usid_flexalgo_l3vpn_tilfa_mcdc.json");
+    let sr = srv6_net.routing();
+    assert!(sr.srv6_locators(..).is_ok());
+    assert!(sr.srv6_sid_table(..).is_ok());
+    assert!(sr.srv6_te_policies(..).is_ok());
+    assert!(sr.srv6_ti_lfa_backups(..).is_ok());
+}

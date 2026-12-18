@@ -711,3 +711,17 @@ pub fn radix_sort_u64_with_u32_simd(pairs: &mut [(u64, u32)]) {
         pairs.copy_from_slice(&scratch);
     }
 }
+
+#[cfg(test)]
+mod edge_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn remainder_and_empty_edge_paths() {
+        assert_eq!(count_lt_u32_key_simd(&[1u32, 2, 10], 5, |&x| x), 2);
+        assert_eq!(argmin_u64_simd(&[10, 9, 8, 7, 1]), Some(4));
+        assert!(is_all_equal_u32_simd(&[]));
+        assert_eq!(rle_run_end_u32_simd(&[1, 2], 5), 2);
+        assert_eq!(crate::search::partition_point_u32_simd(&[1, 3, 5, 7], 4), 2);
+    }
+}

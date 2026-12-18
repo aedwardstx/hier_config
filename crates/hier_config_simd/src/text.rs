@@ -552,3 +552,19 @@ pub fn format_ipv4_u32_simd(ip_bits: u32, buf: &mut [u8; 15]) -> usize {
 pub fn quote_parity_is_odd_simd(bytes: &[u8]) -> bool {
     toggle_double_quote_state_simd(bytes, false)
 }
+
+#[cfg(test)]
+mod edge_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_leading_zero_and_cross_boundary_tokenize() {
+        assert_eq!(parse_ipv4_simd(b"1.2.003.4"), None);
+        assert_eq!(parse_ipv4_simd(b"1.2.3.999"), None);
+        let mut words = Vec::new();
+        // Word straddling the 32-byte SIMD chunk boundary.
+        let s = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbb cccc";
+        tokenize_ascii_words_simd(s, &mut words);
+        assert_eq!(words, vec![(0, 36), (37, 41)]);
+    }
+}
