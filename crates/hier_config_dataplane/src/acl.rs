@@ -825,6 +825,11 @@ struct Ipv4LineBbox {
     invalid_field: bool,
 }
 
+const fn is_empty_ttl_match(t: TtlMatch) -> bool {
+    let full_range_negated = t.negated && t.start == 0 && t.end == u8::MAX;
+    t.start > t.end || full_range_negated
+}
+
 impl Ipv4LineBbox {
     fn from_line(line: &AclLine) -> Self {
         let mut invalid_field = false;
@@ -860,9 +865,7 @@ impl Ipv4LineBbox {
             } else {
                 None
             };
-        if line
-            .ttl
-            .is_some_and(|t| t.start > t.end || (t.negated && t.start == 0 && t.end == u8::MAX))
+        if line.ttl.is_some_and(is_empty_ttl_match)
             || (!line.dscps.is_empty() && line.dscps.iter().all(|&d| d > 63))
         {
             invalid_field = true;
@@ -1217,9 +1220,7 @@ impl Ipv6LineBbox {
             } else {
                 None
             };
-        if line
-            .ttl
-            .is_some_and(|t| t.start > t.end || (t.negated && t.start == 0 && t.end == u8::MAX))
+        if line.ttl.is_some_and(is_empty_ttl_match)
             || (!line.dscps.is_empty() && line.dscps.iter().all(|&d| d > 63))
         {
             invalid_field = true;

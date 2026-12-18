@@ -289,13 +289,9 @@ impl BgpAttrCache {
         color: Option<u32>,
         color2: Option<u32>,
     ) -> SharedBgpAttrsHandle {
-        if as_path.is_empty()
-            && confed_as_path.is_empty()
-            && communities.is_empty()
-            && aggregator.is_none()
-            && color.is_none()
-            && color2.is_none()
-        {
+        let paths_empty = as_path.is_empty() && confed_as_path.is_empty() && communities.is_empty();
+        let extras_empty = aggregator.is_none() && color.is_none() && color2.is_none();
+        if paths_empty && extras_empty {
             return self.empty_attrs.clone();
         }
         let comm = if communities.is_empty() {
@@ -327,13 +323,9 @@ impl BgpAttrCache {
         color: Option<u32>,
         color2: Option<u32>,
     ) -> SharedBgpAttrsHandle {
-        if as_path.is_empty()
-            && confed_as_path.is_empty()
-            && communities.is_empty()
-            && aggregator.is_none()
-            && color.is_none()
-            && color2.is_none()
-        {
+        let paths_empty = as_path.is_empty() && confed_as_path.is_empty() && communities.is_empty();
+        let extras_empty = aggregator.is_none() && color.is_none() && color2.is_none();
+        if paths_empty && extras_empty {
             return self.empty_attrs.clone();
         }
         let comm = if communities.is_empty() {
@@ -2869,15 +2861,15 @@ impl BgpPrecomputedContext {
                     && !bgp.redistribute_rip
                     && !bgp.redistribute_eigrp
                     && bgp.maxas_limit.is_none();
-                let stub_bgp_advanced = !bgp.export_active_rib_routes
+                let stub_bgp_export = !bgp.export_active_rib_routes
                     && !bgp.auto_summary
                     && bgp.conditional_injections.is_empty()
-                    && bgp.resolution_import_policy.is_none()
-                    && bgp.default_local_weight.is_none()
+                    && bgp.resolution_import_policy.is_none();
+                let stub_bgp_defaults = bgp.default_local_weight.is_none()
                     && bgp.default_aggregate_origin.is_none()
                     && bgp.network_policies.is_empty()
                     && model.route_conditions.is_empty();
-                let stub_bgp_ok = stub_bgp_basic && stub_bgp_advanced;
+                let stub_bgp_ok = stub_bgp_basic && stub_bgp_export && stub_bgp_defaults;
                 let is_pure_stub = stub_env_ok
                     && stub_bgp_ok
                     && single_nbr.is_some_and(|n| {

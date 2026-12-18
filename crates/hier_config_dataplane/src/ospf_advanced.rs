@@ -2696,12 +2696,11 @@ fn relax_ospf_node_chunk(
                         eff_route.cost = explicit_cost;
                     }
                 }
+                let backbone_inter_to_non_zero =
+                    r.kind == OspfRouteKind::InterArea && adj.dst_area != 0 && r.area == 0;
                 let is_abr_summary_crossing = adj.src_is_abr
                     && r.area != adj.dst_area
-                    && (r.kind == OspfRouteKind::IntraArea
-                        || (r.kind == OspfRouteKind::InterArea
-                            && adj.dst_area != 0
-                            && r.area == 0));
+                    && (r.kind == OspfRouteKind::IntraArea || backbone_inter_to_non_zero);
                 if is_abr_summary_crossing
                     && let Some(summary_cost) = adj.src_max_metric_summary_lsa
                 {
