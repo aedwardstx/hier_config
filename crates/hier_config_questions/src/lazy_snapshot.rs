@@ -1345,6 +1345,69 @@ impl LazySnapshot {
         Ok(q.execute(&dp))
     }
 
+    /// Returns IS-IS process configuration including SR-MPLS, SRGB, Flex-Algos, and TI-LFA (Tier 1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn isis_process_config(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_neighborhood(nodes)?;
+        let dp = self.build_dataplane(&scoped);
+        let mut q = crate::IsisProcessConfigQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Returns converged MPLS LFIB entries (SR-MPLS, LDP, RSVP-TE, SR-TE BSID) (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn mpls_lfib(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        let mut q = crate::MplsLfibQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Returns pre-computed RFC 9855 TI-LFA backup paths and loop-freedom verification results (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn ti_lfa_backups(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        let mut q = crate::TiLfaBackupsQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Returns resolved RSVP-TE tunnels, SR-TE policies, and ODN tunnels (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn mpls_te_tunnels(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        let mut q = crate::MplsTeTunnelsQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
     /// Returns active IP-to-interface ownership (Tier 1 when `nodes` is non-empty).
     ///
     /// # Errors

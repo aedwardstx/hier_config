@@ -27,6 +27,7 @@ mod isis_convergence;
 mod linux_tc_and_policy_routing;
 mod load_balancer;
 mod minesweeper_route_policies;
+mod mpls_sr_tilfa_e2e;
 mod nfv_and_sdwan;
 mod ospf_advanced_and_vrf_leak;
 mod ospf_virtual_links_and_abr;

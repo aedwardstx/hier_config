@@ -1118,6 +1118,22 @@ class LazySnapshot:
         r"""
         Returns established IS-IS neighbor adjacencies (Tier 1 when ``nodes`` is given).
         """
+    def isis_process_config(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns IS-IS process configuration including SR-MPLS, SRGB, Flex-Algos, and TI-LFA.
+        """
+    def mpls_lfib(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns converged MPLS LFIB entries (SR-MPLS, LDP, RSVP-TE, SR-TE BSID).
+        """
+    def ti_lfa_backups(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns pre-computed RFC 9855 TI-LFA backup paths and loop-freedom verification.
+        """
+    def mpls_te_tunnels(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns resolved RSVP-TE tunnels, SR-TE policies, and ODN tunnels.
+        """
     def ip_owners(self, *, nodes: list[str] | None = None) -> AnswerTable:
         r"""
         Returns active IP-to-interface ownership (Tier 1 when ``nodes`` is given).

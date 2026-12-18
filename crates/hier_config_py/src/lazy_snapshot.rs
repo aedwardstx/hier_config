@@ -1,4 +1,4 @@
-//! PyO3 bindings for demand-driven [`LazySnapshot`] ("working in reverse").
+//! `PyO3` bindings for demand-driven [`LazySnapshot`] ("working in reverse").
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -739,6 +739,66 @@ impl PyLazySnapshot {
         let mut guard = self.inner.lock().map_err(lock_err)?;
         let target = nodes.unwrap_or_default();
         let table = guard.isis_edges(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns IS-IS process configuration including SR-MPLS, SRGB, Flex-Algos, and TI-LFA.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn isis_process_config(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.isis_process_config(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns converged MPLS LFIB entries (SR-MPLS, LDP, RSVP-TE, SR-TE BSID).
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn mpls_lfib(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.mpls_lfib(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns pre-computed RFC 9855 TI-LFA backup paths and loop-freedom verification.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn ti_lfa_backups(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.ti_lfa_backups(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns resolved RSVP-TE tunnels, SR-TE policies, and ODN tunnels.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn mpls_te_tunnels(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.mpls_te_tunnels(&target).map_err(map_q_err)?;
         Ok(PyAnswerTable::from_table(table))
     }
 

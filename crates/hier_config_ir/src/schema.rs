@@ -14,6 +14,7 @@ use crate::ipv6_routing::{Ospfv3InterfaceConfig, Ospfv3Process};
 use crate::isis::{IsisInterfaceConfig, IsisProcess};
 use crate::linux_tc::{LinuxMangleRule, LinuxPolicyRule, LinuxTrafficControl};
 use crate::load_balancer::{LoadBalancerPool, VirtualServer};
+use crate::mpls::{MplsConfig, MplsInterfaceConfig};
 use crate::nac::{NacUserRole, SwitchportNacPolicy};
 use crate::nfv_sdwan::{SdWanOverlayConfig, TransparentBridgeChain};
 use crate::policy_fwd::{NatPool, NatRule, NetworkObjectGroup, PbrPolicy, ServiceObjectGroup};
@@ -249,6 +250,9 @@ pub struct NeutralInterface {
     /// Optional donor interface name for IPv4 unnumbered interfaces (`ip unnumbered` / `ip address unnumbered`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unnumbered_donor: Option<String>,
+    /// Optional per-interface MPLS, `LDP`, `RSVP-TE`, `TE`, `PM`, `SRLG`, and `Adj-SID` config (`8 B` when absent, `#10136`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpls: Option<Box<MplsInterfaceConfig>>,
 }
 
 /// EVPN Ethernet Segment Identifier (ESI) configuration on an aggregated interface.
@@ -318,7 +322,14 @@ impl NeutralInterface {
             snmp_trap_link_status: None,
             bfd: None,
             unnumbered_donor: None,
+            mpls: None,
         }
+    }
+
+    /// Returns a mutable reference to this interface's [`MplsInterfaceConfig`], allocating it on demand.
+    pub fn mpls_mut(&mut self) -> &mut MplsInterfaceConfig {
+        self.mpls
+            .get_or_insert_with(|| Box::new(MplsInterfaceConfig::default()))
     }
 }
 
@@ -1149,6 +1160,9 @@ pub struct NeutralConfig {
     /// Per-vendor read-modify-write route-policy semantics populated by platform codecs (#8853).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_vendor_semantics: Option<PolicyVendorSemantics>,
+    /// Optional device-level MPLS, `SR-MPLS`, `LDP`, `RSVP-TE`, and `SR-TE` config (`8 B` when absent, `#10136`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpls: Option<Box<MplsConfig>>,
 }
 
 /// Per-vendor read-modify-write semantics for multi-term BGP route policies
@@ -1302,6 +1316,12 @@ impl NeutralConfig {
     /// Creates an empty [`NeutralConfig`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns a mutable reference to this device's [`MplsConfig`], allocating it on demand.
+    pub fn mpls_mut(&mut self) -> &mut MplsConfig {
+        self.mpls
+            .get_or_insert_with(|| Box::new(MplsConfig::default()))
     }
 
     /// Recursively shrinks heap-allocated `Vec` capacities across the entire

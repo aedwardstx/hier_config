@@ -807,6 +807,8 @@ fn lower_eos_root_node(
         model,
         consumed,
         canonicalize_eos_interface_name,
+    ) && !crate::mpls_codecs::lower_ios_eos_mpls_top_node(
+        tree, child_id, text, model, consumed,
     ) {
         lower_eos_routing_root(tree, child_id, node.is_leaf(), text, model, consumed);
     }
@@ -1078,6 +1080,9 @@ fn lower_interface_leaf(
         return true;
     }
     if lower_interface_isis_leaf(text, iface) {
+        return true;
+    }
+    if crate::mpls_codecs::lower_ios_eos_mpls_interface_leaf(text, iface) {
         return true;
     }
     if lower_fhrp_line(text, iface)

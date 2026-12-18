@@ -1215,6 +1215,59 @@ impl RoutingApi<'_> {
         guard.isis_edges(&resolved)
     }
 
+    /// Returns IS-IS process configuration including SR-MPLS, SRGB, Flex-Algos, and TI-LFA (Tier 1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn isis_process_config(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.isis_process_config(&resolved)
+    }
+
+    /// Returns converged MPLS LFIB entries (SR-MPLS, LDP, RSVP-TE, SR-TE BSID) (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn mpls_lfib(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.mpls_lfib(&resolved)
+    }
+
+    /// Returns pre-computed RFC 9855 TI-LFA backup paths and loop-freedom verification (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn ti_lfa_backups(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.ti_lfa_backups(&resolved)
+    }
+
+    /// Returns resolved RSVP-TE tunnels, SR-TE policies, and ODN tunnels (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn mpls_te_tunnels(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.mpls_te_tunnels(&resolved)
+    }
+
     /// Returns converged EVPN RIB routes (Tier 3).
     ///
     /// # Errors

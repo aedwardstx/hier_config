@@ -610,6 +610,10 @@ impl HopAccumulator {
             | TraceHopStep::TcRedirected { .. }
             | TraceHopStep::TcClassified { .. }
             | TraceHopStep::LinuxPolicyRuleMatched { .. }
+            | TraceHopStep::MplsLabelPushed { .. }
+            | TraceHopStep::MplsLabelSwapped { .. }
+            | TraceHopStep::MplsLabelPopped { .. }
+            | TraceHopStep::MplsFastRerouted { .. }
             | TraceHopStep::LoopDetected => {}
         }
     }

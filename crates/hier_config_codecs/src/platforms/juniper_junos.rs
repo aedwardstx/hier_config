@@ -1159,6 +1159,16 @@ fn lower_set_tokens(
             crate::ipv6_routing_codecs::lower_junos_ospf3_tokens(rest, model)
         }
         ["protocols", "isis", rest @ ..] => lower_isis_tokens(rest, state),
+        [
+            "protocols",
+            proto @ ("mpls" | "rsvp" | "ldp" | "source-packet-routing"),
+            rest @ ..,
+        ] => {
+            let mut full = Vec::with_capacity(rest.len() + 1);
+            full.push(*proto);
+            full.extend_from_slice(rest);
+            crate::mpls_codecs::lower_junos_mpls_tokens(&full, model)
+        }
         ["protocols", "bgp", rest @ ..] => lower_bgp_tokens(rest, line_text, model, state),
         [
             "protocols",

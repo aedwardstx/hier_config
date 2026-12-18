@@ -2245,9 +2245,19 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                 }
             }
             Some(SrosBlock::Ldp) => {
+                let ldp = state
+                    .model
+                    .mpls_mut()
+                    .ldp
+                    .get_or_insert_with(hier_config_ir::LdpConfig::default);
+                ldp.enabled = true;
                 if toks[0] == "interface" && toks.len() >= 2 {
                     let ifname = unquote(toks[1]);
-                    state.ensure_interface(&ifname, None);
+                    ldp.interfaces.insert(ifname.clone());
+                    let iface = state.ensure_interface(&ifname, None);
+                    let m = iface.mpls_mut();
+                    m.mpls_enabled = true;
+                    m.ldp_enabled = Some(true);
                     state.model.structure_references.push(StructureRef {
                         target: StructureId::new(StructureKind::Interface, ifname),
                         context: "sros ldp interface".to_string(),

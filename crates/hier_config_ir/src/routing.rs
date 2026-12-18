@@ -3,6 +3,7 @@
 //! and `RoutePolicy` evaluation).
 
 use crate::ipv6_routing::BgpIpv6UnicastConfig;
+use crate::mpls::{LabelBlock, TiLfaConfig};
 use crate::primitives::{IpPrefix, Ipv4Prefix};
 use crate::schema::{
     AclAction, DEFAULT_VRF, IpAccessList, PrefixList, RoutePolicy, RoutePolicyAction,
@@ -148,6 +149,7 @@ impl RouteMetricMatch {
 }
 
 /// Vendor-neutral OSPF routing process configuration.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OspfProcess {
     /// Process identifier (e.g. `"1"` on IOS/EOS, `"default"` on Junos).
@@ -188,6 +190,18 @@ pub struct OspfProcess {
     /// Automatic router-ID tie-breaking order when `router_id` is `None` (#7868).
     #[serde(default, skip_serializing_if = "is_default_router_id_selection")]
     pub router_id_selection: RouterIdSelectionOrder,
+    /// Whether `segment-routing mpls` is enabled on this OSPF process (#10136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sr_mpls_enabled: bool,
+    /// Whether `segment-routing mpls sr-prefer` is enabled on this OSPF process (#10136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sr_mpls_prefer: bool,
+    /// Optional process-scoped `SRGB` override on this OSPF process (#10136).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srgb: Option<LabelBlock>,
+    /// Optional process-level `TI-LFA` configuration on this OSPF process (`RFC 9855`, `#10136`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ti_lfa: Option<TiLfaConfig>,
 }
 
 impl OspfProcess {
@@ -207,6 +221,10 @@ impl OspfProcess {
             redistribute_connected: false,
             redistribute_static: false,
             router_id_selection: RouterIdSelectionOrder::HighestIp,
+            sr_mpls_enabled: false,
+            sr_mpls_prefer: false,
+            srgb: None,
+            ti_lfa: None,
         }
     }
 

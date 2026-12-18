@@ -40,6 +40,7 @@ pub mod isis;
 pub mod linux_tc;
 pub mod load_balancer;
 pub mod minesweeper;
+pub mod mpls;
 pub mod nat_pbr;
 pub mod nfv_sdwan;
 pub mod ospf_advanced;
@@ -126,6 +127,14 @@ pub use minesweeper::{
     RoutePolicyWitness, SearchRoutePolicyQuery, SymbolicBgpRoute, compare_peer_group_policies,
     compare_peer_group_policies_with_input, compare_route_policies, describe_route_differences,
     search_route_policy,
+};
+pub use mpls::{
+    CspfFailureReason, CspfHop, CspfPath, CspfRequest, ElectedFad, FlexAlgoNextHop,
+    FlexAlgoSpfEntry, FlexAlgoTables, FrRerouteEntry, FtnEntry, LdpBlackhole, LdpSession,
+    LfibEntry, MPLS_EXPLICIT_NULL_V4, MPLS_EXPLICIT_NULL_V6, MPLS_IMPLICIT_NULL, MplsDataplane,
+    MplsFtn, MplsLabelEntry, MplsLfib, MplsProtocol, NhlfeAction, PrefixSidRecord, ResolvedAdjSid,
+    ResolvedTeTunnel, SrDomainIndex, TeTunnelStatus, TedLink, TiLfaProtectionType, TiLfaSid,
+    TrafficEngineeringDb, compute_mpls_dataplane, solve_cspf,
 };
 pub use nat_pbr::{
     NatTransformResult, ResolvedPbrAction, SymbolicNatMatch, apply_concrete_nat, eval_concrete_pbr,
@@ -223,6 +232,7 @@ struct ConvergedState {
     vrf_leaks: BTreeMap<String, Vec<hier_config_ir::CrossVrfRouteProvenance>>,
     fibs: OnceLock<BTreeMap<String, BTreeMap<String, VrfFib>>>,
     lazy_fib_slots: BTreeMap<String, BTreeMap<String, OnceLock<VrfFib>>>,
+    mpls: Arc<MplsDataplane>,
     tracks: TrackEvaluator,
     report: DataplaneReport,
 }
@@ -340,6 +350,11 @@ impl Dataplane {
         let packed_ribs = Arc::new(cp.packed_ribs);
         let total_rib_routes = cp.total_rib_routes;
         let compiled = compile_all_fibs_from_packed(snapshot, &packed_ribs, &route_arena);
+        let mpls = Arc::new(compute_mpls_dataplane(
+            snapshot,
+            &topology,
+            &cp.isis_adjacencies,
+        ));
         Self {
             inner: Arc::new(DataplaneInner {
                 snapshot: Arc::new(snapshot.clone()),
@@ -365,6 +380,7 @@ impl Dataplane {
                     vrf_leaks: cp.vrf_leaks,
                     fibs: OnceLock::from(compiled),
                     lazy_fib_slots: BTreeMap::new(),
+                    mpls,
                     tracks,
                     report: cp.report,
                 }),
@@ -549,6 +565,12 @@ impl Dataplane {
             (OnceLock::from(compiled), BTreeMap::new())
         };
 
+        let mpls = Arc::new(compute_mpls_dataplane(
+            &snapshot,
+            &topology,
+            &cp.isis_adjacencies,
+        ));
+
         Self {
             inner: Arc::new(DataplaneInner {
                 snapshot,
@@ -574,12 +596,19 @@ impl Dataplane {
                     vrf_leaks: cp.vrf_leaks,
                     fibs,
                     lazy_fib_slots,
+                    mpls,
                     tracks: tracks.clone(),
                     report: cp.report,
                 }),
                 owned_ips: OnceLock::new(),
             }),
         }
+    }
+
+    /// Returns the converged MPLS dataplane (TED, Flex-Algo, LFIBs, FTNs, TE tunnels, TI-LFA).
+    #[must_use]
+    pub fn mpls(&self) -> &MplsDataplane {
+        &self.inner.converged.mpls
     }
 
     /// Returns `true` when `delta_snapshot` has identical routing- and topology-relevant

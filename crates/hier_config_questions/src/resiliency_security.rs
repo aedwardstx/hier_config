@@ -1835,7 +1835,20 @@ fn check_ospf_timers(
                 );
                 dead_secs * 1_000
             };
-            let recovery_ms = detection_ms + DEFAULT_PROPAGATION_OVERHEAD_MS;
+            let has_ti_lfa =
+                iface.isis.as_ref().is_some_and(|ic| {
+                    ic.frr_ti_lfa || ic.ti_lfa.as_ref().is_some_and(|t| t.enabled)
+                }) || iface
+                    .mpls
+                    .as_deref()
+                    .and_then(|m| m.ti_lfa.as_ref())
+                    .is_some_and(|t| t.enabled);
+            let repair_overhead_ms = if has_ti_lfa {
+                20
+            } else {
+                DEFAULT_PROPAGATION_OVERHEAD_MS
+            };
+            let recovery_ms = detection_ms + repair_overhead_ms;
             for policy in policies {
                 if detection_ms > policy.max_detection_ms || recovery_ms > policy.max_recovery_ms {
                     issues.push(ResiliencyIssue {
@@ -1951,7 +1964,21 @@ fn check_isis_timers(
         } else {
             DEFAULT_ISIS_HOLD_MS
         };
-        let recovery_ms = detection_ms + DEFAULT_PROPAGATION_OVERHEAD_MS;
+        let has_ti_lfa = iface
+            .isis
+            .as_ref()
+            .is_some_and(|ic| ic.frr_ti_lfa || ic.ti_lfa.as_ref().is_some_and(|t| t.enabled))
+            || iface
+                .mpls
+                .as_deref()
+                .and_then(|m| m.ti_lfa.as_ref())
+                .is_some_and(|t| t.enabled);
+        let repair_overhead_ms = if has_ti_lfa {
+            20
+        } else {
+            DEFAULT_PROPAGATION_OVERHEAD_MS
+        };
+        let recovery_ms = detection_ms + repair_overhead_ms;
         for policy in policies {
             if detection_ms > policy.max_detection_ms || recovery_ms > policy.max_recovery_ms {
                 issues.push(ResiliencyIssue {

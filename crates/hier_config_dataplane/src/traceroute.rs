@@ -595,6 +595,44 @@ pub enum TraceHopStep {
         /// Filter stage (`"ingress"`, `"egress"`, `"protect_re"`, or `"zone_policy"`).
         direction: String,
     },
+    /// Packet had one or more MPLS labels pushed onto its stack at an ingress LER or FRR PLR.
+    MplsLabelPushed {
+        /// Labels pushed onto the stack (outermost first).
+        labels: Vec<u32>,
+        /// Control-plane protocol that programmed the FTN/tunnel.
+        protocol: crate::mpls::MplsProtocol,
+        /// Human-readable FEC / tunnel name.
+        fec: String,
+    },
+    /// Packet's top MPLS label was swapped at a transit LSR.
+    MplsLabelSwapped {
+        /// Incoming top MPLS label.
+        in_label: u32,
+        /// Outgoing replacement MPLS label.
+        out_label: u32,
+        /// Control-plane protocol that programmed the LFIB entry.
+        protocol: crate::mpls::MplsProtocol,
+    },
+    /// Packet's top MPLS label was popped (PHP, Adj-SID, or ultimate-hop disposition).
+    MplsLabelPopped {
+        /// Popped MPLS label.
+        in_label: u32,
+        /// Remaining label stack after pop (outermost first).
+        remaining_stack: Vec<u32>,
+        /// Disposition context (`"php"`, `"adj_sid"`, or `"ultimate_hop"`).
+        disposition: String,
+    },
+    /// PLR invoked a pre-computed TI-LFA / FRR backup path upon primary link failure.
+    MplsFastRerouted {
+        /// Failed primary egress interface.
+        protected_iface: String,
+        /// Backup egress interface selected by TI-LFA.
+        backup_iface: String,
+        /// Repair MPLS label stack pushed by the PLR (outermost first).
+        repair_labels: Vec<u32>,
+        /// Achieved protection class (`link_protecting`, `node_protecting`, or `srlg_disjoint`).
+        protection: crate::mpls::TiLfaProtectionType,
+    },
     /// Forwarding loop or max-hop limit was encountered.
     LoopDetected,
 }
@@ -865,6 +903,393 @@ impl<'a> TracerouteEngine<'a> {
     /// Traces `flow` starting at `start`, returning all deterministic ECMP [`Trace`] branches.
     pub fn trace(&self, start: &StartLocation, flow: Flow) -> Vec<Trace> {
         self.trace_internal(start, flow, PacketMeta::default(), None)
+    }
+
+    /// Traces `flow` through the converged MPLS dataplane (LDP, SR-MPLS, RSVP-TE, SR-TE/ODN,
+    /// and RFC 9855 TI-LFA fast-reroute cutover when `failed_edges` contains a primary link).
+    ///
+    /// Transit P routers switch strictly on the top MPLS label in the LFIB (BGP-free core,
+    /// bypassing transit IP FIB, IP ACLs, NAT, and PBR). Falls back to [`Self::trace`] when
+    /// no MPLS FTN matches at `start`.
+    #[allow(clippy::too_many_lines, clippy::assigning_clones)]
+    pub fn trace_mpls(
+        &self,
+        start: &StartLocation,
+        flow: Flow,
+        color: Option<u32>,
+        failed_edges: &[(String, String)],
+        fast_reroute: bool,
+    ) -> Vec<Trace> {
+        let mpls = self.dataplane.mpls();
+        if !mpls.is_active {
+            return self.trace(start, flow);
+        }
+        let (start_node, start_vrf) = match start {
+            StartLocation::NodeVrf { node, vrf } => (node.as_str(), vrf.as_str()),
+            StartLocation::Interface { node, interface } => {
+                let vrf = self
+                    .dataplane
+                    .snapshot()
+                    .device(node)
+                    .and_then(|d| d.model.interfaces.get(interface))
+                    .and_then(|i| i.vrf.as_deref())
+                    .unwrap_or("default");
+                (node.as_str(), vrf)
+            }
+        };
+
+        let Some(ftn) = mpls.lookup_ftn(start_node, start_vrf, flow.dst_ip, color) else {
+            return self.trace(start, flow);
+        };
+
+        let is_failed = |node: &str, iface: &str| -> bool {
+            failed_edges.iter().any(|(n, i)| n == node && i == iface)
+        };
+
+        let mut hops = Vec::new();
+        let mut start_steps = Vec::new();
+        let mut stack: Vec<u32> = Vec::new(); // top of stack = stack.last()
+
+        // Determine ingress action (primary or TI-LFA FRR cutover).
+        let Some(prim) = ftn.primary.first() else {
+            return vec![Trace {
+                disposition: FlowDisposition::NoRoute,
+                hops,
+            }];
+        };
+        let (chosen_action, cur_next) = if prim
+            .egress_iface()
+            .is_some_and(|eg| is_failed(start_node, eg))
+        {
+            if fast_reroute
+                && let Some(eg) = prim.egress_iface()
+                && let Some(frr) = ftn.backup_frr.iter().find(|b| b.protected_iface == eg)
+            {
+                start_steps.push(TraceHopStep::MplsFastRerouted {
+                    protected_iface: frr.protected_iface.clone(),
+                    backup_iface: frr.backup_iface.clone(),
+                    repair_labels: frr.repair_labels.clone(),
+                    protection: frr.protection,
+                });
+                (&frr.action, frr.action.next_hop_node().map(str::to_string))
+            } else {
+                hops.push(TraceHop {
+                    node: start_node.to_string(),
+                    vrf: start_vrf.to_string(),
+                    steps: start_steps,
+                });
+                return vec![Trace {
+                    disposition: FlowDisposition::InsufficientInfo,
+                    hops,
+                }];
+            }
+        } else {
+            (prim, prim.next_hop_node().map(str::to_string))
+        };
+
+        match chosen_action {
+            crate::mpls::NhlfeAction::Push {
+                labels,
+                egress_iface,
+                ..
+            } => {
+                start_steps.push(TraceHopStep::MplsLabelPushed {
+                    labels: labels.clone(),
+                    protocol: ftn.protocol,
+                    fec: format!("{}", ftn.prefix),
+                });
+                start_steps.push(TraceHopStep::Transmitted {
+                    egress_iface: egress_iface.clone(),
+                    next_hop_node: cur_next.clone().unwrap_or_default(),
+                    next_hop_iface: String::new(),
+                });
+                stack.extend(labels.iter().rev().copied());
+            }
+            crate::mpls::NhlfeAction::PopForward { egress_iface, .. } => {
+                start_steps.push(TraceHopStep::Transmitted {
+                    egress_iface: egress_iface.clone(),
+                    next_hop_node: cur_next.clone().unwrap_or_default(),
+                    next_hop_iface: String::new(),
+                });
+            }
+            _ => {}
+        }
+        hops.push(TraceHop {
+            node: start_node.to_string(),
+            vrf: start_vrf.to_string(),
+            steps: start_steps,
+        });
+
+        let Some(mut cur_node) = cur_next else {
+            return vec![Trace {
+                disposition: FlowDisposition::InsufficientInfo,
+                hops,
+            }];
+        };
+
+        let mut visited = BTreeSet::new();
+        for _ in 0..MAX_TRACEROUTE_HOPS {
+            if !visited.insert((cur_node.clone(), stack.clone())) {
+                hops.push(TraceHop {
+                    node: cur_node,
+                    vrf: "default".to_string(),
+                    steps: vec![TraceHopStep::LoopDetected],
+                });
+                return vec![Trace {
+                    disposition: FlowDisposition::Loop,
+                    hops,
+                }];
+            }
+
+            let Some(top_label) = stack.pop() else {
+                // Label stack empty (PHP arrived at egress PE): accept if owned, else IP trace!
+                let owns_dst = self
+                    .dataplane
+                    .snapshot()
+                    .device(&cur_node)
+                    .is_some_and(|d| {
+                        d.model.interfaces.values().any(|i| {
+                            i.ipv4_addresses
+                                .iter()
+                                .any(|p| IpAddr::V4(p.addr()) == flow.dst_ip)
+                                || i.ipv6_addresses
+                                    .iter()
+                                    .any(|p| IpAddr::V6(p.addr()) == flow.dst_ip)
+                        })
+                    });
+                if owns_dst {
+                    hops.push(TraceHop {
+                        node: cur_node,
+                        vrf: "default".to_string(),
+                        steps: vec![TraceHopStep::Accepted {
+                            vrf: "default".to_string(),
+                        }],
+                    });
+                    return vec![Trace {
+                        disposition: FlowDisposition::Accepted,
+                        hops,
+                    }];
+                }
+                let tail = self.trace(
+                    &StartLocation::NodeVrf {
+                        node: cur_node,
+                        vrf: "default".to_string(),
+                    },
+                    flow,
+                );
+                return tail
+                    .into_iter()
+                    .map(|mut t| {
+                        let mut full = hops.clone();
+                        full.append(&mut t.hops);
+                        Trace {
+                            disposition: t.disposition,
+                            hops: full,
+                        }
+                    })
+                    .collect();
+            };
+
+            let Some(lfib_entry) = mpls.lookup_lfib(&cur_node, top_label) else {
+                hops.push(TraceHop {
+                    node: cur_node,
+                    vrf: "default".to_string(),
+                    steps: Vec::new(),
+                });
+                return vec![Trace {
+                    disposition: FlowDisposition::NoRoute,
+                    hops,
+                }];
+            };
+
+            let mut steps = Vec::new();
+            let Some(prim_act) = lfib_entry.primary.first() else {
+                return vec![Trace {
+                    disposition: FlowDisposition::NoRoute,
+                    hops,
+                }];
+            };
+
+            let act = if prim_act
+                .egress_iface()
+                .is_some_and(|eg| is_failed(&cur_node, eg))
+            {
+                if fast_reroute
+                    && let Some(eg) = prim_act.egress_iface()
+                    && let Some(frr) = lfib_entry
+                        .backup_frr
+                        .iter()
+                        .find(|b| b.protected_iface == eg)
+                {
+                    steps.push(TraceHopStep::MplsFastRerouted {
+                        protected_iface: frr.protected_iface.clone(),
+                        backup_iface: frr.backup_iface.clone(),
+                        repair_labels: frr.repair_labels.clone(),
+                        protection: frr.protection,
+                    });
+                    &frr.action
+                } else {
+                    hops.push(TraceHop {
+                        node: cur_node,
+                        vrf: "default".to_string(),
+                        steps,
+                    });
+                    return vec![Trace {
+                        disposition: FlowDisposition::InsufficientInfo,
+                        hops,
+                    }];
+                }
+            } else {
+                prim_act
+            };
+
+            match act {
+                crate::mpls::NhlfeAction::PopAndLookup { vrf } => {
+                    let rem: Vec<u32> = stack.iter().rev().copied().collect();
+                    steps.push(TraceHopStep::MplsLabelPopped {
+                        in_label: top_label,
+                        remaining_stack: rem,
+                        disposition: "ultimate_hop".to_string(),
+                    });
+                    hops.push(TraceHop {
+                        node: cur_node.clone(),
+                        vrf: vrf.clone(),
+                        steps,
+                    });
+                }
+                crate::mpls::NhlfeAction::PopForward {
+                    egress_iface,
+                    next_hop_node,
+                    ..
+                } => {
+                    let rem: Vec<u32> = stack.iter().rev().copied().collect();
+                    steps.push(TraceHopStep::MplsLabelPopped {
+                        in_label: top_label,
+                        remaining_stack: rem,
+                        disposition: if stack.is_empty() { "php" } else { "adj_sid" }.to_string(),
+                    });
+                    steps.push(TraceHopStep::Transmitted {
+                        egress_iface: egress_iface.clone(),
+                        next_hop_node: next_hop_node.clone().unwrap_or_default(),
+                        next_hop_iface: String::new(),
+                    });
+                    hops.push(TraceHop {
+                        node: cur_node,
+                        vrf: "default".to_string(),
+                        steps,
+                    });
+                    let Some(next) = next_hop_node else {
+                        return vec![Trace {
+                            disposition: FlowDisposition::InsufficientInfo,
+                            hops,
+                        }];
+                    };
+                    cur_node = next.to_owned();
+                }
+                crate::mpls::NhlfeAction::Swap {
+                    out_label,
+                    egress_iface,
+                    next_hop_node,
+                    ..
+                } => {
+                    steps.push(TraceHopStep::MplsLabelSwapped {
+                        in_label: top_label,
+                        out_label: *out_label,
+                        protocol: lfib_entry.protocol,
+                    });
+                    steps.push(TraceHopStep::Transmitted {
+                        egress_iface: egress_iface.clone(),
+                        next_hop_node: next_hop_node.clone().unwrap_or_default(),
+                        next_hop_iface: String::new(),
+                    });
+                    stack.push(*out_label);
+                    hops.push(TraceHop {
+                        node: cur_node,
+                        vrf: "default".to_string(),
+                        steps,
+                    });
+                    let Some(next) = next_hop_node else {
+                        return vec![Trace {
+                            disposition: FlowDisposition::InsufficientInfo,
+                            hops,
+                        }];
+                    };
+                    cur_node = next.to_owned();
+                }
+                crate::mpls::NhlfeAction::SwapAndPush {
+                    swap_label,
+                    push_labels,
+                    egress_iface,
+                    next_hop_node,
+                    ..
+                } => {
+                    steps.push(TraceHopStep::MplsLabelSwapped {
+                        in_label: top_label,
+                        out_label: *swap_label,
+                        protocol: lfib_entry.protocol,
+                    });
+                    steps.push(TraceHopStep::MplsLabelPushed {
+                        labels: push_labels.clone(),
+                        protocol: lfib_entry.protocol,
+                        fec: lfib_entry.fec.clone(),
+                    });
+                    steps.push(TraceHopStep::Transmitted {
+                        egress_iface: egress_iface.clone(),
+                        next_hop_node: next_hop_node.clone().unwrap_or_default(),
+                        next_hop_iface: String::new(),
+                    });
+                    stack.push(*swap_label);
+                    stack.extend(push_labels.iter().rev().copied());
+                    hops.push(TraceHop {
+                        node: cur_node,
+                        vrf: "default".to_string(),
+                        steps,
+                    });
+                    let Some(next) = next_hop_node else {
+                        return vec![Trace {
+                            disposition: FlowDisposition::InsufficientInfo,
+                            hops,
+                        }];
+                    };
+                    cur_node = next.to_owned();
+                }
+                crate::mpls::NhlfeAction::Push {
+                    labels,
+                    egress_iface,
+                    next_hop_node,
+                    ..
+                } => {
+                    steps.push(TraceHopStep::MplsLabelPushed {
+                        labels: labels.clone(),
+                        protocol: lfib_entry.protocol,
+                        fec: lfib_entry.fec.clone(),
+                    });
+                    steps.push(TraceHopStep::Transmitted {
+                        egress_iface: egress_iface.clone(),
+                        next_hop_node: next_hop_node.clone().unwrap_or_default(),
+                        next_hop_iface: String::new(),
+                    });
+                    stack.extend(labels.iter().rev().copied());
+                    hops.push(TraceHop {
+                        node: cur_node,
+                        vrf: "default".to_string(),
+                        steps,
+                    });
+                    let Some(next) = next_hop_node else {
+                        return vec![Trace {
+                            disposition: FlowDisposition::InsufficientInfo,
+                            hops,
+                        }];
+                    };
+                    cur_node = next.to_owned();
+                }
+            }
+        }
+
+        vec![Trace {
+            disposition: FlowDisposition::Loop,
+            hops,
+        }]
     }
 
     /// Traces `flow` starting at `start` with an initial 6-bit IP DSCP value.

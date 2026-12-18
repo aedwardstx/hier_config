@@ -1,6 +1,9 @@
 use super::checks_security::*;
 use super::schema::*;
 use super::*;
+use hier_config_questions::{
+    IsisProcessConfigQuestion, MplsLfibQuestion, MplsTeTunnelsQuestion, TiLfaBackupsQuestion,
+};
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub(crate) fn run_routing_check(
@@ -92,6 +95,34 @@ pub(crate) fn run_routing_check(
                 q = q.with_seed(seed);
             }
             q.execute(snapshot)
+        }
+        "isis_process_config" => {
+            let mut q = IsisProcessConfigQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
+        }
+        "mpls_lfib" => {
+            let mut q = MplsLfibQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
+        }
+        "ti_lfa_backups" => {
+            let mut q = TiLfaBackupsQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
+        }
+        "mpls_te_tunnels" => {
+            let mut q = MplsTeTunnelsQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
         }
         "test_route_policies" => {
             let ctx = parse_route_policy_context(p);

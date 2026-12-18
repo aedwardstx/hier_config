@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "name": "mpls_sr_cspf_tilfa_mcdc",
+  "description": "End-to-end IOS-XR SR-MPLS, heterogeneous SRGB, SR-TE CSPF, and RFC 9855 TI-LFA verification (#10136)",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "devices": [
+    {
+      "name": "PE1",
+      "platform": "CISCO_XR",
+      "config": "hostname PE1\ninterface Loopback0\n ipv4 address 10.0.0.1 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.1.12.1 255.255.255.252\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.1.14.1 255.255.255.252\nperformance-measurement\n interface GigabitEthernet0/0/0/0\n  delay-measurement\n   advertise-delay 5000\n interface GigabitEthernet0/0/0/1\n  delay-measurement\n   advertise-delay 500\nsegment-routing\n global-block 16000 23999\n traffic-eng\n  maximum-sid-depth 6\n  policy LOW-LAT\n   color 100 end-point ipv4 10.0.0.3\n   binding-sid mpls 25100\n   candidate-paths\n    preference 100\n     dynamic\n      metric type latency\nrouter isis CORE\n net 49.0001.0010.0000.0001.00\n address-family ipv4 unicast\n  metric-style wide\n  segment-routing mpls\n  microloop avoidance segment-routing\n interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index 1\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n"
+    },
+    {
+      "name": "P1",
+      "platform": "CISCO_XR",
+      "config": "hostname P1\ninterface Loopback0\n ipv4 address 10.0.0.2 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.1.12.2 255.255.255.252\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.1.23.1 255.255.255.252\nperformance-measurement\n interface GigabitEthernet0/0/0/0\n  delay-measurement\n   advertise-delay 5000\n interface GigabitEthernet0/0/0/1\n  delay-measurement\n   advertise-delay 5000\nsegment-routing\n global-block 16000 23999\nrouter isis CORE\n net 49.0001.0010.0000.0002.00\n address-family ipv4 unicast\n  metric-style wide\n  segment-routing mpls\n interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index 2\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n"
+    },
+    {
+      "name": "PE2",
+      "platform": "CISCO_XR",
+      "config": "hostname PE2\ninterface Loopback0\n ipv4 address 10.0.0.3 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.1.23.2 255.255.255.252\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.1.35.2 255.255.255.252\nperformance-measurement\n interface GigabitEthernet0/0/0/0\n  delay-measurement\n   advertise-delay 5000\n interface GigabitEthernet0/0/0/1\n  delay-measurement\n   advertise-delay 500\nsegment-routing\n global-block 16000 23999\nrouter isis CORE\n net 49.0001.0010.0000.0003.00\n address-family ipv4 unicast\n  metric-style wide\n  segment-routing mpls\n interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index 3\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 100\n"
+    },
+    {
+      "name": "N1",
+      "platform": "CISCO_XR",
+      "config": "hostname N1\ninterface Loopback0\n ipv4 address 10.0.0.4 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.1.14.2 255.255.255.252\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.1.45.1 255.255.255.252\nperformance-measurement\n interface GigabitEthernet0/0/0/0\n  delay-measurement\n   advertise-delay 500\n interface GigabitEthernet0/0/0/1\n  delay-measurement\n   advertise-delay 500\nsegment-routing\n global-block 20000 27999\nrouter isis CORE\n net 49.0001.0010.0000.0004.00\n address-family ipv4 unicast\n  metric-style wide\n  segment-routing mpls\n interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index 4\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n"
+    },
+    {
+      "name": "N2",
+      "platform": "CISCO_XR",
+      "config": "hostname N2\ninterface Loopback0\n ipv4 address 10.0.0.5 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.1.45.2 255.255.255.252\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.1.35.1 255.255.255.252\nperformance-measurement\n interface GigabitEthernet0/0/0/0\n  delay-measurement\n   advertise-delay 500\n interface GigabitEthernet0/0/0/1\n  delay-measurement\n   advertise-delay 500\nsegment-routing\n global-block 30000 37999\nrouter isis CORE\n net 49.0001.0010.0000.0005.00\n address-family ipv4 unicast\n  metric-style wide\n  segment-routing mpls\n interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index 5\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 100\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "isis_process_config",
+      "params": {
+        "nodes": ["PE1"]
+      },
+      "expect": {
+        "row_count": 1,
+        "contains_rows": [
+          {
+            "node": "PE1",
+            "sr_mpls_enabled": true,
+            "microloop_avoidance_sr": true,
+            "srgb": "16000-23999",
+            "ti_lfa_enabled": true
+          }
+        ]
+      }
+    },
+    {
+      "question": "mpls_te_tunnels",
+      "params": {
+        "nodes": ["PE1"]
+      },
+      "expect": {
+        "row_count": 1,
+        "contains_rows": [
+          {
+            "headend": "PE1",
+            "name": "LOW-LAT",
+            "kind": "sr_te",
+            "color": 100,
+            "binding_sid": 25100,
+            "status": "up",
+            "total_cost": 1500
+          }
+        ]
+      }
+    },
+    {
+      "question": "ti_lfa_backups",
+      "params": {
+        "nodes": ["PE1"]
+      },
+      "expect": {
+        "min_rows": 1,
+        "contains_rows": [
+          {
+            "plr": "PE1",
+            "protected_iface": "GigabitEthernet0/0/0/0",
+            "backup_iface": "GigabitEthernet0/0/0/1",
+            "backup_neighbor": "N1",
+            "verified_loop_free": true,
+            "exceeds_msd": false
+          }
+        ]
+      }
+    },
+    {
+      "question": "mpls_lfib",
+      "params": {
+        "nodes": ["PE1"]
+      },
+      "expect": {
+        "min_rows": 4,
+        "contains_rows": [
+          {
+            "node": "PE1",
+            "in_label": 25100,
+            "protocol": "sr_te"
+          }
+        ]
+      }
+    }
+  ]
+}

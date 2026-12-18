@@ -18,6 +18,7 @@ pub mod lazy_snapshot;
 pub mod linux_tc;
 pub mod load_balancer;
 pub mod minesweeper;
+pub mod mpls_questions;
 pub mod nat;
 pub mod network;
 pub mod nfv_sdwan;
@@ -68,7 +69,10 @@ pub use introspection_questions::{
     ReferencedStructuresQuestion, SnmpCommunityClientsQuestion, SwitchedVlanPropertiesQuestion,
     UserProvidedLayer1EdgesQuestion, ViConversionStatusQuestion, ViConversionWarningQuestion,
 };
-pub use isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
+pub use isis::{
+    IsisEdgesQuestion, IsisProcessConfigQuestion, IsisSessionCompatibilityQuestion,
+    IsisSessionStatus,
+};
 pub use lazy_snapshot::{
     LazySnapshot, LazySnapshotStats, QuestionDemand, TraceReport, detect_platform_from_text,
 };
@@ -78,6 +82,7 @@ pub use minesweeper::{
     ComparePeerGroupPoliciesQuestion, CompareRoutePoliciesQuestion, SearchRoutePoliciesQuestion,
     assert_route_policies_equivalent, assert_route_policy_never_permits,
 };
+pub use mpls_questions::{MplsLfibQuestion, MplsTeTunnelsQuestion, TiLfaBackupsQuestion};
 pub use nat::NatRulesQuestion;
 pub use network::{
     DeviceHandle, FlowChangeRecord, HygieneApi, Network, NodeSelector, NodeTarget, Packet,

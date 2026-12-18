@@ -1064,10 +1064,9 @@ fn lower_interface_child(
             return true;
         }
     }
-    if lower_interface_isis(trimmed, iface) {
-        return true;
-    }
-    lower_interface_l2_and_acl(child, trimmed, iface, refs)
+    lower_interface_isis(trimmed, iface)
+        || crate::mpls_codecs::lower_ios_eos_mpls_interface_leaf(trimmed, iface)
+        || lower_interface_l2_and_acl(child, trimmed, iface, refs)
 }
 
 fn lower_interface_l2_and_acl(
@@ -4713,6 +4712,7 @@ fn lower_top_node(
     } else if text.starts_with("ipv6 access-list ") {
         lower_ipv6_acl(tree, top_id, model, consumed);
     } else if !lower_policy_fwd_top_node(tree, top_id, model, consumed, canonicalize_interface_name)
+        && !crate::mpls_codecs::lower_ios_eos_mpls_top_node(tree, top_id, text, model, consumed)
     {
         lower_top_routing_and_secrets(tree, top_id, text, model, consumed);
     }

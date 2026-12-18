@@ -15,7 +15,7 @@ use hier_config_ir::bfd::InterfaceBfdConfig;
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::isis::{
     IsisFlexAlgo, IsisInterfaceConfig, IsisLevel, IsisMetricStyle, IsisNetAddress, IsisNetworkType,
-    IsisProcess, SrPrefixSid,
+    IsisProcess,
 };
 use hier_config_ir::primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags, format_dscp_value,
@@ -166,6 +166,7 @@ impl PlatformCodec for CiscoXrCodec {
         emit_xr_bgp_processes(&mut tree, &model.bgp_processes)?;
         emit_xr_track_objects(&mut tree, &model.track_objects)?;
         emit_router_static(&mut tree, &model.static_routes)?;
+        crate::mpls_codecs::emit_xr_mpls_config(&mut tree, model)?;
         emit_policy_fwd(&mut tree, model)?;
 
         Ok(tree)
@@ -436,7 +437,20 @@ fn lower_xr_root_node(
     } else if let Some(rest) = text.strip_prefix("vrf ") {
         lower_vrf_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("interface ") {
-        lower_interface_stanza(tree, child_id, rest.trim(), model, consumed);
+        let if_trimmed = rest.trim();
+        if if_trimmed.to_ascii_lowercase().starts_with("tunnel-te")
+            && crate::mpls_codecs::lower_xr_tunnel_te(
+                tree,
+                child_id,
+                if_trimmed,
+                model,
+                consumed,
+                canonicalize_xr_interface_name,
+            )
+        {
+            return;
+        }
+        lower_interface_stanza(tree, child_id, if_trimmed, model, consumed);
     } else if text == "router static" {
         lower_router_static(tree, child_id, DEFAULT_VRF, model, consumed);
     } else if let Some(rest) = text.strip_prefix("ipv4 access-list ") {
@@ -485,6 +499,15 @@ fn lower_xr_root_node(
         consumed.mark(child_id);
     } else if let Some(rest) = text.strip_prefix("track ") {
         lower_xr_track(tree, child_id, rest.trim(), model, consumed);
+    } else if crate::mpls_codecs::lower_xr_mpls_top_node(
+        tree,
+        child_id,
+        text,
+        model,
+        consumed,
+        canonicalize_xr_interface_name,
+    ) {
+        // Consumed by `mpls_codecs`.
     } else {
         let _ = lower_policy_fwd_top_node(
             tree,
@@ -3876,33 +3899,7 @@ fn lower_xr_isis_af(
         } else if line == "microloop avoidance segment-routing" {
             proc.microloop_avoidance_sr = true;
             consumed.mark(cid);
-        } else if line == "segment-routing mpls" {
-            proc.sr_mpls_enabled = true;
-            if child.is_branch() {
-                let mut sr_ok = true;
-                for scid in tree.arena[cid].children.iter() {
-                    if let Some(sn) = tree.get(scid)
-                        && sn.text.trim() == "sr-prefer"
-                    {
-                        proc.sr_mpls_prefer = true;
-                        consumed.mark(scid);
-                    } else {
-                        sr_ok = false;
-                    }
-                }
-                if sr_ok {
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            } else {
-                consumed.mark(cid);
-            }
-        } else if line == "segment-routing mpls sr-prefer" {
-            proc.sr_mpls_enabled = true;
-            proc.sr_mpls_prefer = true;
-            consumed.mark(cid);
-        } else {
+        } else if !lower_xr_isis_af_sr(tree, cid, line, proc, consumed) {
             all_ok = false;
         }
     }
@@ -3912,10 +3909,63 @@ fn lower_xr_isis_af(
     all_ok
 }
 
+fn lower_xr_isis_af_sr(
+    tree: &Tree,
+    cid: NodeId,
+    line: &str,
+    proc: &mut IsisProcess,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    if line == "segment-routing mpls" {
+        proc.sr_mpls_enabled = true;
+        let Some(child) = tree.get(cid) else {
+            return true;
+        };
+        if !child.is_branch() {
+            consumed.mark(cid);
+            return true;
+        }
+        let mut sr_ok = true;
+        for scid in tree.arena[cid].children.iter() {
+            if tree
+                .get(scid)
+                .is_some_and(|sn| sn.text.trim() == "sr-prefer")
+            {
+                proc.sr_mpls_prefer = true;
+                consumed.mark(scid);
+            } else {
+                sr_ok = false;
+            }
+        }
+        if sr_ok {
+            consumed.mark(cid);
+        }
+        return sr_ok;
+    }
+    if line == "segment-routing mpls sr-prefer" {
+        proc.sr_mpls_enabled = true;
+        proc.sr_mpls_prefer = true;
+        consumed.mark(cid);
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix("segment-routing global-block ") {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if let [low_s, high_s] = parts.as_slice()
+            && let (Ok(low), Ok(high)) = (low_s.parse::<u32>(), high_s.parse::<u32>())
+        {
+            proc.srgb = Some(hier_config_ir::LabelBlock::new(low, high));
+            consumed.mark(cid);
+            return true;
+        }
+    }
+    false
+}
+
 fn lower_xr_isis_interface_af(
     tree: &Tree,
     af_id: NodeId,
     cfg: &mut IsisInterfaceConfig,
+    ldp_igp_sync: &mut bool,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let mut all_ok = true;
@@ -3967,23 +4017,29 @@ fn lower_xr_isis_interface_af(
                     consumed.mark(cid);
                 }
             }
+            ["mpls", "ldp", "sync"] => {
+                *ldp_igp_sync = true;
+                consumed.mark(cid);
+            }
             ["fast-reroute", "per-prefix", "ti-lfa"]
             | ["fast-reroute", "per-prefix", "ti-lfa", "enable"] => {
                 cfg.frr_per_prefix = true;
                 cfg.frr_ti_lfa = true;
+                cfg.ti_lfa
+                    .get_or_insert_with(hier_config_ir::TiLfaConfig::default)
+                    .enabled = true;
                 consumed.mark(cid);
             }
             [
                 "fast-reroute",
                 "per-prefix",
                 "tiebreaker",
-                "node-protecting",
+                kind_tok,
                 "index",
                 idx_s,
             ] => {
-                if let Ok(idx) = idx_s.parse::<u32>() {
-                    cfg.frr_per_prefix = true;
-                    cfg.frr_tiebreaker_node_protecting = Some(idx);
+                if let Some(tb) = crate::mpls_codecs::parse_ti_lfa_tiebreaker(kind_tok, idx_s) {
+                    crate::mpls_codecs::record_isis_iface_tiebreaker(cfg, tb);
                     consumed.mark(cid);
                 } else {
                     all_ok = false;
@@ -3999,28 +4055,11 @@ fn lower_xr_isis_interface_af(
 }
 
 fn lower_xr_isis_prefix_sid(rest: &[&str], cfg: &mut IsisInterfaceConfig) -> bool {
-    match rest {
-        [kind @ ("index" | "absolute"), val_s] => val_s.parse::<u32>().is_ok_and(|val| {
-            cfg.prefix_sids.push(SrPrefixSid {
-                algorithm: None,
-                value: val,
-                is_absolute: *kind == "absolute",
-            });
-            true
-        }),
-        ["algorithm", alg_s, kind @ ("index" | "absolute"), val_s] => {
-            if let (Ok(alg), Ok(val)) = (alg_s.parse::<u8>(), val_s.parse::<u32>()) {
-                cfg.prefix_sids.push(SrPrefixSid {
-                    algorithm: Some(alg),
-                    value: val,
-                    is_absolute: *kind == "absolute",
-                });
-                true
-            } else {
-                false
-            }
-        }
-        _ => false,
+    if let Some(sid) = crate::mpls_codecs::parse_sr_prefix_sid_tokens(rest) {
+        cfg.prefix_sids.push(sid);
+        true
+    } else {
+        false
     }
 }
 
@@ -4041,9 +4080,9 @@ fn lower_xr_isis_interface_frr_branch(
                 cfg.frr_ti_lfa = true;
                 consumed.mark(scid);
             }
-            ["tiebreaker", "node-protecting", "index", idx_s] => {
-                if let Ok(idx) = idx_s.parse::<u32>() {
-                    cfg.frr_tiebreaker_node_protecting = Some(idx);
+            ["tiebreaker", kind_tok, "index", idx_s] => {
+                if let Some(tb) = crate::mpls_codecs::parse_ti_lfa_tiebreaker(kind_tok, idx_s) {
+                    crate::mpls_codecs::record_isis_iface_tiebreaker(cfg, tb);
                     consumed.mark(scid);
                 } else {
                     frr_ok = false;
@@ -4081,6 +4120,7 @@ fn lower_xr_isis_interface(
         .get_or_insert_with(|| IsisInterfaceConfig::new(tag_opt));
 
     let mut all_ok = true;
+    let mut iface_ldp_sync = false;
     for cid in tree.arena[iface_node_id].children.iter() {
         let Some(child) = tree.get(cid) else {
             continue;
@@ -4109,12 +4149,19 @@ fn lower_xr_isis_interface(
             cfg.level = Some(lvl);
             consumed.mark(cid);
         } else if line == "address-family ipv4 unicast" || line == "address-family ipv6 unicast" {
-            if !lower_xr_isis_interface_af(tree, cid, cfg, consumed) {
+            let mut ldp_sync = false;
+            if !lower_xr_isis_interface_af(tree, cid, cfg, &mut ldp_sync, consumed) {
                 all_ok = false;
+            }
+            if ldp_sync {
+                iface_ldp_sync = true;
             }
         } else {
             all_ok = false;
         }
+    }
+    if iface_ldp_sync {
+        iface.mpls_mut().ldp_igp_sync = true;
     }
     if all_ok {
         consumed.mark(iface_node_id);
@@ -4362,11 +4409,7 @@ fn emit_xr_isis_interface_af(
 ) -> Result<(), RenderError> {
     let af_id = tree.add_child(iface_id, "address-family ipv4 unicast", false, false)?;
     for sid in &cfg.prefix_sids {
-        let kind = if sid.is_absolute { "absolute" } else { "index" };
-        let line = match sid.algorithm {
-            None | Some(0) => format!("prefix-sid {kind} {}", sid.value),
-            Some(alg) => format!("prefix-sid algorithm {alg} {kind} {}", sid.value),
-        };
+        let line = crate::mpls_codecs::format_xr_prefix_sid(sid);
         tree.add_child(af_id, &line, false, false)?;
     }
     if cfg.frr_per_prefix || cfg.frr_ti_lfa || cfg.frr_tiebreaker_node_protecting.is_some() {
@@ -4375,7 +4418,24 @@ fn emit_xr_isis_interface_af(
     if cfg.frr_ti_lfa {
         tree.add_child(af_id, "fast-reroute per-prefix ti-lfa", false, false)?;
     }
-    if let Some(tb) = cfg.frr_tiebreaker_node_protecting {
+    if let Some(tl) = &cfg.ti_lfa
+        && !tl.tiebreakers.is_empty()
+    {
+        for tb in &tl.tiebreakers {
+            let k = match tb.kind {
+                hier_config_ir::TiLfaTiebreakerKind::NodeProtecting => "node-protecting",
+                hier_config_ir::TiLfaTiebreakerKind::SrlgDisjoint => "srlg-disjoint",
+                hier_config_ir::TiLfaTiebreakerKind::LowestBackupMetric => "lowest-backup-metric",
+                hier_config_ir::TiLfaTiebreakerKind::LinecardDisjoint => "linecard-disjoint",
+            };
+            tree.add_child(
+                af_id,
+                &format!("fast-reroute per-prefix tiebreaker {k} index {}", tb.index),
+                false,
+                false,
+            )?;
+        }
+    } else if let Some(tb) = cfg.frr_tiebreaker_node_protecting {
         tree.add_child(
             af_id,
             &format!("fast-reroute per-prefix tiebreaker node-protecting index {tb}"),
@@ -4582,12 +4642,21 @@ fn emit_xr_isis_af(
     let has_af = proc.explicit_metric_style.is_some()
         || proc.microloop_avoidance_sr
         || proc.sr_mpls_enabled
+        || proc.srgb.is_some()
         || proc.redistribute_connected
         || proc.redistribute_static;
     if !has_af {
         return Ok(());
     }
     let af_id = tree.add_child(proc_id, "address-family ipv4 unicast", false, false)?;
+    if let Some(srgb) = proc.srgb {
+        tree.add_child(
+            af_id,
+            &format!("segment-routing global-block {} {}", srgb.start, srgb.end),
+            false,
+            false,
+        )?;
+    }
     if let Some(ms) = proc.explicit_metric_style {
         let ms_s = match ms {
             IsisMetricStyle::Wide => "wide",

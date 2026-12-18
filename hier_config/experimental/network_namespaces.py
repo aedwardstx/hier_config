@@ -227,6 +227,22 @@ class RoutingNamespace:
         """Return established IS-IS neighbor adjacencies (Tier 1)."""
         return self._lazy.isis_edges(nodes=resolve_nodes(self._lazy, nodes))
 
+    def isis_process_config(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return IS-IS process configuration including SR-MPLS, SRGB, and TI-LFA."""
+        return self._lazy.isis_process_config(nodes=resolve_nodes(self._lazy, nodes))
+
+    def mpls_lfib(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return converged MPLS LFIB entries (SR-MPLS, LDP, RSVP-TE, SR-TE BSID)."""
+        return self._lazy.mpls_lfib(nodes=resolve_nodes(self._lazy, nodes))
+
+    def ti_lfa_backups(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return RFC 9855 TI-LFA backup paths and loop-freedom verification."""
+        return self._lazy.ti_lfa_backups(nodes=resolve_nodes(self._lazy, nodes))
+
+    def mpls_te_tunnels(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return resolved RSVP-TE tunnels, SR-TE policies, and ODN tunnels."""
+        return self._lazy.mpls_te_tunnels(nodes=resolve_nodes(self._lazy, nodes))
+
     def evpn_rib(self, *, node: str | None = None) -> AnswerTable:
         """Return converged EVPN RIB routes (Tier 3)."""
         return self._lazy.evpn_rib(node=node)

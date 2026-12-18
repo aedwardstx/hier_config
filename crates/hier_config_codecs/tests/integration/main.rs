@@ -26,6 +26,7 @@ mod gap_audit_fortios_aoscx;
 mod gap_audit_next_wave;
 mod isis_codecs;
 mod linux_codecs;
+mod mpls_roundtrip;
 mod nac_roundtrip;
 mod ngfw_nat_and_app_groups;
 mod parser_fuzz_invariants;

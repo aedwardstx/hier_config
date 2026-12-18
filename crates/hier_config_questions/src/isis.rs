@@ -416,3 +416,89 @@ fn make_session_row(
         .with_value("bfd_enabled", bfd_enabled)
         .with_value("bfd_compatible", bfd_compatible)
 }
+
+/// Returns IS-IS process-level configuration properties including SR-MPLS, SRGB, Flex-Algos,
+/// microloop avoidance, and TI-LFA defaults (`#10136`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IsisProcessConfigQuestion {
+    /// Optional device hostname filter (empty inspects all devices).
+    pub nodes: Vec<String>,
+}
+
+impl IsisProcessConfigQuestion {
+    /// Creates a new [`IsisProcessConfigQuestion`] covering all devices.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Restricts returned rows to the given device hostnames.
+    #[must_use]
+    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
+        self.nodes = nodes;
+        self
+    }
+
+    /// Executes the IS-IS process configuration query over `dataplane`.
+    #[must_use]
+    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
+        let columns = vec![
+            AnswerColumn::new("node", AnswerColumnType::String),
+            AnswerColumn::new("tag", AnswerColumnType::String),
+            AnswerColumn::new("vrf", AnswerColumnType::String),
+            AnswerColumn::new("net_address", AnswerColumnType::String),
+            AnswerColumn::new("level", AnswerColumnType::String),
+            AnswerColumn::new("metric_style", AnswerColumnType::String),
+            AnswerColumn::new("sr_mpls_enabled", AnswerColumnType::Boolean),
+            AnswerColumn::new("sr_mpls_prefer", AnswerColumnType::Boolean),
+            AnswerColumn::new("microloop_avoidance_sr", AnswerColumnType::Boolean),
+            AnswerColumn::new("srgb", AnswerColumnType::String),
+            AnswerColumn::new("flex_algos", AnswerColumnType::List),
+            AnswerColumn::new("ti_lfa_enabled", AnswerColumnType::Boolean),
+        ];
+
+        let mut rows = Vec::new();
+        for (hostname, dev_cfg) in dataplane.snapshot().devices() {
+            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == hostname) {
+                continue;
+            }
+            let dev = &dev_cfg.model;
+            for proc in &dev.isis_processes {
+                let srgb = proc
+                    .srgb
+                    .or_else(|| dev.mpls.as_deref().and_then(|m| m.srgb))
+                    .map(|b| format!("{}-{}", b.start, b.end));
+                let flex_ids: Vec<AnswerValue> = proc
+                    .flex_algos
+                    .keys()
+                    .map(|&id| AnswerValue::from(i64::from(id)))
+                    .collect();
+                let ti_lfa_on = proc.ti_lfa.as_ref().is_some_and(|t| t.enabled)
+                    || dev.interfaces.values().any(|i| {
+                        i.isis.as_ref().is_some_and(|ic| {
+                            ic.frr_ti_lfa || ic.ti_lfa.as_ref().is_some_and(|t| t.enabled)
+                        })
+                    });
+                rows.push(
+                    AnswerRow::new()
+                        .with_value("node", hostname.as_str())
+                        .with_value("tag", proc.tag.as_str())
+                        .with_value("vrf", proc.vrf.as_str())
+                        .with_value(
+                            "net_address",
+                            proc.net_address.as_ref().map(|n| n.raw.clone()),
+                        )
+                        .with_value("level", format!("{:?}", proc.level))
+                        .with_value("metric_style", format!("{:?}", proc.metric_style))
+                        .with_value("sr_mpls_enabled", proc.sr_mpls_enabled)
+                        .with_value("sr_mpls_prefer", proc.sr_mpls_prefer)
+                        .with_value("microloop_avoidance_sr", proc.microloop_avoidance_sr)
+                        .with_value("srgb", srgb)
+                        .with_value("flex_algos", AnswerValue::List(flex_ids))
+                        .with_value("ti_lfa_enabled", ti_lfa_on),
+                );
+            }
+        }
+        AnswerTable::new("isisProcessConfig", columns).with_rows(rows)
+    }
+}

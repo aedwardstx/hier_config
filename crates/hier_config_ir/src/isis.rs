@@ -6,6 +6,7 @@
 //! ([`IsisNetworkType`]).
 
 use crate::bfd::InterfaceBfdConfig;
+use crate::mpls::{LabelBlock, TiLfaConfig};
 use crate::primitives::IpPrefix;
 use crate::schema::DEFAULT_VRF;
 use crate::secret::SecretValue;
@@ -208,10 +209,13 @@ fn format_area_hex(area_hex: &str) -> String {
     parts.join(".")
 }
 
-/// Segment Routing (SR-MPLS) Prefix-SID attached to an IS-IS interface address-family (#10136).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Segment Routing (SR-MPLS) Prefix-SID attached to an IS-IS or OSPF interface address-family (#10136).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct SrPrefixSid {
-    /// Optional Flex-Algo / SR algorithm ID (`None` = default SPF algorithm 0, `Some(128..=255)` = Flex-Algo).
+    /// Optional Flex-Algo / SR algorithm ID (`None` = default SPF algorithm 0, `Some(1)` = Strict-SPF, `Some(128..=255)` = Flex-Algo).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub algorithm: Option<u8>,
     /// SID index (`prefix-sid ... index <val>`) or absolute MPLS label (`is_absolute = true`).
@@ -219,6 +223,18 @@ pub struct SrPrefixSid {
     /// `true` when configured as `absolute <label>`, `false` for `index <idx>`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_absolute: bool,
+    /// `true` when `explicit-null` (`E-flag`) requests Explicit Null (`0`/`2`) instead of Implicit Null (`3`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_null: bool,
+    /// `true` when `no-php-flag` / `php-disable` (`P-flag`) suppresses penultimate-hop popping.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_php: bool,
+    /// `true` when `n-flag-clear` marks this Prefix-SID as non-Node-SID (e.g. anycast SID).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub n_flag_clear: bool,
+    /// `true` when configured as `strict-spf` (`algorithm 1`, RFC 8660 / RFC 9350).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_spf: bool,
 }
 
 /// IS-IS Flexible Algorithm (`flex-algo <128..=255>`) definition (#10136).
@@ -313,6 +329,9 @@ pub struct IsisInterfaceConfig {
     /// Optional `fast-reroute per-prefix tiebreaker node-protecting index <n>` (#10136).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frr_tiebreaker_node_protecting: Option<u32>,
+    /// Optional full `TI-LFA` configuration override on this interface (`RFC 9855`, `#10136`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ti_lfa: Option<TiLfaConfig>,
 }
 
 impl IsisInterfaceConfig {
@@ -581,6 +600,12 @@ pub struct IsisProcess {
     /// Whether `segment-routing mpls sr-prefer` is enabled under IPv4 unicast (#10136).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sr_mpls_prefer: bool,
+    /// Optional process-scoped `SRGB` override (`segment-routing global-block <low> <high>`, `#10136`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srgb: Option<LabelBlock>,
+    /// Optional process-level `TI-LFA` defaults inherited by interfaces (`RFC 9855`, `#10136`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ti_lfa: Option<TiLfaConfig>,
 }
 
 impl IsisProcess {
@@ -613,6 +638,8 @@ impl IsisProcess {
             microloop_avoidance_sr: false,
             sr_mpls_enabled: false,
             sr_mpls_prefer: false,
+            srgb: None,
+            ti_lfa: None,
         }
     }
 

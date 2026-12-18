@@ -20,6 +20,7 @@ pub mod ipv6_routing;
 pub mod isis;
 pub mod linux_tc;
 pub mod load_balancer;
+pub mod mpls;
 pub mod nac;
 pub mod nfv_sdwan;
 pub mod policy_fwd;
@@ -80,6 +81,15 @@ pub use linux_tc::{
     TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
 };
 pub use load_balancer::{LbAlgorithm, LoadBalancerPool, PoolMember, SnatMode, VirtualServer};
+pub use mpls::{
+    DEFAULT_DYNAMIC_LABEL_END, DEFAULT_DYNAMIC_LABEL_START, DEFAULT_MAXIMUM_SID_DEPTH,
+    DEFAULT_SRGB_END, DEFAULT_SRGB_START, DEFAULT_SRLB_END, DEFAULT_SRLB_START, ExplicitPath,
+    ExplicitPathHop, LabelBlock, LdpConfig, MPLS_LABEL_IMPLICIT_NULL,
+    MPLS_LABEL_IPV4_EXPLICIT_NULL, MPLS_LABEL_IPV6_EXPLICIT_NULL, MplsConfig, MplsInterfaceConfig,
+    RsvpPathOption, RsvpTeTunnel, SrAdjSid, SrCandidatePath, SrCandidatePathKind,
+    SrExplicitSegment, SrOdnTemplate, SrTePolicy, StaticMplsLsp, TeMetricType, TiLfaConfig,
+    TiLfaTiebreaker, TiLfaTiebreakerKind,
+};
 pub use nac::{NacPortControl, NacUserRole, SwitchportNacPolicy};
 pub use nfv_sdwan::{
     LinkSlaMetrics, SdWanOverlayConfig, SdWanPathPolicy, SdWanSlaClass, SdWanTopologyMode,
