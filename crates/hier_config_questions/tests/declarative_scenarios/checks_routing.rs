@@ -2,8 +2,9 @@ use super::checks_security::*;
 use super::schema::*;
 use super::*;
 use hier_config_questions::{
-    IsisProcessConfigQuestion, MplsLfibQuestion, MplsTeTunnelsQuestion, Srv6LocatorsQuestion,
-    Srv6SidTableQuestion, Srv6TePoliciesQuestion, Srv6TiLfaBackupsQuestion, TiLfaBackupsQuestion,
+    IsisProcessConfigQuestion, ManagementPostureQuestion, MplsLfibQuestion, MplsTeTunnelsQuestion,
+    Srv6LocatorsQuestion, Srv6SidTableQuestion, Srv6TePoliciesQuestion, Srv6TiLfaBackupsQuestion,
+    TelemetryAndFlowQuestion, TiLfaBackupsQuestion, VendorExtensionsQuestion,
 };
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -152,6 +153,25 @@ pub(crate) fn run_routing_check(
                 q = q.with_nodes(nodes);
             }
             q.execute(dataplane)
+        }
+        "management_posture" => {
+            let failures_only = p
+                .get("failures_only")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let q = ManagementPostureQuestion {
+                nodes,
+                failures_only,
+            };
+            q.evaluate(snapshot)
+        }
+        "telemetry_and_flow" => {
+            let q = TelemetryAndFlowQuestion { nodes };
+            q.evaluate(snapshot)
+        }
+        "vendor_extensions" => {
+            let q = VendorExtensionsQuestion { nodes };
+            q.evaluate(snapshot)
         }
         "test_route_policies" => {
             let ctx = parse_route_policy_context(p);

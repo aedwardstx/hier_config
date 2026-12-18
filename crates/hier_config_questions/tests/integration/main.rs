@@ -8,6 +8,7 @@ mod batfish_75_template_parity;
 mod batfish_igp_session_high_ease;
 mod batfish_medium_closures;
 mod bf_w3_questions_issues;
+mod cross_vendor_translation;
 mod dormant_and_hygiene;
 mod eigrp_questions;
 mod epistemic_and_coverage;

@@ -457,12 +457,67 @@ pub fn extract_config_signature(model: &NeutralConfig) -> DeviceStructuralSignat
     extract_firewall_features(model, &mut features);
     extract_nat_features(model, &mut features);
     extract_l2_overlay_features(model, &mut features);
+    extract_management_and_vendor_ext_features(model, &mut features);
 
     let fingerprint = hash_feature_map(&features);
     DeviceStructuralSignature {
         fingerprint,
         fingerprint_hex: format!("{fingerprint:032x}"),
         features,
+    }
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn extract_management_and_vendor_ext_features(
+    model: &NeutralConfig,
+    features: &mut BTreeMap<String, usize>,
+) {
+    if let Some(mgmt) = model.management.as_deref() {
+        if !mgmt.time_and_naming.ntp_servers.is_empty() {
+            inc(features, "mgmt.ntp.configured".to_string());
+        }
+        if !mgmt.time_and_naming.dns_servers.is_empty() {
+            inc(features, "mgmt.dns.configured".to_string());
+        }
+        if !mgmt.aaa.server_groups.is_empty() {
+            inc(features, "mgmt.aaa.server_group".to_string());
+        }
+        if let Some(ref ssh) = mgmt.access.ssh
+            && let Some(ver) = ssh.version
+        {
+            inc(features, format!("mgmt.ssh.v{ver}"));
+        }
+        for api in &mgmt.access.apis {
+            if api.enabled {
+                inc(features, format!("mgmt.api:{}", api.kind.as_str()));
+            }
+        }
+        if !mgmt.observability.syslog_hosts.is_empty() {
+            inc(features, "mgmt.syslog.configured".to_string());
+        }
+        if !mgmt.observability.snmp.v3_groups.is_empty() {
+            inc(features, "mgmt.snmp.v3".to_string());
+        }
+        for exp in &mgmt.observability.flow_exporters {
+            inc(features, format!("mgmt.flow:{}", exp.protocol.as_str()));
+        }
+        if mgmt.copp.service_policy_in.is_some() || mgmt.copp.host_protect_acl_v4.is_some() {
+            inc(features, "mgmt.copp.configured".to_string());
+        }
+    }
+    if let Some(ext) = model.vendor_ext.as_deref() {
+        if let Some(ref prof) = ext.data().tcam_profile {
+            inc(features, format!("vendor_ext.tcam:{prof}"));
+        }
+        if let Some(mtu) = ext.data().system_jumbomtu {
+            inc(features, format!("vendor_ext.jumbomtu:{mtu}"));
+        }
+        for agent in ext.telemetry_agent_postures() {
+            inc(
+                features,
+                format!("vendor_ext.telemetry:{}", agent.agent_name),
+            );
+        }
     }
 }
 

@@ -42,11 +42,11 @@ fn record_ref(
     }
     let redacted = redact_mgmt_ref_line(line);
     let target = StructureId::new(kind, trimmed);
-    if model
-        .structure_references
-        .iter()
-        .any(|r| r.target == target && r.line_text.as_deref() == Some(redacted.as_str()))
-    {
+    if model.structure_references.iter().any(|r| {
+        r.target == target
+            && (r.line_text.as_deref() == Some(redacted.as_str())
+                || r.line_text.as_deref() == Some(line))
+    }) {
         return;
     }
     model.structure_references.push(StructureRef {
@@ -3644,7 +3644,7 @@ fn emit_srl_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(), R
         )?;
     }
     for dns in &mgmt.time_and_naming.dns_servers {
-        let vrf = dns.vrf.as_deref().unwrap_or("mgmt");
+        let vrf = dns.vrf.as_deref().unwrap_or("default");
         tree.add_child(
             tree.root,
             &format!(
@@ -3656,7 +3656,7 @@ fn emit_srl_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(), R
         )?;
     }
     for ntp in &mgmt.time_and_naming.ntp_servers {
-        let vrf = ntp.vrf.as_deref().unwrap_or("mgmt");
+        let vrf = ntp.vrf.as_deref().unwrap_or("default");
         tree.add_child(
             tree.root,
             &format!(
@@ -3668,7 +3668,7 @@ fn emit_srl_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(), R
         )?;
     }
     if let Some(ref ssh) = mgmt.access.ssh {
-        let vrf = ssh.vrf.as_deref().unwrap_or("mgmt");
+        let vrf = ssh.vrf.as_deref().unwrap_or("default");
         tree.add_child(
             tree.root,
             &format!("set / system ssh-server mgmt network-instance {vrf} admin-state enable"),
@@ -3678,7 +3678,7 @@ fn emit_srl_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(), R
     }
     for api in &mgmt.access.apis {
         if api.enabled && api.kind == ManagementApiKind::Gnmi {
-            let vrf = api.vrf.as_deref().unwrap_or("mgmt");
+            let vrf = api.vrf.as_deref().unwrap_or("default");
             let mut cmd =
                 format!("set / system gnmi-server network-instance {vrf} admin-state enable");
             if let Some(p) = api.port {
@@ -3691,7 +3691,7 @@ fn emit_srl_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(), R
         }
     }
     for host in &mgmt.observability.syslog_hosts {
-        let vrf = host.vrf.as_deref().unwrap_or("mgmt");
+        let vrf = host.vrf.as_deref().unwrap_or("default");
         let mut cmd = format!(
             "set / system logging network-instance {vrf} remote-server {}",
             host.host

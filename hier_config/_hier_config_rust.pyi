@@ -989,6 +989,20 @@ class LazySnapshot:
         r"""
         Lists undefined structure references (Tier 0 when ``nodes`` is given).
         """
+    def management_posture(
+        self, *, nodes: list[str] | None = None, failures_only: bool = False
+    ) -> AnswerTable:
+        r"""
+        Evaluates Ring 1b management-plane security & operational posture (Tier 0 when ``nodes`` is given).
+        """
+    def telemetry_and_flow(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Inventories programmatic APIs, flow exporters, streaming telemetry, and Ring 2 telemetry agents.
+        """
+    def vendor_extensions(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Inventories Ring 2 vendor extensions and cross-vendor portability dispositions.
+        """
     def bgp_session_compatibility(
         self, *, nodes: list[str] | None = None
     ) -> AnswerTable:
@@ -2130,6 +2144,23 @@ class NeutralConfig:
         Serializes this neutral configuration envelope to JSON.
 
         Modeled secrets are redacted by default unless `include_secrets=True`.
+        """
+    def translate_to(
+        self,
+        target_platform: hier_config.models.Platform | str,
+        *,
+        interface_map: dict[str, str] | None = None,
+        vrf_map: dict[str, str] | None = None,
+        audit: bool = False,
+    ) -> dict[str, object]:
+        r"""
+        Translates this vendor-neutral device configuration to ``target_platform``
+        with deterministic interface/VRF rewriting and Ring 2 disposition auditing.
+
+        Returns a dict containing ``rendered_text``, ``source_platform``,
+        ``target_platform``, ``interface_renames``, ``vrf_renames``,
+        ``mapped_equivalents``, ``safe_drops``, ``manual_reviews``, and
+        ``dropped_residual_lines``.
         """
 
 @typing.final

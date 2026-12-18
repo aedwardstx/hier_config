@@ -369,6 +369,54 @@ impl PyLazySnapshot {
         Ok(PyAnswerTable::from_table(table))
     }
 
+    /// Evaluates Ring 1b management-plane security & operational posture (Tier 0 when ``nodes`` is given).
+    #[pyo3(signature = (*, nodes = None, failures_only = false))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn management_posture(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] failures_only: bool,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard
+            .management_posture(&target, failures_only)
+            .map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Inventories programmatic APIs, flow exporters, streaming telemetry, and Ring 2 telemetry agents.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn telemetry_and_flow(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.telemetry_and_flow(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Inventories Ring 2 vendor extensions and cross-vendor portability dispositions.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn vendor_extensions(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.vendor_extensions(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
     /// Evaluates BGP session compatibility (Tier 1 when ``nodes`` is given).
     #[pyo3(signature = (*, nodes = None))]
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]

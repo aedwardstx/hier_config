@@ -532,3 +532,23 @@ class HygieneNamespace:
     def outliers(self) -> AnswerTable:
         """Detect devices deviating from fleet configuration majority (Tier 3)."""
         return self._lazy.outliers()
+
+    def management_posture(
+        self,
+        nodes: _NodeSelector = None,
+        *,
+        failures_only: bool = False,
+    ) -> AnswerTable:
+        """Evaluate Ring 1b management-plane security & operational posture (Tier 0)."""
+        return self._lazy.management_posture(
+            nodes=resolve_nodes(self._lazy, nodes),
+            failures_only=failures_only,
+        )
+
+    def telemetry_and_flow(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Inventory APIs, flow exporters, streaming telemetry, and agents (Tier 0)."""
+        return self._lazy.telemetry_and_flow(nodes=resolve_nodes(self._lazy, nodes))
+
+    def vendor_extensions(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Inventory Ring 2 vendor extensions and portability dispositions (Tier 0)."""
+        return self._lazy.vendor_extensions(nodes=resolve_nodes(self._lazy, nodes))

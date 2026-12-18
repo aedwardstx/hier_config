@@ -1246,6 +1246,49 @@ impl LazySnapshot {
         Ok(verdict)
     }
 
+    /// Evaluates Ring 1b management-plane security & operational posture (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn management_posture(
+        &mut self,
+        nodes: &[String],
+        failures_only: bool,
+    ) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_node_local(nodes, false)?;
+        let q = crate::management_questions::ManagementPostureQuestion {
+            nodes: nodes.to_vec(),
+            failures_only,
+        };
+        Ok(q.evaluate(&scoped))
+    }
+
+    /// Inventories Ring 1b programmatic APIs, flow exporters, telemetry subscriptions,
+    /// and Ring 2 telemetry agents (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn telemetry_and_flow(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_node_local(nodes, false)?;
+        let q = crate::management_questions::TelemetryAndFlowQuestion {
+            nodes: nodes.to_vec(),
+        };
+        Ok(q.evaluate(&scoped))
+    }
+
+    /// Inventories Ring 2 vendor extensions and cross-vendor portability dispositions
+    /// (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn vendor_extensions(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_node_local(nodes, false)?;
+        let q = crate::management_questions::VendorExtensionsQuestion {
+            nodes: nodes.to_vec(),
+        };
+        Ok(q.evaluate(&scoped))
+    }
+
     /// Performs longest-prefix-match lookup for `ip` (Tier 3; reuses hydrated devices).
     ///
     /// # Errors

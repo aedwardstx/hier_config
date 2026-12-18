@@ -17,6 +17,7 @@ pub mod isis;
 pub mod lazy_snapshot;
 pub mod linux_tc;
 pub mod load_balancer;
+pub mod management_questions;
 pub mod minesweeper;
 pub mod mpls_questions;
 pub mod nat;
@@ -79,6 +80,9 @@ pub use lazy_snapshot::{
 };
 pub use linux_tc::{LinuxTcQosQuestion, assert_qos_class};
 pub use load_balancer::{VirtualServersQuestion, assert_vip_reaches_backends};
+pub use management_questions::{
+    ManagementPostureQuestion, TelemetryAndFlowQuestion, VendorExtensionsQuestion,
+};
 pub use minesweeper::{
     ComparePeerGroupPoliciesQuestion, CompareRoutePoliciesQuestion, SearchRoutePoliciesQuestion,
     assert_route_policies_equivalent, assert_route_policy_never_permits,

@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "name": "management_and_translation_mcdc",
+  "description": "MC/DC verification of Ring 1b management posture, telemetry/flow inventory, and Ring 2 vendor extensions across Cisco IOS and Arista EOS.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "devices": [
+    {
+      "name": "dc1-edge-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname dc1-edge-1\nip domain-name corp.example\nvrf definition MGMT\n description OOB\nip access-list extended MGMT_VTY_IN\n 10 permit tcp 192.0.2.0 0.0.0.255 any eq 22\n 20 deny ip any any\ninterface Loopback0\n ip address 10.255.0.1 255.255.255.255\ninterface GigabitEthernet0/1\n ip address 192.0.2.1 255.255.255.252\n no shutdown\nntp server vrf MGMT 192.0.2.10 prefer\nip name-server vrf MGMT 192.0.2.53\naaa group server tacacs+ TAC_CORP\n ip vrf forwarding MGMT\n server 192.0.2.49 key SYNTHETIC_TAC_KEY\naaa authentication login default group TAC_CORP local\nip ssh version 2\nline vty 0 4\n transport input ssh\n access-class MGMT_VTY_IN in vrf-also\n login authentication default\nnetconf-yang\nlogging host vrf MGMT 192.0.2.514\nsnmp-server view ISO_VIEW iso included\nsnmp-server group NOC_V3 v3 priv read ISO_VIEW\nsnmp-server user mon_user NOC_V3 v3 auth sha SYNTHETIC_AUTH_1 priv aes128 SYNTHETIC_PRIV_1\nflow exporter NF_CORP\n destination 192.0.2.205 vrf MGMT\n transport udp 2055\n export-protocol ipfix\ncontrol-plane\n service-policy input COPP_POLICY\nsdm prefer routing\nsystem mtu jumbo 9216\n"
+    },
+    {
+      "name": "dc1-leaf-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname dc1-leaf-1\nservice routing protocols model multi-agent\nhardware tcam\n system profile vxlan-routing\ndaemon TerminAttr\n exec /usr/bin/TerminAttr -cvaddr=192.0.2.50:9910\n no shutdown\nvrf instance MGMT\n description OOB\ninterface Loopback0\n ip address 10.255.0.2/32\ninterface Ethernet1\n no switchport\n ip address 192.0.2.2/30\n no shutdown\nntp server vrf MGMT 192.0.2.10 prefer\nip name-server vrf MGMT 192.0.2.53\nip ssh version 2\nmanagement api gnmi\n port 6030\n vrf MGMT\nlogging host vrf MGMT 192.0.2.514\nsnmp-server view ISO_VIEW iso included\nsnmp-server group NOC_V3 v3 priv read ISO_VIEW\nsnmp-server user mon_user NOC_V3 v3 auth sha SYNTHETIC_AUTH_1 priv aes128 SYNTHETIC_PRIV_1\nsflow destination 192.0.2.63 6343 vrf MGMT\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "dc1-edge-1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "dc1-leaf-1",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "management_posture",
+      "params": {
+        "nodes": ["dc1-edge-1"],
+        "failures_only": true
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "telemetry_and_flow",
+      "params": {
+        "nodes": ["dc1-leaf-1"]
+      },
+      "expect": {
+        "min_rows": 3,
+        "contains_rows": [
+          {
+            "node": "dc1-leaf-1",
+            "kind": "telemetry_agent",
+            "name": "TerminAttr",
+            "enabled": true
+          }
+        ]
+      }
+    },
+    {
+      "question": "vendor_extensions",
+      "params": {
+        "nodes": ["dc1-edge-1"]
+      },
+      "expect": {
+        "min_rows": 2,
+        "contains_rows": [
+          {
+            "node": "dc1-edge-1",
+            "category": "tcam",
+            "key": "tcam_profile",
+            "value": "routing",
+            "portability": "manual_hardware_review"
+          }
+        ]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "weak_ssh_v1_and_cleartext_http_triggers_high_severity_failures",
+      "condition": "downgrade_ssh_v1_telnet_http_snmpv2c_rw",
+      "replace_clis": [
+        {
+          "device": "dc1-edge-1",
+          "target": "ip ssh version 2\nline vty 0 4\n transport input ssh\n access-class MGMT_VTY_IN in vrf-also\n login authentication default\n",
+          "replacement": "ip ssh version 1\nline vty 0 4\n transport input telnet ssh\nip http server\nsnmp-server community SYNTHETIC_WEAK RW\n"
+        }
+      ],
+      "checks": [
+        {
+          "question": "management_posture",
+          "params": {
+            "nodes": ["dc1-edge-1"],
+            "failures_only": true
+          },
+          "expect": {
+            "min_rows": 3,
+            "contains_rows": [
+              {
+                "node": "dc1-edge-1",
+                "check": "ssh_hardening",
+                "status": "fail",
+                "severity": "high"
+              },
+              {
+                "node": "dc1-edge-1",
+                "check": "cleartext_http_api",
+                "status": "fail",
+                "severity": "high"
+              },
+              {
+                "node": "dc1-edge-1",
+                "check": "snmp_v2c_cleartext",
+                "status": "fail",
+                "severity": "high"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

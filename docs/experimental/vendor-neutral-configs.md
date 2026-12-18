@@ -173,3 +173,16 @@ Every `Platform` enum variant in `hier_config` has a registered codec in `hier_c
 | `neutral.has_residuals` | Property | `True` if any unmodeled residual commands remain |
 | `neutral.source_platform` | Property | Originating `Platform`, or `None` if constructed programmatically |
 | `neutral.hostname` | Property | Modeled device hostname, or `None` |
+| `neutral.translate_to(target, *, interface_map=None, vrf_map=None, audit=False)` | Method | Translate `Platform A -> Platform B` with deterministic interface/VRF rewriting, Ring 2 disposition auditing, and fail-closed strict checks |
+
+## Three-Ring Full-Box IR & Cross-Vendor Translation
+
+`NeutralConfig` uses a **Three-Ring** memory-tiered representation across all 14 built-in `Platform` variants:
+
+- **Ring 1a (Forwarding Plane):** Interfaces, VRFs, VLANs, routing protocols, ACLs, NAT, MPLS, and SRv6.
+- **Ring 1b (Management Plane — `Option<Arc<ManagementConfig>>`):** Portable identity/banners, `NTP`, `DNS`, `AAA` (`TACACS+`/`RADIUS`/local users), `SSH`/`VTY`, programmatic APIs (`gNMI`/`NETCONF`/`RESTCONF`/`HTTP`/`HTTPS`), `syslog`, `SNMPv2c`/`SNMPv3` USM, `NetFlow`/`IPFIX`/`sFlow`, streaming telemetry, and `CoPP`. All credentials are wrapped in `SecretValue` and redacted by default. `LoweringMode::ForwardingOnly` skips Ring 1b and Ring 2 entirely with zero allocation overhead.
+- **Ring 2 (Typed Vendor Extensions — `Option<Box<VendorExtension>>`):** Recurring hardware/ASIC/daemon stanzas (`TCAM` profiles, `system jumbomtu`, port breakouts, feature flags, `TerminAttr` daemons, event scripts) classified as `MappedEquivalent`, `SafeTargetDefaultDrop`, or `ManualHardwareReview`.
+- **Ring 3 (Lossless Residual — `ResidualConfig`):** `< 5%` rare vendor-specific commands preserved verbatim for same-vendor zero-diff round-trips.
+
+Query management posture, telemetry/flow inventory, and Ring 2 vendor extensions via `Network.hygiene.management_posture()`, `Network.hygiene.telemetry_and_flow()`, and `Network.hygiene.vendor_extensions()`.
+

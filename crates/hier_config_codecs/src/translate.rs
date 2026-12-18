@@ -245,9 +245,7 @@ pub fn translate_device(
 
     // 4. Classify and adapt Ring 2 VendorExtension entries.
     let same_platform = source.residual.source_platform == Some(spec.target_platform);
-    if !same_platform
-        && let Some(src_ext) = model.vendor_ext.take()
-    {
+    if !same_platform && let Some(src_ext) = model.vendor_ext.take() {
         let mut target_ext = VendorExtension::for_platform(spec.target_platform);
         for row in src_ext.flatten_entries() {
             match row.portability {
@@ -280,7 +278,8 @@ pub fn translate_device(
                         key: row.key,
                         value: row.value,
                         disposition: VendorExtDisposition::ManualHardwareReview,
-                        detail: "hardware/daemon/script directive requires manual review on target".to_string(),
+                        detail: "hardware/daemon/script directive requires manual review on target"
+                            .to_string(),
                     });
                 }
             }
@@ -349,7 +348,8 @@ fn build_interface_rename_map(
         }
         let lower = orig.to_ascii_lowercase();
         let is_loopback = lower.starts_with("lo");
-        let is_vlan = lower.starts_with("vlan") || lower.starts_with("vl") || lower.starts_with("ve ");
+        let is_vlan =
+            lower.starts_with("vlan") || lower.starts_with("vl") || lower.starts_with("ve ");
         if is_vlan {
             continue;
         }
@@ -610,7 +610,11 @@ fn validate_management_references(model: &NeutralConfig) -> Vec<(String, String,
         check_acl(&grp.acl, &format!("snmp_group {}", grp.name), &mut issues);
     }
     for user in &mgmt.observability.snmp.v3_users {
-        check_acl(&user.acl, &format!("snmp_user {}", user.username), &mut issues);
+        check_acl(
+            &user.acl,
+            &format!("snmp_user {}", user.username),
+            &mut issues,
+        );
     }
     check_acl(&mgmt.copp.host_protect_acl_v4, "copp", &mut issues);
     for ntp in &mgmt.time_and_naming.ntp_servers {

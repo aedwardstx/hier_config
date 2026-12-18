@@ -1681,6 +1681,46 @@ impl HygieneApi<'_> {
         guard.undefined_references(&resolved)
     }
 
+    /// Evaluates Ring 1b management-plane security & operational posture.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn management_posture(
+        &self,
+        nodes: impl Into<NodeSelector>,
+        failures_only: bool,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.management_posture(&resolved, failures_only)
+    }
+
+    /// Inventories programmatic APIs, flow exporters, streaming telemetry, and Ring 2 telemetry agents.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn telemetry_and_flow(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.telemetry_and_flow(&resolved)
+    }
+
+    /// Inventories Ring 2 vendor extensions and cross-vendor portability dispositions.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn vendor_extensions(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.vendor_extensions(&resolved)
+    }
+
     /// Lists all defined named structures (Tier 0 when `nodes` is non-empty).
     ///
     /// # Errors

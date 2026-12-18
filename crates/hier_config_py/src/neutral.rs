@@ -439,6 +439,78 @@ impl PyNeutralConfig {
         })
     }
 
+    /// Translates this vendor-neutral device configuration to ``target_platform``
+    /// with deterministic interface/VRF rewriting and Ring 2 disposition auditing.
+    ///
+    /// Returns a dict containing ``rendered_text``, ``source_platform``,
+    /// ``target_platform``, ``interface_renames``, ``vrf_renames``,
+    /// ``mapped_equivalents``, ``safe_drops``, ``manual_reviews``, and
+    /// ``dropped_residual_lines``.
+    #[pyo3(signature = (target_platform, *, interface_map = None, vrf_map = None, audit = false))]
+    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
+    fn translate_to(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="hier_config.models.Platform | str", imports=("hier_config.models")))]
+        target_platform: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr="dict[str, str] | None", imports=()))]
+        interface_map: Option<std::collections::BTreeMap<String, String>>,
+        #[gen_stub(override_type(type_repr="dict[str, str] | None", imports=()))] vrf_map: Option<
+            std::collections::BTreeMap<String, String>,
+        >,
+        #[gen_stub(override_type(type_repr="bool", imports=()))] audit: bool,
+    ) -> PyResult<Py<pyo3::types::PyDict>> {
+        let target = parse_platform_arg(target_platform)?;
+        let mut spec = hier_config_codecs::MigrationSpec::new(target);
+        if let Some(imap) = interface_map {
+            spec.interface_map = imap;
+        }
+        if let Some(vmap) = vrf_map {
+            spec.vrf_map = vmap;
+        }
+        let mode = if audit {
+            RenderMode::AuditDropResidual
+        } else {
+            RenderMode::Strict
+        };
+        let inner = Arc::clone(&self.inner);
+        let translated = py
+            .detach(move || hier_config_codecs::translate_device(&inner, &spec, mode))
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+
+        let out = pyo3::types::PyDict::new(py);
+        let rendered_text = translated
+            .rendered
+            .lines(translated.rendered.root, false)
+            .join("\n");
+        out.set_item("rendered_text", rendered_text)?;
+        out.set_item("source_platform", translated.report.source_platform)?;
+        out.set_item("target_platform", translated.report.target_platform)?;
+        out.set_item("interface_renames", translated.report.interface_renames)?;
+        out.set_item("vrf_renames", translated.report.vrf_renames)?;
+        let map_entries =
+            |entries: &[hier_config_codecs::TranslationDispositionEntry]| -> Vec<String> {
+                entries
+                    .iter()
+                    .map(|e| format!("{}:{}={} ({})", e.category, e.key, e.value, e.detail))
+                    .collect()
+            };
+        out.set_item(
+            "mapped_equivalents",
+            map_entries(&translated.report.mapped_equivalents),
+        )?;
+        out.set_item("safe_drops", map_entries(&translated.report.safe_drops))?;
+        out.set_item(
+            "manual_reviews",
+            map_entries(&translated.report.manual_reviews),
+        )?;
+        out.set_item(
+            "dropped_residual_lines",
+            translated.report.dropped_residual_lines,
+        )?;
+        Ok(out.unbind())
+    }
+
     #[gen_stub(override_return_type(type_repr="str", imports=()))]
     fn __repr__(&self) -> String {
         let host = self.inner.model.hostname.as_deref();

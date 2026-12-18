@@ -1062,6 +1062,8 @@ mod tests {
             "r1",
             concat!(
                 "hostname r1\n",
+                "cdp run\n",
+                "lldp timer 30\n",
                 "ntp server 192.0.2.10\n",
                 "logging host 192.0.2.20\n",
                 "interface GigabitEthernet0/0\n",

@@ -50,7 +50,7 @@ def test_neutral_ios_same_vendor_roundtrip_with_residuals() -> None:
     residual = neutral.residual_config
     assert isinstance(residual, HConfig)
     residual_lines = residual.to_lines()
-    assert "ntp server 10.0.0.1" in residual_lines
+    assert "ntp server 10.0.0.1" not in residual_lines
     assert "interface GigabitEthernet0/1" in residual_lines
     assert "  storm-control broadcast level 10.00" in residual_lines
 
@@ -110,7 +110,7 @@ def test_neutral_cross_vendor_strict_vs_audit_residuals() -> None:
         (
             "hostname branch-1",
             "enable secret 5 $1$secret$hashvalue",
-            "ntp server 198.51.100.10",
+            "lldp timer 30",
         ),
     )
     neutral = NeutralConfig.from_hconfig(source)
@@ -122,13 +122,13 @@ def test_neutral_cross_vendor_strict_vs_audit_residuals() -> None:
 
     eos_dropped = neutral.to_hconfig(Platform.ARISTA_EOS, strict=False)
     assert "hostname branch-1" in eos_dropped.to_lines()
-    assert "ntp server 198.51.100.10" not in eos_dropped.to_lines()
+    assert "lldp timer 30" not in eos_dropped.to_lines()
 
     eos_audited, dropped = neutral.to_hconfig_with_audit(Platform.ARISTA_EOS)
     assert eos_audited.to_lines() == eos_dropped.to_lines()
     assert dropped is not None
     assert isinstance(dropped, HConfig)
-    assert "ntp server 198.51.100.10" in dropped.to_lines()
+    assert "lldp timer 30" in dropped.to_lines()
 
 
 def test_neutral_eos_and_junos_lowering() -> None:

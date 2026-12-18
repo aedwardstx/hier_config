@@ -2335,6 +2335,14 @@ fn is_l3_routing_device(model: &NeutralConfig) -> bool {
 }
 
 fn has_control_plane_policy(model: &NeutralConfig, lineages: &[Vec<String>]) -> bool {
+    if model.management.as_deref().is_some_and(|m| {
+        m.copp.service_policy_in.is_some()
+            || m.copp.service_policy_out.is_some()
+            || m.copp.host_protect_acl_v4.is_some()
+            || m.copp.host_protect_acl_v6.is_some()
+    }) {
+        return true;
+    }
     let loopback_filtered = model.interfaces.values().any(|iface| {
         iface.enabled
             && is_loopback_interface_name(&iface.name)
