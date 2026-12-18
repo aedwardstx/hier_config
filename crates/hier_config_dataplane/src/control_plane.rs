@@ -1132,8 +1132,9 @@ pub(crate) fn compute_initial_packed_ribs(
     } else {
         let next_idx = AtomicUsize::new(0);
         let devices_ref = devices.as_slice();
+        const STREAM_BATCH: usize = 16;
         std::thread::scope(|s| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(String, EvaluatedDeviceRibs)>(
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(String, EvaluatedDeviceRibs)>>(
                 workers.saturating_mul(2),
             );
             for _ in 0..workers {
@@ -1141,21 +1142,27 @@ pub(crate) fn compute_initial_packed_ribs(
                 let next_ref = &next_idx;
                 s.spawn(move || {
                     loop {
-                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if i >= devices_ref.len() {
+                        let start = next_ref.fetch_add(STREAM_BATCH, Ordering::Relaxed);
+                        if start >= devices_ref.len() {
                             break;
                         }
-                        let (device_name, model) = devices_ref[i];
-                        let ribs = evaluate_initial_device_ribs(model, tracks);
-                        if tx_w.send((device_name.clone(), ribs)).is_err() {
+                        let end = (start + STREAM_BATCH).min(devices_ref.len());
+                        let mut batch = Vec::with_capacity(end - start);
+                        for &(device_name, model) in &devices_ref[start..end] {
+                            let ribs = evaluate_initial_device_ribs(model, tracks);
+                            batch.push((device_name.clone(), ribs));
+                        }
+                        if tx_w.send(batch).is_err() {
                             break;
                         }
                     }
                 });
             }
             drop(tx);
-            for (device_name, device_ribs) in rx {
-                pack_one(device_name, device_ribs);
+            for batch in rx {
+                for (device_name, device_ribs) in batch {
+                    pack_one(device_name, device_ribs);
+                }
             }
         });
     }
@@ -3221,8 +3228,7 @@ fn step_bgp_tables_dirty(
     let mut next_all_overrides: Vec<(NodeVrfKey, Option<PackedBgpTable>)> = Vec::new();
 
     let workers = crate::parallel_worker_count(dirty_indices.len());
-    let bgp_batch_size = workers.saturating_mul(2).clamp(16, BGP_CHUNK_SIZE);
-    for batch in dirty_indices.chunks(bgp_batch_size) {
+    for batch in dirty_indices.chunks(BGP_CHUNK_SIZE) {
         let outcomes = evaluate_bgp_batch(
             batch,
             workers,
@@ -6701,17 +6707,16 @@ pub(crate) fn longest_prefix_match_packed<'a>(
                     count += 1;
                 }
                 let masked = hier_config_simd::mask_ipv4_prefix_lengths_simd(ip_bits, lens);
-                let ids = route_arena.prefixes.lookup_v4_batch8(masked, lens, count);
                 for idx in 0..count {
-                    let Some(prefix_id) = ids[idx] else {
+                    let prefix = IpPrefix::V4(
+                        Ipv4Prefix::new(Ipv4Addr::from_bits(masked[idx]), lens[idx])
+                            .unwrap_or_else(|_| unreachable!()),
+                    );
+                    let Some(prefix_id) = route_arena.prefixes.lookup_canonical(prefix) else {
                         continue;
                     };
                     let hits = packed.lookup_prefix_id(prefix_id);
                     if !hits.is_empty() {
-                        let prefix = IpPrefix::V4(
-                            Ipv4Prefix::new(Ipv4Addr::from_bits(masked[idx]), lens[idx])
-                                .unwrap_or_else(|_| unreachable!()),
-                        );
                         return Some((prefix, hits));
                     }
                 }

@@ -907,8 +907,6 @@ fn edges_execute_with_topology_matches_execute_and_respects_limit() {
 
 #[test]
 fn edges_layer2_summary_mode_returns_compact_broadcast_domains() {
-    use std::collections::BTreeSet;
-
     use hier_config_ir::{NeutralConfig, NeutralDeviceConfig, NeutralInterface, SwitchportMode};
     use hier_config_topology::{Layer1Topology, NodeInterface};
 

@@ -372,7 +372,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inline_and_bitmap_roundtrip_and_equality() {
+    fn inline_insert_and_equality() {
         let mut vs = VlanSet::new();
         assert!(vs.is_empty());
         assert!(vs.insert(20));
@@ -382,8 +382,11 @@ mod tests {
         assert!(vs.insert(30));
         assert_eq!(vs.len(), 4);
         assert_eq!(vs, BTreeSet::from([10, 20, 30, 40]));
+    }
 
-        // Promote to bitmap on 5th element.
+    #[test]
+    fn bitmap_promotion_serde_and_removal() {
+        let mut vs = VlanSet::from([10, 20, 30, 40]);
         assert!(vs.insert(50));
         assert_eq!(vs.len(), 5);
         assert!(vs.contains(&50));
@@ -391,7 +394,6 @@ mod tests {
         assert!(!vs.insert(5000));
         assert!(!vs.contains(&5000));
 
-        // JSON wire compatibility with BTreeSet<u16>.
         let json = serde_json::to_string(&vs).expect("serialize");
         assert_eq!(json, "[10,20,30,40,50]");
         let back: VlanSet = serde_json::from_str(&json).expect("deserialize");
