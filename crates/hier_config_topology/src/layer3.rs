@@ -85,7 +85,7 @@ impl Layer3Topology {
     pub fn synthesize(snapshot: &NetworkSnapshot, layer2: &Layer2Topology) -> Self {
         let active_l1 = snapshot.synthesize_layer1();
         let has_tunnels = snapshot.devices().values().any(|d| {
-            d.model
+            d.neutral
                 .interfaces
                 .values()
                 .any(|i| i.enabled && i.tunnel.is_some())
@@ -136,10 +136,12 @@ impl Layer3Topology {
             }
         }
 
-        let has_nfv = snapshot
-            .devices()
-            .values()
-            .any(|d| !d.model.transparent_bridges.is_empty());
+        let has_nfv = snapshot.devices().values().any(|d| {
+            d.neutral
+                .switching
+                .as_deref()
+                .is_some_and(|s| !s.transparent_bridges.is_empty())
+        });
         if has_nfv {
             for nfv_l3 in synthesize_transparent_nfv_l3_edges(snapshot, active_l1) {
                 edges.insert(nfv_l3);
@@ -218,16 +220,16 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> HashMap<IpPrefix, Vec<L
 
     for (device_name, device) in snapshot.devices() {
         let explicit_vlans = snapshot.device_requires_explicit_vlan_definition(device_name, device);
-        for iface in device.model.interfaces.values() {
+        for iface in device.neutral.interfaces.values() {
             if !iface.enabled
                 || iface.bundle_id.is_some()
                 || iface.tunnel.is_some()
-                || (iface.ipv4_addresses.is_empty() && iface.ipv6_addresses.is_empty())
+                || (iface.ipv4_addresses().is_empty() && iface.ipv6_addresses().is_empty())
             {
                 continue;
             }
             if matches!(
-                iface.switchport_mode,
+                iface.switchport_mode(),
                 Some(SwitchportMode::Access | SwitchportMode::Trunk)
             ) {
                 continue;
@@ -235,15 +237,15 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> HashMap<IpPrefix, Vec<L
             if let Some(svi_vlan) = parse_svi_vlan(&iface.name) {
                 let active = if explicit_vlans {
                     device
-                        .model
-                        .vlans
-                        .get(&svi_vlan)
+                        .neutral
+                        .vlans()
+                        .and_then(|vs| vs.get(&svi_vlan))
                         .is_some_and(|vlan| vlan.active)
                 } else {
                     device
-                        .model
-                        .vlans
-                        .get(&svi_vlan)
+                        .neutral
+                        .vlans()
+                        .and_then(|vs| vs.get(&svi_vlan))
                         .is_none_or(|vlan| vlan.active)
                 };
                 if !active {
@@ -251,14 +253,14 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> HashMap<IpPrefix, Vec<L
                 }
             }
 
-            let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
             insert_interface_prefixes(
                 &mut buckets,
                 device_name.as_str(),
                 iface.name.as_str(),
                 vrf,
-                &iface.ipv4_addresses,
-                &iface.ipv6_addresses,
+                iface.ipv4_addresses(),
+                iface.ipv6_addresses(),
             );
         }
     }
@@ -493,29 +495,39 @@ fn synthesize_peer_interface_l3_edges(
     edges: &mut BTreeSet<Layer3Edge>,
 ) {
     for (dev_name, device) in snapshot.devices() {
-        for (iface_name, iface_a) in &device.model.interfaces {
+        let Some(peers) = device
+            .vendor_ext
+            .as_deref()
+            .map(|ve| &ve.data().interface_peers)
+            .filter(|m| !m.is_empty())
+        else {
+            continue;
+        };
+        for (iface_name, iface_a) in &device.neutral.interfaces {
             if !iface_a.enabled {
                 continue;
             }
-            let Some(peer_name) = iface_a.peer_interface.as_deref() else {
+            let Some(peer_name) = peers.get(iface_name).map(String::as_str) else {
                 continue;
             };
             if iface_name.as_str() >= peer_name {
                 continue;
             }
-            let Some(iface_b) = device.model.interfaces.get(peer_name) else {
+            let Some(iface_b) = device.neutral.interfaces.get(peer_name) else {
                 continue;
             };
-            if !iface_b.enabled || iface_b.peer_interface.as_deref() != Some(iface_name.as_str()) {
+            if !iface_b.enabled
+                || peers.get(peer_name).map(String::as_str) != Some(iface_name.as_str())
+            {
                 continue;
             }
-            let vrf_a = iface_a.vrf.as_deref().unwrap_or(DEFAULT_VRF);
-            let vrf_b = iface_b.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            let vrf_a = iface_a.vrf().unwrap_or(DEFAULT_VRF);
+            let vrf_b = iface_b.vrf().unwrap_or(DEFAULT_VRF);
             let ep_a = NodeInterface::new(dev_name, iface_name);
             let ep_b = NodeInterface::new(dev_name, peer_name);
 
-            for pfx_a in &iface_a.ipv4_addresses {
-                for pfx_b in &iface_b.ipv4_addresses {
+            for pfx_a in iface_a.ipv4_addresses() {
+                for pfx_b in iface_b.ipv4_addresses() {
                     if pfx_a.prefix_len() == pfx_b.prefix_len()
                         && pfx_a.network() == pfx_b.network()
                         && pfx_a.addr() != pfx_b.addr()
@@ -544,8 +556,8 @@ fn synthesize_peer_interface_l3_edges(
                 }
             }
 
-            for pfx_a in &iface_a.ipv6_addresses {
-                for pfx_b in &iface_b.ipv6_addresses {
+            for pfx_a in iface_a.ipv6_addresses() {
+                for pfx_b in iface_b.ipv6_addresses() {
                     if pfx_a.prefix_len() == pfx_b.prefix_len()
                         && pfx_a.network() == pfx_b.network()
                         && pfx_a.addr() != pfx_b.addr()
@@ -593,8 +605,8 @@ fn synthesize_unnumbered_l1_l3_edges(
             continue;
         };
         let (Some(if_a), Some(if_b)) = (
-            resolve_routed_unnumbered_iface(&dev_a.model, &l1_edge.node1.interface),
-            resolve_routed_unnumbered_iface(&dev_b.model, &l1_edge.node2.interface),
+            resolve_routed_unnumbered_iface(&dev_a.neutral, &l1_edge.node1.interface),
+            resolve_routed_unnumbered_iface(&dev_b.neutral, &l1_edge.node2.interface),
         ) else {
             continue;
         };
@@ -606,12 +618,12 @@ fn synthesize_unnumbered_l1_l3_edges(
         {
             continue;
         }
-        let vrf_a = if_a.vrf.as_deref().unwrap_or(DEFAULT_VRF);
-        let vrf_b = if_b.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+        let vrf_a = if_a.vrf().unwrap_or(DEFAULT_VRF);
+        let vrf_b = if_b.vrf().unwrap_or(DEFAULT_VRF);
 
         if let (Some(ip_a), Some(ip_b)) = (
-            resolve_donor_ipv4(&dev_a.model, if_a),
-            resolve_donor_ipv4(&dev_b.model, if_b),
+            resolve_donor_ipv4(&dev_a.neutral, if_a),
+            resolve_donor_ipv4(&dev_b.neutral, if_b),
         ) && ip_a != ip_b
             && let (Ok(pfx_a), Ok(pfx_b)) = (Ipv4Prefix::new(ip_a, 32), Ipv4Prefix::new(ip_b, 32))
         {
@@ -633,8 +645,8 @@ fn synthesize_unnumbered_l1_l3_edges(
             ));
         }
 
-        if has_bgp_interface_neighbor(&dev_a.model, &if_a.name)
-            && has_bgp_interface_neighbor(&dev_b.model, &if_b.name)
+        if has_bgp_interface_neighbor(&dev_a.neutral, &if_a.name)
+            && has_bgp_interface_neighbor(&dev_b.neutral, &if_b.name)
         {
             let ll_a = deterministic_link_local_ipv6(&l1_edge.node1.node, &if_a.name);
             let ll_b = deterministic_link_local_ipv6(&l1_edge.node2.node, &if_b.name);
@@ -673,7 +685,7 @@ fn resolve_routed_unnumbered_iface<'a>(
         return None;
     }
     for _ in 0..4 {
-        let Some(bundle) = cur.bundle_id.as_deref() else {
+        let Some(bundle) = cur.bundle_id() else {
             break;
         };
         cur = model.interfaces.get(bundle)?;
@@ -682,7 +694,7 @@ fn resolve_routed_unnumbered_iface<'a>(
         }
     }
     if matches!(
-        cur.switchport_mode,
+        cur.switchport_mode(),
         Some(SwitchportMode::Access | SwitchportMode::Trunk)
     ) {
         return None;
@@ -694,17 +706,18 @@ fn resolve_donor_ipv4(
     model: &hier_config_ir::NeutralConfig,
     iface: &hier_config_ir::NeutralInterface,
 ) -> Option<Ipv4Addr> {
-    if let Some(donor_name) = iface.unnumbered_donor.as_deref()
+    if let Some(donor_name) = iface.unnumbered_donor()
         && let Some(donor) = model.interfaces.get(donor_name)
         && donor.enabled
     {
-        return donor.ipv4_addresses.first().map(|p| p.addr());
+        return donor.ipv4_addresses().first().map(|p| p.addr());
     }
     None
 }
 
 fn has_bgp_interface_neighbor(model: &hier_config_ir::NeutralConfig, ifname: &str) -> bool {
     model
+        .routing
         .bgp_processes
         .iter()
         .any(|b| b.interface_neighbors.contains_key(ifname))

@@ -141,12 +141,12 @@ fn all_snapshot_start_locations(snapshot: &NetworkSnapshot) -> Vec<StartLocation
     let mut locs = BTreeSet::new();
     for (node, device) in snapshot.devices() {
         locs.insert(StartLocation::node_vrf(node.clone(), DEFAULT_VRF));
-        for vrf in device.model.vrfs.keys() {
+        for vrf in device.neutral.vrfs.keys() {
             locs.insert(StartLocation::node_vrf(node.clone(), vrf.clone()));
         }
-        for iface in device.model.interfaces.values() {
-            if let Some(vrf) = &iface.vrf {
-                locs.insert(StartLocation::node_vrf(node.clone(), vrf.clone()));
+        for iface in device.neutral.interfaces.values() {
+            if let Some(vrf) = iface.vrf() {
+                locs.insert(StartLocation::node_vrf(node.clone(), vrf.to_string()));
             }
         }
     }
@@ -879,10 +879,15 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
     let mut suspect_v6_set: BTreeSet<HsIpv6Prefix> = BTreeSet::new();
 
     for device in snapshot.devices().values() {
-        if !device.model.pbr_policies.is_empty() || !device.model.virtual_servers.is_empty() {
+        if !device.neutral.pbr_policies().is_none_or(BTreeMap::is_empty)
+            || !device
+                .neutral
+                .virtual_servers()
+                .is_none_or(BTreeMap::is_empty)
+        {
             return None;
         }
-        for rule in &device.model.nat_rules {
+        for rule in device.neutral.nat_rules() {
             if rule.direction == NatDirection::Destination {
                 if rule.match_acl.is_some() {
                     return None;
@@ -935,8 +940,8 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
         };
         let dst_vrf = snapshot
             .device(&edge.node2.node)
-            .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-            .and_then(|i| i.vrf.as_deref())
+            .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
+            .and_then(|i| i.vrf())
             .unwrap_or(DEFAULT_VRF);
         if let Some(&dst_idx) = vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf)) {
             l3_ipv4_by_node
@@ -1335,8 +1340,8 @@ fn collect_suspect_ipv6_prefixes(
         };
         let dst_vrf = snapshot
             .device(&edge.node2.node)
-            .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-            .and_then(|i| i.vrf.as_deref())
+            .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
+            .and_then(|i| i.vrf())
             .unwrap_or(DEFAULT_VRF);
         if let Some(&dst_idx) = vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf)) {
             l3_v6_by_node
@@ -1908,25 +1913,38 @@ fn is_policy_free_transit_hop(
     let Some(dst_dev) = dataplane.snapshot().device(peer_node) else {
         return false;
     };
-    let has_policy_transforms = |m: &NeutralConfig| {
-        !m.nat_rules.is_empty()
-            || !m.security_zones.is_empty()
-            || !m.zone_policies.is_empty()
-            || !m.virtual_servers.is_empty()
-            || !m.linux_tc.is_empty()
+    let has_policy_transforms = |d: &hier_config_ir::DeviceConfig| {
+        let m = &d.neutral;
+        !m.nat_rules().is_empty()
+            || !m.security_zones().is_none_or(BTreeMap::is_empty)
+            || !m.zone_policies().is_empty()
+            || !m.virtual_servers().is_none_or(BTreeMap::is_empty)
+            || !d
+                .vendor_ext
+                .as_deref()
+                .is_none_or(|e| e.data().linux_tc.is_empty())
     };
-    if has_policy_transforms(&src_dev.model)
-        || has_policy_transforms(&dst_dev.model)
-        || !dst_dev.model.pbr_policies.is_empty()
+    if has_policy_transforms(src_dev)
+        || has_policy_transforms(dst_dev)
+        || !dst_dev
+            .neutral
+            .pbr_policies()
+            .is_none_or(BTreeMap::is_empty)
         || dataplane.topology().layer1.is_some()
     {
         return false;
     }
-    let egress_clean = src_dev.model.interfaces.get(egress_iface).is_some_and(|i| {
-        i.egress_ipv4_acl.is_none() && i.egress_ipv6_acl.is_none() && i.pbr_policy.is_none()
-    });
-    let ingress_clean = dst_dev.model.interfaces.get(peer_iface).is_some_and(|i| {
-        i.ingress_ipv4_acl.is_none() && i.ingress_ipv6_acl.is_none() && i.pbr_policy.is_none()
+    let egress_clean = src_dev
+        .neutral
+        .interfaces
+        .get(egress_iface)
+        .is_some_and(|i| {
+            i.egress_ipv4_acl().is_none()
+                && i.egress_ipv6_acl().is_none()
+                && i.pbr_policy().is_none()
+        });
+    let ingress_clean = dst_dev.neutral.interfaces.get(peer_iface).is_some_and(|i| {
+        i.ingress_ipv4_acl().is_none() && i.ingress_ipv6_acl().is_none() && i.pbr_policy().is_none()
     });
     egress_clean && ingress_clean
 }
@@ -1961,10 +1979,10 @@ fn is_symmetric_ecmp_entry(
                     dataplane
                         .snapshot()
                         .device(&edge.node2.node)
-                        .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                        .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
                         .is_some_and(|i| match nh {
-                            IpAddr::V4(v4) => i.ipv4_addresses.iter().any(|a| a.addr() == v4),
-                            IpAddr::V6(v6) => i.ipv6_addresses.iter().any(|a| a.addr() == v6),
+                            IpAddr::V4(v4) => i.ipv4_addresses().iter().any(|a| a.addr() == v4),
+                            IpAddr::V6(v6) => i.ipv6_addresses().iter().any(|a| a.addr() == v6),
                         })
                 })
         });
@@ -1987,8 +2005,8 @@ fn is_symmetric_ecmp_entry(
         let mut cur_vrf = dataplane
             .snapshot()
             .device(&cur_node)
-            .and_then(|d| d.model.interfaces.get(&first_edge.node2.interface))
-            .and_then(|i| i.vrf.clone())
+            .and_then(|d| d.neutral.interfaces.get(&first_edge.node2.interface))
+            .and_then(|i| i.vrf().map(str::to_owned))
             .unwrap_or_else(|| DEFAULT_VRF.to_owned());
         let mut path = vec![(cur_node.clone(), cur_vrf.clone())];
         let mut visited = BTreeSet::new();
@@ -2022,10 +2040,10 @@ fn is_symmetric_ecmp_entry(
                         dataplane
                             .snapshot()
                             .device(&edge.node2.node)
-                            .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                            .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
                             .is_some_and(|i| match nh {
-                                IpAddr::V4(v4) => i.ipv4_addresses.iter().any(|a| a.addr() == v4),
-                                IpAddr::V6(v6) => i.ipv6_addresses.iter().any(|a| a.addr() == v6),
+                                IpAddr::V4(v4) => i.ipv4_addresses().iter().any(|a| a.addr() == v4),
+                                IpAddr::V6(v6) => i.ipv6_addresses().iter().any(|a| a.addr() == v6),
                             })
                     })
             });
@@ -2048,8 +2066,8 @@ fn is_symmetric_ecmp_entry(
             cur_vrf = dataplane
                 .snapshot()
                 .device(&cur_node)
-                .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-                .and_then(|i| i.vrf.clone())
+                .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
+                .and_then(|i| i.vrf().map(str::to_owned))
                 .unwrap_or_else(|| DEFAULT_VRF.to_owned());
             path.push((cur_node.clone(), cur_vrf.clone()));
         }
@@ -2095,10 +2113,10 @@ fn resolve_policy_free_ecmp_first_hops(
                     dataplane
                         .snapshot()
                         .device(&edge.node2.node)
-                        .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                        .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
                         .is_some_and(|i| match nh {
-                            IpAddr::V4(v4) => i.ipv4_addresses.iter().any(|a| a.addr() == v4),
-                            IpAddr::V6(v6) => i.ipv6_addresses.iter().any(|a| a.addr() == v6),
+                            IpAddr::V4(v4) => i.ipv4_addresses().iter().any(|a| a.addr() == v4),
+                            IpAddr::V6(v6) => i.ipv6_addresses().iter().any(|a| a.addr() == v6),
                         })
                 })
         });
@@ -2119,8 +2137,8 @@ fn resolve_policy_free_ecmp_first_hops(
         let peer_vrf = dataplane
             .snapshot()
             .device(&peer_node)
-            .and_then(|d| d.model.interfaces.get(&first_edge.node2.interface))
-            .and_then(|i| i.vrf.clone())
+            .and_then(|d| d.neutral.interfaces.get(&first_edge.node2.interface))
+            .and_then(|i| i.vrf().map(str::to_owned))
             .unwrap_or_else(|| DEFAULT_VRF.to_owned());
         hops.push((peer_node, peer_vrf));
     }
@@ -2174,10 +2192,10 @@ fn ecmp_reconvergence_node(
                         dataplane
                             .snapshot()
                             .device(&edge.node2.node)
-                            .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                            .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
                             .is_some_and(|i| match nh {
-                                IpAddr::V4(v4) => i.ipv4_addresses.iter().any(|a| a.addr() == v4),
-                                IpAddr::V6(v6) => i.ipv6_addresses.iter().any(|a| a.addr() == v6),
+                                IpAddr::V4(v4) => i.ipv4_addresses().iter().any(|a| a.addr() == v4),
+                                IpAddr::V6(v6) => i.ipv6_addresses().iter().any(|a| a.addr() == v6),
                             })
                     })
             });
@@ -2200,8 +2218,8 @@ fn ecmp_reconvergence_node(
             cur_vrf = dataplane
                 .snapshot()
                 .device(&cur_node)
-                .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-                .and_then(|i| i.vrf.clone())
+                .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
+                .and_then(|i| i.vrf().map(str::to_owned))
                 .unwrap_or_else(|| DEFAULT_VRF.to_owned());
             path.push((cur_node.clone(), cur_vrf.clone()));
         }
@@ -2243,12 +2261,12 @@ fn run_multipath_consistency(
         .snapshot()
         .devices()
         .values()
-        .any(|d| !d.model.virtual_servers.is_empty());
+        .any(|d| !d.neutral.virtual_servers().is_none_or(BTreeMap::is_empty));
     let mut ecmp_dst_prefixes: Vec<HsIpPrefix> = Vec::new();
     let has_dnat_or_vip = dataplane.snapshot().devices().values().any(|d| {
-        !d.model.virtual_servers.is_empty()
-            || d.model
-                .nat_rules
+        !d.neutral.virtual_servers().is_none_or(BTreeMap::is_empty)
+            || d.neutral
+                .nat_rules()
                 .iter()
                 .any(|r| matches!(r.direction, NatDirection::Destination))
     });
@@ -2655,16 +2673,16 @@ impl LoopbackMultipathConsistencyQuestion {
             if !matches_filter_list(&self.target_nodes, node_name) {
                 continue;
             }
-            for iface in device.model.interfaces.values() {
+            for iface in device.neutral.interfaces.values() {
                 if !iface.enabled || !is_loopback_interface_name(&iface.name) {
                     continue;
                 }
-                for addr in &iface.ipv4_addresses {
+                for addr in iface.ipv4_addresses() {
                     if let Ok(p) = HsIpv4Prefix::new(addr.addr(), 32) {
                         dst_prefixes.push(HsIpPrefix::V4(p));
                     }
                 }
-                for addr in &iface.ipv6_addresses {
+                for addr in iface.ipv6_addresses() {
                     if let Ok(p) = HsIpv6Prefix::new(addr.addr(), 128) {
                         dst_prefixes.push(HsIpPrefix::V6(p));
                     }
@@ -2752,16 +2770,16 @@ impl SubnetMultipathConsistencyQuestion {
             if !matches_filter_list(&self.target_nodes, node_name) {
                 continue;
             }
-            for iface in device.model.interfaces.values() {
+            for iface in device.neutral.interfaces.values() {
                 if !iface.enabled || is_loopback_interface_name(&iface.name) {
                     continue;
                 }
-                for addr in &iface.ipv4_addresses {
+                for addr in iface.ipv4_addresses() {
                     if let Ok(p) = HsIpv4Prefix::new(addr.addr(), addr.prefix_len()) {
                         dst_prefixes.push(HsIpPrefix::V4(p));
                     }
                 }
-                for addr in &iface.ipv6_addresses {
+                for addr in iface.ipv6_addresses() {
                     if let Ok(p) = HsIpv6Prefix::new(addr.addr(), addr.prefix_len()) {
                         dst_prefixes.push(HsIpPrefix::V6(p));
                     }
@@ -2900,15 +2918,15 @@ impl CompareFiltersQuestion {
             if !matches_filter_list(&self.nodes, node_name) {
                 continue;
             }
-            let Some(ref_acl) = device.model.ipv4_acls.get(ref_name) else {
+            let Some(ref_acl) = device.neutral.ipv4_acls_or_empty().get(ref_name) else {
                 continue;
             };
-            let ref_expanded = expand_object_groups_cow(&device.model, ref_acl);
+            let ref_expanded = expand_object_groups_cow(&device.neutral, ref_acl);
             for cand_name in &self.filters {
-                let Some(cand_acl) = device.model.ipv4_acls.get(cand_name) else {
+                let Some(cand_acl) = device.neutral.ipv4_acls_or_empty().get(cand_name) else {
                     continue;
                 };
-                let cand_expanded = expand_object_groups_cow(&device.model, cand_acl);
+                let cand_expanded = expand_object_groups_cow(&device.neutral, cand_acl);
                 compare_two_ipv4_acls(
                     &mut arena,
                     node_name,
@@ -2944,16 +2962,17 @@ impl CompareFiltersQuestion {
             let Some(ref_device) = reference.device(node_name) else {
                 continue;
             };
-            for (acl_name, cur_acl) in &cur_device.model.ipv4_acls {
+            for (acl_name, cur_acl) in cur_device.neutral.ipv4_acls_or_empty() {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
                 let ref_lookup_name = self.reference_filter.as_deref().unwrap_or(acl_name);
-                let Some(ref_acl) = ref_device.model.ipv4_acls.get(ref_lookup_name) else {
+                let Some(ref_acl) = ref_device.neutral.ipv4_acls_or_empty().get(ref_lookup_name)
+                else {
                     continue;
                 };
-                let cur_expanded = expand_object_groups_cow(&cur_device.model, cur_acl);
-                let ref_expanded = expand_object_groups_cow(&ref_device.model, ref_acl);
+                let cur_expanded = expand_object_groups_cow(&cur_device.neutral, cur_acl);
+                let ref_expanded = expand_object_groups_cow(&ref_device.neutral, ref_acl);
                 compare_two_ipv4_acls(
                     &mut arena,
                     node_name,
@@ -3182,11 +3201,11 @@ impl FindMatchingFilterLinesQuestion {
             if !matches_filter_list(&self.nodes, node_name) {
                 continue;
             }
-            for (acl_name, acl) in &device.model.ipv4_acls {
+            for (acl_name, acl) in device.neutral.ipv4_acls_or_empty() {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
-                let expanded = expand_object_groups_cow(&device.model, acl);
+                let expanded = expand_object_groups_cow(&device.neutral, acl);
                 let compiled = compile_acl_to_bdds(&mut arena, &expanded)?;
                 for (idx, line) in expanded.lines.iter().enumerate() {
                     if self.action.is_some_and(|want| want != line.action) {
@@ -3205,7 +3224,7 @@ impl FindMatchingFilterLinesQuestion {
                     }
                 }
             }
-            for (acl_name, acl) in &device.model.ipv6_acls {
+            for (acl_name, acl) in device.neutral.ipv6_acls_or_empty() {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
@@ -3449,7 +3468,7 @@ impl PrefixTracerQuestion {
             trace_rib_routes_for_node(
                 dataplane,
                 node_name,
-                &device.model,
+                &device.neutral,
                 target,
                 &target_str,
                 &self.vrfs,
@@ -3458,7 +3477,7 @@ impl PrefixTracerQuestion {
             trace_bgp_policies_for_node(
                 dataplane,
                 node_name,
-                &device.model,
+                &device.neutral,
                 target,
                 &target_str,
                 &self.vrfs,
@@ -3623,7 +3642,7 @@ fn trace_rib_routes_for_node(
         }
     }
 
-    for sr in &model.static_routes {
+    for sr in &model.routing.static_routes {
         let vrf = if sr.vrf.is_empty() {
             DEFAULT_VRF
         } else {
@@ -3743,9 +3762,9 @@ fn evaluate_neighbor_policy(
     direction_label: &str,
 ) -> (&'static str, String) {
     if let Some(dl_name) = distribute_list {
-        let permitted = if let Some(pl) = model.prefix_lists.get(dl_name) {
+        let permitted = if let Some(pl) = model.policy.prefix_lists.get(dl_name) {
             prefix_list_matches(pl, ctx.prefix)
-        } else if let Some(acl) = model.ipv4_acls.get(dl_name) {
+        } else if let Some(acl) = model.ipv4_acls_or_empty().get(dl_name) {
             acl_matches_route_prefix(acl, ctx.prefix)
         } else {
             false
@@ -3765,11 +3784,11 @@ fn evaluate_neighbor_policy(
     let allowed = evaluate_policy_chain(
         policies,
         ctx,
-        &model.prefix_lists,
-        &model.community_lists,
-        &model.as_path_lists,
-        &model.ipv4_acls,
-        &model.route_policies,
+        &model.policy.prefix_lists,
+        &model.policy.community_lists,
+        &model.policy.as_path_lists,
+        model.ipv4_acls_or_empty(),
+        &model.policy.route_policies,
     );
     let joined = policies.join(",");
     let decision = if allowed { "permitted" } else { "denied" };
@@ -3808,7 +3827,7 @@ fn trace_bgp_policies_for_node(
     vrf_filter: &[String],
     rows: &mut Vec<AnswerRow>,
 ) {
-    for bgp in &model.bgp_processes {
+    for bgp in &model.routing.bgp_processes {
         if !matches_filter_list(vrf_filter, &bgp.vrf) {
             continue;
         }
@@ -4285,6 +4304,7 @@ mod tests {
     fn make_v4_iface(name: &str, ip: Ipv4Addr, plen: u8) -> NeutralInterface {
         let mut iface = NeutralInterface::new(name);
         iface
+            .l3_mut()
             .ipv4_addresses
             .push(IrIpv4Prefix::new(ip, plen).expect("valid v4 prefix"));
         iface
@@ -4297,7 +4317,7 @@ mod tests {
         egress_iface: &str,
         next_hop: Ipv4Addr,
     ) {
-        cfg.static_routes.push(StaticRoute {
+        cfg.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: IrIpPrefix::V4(IrIpv4Prefix::new(net, plen).expect("valid v4 prefix")),
             next_hop: StaticRouteNextHop::InterfaceAndIp {
@@ -4339,7 +4359,7 @@ mod tests {
             Ipv4Addr::new(10, 100, 1, 2),
         );
         // Spine blackholes 172.16.0.0/16 so that prefix is provably loop-free.
-        spine.static_routes.push(StaticRoute {
+        spine.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: IrIpPrefix::V4(
                 IrIpv4Prefix::new(Ipv4Addr::new(172, 16, 0, 0), 16).expect("v4"),
@@ -4633,13 +4653,13 @@ mod tests {
 
         let mut p2 = NeutralConfig::new();
         let mut p2_eth0 = make_v4_iface("eth0", Ipv4Addr::new(10, 2, 0, 2), 30);
-        p2_eth0.ingress_ipv4_acl = Some("BLOCK".to_string());
+        p2_eth0.security_mut().ingress_ipv4_acl = Some("BLOCK".to_string());
         p2.interfaces.insert("eth0".to_string(), p2_eth0);
         p2.interfaces.insert(
             "Loopback0".to_string(),
             make_v4_iface("Loopback0", Ipv4Addr::new(10, 99, 0, 1), 32),
         );
-        p2.ipv4_acls.insert(
+        p2.security_mut().ipv4_acls.insert(
             "BLOCK".to_string(),
             IpAccessList {
                 name: "BLOCK".to_string(),

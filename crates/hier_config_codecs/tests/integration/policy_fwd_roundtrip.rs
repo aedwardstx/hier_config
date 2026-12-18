@@ -12,19 +12,36 @@ fn parse_and_lower(platform: Platform, text: &str) -> hier_config_ir::NeutralDev
 }
 
 fn assert_ios_object_groups(m: &hier_config_ir::NeutralConfig) {
-    assert_eq!(m.network_object_groups.len(), 2);
     assert_eq!(
-        m.network_object_groups["INTERNAL_SUBNETS"].prefixes.len(),
+        m.security
+            .as_deref()
+            .map_or(0, |s| s.network_object_groups.len()),
         2
     );
     assert_eq!(
-        m.network_object_groups["INTERNAL_SUBNETS"].nested_groups,
+        m.security.as_deref().unwrap().network_object_groups["INTERNAL_SUBNETS"]
+            .prefixes
+            .len(),
+        2
+    );
+    assert_eq!(
+        m.security.as_deref().unwrap().network_object_groups["INTERNAL_SUBNETS"].nested_groups,
         vec!["EXTRA_NETS".to_string()]
     );
-    assert_eq!(m.service_object_groups.len(), 2);
-    assert_eq!(m.service_object_groups["WEB_SERVICES"].entries.len(), 8);
+    assert_eq!(
+        m.security
+            .as_deref()
+            .map_or(0, |s| s.service_object_groups.len()),
+        2
+    );
+    assert_eq!(
+        m.security.as_deref().unwrap().service_object_groups["WEB_SERVICES"]
+            .entries
+            .len(),
+        8
+    );
 
-    let acl_line = &m.ipv4_acls["EDGE_IN"].lines[0];
+    let acl_line = &m.ipv4_acls().unwrap()["EDGE_IN"].lines[0];
     assert_eq!(
         acl_line.service_object_group.as_deref(),
         Some("WEB_SERVICES")
@@ -37,32 +54,32 @@ fn assert_ios_object_groups(m: &hier_config_ir::NeutralConfig) {
 }
 
 fn assert_ios_nat(m: &hier_config_ir::NeutralConfig) {
-    assert_eq!(m.nat_pools.len(), 2);
+    assert_eq!(m.nat_pools().map_or(0, std::collections::BTreeMap::len), 2);
     assert_eq!(
-        m.nat_pools["PUB_POOL"].start_ip,
+        m.nat_pools().unwrap()["PUB_POOL"].start_ip,
         Ipv4Addr::new(203, 0, 113, 10)
     );
-    assert_eq!(m.nat_pools["ALT_POOL"].prefix_len, 24);
-    assert_eq!(m.nat_rules.len(), 4);
-    assert_eq!(m.nat_rules[0].direction, NatDirection::Source);
-    assert_eq!(m.nat_rules[0].kind, NatKind::Static);
-    assert_eq!(m.nat_rules[1].direction, NatDirection::Source);
-    assert_eq!(m.nat_rules[1].kind, NatKind::DynamicPool);
-    assert_eq!(m.nat_rules[1].vrf.as_deref(), Some("CORP"));
-    assert!(m.nat_rules[1].overload);
+    assert_eq!(m.nat_pools().unwrap()["ALT_POOL"].prefix_len, 24);
+    assert_eq!(m.nat_rules().len(), 4);
+    assert_eq!(m.nat_rules()[0].direction, NatDirection::Source);
+    assert_eq!(m.nat_rules()[0].kind, NatKind::Static);
+    assert_eq!(m.nat_rules()[1].direction, NatDirection::Source);
+    assert_eq!(m.nat_rules()[1].kind, NatKind::DynamicPool);
+    assert_eq!(m.nat_rules()[1].vrf.as_deref(), Some("CORP"));
+    assert!(m.nat_rules()[1].overload);
     assert_eq!(
-        m.nat_rules[2].interface.as_deref(),
+        m.nat_rules()[2].interface.as_deref(),
         Some("GigabitEthernet0/1")
     );
-    assert_eq!(m.nat_rules[3].direction, NatDirection::Destination);
+    assert_eq!(m.nat_rules()[3].direction, NatDirection::Destination);
 }
 
 fn assert_ios_pbr(m: &hier_config_ir::NeutralConfig) {
     assert_eq!(
-        m.interfaces["GigabitEthernet0/0"].pbr_policy.as_deref(),
+        m.interfaces["GigabitEthernet0/0"].pbr_policy(),
         Some("PBR_STEER")
     );
-    let pbr = &m.pbr_policies["PBR_STEER"];
+    let pbr = &m.pbr_policies().unwrap()["PBR_STEER"];
     assert_eq!(pbr.entries.len(), 3);
     assert_eq!(
         pbr.entries[0].set_next_hop,
@@ -78,6 +95,7 @@ fn assert_ios_policy_fwd_fields(m: &hier_config_ir::NeutralConfig) {
     assert_ios_pbr(m);
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn cisco_ios_object_groups_nat_and_pbr_roundtrip() {
     let cfg = "\
@@ -136,7 +154,7 @@ interface GigabitEthernet0/1
         lowered.residual.tree.dump_simple(false)
     );
 
-    assert_ios_policy_fwd_fields(&lowered.model);
+    assert_ios_policy_fwd_fields(&lowered.neutral);
 
     // Lossless round-trip: emit -> lower -> compare model.
     let rendered = render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render");
@@ -147,23 +165,52 @@ interface GigabitEthernet0/1
         roundtripped.residual.tree.dump_simple(false)
     );
     assert_eq!(
-        lowered.model.network_object_groups,
-        roundtripped.model.network_object_groups
+        lowered
+            .neutral
+            .security
+            .as_deref()
+            .map(|s| &s.network_object_groups),
+        roundtripped
+            .neutral
+            .security
+            .as_deref()
+            .map(|s| &s.network_object_groups)
     );
     assert_eq!(
-        lowered.model.service_object_groups,
-        roundtripped.model.service_object_groups
+        lowered
+            .neutral
+            .security
+            .as_deref()
+            .map(|s| &s.service_object_groups),
+        roundtripped
+            .neutral
+            .security
+            .as_deref()
+            .map(|s| &s.service_object_groups)
     );
-    assert_eq!(lowered.model.ipv4_acls, roundtripped.model.ipv4_acls);
-    assert_eq!(lowered.model.nat_pools, roundtripped.model.nat_pools);
-    assert_eq!(lowered.model.nat_rules, roundtripped.model.nat_rules);
-    assert_eq!(lowered.model.pbr_policies, roundtripped.model.pbr_policies);
     assert_eq!(
-        lowered.model.interfaces["GigabitEthernet0/0"].pbr_policy,
-        roundtripped.model.interfaces["GigabitEthernet0/0"].pbr_policy
+        lowered.neutral.ipv4_acls(),
+        roundtripped.neutral.ipv4_acls()
+    );
+    assert_eq!(
+        lowered.neutral.nat_pools(),
+        roundtripped.neutral.nat_pools()
+    );
+    assert_eq!(
+        lowered.neutral.nat_rules(),
+        roundtripped.neutral.nat_rules()
+    );
+    assert_eq!(
+        lowered.neutral.pbr_policies(),
+        roundtripped.neutral.pbr_policies()
+    );
+    assert_eq!(
+        lowered.neutral.interfaces["GigabitEthernet0/0"].pbr_policy(),
+        roundtripped.neutral.interfaces["GigabitEthernet0/0"].pbr_policy()
     );
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn eos_nxos_and_xr_object_groups_and_pbr_roundtrip() {
     let eos_cfg = "\
@@ -190,15 +237,29 @@ interface Ethernet1
     )
     .expect("relower eos");
     assert_eq!(
-        eos.model.network_object_groups,
-        eos_rt.model.network_object_groups
+        eos.neutral
+            .security
+            .as_deref()
+            .map(|s| &s.network_object_groups),
+        eos_rt
+            .neutral
+            .security
+            .as_deref()
+            .map(|s| &s.network_object_groups)
     );
     assert_eq!(
-        eos.model.service_object_groups,
-        eos_rt.model.service_object_groups
+        eos.neutral
+            .security
+            .as_deref()
+            .map(|s| &s.service_object_groups),
+        eos_rt
+            .neutral
+            .security
+            .as_deref()
+            .map(|s| &s.service_object_groups)
     );
-    assert_eq!(eos.model.ipv4_acls, eos_rt.model.ipv4_acls);
-    assert_eq!(eos.model.pbr_policies, eos_rt.model.pbr_policies);
+    assert_eq!(eos.neutral.ipv4_acls(), eos_rt.neutral.ipv4_acls());
+    assert_eq!(eos.neutral.pbr_policies(), eos_rt.neutral.pbr_policies());
 
     let nxos_cfg = "\
 hostname nxos-leaf
@@ -222,11 +283,18 @@ interface Ethernet1/1
     )
     .expect("relower nxos");
     assert_eq!(
-        nxos.model.network_object_groups,
-        nxos_rt.model.network_object_groups
+        nxos.neutral
+            .security
+            .as_deref()
+            .map(|s| &s.network_object_groups),
+        nxos_rt
+            .neutral
+            .security
+            .as_deref()
+            .map(|s| &s.network_object_groups)
     );
-    assert_eq!(nxos.model.ipv4_acls, nxos_rt.model.ipv4_acls);
-    assert_eq!(nxos.model.pbr_policies, nxos_rt.model.pbr_policies);
+    assert_eq!(nxos.neutral.ipv4_acls(), nxos_rt.neutral.ipv4_acls());
+    assert_eq!(nxos.neutral.pbr_policies(), nxos_rt.neutral.pbr_policies());
 
     let xr_cfg = "\
 hostname xr-edge
@@ -247,12 +315,19 @@ interface GigabitEthernet0/0/0/0
     )
     .expect("relower xr");
     assert_eq!(
-        xr.model.network_object_groups,
-        xr_rt.model.network_object_groups
+        xr.neutral
+            .security
+            .as_deref()
+            .map(|s| &s.network_object_groups),
+        xr_rt
+            .neutral
+            .security
+            .as_deref()
+            .map(|s| &s.network_object_groups)
     );
-    assert_eq!(xr.model.ipv4_acls, xr_rt.model.ipv4_acls);
+    assert_eq!(xr.neutral.ipv4_acls(), xr_rt.neutral.ipv4_acls());
     assert_eq!(
-        xr.model.interfaces["GigabitEthernet0/0/0/0"].pbr_policy,
-        xr_rt.model.interfaces["GigabitEthernet0/0/0/0"].pbr_policy
+        xr.neutral.interfaces["GigabitEthernet0/0/0/0"].pbr_policy(),
+        xr_rt.neutral.interfaces["GigabitEthernet0/0/0/0"].pbr_policy()
     );
 }

@@ -44,10 +44,18 @@ fn hp_procurve_end_to_end_svi_routing_acl_and_fixture_parity() {
     let raw = std::fs::read_to_string(&fixture_path).expect("read procurve_running.conf");
     let tree = Tree::from_str(Platform::HpProcurve, &raw).expect("parse procurve fixture");
     let dev = lower_tree(&tree).expect("lower procurve fixture");
-    assert_eq!(dev.model.hostname.as_deref(), Some("HP-Procurve-01"));
-    assert_eq!(dev.model.vlans.len(), 3);
-    assert!(dev.model.interfaces.contains_key("Vlan10"));
-    assert_eq!(dev.model.static_routes.len(), 2);
+    assert_eq!(
+        dev.neutral.system.hostname.as_deref(),
+        Some("HP-Procurve-01")
+    );
+    assert_eq!(
+        dev.neutral
+            .vlans()
+            .map_or(0, std::collections::BTreeMap::len),
+        3
+    );
+    assert!(dev.neutral.interfaces.contains_key("Vlan10"));
+    assert_eq!(dev.neutral.routing.static_routes.len(), 2);
 
     // 2. End-to-end 2-switch ProCurve L3 SVI + ACL reachability verification.
     let sw1_cfg = concat!(
@@ -197,26 +205,38 @@ fn palo_alto_and_cisco_asa_end_to_end_dataplane_and_corpus_fixtures() {
         let panos_policy = std::fs::read_to_string(unit_configs.join("palo_alto/policy"))
             .expect("read upstream palo_alto/policy");
         let parsed_panos = parse_palo_alto_config(&panos_policy);
-        assert_eq!(parsed_panos.hostname.as_deref(), Some("paloalto_policy"));
+        assert_eq!(
+            parsed_panos.system.hostname.as_deref(),
+            Some("paloalto_policy")
+        );
         assert!(
             parsed_panos
-                .network_object_groups
-                .contains_key("rfc1918_10")
+                .security
+                .as_deref()
+                .is_some_and(|s| s.network_object_groups.contains_key("rfc1918_10"))
         );
 
         let asa_acl =
             std::fs::read_to_string(unit_configs.join("asa_acl")).expect("read upstream asa_acl");
         let parsed_asa = parse_cisco_asa_config(&asa_acl);
-        assert_eq!(parsed_asa.hostname.as_deref(), Some("asa_acl"));
-        assert!(parsed_asa.ipv4_acls.contains_key("outside_in"));
-        assert!(parsed_asa.ipv4_acls.contains_key("inline_specifiers"));
+        assert_eq!(parsed_asa.system.hostname.as_deref(), Some("asa_acl"));
+        assert!(parsed_asa.ipv4_acls_or_empty().contains_key("outside_in"));
+        assert!(
+            parsed_asa
+                .ipv4_acls_or_empty()
+                .contains_key("inline_specifiers")
+        );
 
         let cumulus_bgp = std::fs::read_to_string(unit_configs.join("cumulus_nclu_bgp"))
             .expect("read upstream cumulus_nclu_bgp");
         let parsed_cumulus = parse_frr_cumulus_sonic_config(&cumulus_bgp);
-        assert_eq!(parsed_cumulus.hostname.as_deref(), Some("cumulus_nclu_bgp"));
+        assert_eq!(
+            parsed_cumulus.system.hostname.as_deref(),
+            Some("cumulus_nclu_bgp")
+        );
         assert!(
             parsed_cumulus
+                .routing
                 .bgp_processes
                 .iter()
                 .any(|p| p.local_as == 65_500)
@@ -228,25 +248,29 @@ fn palo_alto_and_cisco_asa_end_to_end_dataplane_and_corpus_fixtures() {
         .expect("read upstream f5_bigip_structured_net_routing_bgp");
         let parsed_f5 = parse_f5_tmsh_config(&f5_bgp);
         assert_eq!(
-            parsed_f5.hostname.as_deref(),
+            parsed_f5.system.hostname.as_deref(),
             Some("f5_bigip_structured_net_routing_bgp")
         );
-        assert_eq!(parsed_f5.bgp_processes[0].local_as, 123);
-        assert!(!parsed_f5.bgp_processes[0].neighbors.is_empty());
+        assert_eq!(parsed_f5.routing.bgp_processes[0].local_as, 123);
+        assert!(!parsed_f5.routing.bgp_processes[0].neighbors.is_empty());
     }
 
     let sros = parse_nokia_sros_config(
         "configure system name \"pe-sros\"\nconfigure router\n autonomous-system 65100\n",
     );
-    assert_eq!(sros.hostname.as_deref(), Some("pe-sros"));
+    assert_eq!(sros.system.hostname.as_deref(), Some("pe-sros"));
     assert_eq!(
         parse_fastpath_config("hostname \"fp1\"\n")
+            .system
             .hostname
             .as_deref(),
         Some("fp1")
     );
     assert_eq!(
-        parse_mrv_config("hostname \"mrv1\"\n").hostname.as_deref(),
+        parse_mrv_config("hostname \"mrv1\"\n")
+            .system
+            .hostname
+            .as_deref(),
         Some("mrv1")
     );
 }
@@ -285,5 +309,5 @@ fn frr_sonic_and_checkpoint_dataplane_verification() {
             "access-rules": [{ "name": "drop-net1", "source": ["net1"], "action": "drop" }]
         }"#,
     );
-    assert_eq!(cp.zone_policies[0].action, AclAction::Deny);
+    assert_eq!(cp.zone_policies()[0].action, AclAction::Deny);
 }

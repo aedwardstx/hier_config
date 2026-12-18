@@ -42,14 +42,16 @@ fn record_ref(
     }
     let redacted = redact_mgmt_ref_line(line);
     let target = StructureId::new(kind, trimmed);
-    if model.structure_references.iter().any(|r| {
-        r.target == target
-            && (r.line_text.as_deref() == Some(redacted.as_str())
-                || r.line_text.as_deref() == Some(line))
+    if model.structure_references.as_deref().is_some_and(|refs| {
+        refs.iter().any(|r| {
+            r.target == target
+                && (r.line_text.as_deref() == Some(redacted.as_str())
+                    || r.line_text.as_deref() == Some(line))
+        })
     }) {
         return;
     }
-    model.structure_references.push(StructureRef {
+    model.structure_references_mut().push(StructureRef {
         target,
         context: context.to_string(),
         line_text: Some(redacted),
@@ -1532,18 +1534,34 @@ fn emit_cisco_style_management(
         } else {
             let hdr = format!("aaa group server {proto_str} {}", grp.name);
             let gid = tree.add_child(tree.root, &hdr, false, false)?;
-            if let Some(ref v) = grp.vrf {
-                tree.add_child(gid, &format!("ip vrf forwarding {v}"), false, false)?;
-            }
-            if let Some(ref src) = grp.source_iface {
-                tree.add_child(gid, &format!("source-interface {src}"), false, false)?;
-            }
-            for srv in &grp.servers {
-                let mut line = format!("server {}", srv.host);
-                if let Some(ref k) = srv.key {
-                    line.push_str(&format!(" key {}", k.reveal()));
+            if platform == Platform::AristaEos {
+                if let Some(ref src) = grp.source_iface {
+                    tree.add_child(gid, &format!("source-interface {src}"), false, false)?;
                 }
-                tree.add_child(gid, &line, false, false)?;
+                for srv in &grp.servers {
+                    let mut line = format!("server {}", srv.host);
+                    if let Some(ref v) = grp.vrf {
+                        line.push_str(&format!(" vrf {v}"));
+                    }
+                    if let Some(ref k) = srv.key {
+                        line.push_str(&format!(" key {}", k.reveal()));
+                    }
+                    tree.add_child(gid, &line, false, false)?;
+                }
+            } else {
+                if let Some(ref v) = grp.vrf {
+                    tree.add_child(gid, &format!("ip vrf forwarding {v}"), false, false)?;
+                }
+                if let Some(ref src) = grp.source_iface {
+                    tree.add_child(gid, &format!("source-interface {src}"), false, false)?;
+                }
+                for srv in &grp.servers {
+                    let mut line = format!("server {}", srv.host);
+                    if let Some(ref k) = srv.key {
+                        line.push_str(&format!(" key {}", k.reveal()));
+                    }
+                    tree.add_child(gid, &line, false, false)?;
+                }
             }
         }
     }

@@ -77,13 +77,8 @@ impl LinuxTcQosQuestion {
 
         let mut rows = Vec::new();
         if let Some(device) = dataplane.snapshot().device(&self.node)
-            && let Some(res) = classify_tc_qos(
-                &device.model,
-                &self.interface,
-                self.flow,
-                self.dscp,
-                self.fwmark,
-            )
+            && let Some(res) =
+                classify_tc_qos(device, &self.interface, self.flow, self.dscp, self.fwmark)
         {
             rows.push(
                 AnswerRow::new()

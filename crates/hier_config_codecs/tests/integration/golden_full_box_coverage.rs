@@ -78,7 +78,7 @@ fn golden_full_box_corpus_meets_95_percent_modeled_floor_and_zero_diff() {
         );
 
         // Verify zero secret leakage in default JSON serialization.
-        let json = serde_json::to_string(&lowered.model).expect("serialize model");
+        let json = serde_json::to_string(&lowered.neutral).expect("serialize model");
         assert!(
             !json.contains("SYNTHETIC_"),
             "secret leaked in default JSON for {filename} ({platform:?})"

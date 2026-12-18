@@ -39,6 +39,7 @@ fn ensure_port_nac<'a>(model: &'a mut NeutralConfig, port: &str) -> &'a mut Swit
         .entry(port.to_string())
         .or_insert_with(|| NeutralInterface::new(port.to_string()));
     iface
+        .protocols_mut()
         .nac_policy
         .get_or_insert_with(SwitchportNacPolicy::default)
 }
@@ -68,6 +69,7 @@ pub fn lower_procurve_nac_global_leaf(text: &str, model: &mut NeutralConfig) -> 
             return false;
         }
         model
+            .services_mut()
             .nac_user_roles
             .entry(name.clone())
             .or_insert_with(|| NacUserRole::new(name));
@@ -95,7 +97,7 @@ pub fn lower_procurve_nac_global_leaf(text: &str, model: &mut NeutralConfig) -> 
 fn lower_procurve_authenticator(tokens: &[&str], model: &mut NeutralConfig) -> bool {
     match tokens {
         [kw] if kw.eq_ignore_ascii_case("active") => {
-            model.nac_global_enabled = true;
+            model.services_mut().nac_global_enabled = true;
             true
         }
         [port_spec] if looks_like_procurve_port_list(port_spec) => {
@@ -429,6 +431,7 @@ pub fn lower_procurve_nac_section(
         section_id,
     );
     let role = model
+        .services_mut()
         .nac_user_roles
         .entry(role_name.clone())
         .or_insert_with(|| NacUserRole::new(role_name));
@@ -488,30 +491,32 @@ pub fn emit_procurve_nac(
     root: NodeId,
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
-    for role in model.nac_user_roles.values() {
-        let hdr = tree.add_child(
-            root,
-            &format!("aaa authorization user-role name \"{}\"", role.name),
-            false,
-            false,
-        )?;
-        if let Some(vid) = role.vlan_id {
-            tree.add_child(hdr, &format!("vlan-id {vid}"), false, false)?;
+    if let Some(svc) = model.services.as_deref() {
+        for role in svc.nac_user_roles.values() {
+            let hdr = tree.add_child(
+                root,
+                &format!("aaa authorization user-role name \"{}\"", role.name),
+                false,
+                false,
+            )?;
+            if let Some(vid) = role.vlan_id {
+                tree.add_child(hdr, &format!("vlan-id {vid}"), false, false)?;
+            }
+            if let Some(policy) = &role.policy {
+                tree.add_child(hdr, &format!("policy \"{policy}\""), false, false)?;
+            }
+            if let Some(secs) = role.reauth_period_secs {
+                tree.add_child(hdr, &format!("reauth-period {secs}"), false, false)?;
+            }
         }
-        if let Some(policy) = &role.policy {
-            tree.add_child(hdr, &format!("policy \"{policy}\""), false, false)?;
-        }
-        if let Some(secs) = role.reauth_period_secs {
-            tree.add_child(hdr, &format!("reauth-period {secs}"), false, false)?;
-        }
-    }
 
-    if model.nac_global_enabled {
-        tree.add_child(root, "aaa port-access authenticator active", false, false)?;
+        if svc.nac_global_enabled {
+            tree.add_child(root, "aaa port-access authenticator active", false, false)?;
+        }
     }
 
     for (port, iface) in &model.interfaces {
-        let Some(nac) = &iface.nac_policy else {
+        let Some(nac) = iface.nac_policy() else {
             continue;
         };
         if nac.is_empty() {
@@ -738,7 +743,7 @@ pub fn lower_ios_nac_global_line(text: &str, model: &mut NeutralConfig) -> bool 
         .trim()
         .eq_ignore_ascii_case("dot1x system-auth-control")
     {
-        model.nac_global_enabled = true;
+        model.services_mut().nac_global_enabled = true;
         return true;
     }
     false
@@ -750,7 +755,11 @@ pub fn lower_ios_nac_global_line(text: &str, model: &mut NeutralConfig) -> bool 
 ///
 /// Propagates [`RenderError`] if tree insertion fails.
 pub fn emit_ios_nac_global(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    if model.nac_global_enabled {
+    if model
+        .services
+        .as_deref()
+        .is_some_and(|s| s.nac_global_enabled)
+    {
         tree.add_child(tree.root, "dot1x system-auth-control", true, true)?;
     }
     Ok(())
@@ -772,6 +781,7 @@ pub fn lower_ios_nac_interface_line(text: &str, iface: &mut NeutralInterface) ->
     if tokens[0].eq_ignore_ascii_case("mab") {
         if tokens.len() == 1 || (tokens.len() == 2 && tokens[1].eq_ignore_ascii_case("eap")) {
             iface
+                .protocols_mut()
                 .nac_policy
                 .get_or_insert_with(SwitchportNacPolicy::default)
                 .mab_enabled = true;
@@ -791,6 +801,7 @@ fn lower_ios_dot1x_line(tokens: &[&str], iface: &mut NeutralInterface) -> bool {
             if pae.eq_ignore_ascii_case("pae") && auth.eq_ignore_ascii_case("authenticator") =>
         {
             iface
+                .protocols_mut()
                 .nac_policy
                 .get_or_insert_with(SwitchportNacPolicy::default)
                 .dot1x_enabled = true;
@@ -804,6 +815,7 @@ fn lower_ios_dot1x_line(tokens: &[&str], iface: &mut NeutralInterface) -> bool {
                 return false;
             };
             iface
+                .protocols_mut()
                 .nac_policy
                 .get_or_insert_with(SwitchportNacPolicy::default)
                 .server_timeout_secs = Some(secs);
@@ -817,6 +829,7 @@ fn lower_ios_dot1x_line(tokens: &[&str], iface: &mut NeutralInterface) -> bool {
                 return false;
             };
             iface
+                .protocols_mut()
                 .nac_policy
                 .get_or_insert_with(SwitchportNacPolicy::default)
                 .tx_period_secs = Some(secs);
@@ -827,6 +840,7 @@ fn lower_ios_dot1x_line(tokens: &[&str], iface: &mut NeutralInterface) -> bool {
                 return false;
             };
             iface
+                .protocols_mut()
                 .nac_policy
                 .get_or_insert_with(SwitchportNacPolicy::default)
                 .max_reauth_req = Some(count);
@@ -846,6 +860,7 @@ fn lower_ios_authentication_line(tokens: &[&str], iface: &mut NeutralInterface) 
                 return false;
             };
             iface
+                .protocols_mut()
                 .nac_policy
                 .get_or_insert_with(SwitchportNacPolicy::default)
                 .port_control = Some(ctrl);
@@ -853,6 +868,7 @@ fn lower_ios_authentication_line(tokens: &[&str], iface: &mut NeutralInterface) 
         }
         "periodic" if tokens.len() == 2 => {
             iface
+                .protocols_mut()
                 .nac_policy
                 .get_or_insert_with(SwitchportNacPolicy::default)
                 .periodic_reauth = true;
@@ -863,6 +879,7 @@ fn lower_ios_authentication_line(tokens: &[&str], iface: &mut NeutralInterface) 
                 return false;
             };
             iface
+                .protocols_mut()
                 .nac_policy
                 .get_or_insert_with(SwitchportNacPolicy::default)
                 .reauth_period_secs = Some(secs);
@@ -871,6 +888,7 @@ fn lower_ios_authentication_line(tokens: &[&str], iface: &mut NeutralInterface) 
         "priority" if tokens.len() >= 3 => {
             let prio: Vec<String> = tokens[2..].iter().map(|t| t.to_ascii_lowercase()).collect();
             iface
+                .protocols_mut()
                 .nac_policy
                 .get_or_insert_with(SwitchportNacPolicy::default)
                 .auth_priority = prio;
@@ -888,6 +906,7 @@ fn lower_ios_authentication_event(tokens: &[&str], iface: &mut NeutralInterface)
         && tokens[2].eq_ignore_ascii_case("action")
     {
         iface
+            .protocols_mut()
             .nac_policy
             .get_or_insert_with(SwitchportNacPolicy::default)
             .critical_auth_action = Some(tokens[3..].join(" "));
@@ -899,6 +918,7 @@ fn lower_ios_authentication_event(tokens: &[&str], iface: &mut NeutralInterface)
         && tokens[2].eq_ignore_ascii_case("action")
     {
         iface
+            .protocols_mut()
             .nac_policy
             .get_or_insert_with(SwitchportNacPolicy::default)
             .server_alive_action = Some(tokens[3..].join(" "));
@@ -912,6 +932,7 @@ fn lower_ios_authentication_event(tokens: &[&str], iface: &mut NeutralInterface)
         && let Ok(vid) = tokens[4].parse::<u16>()
     {
         iface
+            .protocols_mut()
             .nac_policy
             .get_or_insert_with(SwitchportNacPolicy::default)
             .unauth_vlan = Some(vid);
@@ -930,7 +951,7 @@ pub fn emit_ios_nac_interface_lines(
     iface_id: NodeId,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    let Some(nac) = &iface.nac_policy else {
+    let Some(nac) = iface.nac_policy() else {
         return Ok(());
     };
     if nac.is_empty() {

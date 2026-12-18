@@ -1,7 +1,7 @@
 //! Topology-wide NAT (SNAT, DNAT, NAT64, NAT66, L4 port-forwarding) and
 //! optional load-balancer VIP (`virtual_servers`) query question.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, NatDirection, NatKind, NatRule};
@@ -65,6 +65,7 @@ impl NatRulesQuestion {
 
     /// Executes the topology-wide NAT query over `snapshot`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let columns = vec![
             AnswerColumn::new("node", AnswerColumnType::String),
@@ -92,7 +93,7 @@ impl NatRulesQuestion {
             }
             let mut seen_dnat_names: BTreeSet<&str> = BTreeSet::new();
 
-            for rule in &device.model.nat_rules {
+            for rule in device.neutral.nat_rules() {
                 if self.direction.is_some_and(|dir| rule.direction != dir) {
                     continue;
                 }
@@ -107,11 +108,16 @@ impl NatRulesQuestion {
                     .direction
                     .is_none_or(|dir| dir == NatDirection::Destination)
             {
-                for vs in device.model.virtual_servers.values() {
+                for vs in device
+                    .neutral
+                    .virtual_servers()
+                    .into_iter()
+                    .flat_map(BTreeMap::values)
+                {
                     if seen_dnat_names.contains(vs.name.as_str()) {
                         continue;
                     }
-                    let pool = device.model.lb_pools.get(&vs.pool_name);
+                    let pool = device.neutral.lb_pools().and_then(|m| m.get(&vs.pool_name));
                     let first_member = pool.and_then(|p| p.members.first());
                     let vip_pfx = format_host_prefix(vs.vip);
                     let (translated_pfx, af, translated_port) = match first_member {

@@ -68,24 +68,20 @@ pub fn compute_ldp_tables(
     // 2. Collect loopback /32 FECs for all LDP-enabled routers.
     let mut router_fecs: Vec<(String, IpPrefix, bool)> = Vec::new();
     for (hostname, dev_cfg) in snapshot.devices() {
-        let dev = &dev_cfg.model;
+        let dev = &dev_cfg.neutral;
         let ldp_on = dev
-            .mpls
-            .as_deref()
+            .mpls()
             .and_then(|m| m.ldp.as_ref())
             .is_some_and(|l| l.enabled)
-            || dev.interfaces.values().any(|i| {
-                i.mpls
-                    .as_deref()
-                    .and_then(|m| m.ldp_enabled)
-                    .unwrap_or(false)
-            });
+            || dev
+                .interfaces
+                .values()
+                .any(|i| i.mpls().and_then(|m| m.ldp_enabled).unwrap_or(false));
         if !ldp_on {
             continue;
         }
         let explicit_null = dev
-            .mpls
-            .as_deref()
+            .mpls()
             .and_then(|m| m.ldp.as_ref())
             .is_some_and(|l| l.explicit_null);
         if let Some(IpAddr::V4(rid)) = ted.node_router_id.get(hostname).copied()
@@ -101,9 +97,8 @@ pub fn compute_ldp_tables(
     let mut local_labels: BTreeMap<(String, IpPrefix), u32> = BTreeMap::new();
     for (hostname, dev_cfg) in snapshot.devices() {
         let base = dev_cfg
-            .model
-            .mpls
-            .as_deref()
+            .neutral
+            .mpls()
             .and_then(|m| m.ldp.as_ref())
             .and_then(|l| l.label_range.map(|r| r.start))
             .unwrap_or(DEFAULT_LDP_LABEL_BASE);
@@ -119,18 +114,15 @@ pub fn compute_ldp_tables(
 
     // 4. Populate LDP LFIB & FTN along Algo-0 IGP shortest paths.
     for (hostname, dev_cfg) in snapshot.devices() {
-        let dev = &dev_cfg.model;
+        let dev = &dev_cfg.neutral;
         let has_ldp = dev
-            .mpls
-            .as_deref()
+            .mpls()
             .and_then(|m| m.ldp.as_ref())
             .is_some_and(|l| l.enabled)
-            || dev.interfaces.values().any(|i| {
-                i.mpls
-                    .as_deref()
-                    .and_then(|m| m.ldp_enabled)
-                    .unwrap_or(false)
-            });
+            || dev
+                .interfaces
+                .values()
+                .any(|i| i.mpls().and_then(|m| m.ldp_enabled).unwrap_or(false));
         if !has_ldp {
             continue;
         }
@@ -160,7 +152,7 @@ pub fn compute_ldp_tables(
                     let sync_enabled = dev
                         .interfaces
                         .get(&nh.egress_iface)
-                        .and_then(|i| i.mpls.as_deref())
+                        .and_then(|i| i.mpls())
                         .is_some_and(|m| m.ldp_igp_sync);
                     if !sync_enabled {
                         blackholes.push(LdpBlackhole {

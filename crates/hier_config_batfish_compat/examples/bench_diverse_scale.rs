@@ -1432,11 +1432,14 @@ fn run_acl_scale_once() -> Result<RunOutcome, String> {
             icmp_code: None,
         });
     }
-    cfg.network_object_groups
+    cfg.security_mut()
+        .network_object_groups
         .insert(src_og.name.clone(), src_og.into());
-    cfg.network_object_groups
+    cfg.security_mut()
+        .network_object_groups
         .insert(dst_og.name.clone(), dst_og.into());
-    cfg.service_object_groups
+    cfg.security_mut()
+        .service_object_groups
         .insert(service_group.name.clone(), service_group.into());
 
     let og_acl = IpAccessList {

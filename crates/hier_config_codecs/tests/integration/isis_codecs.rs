@@ -115,8 +115,8 @@ router isis CORE
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::CiscoIos, raw);
-    assert_eq!(lowered.model.isis_processes.len(), 1);
-    let isis = &lowered.model.isis_processes[0];
+    assert_eq!(lowered.neutral.routing.isis_processes.len(), 1);
+    let isis = &lowered.neutral.routing.isis_processes[0];
     assert_eq!(isis.tag, "CORE");
     assert_eq!(isis.area_id(), Some("49.0001"));
     assert_eq!(isis.system_id(), Some("1921.6800.1001"));
@@ -126,12 +126,11 @@ router isis CORE
     assert!(isis.redistribute_static);
 
     let gi1 = lowered
-        .model
+        .neutral
         .interfaces
         .get("GigabitEthernet0/1")
         .expect("Gi0/1")
-        .isis
-        .as_ref()
+        .isis()
         .expect("Gi0/1 isis");
     assert_eq!(gi1.process_tag.as_deref(), Some("CORE"));
     assert_eq!(gi1.level, Some(IsisLevel::Level1));
@@ -146,12 +145,11 @@ router isis CORE
     );
 
     let gi2 = lowered
-        .model
+        .neutral
         .interfaces
         .get("GigabitEthernet0/2")
         .expect("Gi0/2")
-        .isis
-        .as_ref()
+        .isis()
         .expect("Gi0/2 isis");
     assert_eq!(gi2.metric_l1, Some(15));
     assert_eq!(gi2.metric_l2, Some(30));
@@ -189,8 +187,8 @@ router isis UNDERLAY
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::AristaEos, raw);
-    assert_eq!(lowered.model.isis_processes.len(), 1);
-    let isis = &lowered.model.isis_processes[0];
+    assert_eq!(lowered.neutral.routing.isis_processes.len(), 1);
+    let isis = &lowered.neutral.routing.isis_processes[0];
     assert_eq!(isis.tag, "UNDERLAY");
     assert_eq!(isis.area_id(), Some("49.0002"));
     assert_eq!(isis.system_id(), Some("1921.6800.1002"));
@@ -198,12 +196,11 @@ router isis UNDERLAY
     assert!(isis.redistribute_static);
 
     let eth1 = lowered
-        .model
+        .neutral
         .interfaces
         .get("Ethernet1")
         .expect("Ethernet1")
-        .isis
-        .as_ref()
+        .isis()
         .expect("Ethernet1 isis");
     assert_eq!(eth1.process_tag.as_deref(), Some("UNDERLAY"));
     assert_eq!(eth1.level, Some(IsisLevel::Level2));
@@ -238,29 +235,27 @@ set protocols isis interface ge-0/0/0.0 hello-authentication-key JunosIsisSecret
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::JuniperJunos, raw);
-    assert_eq!(lowered.model.isis_processes.len(), 1);
-    let isis = &lowered.model.isis_processes[0];
+    assert_eq!(lowered.neutral.routing.isis_processes.len(), 1);
+    let isis = &lowered.neutral.routing.isis_processes[0];
     assert_eq!(isis.area_id(), Some("49.0002"));
     assert_eq!(isis.system_id(), Some("1921.6800.1003"));
     assert_eq!(isis.level, IsisLevel::Level2);
 
     let lo0 = lowered
-        .model
+        .neutral
         .interfaces
         .get("lo0.0")
         .expect("lo0.0")
-        .isis
-        .as_ref()
+        .isis()
         .expect("lo0.0 isis");
     assert!(lo0.passive);
 
     let ge0 = lowered
-        .model
+        .neutral
         .interfaces
         .get("ge-0/0/0.0")
         .expect("ge-0/0/0.0")
-        .isis
-        .as_ref()
+        .isis()
         .expect("ge-0/0/0.0 isis");
     assert_eq!(ge0.network_type, Some(IsisNetworkType::PointToPoint));
     assert_eq!(ge0.metric_l2, Some(40));
@@ -297,10 +292,10 @@ router isis
  no passive-interface GigabitEthernet0/1
 ";
     let ios = assert_lossless_roundtrip(Platform::CiscoIos, ios_raw);
-    assert_eq!(ios.model.isis_processes[0].vrf, "BLUE");
-    assert!(ios.model.isis_processes[0].passive_interface_default);
+    assert_eq!(ios.neutral.routing.isis_processes[0].vrf, "BLUE");
+    assert!(ios.neutral.routing.isis_processes[0].passive_interface_default);
     assert!(
-        ios.model.isis_processes[0]
+        ios.neutral.routing.isis_processes[0]
             .active_interfaces
             .contains("GigabitEthernet0/1")
     );
@@ -329,13 +324,16 @@ router isis CORE vrf GREEN
 ";
     let eos_tree = Tree::from_str(Platform::AristaEos, eos_raw).expect("parse eos");
     let eos = lower_tree(&eos_tree).expect("lower eos");
-    assert_eq!(eos.model.isis_processes[0].vrf, "GREEN");
-    assert_eq!(eos.model.isis_processes[0].level, IsisLevel::Level1);
-    assert!(eos.model.isis_processes[0].redistribute_connected);
+    assert_eq!(eos.neutral.routing.isis_processes[0].vrf, "GREEN");
+    assert_eq!(
+        eos.neutral.routing.isis_processes[0].level,
+        IsisLevel::Level1
+    );
+    assert!(eos.neutral.routing.isis_processes[0].redistribute_connected);
     let rendered_eos =
         render_tree(&eos, Platform::AristaEos, RenderMode::Strict).expect("render eos");
     let relowered_eos = lower_tree(&rendered_eos.tree).expect("relower eos");
-    assert_eq!(eos.model, relowered_eos.model);
+    assert_eq!(eos.neutral, relowered_eos.neutral);
 
     // Junos level 2 disable (L1-only) + per-interface level disable + bare interface
     let junos_raw = "\
@@ -350,19 +348,20 @@ set protocols isis interface ge-0/0/1.0 level 1 disable
 set protocols isis interface ge-0/0/2.0
 ";
     let junos = assert_lossless_roundtrip(Platform::JuniperJunos, junos_raw);
-    assert_eq!(junos.model.isis_processes[0].level, IsisLevel::Level1);
     assert_eq!(
-        junos.model.interfaces["ge-0/0/0.0"]
-            .isis
-            .as_ref()
+        junos.neutral.routing.isis_processes[0].level,
+        IsisLevel::Level1
+    );
+    assert_eq!(
+        junos.neutral.interfaces["ge-0/0/0.0"]
+            .isis()
             .expect("ge0")
             .level,
         Some(IsisLevel::Level1)
     );
     assert_eq!(
-        junos.model.interfaces["ge-0/0/1.0"]
-            .isis
-            .as_ref()
+        junos.neutral.interfaces["ge-0/0/1.0"]
+            .isis()
             .expect("ge1")
             .level,
         Some(IsisLevel::Level2)

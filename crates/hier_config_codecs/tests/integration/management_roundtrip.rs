@@ -371,7 +371,7 @@ fn all_14_platforms_zero_residual_management_and_vendor_ext_roundtrip() {
                 .lines(lowered.residual.tree.root, false)
         );
         assert!(
-            lowered.model.management.is_some(),
+            lowered.neutral.management.is_some(),
             "expected Ring 1b ManagementConfig populated for {platform:?}"
         );
 
@@ -379,16 +379,16 @@ fn all_14_platforms_zero_residual_management_and_vendor_ext_roundtrip() {
             render_tree(&lowered, platform, RenderMode::Strict).expect("render management config");
         let relowered = lower_tree(&rendered.tree).expect("re-lower rendered management config");
         assert_eq!(
-            relowered.model.management, lowered.model.management,
+            relowered.neutral.management, lowered.neutral.management,
             "Ring 1b ManagementConfig mismatch on round-trip for {platform:?}"
         );
         assert_eq!(
-            relowered.model.vendor_ext, lowered.model.vendor_ext,
+            relowered.vendor_ext, lowered.vendor_ext,
             "Ring 2 VendorExtension mismatch on round-trip for {platform:?}"
         );
 
         // Verify default JSON serialization redacts all synthetic secrets.
-        let json = serde_json::to_string(&lowered.model).expect("serialize model");
+        let json = serde_json::to_string(&lowered.neutral).expect("serialize model");
         assert!(
             !json.contains("SYNTHETIC_"),
             "secret leaked in default JSON for {platform:?}: {json}"
@@ -403,11 +403,11 @@ fn forwarding_only_mode_skips_ring1b_and_ring2_allocation() {
     let fwd = lower_tree_with_opts(&tree, LoweringOptions::forwarding_only())
         .expect("forwarding_only lower");
     assert!(
-        fwd.model.management.is_none(),
+        fwd.neutral.management.is_none(),
         "ForwardingOnly must not allocate ManagementConfig"
     );
     assert!(
-        fwd.model.vendor_ext.is_none(),
+        fwd.vendor_ext.is_none(),
         "ForwardingOnly must not allocate VendorExtension"
     );
 }

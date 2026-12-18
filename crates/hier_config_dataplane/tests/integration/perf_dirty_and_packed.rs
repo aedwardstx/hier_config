@@ -145,19 +145,21 @@ fn parallel_initial_ribs_match_serial_across_32_devices() {
     for i in 0u8..32 {
         let name = format!("dev-{i:02}");
         let mut cfg = NeutralConfig::new();
-        cfg.hostname = Some(name.clone());
+        cfg.system.hostname = Some(name.clone());
 
         let mut eth0 = NeutralInterface::new("Ethernet0");
-        eth0.ipv4_addresses
+        eth0.l3_mut()
+            .ipv4_addresses
             .push(Ipv4Prefix::new(Ipv4Addr::new(10, i, 0, 1), 24).expect("v4"));
         cfg.interfaces.insert(eth0.name.clone(), eth0);
 
         let mut lo0 = NeutralInterface::new("Loopback0");
-        lo0.ipv4_addresses
+        lo0.l3_mut()
+            .ipv4_addresses
             .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, i + 1), 32).expect("lo"));
         cfg.interfaces.insert(lo0.name.clone(), lo0);
 
-        cfg.static_routes.push(StaticRoute {
+        cfg.routing.static_routes.push(StaticRoute {
             prefix: v4_prefix(203, 0, 113, i.wrapping_mul(4), 30),
             next_hop: StaticRouteNextHop::InterfaceAndIp {
                 interface: "Ethernet0".to_string(),
@@ -172,7 +174,7 @@ fn parallel_initial_ribs_match_serial_across_32_devices() {
             color2: None,
             no_resolve: false,
         });
-        cfg.static_routes.push(StaticRoute {
+        cfg.routing.static_routes.push(StaticRoute {
             prefix: v4_prefix(198, 51, 100, i.wrapping_mul(4), 30),
             next_hop: StaticRouteNextHop::Discard,
             vrf: DEFAULT_VRF.to_string(),
@@ -194,7 +196,7 @@ fn parallel_initial_ribs_match_serial_across_32_devices() {
 
     let tracks = TrackEvaluator::new();
     for (name, dev) in snap.devices() {
-        let expected = compute_device_ribs_with_tracks(&dev.model, &tracks);
+        let expected = compute_device_ribs_with_tracks(&dev.neutral, &tracks);
         assert_eq!(dp.device_ribs(name), Some(&expected));
         assert_eq!(
             dp.vrf_rib(name, DEFAULT_VRF),

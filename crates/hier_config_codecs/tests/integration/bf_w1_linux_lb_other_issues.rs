@@ -36,11 +36,14 @@ add all_allowed trusted_nets
 -A INPUT -j DROP
 COMMIT
 ";
-    let model = parse_linux_network_config(cfg).expect("parse ipset + iptables");
+    let model = parse_linux_network_config(cfg)
+        .expect("parse ipset + iptables")
+        .neutral;
 
     let trusted = model
-        .network_object_groups
-        .get("trusted_nets")
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get("trusted_nets"))
         .expect("trusted_nets object group");
     assert_eq!(
         trusted.prefixes,
@@ -50,14 +53,15 @@ COMMIT
         ]
     );
     let all_allowed = model
-        .network_object_groups
-        .get("all_allowed")
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get("all_allowed"))
         .expect("all_allowed list:set");
     assert_eq!(all_allowed.nested_groups, vec!["trusted_nets".to_string()]);
 
     let input_acl = model
-        .ipv4_acls
-        .get("iptables_input")
+        .ipv4_acls()
+        .and_then(|m| m.get("iptables_input"))
         .expect("iptables_input");
     assert_eq!(input_acl.lines.len(), 2);
     assert_eq!(
@@ -67,8 +71,8 @@ COMMIT
     assert_eq!(input_acl.lines[0].action, AclAction::Permit);
 
     let fwd_acl = model
-        .ipv4_acls
-        .get("iptables_forward")
+        .ipv4_acls()
+        .and_then(|m| m.get("iptables_forward"))
         .expect("iptables_forward");
     assert_eq!(
         fwd_acl.lines[0].src_object_group.as_deref(),
@@ -80,6 +84,7 @@ COMMIT
     );
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn bf_8965_linux_nftables_json_and_text_rulesets() {
     let nft_json = r#"{
@@ -138,15 +143,21 @@ fn bf_8965_linux_nftables_json_and_text_rulesets() {
             }}
         ]
     }"#;
-    let model = parse_linux_network_config(nft_json).expect("parse nft json");
-    assert!(model.firewall_sessions.enabled);
+    let model = parse_linux_network_config(nft_json)
+        .expect("parse nft json")
+        .neutral;
+    assert!(model.firewall_sessions().enabled);
     let grp = model
-        .network_object_groups
-        .get("admin_cidrs")
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get("admin_cidrs"))
         .expect("admin_cidrs");
     assert_eq!(grp.prefixes.len(), 2);
 
-    let acl = model.ipv4_acls.get("nft_input").expect("nft_input");
+    let acl = model
+        .ipv4_acls()
+        .and_then(|m| m.get("nft_input"))
+        .expect("nft_input");
     assert_eq!(acl.lines.len(), 3); // ct accept + admin_cidrs accept + default drop policy
     assert_eq!(
         acl.lines[1].src_object_group.as_deref(),
@@ -155,11 +166,11 @@ fn bf_8965_linux_nftables_json_and_text_rulesets() {
     assert_eq!(acl.lines[1].dst_ports.len(), 2);
     assert_eq!(acl.lines[2].action, AclAction::Deny);
 
-    assert_eq!(model.nat_rules.len(), 2);
-    assert_eq!(model.nat_rules[0].direction, NatDirection::Destination);
-    assert_eq!(model.nat_rules[0].match_port, Some(80));
-    assert_eq!(model.nat_rules[0].translated_port, Some(8080));
-    assert!(model.nat_rules[1].overload);
+    assert_eq!(model.nat_rules().len(), 2);
+    assert_eq!(model.nat_rules()[0].direction, NatDirection::Destination);
+    assert_eq!(model.nat_rules()[0].match_port, Some(80));
+    assert_eq!(model.nat_rules()[0].translated_port, Some(8080));
+    assert!(model.nat_rules()[1].overload);
 
     let nft_text = "\
 table ip filter {
@@ -174,11 +185,18 @@ table ip filter {
     }
 }
 ";
-    let text_model = parse_linux_network_config(nft_text).expect("parse nft text");
-    assert!(text_model.network_object_groups.contains_key("corp_nets"));
+    let text_model = parse_linux_network_config(nft_text)
+        .expect("parse nft text")
+        .neutral;
+    assert!(
+        text_model
+            .security
+            .as_deref()
+            .is_some_and(|s| s.network_object_groups.contains_key("corp_nets"))
+    );
     let fwd = text_model
-        .ipv4_acls
-        .get("nft_forward")
+        .ipv4_acls()
+        .and_then(|m| m.get("nft_forward"))
         .expect("nft_forward");
     assert_eq!(fwd.lines.len(), 3);
     assert_eq!(fwd.lines[1].src_object_group.as_deref(), Some("corp_nets"));
@@ -195,8 +213,9 @@ ip route 10.99.0.0/16 192.0.2.1 250
 ip route 10.99.0.0/16 192.0.2.2 20
 ";
     let model = parse_frr_cumulus_sonic_config(cfg);
-    assert_eq!(model.static_routes.len(), 2);
+    assert_eq!(model.routing.static_routes.len(), 2);
     let r1 = model
+        .routing
         .static_routes
         .iter()
         .find(|r| {
@@ -224,7 +243,7 @@ router bgp 65001
 !
 ";
     let model = parse_frr_cumulus_sonic_config(cfg);
-    let bgp = &model.bgp_processes[0];
+    let bgp = &model.routing.bgp_processes[0];
     assert!(bgp.peer_groups.contains_key("SPINE"));
     assert_eq!(bgp.peer_groups["SPINE"].remote_as, Some(65000));
     let n1 = bgp
@@ -252,7 +271,7 @@ net add bgp network 10.200.0.0/24
     assert_eq!(swp1.mtu, Some(9216));
     assert_eq!(swp1.description.as_deref(), Some("uplink-to-spine1"));
     assert!(
-        model.bgp_processes[0]
+        model.routing.bgp_processes[0]
             .networks
             .contains(&"10.200.0.0/24".parse::<IpPrefix>().expect("pfx"))
     );
@@ -272,7 +291,7 @@ iface bond1
 ";
     let model = parse_frr_cumulus_sonic_config(cfg);
     assert!(model.vrfs.contains_key("mgmt"));
-    let mlag = model.mlag.as_ref().expect("mlag domain");
+    let mlag = model.mlag().expect("mlag domain");
     assert_eq!(mlag.domain_id, "44:38:39:ff:00:01");
     assert_eq!(mlag.peer_link.as_deref(), Some("peerlink.4094"));
     assert_eq!(
@@ -295,14 +314,14 @@ interface vlan10-v0 vrf tenant1
     let model = parse_frr_cumulus_sonic_config(cfg);
     let i1 = model.interfaces.get("vlan10").expect("vlan10");
     let i2 = model.interfaces.get("vlan10-v0").expect("vlan10-v0");
-    assert_eq!(i1.vrf.as_deref(), Some("tenant1"));
-    assert_eq!(i2.vrf.as_deref(), Some("tenant1"));
+    assert_eq!(i1.vrf(), Some("tenant1"));
+    assert_eq!(i2.vrf(), Some("tenant1"));
     assert_eq!(
-        i1.ipv4_addresses,
+        i1.ipv4_addresses(),
         vec!["10.10.10.2/24".parse::<Ipv4Prefix>().expect("p1")]
     );
     assert_eq!(
-        i2.ipv4_addresses,
+        i2.ipv4_addresses(),
         vec!["10.10.10.1/24".parse::<Ipv4Prefix>().expect("p2")]
     );
 }
@@ -319,9 +338,9 @@ router bgp 65010
 !
 ";
     let model = parse_frr_cumulus_sonic_config(cfg);
-    assert!(model.bgp_processes[0].multipath_relax);
-    assert!(model.bgp_processes[0].deterministic_med);
-    let nbr = &model.bgp_processes[0].neighbors[&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))];
+    assert!(model.routing.bgp_processes[0].multipath_relax);
+    assert!(model.routing.bgp_processes[0].deterministic_med);
+    let nbr = &model.routing.bgp_processes[0].neighbors[&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))];
     assert!(nbr.default_originate);
     assert_eq!(nbr.default_originate_route_map.as_deref(), Some("ORIG_DEF"));
 
@@ -332,8 +351,8 @@ router bgp 65010
 !
 ";
     let ov_model = parse_frr_cumulus_sonic_config(override_no_det);
-    assert!(ov_model.bgp_processes[0].multipath_relax);
-    assert!(!ov_model.bgp_processes[0].deterministic_med);
+    assert!(ov_model.routing.bgp_processes[0].multipath_relax);
+    assert!(!ov_model.routing.bgp_processes[0].deterministic_med);
 
     let traditional = "\
 frr defaults traditional
@@ -341,8 +360,8 @@ router bgp 65010
 !
 ";
     let trad_model = parse_frr_cumulus_sonic_config(traditional);
-    assert!(!trad_model.bgp_processes[0].multipath_relax);
-    assert!(!trad_model.bgp_processes[0].deterministic_med);
+    assert!(!trad_model.routing.bgp_processes[0].multipath_relax);
+    assert!(!trad_model.routing.bgp_processes[0].deterministic_med);
 }
 
 #[test]
@@ -357,14 +376,23 @@ router bgp 65001
 !
 ";
     let model = parse_frr_cumulus_sonic_config(cfg);
-    let cl = model.community_lists.get("GSHUT").expect("GSHUT");
+    let cl = model.policy.community_lists.get("GSHUT").expect("GSHUT");
     assert_eq!(cl.entries[0].communities, vec!["65535:0".to_string()]);
-    let rm = model.route_policies.get("SET_GSHUT").expect("SET_GSHUT");
+    let rm = model
+        .policy
+        .route_policies
+        .get("SET_GSHUT")
+        .expect("SET_GSHUT");
     assert_eq!(
         rm.statements[0].add_communities,
         vec!["65535:0".to_string()]
     );
-    assert!(model.route_policies.contains_key("GRACEFUL_SHUTDOWN"));
+    assert!(
+        model
+            .policy
+            .route_policies
+            .contains_key("GRACEFUL_SHUTDOWN")
+    );
 }
 
 #[test]
@@ -413,7 +441,11 @@ router bgp 65001
 ";
     let model = parse_frr_cumulus_sonic_config(cfg);
     assert!(model.interfaces.contains_key("peerlink.4096"));
-    assert!(model.bgp_processes[0].peer_groups.contains_key("UNDERLAY"));
+    assert!(
+        model.routing.bgp_processes[0]
+            .peer_groups
+            .contains_key("UNDERLAY")
+    );
 }
 
 #[test]
@@ -434,12 +466,16 @@ router bgp 65001
     let mut model = NeutralConfig::new();
     parse_a10_slb(cfg, &mut model);
 
-    let apl = model.as_path_lists.get("ALLOW_65002").expect("ALLOW_65002");
+    let apl = model
+        .policy
+        .as_path_lists
+        .get("ALLOW_65002")
+        .expect("ALLOW_65002");
     assert!(apl.matches(&[65002]));
     assert!(apl.matches(&[65001, 65002, 65003]));
     assert!(!apl.matches(&[65001, 65003]));
 
-    let bgp = &model.bgp_processes[0];
+    let bgp = &model.routing.bgp_processes[0];
     assert!(bgp.multipath_relax);
     assert!(bgp.bestpath_med_missing_as_worst);
     assert_eq!(bgp.default_local_preference, Some(150));
@@ -490,10 +526,16 @@ ltm virtual /Common/app-vip {
     let mut model = NeutralConfig::new();
     parse_f5_bigip_lb(cfg, &mut model);
     assert_eq!(
-        model.lb_pools["app-pool"].health_monitor.as_deref(),
+        model.lb_pools().unwrap()["app-pool"]
+            .health_monitor
+            .as_deref(),
         Some("gateway_icmp")
     );
-    assert!(model.virtual_servers.contains_key("app-vip"));
+    assert!(
+        model
+            .virtual_servers()
+            .is_some_and(|m| m.contains_key("app-vip"))
+    );
 
     // Built-in monitor/profile/persistence are defined (not flagged undefined) AND referenced.
     for expected in [
@@ -507,11 +549,18 @@ ltm virtual /Common/app-vip {
             expected,
         );
         assert!(
-            model.defined_structures.contains(&id),
+            model
+                .defined_structures
+                .as_deref()
+                .is_some_and(|s| s.contains(&id)),
             "expected defined structure {expected}"
         );
         assert!(
-            model.structure_references.iter().any(|r| r.target == id),
+            model
+                .structure_references
+                .iter()
+                .flat_map(|v| v.iter())
+                .any(|r| r.target == id),
             "expected structure reference {expected}"
         );
     }
@@ -554,22 +603,25 @@ ltm virtual /Common/vip_snatpool {
     let mut model = NeutralConfig::new();
     parse_f5_bigip_lb(cfg, &mut model);
 
-    assert_eq!(model.virtual_servers["vip_automap"].snat, SnatMode::Automap);
     assert_eq!(
-        model.virtual_servers["vip_automap"].vip,
+        model.virtual_servers().unwrap()["vip_automap"].snat,
+        SnatMode::Automap
+    );
+    assert_eq!(
+        model.virtual_servers().unwrap()["vip_automap"].vip,
         IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20))
     );
     assert_eq!(
-        model.virtual_servers["vip_snatpool"].snat,
+        model.virtual_servers().unwrap()["vip_snatpool"].snat,
         SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)))
     );
-    assert!(model.nat_rules.iter().any(|r| {
+    assert!(model.nat_rules().iter().any(|r| {
         r.name == "f5-snat-automap-vip_automap"
             && r.direction == NatDirection::Source
             && r.kind == NatKind::DynamicPool
             && r.overload
     }));
-    assert!(model.nat_rules.iter().any(|r| {
+    assert!(model.nat_rules().iter().any(|r| {
         r.direction == NatDirection::Source && r.pool_name.as_deref() == Some("snat_ext")
     }));
 }
@@ -603,9 +655,9 @@ router bgp 65001
 !
 ";
     let model = parse_f5_tmsh_config(cfg);
-    assert!(model.prefix_lists.contains_key("EXPORT_VIPS"));
-    assert!(model.route_policies.contains_key("TO_UPSTREAM"));
-    let bgp = &model.bgp_processes[0];
+    assert!(model.policy.prefix_lists.contains_key("EXPORT_VIPS"));
+    assert!(model.policy.route_policies.contains_key("TO_UPSTREAM"));
+    let bgp = &model.routing.bgp_processes[0];
     assert_eq!(bgp.local_as, 65001);
     assert!(bgp.redistribute_static);
     assert_eq!(
@@ -640,26 +692,44 @@ router ospf 1
 ";
     let tree = Tree::from_str(Platform::ArubaAoscx, aoscx).expect("parse aoscx");
     let lowered = lower_tree(&tree).expect("lower aoscx");
-    assert_eq!(lowered.model.hostname.as_deref(), Some("aoscx-core-01"));
-    assert_eq!(lowered.model.ipv4_acls["EDGE_IN"].lines.len(), 2);
     assert_eq!(
-        lowered.model.interfaces["1/1/1"]
-            .ingress_ipv4_acl
-            .as_deref(),
+        lowered.neutral.system.hostname.as_deref(),
+        Some("aoscx-core-01")
+    );
+    assert_eq!(
+        lowered.neutral.ipv4_acls().unwrap()["EDGE_IN"].lines.len(),
+        2
+    );
+    assert_eq!(
+        lowered.neutral.interfaces["1/1/1"].ingress_ipv4_acl(),
         Some("EDGE_IN")
     );
-    assert_eq!(lowered.model.ospf_processes.len(), 1);
+    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
     assert_eq!(
-        lowered.model.ospf_processes[0].interface_areas.get("1/1/1"),
+        lowered.neutral.routing.ospf_processes[0]
+            .interface_areas
+            .get("1/1/1"),
         Some(&0)
     );
-    assert!(lowered.model.prefix_lists.contains_key("CORP_NETS"));
+    assert!(
+        lowered
+            .neutral
+            .policy
+            .prefix_lists
+            .contains_key("CORP_NETS")
+    );
 
     let rendered = render_tree(&lowered, Platform::ArubaAoscx, RenderMode::Strict).expect("render");
     let relowered = lower_tree(&rendered.tree).expect("relower");
-    assert_eq!(relowered.model.ipv4_acls, lowered.model.ipv4_acls);
-    assert_eq!(relowered.model.ospf_processes, lowered.model.ospf_processes);
-    assert_eq!(relowered.model.prefix_lists, lowered.model.prefix_lists);
+    assert_eq!(relowered.neutral.ipv4_acls(), lowered.neutral.ipv4_acls());
+    assert_eq!(
+        relowered.neutral.routing.ospf_processes,
+        lowered.neutral.routing.ospf_processes
+    );
+    assert_eq!(
+        relowered.neutral.policy.prefix_lists,
+        lowered.neutral.policy.prefix_lists
+    );
 
     let aos_s = "\
 hostname \"aruba-sw-01\"
@@ -672,14 +742,18 @@ vlan 10
 ";
     let s_tree = Tree::from_str(Platform::ArubaAoscx, aos_s).expect("parse arubaos-s");
     let s_lowered = lower_tree(&s_tree).expect("lower arubaos-s");
-    assert_eq!(s_lowered.model.hostname.as_deref(), Some("aruba-sw-01"));
     assert_eq!(
-        s_lowered.model.interfaces["1"].bundle_id.as_deref(),
-        Some("trk1")
+        s_lowered.neutral.system.hostname.as_deref(),
+        Some("aruba-sw-01")
     );
-    assert_eq!(s_lowered.model.interfaces["3"].access_vlan, Some(10));
-    assert!(s_lowered.model.interfaces["5"].allowed_vlans.contains(&10));
-    assert!(s_lowered.model.interfaces.contains_key("vlan 10"));
+    assert_eq!(s_lowered.neutral.interfaces["1"].bundle_id(), Some("trk1"));
+    assert_eq!(s_lowered.neutral.interfaces["3"].access_vlan(), Some(10));
+    assert!(
+        s_lowered.neutral.interfaces["5"]
+            .allowed_vlans()
+            .is_some_and(|v| v.contains(&10))
+    );
+    assert!(s_lowered.neutral.interfaces.contains_key("vlan 10"));
 }
 
 #[test]
@@ -721,51 +795,58 @@ bgp 65001
 ";
     let tree = Tree::from_str(Platform::HuaweiVrp, cfg).expect("parse vrp");
     let lowered = lower_tree(&tree).expect("lower vrp");
-    assert_eq!(lowered.model.hostname.as_deref(), Some("huawei-core-01"));
-    assert!(lowered.model.vlans.contains_key(&10));
-    assert!(lowered.model.vlans.contains_key(&22));
     assert_eq!(
-        lowered.model.stp.as_ref().map(|s| s.mode),
+        lowered.neutral.system.hostname.as_deref(),
+        Some("huawei-core-01")
+    );
+    assert!(lowered.neutral.vlans().is_some_and(|m| m.contains_key(&10)));
+    assert!(lowered.neutral.vlans().is_some_and(|m| m.contains_key(&22)));
+    assert_eq!(
+        lowered.neutral.stp().map(|s| s.mode),
         Some(StpMode::RapidPvst)
     );
     assert_eq!(
-        lowered.model.interfaces["GigabitEthernet0/0/1"].switchport_mode,
+        lowered.neutral.interfaces["GigabitEthernet0/0/1"].switchport_mode(),
         Some(SwitchportMode::Trunk)
     );
     assert_eq!(
-        lowered.model.interfaces["GigabitEthernet0/0/1"]
+        lowered.neutral.interfaces["GigabitEthernet0/0/1"]
             .bundle_id
             .as_deref(),
         Some("Eth-Trunk1")
     );
+    assert_eq!(lowered.neutral.interfaces["Vlanif10"].vrf(), Some("CORP"));
     assert_eq!(
-        lowered.model.interfaces["Vlanif10"].vrf.as_deref(),
-        Some("CORP")
-    );
-    assert_eq!(
-        lowered.model.interfaces["Vlanif10"]
-            .ingress_ipv4_acl
-            .as_deref(),
+        lowered.neutral.interfaces["Vlanif10"].ingress_ipv4_acl(),
         Some("3001")
     );
-    assert_eq!(lowered.model.ipv4_acls["3001"].lines.len(), 2);
+    assert_eq!(lowered.neutral.ipv4_acls().unwrap()["3001"].lines.len(), 2);
     assert_eq!(
-        lowered.model.ipv4_acls["3001"].lines[0].protocol,
+        lowered.neutral.ipv4_acls().unwrap()["3001"].lines[0].protocol,
         IpProtocol::Tcp
     );
-    assert_eq!(lowered.model.static_routes.len(), 1);
-    assert_eq!(lowered.model.ospf_processes.len(), 1);
-    assert_eq!(lowered.model.bgp_processes.len(), 1);
+    assert_eq!(lowered.neutral.routing.static_routes.len(), 1);
+    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
+    assert_eq!(lowered.neutral.routing.bgp_processes.len(), 1);
 
     let rendered = render_tree(&lowered, Platform::HuaweiVrp, RenderMode::Strict).expect("render");
     let relowered = lower_tree(&rendered.tree).expect("relower");
-    assert_eq!(relowered.model.vlans, lowered.model.vlans);
-    assert_eq!(relowered.model.vrfs, lowered.model.vrfs);
-    assert_eq!(relowered.model.interfaces, lowered.model.interfaces);
-    assert_eq!(relowered.model.ipv4_acls, lowered.model.ipv4_acls);
-    assert_eq!(relowered.model.static_routes, lowered.model.static_routes);
-    assert_eq!(relowered.model.ospf_processes, lowered.model.ospf_processes);
-    assert_eq!(relowered.model.bgp_processes, lowered.model.bgp_processes);
+    assert_eq!(relowered.neutral.vlans(), lowered.neutral.vlans());
+    assert_eq!(relowered.neutral.vrfs, lowered.neutral.vrfs);
+    assert_eq!(relowered.neutral.interfaces, lowered.neutral.interfaces);
+    assert_eq!(relowered.neutral.ipv4_acls(), lowered.neutral.ipv4_acls());
+    assert_eq!(
+        relowered.neutral.routing.static_routes,
+        lowered.neutral.routing.static_routes
+    );
+    assert_eq!(
+        relowered.neutral.routing.ospf_processes,
+        lowered.neutral.routing.ospf_processes
+    );
+    assert_eq!(
+        relowered.neutral.routing.bgp_processes,
+        lowered.neutral.routing.bgp_processes
+    );
 }
 
 #[test]
@@ -806,37 +887,53 @@ bgp 65100
 ";
     let tree = Tree::from_str(Platform::HpComware5, cfg).expect("parse comware");
     let lowered = lower_tree(&tree).expect("lower comware");
-    assert_eq!(lowered.model.hostname.as_deref(), Some("h3c-dist-01"));
-    assert_eq!(lowered.model.vlans[&10].name.as_deref(), Some("USERS"));
-    assert!(lowered.model.vlans.contains_key(&21));
     assert_eq!(
-        lowered.model.interfaces["GigabitEthernet1/0/1"].access_vlan,
+        lowered.neutral.system.hostname.as_deref(),
+        Some("h3c-dist-01")
+    );
+    assert_eq!(
+        lowered.neutral.vlans().unwrap()[&10].name.as_deref(),
+        Some("USERS")
+    );
+    assert!(lowered.neutral.vlans().is_some_and(|m| m.contains_key(&21)));
+    assert_eq!(
+        lowered.neutral.interfaces["GigabitEthernet1/0/1"].access_vlan(),
         Some(10)
     );
     assert_eq!(
-        lowered.model.interfaces["GigabitEthernet1/0/1"]
+        lowered.neutral.interfaces["GigabitEthernet1/0/1"]
             .bundle_id
             .as_deref(),
         Some("Bridge-Aggregation1")
     );
     assert_eq!(
-        lowered.model.interfaces["Vlan-interface10"]
-            .ingress_ipv4_acl
-            .as_deref(),
+        lowered.neutral.interfaces["Vlan-interface10"].ingress_ipv4_acl(),
         Some("CORP_ACL")
     );
-    assert_eq!(lowered.model.ipv4_acls["CORP_ACL"].lines.len(), 2);
-    assert_eq!(lowered.model.static_routes.len(), 1);
-    assert_eq!(lowered.model.ospf_processes.len(), 1);
-    assert_eq!(lowered.model.bgp_processes.len(), 1);
+    assert_eq!(
+        lowered.neutral.ipv4_acls().unwrap()["CORP_ACL"].lines.len(),
+        2
+    );
+    assert_eq!(lowered.neutral.routing.static_routes.len(), 1);
+    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
+    assert_eq!(lowered.neutral.routing.bgp_processes.len(), 1);
 
     let rendered = render_tree(&lowered, Platform::HpComware5, RenderMode::Strict).expect("render");
     let relowered = lower_tree(&rendered.tree).expect("relower");
-    assert_eq!(relowered.model.vlans, lowered.model.vlans);
-    assert_eq!(relowered.model.vrfs, lowered.model.vrfs);
-    assert_eq!(relowered.model.interfaces, lowered.model.interfaces);
-    assert_eq!(relowered.model.ipv4_acls, lowered.model.ipv4_acls);
-    assert_eq!(relowered.model.static_routes, lowered.model.static_routes);
-    assert_eq!(relowered.model.ospf_processes, lowered.model.ospf_processes);
-    assert_eq!(relowered.model.bgp_processes, lowered.model.bgp_processes);
+    assert_eq!(relowered.neutral.vlans(), lowered.neutral.vlans());
+    assert_eq!(relowered.neutral.vrfs, lowered.neutral.vrfs);
+    assert_eq!(relowered.neutral.interfaces, lowered.neutral.interfaces);
+    assert_eq!(relowered.neutral.ipv4_acls(), lowered.neutral.ipv4_acls());
+    assert_eq!(
+        relowered.neutral.routing.static_routes,
+        lowered.neutral.routing.static_routes
+    );
+    assert_eq!(
+        relowered.neutral.routing.ospf_processes,
+        lowered.neutral.routing.ospf_processes
+    );
+    assert_eq!(
+        relowered.neutral.routing.bgp_processes,
+        lowered.neutral.routing.bgp_processes
+    );
 }

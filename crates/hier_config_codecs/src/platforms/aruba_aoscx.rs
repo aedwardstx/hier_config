@@ -47,6 +47,7 @@ impl PlatformCodec for ArubaAoscxCodec {
     fn lower(
         &self,
         canonical_tree: &Tree,
+        _vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
         consumed: &mut ConsumedNodes,
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
@@ -55,17 +56,21 @@ impl PlatformCodec for ArubaAoscxCodec {
             lower_aoscx_root_node(canonical_tree, child_id, &mut model, consumed);
         }
 
-        model.structure_references.sort_by(|a, b| {
+        model.structure_references_mut().sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
         });
 
         Ok(model)
     }
 
-    fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError> {
+    fn emit(
+        &self,
+        model: &NeutralConfig,
+        vendor_ext: Option<&hier_config_ir::VendorExtension>,
+    ) -> Result<Tree, RenderError> {
         let mut tree = Tree::for_platform(Platform::ArubaAoscx);
 
-        if let Some(hostname) = &model.hostname {
+        if let Some(hostname) = &model.system.hostname {
             tree.add_child(tree.root, &format!("hostname {hostname}"), false, false)?;
         }
 
@@ -79,7 +84,7 @@ impl PlatformCodec for ArubaAoscxCodec {
         emit_aoscx_static_routes(&mut tree, model)?;
         emit_aoscx_ospf(&mut tree, model)?;
         emit_aoscx_bgp(&mut tree, model)?;
-        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
 
         Ok(tree)
     }
@@ -266,7 +271,7 @@ fn lower_aoscx_root_node(
         && node.is_leaf()
         && !host.is_empty()
     {
-        model.hostname = Some(host.to_string());
+        model.system.hostname = Some(host.to_string());
         consumed.mark(child_id);
     } else if let Some(rest) = text.strip_prefix("vrf ") {
         lower_aoscx_vrf_stanza(tree, child_id, rest.trim(), model, consumed);
@@ -295,7 +300,11 @@ fn lower_aoscx_root_node(
     } else if text == "vsx" {
         lower_aoscx_vsx_stanza(tree, child_id, model, consumed);
     } else if (text == "vsx-sync" || text.starts_with("vsx-sync ")) && node.is_leaf() {
-        model.mlag.get_or_insert_with(MlagDomain::default).domain_id = text.to_string();
+        model
+            .switching_mut()
+            .mlag
+            .get_or_insert_with(MlagDomain::default)
+            .domain_id = text.to_string();
         consumed.mark(child_id);
     } else if node.is_leaf() && lower_aoscx_stp_global_line(text, model) {
         consumed.mark(child_id);
@@ -317,13 +326,14 @@ fn lower_aoscx_vlan_stanza(
         return;
     }
 
-    let vlan = model
+    model
+        .defined_structures_mut()
+        .insert(StructureId::new(StructureKind::Vlan, vlan_id.to_string()));
+    model
+        .switching_mut()
         .vlans
         .entry(vlan_id)
         .or_insert_with(|| NeutralVlan::new(vlan_id));
-    model
-        .defined_structures
-        .insert(StructureId::new(StructureKind::Vlan, vlan_id.to_string()));
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
@@ -342,19 +352,28 @@ fn lower_aoscx_vlan_stanza(
         }
         let text = child.text.trim();
         if let Some(name) = text.strip_prefix("name ").map(str::trim) {
-            vlan.name = Some(name.trim_matches('"').to_string());
+            if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
+                vlan.name = Some(name.trim_matches('"').to_string());
+            }
             consumed.mark(cid);
         } else if text == "shutdown" || text == "disable" {
-            vlan.active = false;
+            if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
+                vlan.active = false;
+            }
             consumed.mark(cid);
         } else if text == "no shutdown" {
-            vlan.active = true;
+            if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
+                vlan.active = true;
+            }
             consumed.mark(cid);
         } else if text == "vsx-sync" {
-            let mlag = model.mlag.get_or_insert_with(|| MlagDomain {
-                domain_id: "vsx-sync".to_string(),
-                ..MlagDomain::default()
-            });
+            let mlag = model
+                .switching_mut()
+                .mlag
+                .get_or_insert_with(|| MlagDomain {
+                    domain_id: "vsx-sync".to_string(),
+                    ..MlagDomain::default()
+                });
             if mlag.domain_id.is_empty() || mlag.domain_id == "vsx" {
                 mlag.domain_id = "vsx-sync".to_string();
             }
@@ -366,8 +385,8 @@ fn lower_aoscx_vlan_stanza(
                 .interfaces
                 .entry(svi_name.clone())
                 .or_insert_with(|| NeutralInterface::new(&svi_name));
-            if !svi.ipv4_addresses.contains(&prefix) {
-                svi.ipv4_addresses.push(prefix);
+            if !svi.ipv4_addresses().contains(&prefix) {
+                svi.l3_mut().ipv4_addresses.push(prefix);
             }
             consumed.mark(cid);
         } else if let Some(ports_s) = text.strip_prefix("untagged ") {
@@ -376,8 +395,8 @@ fn lower_aoscx_vlan_stanza(
                     .interfaces
                     .entry(port.clone())
                     .or_insert_with(|| NeutralInterface::new(&port));
-                p.switchport_mode = Some(SwitchportMode::Access);
-                p.access_vlan = Some(vlan_id);
+                p.l2_mut().mode = Some(SwitchportMode::Access);
+                p.l2_mut().access_vlan = Some(vlan_id);
             }
             consumed.mark(cid);
         } else if let Some(ports_s) = text.strip_prefix("tagged ") {
@@ -386,8 +405,8 @@ fn lower_aoscx_vlan_stanza(
                     .interfaces
                     .entry(port.clone())
                     .or_insert_with(|| NeutralInterface::new(&port));
-                p.switchport_mode = Some(SwitchportMode::Trunk);
-                p.allowed_vlans.insert(vlan_id);
+                p.l2_mut().mode = Some(SwitchportMode::Trunk);
+                p.l2_mut().allowed_vlans.insert(vlan_id);
             }
             consumed.mark(cid);
         } else {
@@ -405,10 +424,13 @@ fn lower_aoscx_vsx_stanza(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let mlag = model.mlag.get_or_insert_with(|| MlagDomain {
-        domain_id: "vsx".to_string(),
-        ..MlagDomain::default()
-    });
+    let mlag = model
+        .switching_mut()
+        .mlag
+        .get_or_insert_with(|| MlagDomain {
+            domain_id: "vsx".to_string(),
+            ..MlagDomain::default()
+        });
     if mlag.domain_id.is_empty() {
         mlag.domain_id = "vsx".to_string();
     }
@@ -459,6 +481,7 @@ fn lower_aoscx_vsx_stanza(
 fn lower_aoscx_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
     if text == "no spanning-tree" {
         let stp = model
+            .switching_mut()
             .stp
             .get_or_insert_with(|| StpConfig::new(StpMode::Disabled));
         stp.mode = StpMode::Disabled;
@@ -466,6 +489,7 @@ fn lower_aoscx_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
     }
     if text == "spanning-tree" {
         model
+            .switching_mut()
             .stp
             .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
         return true;
@@ -483,7 +507,10 @@ fn lower_aoscx_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
                 "none" | "disabled" => StpMode::Disabled,
                 _ => return false,
             };
-            let stp = model.stp.get_or_insert_with(|| StpConfig::new(mode));
+            let stp = model
+                .switching_mut()
+                .stp
+                .get_or_insert_with(|| StpConfig::new(mode));
             stp.mode = mode;
             true
         }
@@ -492,6 +519,7 @@ fn lower_aoscx_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
                 return false;
             };
             let stp = model
+                .switching_mut()
                 .stp
                 .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
             stp.bridge_priority = Some(prio);
@@ -502,6 +530,7 @@ fn lower_aoscx_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
                 return false;
             };
             let stp = model
+                .switching_mut()
                 .stp
                 .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
             for vid in vlans {
@@ -519,6 +548,7 @@ fn lower_aoscx_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
                 return false;
             };
             let stp = model
+                .switching_mut()
                 .stp
                 .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
             for vid in vlans {
@@ -556,10 +586,13 @@ fn lower_aoscx_interface_stanza(
     }
 
     let name = if let Some((lag_id, canonical_lag)) = parse_aoscx_mc_lag(trimmed) {
-        let mlag = model.mlag.get_or_insert_with(|| MlagDomain {
-            domain_id: "vsx".to_string(),
-            ..MlagDomain::default()
-        });
+        let mlag = model
+            .switching_mut()
+            .mlag
+            .get_or_insert_with(|| MlagDomain {
+                domain_id: "vsx".to_string(),
+                ..MlagDomain::default()
+            });
         if mlag.domain_id.is_empty() {
             mlag.domain_id = "vsx".to_string();
         }
@@ -570,7 +603,7 @@ fn lower_aoscx_interface_stanza(
     };
 
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Interface, &name));
     let iface = model
         .interfaces
@@ -606,8 +639,8 @@ fn lower_aoscx_interface_stanza(
     if all_consumed {
         consumed.mark(node_id);
     }
-    let iface_vrf = iface.vrf.clone().unwrap_or_else(|| DEFAULT_VRF.to_string());
-    model.structure_references.extend(refs);
+    let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
+    model.structure_references_mut().extend(refs);
     for (pid, area_opt, cost_opt, passive) in ospf_bindings {
         let proc = ensure_aoscx_ospf(model, &pid, &iface_vrf);
         if let Some(area) = area_opt {
@@ -645,7 +678,7 @@ fn lower_aoscx_interface_l3_leaf(
     refs: &mut Vec<StructureRef>,
 ) -> bool {
     if let Some(desc) = text.strip_prefix("description ") {
-        iface.description = Some(desc.trim().to_string());
+        iface.set_description(desc.trim().to_string());
         return true;
     }
     if text == "shutdown" || text == "disable" {
@@ -659,7 +692,7 @@ fn lower_aoscx_interface_l3_leaf(
     if let Some(vrf_s) = text.strip_prefix("vrf attach ") {
         let vrf = vrf_s.trim();
         if !vrf.is_empty() {
-            iface.vrf = Some(vrf.to_string());
+            iface.l3_mut().vrf = Some(vrf.to_string());
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, vrf),
                 context: format!("interface {iface_name} vrf"),
@@ -675,13 +708,13 @@ fn lower_aoscx_interface_l3_leaf(
         return true;
     }
     if let Some(prefix) = parse_ipv4_cmd(text) {
-        iface.ipv4_addresses.push(prefix);
+        iface.l3_mut().ipv4_addresses.push(prefix);
         return true;
     }
     if let Some(rest) = text.strip_prefix("ipv6 address ")
         && let Ok(prefix) = rest.trim().parse::<Ipv6Prefix>()
     {
-        iface.ipv6_addresses.push(prefix);
+        iface.l3_mut().ipv6_addresses.push(prefix);
         return true;
     }
     if let Some(rest) = text.strip_prefix("apply access-list ip ") {
@@ -689,7 +722,7 @@ fn lower_aoscx_interface_l3_leaf(
         if let [acl, dir] = toks.as_slice() {
             match *dir {
                 "in" => {
-                    iface.ingress_ipv4_acl = Some((*acl).to_string());
+                    iface.security_mut().ingress_ipv4_acl = Some((*acl).to_string());
                     refs.push(StructureRef {
                         target: StructureId::new(StructureKind::Ipv4Acl, *acl),
                         context: format!("interface {iface_name} ingress_ipv4_acl"),
@@ -698,7 +731,7 @@ fn lower_aoscx_interface_l3_leaf(
                     return true;
                 }
                 "out" => {
-                    iface.egress_ipv4_acl = Some((*acl).to_string());
+                    iface.security_mut().egress_ipv4_acl = Some((*acl).to_string());
                     refs.push(StructureRef {
                         target: StructureId::new(StructureKind::Ipv4Acl, *acl),
                         context: format!("interface {iface_name} egress_ipv4_acl"),
@@ -720,8 +753,8 @@ fn lower_aoscx_interface_l2_leaf(
     refs: &mut Vec<StructureRef>,
 ) -> bool {
     if text == "no routing" {
-        if iface.switchport_mode.is_none() {
-            iface.switchport_mode = Some(SwitchportMode::Access);
+        if iface.switchport_mode().is_none() {
+            iface.l2_mut().mode = Some(SwitchportMode::Access);
         }
         return true;
     }
@@ -729,8 +762,8 @@ fn lower_aoscx_interface_l2_leaf(
         && let Ok(vid) = rest.trim().parse::<u16>()
         && (1..=4094).contains(&vid)
     {
-        iface.switchport_mode = Some(SwitchportMode::Access);
-        iface.access_vlan = Some(vid);
+        iface.l2_mut().mode = Some(SwitchportMode::Access);
+        iface.l2_mut().access_vlan = Some(vid);
         refs.push(StructureRef {
             target: StructureId::new(StructureKind::Vlan, vid.to_string()),
             context: format!("interface {iface_name} access_vlan"),
@@ -747,8 +780,8 @@ fn lower_aoscx_interface_l2_leaf(
         if let Some(vid) = vid_opt
             && (1..=4094).contains(&vid)
         {
-            iface.switchport_mode = Some(SwitchportMode::Trunk);
-            iface.native_vlan = Some(vid);
+            iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+            iface.l2_mut().native_vlan = Some(vid);
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Vlan, vid.to_string()),
                 context: format!("interface {iface_name} native_vlan"),
@@ -760,14 +793,14 @@ fn lower_aoscx_interface_l2_leaf(
     if let Some(rest) = text.strip_prefix("vlan trunk allowed ") {
         let spec = rest.trim();
         if spec.eq_ignore_ascii_case("all") {
-            iface.switchport_mode = Some(SwitchportMode::Trunk);
-            iface.allowed_vlans.extend(1..=4094);
+            iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+            iface.l2_mut().allowed_vlans.extend(1..=4094);
             return true;
         }
         if let Some(vlans) = parse_vlan_list(spec) {
-            iface.switchport_mode = Some(SwitchportMode::Trunk);
+            iface.l2_mut().mode = Some(SwitchportMode::Trunk);
             for vid in vlans {
-                iface.allowed_vlans.insert(vid);
+                iface.l2_mut().allowed_vlans.insert(vid);
                 refs.push(StructureRef {
                     target: StructureId::new(StructureKind::Vlan, vid.to_string()),
                     context: format!("interface {iface_name} allowed_vlans"),
@@ -781,7 +814,7 @@ fn lower_aoscx_interface_l2_leaf(
         && let Ok(lag_id) = rest.trim().parse::<u32>()
     {
         let bundle = format!("lag {lag_id}");
-        iface.bundle_id = Some(bundle.clone());
+        iface.set_bundle_id(bundle.clone());
         refs.push(StructureRef {
             target: StructureId::new(StructureKind::Interface, bundle),
             context: format!("interface {iface_name} bundle_id"),
@@ -798,6 +831,7 @@ fn lower_aoscx_interface_l2_leaf(
 fn lower_aoscx_interface_stp_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
     if text == "spanning-tree admin-edge" {
         iface
+            .protocols_mut()
             .stp
             .get_or_insert_with(StpInterfaceConfig::default)
             .portfast = true;
@@ -805,6 +839,7 @@ fn lower_aoscx_interface_stp_leaf(text: &str, iface: &mut NeutralInterface) -> b
     }
     if text == "spanning-tree bpdu-guard" {
         iface
+            .protocols_mut()
             .stp
             .get_or_insert_with(StpInterfaceConfig::default)
             .bpdu_guard = true;
@@ -812,6 +847,7 @@ fn lower_aoscx_interface_stp_leaf(text: &str, iface: &mut NeutralInterface) -> b
     }
     if text == "spanning-tree root-guard" {
         iface
+            .protocols_mut()
             .stp
             .get_or_insert_with(StpInterfaceConfig::default)
             .root_guard = true;
@@ -832,7 +868,7 @@ fn lower_aoscx_vrf_stanza(
         return;
     }
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Vrf, &name));
     let vrf = model
         .vrfs
@@ -882,7 +918,7 @@ fn lower_aoscx_static_route(text: &str, model: &mut NeutralConfig) -> bool {
     };
     let canonical = format_aoscx_static_route(&route).ok();
     if route.vrf != DEFAULT_VRF {
-        model.structure_references.push(StructureRef {
+        model.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::Vrf, &route.vrf),
             context: "static_route vrf".to_string(),
             line_text: canonical.clone(),
@@ -891,7 +927,7 @@ fn lower_aoscx_static_route(text: &str, model: &mut NeutralConfig) -> bool {
     match &route.next_hop {
         StaticRouteNextHop::Interface { interface }
         | StaticRouteNextHop::InterfaceAndIp { interface, .. } => {
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Interface, interface),
                 context: "static_route next_hop".to_string(),
                 line_text: canonical,
@@ -899,7 +935,7 @@ fn lower_aoscx_static_route(text: &str, model: &mut NeutralConfig) -> bool {
         }
         _ => {}
     }
-    model.static_routes.push(route);
+    model.routing.static_routes.push(route);
     true
 }
 
@@ -919,7 +955,7 @@ fn lower_aoscx_bgp_stanza(
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
-        model.bgp_processes.push(default_bgp);
+        model.routing.bgp_processes.push(default_bgp);
         consumed.mark(node_id);
         return;
     }
@@ -959,7 +995,7 @@ fn lower_aoscx_bgp_stanza(
     if all_consumed {
         consumed.mark(node_id);
     }
-    model.structure_references.extend(refs);
+    model.structure_references_mut().extend(refs);
     let has_default_content = default_bgp.router_id.is_some()
         || !default_bgp.neighbors.is_empty()
         || !default_bgp.networks.is_empty()
@@ -970,9 +1006,9 @@ fn lower_aoscx_bgp_stanza(
         || default_bgp.maximum_paths.is_some()
         || vrf_processes.is_empty();
     if has_default_content {
-        model.bgp_processes.push(default_bgp);
+        model.routing.bgp_processes.push(default_bgp);
     }
-    model.bgp_processes.extend(vrf_processes);
+    model.routing.bgp_processes.extend(vrf_processes);
 }
 
 fn lower_aoscx_bgp_scope(
@@ -1324,7 +1360,7 @@ fn emit_aoscx_vrfs(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
 }
 
 fn emit_aoscx_vlans(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for vlan in model.vlans.values() {
+    for vlan in model.vlans().into_iter().flat_map(BTreeMap::values) {
         let node = tree.add_child(tree.root, &format!("vlan {}", vlan.id), false, false)?;
         if let Some(name) = &vlan.name {
             tree.add_child(node, &format!("name {name}"), false, false)?;
@@ -1337,7 +1373,7 @@ fn emit_aoscx_vlans(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Render
 }
 
 fn emit_aoscx_stp_global(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    let Some(stp) = &model.stp else {
+    let Some(stp) = model.stp() else {
         return Ok(());
     };
     if stp.mode == StpMode::Disabled {
@@ -1385,7 +1421,7 @@ fn emit_aoscx_stp_global(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
 }
 
 fn emit_aoscx_vsx(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    let Some(mlag) = &model.mlag else {
+    let Some(mlag) = model.mlag() else {
         return Ok(());
     };
     let is_standalone_sync = (mlag.domain_id == "vsx-sync"
@@ -1430,8 +1466,7 @@ fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
     for iface in model.interfaces.values() {
         let is_mc_lag = iface.name.starts_with("lag ")
             && model
-                .mlag
-                .as_ref()
+                .mlag()
                 .is_some_and(|m| m.member_lags.values().any(|v| v == &iface.name));
         let header = if is_mc_lag {
             format!("interface {} multi-chassis", iface.name)
@@ -1442,21 +1477,21 @@ fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
         if let Some(desc) = &iface.description {
             tree.add_child(node, &format!("description {desc}"), false, false)?;
         }
-        if let Some(vrf) = &iface.vrf {
+        if let Some(vrf) = iface.vrf() {
             tree.add_child(node, &format!("vrf attach {vrf}"), false, false)?;
         }
         if let Some(mtu) = iface.mtu {
             tree.add_child(node, &format!("mtu {mtu}"), false, false)?;
         }
         emit_aoscx_interface_l2(tree, node, iface)?;
-        for addr in &iface.ipv4_addresses {
+        for addr in iface.ipv4_addresses() {
             tree.add_child(node, &format!("ip address {addr}"), false, false)?;
         }
-        for addr in &iface.ipv6_addresses {
+        for addr in iface.ipv6_addresses() {
             tree.add_child(node, &format!("ipv6 address {addr}"), false, false)?;
         }
         emit_stp_interface_lines(tree, node, iface)?;
-        if let Some(acl) = &iface.ingress_ipv4_acl {
+        if let Some(acl) = iface.ingress_ipv4_acl() {
             tree.add_child(
                 node,
                 &format!("apply access-list ip {acl} in"),
@@ -1464,7 +1499,7 @@ fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
                 false,
             )?;
         }
-        if let Some(acl) = &iface.egress_ipv4_acl {
+        if let Some(acl) = iface.egress_ipv4_acl() {
             tree.add_child(
                 node,
                 &format!("apply access-list ip {acl} out"),
@@ -1472,7 +1507,7 @@ fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
                 false,
             )?;
         }
-        for ospf in &model.ospf_processes {
+        for ospf in &model.routing.ospf_processes {
             if let Some(&area) = ospf.interface_areas.get(&iface.name) {
                 tree.add_child(
                     node,
@@ -1501,24 +1536,24 @@ fn emit_aoscx_interface_l2(
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
     if matches!(
-        iface.switchport_mode,
+        iface.switchport_mode(),
         Some(SwitchportMode::Access | SwitchportMode::Trunk)
     ) {
         tree.add_child(node, "no routing", false, false)?;
     }
-    if let Some(vid) = iface.access_vlan {
+    if let Some(vid) = iface.access_vlan() {
         tree.add_child(node, &format!("vlan access {vid}"), false, false)?;
     }
-    if let Some(vid) = iface.native_vlan {
+    if let Some(vid) = iface.native_vlan() {
         tree.add_child(node, &format!("vlan trunk native {vid}"), false, false)?;
     }
-    if !iface.allowed_vlans.is_empty() {
-        let line = if iface.allowed_vlans.len() == 4094 {
+    if let Some(allowed) = iface.allowed_vlans() {
+        let line = if allowed.len() == 4094 {
             "vlan trunk allowed all".to_string()
         } else {
             format!(
                 "vlan trunk allowed {}",
-                format_vlan_ranges(&iface.allowed_vlans.to_btree_set())
+                format_vlan_ranges(&allowed.to_btree_set())
             )
         };
         tree.add_child(node, &line, false, false)?;
@@ -1543,7 +1578,7 @@ fn emit_aoscx_interface_l2(
 }
 
 fn emit_aoscx_static_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for route in &model.static_routes {
+    for route in &model.routing.static_routes {
         let line = format_aoscx_static_route(route)?;
         tree.add_child(tree.root, &line, false, false)?;
     }
@@ -1551,11 +1586,11 @@ fn emit_aoscx_static_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<()
 }
 
 fn emit_aoscx_bgp(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    if model.bgp_processes.is_empty() {
+    if model.routing.bgp_processes.is_empty() {
         return Ok(());
     }
     let mut by_as: BTreeMap<u32, Vec<&BgpProcess>> = BTreeMap::new();
-    for bgp in &model.bgp_processes {
+    for bgp in &model.routing.bgp_processes {
         by_as.entry(bgp.local_as).or_default().push(bgp);
     }
 
@@ -2014,17 +2049,18 @@ fn ensure_aoscx_ospf<'a>(
     vrf: &str,
 ) -> &'a mut OspfProcess {
     if let Some(pos) = model
+        .routing
         .ospf_processes
         .iter()
         .position(|p| p.process_id == process_id && p.vrf == vrf)
     {
-        return &mut model.ospf_processes[pos];
+        return &mut model.routing.ospf_processes[pos];
     }
     let mut proc = OspfProcess::new(process_id);
     proc.vrf = vrf.to_string();
-    model.ospf_processes.push(proc);
-    let last = model.ospf_processes.len() - 1;
-    &mut model.ospf_processes[last]
+    model.routing.ospf_processes.push(proc);
+    let last = model.routing.ospf_processes.len() - 1;
+    &mut model.routing.ospf_processes[last]
 }
 
 fn lower_aoscx_interface_ospf_leaf(
@@ -2146,9 +2182,10 @@ fn lower_aoscx_ipv4_acl_stanza(
         return;
     }
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Ipv4Acl, name));
     let acl = model
+        .security_mut()
         .ipv4_acls
         .entry(name.to_string())
         .or_insert_with(|| IpAccessList {
@@ -2305,9 +2342,10 @@ fn lower_aoscx_prefix_list_line(rest: &str, model: &mut NeutralConfig) -> bool {
         k += 2;
     }
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::PrefixList, &name));
     let pl = model
+        .policy_mut()
         .prefix_lists
         .entry(name.clone())
         .or_insert_with(|| PrefixList {
@@ -2362,13 +2400,13 @@ fn lower_arubaos_switch_trunk_line(rest: &str, model: &mut NeutralConfig) -> boo
             .interfaces
             .entry(port.clone())
             .or_insert_with(|| NeutralInterface::new(&port));
-        iface.bundle_id = Some(lag_name.clone());
+        iface.set_bundle_id(lag_name.clone());
     }
     true
 }
 
 fn emit_aoscx_ipv4_acls(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for acl in model.ipv4_acls.values() {
+    for acl in model.ipv4_acls().into_iter().flat_map(BTreeMap::values) {
         let node = tree.add_child(
             tree.root,
             &format!("access-list ip {}", acl.name),
@@ -2414,7 +2452,7 @@ fn emit_aoscx_ipv4_acls(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Re
 }
 
 fn emit_aoscx_prefix_lists(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for pl in model.prefix_lists.values() {
+    for pl in model.policy.prefix_lists.values() {
         for (idx, entry) in pl.entries.iter().enumerate() {
             let seq = entry
                 .sequence
@@ -2440,7 +2478,7 @@ fn emit_aoscx_prefix_lists(tree: &mut Tree, model: &NeutralConfig) -> Result<(),
 }
 
 fn emit_aoscx_ospf(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for proc in &model.ospf_processes {
+    for proc in &model.routing.ospf_processes {
         let header = if proc.vrf == DEFAULT_VRF {
             format!("router ospf {}", proc.process_id)
         } else {

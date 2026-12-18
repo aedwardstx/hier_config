@@ -94,7 +94,7 @@ pub fn eval_concrete_inline_nfv_chain(
         if let Some(device) = dataplane.snapshot().device(&nfv_hop.node)
             && let Some(decision) = evaluate_zone_transition_with_context(
                 &nfv_hop.node,
-                &device.model,
+                &device.neutral,
                 Some(&nfv_hop.ingress_iface),
                 &nfv_hop.egress_iface,
                 flow,
@@ -154,12 +154,12 @@ fn eval_nfv_hop_acl(
 ) -> Option<(AclAction, Option<usize>)> {
     let device = dataplane.snapshot().device(node)?;
     if flow.dst_ip.is_ipv4() {
-        let acl = device.model.ipv4_acls.get(acl_name)?;
-        let expanded = expand_object_groups(&device.model, acl);
+        let acl = device.neutral.ipv4_acls().and_then(|m| m.get(acl_name))?;
+        let expanded = expand_object_groups(&device.neutral, acl);
         let res = test_filter(&expanded, flow);
         Some((res.action, res.matched_line))
     } else {
-        let acl = device.model.ipv6_acls.get(acl_name)?;
+        let acl = device.neutral.ipv6_acls().and_then(|m| m.get(acl_name))?;
         let res = test_ipv6_filter(acl, flow);
         Some((res.action, res.matched_line))
     }
@@ -208,15 +208,19 @@ pub fn apply_symbolic_inline_nfv_chain(
 
         if !remaining.is_false()
             && let Some(device) = dataplane.snapshot().device(&nfv_hop.node)
-            && (!device.model.security_zones.is_empty() || !device.model.zone_policies.is_empty())
+            && (!device
+                .neutral
+                .security_zones()
+                .is_none_or(BTreeMap::is_empty)
+                || !device.neutral.zone_policies().is_empty())
             && let (Some(src_zone), Some(dst_zone)) = (
-                interface_security_zone(&device.model, &nfv_hop.ingress_iface),
-                interface_security_zone(&device.model, &nfv_hop.egress_iface),
+                interface_security_zone(&device.neutral, &nfv_hop.ingress_iface),
+                interface_security_zone(&device.neutral, &nfv_hop.egress_iface),
             )
         {
             let compiled = compile_zone_policy_to_bdds_with_resolutions(
                 arena,
-                &device.model,
+                &device.neutral,
                 &src_zone.name,
                 &dst_zone.name,
                 Some(dataplane.snapshot().resolutions()),
@@ -248,14 +252,14 @@ fn apply_symbolic_nfv_v4_acl(
             (BddId::FALSE, v4_in)
         });
     };
-    let Some(acl) = device.model.ipv4_acls.get(acl_name) else {
+    let Some(acl) = device.neutral.ipv4_acls().and_then(|m| m.get(acl_name)) else {
         return Ok(if nfv_hop.fail_open {
             (v4_in, BddId::FALSE)
         } else {
             (BddId::FALSE, v4_in)
         });
     };
-    let expanded = expand_object_groups(&device.model, acl);
+    let expanded = expand_object_groups(&device.neutral, acl);
     let compiled = compile_acl_to_bdds(arena, &expanded)?;
     Ok((
         arena.and(v4_in, compiled.permit_bdd)?,
@@ -280,7 +284,7 @@ fn apply_symbolic_nfv_v6_acl(
             (BddId::FALSE, v6_in)
         });
     };
-    let Some(acl) = device.model.ipv6_acls.get(acl_name) else {
+    let Some(acl) = device.neutral.ipv6_acls().and_then(|m| m.get(acl_name)) else {
         return Ok(if nfv_hop.fail_open {
             (v6_in, BddId::FALSE)
         } else {
@@ -429,7 +433,9 @@ impl SlaEvaluator {
         let overlay = dataplane
             .snapshot()
             .device(src_node)?
-            .model
+            .neutral
+            .overlays
+            .as_deref()?
             .sdwan_overlay
             .as_ref()?;
 

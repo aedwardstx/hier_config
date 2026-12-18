@@ -572,7 +572,10 @@ fn lower_fortios_webfilter_profiles(
                 }
             }
         }
-        model.webfilter_profiles.insert(name, profile);
+        model
+            .security_mut()
+            .webfilter_profiles
+            .insert(name, profile);
     }
 }
 
@@ -623,6 +626,7 @@ fn lower_fortios_zones(
         }
         let zone_name = scope_fortios_vdom_name(vdom, raw_name);
         let zone = model
+            .security_mut()
             .security_zones
             .entry(zone_name.clone())
             .or_insert_with(|| SecurityZone::new(&zone_name));
@@ -702,7 +706,10 @@ fn lower_fortios_policies(
                 StructureId::new(StructureKind::FirewallPolicy, &rule.name),
                 edit_id,
             );
-            model.zone_policies.push(std::sync::Arc::new(rule));
+            model
+                .security_mut()
+                .zone_policies
+                .push(std::sync::Arc::new(rule));
         }
     }
 }
@@ -787,7 +794,11 @@ fn collect_fortios_policy_zones(
     for z in split_quoted_tokens(rest) {
         if !z.eq_ignore_ascii_case("any") {
             let scoped = scope_fortios_vdom_name(vdom, &z);
-            if vdom.is_some() && model.security_zones.contains_key(&scoped) {
+            if vdom.is_some()
+                && model
+                    .security_zones()
+                    .is_some_and(|zmap| zmap.contains_key(&scoped))
+            {
                 target.insert(scoped);
             } else {
                 ensure_implicit_zone(model, &z);
@@ -921,8 +932,11 @@ fn format_fortios_policy_addrs(groups: &SharedStrSet, prefixes: &[IpPrefix]) -> 
 }
 
 fn ensure_implicit_zone(model: &mut NeutralConfig, zone_or_iface: &str) {
-    if !model.security_zones.contains_key(zone_or_iface) {
-        model.security_zones.insert(
+    if !model
+        .security_zones()
+        .is_some_and(|zmap| zmap.contains_key(zone_or_iface))
+    {
+        model.security_mut().security_zones.insert(
             zone_or_iface.to_string(),
             SecurityZone::new(zone_or_iface).with_interface(zone_or_iface),
         );
@@ -941,8 +955,9 @@ fn is_implicit_single_interface_zone(zone: &SecurityZone) -> bool {
 /// Returns [`RenderError`] if tree mutation fails.
 pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     let explicit_zones: Vec<&SecurityZone> = model
-        .security_zones
-        .values()
+        .security_zones()
+        .into_iter()
+        .flat_map(BTreeMap::values)
         .filter(|z| !is_implicit_single_interface_zone(z))
         .collect();
 
@@ -965,9 +980,9 @@ pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(
         }
     }
 
-    if !model.zone_policies.is_empty() {
+    if !model.zone_policies().is_empty() {
         let section = tree.add_child(tree.root, "config firewall policy", false, false)?;
-        for (idx, rule) in model.zone_policies.iter().enumerate() {
+        for (idx, rule) in model.zone_policies().iter().enumerate() {
             emit_fortios_policy_rule(tree, section, idx, rule)?;
         }
     }
@@ -1072,7 +1087,10 @@ fn emit_fortios_policy_rule(
 }
 
 fn emit_fortios_webfilter(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    if model.webfilter_profiles.is_empty() {
+    let Some(webfilter_profiles) = model.security.as_deref().map(|s| &s.webfilter_profiles) else {
+        return Ok(());
+    };
+    if webfilter_profiles.is_empty() {
         return Ok(());
     }
     let mut urlfilter_section: Option<NodeId> = None;
@@ -1080,7 +1098,7 @@ fn emit_fortios_webfilter(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
     let mut next_table_id = 1u32;
     let mut profile_table_ids: BTreeMap<String, u32> = BTreeMap::new();
 
-    for profile in model.webfilter_profiles.values() {
+    for profile in webfilter_profiles.values() {
         if profile.entries.is_empty() {
             if let Some(id) = profile.url_filter_id {
                 profile_table_ids.insert(profile.name.clone(), id);
@@ -1142,7 +1160,7 @@ fn emit_fortios_webfilter(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
     }
 
     let profile_section = tree.add_child(tree.root, "config webfilter profile", false, false)?;
-    for profile in model.webfilter_profiles.values() {
+    for profile in webfilter_profiles.values() {
         let edit = tree.add_child(
             profile_section,
             &format!("edit \"{}\"", profile.name),
@@ -1200,6 +1218,7 @@ pub fn lower_ios_zbfw(tree: &Tree, model: &mut NeutralConfig, consumed: &mut Con
             && !zone_name.is_empty()
         {
             model
+                .security_mut()
                 .security_zones
                 .entry(zone_name.to_string())
                 .or_insert_with(|| SecurityZone::new(zone_name));
@@ -1245,6 +1264,7 @@ fn lower_ios_interface_zone_members(
             let iface_name =
                 iface_name_cache.get_or_insert_with(|| canonicalize_interface_name(iface_raw));
             model
+                .security_mut()
                 .security_zones
                 .entry(zone_name.to_string())
                 .or_insert_with(|| SecurityZone::new(zone_name))
@@ -1366,10 +1386,12 @@ fn synthesize_ios_zone_policies(
     let mut attached_classes: BTreeSet<String> = BTreeSet::new();
     for (pair_name, src_zone, dst_zone, svc_policy) in zone_pairs {
         model
+            .security_mut()
             .security_zones
             .entry(src_zone.clone())
             .or_insert_with(|| SecurityZone::new(&src_zone));
         model
+            .security_mut()
             .security_zones
             .entry(dst_zone.clone())
             .or_insert_with(|| SecurityZone::new(&dst_zone));
@@ -1400,7 +1422,7 @@ fn synthesize_ios_zone_policies(
                     }
                     for acl_name in &cls.ipv4_acls {
                         rule.match_ipv4_acls.push(acl_name.clone());
-                        model.structure_references.push(StructureRef {
+                        model.structure_references_mut().push(StructureRef {
                             target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
                             context: format!("zone_policy {rule_name}"),
                             line_text: Some(format!("match access-group name {acl_name}")),
@@ -1408,7 +1430,7 @@ fn synthesize_ios_zone_policies(
                     }
                     for acl_name in &cls.ipv6_acls {
                         rule.match_ipv6_acls.push(acl_name.clone());
-                        model.structure_references.push(StructureRef {
+                        model.structure_references_mut().push(StructureRef {
                             target: StructureId::new(StructureKind::Ipv6Acl, acl_name),
                             context: format!("zone_policy {rule_name}"),
                             line_text: Some(format!("match ipv6 access-group {acl_name}")),
@@ -1417,19 +1439,25 @@ fn synthesize_ios_zone_policies(
                     if cls.protocols.is_empty()
                         && cls.ipv4_acls.len() == 1
                         && cls.ipv6_acls.is_empty()
-                        && let Some(acl) = model.ipv4_acls.get(&cls.ipv4_acls[0])
+                        && let Some(acl) = model.ipv4_acls().and_then(|m| m.get(&cls.ipv4_acls[0]))
                     {
                         populate_single_permit_acl_summary(&mut rule, acl);
                     }
                 }
-                model.zone_policies.push(std::sync::Arc::new(rule));
+                model
+                    .security_mut()
+                    .zone_policies
+                    .push(std::sync::Arc::new(rule));
             }
         } else {
             let rule = ZonePolicyRule::new(pair_name, AclAction::Permit)
                 .with_src_zone(&src_zone)
                 .with_dst_zone(&dst_zone)
                 .with_stateful(true);
-            model.zone_policies.push(std::sync::Arc::new(rule));
+            model
+                .security_mut()
+                .zone_policies
+                .push(std::sync::Arc::new(rule));
         }
     }
 
@@ -1438,14 +1466,14 @@ fn synthesize_ios_zone_policies(
             continue;
         }
         for acl_name in &cls.ipv4_acls {
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
                 context: format!("class-map type inspect {class_name}"),
                 line_text: Some(format!("match access-group name {acl_name}")),
             });
         }
         for acl_name in &cls.ipv6_acls {
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Ipv6Acl, acl_name),
                 context: format!("class-map type inspect {class_name}"),
                 line_text: Some(format!("match ipv6 access-group {acl_name}")),
@@ -1551,7 +1579,11 @@ pub fn emit_ios_interface_zone_member(
     iface_name: &str,
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
-    for zone in model.security_zones.values() {
+    for zone in model
+        .security_zones()
+        .into_iter()
+        .flat_map(BTreeMap::values)
+    {
         if zone.interfaces.contains(iface_name) {
             tree.add_child(
                 iface_id,
@@ -1571,7 +1603,11 @@ pub fn emit_ios_interface_zone_member(
 /// # Errors
 /// Returns [`RenderError`] if tree mutation fails.
 pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for zone in model.security_zones.values() {
+    for zone in model
+        .security_zones()
+        .into_iter()
+        .flat_map(BTreeMap::values)
+    {
         tree.add_child(
             tree.root,
             &format!("zone security {}", zone.name),
@@ -1580,7 +1616,7 @@ pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
         )?;
     }
 
-    for rule in &model.zone_policies {
+    for rule in model.zone_policies() {
         let class_name = format!("{}-class", rule.name);
         let pmap_name = format!("{}-pmap", rule.name);
 
@@ -1715,6 +1751,7 @@ pub fn lower_junos_security_tokens(
             iface_name,
         ] => {
             model
+                .security_mut()
                 .security_zones
                 .entry((*zone_name).to_string())
                 .or_insert_with(|| SecurityZone::new(*zone_name))
@@ -1841,7 +1878,10 @@ pub fn finalize_junos_firewall(state: JunosFirewallLowerState, model: &mut Neutr
         }
 
         rule.applications = builder.applications.iter().cloned().collect();
-        model.zone_policies.push(std::sync::Arc::new(rule));
+        model
+            .security_mut()
+            .zone_policies
+            .push(std::sync::Arc::new(rule));
     }
 }
 
@@ -1851,7 +1891,11 @@ pub fn finalize_junos_firewall(state: JunosFirewallLowerState, model: &mut Neutr
 /// # Errors
 /// Returns [`RenderError`] if tree mutation fails.
 pub fn emit_junos_srx_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for zone in model.security_zones.values() {
+    for zone in model
+        .security_zones()
+        .into_iter()
+        .flat_map(BTreeMap::values)
+    {
         for iface in &zone.interfaces {
             tree.add_child(
                 tree.root,
@@ -1865,7 +1909,7 @@ pub fn emit_junos_srx_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result
         }
     }
 
-    for rule in &model.zone_policies {
+    for rule in model.zone_policies() {
         emit_junos_srx_policy_rule(tree, rule)?;
     }
 

@@ -1144,9 +1144,9 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
 
     for vpc in &aws.vpcs {
         let mut m = NeutralConfig::new();
-        m.hostname = Some(vpc.vpc_id.clone());
+        m.system.hostname = Some(vpc.vpc_id.clone());
         for v_pfx in vpc_def_prefixes(vpc) {
-            m.static_routes.push(StaticRoute {
+            m.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(v_pfx),
                 next_hop: StaticRouteNextHop::Discard,
@@ -1173,11 +1173,11 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
         };
         let vpc = vpc_models.entry(subnet.vpc_id.clone()).or_insert_with(|| {
             let mut m = NeutralConfig::new();
-            m.hostname = Some(subnet.vpc_id.clone());
+            m.system.hostname = Some(subnet.vpc_id.clone());
             m
         });
         let mut iface = NeutralInterface::new(subnet.subnet_id.clone());
-        iface.ipv4_addresses.push(gw_pfx);
+        iface.l3_mut().ipv4_addresses.push(gw_pfx);
         vpc.interfaces.insert(subnet.subnet_id.clone(), iface);
         subnet_gw_ip.insert(
             subnet.subnet_id.clone(),
@@ -1200,7 +1200,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
         let in_name = format!("{}-in", nacl.network_acl_id);
         let out_name = format!("{}-out", nacl.network_acl_id);
         if !in_entries.is_empty() {
-            vpc.ipv4_acls.insert(
+            vpc.security_mut().ipv4_acls.insert(
                 in_name.clone(),
                 IpAccessList {
                     name: in_name.clone(),
@@ -1209,7 +1209,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
             );
         }
         if !out_entries.is_empty() {
-            vpc.ipv4_acls.insert(
+            vpc.security_mut().ipv4_acls.insert(
                 out_name.clone(),
                 IpAccessList {
                     name: out_name.clone(),
@@ -1223,10 +1223,10 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 // - Subnet inbound (`!e.egress`) filters packets exiting the router into the subnet.
                 // - Subnet outbound (`e.egress`) filters packets entering the router from the subnet.
                 if !in_entries.is_empty() {
-                    iface.egress_ipv4_acl = Some(in_name.clone());
+                    iface.security_mut().egress_ipv4_acl = Some(in_name.clone());
                 }
                 if !out_entries.is_empty() {
-                    iface.ingress_ipv4_acl = Some(out_name.clone());
+                    iface.security_mut().ingress_ipv4_acl = Some(out_name.clone());
                 }
             }
         }
@@ -1288,8 +1288,12 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
             deny_self_hairpin,
             snat_pool_ips: Vec::new(),
         };
-        vpc.lb_pools.insert(pool_name.clone(), pool.clone());
-        vpc.virtual_servers.insert(lb.name.clone(), vs.clone());
+        vpc.services_mut()
+            .lb_pools
+            .insert(pool_name.clone(), pool.clone());
+        vpc.services_mut()
+            .virtual_servers
+            .insert(lb.name.clone(), vs.clone());
 
         // Materialize an in-subnet LB ENI node when `vip` resides in an existing VPC subnet so
         // same-subnet clients resolve L3 adjacency without multiplying subnet SVI edges (`LV#35`).
@@ -1297,7 +1301,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
             *vid == lb.vpc_id
                 && Ipv4Prefix::new(vip, *plen).is_ok_and(|cand| {
                     vpc.interfaces.values().any(|i| {
-                        i.ipv4_addresses
+                        i.ipv4_addresses()
                             .first()
                             .is_some_and(|p| p.canonical() == cand.canonical())
                     })
@@ -1306,12 +1310,12 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
         {
             let lb_node = format!("{}-eni", lb.name);
             let mut lb_m = NeutralConfig::new();
-            lb_m.hostname = Some(lb_node.clone());
+            lb_m.system.hostname = Some(lb_node.clone());
             let mut lb_if = NeutralInterface::new("eth0");
-            lb_if.ipv4_addresses.push(vip_pfx);
+            lb_if.l3_mut().ipv4_addresses.push(vip_pfx);
             lb_m.interfaces.insert("eth0".to_string(), lb_if);
             if let Ok(def_pfx) = "0.0.0.0/0".parse::<Ipv4Prefix>() {
-                lb_m.static_routes.push(StaticRoute {
+                lb_m.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_string(),
                     prefix: IpPrefix::V4(def_pfx),
                     next_hop: StaticRouteNextHop::InterfaceAndIp {
@@ -1327,8 +1331,10 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                     no_resolve: false,
                 });
             }
-            lb_m.lb_pools.insert(pool_name, pool);
-            lb_m.virtual_servers.insert(lb.name.clone(), vs);
+            lb_m.services_mut().lb_pools.insert(pool_name, pool);
+            lb_m.services_mut()
+                .virtual_servers
+                .insert(lb.name.clone(), vs);
             extra_l1.push(Layer1Edge::new(
                 NodeInterface::new(lb_node.clone(), "eth0"),
                 NodeInterface::new(lb.vpc_id.clone(), sub_id.clone()),
@@ -1348,14 +1354,14 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
 
     for igw in &aws.internet_gateways {
         let mut igw_m = NeutralConfig::new();
-        igw_m.hostname = Some(igw.internet_gateway_id.clone());
+        igw_m.system.hostname = Some(igw.internet_gateway_id.clone());
         let mut igw_pub_ips: Vec<Ipv4Addr> = Vec::new();
         let mut igw_priv_pfxs: Vec<Ipv4Prefix> = Vec::new();
         if aws.synthesize_internet {
             let (inet_ip, igw_bb_ip) = alloc_p2p(&mut p2p_idx);
             add_p2p_iface(&mut igw_m, "backbone", igw_bb_ip);
             if let Ok(default_pfx) = "0.0.0.0/0".parse::<Ipv4Prefix>() {
-                igw_m.static_routes.push(StaticRoute {
+                igw_m.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_string(),
                     prefix: IpPrefix::V4(default_pfx),
                     next_hop: StaticRouteNextHop::Ip {
@@ -1399,7 +1405,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 .interfaces
                 .insert("backbone".to_string(), NeutralInterface::new("backbone"));
             if let Ok(default_pfx) = "0.0.0.0/0".parse::<Ipv4Prefix>() {
-                igw_m.static_routes.push(StaticRoute {
+                igw_m.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_string(),
                     prefix: IpPrefix::V4(default_pfx),
                     next_hop: StaticRouteNextHop::Interface {
@@ -1423,7 +1429,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 gw_next_hop.insert((vpc_id.clone(), igw.internet_gateway_id.clone()), igw_ip);
                 for v_pfx in vpc_all_prefixes(aws, vpc_id) {
                     igw_priv_pfxs.push(v_pfx);
-                    igw_m.static_routes.push(StaticRoute {
+                    igw_m.routing.static_routes.push(StaticRoute {
                         vrf: DEFAULT_VRF.to_string(),
                         prefix: IpPrefix::V4(v_pfx),
                         next_hop: StaticRouteNextHop::Ip {
@@ -1443,7 +1449,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                         if let (Ok(priv_pfx), Ok(pub_pfx)) =
                             (Ipv4Prefix::new(priv_ip, 32), Ipv4Prefix::new(pub_ip, 32))
                         {
-                            igw_m.static_routes.push(StaticRoute {
+                            igw_m.routing.static_routes.push(StaticRoute {
                                 vrf: DEFAULT_VRF.to_string(),
                                 prefix: IpPrefix::V4(pub_pfx),
                                 next_hop: StaticRouteNextHop::Ip {
@@ -1457,7 +1463,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                                 color2: None,
                                 no_resolve: false,
                             });
-                            igw_m.nat_rules.push(NatRule {
+                            igw_m.security_mut().nat_rules.push(NatRule {
                                 name: format!("igw-dnat-{pub_ip}"),
                                 direction: NatDirection::Destination,
                                 kind: NatKind::Static,
@@ -1474,7 +1480,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                                 match_route_map: None,
                                 reversible: false,
                             });
-                            igw_m.nat_rules.push(NatRule {
+                            igw_m.security_mut().nat_rules.push(NatRule {
                                 name: format!("igw-snat-{priv_ip}"),
                                 direction: NatDirection::Source,
                                 kind: NatKind::Static,
@@ -1549,7 +1555,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 tracked: false,
                 interface_match: None,
             });
-            igw_m.ipv4_acls.insert(
+            igw_m.security_mut().ipv4_acls.insert(
                 acl_name.clone(),
                 IpAccessList {
                     name: acl_name.clone(),
@@ -1557,7 +1563,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 },
             );
             if let Some(bb) = igw_m.interfaces.get_mut("backbone") {
-                bb.egress_ipv4_acl = Some(acl_name);
+                bb.security_mut().egress_ipv4_acl = Some(acl_name);
             }
         }
         snapshot.devices_mut().insert(
@@ -1568,10 +1574,10 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
 
     if aws.synthesize_internet && !igw_backbone_peers.is_empty() {
         let mut inet_m = NeutralConfig::new();
-        inet_m.hostname = Some("internet".to_string());
+        inet_m.system.hostname = Some("internet".to_string());
         if let Ok(lo_pfx) = "8.8.8.8/32".parse::<Ipv4Prefix>() {
             let mut lo = NeutralInterface::new("lo0");
-            lo.ipv4_addresses.push(lo_pfx);
+            lo.l3_mut().ipv4_addresses.push(lo_pfx);
             inet_m.interfaces.insert("lo0".to_string(), lo);
         }
         inet_m.interfaces.insert(
@@ -1579,7 +1585,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
             NeutralInterface::new("backbone-out"),
         );
         if let Ok(default_pfx) = "0.0.0.0/0".parse::<Ipv4Prefix>() {
-            inet_m.static_routes.push(StaticRoute {
+            inet_m.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(default_pfx),
                 next_hop: StaticRouteNextHop::Interface {
@@ -1597,7 +1603,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
         // RFC 1918 private destinations never traverse the public Internet.
         for rfc1918 in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
             if let Ok(priv_pfx) = rfc1918.parse::<Ipv4Prefix>() {
-                inet_m.static_routes.push(StaticRoute {
+                inet_m.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_string(),
                     prefix: IpPrefix::V4(priv_pfx),
                     next_hop: StaticRouteNextHop::Discard,
@@ -1713,7 +1719,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 tracked: false,
                 interface_match: None,
             });
-            inet_m.ipv4_acls.insert(
+            inet_m.security_mut().ipv4_acls.insert(
                 acl_name.clone(),
                 IpAccessList {
                     name: acl_name.clone(),
@@ -1727,7 +1733,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
             if let Some(acl_name) = &inet_in_acl
                 && let Some(iface) = inet_m.interfaces.get_mut(&igw_id)
             {
-                iface.ingress_ipv4_acl = Some(acl_name.clone());
+                iface.security_mut().ingress_ipv4_acl = Some(acl_name.clone());
             }
             extra_l1.push(Layer1Edge::new(
                 NodeInterface::new("internet".to_string(), igw_id.clone()),
@@ -1735,7 +1741,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
             ));
             for pub_ip in pub_ips {
                 if let Ok(pub_pfx) = Ipv4Prefix::new(pub_ip, 32) {
-                    inet_m.static_routes.push(StaticRoute {
+                    inet_m.routing.static_routes.push(StaticRoute {
                         vrf: DEFAULT_VRF.to_string(),
                         prefix: IpPrefix::V4(pub_pfx),
                         next_hop: StaticRouteNextHop::Ip {
@@ -1770,7 +1776,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
 
     for tgw in &aws.transit_gateways {
         let mut tgw_m = NeutralConfig::new();
-        tgw_m.hostname = Some(tgw.transit_gateway_id.clone());
+        tgw_m.system.hostname = Some(tgw.transit_gateway_id.clone());
         let mut tgw_vpc_ip: BTreeMap<String, Ipv4Addr> = BTreeMap::new();
         for vpc_id in &tgw.attached_vpc_ids {
             let (vpc_ip, tgw_ip) = alloc_p2p(&mut p2p_idx);
@@ -1797,7 +1803,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
             for (vpc_id, &vpc_ip) in &tgw_vpc_ip {
                 if let Some(vpc_def) = aws.vpcs.iter().find(|v| v.vpc_id == *vpc_id) {
                     for v_pfx in vpc_def_prefixes(vpc_def) {
-                        tgw_m.static_routes.push(StaticRoute {
+                        tgw_m.routing.static_routes.push(StaticRoute {
                             vrf: DEFAULT_VRF.to_string(),
                             prefix: IpPrefix::V4(v_pfx),
                             next_hop: StaticRouteNextHop::Ip {
@@ -1828,7 +1834,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                     },
                 );
                 let pbr_name = format!("pbr-{vrf_name}");
-                tgw_m.pbr_policies.insert(
+                tgw_m.overlays_mut().pbr_policies.insert(
                     pbr_name.clone(),
                     PbrPolicy {
                         name: pbr_name.clone(),
@@ -1843,7 +1849,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 );
                 for assoc_vpc in &rt.associated_vpc_ids {
                     if let Some(iface) = tgw_m.interfaces.get_mut(assoc_vpc) {
-                        iface.pbr_policy = Some(pbr_name.clone());
+                        iface.security_mut().pbr_policy = Some(pbr_name.clone());
                     }
                 }
                 for r in &rt.routes {
@@ -1862,7 +1868,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                     } else {
                         continue;
                     };
-                    tgw_m.static_routes.push(StaticRoute {
+                    tgw_m.routing.static_routes.push(StaticRoute {
                         vrf: vrf_name.clone(),
                         prefix: IpPrefix::V4(dst_pfx),
                         next_hop,
@@ -2126,7 +2132,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                     &vpc_local_pfxs,
                     &rt_more_specific_pfxs,
                 );
-                vpc.ipv4_acls.insert(
+                vpc.security_mut().ipv4_acls.insert(
                     acl_name.clone(),
                     IpAccessList {
                         name: acl_name.clone(),
@@ -2187,7 +2193,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                     &vpc_local_pfxs,
                     &rt_more_specific_pfxs,
                 );
-                vpc.ipv4_acls.insert(
+                vpc.security_mut().ipv4_acls.insert(
                     acl_name.clone(),
                     IpAccessList {
                         name: acl_name.clone(),
@@ -2218,7 +2224,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 None
             };
 
-            vpc.static_routes.push(StaticRoute {
+            vpc.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(pfx),
                 next_hop,
@@ -2249,7 +2255,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                     &vpc_local_pfxs,
                     &rt_more_specific_pfxs,
                 );
-                vpc.ipv4_acls.insert(
+                vpc.security_mut().ipv4_acls.insert(
                     acl_name.clone(),
                     IpAccessList {
                         name: acl_name.clone(),
@@ -2282,7 +2288,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 })
                 .collect();
             let pbr_name = format!("pbr-{}", rt.route_table_id);
-            vpc.pbr_policies.insert(
+            vpc.overlays_mut().pbr_policies.insert(
                 pbr_name.clone(),
                 PbrPolicy {
                     name: pbr_name.clone(),
@@ -2314,7 +2320,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
             };
             for sub_id in target_subs {
                 if let Some(iface) = vpc.interfaces.get_mut(&sub_id) {
-                    iface.pbr_policy = Some(pbr_name.clone());
+                    iface.security_mut().pbr_policy = Some(pbr_name.clone());
                 }
             }
         }
@@ -2485,13 +2491,15 @@ fn build_pbr_route_acl_lines(
             exempt.insert(rt_pfx.canonical());
         }
     }
-    for vs in vpc.virtual_servers.values() {
-        if let IpAddr::V4(vip) = vs.vip
-            && pfx.prefix_len() < 32
-            && pfx.contains(vip)
-            && let Ok(vip_pfx) = Ipv4Prefix::new(vip, 32)
-        {
-            exempt.insert(vip_pfx);
+    if let Some(vss) = vpc.virtual_servers() {
+        for vs in vss.values() {
+            if let IpAddr::V4(vip) = vs.vip
+                && pfx.prefix_len() < 32
+                && pfx.contains(vip)
+                && let Ok(vip_pfx) = Ipv4Prefix::new(vip, 32)
+            {
+                exempt.insert(vip_pfx);
+            }
         }
     }
     for vpce in aws.vpc_endpoints.iter().filter(|e| e.vpc_id == vpc_id) {
@@ -2587,8 +2595,8 @@ fn lower_aws_nat_gateways(
         };
 
         let mut nat_m = NeutralConfig::new();
-        nat_m.hostname = Some(nat.nat_gateway_id.clone());
-        nat_m.firewall_sessions = FirewallSessionConfig {
+        nat_m.system.hostname = Some(nat.nat_gateway_id.clone());
+        nat_m.security_mut().firewall_sessions = FirewallSessionConfig {
             enabled: true,
             match_return_flows: true,
             ..Default::default()
@@ -2617,9 +2625,9 @@ fn lower_aws_nat_gateways(
         if let Some(priv_pfx) = parsed_priv_pfx {
             // AWS NAT Gateway owns `private_ip` in the snapshot and silently drops direct traffic to it.
             let mut priv_eni = NeutralInterface::new("private-eni");
-            priv_eni.ipv4_addresses.push(priv_pfx);
+            priv_eni.l3_mut().ipv4_addresses.push(priv_pfx);
             let deny_priv = format!("{}-deny-priv-ip", nat.nat_gateway_id);
-            nat_m.ipv4_acls.insert(
+            nat_m.security_mut().ipv4_acls.insert(
                 deny_priv.clone(),
                 IpAccessList {
                     name: deny_priv.clone(),
@@ -2646,9 +2654,9 @@ fn lower_aws_nat_gateways(
                     }],
                 },
             );
-            priv_eni.ingress_ipv4_acl = Some(deny_priv);
+            priv_eni.security_mut().ingress_ipv4_acl = Some(deny_priv);
             nat_m.interfaces.insert("private-eni".to_string(), priv_eni);
-            vpc.static_routes.push(StaticRoute {
+            vpc.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(priv_pfx),
                 next_hop: StaticRouteNextHop::Discard,
@@ -2774,7 +2782,7 @@ fn lower_aws_nat_gateways(
             tracked: false,
             interface_match: None,
         });
-        nat_m.ipv4_acls.insert(
+        nat_m.security_mut().ipv4_acls.insert(
             conntrack_acl.clone(),
             IpAccessList {
                 name: conntrack_acl.clone(),
@@ -2782,12 +2790,12 @@ fn lower_aws_nat_gateways(
             },
         );
         if let Some(vpc_iface) = nat_m.interfaces.get_mut(&vpc_id) {
-            vpc_iface.ingress_ipv4_acl = Some(conntrack_acl);
+            vpc_iface.security_mut().ingress_ipv4_acl = Some(conntrack_acl);
         }
 
         // Return routes on NAT Gateway for primary + secondary VPC CIDRs (and subnet CIDRs).
         for v_pfx in vpc_all_prefixes(aws, &vpc_id) {
-            nat_m.static_routes.push(StaticRoute {
+            nat_m.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(v_pfx),
                 next_hop: StaticRouteNextHop::Ip {
@@ -2809,7 +2817,7 @@ fn lower_aws_nat_gateways(
             NeutralInterface::new("nat-pool-sink"),
         );
         if let Some(pub_pfx) = parsed_pub_pfx {
-            nat_m.static_routes.push(StaticRoute {
+            nat_m.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(pub_pfx),
                 next_hop: StaticRouteNextHop::Interface {
@@ -2842,7 +2850,7 @@ fn lower_aws_nat_gateways(
             let igw_id = &igw_spec.internet_gateway_id;
             let (nat_igw_ip, igw_nat_ip) = alloc_p2p(p2p_idx);
             add_p2p_iface(&mut nat_m, igw_id, nat_igw_ip);
-            add_p2p_iface(&mut igw_dev.model, &nat.nat_gateway_id, igw_nat_ip);
+            add_p2p_iface(&mut igw_dev.neutral, &nat.nat_gateway_id, igw_nat_ip);
             outside_zone.interfaces.insert(igw_id.clone());
             extra_l1.push(Layer1Edge::new(
                 NodeInterface::new(nat.nat_gateway_id.clone(), igw_id.clone()),
@@ -2850,7 +2858,7 @@ fn lower_aws_nat_gateways(
             ));
 
             if let Ok(default_pfx) = "0.0.0.0/0".parse::<Ipv4Prefix>() {
-                nat_m.static_routes.push(StaticRoute {
+                nat_m.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_string(),
                     prefix: IpPrefix::V4(default_pfx),
                     next_hop: StaticRouteNextHop::Ip {
@@ -2867,7 +2875,7 @@ fn lower_aws_nat_gateways(
             }
 
             if let Some(pub_pfx) = parsed_pub_pfx {
-                igw_dev.model.static_routes.push(StaticRoute {
+                igw_dev.neutral.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_string(),
                     prefix: IpPrefix::V4(pub_pfx),
                     next_hop: StaticRouteNextHop::Ip {
@@ -2881,7 +2889,7 @@ fn lower_aws_nat_gateways(
                     color2: None,
                     no_resolve: false,
                 });
-                nat_m.nat_rules.push(NatRule {
+                nat_m.security_mut().nat_rules.push(NatRule {
                     name: nat.nat_gateway_id.clone(),
                     direction: NatDirection::Source,
                     kind: NatKind::DynamicPool,
@@ -2902,12 +2910,14 @@ fn lower_aws_nat_gateways(
         }
 
         nat_m
+            .security_mut()
             .security_zones
             .insert("inside".to_string(), inside_zone);
         nat_m
+            .security_mut()
             .security_zones
             .insert("outside".to_string(), outside_zone);
-        nat_m.zone_policies.push(Arc::new(
+        nat_m.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new(
                 format!("{}-inside-to-outside", nat.nat_gateway_id),
                 AclAction::Permit,
@@ -2916,7 +2926,7 @@ fn lower_aws_nat_gateways(
             .with_dst_zone("outside")
             .with_stateful(true),
         ));
-        nat_m.zone_policies.push(Arc::new(
+        nat_m.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new(
                 format!("{}-deny-outside-to-inside", nat.nat_gateway_id),
                 AclAction::Deny,
@@ -2936,7 +2946,7 @@ fn lower_aws_nat_gateways(
 fn add_p2p_iface(model: &mut NeutralConfig, name: &str, ip: Ipv4Addr) {
     let mut iface = NeutralInterface::new(name);
     if let Ok(pfx) = Ipv4Prefix::new(ip, 31) {
-        iface.ipv4_addresses.push(pfx);
+        iface.l3_mut().ipv4_addresses.push(pfx);
     }
     model.interfaces.insert(name.to_string(), iface);
 }
@@ -2995,7 +3005,7 @@ fn lower_nacl_entry(entry: &AwsNetworkAclEntry) -> AclLine {
 fn add_p2p_iface_with_plen(model: &mut NeutralConfig, name: &str, ip: Ipv4Addr, plen: u8) {
     let mut iface = NeutralInterface::new(name);
     if let Ok(pfx) = Ipv4Prefix::new(ip, plen) {
-        iface.ipv4_addresses.push(pfx);
+        iface.l3_mut().ipv4_addresses.push(pfx);
     }
     model.interfaces.insert(name.to_string(), iface);
 }
@@ -3129,10 +3139,10 @@ fn lower_aws_vpc_endpoints(
         if is_gateway {
             let (vpc_ip, ep_ip) = alloc_p2p(p2p_idx);
             let mut ep_m = NeutralConfig::new();
-            ep_m.hostname = Some(vpce.vpc_endpoint_id.clone());
+            ep_m.system.hostname = Some(vpce.vpc_endpoint_id.clone());
             add_p2p_iface(&mut ep_m, &vpce.vpc_id, ep_ip);
             for v_pfx in vpc_all_prefixes(aws, &vpce.vpc_id) {
-                ep_m.static_routes.push(StaticRoute {
+                ep_m.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_string(),
                     prefix: IpPrefix::V4(v_pfx),
                     next_hop: StaticRouteNextHop::Ip {
@@ -3160,7 +3170,7 @@ fn lower_aws_vpc_endpoints(
                 for (idx, cidr) in vpce.target_service_cidrs.iter().enumerate() {
                     if let Ok(svc_pfx) = cidr.parse::<Ipv4Prefix>() {
                         if !has_explicit_rt_route {
-                            vpc.static_routes.push(StaticRoute {
+                            vpc.routing.static_routes.push(StaticRoute {
                                 vrf: DEFAULT_VRF.to_string(),
                                 prefix: IpPrefix::V4(svc_pfx),
                                 next_hop: StaticRouteNextHop::Ip {
@@ -3182,7 +3192,7 @@ fn lower_aws_vpc_endpoints(
                         };
                         if let Ok(iface_pfx) = Ipv4Prefix::new(svc_ip, svc_pfx.prefix_len()) {
                             let mut svc_iface = NeutralInterface::new(format!("svc-{idx}"));
-                            svc_iface.ipv4_addresses.push(iface_pfx);
+                            svc_iface.l3_mut().ipv4_addresses.push(iface_pfx);
                             ep_m.interfaces.insert(svc_iface.name.clone(), svc_iface);
                         }
                     }
@@ -3190,10 +3200,11 @@ fn lower_aws_vpc_endpoints(
             }
             if is_s3 {
                 let acl_name = format!("{}-s3-ports", vpce.vpc_endpoint_id);
-                ep_m.ipv4_acls
+                ep_m.security_mut()
+                    .ipv4_acls
                     .insert(acl_name.clone(), build_s3_endpoint_acl(acl_name.clone()));
                 for iface in ep_m.interfaces.values_mut() {
-                    iface.ingress_ipv4_acl = Some(acl_name.clone());
+                    iface.security_mut().ingress_ipv4_acl = Some(acl_name.clone());
                 }
             }
             extra_l1.push(Layer1Edge::new(
@@ -3323,15 +3334,16 @@ fn lower_aws_vpc_endpoints(
                     if is_s3 {
                         let acl_name = format!("{}-s3-pl-ports", vpce.vpc_endpoint_id);
                         src_vpc
+                            .security_mut()
                             .ipv4_acls
                             .insert(acl_name.clone(), build_s3_endpoint_acl(acl_name.clone()));
                         if let Some(pl_iface) = src_vpc.interfaces.get_mut(&iface_name) {
-                            pl_iface.egress_ipv4_acl = Some(acl_name);
+                            pl_iface.security_mut().egress_ipv4_acl = Some(acl_name);
                         }
                     }
                     for cidr in &vpce.target_service_cidrs {
                         if let Ok(svc_pfx) = cidr.parse::<Ipv4Prefix>() {
-                            src_vpc.static_routes.push(StaticRoute {
+                            src_vpc.routing.static_routes.push(StaticRoute {
                                 vrf: DEFAULT_VRF.to_string(),
                                 prefix: IpPrefix::V4(svc_pfx),
                                 next_hop: StaticRouteNextHop::Ip {
@@ -3383,7 +3395,7 @@ fn lower_aws_network_firewalls(
         };
 
         let mut fw_m = NeutralConfig::new();
-        fw_m.hostname = Some(fw.firewall_name.clone());
+        fw_m.system.hostname = Some(fw.firewall_name.clone());
 
         let mut stateless: Vec<&AwsNetworkFirewallRule> = fw.stateless_rules.iter().collect();
         stateless.sort_by_key(|r| r.priority);
@@ -3403,10 +3415,10 @@ fn lower_aws_network_firewalls(
 
         let acl_name = format!("{}-policy", fw.firewall_name);
         let mut iface = NeutralInterface::new(fw.subnet_id.clone());
-        iface.ipv4_addresses.push(ep_pfx);
+        iface.l3_mut().ipv4_addresses.push(ep_pfx);
         if !acl_lines.is_empty() {
-            iface.ingress_ipv4_acl = Some(acl_name.clone());
-            fw_m.ipv4_acls.insert(
+            iface.security_mut().ingress_ipv4_acl = Some(acl_name.clone());
+            fw_m.security_mut().ipv4_acls.insert(
                 acl_name.clone(),
                 IpAccessList {
                     name: acl_name,
@@ -3417,7 +3429,7 @@ fn lower_aws_network_firewalls(
         fw_m.interfaces.insert(fw.subnet_id.clone(), iface);
 
         if let Ok(default_pfx) = "0.0.0.0/0".parse::<Ipv4Prefix>() {
-            fw_m.static_routes.push(StaticRoute {
+            fw_m.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(default_pfx),
                 next_hop: StaticRouteNextHop::Ip {
@@ -3521,10 +3533,10 @@ fn resolve_route_fw_target(
 
 fn snapshot_device_owns_ipv4(snapshot: &NetworkSnapshot, ip: Ipv4Addr) -> bool {
     snapshot.devices().values().any(|dev| {
-        dev.model
+        dev.neutral
             .interfaces
             .values()
-            .any(|iface| iface.enabled && iface.ipv4_addresses.iter().any(|p| p.addr() == ip))
+            .any(|iface| iface.enabled && iface.ipv4_addresses().iter().any(|p| p.addr() == ip))
     })
 }
 
@@ -3607,11 +3619,11 @@ fn lower_tgw_bgp_peers(
         }
     }
 
-    tgw_m.bgp_processes.push(bgp);
+    tgw_m.routing.bgp_processes.push(bgp);
 }
 
 fn install_dxgw_sitelink_policies(dxgw_m: &mut NeutralConfig) {
-    dxgw_m.community_lists.insert(
+    dxgw_m.policy_mut().community_lists.insert(
         "dxgw-vif-nositelink".to_string(),
         CommunityList {
             name: "dxgw-vif-nositelink".to_string(),
@@ -3622,7 +3634,7 @@ fn install_dxgw_sitelink_policies(dxgw_m: &mut NeutralConfig) {
             }],
         },
     );
-    dxgw_m.community_lists.insert(
+    dxgw_m.policy_mut().community_lists.insert(
         "dxgw-vif-any".to_string(),
         CommunityList {
             name: "dxgw-vif-any".to_string(),
@@ -3645,7 +3657,7 @@ fn install_dxgw_sitelink_policies(dxgw_m: &mut NeutralConfig) {
     in_nositelink
         .add_communities
         .push(DXGW_VIF_NOSITELINK_COMM.to_string());
-    dxgw_m.route_policies.insert(
+    dxgw_m.policy_mut().route_policies.insert(
         "dxgw-vif-in-nositelink".to_string(),
         RoutePolicy {
             name: "dxgw-vif-in-nositelink".to_string(),
@@ -3658,7 +3670,7 @@ fn install_dxgw_sitelink_policies(dxgw_m: &mut NeutralConfig) {
     in_sitelink
         .add_communities
         .push(DXGW_VIF_SITELINK_COMM.to_string());
-    dxgw_m.route_policies.insert(
+    dxgw_m.policy_mut().route_policies.insert(
         "dxgw-vif-in-sitelink".to_string(),
         RoutePolicy {
             name: "dxgw-vif-in-sitelink".to_string(),
@@ -3673,7 +3685,7 @@ fn install_dxgw_sitelink_policies(dxgw_m: &mut NeutralConfig) {
         .push("dxgw-vif-any".to_string());
     let mut out_nositelink_permit = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     out_nositelink_permit.sequence = Some(20);
-    dxgw_m.route_policies.insert(
+    dxgw_m.policy_mut().route_policies.insert(
         "dxgw-vif-out-nositelink".to_string(),
         RoutePolicy {
             name: "dxgw-vif-out-nositelink".to_string(),
@@ -3691,7 +3703,7 @@ fn install_dxgw_sitelink_policies(dxgw_m: &mut NeutralConfig) {
     out_sitelink_permit
         .delete_communities
         .push(DXGW_VIF_SITELINK_COMM.to_string());
-    dxgw_m.route_policies.insert(
+    dxgw_m.policy_mut().route_policies.insert(
         "dxgw-vif-out-sitelink".to_string(),
         RoutePolicy {
             name: "dxgw-vif-out-sitelink".to_string(),
@@ -3781,7 +3793,7 @@ fn lower_aws_direct_connect_gateways(
 ) {
     for dxgw in &aws.direct_connect_gateways {
         let mut dxgw_m = NeutralConfig::new();
-        dxgw_m.hostname = Some(dxgw.direct_connect_gateway_id.clone());
+        dxgw_m.system.hostname = Some(dxgw.direct_connect_gateway_id.clone());
         let mut bgp = BgpProcess::new(dxgw.amazon_side_asn);
         let mode = dxgw
             .multipath_as_path_match_mode
@@ -3815,7 +3827,7 @@ fn lower_aws_direct_connect_gateways(
                 }
                 if let Some(vpc_def) = aws.vpcs.iter().find(|v| v.vpc_id == *vpc_id) {
                     for v_pfx in vpc_def_prefixes(vpc_def) {
-                        dxgw_m.static_routes.push(StaticRoute {
+                        dxgw_m.routing.static_routes.push(StaticRoute {
                             vrf: DEFAULT_VRF.to_string(),
                             prefix: IpPrefix::V4(v_pfx),
                             next_hop: StaticRouteNextHop::Ip {
@@ -3845,15 +3857,18 @@ fn lower_aws_direct_connect_gateways(
 
                     let mut to_dxgw_nbr = BgpNeighbor::new(IpAddr::V4(dxgw_ip));
                     to_dxgw_nbr.remote_as = Some(dxgw.amazon_side_asn);
-                    if let Some(existing) =
-                        vpc.bgp_processes.iter_mut().find(|p| p.vrf == DEFAULT_VRF)
+                    if let Some(existing) = vpc
+                        .routing
+                        .bgp_processes
+                        .iter_mut()
+                        .find(|p| p.vrf == DEFAULT_VRF)
                     {
                         existing.neighbors.insert(IpAddr::V4(dxgw_ip), to_dxgw_nbr);
                     } else {
                         let mut vpc_bgp = BgpProcess::new(vpc_internal_asn);
                         vpc_bgp.router_id = Some(vpc_ip);
                         vpc_bgp.neighbors.insert(IpAddr::V4(dxgw_ip), to_dxgw_nbr);
-                        vpc.bgp_processes.push(vpc_bgp);
+                        vpc.routing.bgp_processes.push(vpc_bgp);
                     }
                 }
 
@@ -3893,7 +3908,7 @@ fn lower_aws_direct_connect_gateways(
             extra_l1,
         );
 
-        dxgw_m.bgp_processes.push(bgp);
+        dxgw_m.routing.bgp_processes.push(bgp);
         snapshot.devices_mut().insert(
             dxgw.direct_connect_gateway_id.clone(),
             NeutralDeviceConfig::from_model(dxgw_m),
@@ -4118,7 +4133,7 @@ fn lower_aws_vpn_gateways(
 ) {
     for vgw in &aws.vpn_gateways {
         let mut vgw_m = NeutralConfig::new();
-        vgw_m.hostname = Some(vgw.vpn_gateway_id.clone());
+        vgw_m.system.hostname = Some(vgw.vpn_gateway_id.clone());
         let mut bgp = BgpProcess::new(vgw.amazon_side_asn);
         let ecmp_enabled = vgw.ecmp_enabled.unwrap_or(true);
         let mode = vgw
@@ -4143,7 +4158,7 @@ fn lower_aws_vpn_gateways(
                 }
                 if let Some(vpc_def) = aws.vpcs.iter().find(|v| v.vpc_id == *vpc_id) {
                     for v_pfx in vpc_def_prefixes(vpc_def) {
-                        vgw_m.static_routes.push(StaticRoute {
+                        vgw_m.routing.static_routes.push(StaticRoute {
                             vrf: DEFAULT_VRF.to_string(),
                             prefix: IpPrefix::V4(v_pfx),
                             next_hop: StaticRouteNextHop::Ip {
@@ -4172,15 +4187,18 @@ fn lower_aws_vpn_gateways(
 
                     let mut to_vgw_nbr = BgpNeighbor::new(IpAddr::V4(vgw_ip));
                     to_vgw_nbr.remote_as = Some(vgw.amazon_side_asn);
-                    if let Some(existing) =
-                        vpc.bgp_processes.iter_mut().find(|p| p.vrf == DEFAULT_VRF)
+                    if let Some(existing) = vpc
+                        .routing
+                        .bgp_processes
+                        .iter_mut()
+                        .find(|p| p.vrf == DEFAULT_VRF)
                     {
                         existing.neighbors.insert(IpAddr::V4(vgw_ip), to_vgw_nbr);
                     } else {
                         let mut vpc_bgp = BgpProcess::new(vpc_internal_asn);
                         vpc_bgp.router_id = Some(vpc_ip);
                         vpc_bgp.neighbors.insert(IpAddr::V4(vgw_ip), to_vgw_nbr);
-                        vpc.bgp_processes.push(vpc_bgp);
+                        vpc.routing.bgp_processes.push(vpc_bgp);
                     }
                 }
 
@@ -4223,13 +4241,13 @@ fn lower_aws_vpn_gateways(
         if !peer_endpoints.is_empty() {
             let acl_name = format!("{}-endpoint-protect", vgw.vpn_gateway_id);
             let acl = build_vgw_endpoint_acl(acl_name.clone(), &peer_endpoints);
-            vgw_m.ipv4_acls.insert(acl_name.clone(), acl);
+            vgw_m.security_mut().ipv4_acls.insert(acl_name.clone(), acl);
             for iface in vgw_m.interfaces.values_mut() {
-                iface.ingress_ipv4_acl = Some(acl_name.clone());
+                iface.security_mut().ingress_ipv4_acl = Some(acl_name.clone());
             }
         }
 
-        vgw_m.bgp_processes.push(bgp);
+        vgw_m.routing.bgp_processes.push(bgp);
         snapshot.devices_mut().insert(
             vgw.vpn_gateway_id.clone(),
             NeutralDeviceConfig::from_model(vgw_m),
@@ -4253,7 +4271,11 @@ fn lower_dxgw_tgw_association(
         return;
     };
     let (tgw_ip, dxgw_ip) = alloc_p2p(p2p_idx);
-    add_p2p_iface(&mut tgw_dev.model, &dxgw.direct_connect_gateway_id, tgw_ip);
+    add_p2p_iface(
+        &mut tgw_dev.neutral,
+        &dxgw.direct_connect_gateway_id,
+        tgw_ip,
+    );
     add_p2p_iface(dxgw_m, &assoc.associated_gateway_id, dxgw_ip);
     if bgp.router_id.is_none() {
         bgp.router_id = Some(dxgw_ip);
@@ -4287,7 +4309,7 @@ fn lower_dxgw_tgw_association(
                 seq = seq.saturating_add(10);
             }
         }
-        tgw_dev.model.prefix_lists.insert(
+        tgw_dev.neutral.policy_mut().prefix_lists.insert(
             pl_name.clone(),
             PrefixList {
                 name: pl_name.clone(),
@@ -4299,7 +4321,7 @@ fn lower_dxgw_tgw_association(
         permit_stmt.match_prefix_lists.push(pl_name);
         let mut deny_stmt = RoutePolicyStatement::new(RoutePolicyAction::Deny);
         deny_stmt.sequence = Some(20);
-        tgw_dev.model.route_policies.insert(
+        tgw_dev.neutral.policy_mut().route_policies.insert(
             rp_name.clone(),
             RoutePolicy {
                 name: rp_name.clone(),
@@ -4327,7 +4349,8 @@ fn lower_dxgw_tgw_association(
     );
 
     if let Some(existing) = tgw_dev
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter_mut()
         .find(|p| p.vrf == DEFAULT_VRF)
@@ -4345,7 +4368,7 @@ fn lower_dxgw_tgw_association(
         tgw_bgp.router_id = Some(tgw_ip);
         tgw_bgp.networks = attached_vpc_prefixes;
         tgw_bgp.neighbors.insert(IpAddr::V4(dxgw_ip), to_dxgw_nbr);
-        tgw_dev.model.bgp_processes.push(tgw_bgp);
+        tgw_dev.neutral.routing.bgp_processes.push(tgw_bgp);
     }
 
     extra_l1.push(Layer1Edge::new(
@@ -4378,7 +4401,7 @@ fn lower_aws_client_vpn_endpoints(
         };
 
         let mut cvpn_m = NeutralConfig::new();
-        cvpn_m.hostname = Some(cvpn.client_vpn_endpoint_id.clone());
+        cvpn_m.system.hostname = Some(cvpn.client_vpn_endpoint_id.clone());
 
         // Build authorization ACLs enforcing AuthorizationRules:
         // - outbound (client -> VPC): permit authorized TargetNetworkCidrs as dst_prefix, deny rest
@@ -4465,14 +4488,14 @@ fn lower_aws_client_vpn_endpoints(
         out_lines.push(deny_any.clone());
         ret_lines.push(deny_any);
 
-        cvpn_m.ipv4_acls.insert(
+        cvpn_m.security_mut().ipv4_acls.insert(
             out_acl_name.clone(),
             IpAccessList {
                 name: out_acl_name.clone(),
                 lines: out_lines,
             },
         );
-        cvpn_m.ipv4_acls.insert(
+        cvpn_m.security_mut().ipv4_acls.insert(
             ret_acl_name.clone(),
             IpAccessList {
                 name: ret_acl_name.clone(),
@@ -4488,8 +4511,8 @@ fn lower_aws_client_vpn_endpoints(
         };
         if let Ok(pool_iface_pfx) = Ipv4Prefix::new(pool_ip, client_pfx.prefix_len()) {
             let mut pool_iface = NeutralInterface::new("client-pool");
-            pool_iface.ipv4_addresses.push(pool_iface_pfx);
-            pool_iface.ingress_ipv4_acl = Some(out_acl_name.clone());
+            pool_iface.l3_mut().ipv4_addresses.push(pool_iface_pfx);
+            pool_iface.security_mut().ingress_ipv4_acl = Some(out_acl_name.clone());
             cvpn_m
                 .interfaces
                 .insert(pool_iface.name.clone(), pool_iface);
@@ -4499,8 +4522,8 @@ fn lower_aws_client_vpn_endpoints(
         let (vpc_ip, cvpn_ip) = alloc_p2p(p2p_idx);
         add_p2p_iface(&mut cvpn_m, &cvpn.vpc_id, cvpn_ip);
         if let Some(p2p_iface) = cvpn_m.interfaces.get_mut(&cvpn.vpc_id) {
-            p2p_iface.egress_ipv4_acl = Some(out_acl_name);
-            p2p_iface.ingress_ipv4_acl = Some(ret_acl_name);
+            p2p_iface.security_mut().egress_ipv4_acl = Some(out_acl_name);
+            p2p_iface.security_mut().ingress_ipv4_acl = Some(ret_acl_name);
         }
 
         if let Some(vpc) = vpc_models.get_mut(&cvpn.vpc_id) {
@@ -4509,7 +4532,7 @@ fn lower_aws_client_vpn_endpoints(
                 (cvpn.vpc_id.clone(), cvpn.client_vpn_endpoint_id.clone()),
                 cvpn_ip,
             );
-            vpc.static_routes.push(StaticRoute {
+            vpc.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(client_pfx),
                 next_hop: StaticRouteNextHop::Ip {
@@ -4543,7 +4566,7 @@ fn lower_aws_client_vpn_endpoints(
             routed_prefixes.insert(default_pfx);
         }
         for pfx in routed_prefixes {
-            cvpn_m.static_routes.push(StaticRoute {
+            cvpn_m.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(pfx),
                 next_hop: StaticRouteNextHop::Ip {
@@ -5023,7 +5046,8 @@ fn lower_multi_eni_instance(
     });
 
     let mut inst_m = NeutralConfig::new();
-    inst_m.hostname = Some(instance_id.to_string());
+    inst_m.system.hostname = Some(instance_id.to_string());
+    let mut linux_rules: Vec<LinuxPolicyRule> = Vec::new();
     let mut used_ifaces: BTreeSet<String> = BTreeSet::new();
     let default_pfx = "0.0.0.0/0".parse::<Ipv4Prefix>().ok();
 
@@ -5041,7 +5065,7 @@ fn lower_multi_eni_instance(
         }
 
         let mut iface = NeutralInterface::new(iface_name.clone());
-        iface.ipv4_addresses.push(iface_pfx);
+        iface.l3_mut().ipv4_addresses.push(iface_pfx);
         if let Some((in_acl, out_acl)) = synthesize_eni_sg_acls(
             aws,
             sg_member_ips,
@@ -5049,10 +5073,16 @@ fn lower_multi_eni_instance(
             &iface_name,
             &eni.security_group_ids,
         ) {
-            iface.ingress_ipv4_acl = Some(in_acl.name.clone());
-            iface.egress_ipv4_acl = Some(out_acl.name.clone());
-            inst_m.ipv4_acls.insert(in_acl.name.clone(), in_acl);
-            inst_m.ipv4_acls.insert(out_acl.name.clone(), out_acl);
+            iface.security_mut().ingress_ipv4_acl = Some(in_acl.name.clone());
+            iface.security_mut().egress_ipv4_acl = Some(out_acl.name.clone());
+            inst_m
+                .security_mut()
+                .ipv4_acls
+                .insert(in_acl.name.clone(), in_acl);
+            inst_m
+                .security_mut()
+                .ipv4_acls
+                .insert(out_acl.name.clone(), out_acl);
         }
         inst_m.interfaces.insert(iface_name.clone(), iface);
 
@@ -5066,7 +5096,7 @@ fn lower_multi_eni_instance(
         if ordinal == 0
             && let Some(def_pfx) = default_pfx
         {
-            inst_m.static_routes.push(StaticRoute {
+            inst_m.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(def_pfx),
                 next_hop: StaticRouteNextHop::InterfaceAndIp {
@@ -5093,7 +5123,7 @@ fn lower_multi_eni_instance(
                     ..Default::default()
                 },
             );
-            inst_m.static_routes.push(StaticRoute {
+            inst_m.routing.static_routes.push(StaticRoute {
                 vrf: table_name.clone(),
                 prefix: IpPrefix::V4(def_pfx),
                 next_hop: StaticRouteNextHop::InterfaceAndIp {
@@ -5109,7 +5139,7 @@ fn lower_multi_eni_instance(
                 no_resolve: false,
             });
             let prio_offset = u32::try_from(ordinal).unwrap_or(0);
-            inst_m.linux_policy_rules.push(LinuxPolicyRule {
+            linux_rules.push(LinuxPolicyRule {
                 priority: 1_000_u32.saturating_add(prio_offset),
                 src_prefix: Some(IpPrefix::V4(src_host_pfx)),
                 dst_prefix: None,
@@ -5120,10 +5150,17 @@ fn lower_multi_eni_instance(
         }
     }
 
-    snapshot.devices_mut().insert(
-        instance_id.to_string(),
-        NeutralDeviceConfig::from_model(inst_m),
-    );
+    let mut device = NeutralDeviceConfig::from_model(inst_m);
+    if !linux_rules.is_empty() {
+        let ext = hier_config_ir::PlatformExtensionData {
+            linux_policy_rules: linux_rules,
+            ..Default::default()
+        };
+        device.vendor_ext = Some(Box::new(hier_config_ir::VendorExtension::Linux(ext)));
+    }
+    snapshot
+        .devices_mut()
+        .insert(instance_id.to_string(), device);
 }
 
 fn collect_instance_enis(

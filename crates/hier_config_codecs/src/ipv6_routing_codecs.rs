@@ -71,6 +71,7 @@ fn lower_interface_ospfv3(
             | ["ospfv3", pid, "ipv6", "area", area_s] => {
                 if let Some(area) = parse_ospf_area(area_s) {
                     let cfg = iface
+                        .protocols_mut()
                         .ospfv3
                         .get_or_insert_with(|| Ospfv3InterfaceConfig::new(*pid, area));
                     cfg.process_id = (*pid).to_string();
@@ -80,7 +81,11 @@ fn lower_interface_ospfv3(
             }
             ["ipv6", "ospf", "cost", cost_s] | ["ospfv3", "cost", cost_s] => {
                 if let Ok(cost) = cost_s.parse::<u32>() {
-                    if let Some(cfg) = iface.ospfv3.as_mut() {
+                    if let Some(cfg) = iface
+                        .protocols
+                        .as_deref_mut()
+                        .and_then(|p| p.ospfv3.as_mut())
+                    {
                         cfg.cost = Some(cost);
                         consumed.mark(child_id);
                     } else {
@@ -90,7 +95,11 @@ fn lower_interface_ospfv3(
                 }
             }
             ["ospfv3", "passive-interface"] | ["ipv6", "ospf", "passive-interface"] => {
-                if let Some(cfg) = iface.ospfv3.as_mut() {
+                if let Some(cfg) = iface
+                    .protocols
+                    .as_deref_mut()
+                    .and_then(|p| p.ospfv3.as_mut())
+                {
                     cfg.passive = true;
                     consumed.mark(child_id);
                 } else {
@@ -102,7 +111,11 @@ fn lower_interface_ospfv3(
         }
     }
 
-    if let Some(cfg) = iface.ospfv3.as_mut() {
+    if let Some(cfg) = iface
+        .protocols
+        .as_deref_mut()
+        .and_then(|p| p.ospfv3.as_mut())
+    {
         if let Some(cost) = pending_cost {
             cfg.cost = Some(cost);
             if let Some(nid) = cost_node {
@@ -191,9 +204,9 @@ fn lower_ospfv3_process_stanza<F>(
     }
 
     if vrf_procs.is_empty() || !is_empty_ospfv3_process(&default_proc) {
-        model.ospfv3_processes.push(default_proc);
+        model.routing.ospfv3_processes.push(default_proc);
     }
-    model.ospfv3_processes.extend(vrf_procs);
+    model.routing.ospfv3_processes.extend(vrf_procs);
 }
 
 fn is_empty_ospfv3_process(proc: &Ospfv3Process) -> bool {
@@ -327,7 +340,7 @@ pub fn emit_ios_eos_ospfv3_processes(
     model: &NeutralConfig,
     use_ordered: bool,
 ) -> Result<(), RenderError> {
-    for proc in &model.ospfv3_processes {
+    for proc in &model.routing.ospfv3_processes {
         let header = if proc.vrf == DEFAULT_VRF {
             format!("ipv6 router ospf {}", proc.process_id)
         } else {
@@ -348,7 +361,7 @@ pub fn emit_nxos_ospfv3_processes(
     tree: &mut Tree,
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
-    for proc in &model.ospfv3_processes {
+    for proc in &model.routing.ospfv3_processes {
         let proc_id = tree.add_child(
             tree.root,
             &format!("router ospfv3 {}", proc.process_id),
@@ -439,7 +452,7 @@ pub fn emit_ios_eos_interface_ospfv3(
     iface: &NeutralInterface,
     use_ordered: bool,
 ) -> Result<(), RenderError> {
-    let Some(cfg) = &iface.ospfv3 else {
+    let Some(cfg) = iface.ospfv3() else {
         return Ok(());
     };
     tree.add_child(
@@ -477,7 +490,7 @@ pub fn emit_nxos_interface_ospfv3(
     iface_id: NodeId,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    let Some(cfg) = &iface.ospfv3 else {
+    let Some(cfg) = iface.ospfv3() else {
         return Ok(());
     };
     tree.add_child(
@@ -848,7 +861,7 @@ pub fn emit_nxos_bgp_neighbor_ipv6_af(
 // Juniper Junos OSPFv3 (`protocols ospf3`) & MP-BGP (`family inet6 unicast`)
 // ---------------------------------------------------------------------------
 
-/// Lowers `set protocols ospf3 ...` tokens into `model.ospfv3_processes` and
+/// Lowers `set protocols ospf3 ...` tokens into `model.routing.ospfv3_processes` and
 /// `model.interfaces[iface].ospfv3`.
 pub fn lower_junos_ospf3_tokens(rest: &[&str], model: &mut NeutralConfig) -> bool {
     let proc = ensure_junos_ospfv3_process(model);
@@ -896,6 +909,7 @@ pub fn lower_junos_ospf3_tokens(rest: &[&str], model: &mut NeutralConfig) -> boo
                 .entry((*iface_name).to_string())
                 .or_insert_with(|| NeutralInterface::new(*iface_name));
             let cfg = iface
+                .protocols_mut()
                 .ospfv3
                 .get_or_insert_with(|| Ospfv3InterfaceConfig::new("default", area_id));
             cfg.area = area_id;
@@ -924,16 +938,19 @@ pub fn lower_junos_ospf3_tokens(rest: &[&str], model: &mut NeutralConfig) -> boo
 }
 
 fn ensure_junos_ospfv3_process(model: &mut NeutralConfig) -> &mut Ospfv3Process {
-    if let Some(pos) = model.ospfv3_processes.iter().position(|p| {
+    if let Some(pos) = model.routing.ospfv3_processes.iter().position(|p| {
         p.vrf == DEFAULT_VRF
             && p.address_family == hier_config_ir::Ospfv3AddressFamily::Ipv6Unicast
             && p.process_id == "default"
     }) {
-        return &mut model.ospfv3_processes[pos];
+        return &mut model.routing.ospfv3_processes[pos];
     }
-    model.ospfv3_processes.push(Ospfv3Process::new("default"));
-    let last = model.ospfv3_processes.len() - 1;
-    &mut model.ospfv3_processes[last]
+    model
+        .routing
+        .ospfv3_processes
+        .push(Ospfv3Process::new("default"));
+    let last = model.routing.ospfv3_processes.len() - 1;
+    &mut model.routing.ospfv3_processes[last]
 }
 
 /// Emits canonical Junos `set protocols ospf3 ...` lines for all default-VRF
@@ -944,13 +961,13 @@ fn ensure_junos_ospfv3_process(model: &mut NeutralConfig) -> &mut Ospfv3Process 
 ///
 /// Propagates [`RenderError`] if tree insertion fails.
 pub fn emit_junos_ospf3(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for proc in &model.ospfv3_processes {
+    for proc in &model.routing.ospfv3_processes {
         if proc.vrf == DEFAULT_VRF {
             emit_junos_ospf3_process(tree, proc)?;
         }
     }
     for iface in model.interfaces.values() {
-        let Some(cfg) = &iface.ospfv3 else {
+        let Some(cfg) = iface.ospfv3() else {
             continue;
         };
         if cfg.process_id.contains(':') {

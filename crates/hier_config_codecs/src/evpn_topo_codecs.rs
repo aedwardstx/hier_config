@@ -20,7 +20,7 @@ use std::net::IpAddr;
 
 /// Attempts to lower a CLI interface line for VRRP or HSRP (`standby` / `vrrp`).
 ///
-/// Returns `true` if the line was recognized and consumed into `iface.fhrp_groups`.
+/// Returns `true` if the line was recognized and consumed into `iface.fhrp_groups()`.
 pub fn lower_fhrp_line(text: &str, iface: &mut NeutralInterface) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.len() < 3 {
@@ -71,6 +71,7 @@ fn upsert_fhrp_group(
     update: impl FnOnce(&mut FirstHopRedundancyGroup),
 ) {
     if let Some(existing) = iface
+        .protocols_mut()
         .fhrp_groups
         .iter_mut()
         .find(|g| g.protocol == protocol && g.group_id == group_id)
@@ -85,7 +86,7 @@ fn upsert_fhrp_group(
             preempt: false,
         };
         update(&mut group);
-        iface.fhrp_groups.push(group);
+        iface.protocols_mut().fhrp_groups.push(group);
     }
 }
 
@@ -100,7 +101,7 @@ pub fn emit_fhrp_lines(
     iface: &NeutralInterface,
     is_eos: bool,
 ) -> Result<(), RenderError> {
-    let mut groups = iface.fhrp_groups.clone();
+    let mut groups = iface.fhrp_groups().to_vec();
     groups.sort();
     for g in groups {
         let (kw, ip_kw, prio_kw) = match g.protocol {
@@ -146,7 +147,7 @@ pub fn lower_tunnel_line(text: &str, iface: &mut NeutralInterface) -> bool {
         if let Ok(ip) = rest.trim().parse::<IpAddr>() {
             iface
                 .tunnel
-                .get_or_insert_with(TunnelConfig::default)
+                .get_or_insert_with(|| Box::new(TunnelConfig::default()))
                 .source_ip = Some(ip);
             return true;
         }
@@ -156,7 +157,7 @@ pub fn lower_tunnel_line(text: &str, iface: &mut NeutralInterface) -> bool {
         if let Ok(ip) = rest.trim().parse::<IpAddr>() {
             iface
                 .tunnel
-                .get_or_insert_with(TunnelConfig::default)
+                .get_or_insert_with(|| Box::new(TunnelConfig::default()))
                 .destination_ip = Some(ip);
             return true;
         }
@@ -166,7 +167,7 @@ pub fn lower_tunnel_line(text: &str, iface: &mut NeutralInterface) -> bool {
         if let Ok(key) = rest.trim().parse::<u32>() {
             iface
                 .tunnel
-                .get_or_insert_with(TunnelConfig::default)
+                .get_or_insert_with(|| Box::new(TunnelConfig::default()))
                 .tunnel_key = Some(key);
             return true;
         }
@@ -177,7 +178,7 @@ pub fn lower_tunnel_line(text: &str, iface: &mut NeutralInterface) -> bool {
         if !profile.is_empty() {
             iface
                 .tunnel
-                .get_or_insert_with(TunnelConfig::default)
+                .get_or_insert_with(|| Box::new(TunnelConfig::default()))
                 .ipsec_profile = Some(profile.to_string());
             return true;
         }
@@ -191,7 +192,7 @@ pub fn lower_tunnel_line(text: &str, iface: &mut NeutralInterface) -> bool {
         if !psk.is_empty() {
             iface
                 .tunnel
-                .get_or_insert_with(TunnelConfig::default)
+                .get_or_insert_with(|| Box::new(TunnelConfig::default()))
                 .pre_shared_key = Some(SecretValue::new(psk));
             return true;
         }
@@ -255,7 +256,7 @@ pub fn lower_vlan_rewrite_line(text: &str, iface: &mut NeutralInterface) -> bool
         && tokens[2] == "mapping"
         && let (Ok(from), Ok(to)) = (tokens[3].parse::<u16>(), tokens[4].parse::<u16>())
     {
-        iface.vlan_rewrite = Some(VlanRewrite::Swap(from, to));
+        iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Swap(from, to));
         return true;
     }
     // `switchport vlan mapping dot1q-tunnel <vid>`
@@ -266,7 +267,7 @@ pub fn lower_vlan_rewrite_line(text: &str, iface: &mut NeutralInterface) -> bool
         && tokens[3] == "dot1q-tunnel"
         && let Ok(vid) = tokens[4].parse::<u16>()
     {
-        iface.vlan_rewrite = Some(VlanRewrite::Push(vid));
+        iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Push(vid));
         return true;
     }
     // `rewrite ingress tag push dot1q <vid> [symmetric]`
@@ -278,7 +279,7 @@ pub fn lower_vlan_rewrite_line(text: &str, iface: &mut NeutralInterface) -> bool
         && tokens[4].eq_ignore_ascii_case("dot1q")
         && let Ok(vid) = tokens[5].parse::<u16>()
     {
-        iface.vlan_rewrite = Some(VlanRewrite::Push(vid));
+        iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Push(vid));
         return true;
     }
     // `rewrite ingress tag pop 1 [symmetric]`
@@ -288,7 +289,7 @@ pub fn lower_vlan_rewrite_line(text: &str, iface: &mut NeutralInterface) -> bool
         && tokens[2] == "tag"
         && tokens[3] == "pop"
     {
-        iface.vlan_rewrite = Some(VlanRewrite::Pop);
+        iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Pop);
         return true;
     }
     // `rewrite ingress tag translate 1-to-1 dot1q <from> <to> [symmetric]`
@@ -300,7 +301,7 @@ pub fn lower_vlan_rewrite_line(text: &str, iface: &mut NeutralInterface) -> bool
         && tokens[5].eq_ignore_ascii_case("dot1q")
         && let (Ok(from), Ok(to)) = (tokens[6].parse::<u16>(), tokens[7].parse::<u16>())
     {
-        iface.vlan_rewrite = Some(VlanRewrite::Swap(from, to));
+        iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Swap(from, to));
         return true;
     }
     false
@@ -317,7 +318,7 @@ pub fn emit_vlan_rewrite_line(
     iface: &NeutralInterface,
     use_ios_rewrite_syntax: bool,
 ) -> Result<(), RenderError> {
-    let Some(rewrite) = iface.vlan_rewrite else {
+    let Some(rewrite) = iface.vlan_rewrite() else {
         return Ok(());
     };
     let line = match (rewrite, use_ios_rewrite_syntax) {
@@ -362,6 +363,7 @@ fn lower_eos_vxlan_leaf(text: &str, model: &mut NeutralConfig, acc: &mut EosVxla
         ["vxlan", "vlan", vlan_s, "vni", vni_s] => {
             if let (Ok(vlan), Ok(vni)) = (vlan_s.parse::<u16>(), vni_s.parse::<u32>()) {
                 let entry = model
+                    .overlays_mut()
                     .vxlan_vnis
                     .entry(vni)
                     .or_insert_with(|| VxlanVniConfig::l2(vni, vlan));
@@ -374,6 +376,7 @@ fn lower_eos_vxlan_leaf(text: &str, model: &mut NeutralConfig, acc: &mut EosVxla
         ["vxlan", "vrf", vrf_name, "vni", vni_s] => {
             if let Ok(vni) = vni_s.parse::<u32>() {
                 let entry = model
+                    .overlays_mut()
                     .vxlan_vnis
                     .entry(vni)
                     .or_insert_with(|| VxlanVniConfig::l3(vni, *vrf_name));
@@ -433,7 +436,7 @@ pub fn lower_eos_vxlan_stanza(
     }
 
     for vni in acc.created_vnis {
-        if let Some(cfg) = model.vxlan_vnis.get_mut(&vni) {
+        if let Some(cfg) = model.overlays_mut().vxlan_vnis.get_mut(&vni) {
             if acc.source_interface.is_some() {
                 cfg.source_interface.clone_from(&acc.source_interface);
             }
@@ -444,7 +447,7 @@ pub fn lower_eos_vxlan_stanza(
     }
 
     for (vlan, ips) in acc.per_vlan_flood {
-        for cfg in model.vxlan_vnis.values_mut() {
+        for cfg in model.overlays_mut().vxlan_vnis.values_mut() {
             if !cfg.is_l3 && cfg.vlan == Some(vlan) {
                 cfg.flood_vteps.extend(ips.iter().copied());
             }
@@ -462,12 +465,14 @@ pub fn lower_eos_vxlan_stanza(
 ///
 /// Propagates [`RenderError`] if tree insertion fails.
 pub fn emit_eos_vxlan(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    if model.vxlan_vnis.is_empty() {
+    let Some(vxlan_vnis) = model.vxlan_vnis() else {
+        return Ok(());
+    };
+    if vxlan_vnis.is_empty() {
         return Ok(());
     }
     let parent = tree.add_child(tree.root, "interface Vxlan1", false, false)?;
-    if let Some(src) = model
-        .vxlan_vnis
+    if let Some(src) = vxlan_vnis
         .values()
         .find_map(|v| v.source_interface.as_deref())
     {
@@ -478,15 +483,14 @@ pub fn emit_eos_vxlan(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
             false,
         )?;
     }
-    let udp_port = model
-        .vxlan_vnis
+    let udp_port = vxlan_vnis
         .values()
         .map(|v| v.udp_port)
         .next()
         .unwrap_or(DEFAULT_VXLAN_UDP_PORT);
     tree.add_child(parent, &format!("vxlan udp-port {udp_port}"), false, false)?;
 
-    for cfg in model.vxlan_vnis.values() {
+    for cfg in vxlan_vnis.values() {
         if cfg.is_l3 {
             if let Some(vrf) = &cfg.vrf {
                 tree.add_child(
@@ -524,7 +528,10 @@ pub fn lower_eos_mlag_stanza(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let mlag = model.mlag.get_or_insert_with(MlagDomain::default);
+    let mlag = model
+        .switching_mut()
+        .mlag
+        .get_or_insert_with(MlagDomain::default);
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     for child_id in children {
         let Some(child) = tree.get(child_id) else {
@@ -564,7 +571,7 @@ pub fn lower_eos_mlag_stanza(
 ///
 /// Propagates [`RenderError`] if tree insertion fails.
 pub fn emit_eos_mlag(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    let Some(mlag) = &model.mlag else {
+    let Some(mlag) = model.mlag() else {
         return Ok(());
     };
     let parent = tree.add_child(tree.root, "mlag configuration", false, false)?;
@@ -620,13 +627,17 @@ pub fn lower_nxos_nve_stanza(
                 continue;
             };
             let associate_vrf = tokens.get(1) == Some(&"associate-vrf");
-            let entry = model.vxlan_vnis.entry(vni).or_insert_with(|| {
-                if associate_vrf {
-                    VxlanVniConfig::l3(vni, String::new())
-                } else {
-                    VxlanVniConfig::l2(vni, 0)
-                }
-            });
+            let entry = model
+                .overlays_mut()
+                .vxlan_vnis
+                .entry(vni)
+                .or_insert_with(|| {
+                    if associate_vrf {
+                        VxlanVniConfig::l3(vni, String::new())
+                    } else {
+                        VxlanVniConfig::l2(vni, 0)
+                    }
+                });
             if associate_vrf {
                 entry.is_l3 = true;
                 entry.vlan = None;
@@ -663,7 +674,7 @@ pub fn lower_nxos_nve_stanza(
 
     if let Some(src) = source_interface {
         for vni in touched_vnis {
-            if let Some(cfg) = model.vxlan_vnis.get_mut(&vni) {
+            if let Some(cfg) = model.overlays_mut().vxlan_vnis.get_mut(&vni) {
                 cfg.source_interface = Some(src.clone());
             }
         }
@@ -680,18 +691,20 @@ pub fn lower_nxos_nve_stanza(
 ///
 /// Propagates [`RenderError`] if tree insertion fails.
 pub fn emit_nxos_nve(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    if model.vxlan_vnis.is_empty() {
+    let Some(vxlan_vnis) = model.vxlan_vnis() else {
+        return Ok(());
+    };
+    if vxlan_vnis.is_empty() {
         return Ok(());
     }
     let parent = tree.add_child(tree.root, "interface nve1", false, false)?;
-    if let Some(src) = model
-        .vxlan_vnis
+    if let Some(src) = vxlan_vnis
         .values()
         .find_map(|v| v.source_interface.as_deref())
     {
         tree.add_child(parent, &format!("source-interface {src}"), false, false)?;
     }
-    for cfg in model.vxlan_vnis.values() {
+    for cfg in vxlan_vnis.values() {
         if cfg.is_l3 {
             tree.add_child(
                 parent,
@@ -718,7 +731,10 @@ pub fn lower_nxos_vpc_domain(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let mlag = model.mlag.get_or_insert_with(MlagDomain::default);
+    let mlag = model
+        .switching_mut()
+        .mlag
+        .get_or_insert_with(MlagDomain::default);
     mlag.domain_id = domain_id.trim().to_string();
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
@@ -749,7 +765,7 @@ pub fn lower_nxos_vpc_domain(
 ///
 /// Propagates [`RenderError`] if tree insertion fails.
 pub fn emit_nxos_vpc_domain(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    let Some(mlag) = &model.mlag else {
+    let Some(mlag) = model.mlag() else {
         return Ok(());
     };
     if mlag.domain_id.is_empty() {
@@ -826,7 +842,7 @@ pub fn lower_junos_unit_evpn_topo(rest: &[&str], iface: &mut NeutralInterface) -
             if let Some(ip) = parsed_ip {
                 iface
                     .tunnel
-                    .get_or_insert_with(TunnelConfig::default)
+                    .get_or_insert_with(|| Box::new(TunnelConfig::default()))
                     .source_ip = Some(ip);
                 return true;
             }
@@ -840,7 +856,7 @@ pub fn lower_junos_unit_evpn_topo(rest: &[&str], iface: &mut NeutralInterface) -
             if let Some(ip) = parsed_ip {
                 iface
                     .tunnel
-                    .get_or_insert_with(TunnelConfig::default)
+                    .get_or_insert_with(|| Box::new(TunnelConfig::default()))
                     .destination_ip = Some(ip);
                 return true;
             }
@@ -849,24 +865,24 @@ pub fn lower_junos_unit_evpn_topo(rest: &[&str], iface: &mut NeutralInterface) -
             if let Ok(key) = key_s.parse::<u32>() {
                 iface
                     .tunnel
-                    .get_or_insert_with(TunnelConfig::default)
+                    .get_or_insert_with(|| Box::new(TunnelConfig::default()))
                     .tunnel_key = Some(key);
                 return true;
             }
         }
         ["input-vlan-map", "pop"] => {
-            iface.vlan_rewrite = Some(VlanRewrite::Pop);
+            iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Pop);
             return true;
         }
         ["input-vlan-map", "push", "vlan-id", vid_s] => {
             if let Ok(vid) = vid_s.parse::<u16>() {
-                iface.vlan_rewrite = Some(VlanRewrite::Push(vid));
+                iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Push(vid));
                 return true;
             }
         }
         ["input-vlan-map", "swap", "vlan-id", from_s, to_s] => {
             if let (Ok(from), Ok(to)) = (from_s.parse::<u16>(), to_s.parse::<u16>()) {
-                iface.vlan_rewrite = Some(VlanRewrite::Swap(from, to));
+                iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Swap(from, to));
                 return true;
             }
         }
@@ -887,14 +903,14 @@ pub fn emit_junos_unit_evpn_topo(
     unit: &str,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    let mut groups = iface.fhrp_groups.clone();
+    let mut groups = iface.fhrp_groups().to_vec();
     groups.sort();
     for g in groups {
         if g.group_id == 0 {
             emit_junos_unit_vga(tree, phys, unit, iface, g.virtual_ip)?;
             continue;
         }
-        if let Some(first_v4) = iface.ipv4_addresses.first() {
+        if let Some(first_v4) = iface.ipv4_addresses().first() {
             let base = format!(
                 "set interfaces {phys} unit {unit} family inet address {first_v4} vrrp-group {}",
                 g.group_id
@@ -946,7 +962,7 @@ pub fn emit_junos_unit_evpn_topo(
         }
     }
 
-    if let Some(rw) = iface.vlan_rewrite {
+    if let Some(rw) = iface.vlan_rewrite() {
         let line = match rw {
             VlanRewrite::Pop => format!("set interfaces {phys} unit {unit} input-vlan-map pop"),
             VlanRewrite::Push(vid) => {
@@ -972,10 +988,10 @@ fn emit_junos_unit_vga(
     match vip {
         IpAddr::V4(vip4) => {
             if let Some(addr4) = iface
-                .ipv4_addresses
+                .ipv4_addresses()
                 .iter()
                 .find(|p| p.contains(vip4))
-                .or_else(|| iface.ipv4_addresses.first())
+                .or_else(|| iface.ipv4_addresses().first())
             {
                 tree.add_child(
                     tree.root,
@@ -989,10 +1005,10 @@ fn emit_junos_unit_vga(
         }
         IpAddr::V6(vip6) => {
             if let Some(addr6) = iface
-                .ipv6_addresses
+                .ipv6_addresses()
                 .iter()
                 .find(|p| p.contains(vip6))
-                .or_else(|| iface.ipv6_addresses.first())
+                .or_else(|| iface.ipv6_addresses().first())
             {
                 tree.add_child(
                     tree.root,

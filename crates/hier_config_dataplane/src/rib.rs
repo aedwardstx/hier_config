@@ -567,6 +567,7 @@ impl TrackEvaluator {
             return forced;
         }
         config
+            .routing
             .track_objects
             .get(&track_id)
             .is_none_or(|t| self.evaluate_object(t, config, ribs))
@@ -664,14 +665,14 @@ fn collect_connected_routes(
             continue;
         }
         if matches!(
-            iface.switchport_mode,
+            iface.switchport_mode(),
             Some(SwitchportMode::Access | SwitchportMode::Trunk)
         ) {
             continue;
         }
-        let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+        let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
         let bucket = per_vrf_connected.entry(vrf.to_string()).or_default();
-        for &prefix in &iface.ipv4_addresses {
+        for &prefix in iface.ipv4_addresses() {
             bucket.push(RibRoute {
                 prefix: IpPrefix::V4(prefix.canonical()),
                 protocol: RouteProtocol::Connected,
@@ -683,7 +684,7 @@ fn collect_connected_routes(
                 tag: None,
             });
         }
-        for &prefix in &iface.ipv6_addresses {
+        for &prefix in iface.ipv6_addresses() {
             bucket.push(RibRoute {
                 prefix: IpPrefix::V6(prefix.canonical()),
                 protocol: RouteProtocol::Connected,
@@ -775,11 +776,11 @@ fn can_resolve_with_policy(
         if !evaluate_route_policy_full(
             pol,
             &mut ctx,
-            &config.prefix_lists,
-            &config.community_lists,
-            &config.as_path_lists,
-            &config.ipv4_acls,
-            &config.route_policies,
+            &config.policy.prefix_lists,
+            &config.policy.community_lists,
+            &config.policy.as_path_lists,
+            config.ipv4_acls_or_empty(),
+            &config.policy.route_policies,
         ) {
             continue;
         }
@@ -818,13 +819,14 @@ pub(crate) fn build_vrf_rib_with_dynamic(
 ) -> VrfRib {
     let max_ecmp = config.vrfs.get(vrf).and_then(|v| v.max_ecmp_paths);
     let resolution_pol = match config
+        .routing
         .bgp_processes
         .iter()
         .find(|p| p.vrf == vrf && p.resolution_import_policy.is_some())
         .and_then(|p| p.resolution_import_policy.as_deref())
     {
         None => ResolutionPolicyFilter::Unconstrained,
-        Some(name) => config.route_policies.get(name).map_or(
+        Some(name) => config.policy.route_policies.get(name).map_or(
             ResolutionPolicyFilter::Missing,
             ResolutionPolicyFilter::Policy,
         ),
@@ -1051,11 +1053,16 @@ fn collect_device_vrf_names(
     let mut vrf_names: BTreeSet<String> = BTreeSet::new();
     vrf_names.insert(DEFAULT_VRF.to_string());
     vrf_names.extend(config.vrfs.keys().cloned());
-    vrf_names.extend(config.interfaces.values().filter_map(|i| i.vrf.clone()));
-    vrf_names.extend(config.static_routes.iter().map(|r| r.vrf.clone()));
-    vrf_names.extend(config.ospf_processes.iter().map(|p| p.vrf.clone()));
-    vrf_names.extend(config.isis_processes.iter().map(|p| p.vrf.clone()));
-    vrf_names.extend(config.bgp_processes.iter().map(|p| p.vrf.clone()));
+    vrf_names.extend(
+        config
+            .interfaces
+            .values()
+            .filter_map(|i| i.vrf().map(str::to_owned)),
+    );
+    vrf_names.extend(config.routing.static_routes.iter().map(|r| r.vrf.clone()));
+    vrf_names.extend(config.routing.ospf_processes.iter().map(|p| p.vrf.clone()));
+    vrf_names.extend(config.routing.isis_processes.iter().map(|p| p.vrf.clone()));
+    vrf_names.extend(config.routing.bgp_processes.iter().map(|p| p.vrf.clone()));
     vrf_names.extend(dynamic_by_vrf.keys().cloned());
     vrf_names
 }
@@ -1079,7 +1086,7 @@ pub(crate) fn compute_device_ribs_with_dynamic_and_tracks(
     // trackers can evaluate against them cleanly.
     let mut untracked_statics: BTreeMap<String, Vec<&StaticRoute>> = BTreeMap::new();
     let mut tracked_statics: Vec<&StaticRoute> = Vec::new();
-    for route in &config.static_routes {
+    for route in &config.routing.static_routes {
         if route.track_id.is_some() {
             tracked_statics.push(route);
         } else {

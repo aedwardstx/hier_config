@@ -178,15 +178,15 @@ impl VrrpPropertiesQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for iface in device.model.interfaces.values() {
+            for iface in device.neutral.interfaces.values() {
                 if !matches_filter(&self.interfaces, &iface.name) {
                     continue;
                 }
                 if self.exclude_shut_interfaces && !iface.enabled {
                     continue;
                 }
-                let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
-                for group in &iface.fhrp_groups {
+                let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
+                for group in iface.fhrp_groups() {
                     if group.protocol != FhrpProtocol::Vrrp {
                         continue;
                     }
@@ -273,16 +273,20 @@ impl ViModelQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            let model = &device.model;
+            let model = &device.neutral;
 
             let mut vrf_names: BTreeSet<String> = model.vrfs.keys().cloned().collect();
             vrf_names.insert(DEFAULT_VRF.to_string());
             let vrfs = AnswerValue::List(vrf_names.into_iter().map(AnswerValue::String).collect());
 
-            let acl_count = model.ipv4_acls.len() + model.ipv6_acls.len();
+            let acl_count = model.ipv4_acls_or_empty().len() + model.ipv6_acls_or_empty().len();
 
-            let bgp_asns_set: BTreeSet<u32> =
-                model.bgp_processes.iter().map(|p| p.local_as).collect();
+            let bgp_asns_set: BTreeSet<u32> = model
+                .routing
+                .bgp_processes
+                .iter()
+                .map(|p| p.local_as)
+                .collect();
             let bgp_asns = AnswerValue::List(
                 bgp_asns_set
                     .into_iter()
@@ -291,7 +295,7 @@ impl ViModelQuestion {
             );
 
             let mut ospf_areas_set = BTreeSet::new();
-            for ospf in &model.ospf_processes {
+            for ospf in &model.routing.ospf_processes {
                 ospf_areas_set.extend(ospf.areas.keys().copied());
                 ospf_areas_set.extend(ospf.networks.iter().map(|n| n.area));
                 ospf_areas_set.extend(ospf.interface_areas.values().copied());
@@ -314,7 +318,7 @@ impl ViModelQuestion {
                     .with_value("acl_count", acl_count)
                     .with_value("bgp_asns", bgp_asns)
                     .with_value("ospf_areas", ospf_areas)
-                    .with_value("static_route_count", model.static_routes.len())
+                    .with_value("static_route_count", model.routing.static_routes.len())
                     .with_value("model_json", model_json),
             );
         }
@@ -403,8 +407,8 @@ impl TransferBddValidationQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            let model = &device.model;
-            for (policy_name, policy) in &model.route_policies {
+            let model = &device.neutral;
+            for (policy_name, policy) in &model.policy.route_policies {
                 if !matches_filter(&self.policies, policy_name) {
                     continue;
                 }
@@ -463,11 +467,11 @@ fn validate_policy_action(
     let permitted = evaluate_route_policy_full(
         policy,
         &mut ctx,
-        &model.prefix_lists,
-        &model.community_lists,
-        &model.as_path_lists,
-        &model.ipv4_acls,
-        &model.route_policies,
+        &model.policy.prefix_lists,
+        &model.policy.community_lists,
+        &model.policy.as_path_lists,
+        model.ipv4_acls_or_empty(),
+        &model.policy.route_policies,
     );
     let concrete_action = if permitted {
         RoutePolicyAction::Permit

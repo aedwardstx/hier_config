@@ -1104,7 +1104,11 @@ fn collect_network_og_prefixes<'a>(
     if !visited.insert(name) {
         return;
     }
-    if let Some(group) = config.network_object_groups.get(name) {
+    if let Some(group) = config
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get(name))
+    {
         out.extend_from_slice(&group.prefixes);
         for nested in &group.nested_groups {
             collect_network_og_prefixes(config, nested, visited, out);
@@ -1121,7 +1125,11 @@ fn collect_service_og_entries<'a>(
     if !visited.insert(name) {
         return;
     }
-    if let Some(group) = config.service_object_groups.get(name) {
+    if let Some(group) = config
+        .security
+        .as_deref()
+        .and_then(|s| s.service_object_groups.get(name))
+    {
         out.extend(group.entries.iter());
         for nested in &group.nested_groups {
             collect_service_og_entries(config, nested, visited, out);

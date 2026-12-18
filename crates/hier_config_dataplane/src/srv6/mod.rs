@@ -25,9 +25,8 @@ pub use usid::{
 #[must_use]
 pub fn snapshot_has_srv6(snapshot: &NetworkSnapshot) -> bool {
     snapshot.devices().values().any(|dev_cfg| {
-        let dev = &dev_cfg.model;
-        dev.srv6
-            .as_deref()
+        let dev = &dev_cfg.neutral;
+        dev.srv6()
             .is_some_and(|s| s.enabled || !s.locators.is_empty() || !s.static_sids.is_empty())
     })
 }

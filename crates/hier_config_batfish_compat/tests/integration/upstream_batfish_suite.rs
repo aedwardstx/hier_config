@@ -238,7 +238,7 @@ fn test_2_all_tier1_upstream_testrigs() {
             .snapshot
             .devices()
             .values()
-            .any(|d| !d.model.ipv4_acls.is_empty());
+            .any(|d| !d.neutral.ipv4_acls_or_empty().is_empty());
         assert!(has_acl, "access-group-acl: expected lowered IPv4 ACLs");
         assert!(dp.report().converged);
         verified += 1;
@@ -251,7 +251,8 @@ fn test_2_all_tier1_upstream_testrigs() {
             "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ios-ospf-passive",
         );
         let has_passive = loaded.snapshot.devices().values().any(|d| {
-            d.model
+            d.neutral
+                .routing
                 .ospf_processes
                 .iter()
                 .any(|p| !p.passive_interfaces.is_empty() || p.passive_interface_default)
@@ -418,8 +419,14 @@ fn test_3_all_tier2_upstream_testrigs() {
         );
         let a1 = loaded.snapshot.device("a1").expect("a1");
         let n2 = loaded.snapshot.device("n2").expect("n2");
-        assert_eq!(a1.model.bgp_processes[0].confederation_id, Some(64510));
-        assert_eq!(n2.model.bgp_processes[0].confederation_id, Some(64510));
+        assert_eq!(
+            a1.neutral.routing.bgp_processes[0].confederation_id,
+            Some(64510)
+        );
+        assert_eq!(
+            n2.neutral.routing.bgp_processes[0].confederation_id,
+            Some(64510)
+        );
         let sessions = BgpSessionCompatibilityQuestion::new().execute(&dp);
         assert!(
             !sessions.is_empty(),

@@ -31,7 +31,7 @@ use hier_config_dataplane::{
 use hier_config_ir::{
     BgpNeighbor, BgpOrigin, BgpProcess, DEFAULT_OSPF_HELLO_INTERVAL_SECS, DEFAULT_VRF, DeviceRole,
     IpPrefix, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, OspfAdvancedConfig,
-    SecretValue, StaticRouteNextHop, SwitchportMode, is_loopback_interface_name, ospf_advanced_key,
+    SecretValue, StaticRouteNextHop, SwitchportMode, is_loopback_interface_name,
 };
 use hier_config_topology::{ExternalBgpAnnouncement, NetworkSnapshot};
 use serde::{Deserialize, Serialize};
@@ -349,7 +349,7 @@ impl ResiliencyScannerQuestion {
         // Only consider devices (not hosts or explicit LinuxHost roles).
         let eligible_nodes: Vec<String> = devices
             .iter()
-            .filter(|(_, dev)| dev.model.device_role != Some(DeviceRole::LinuxHost))
+            .filter(|(_, dev)| dev.neutral.system.device_role != Some(DeviceRole::LinuxHost))
             .map(|(name, _)| name.clone())
             .collect();
         let node_to_idx: BTreeMap<&str, usize> = eligible_nodes
@@ -452,7 +452,7 @@ impl ResiliencyScannerQuestion {
             if !self.matches_node(node_name) {
                 continue;
             }
-            let Some(mlag) = &dev.model.mlag else {
+            let Some(mlag) = dev.neutral.mlag() else {
                 continue;
             };
 
@@ -490,12 +490,12 @@ impl ResiliencyScannerQuestion {
                 .chain(mlag.peer_link.iter().map(|s| s.to_ascii_lowercase()))
                 .collect();
 
-            for iface in dev.model.interfaces.values() {
+            for iface in dev.neutral.interfaces.values() {
                 if !iface.enabled {
                     continue;
                 }
                 let is_l2 = matches!(
-                    iface.switchport_mode,
+                    iface.switchport_mode(),
                     Some(SwitchportMode::Access | SwitchportMode::Trunk)
                 );
                 if !is_l2 {
@@ -537,7 +537,7 @@ impl ResiliencyScannerQuestion {
             if !self.matches_node(node_name) {
                 continue;
             }
-            for route in &dev.model.static_routes {
+            for route in &dev.neutral.routing.static_routes {
                 if route.track_id.is_some() {
                     continue;
                 }
@@ -623,7 +623,7 @@ impl ResiliencyScannerQuestion {
         let firewalls: BTreeSet<String> = snapshot
             .devices()
             .iter()
-            .filter(|(_, dev)| is_stateful_firewall(&dev.model))
+            .filter(|(_, dev)| is_stateful_firewall(&dev.neutral))
             .map(|(name, _)| name.clone())
             .collect();
         if firewalls.is_empty() {
@@ -768,15 +768,15 @@ impl ResiliencyScannerQuestion {
                 continue;
             }
             let mut lag_members: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-            for iface in dev.model.interfaces.values() {
+            for iface in dev.neutral.interfaces.values() {
                 if !iface.enabled {
                     continue;
                 }
-                if let Some(bundle) = &iface.bundle_id {
+                if let Some(bundle) = iface.bundle_id() {
                     lag_members
-                        .entry(bundle.clone())
+                        .entry(bundle.to_string())
                         .or_default()
-                        .push(effective_interface_bandwidth_bps(iface, &dev.model));
+                        .push(effective_interface_bandwidth_bps(iface, &dev.neutral));
                 }
             }
             for (lag_name, mut speeds) in lag_members {
@@ -1007,7 +1007,7 @@ impl ControlPlaneSecurityQuestion {
             }
             let residual_lines = dev.residual.leaf_lineages();
 
-            for bgp in &dev.model.bgp_processes {
+            for bgp in &dev.neutral.routing.bgp_processes {
                 for raw_nbr in bgp.neighbors.values() {
                     let nbr = bgp.effective_neighbor(raw_nbr);
                     if !nbr.enabled {
@@ -1017,7 +1017,7 @@ impl ControlPlaneSecurityQuestion {
                         snapshot,
                         &ip_owners,
                         node_name,
-                        &dev.model,
+                        &dev.neutral,
                         bgp,
                         &nbr,
                         &residual_lines,
@@ -1027,8 +1027,8 @@ impl ControlPlaneSecurityQuestion {
             }
 
             if self.check_copp
-                && is_l3_routing_device(&dev.model)
-                && !has_control_plane_policy(&dev.model, &residual_lines)
+                && is_l3_routing_device(&dev.neutral)
+                && !has_control_plane_policy(&dev.neutral, &residual_lines)
             {
                 findings.push(ControlPlaneSecurityFinding {
                     kind: ControlPlaneSecurityKind::MissingControlPlanePolicy,
@@ -1411,10 +1411,10 @@ impl RouteLeakSimulationQuestion {
         for (node_name, dev) in candidate_snap.devices() {
             let mut vrfs: BTreeSet<&str> = BTreeSet::new();
             vrfs.insert(DEFAULT_VRF);
-            for vrf_name in dev.model.vrfs.keys() {
+            for vrf_name in dev.neutral.vrfs.keys() {
                 vrfs.insert(vrf_name.as_str());
             }
-            for bgp in &dev.model.bgp_processes {
+            for bgp in &dev.neutral.routing.bgp_processes {
                 vrfs.insert(bgp.vrf.as_str());
             }
 
@@ -1511,7 +1511,8 @@ impl RouteLeakSimulationQuestion {
             return (self.peer_ip, nh, self.origin_as);
         };
         let bgp = dev
-            .model
+            .neutral
+            .routing
             .bgp_processes
             .iter()
             .find(|p| p.vrf == self.target_vrf);
@@ -1662,13 +1663,13 @@ fn extract_vlan_id(iface_name: &str, snapshot: &NetworkSnapshot, node: &str) -> 
     }
     snapshot
         .device(node)
-        .and_then(|d| d.model.interfaces.get(iface_name))
-        .and_then(|i| i.access_vlan)
+        .and_then(|d| d.neutral.interfaces.get(iface_name))
+        .and_then(hier_config_ir::InterfaceConfig::access_vlan)
 }
 
 fn is_stateful_firewall(model: &NeutralConfig) -> bool {
-    model.device_role == Some(DeviceRole::Firewall)
-        || model.zone_policies.iter().any(|r| r.stateful)
+    model.system.device_role == Some(DeviceRole::Firewall)
+        || model.zone_policies().iter().any(|r| r.stateful)
 }
 
 fn firewalls_on_trace(trace: &Trace, firewalls: &BTreeSet<String>) -> BTreeSet<String> {
@@ -1710,9 +1711,9 @@ fn snapshot_with_link_down(
 ) -> Option<NetworkSnapshot> {
     let mut dev1 = snapshot.device(n1)?.clone();
     let mut dev2 = snapshot.device(n2)?.clone();
-    let iface1 = dev1.model.interfaces.get_mut(if1)?;
+    let iface1 = dev1.neutral.interfaces.get_mut(if1)?;
     iface1.enabled = false;
-    let iface2 = dev2.model.interfaces.get_mut(if2)?;
+    let iface2 = dev2.neutral.interfaces.get_mut(if2)?;
     iface2.enabled = false;
     Some(snapshot.clone().with_device(n1, dev1).with_device(n2, dev2))
 }
@@ -1743,17 +1744,17 @@ fn discover_default_probes(
                 continue;
             }
             let chosen = dev
-                .model
+                .neutral
                 .interfaces
                 .values()
-                .filter(|i| i.enabled && !i.ipv4_addresses.is_empty())
+                .filter(|i| i.enabled && !i.ipv4_addresses().is_empty())
                 .min_by_key(|i| (!is_loopback_interface_name(&i.name), i.name.clone()));
             if let Some(iface) = chosen
-                && let Some(p) = iface.ipv4_addresses.first()
+                && let Some(p) = iface.ipv4_addresses().first()
             {
                 endpoints.push((
                     dev_name.clone(),
-                    iface.vrf.clone().unwrap_or_else(|| DEFAULT_VRF.to_string()),
+                    iface.vrf().unwrap_or(DEFAULT_VRF).to_string(),
                     IpAddr::V4(p.addr()),
                 ));
             }
@@ -1793,24 +1794,21 @@ fn check_ospf_timers(
     issues: &mut Vec<ResiliencyIssue>,
 ) {
     let global_ospf_bfd = residual_has_ospf_bfd(residual_lines, None);
-    for ospf in &dev.model.ospf_processes {
-        let adv = dev
-            .model
-            .ospf_advanced
-            .get(&ospf_advanced_key(&ospf.vrf, &ospf.process_id));
-        for iface in dev.model.interfaces.values() {
+    for ospf in &dev.neutral.routing.ospf_processes {
+        let adv = ospf.advanced.as_deref();
+        for iface in dev.neutral.interfaces.values() {
             if !iface.enabled
-                || iface.bundle_id.is_some()
+                || iface.bundle_id().is_some()
                 || is_loopback_interface_name(&iface.name)
             {
                 continue;
             }
-            let iface_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
             if iface_vrf != ospf.vrf {
                 continue;
             }
             if ospf
-                .area_for_interface(&iface.name, &iface.ipv4_addresses)
+                .area_for_interface(&iface.name, iface.ipv4_addresses())
                 .is_none()
                 || ospf.is_interface_passive(&iface.name)
             {
@@ -1818,7 +1816,9 @@ fn check_ospf_timers(
             }
             let structured_ospf_bfd =
                 hier_config_dataplane::ospf_advanced::resolve_ospf_bfd_endpoint(
-                    &dev.model, adv, iface,
+                    &dev.neutral,
+                    adv,
+                    iface,
                 );
             let has_bfd = structured_ospf_bfd.is_some()
                 || global_ospf_bfd
@@ -1835,12 +1835,11 @@ fn check_ospf_timers(
                 );
                 dead_secs * 1_000
             };
-            let has_ti_lfa =
-                iface.isis.as_ref().is_some_and(|ic| {
-                    ic.frr_ti_lfa || ic.ti_lfa.as_ref().is_some_and(|t| t.enabled)
-                }) || iface
-                    .mpls
-                    .as_deref()
+            let has_ti_lfa = iface
+                .isis()
+                .is_some_and(|ic| ic.frr_ti_lfa || ic.ti_lfa.as_ref().is_some_and(|t| t.enabled))
+                || iface
+                    .mpls()
                     .and_then(|m| m.ti_lfa.as_ref())
                     .is_some_and(|t| t.enabled);
             let repair_overhead_ms = if has_ti_lfa {
@@ -1882,7 +1881,7 @@ fn check_bgp_timers(
 ) {
     let global_bgp_bfd = residual_has_bgp_bfd(residual_lines, None);
     let global_hold_ms = extract_bgp_hold_ms(residual_lines, None);
-    for bgp in &dev.model.bgp_processes {
+    for bgp in &dev.neutral.routing.bgp_processes {
         for raw_nbr in bgp.neighbors.values() {
             let nbr = bgp.effective_neighbor(raw_nbr);
             if !nbr.enabled {
@@ -1897,7 +1896,7 @@ fn check_bgp_timers(
                     .is_some_and(|pg| residual_has_bgp_bfd(residual_lines, Some(pg)));
             let detection_ms = if has_bfd {
                 extract_bfd_detection_ms(residual_lines, None)
-                    .or_else(|| resolve_model_bgp_bfd_detection_ms(&dev.model, nbr.peer_ip))
+                    .or_else(|| resolve_model_bgp_bfd_detection_ms(&dev.neutral, nbr.peer_ip))
                     .unwrap_or(DEFAULT_BFD_DETECTION_MS)
             } else {
                 extract_bgp_hold_ms(residual_lines, Some(&peer_str))
@@ -1938,22 +1937,22 @@ fn check_isis_timers(
     policies: &[&RecoverySloPolicy],
     issues: &mut Vec<ResiliencyIssue>,
 ) {
-    if dev.model.isis_processes.is_empty() {
+    if dev.neutral.routing.isis_processes.is_empty() {
         return;
     }
-    for iface in dev.model.interfaces.values() {
+    for iface in dev.neutral.interfaces.values() {
         if !iface.enabled || is_loopback_interface_name(&iface.name) {
             continue;
         }
-        let Some(isis_cfg) = &iface.isis else {
+        let Some(isis_cfg) = iface.isis() else {
             continue;
         };
         if isis_cfg.passive {
             continue;
         }
         let structured_isis_bfd =
-            hier_config_dataplane::resolve_isis_interface_binding(&dev.model, &iface.name)
-                .and_then(|b| hier_config_dataplane::resolve_isis_bfd_endpoint(&dev.model, &b));
+            hier_config_dataplane::resolve_isis_interface_binding(&dev.neutral, &iface.name)
+                .and_then(|b| hier_config_dataplane::resolve_isis_bfd_endpoint(&dev.neutral, &b));
         let has_bfd = structured_isis_bfd.is_some()
             || residual_has_interface_bfd(residual_lines, &iface.name);
         let detection_ms = if let Some((timers, _)) = structured_isis_bfd {
@@ -1965,12 +1964,10 @@ fn check_isis_timers(
             DEFAULT_ISIS_HOLD_MS
         };
         let has_ti_lfa = iface
-            .isis
-            .as_ref()
+            .isis()
             .is_some_and(|ic| ic.frr_ti_lfa || ic.ti_lfa.as_ref().is_some_and(|t| t.enabled))
             || iface
-                .mpls
-                .as_deref()
+                .mpls()
                 .and_then(|m| m.ti_lfa.as_ref())
                 .is_some_and(|t| t.enabled);
         let repair_overhead_ms = if has_ti_lfa {
@@ -2002,17 +1999,17 @@ fn check_isis_timers(
 fn resolve_model_bgp_bfd_detection_ms(model: &NeutralConfig, peer_ip: IpAddr) -> Option<u64> {
     for iface in model.interfaces.values() {
         let owns_subnet = match peer_ip {
-            IpAddr::V4(v4) => iface.ipv4_addresses.iter().any(|p| p.contains(v4)),
-            IpAddr::V6(v6) => iface.ipv6_addresses.iter().any(|p| p.contains(v6)),
+            IpAddr::V4(v4) => iface.ipv4_addresses().iter().any(|p| p.contains(v4)),
+            IpAddr::V6(v6) => iface.ipv6_addresses().iter().any(|p| p.contains(v6)),
         };
         if owns_subnet
-            && let Some(bfd) = &iface.bfd
+            && let Some(bfd) = iface.bfd()
             && bfd.enabled
         {
             let prof = bfd
                 .profile
                 .as_deref()
-                .and_then(|name| model.bfd_profiles.get(name));
+                .and_then(|name| model.routing.bfd_profiles.get(name));
             let timers = hier_config_ir::bfd::resolve_bfd_timers(bfd.timers, prof);
             return Some(
                 u64::from(timers.required_min_rx_ms) * u64::from(timers.detect_multiplier),
@@ -2133,7 +2130,7 @@ fn extract_bgp_hold_ms(lineages: &[Vec<String>], peer_token: Option<&str>) -> Op
 /// naming conventions.
 #[must_use]
 pub fn effective_interface_bandwidth_bps(iface: &NeutralInterface, model: &NeutralConfig) -> u64 {
-    if let Some(kbps) = iface.eigrp.and_then(|e| e.bandwidth_kbps) {
+    if let Some(kbps) = iface.eigrp().and_then(|e| e.bandwidth_kbps) {
         return u64::from(kbps).saturating_mul(1_000);
     }
 
@@ -2189,9 +2186,9 @@ fn trace_bottleneck_bandwidth_bps(snapshot: &NetworkSnapshot, trace: &Trace) -> 
         };
         for step in &hop.steps {
             if let TraceHopStep::Transmitted { egress_iface, .. } = step
-                && let Some(iface) = dev.model.interfaces.get(egress_iface)
+                && let Some(iface) = dev.neutral.interfaces.get(egress_iface)
             {
-                let bw = effective_interface_bandwidth_bps(iface, &dev.model);
+                let bw = effective_interface_bandwidth_bps(iface, &dev.neutral);
                 min_bps = Some(min_bps.map_or(bw, |cur| cur.min(bw)));
             }
         }
@@ -2202,15 +2199,15 @@ fn trace_bottleneck_bandwidth_bps(snapshot: &NetworkSnapshot, trace: &Trace) -> 
 fn build_snapshot_ip_owners(snapshot: &NetworkSnapshot) -> BTreeMap<(String, IpAddr), String> {
     let mut owners = BTreeMap::new();
     for (name, dev) in snapshot.devices() {
-        for iface in dev.model.interfaces.values() {
+        for iface in dev.neutral.interfaces.values() {
             if !iface.enabled {
                 continue;
             }
-            let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
-            for p in &iface.ipv4_addresses {
+            let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
+            for p in iface.ipv4_addresses() {
                 owners.insert((vrf.to_string(), IpAddr::V4(p.addr())), name.clone());
             }
-            for p in &iface.ipv6_addresses {
+            for p in iface.ipv6_addresses() {
                 owners.insert((vrf.to_string(), IpAddr::V6(p.addr())), name.clone());
             }
         }
@@ -2249,7 +2246,8 @@ fn check_reciprocal_bgp_auth(
         return;
     };
     let Some(remote_bgp) = remote_dev
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter()
         .find(|p| p.vrf == bgp.vrf)
@@ -2261,12 +2259,12 @@ fn check_reciprocal_bgp_auth(
     let local_ips: BTreeSet<IpAddr> = model
         .interfaces
         .values()
-        .filter(|i| i.enabled && i.vrf.as_deref().unwrap_or(DEFAULT_VRF) == session_vrf)
+        .filter(|i| i.enabled && i.vrf().unwrap_or(DEFAULT_VRF) == session_vrf)
         .flat_map(|i| {
-            i.ipv4_addresses
+            i.ipv4_addresses()
                 .iter()
                 .map(|p| IpAddr::V4(p.addr()))
-                .chain(i.ipv6_addresses.iter().map(|p| IpAddr::V6(p.addr())))
+                .chain(i.ipv6_addresses().iter().map(|p| IpAddr::V6(p.addr())))
         })
         .collect();
 
@@ -2318,20 +2316,19 @@ fn has_bgp_max_prefix(lineages: &[Vec<String>], nbr: &BgpNeighbor) -> bool {
 
 fn is_l3_routing_device(model: &NeutralConfig) -> bool {
     if matches!(
-        model.device_role,
+        model.system.device_role,
         Some(DeviceRole::LinuxHost | DeviceRole::L2Switch)
     ) {
         return false;
     }
-    !model.bgp_processes.is_empty()
-        || !model.ospf_processes.is_empty()
-        || !model.isis_processes.is_empty()
-        || !model.eigrp_processes.is_empty()
-        || !model.static_routes.is_empty()
-        || model
-            .interfaces
-            .values()
-            .any(|i| i.enabled && (!i.ipv4_addresses.is_empty() || !i.ipv6_addresses.is_empty()))
+    !model.routing.bgp_processes.is_empty()
+        || !model.routing.ospf_processes.is_empty()
+        || !model.routing.isis_processes.is_empty()
+        || !model.routing.eigrp_processes.is_empty()
+        || !model.routing.static_routes.is_empty()
+        || model.interfaces.values().any(|i| {
+            i.enabled && (!i.ipv4_addresses().is_empty() || !i.ipv6_addresses().is_empty())
+        })
 }
 
 fn has_control_plane_policy(model: &NeutralConfig, lineages: &[Vec<String>]) -> bool {
@@ -2346,7 +2343,7 @@ fn has_control_plane_policy(model: &NeutralConfig, lineages: &[Vec<String>]) -> 
     let loopback_filtered = model.interfaces.values().any(|iface| {
         iface.enabled
             && is_loopback_interface_name(&iface.name)
-            && (iface.ingress_ipv4_acl.is_some() || iface.ingress_ipv6_acl.is_some())
+            && (iface.ingress_ipv4_acl().is_some() || iface.ingress_ipv6_acl().is_some())
     });
     if loopback_filtered {
         return true;
@@ -2385,7 +2382,7 @@ mod tests {
 
     fn make_dev(hostname: &str) -> NeutralDeviceConfig {
         let mut dev = NeutralDeviceConfig::from_model(NeutralConfig::new());
-        dev.model.hostname = Some(hostname.to_string());
+        dev.neutral.system.hostname = Some(hostname.to_string());
         dev
     }
 
@@ -2394,21 +2391,21 @@ mod tests {
         // Linear 3-node chain: r1 -- r2 -- r3 (2 bridges)
         let mut r1 = make_dev("r1");
         let mut r1_e1 = NeutralInterface::new("Ethernet1");
-        r1_e1.ipv4_addresses.push(ipv4(10, 0, 12, 1, 30));
-        r1.model.interfaces.insert("Ethernet1".to_string(), r1_e1);
+        r1_e1.l3_mut().ipv4_addresses.push(ipv4(10, 0, 12, 1, 30));
+        r1.neutral.interfaces.insert("Ethernet1".to_string(), r1_e1);
 
         let mut r2 = make_dev("r2");
         let mut r2_e1 = NeutralInterface::new("Ethernet1");
-        r2_e1.ipv4_addresses.push(ipv4(10, 0, 12, 2, 30));
+        r2_e1.l3_mut().ipv4_addresses.push(ipv4(10, 0, 12, 2, 30));
         let mut r2_e2 = NeutralInterface::new("Ethernet2");
-        r2_e2.ipv4_addresses.push(ipv4(10, 0, 23, 1, 30));
-        r2.model.interfaces.insert("Ethernet1".to_string(), r2_e1);
-        r2.model.interfaces.insert("Ethernet2".to_string(), r2_e2);
+        r2_e2.l3_mut().ipv4_addresses.push(ipv4(10, 0, 23, 1, 30));
+        r2.neutral.interfaces.insert("Ethernet1".to_string(), r2_e1);
+        r2.neutral.interfaces.insert("Ethernet2".to_string(), r2_e2);
 
         let mut r3 = make_dev("r3");
         let mut r3_e1 = NeutralInterface::new("Ethernet1");
-        r3_e1.ipv4_addresses.push(ipv4(10, 0, 23, 2, 30));
-        r3.model.interfaces.insert("Ethernet1".to_string(), r3_e1);
+        r3_e1.l3_mut().ipv4_addresses.push(ipv4(10, 0, 23, 2, 30));
+        r3.neutral.interfaces.insert("Ethernet1".to_string(), r3_e1);
 
         let snap_chain = NetworkSnapshot::new()
             .with_device("r1", r1.clone())
@@ -2424,11 +2421,11 @@ mod tests {
 
         // Close the ring: add r1 -- r3 link -> 0 bridges!
         let mut r1_e2 = NeutralInterface::new("Ethernet2");
-        r1_e2.ipv4_addresses.push(ipv4(10, 0, 13, 1, 30));
-        r1.model.interfaces.insert("Ethernet2".to_string(), r1_e2);
+        r1_e2.l3_mut().ipv4_addresses.push(ipv4(10, 0, 13, 1, 30));
+        r1.neutral.interfaces.insert("Ethernet2".to_string(), r1_e2);
         let mut r3_e2 = NeutralInterface::new("Ethernet2");
-        r3_e2.ipv4_addresses.push(ipv4(10, 0, 13, 2, 30));
-        r3.model.interfaces.insert("Ethernet2".to_string(), r3_e2);
+        r3_e2.l3_mut().ipv4_addresses.push(ipv4(10, 0, 13, 2, 30));
+        r3.neutral.interfaces.insert("Ethernet2".to_string(), r3_e2);
 
         let snap_ring = NetworkSnapshot::new()
             .with_device("r1", r1)
@@ -2457,19 +2454,19 @@ mod tests {
             ..MlagDomain::default()
         };
         mlag.member_lags.insert(10, "Port-Channel10".to_string());
-        leaf.model.mlag = Some(mlag);
+        leaf.neutral.switching_mut().mlag = Some(mlag);
 
         let mut orphan = NeutralInterface::new("Ethernet5");
-        orphan.switchport_mode = Some(SwitchportMode::Access);
-        orphan.access_vlan = Some(10);
-        leaf.model
+        orphan.l2_mut().mode = Some(SwitchportMode::Access);
+        orphan.l2_mut().access_vlan = Some(10);
+        leaf.neutral
             .interfaces
             .insert("Ethernet5".to_string(), orphan);
 
         let mut mlag_member = NeutralInterface::new("Ethernet1");
-        mlag_member.switchport_mode = Some(SwitchportMode::Trunk);
-        mlag_member.bundle_id = Some("Port-Channel10".to_string());
-        leaf.model
+        mlag_member.l2_mut().mode = Some(SwitchportMode::Trunk);
+        mlag_member.bundle_id = Some("Port-Channel10".into());
+        leaf.neutral
             .interfaces
             .insert("Ethernet1".to_string(), mlag_member);
 
@@ -2486,7 +2483,7 @@ mod tests {
     #[test]
     fn untracked_static_route_detected_while_tracked_and_discard_pass() {
         let mut r1 = make_dev("r1");
-        r1.model.static_routes.push(StaticRoute {
+        r1.neutral.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
             next_hop: StaticRouteNextHop::Ip {
@@ -2500,7 +2497,7 @@ mod tests {
             color2: None,
             no_resolve: false,
         });
-        r1.model.static_routes.push(StaticRoute {
+        r1.neutral.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: IpPrefix::V4(ipv4(203, 0, 113, 0, 24)),
             next_hop: StaticRouteNextHop::Ip {
@@ -2514,7 +2511,7 @@ mod tests {
             color2: None,
             no_resolve: false,
         });
-        r1.model.static_routes.push(StaticRoute {
+        r1.neutral.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
             next_hop: StaticRouteNextHop::Discard,
@@ -2540,48 +2537,54 @@ mod tests {
     #[test]
     fn fhrp_stp_trombone_detected_when_root_and_active_gateway_differ() {
         let mut sw1 = make_dev("sw1");
-        sw1.model.stp = Some(StpConfig {
+        sw1.neutral.switching_mut().stp = Some(StpConfig {
             bridge_priority: Some(4096), // STP root
             ..StpConfig::default()
         });
         let mut sw1_trunk = NeutralInterface::new("Ethernet1");
-        sw1_trunk.switchport_mode = Some(SwitchportMode::Trunk);
-        sw1_trunk.allowed_vlans.insert(10);
-        sw1.model
+        sw1_trunk.l2_mut().mode = Some(SwitchportMode::Trunk);
+        sw1_trunk.l2_mut().allowed_vlans.insert(10);
+        sw1.neutral
             .interfaces
             .insert("Ethernet1".to_string(), sw1_trunk);
         let mut sw1_svi = NeutralInterface::new("Vlan10");
-        sw1_svi.ipv4_addresses.push(ipv4(10, 10, 0, 2, 24));
-        sw1_svi.fhrp_groups.push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Hsrp,
-            group_id: 10,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-            priority: 100, // Standby
-            preempt: true,
-        });
-        sw1.model.interfaces.insert("Vlan10".to_string(), sw1_svi);
+        sw1_svi.l3_mut().ipv4_addresses.push(ipv4(10, 10, 0, 2, 24));
+        sw1_svi
+            .protocols_mut()
+            .fhrp_groups
+            .push(FirstHopRedundancyGroup {
+                protocol: FhrpProtocol::Hsrp,
+                group_id: 10,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
+                priority: 100, // Standby
+                preempt: true,
+            });
+        sw1.neutral.interfaces.insert("Vlan10".to_string(), sw1_svi);
 
         let mut sw2 = make_dev("sw2");
-        sw2.model.stp = Some(StpConfig {
+        sw2.neutral.switching_mut().stp = Some(StpConfig {
             bridge_priority: Some(32_768), // Non-root
             ..StpConfig::default()
         });
         let mut sw2_trunk = NeutralInterface::new("Ethernet1");
-        sw2_trunk.switchport_mode = Some(SwitchportMode::Trunk);
-        sw2_trunk.allowed_vlans.insert(10);
-        sw2.model
+        sw2_trunk.l2_mut().mode = Some(SwitchportMode::Trunk);
+        sw2_trunk.l2_mut().allowed_vlans.insert(10);
+        sw2.neutral
             .interfaces
             .insert("Ethernet1".to_string(), sw2_trunk);
         let mut sw2_svi = NeutralInterface::new("Vlan10");
-        sw2_svi.ipv4_addresses.push(ipv4(10, 10, 0, 3, 24));
-        sw2_svi.fhrp_groups.push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Hsrp,
-            group_id: 10,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-            priority: 150, // Active on non-root!
-            preempt: true,
-        });
-        sw2.model.interfaces.insert("Vlan10".to_string(), sw2_svi);
+        sw2_svi.l3_mut().ipv4_addresses.push(ipv4(10, 10, 0, 3, 24));
+        sw2_svi
+            .protocols_mut()
+            .fhrp_groups
+            .push(FirstHopRedundancyGroup {
+                protocol: FhrpProtocol::Hsrp,
+                group_id: 10,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
+                priority: 150, // Active on non-root!
+                preempt: true,
+            });
+        sw2.neutral.interfaces.insert("Vlan10".to_string(), sw2_svi);
 
         let l1 = Layer1Topology::new().with_bidirectional_edge(
             NodeInterface::new("sw1", "Ethernet1"),
@@ -2608,18 +2611,18 @@ mod tests {
     fn recovery_timer_violation_flags_default_ospf_and_bgp_timers() {
         let mut r1 = make_dev("r1");
         let mut e1 = NeutralInterface::new("Ethernet1");
-        e1.ipv4_addresses.push(ipv4(10, 0, 0, 1, 30));
-        r1.model.interfaces.insert("Ethernet1".to_string(), e1);
+        e1.l3_mut().ipv4_addresses.push(ipv4(10, 0, 0, 1, 30));
+        r1.neutral.interfaces.insert("Ethernet1".to_string(), e1);
 
         let mut ospf = OspfProcess::new("1");
         ospf.interface_areas.insert("Ethernet1".to_string(), 0);
-        r1.model.ospf_processes.push(ospf);
+        r1.neutral.routing.ospf_processes.push(ospf);
 
         let mut bgp = BgpProcess::new(65_001);
         let mut nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
         nbr.remote_as = Some(65_002);
         bgp.neighbors.insert(nbr.peer_ip, nbr);
-        r1.model.bgp_processes.push(bgp);
+        r1.neutral.routing.bgp_processes.push(bgp);
 
         let snap = NetworkSnapshot::new().with_device("r1", r1);
         let dp = Dataplane::from_snapshot(&snap);
@@ -2642,12 +2645,12 @@ mod tests {
         let mut r1 = make_dev("r1");
         for i in 1..=2 {
             let mut m = NeutralInterface::new(format!("TenGigabitEthernet0/{i}"));
-            m.bundle_id = Some("Port-Channel1".to_string());
-            m.eigrp = Some(EigrpInterfaceConfig {
+            m.bundle_id = Some("Port-Channel1".into());
+            m.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
                 bandwidth_kbps: Some(10_000_000), // 10 Gbps
                 ..EigrpInterfaceConfig::default()
             });
-            r1.model.interfaces.insert(m.name.clone(), m);
+            r1.neutral.interfaces.insert(m.name.clone(), m);
         }
         let snap = NetworkSnapshot::new().with_device("r1", r1);
         let dp = Dataplane::from_snapshot(&snap);
@@ -2668,25 +2671,25 @@ mod tests {
     fn control_plane_security_flags_missing_guards_and_mismatched_auth() {
         let mut r1 = make_dev("r1");
         let mut r1_e1 = NeutralInterface::new("Ethernet1");
-        r1_e1.ipv4_addresses.push(ipv4(192, 0, 2, 1, 30));
-        r1.model.interfaces.insert("Ethernet1".to_string(), r1_e1);
+        r1_e1.l3_mut().ipv4_addresses.push(ipv4(192, 0, 2, 1, 30));
+        r1.neutral.interfaces.insert("Ethernet1".to_string(), r1_e1);
         let mut bgp1 = BgpProcess::new(65_001);
         let mut n1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
         n1.remote_as = Some(65_002);
         n1.password = Some(SecretValue::new("$HC_HMAC$aaaa1111bbbb2222"));
         bgp1.neighbors.insert(n1.peer_ip, n1);
-        r1.model.bgp_processes.push(bgp1);
+        r1.neutral.routing.bgp_processes.push(bgp1);
 
         let mut r2 = make_dev("r2");
         let mut r2_e1 = NeutralInterface::new("Ethernet1");
-        r2_e1.ipv4_addresses.push(ipv4(192, 0, 2, 2, 30));
-        r2.model.interfaces.insert("Ethernet1".to_string(), r2_e1);
+        r2_e1.l3_mut().ipv4_addresses.push(ipv4(192, 0, 2, 2, 30));
+        r2.neutral.interfaces.insert("Ethernet1".to_string(), r2_e1);
         let mut bgp2 = BgpProcess::new(65_002);
         let mut n2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         n2.remote_as = Some(65_001);
         n2.password = Some(SecretValue::new("$HC_HMAC$cccc3333dddd4444"));
         bgp2.neighbors.insert(n2.peer_ip, n2);
-        r2.model.bgp_processes.push(bgp2);
+        r2.neutral.routing.bgp_processes.push(bgp2);
 
         let snap = NetworkSnapshot::new()
             .with_device("r1", r1)
@@ -2704,8 +2707,11 @@ mod tests {
     fn route_leak_simulation_measures_contained_vs_uncontained_blast_radius() {
         let mut edge = make_dev("edge");
         let mut edge_wan = NeutralInterface::new("Ethernet1");
-        edge_wan.ipv4_addresses.push(ipv4(198, 51, 100, 1, 30));
-        edge.model
+        edge_wan
+            .l3_mut()
+            .ipv4_addresses
+            .push(ipv4(198, 51, 100, 1, 30));
+        edge.neutral
             .interfaces
             .insert("Ethernet1".to_string(), edge_wan);
 
@@ -2713,7 +2719,7 @@ mod tests {
         let mut nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
         nbr.remote_as = Some(65_500);
         bgp.neighbors.insert(nbr.peer_ip, nbr);
-        edge.model.bgp_processes.push(bgp);
+        edge.neutral.routing.bgp_processes.push(bgp);
 
         // Unfiltered edge -> uncontained leak.
         let snap_open = NetworkSnapshot::new().with_device("edge", edge.clone());
@@ -2725,7 +2731,7 @@ mod tests {
         assert_eq!(radius_open.affected_devices, vec!["edge".to_string()]);
 
         // Add inbound prefix-list blocking 0.0.0.0/0 -> contained leak.
-        edge.model.prefix_lists.insert(
+        edge.neutral.policy_mut().prefix_lists.insert(
             "DENY_DEFAULT".to_string(),
             PrefixList {
                 name: "DENY_DEFAULT".to_string(),
@@ -2741,14 +2747,14 @@ mod tests {
         let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
         stmt.sequence = Some(10);
         stmt.match_prefix_lists = vec!["DENY_DEFAULT".to_string()];
-        edge.model.route_policies.insert(
+        edge.neutral.policy_mut().route_policies.insert(
             "EBGP_IN".to_string(),
             RoutePolicy {
                 name: "EBGP_IN".to_string(),
                 statements: vec![stmt],
             },
         );
-        edge.model.bgp_processes[0]
+        edge.neutral.routing.bgp_processes[0]
             .neighbors
             .get_mut(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)))
             .expect("nbr")
@@ -2765,11 +2771,11 @@ mod tests {
     #[test]
     fn zone_policy_helper_recognizes_stateful_firewall() {
         let mut fw = make_dev("fw1");
-        fw.model.zone_policies.push(Arc::new(
+        fw.neutral.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("allow-web", AclAction::Permit)
                 .with_src_zone("trust")
                 .with_dst_zone("untrust"),
         ));
-        assert!(is_stateful_firewall(&fw.model));
+        assert!(is_stateful_firewall(&fw.neutral));
     }
 }

@@ -22,7 +22,6 @@ use hier_config_ir::{
     OspfAdvancedConfig, OspfAreaType, OspfExternalMetricType, OspfNetworkType, OspfProcess,
     OspfRedistributePolicy, OspfRedistributeSource, RoutePolicyContext, RouteSourceProtocol,
     evaluate_route_policy_with_acls, infer_ospf_router_id_for_process, is_loopback_interface_name,
-    ospf_advanced_key,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1228,7 +1227,7 @@ struct OspfNodeMeta {
     vrf: String,
     /// Effective OSPF router ID for this `(device, vrf)` node.
     router_id: Option<Ipv4Addr>,
-    /// Indices into `device.model.ospf_processes` for this `(device, vrf)`.
+    /// Indices into `device.neutral.routing.ospf_processes` for this `(device, vrf)`.
     process_indices: Vec<usize>,
     /// Active areas per process index (parallel to `process_indices`).
     active_areas_per_proc: Vec<BTreeSet<u32>>,
@@ -1371,7 +1370,7 @@ impl OspfContext {
         let mut is_abr_node: Vec<bool> = Vec::new();
 
         for (device_name, device) in snapshot.devices() {
-            for (proc_idx, ospf) in device.model.ospf_processes.iter().enumerate() {
+            for (proc_idx, ospf) in device.neutral.routing.ospf_processes.iter().enumerate() {
                 let idx = register_ospf_node(
                     device_name,
                     &ospf.vrf,
@@ -1381,7 +1380,7 @@ impl OspfContext {
                     &mut is_abr_node,
                 );
                 let is_abr =
-                    populate_ospf_node_process(&device.model, proc_idx, ospf, &mut nodes[idx]);
+                    populate_ospf_node_process(&device.neutral, proc_idx, ospf, &mut nodes[idx]);
                 if is_abr {
                     is_abr_node[idx] = true;
                 }
@@ -1455,20 +1454,17 @@ fn populate_ospf_node_process(
         if !iface.enabled || iface.bundle_id.is_some() {
             continue;
         }
-        if iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != ospf.vrf {
+        if iface.vrf().unwrap_or(DEFAULT_VRF) != ospf.vrf {
             continue;
         }
-        let ospf_match_addrs = if iface.ipv4_addresses.is_empty() {
+        let ospf_match_addrs = if iface.ipv4_addresses().is_empty() {
             iface
-                .unnumbered_donor
-                .as_deref()
+                .unnumbered_donor()
                 .and_then(|d| model.interfaces.get(d))
                 .filter(|di| di.enabled)
-                .map_or(iface.ipv4_addresses.as_slice(), |di| {
-                    di.ipv4_addresses.as_slice()
-                })
+                .map_or_else(|| iface.ipv4_addresses(), |di| di.ipv4_addresses())
         } else {
-            iface.ipv4_addresses.as_slice()
+            iface.ipv4_addresses()
         };
         if let Some(area) = ospf.area_for_interface(&iface.name, ospf_match_addrs) {
             active_areas.insert(area);
@@ -1482,7 +1478,7 @@ fn populate_ospf_node_process(
             let net_type = effective_network_type(adv, &iface.name);
             let conn_id = next_connected_id;
             next_connected_id = next_connected_id.saturating_add(1);
-            for addr in &iface.ipv4_addresses {
+            for addr in iface.ipv4_addresses() {
                 let advertised = if net_type == OspfNetworkType::Loopback && addr.prefix_len() < 32
                 {
                     Ipv4Prefix::new(addr.addr(), 32).unwrap_or_else(|_| addr.canonical())
@@ -1581,12 +1577,11 @@ fn effective_ospf_interface_cost(
     let mut any_member_down = false;
     let mut active_kbps = 0u64;
     for member in model.interfaces.values() {
-        if member.bundle_id.as_deref() == Some(iface_name) {
+        if member.bundle_id() == Some(iface_name) {
             member_count += 1;
             if member.enabled {
                 let bw = member
-                    .eigrp
-                    .as_ref()
+                    .eigrp()
                     .and_then(|e| e.bandwidth_kbps)
                     .map_or(DEFAULT_BUNDLE_MEMBER_BW_KBPS, u64::from);
                 active_kbps = active_kbps.saturating_add(bw);
@@ -1613,11 +1608,7 @@ fn effective_ospf_interface_cost(
             return fallback_cost;
         }
         if let Some(thresh) = threshold_mbps_opt
-            && let Some(bw_kbps) = iface
-                .eigrp
-                .as_ref()
-                .and_then(|e| e.bandwidth_kbps)
-                .map(u64::from)
+            && let Some(bw_kbps) = iface.eigrp().and_then(|e| e.bandwidth_kbps).map(u64::from)
             && (bw_kbps / 1000) <= thresh
         {
             return fallback_cost;
@@ -1640,13 +1631,13 @@ pub fn resolve_ospf_bfd_endpoint<'a>(
     if !enabled {
         return None;
     }
-    let iface_bfd = iface.bfd.as_ref().filter(|b| b.enabled);
+    let iface_bfd = iface.bfd().filter(|b| b.enabled);
     let ospf_prof = ospf_if_bfd
         .and_then(|ob| ob.profile.as_deref())
-        .and_then(|p| config.bfd_profiles.get(p));
+        .and_then(|p| config.routing.bfd_profiles.get(p));
     let iface_prof = iface_bfd
         .and_then(|ib| ib.profile.as_deref())
-        .and_then(|p| config.bfd_profiles.get(p));
+        .and_then(|p| config.routing.bfd_profiles.get(p));
     let explicit_timers = ospf_if_bfd
         .and_then(|ob| ob.timers)
         .or_else(|| ospf_prof.map(|p| p.timers))
@@ -1715,12 +1706,12 @@ fn populate_ospf_adjacencies(
             continue;
         };
         let Some((src_proc, src_area, _src_cost)) =
-            find_active_ospf_iface(&src_dev.model, &edge.vrf, &edge.node1.interface)
+            find_active_ospf_iface(&src_dev.neutral, &edge.vrf, &edge.node1.interface)
         else {
             continue;
         };
         let Some((dst_proc, dst_area, dst_cost)) =
-            find_active_ospf_iface(&dst_dev.model, &edge.vrf, &edge.node2.interface)
+            find_active_ospf_iface(&dst_dev.neutral, &edge.vrf, &edge.node2.interface)
         else {
             continue;
         };
@@ -1728,21 +1719,21 @@ fn populate_ospf_adjacencies(
             continue;
         }
         if let (Some(src_rid), Some(dst_rid)) = (
-            infer_ospf_router_id_for_process(&src_dev.model, src_proc),
-            infer_ospf_router_id_for_process(&dst_dev.model, dst_proc),
+            infer_ospf_router_id_for_process(&src_dev.neutral, src_proc),
+            infer_ospf_router_id_for_process(&dst_dev.neutral, dst_proc),
         ) && src_rid == dst_rid
         {
             continue;
         }
 
-        let src_adv = process_advanced(&src_dev.model, src_proc);
-        let dst_adv = process_advanced(&dst_dev.model, dst_proc);
+        let src_adv = process_advanced(&src_dev.neutral, src_proc);
+        let dst_adv = process_advanced(&dst_dev.neutral, dst_proc);
 
         if !ospf_link_mtu_and_bfd_ok(
-            &src_dev.model,
+            &src_dev.neutral,
             src_adv,
             &edge.node1.interface,
-            &dst_dev.model,
+            &dst_dev.neutral,
             dst_adv,
             &edge.node2.interface,
         ) {
@@ -1813,8 +1804,8 @@ fn node_has_virtual_link_to(
         return false;
     };
     node.process_indices.iter().any(|&proc_idx| {
-        let ospf = &dev.model.ospf_processes[proc_idx];
-        let adv = process_advanced(&dev.model, ospf);
+        let ospf = &dev.neutral.routing.ospf_processes[proc_idx];
+        let adv = process_advanced(&dev.neutral, ospf);
         effective_area_type(ospf, adv, transit_area) == OspfAreaType::Normal
             && adv.is_some_and(|a| {
                 a.virtual_links
@@ -1829,16 +1820,16 @@ fn node_has_max_metric(snapshot: &NetworkSnapshot, node: &OspfNodeMeta) -> bool 
         return false;
     };
     node.process_indices.iter().any(|&proc_idx| {
-        let ospf = &dev.model.ospf_processes[proc_idx];
-        process_advanced(&dev.model, ospf).is_some_and(|a| a.max_metric_router_lsa)
+        let ospf = &dev.neutral.routing.ospf_processes[proc_idx];
+        process_advanced(&dev.neutral, ospf).is_some_and(|a| a.max_metric_router_lsa)
     })
 }
 
 fn node_max_metric_summary_lsa(snapshot: &NetworkSnapshot, node: &OspfNodeMeta) -> Option<u32> {
     let dev = snapshot.devices().get(&node.device_name)?;
     node.process_indices.iter().find_map(|&proc_idx| {
-        let ospf = &dev.model.ospf_processes[proc_idx];
-        process_advanced(&dev.model, ospf).and_then(|a| a.max_metric_summary_lsa)
+        let ospf = &dev.neutral.routing.ospf_processes[proc_idx];
+        process_advanced(&dev.neutral, ospf).and_then(|a| a.max_metric_summary_lsa)
     })
 }
 
@@ -1921,8 +1912,8 @@ fn collect_virtual_link_edges_for_node(
     };
     let mut seen_peers: FxHashSet<(u32, usize)> = FxHashSet::default();
     for &proc_idx in &nodes[dst_idx].process_indices {
-        let ospf = &dst_dev.model.ospf_processes[proc_idx];
-        let Some(adv) = process_advanced(&dst_dev.model, ospf) else {
+        let ospf = &dst_dev.neutral.routing.ospf_processes[proc_idx];
+        let Some(adv) = process_advanced(&dst_dev.neutral, ospf) else {
             continue;
         };
         for vl in &adv.virtual_links {
@@ -1992,8 +1983,8 @@ fn promote_virtual_link_abrs(
             if nodes[idx].active_areas_per_proc[slot].len() > 1 {
                 became_abr = true;
                 if !was_abr {
-                    let ospf = &dev.model.ospf_processes[proc_idx];
-                    let adv = process_advanced(&dev.model, ospf);
+                    let ospf = &dev.neutral.routing.ospf_processes[proc_idx];
+                    let adv = process_advanced(&dev.neutral, ospf);
                     let areas_clone = nodes[idx].active_areas_per_proc[slot].clone();
                     seed_abr_default_routes(ospf, adv, &areas_clone, &mut nodes[idx].static_routes);
                 }
@@ -2068,8 +2059,8 @@ fn elect_nssa_translators(
             .iter()
             .zip(node.active_areas_per_proc.iter())
         {
-            let ospf = &dev.model.ospf_processes[proc_idx];
-            let adv = process_advanced(&dev.model, ospf);
+            let ospf = &dev.neutral.routing.ospf_processes[proc_idx];
+            let adv = process_advanced(&dev.neutral, ospf);
             for &area_id in active_areas {
                 if area_id == 0 {
                     continue;
@@ -2194,8 +2185,7 @@ fn process_advanced<'a>(
     config: &'a NeutralConfig,
     ospf: &OspfProcess,
 ) -> Option<&'a OspfAdvancedConfig> {
-    let key = ospf_advanced_key(&ospf.vrf, &ospf.process_id);
-    config.ospf_advanced.get(&key)
+    config.ospf_advanced_for(&ospf.vrf, &ospf.process_id)
 }
 
 fn effective_area_type(
@@ -2347,10 +2337,10 @@ fn collect_dynamic_originations(
             .iter()
             .zip(node.active_areas_per_proc.iter())
         {
-            let ospf = &device.model.ospf_processes[proc_idx];
-            let adv = process_advanced(&device.model, ospf);
+            let ospf = &device.neutral.routing.ospf_processes[proc_idx];
+            let adv = process_advanced(&device.neutral, ospf);
             seed_redistributed_routes(
-                &device.model,
+                &device.neutral,
                 ospf,
                 adv,
                 active_areas,
@@ -2358,7 +2348,7 @@ fn collect_dynamic_originations(
                 &mut dyn_buf,
             );
             seed_default_information_originate(
-                &device.model,
+                &device.neutral,
                 ospf,
                 adv,
                 active_areas,
@@ -3539,7 +3529,7 @@ fn eval_ospf_rib_route_redist_metric(
     let Some(rm_name) = &policy.route_map else {
         return Some(seed_metric);
     };
-    let pol = config.route_policies.get(rm_name)?;
+    let pol = config.policy.route_policies.get(rm_name)?;
     let (src_proto, is_ext) = match route.protocol {
         RouteProtocol::Connected => (Some(RouteSourceProtocol::Connected), false),
         RouteProtocol::Static => (Some(RouteSourceProtocol::Static), false),
@@ -3571,10 +3561,10 @@ fn eval_ospf_rib_route_redist_metric(
     if !evaluate_route_policy_with_acls(
         pol,
         &mut ctx,
-        &config.prefix_lists,
-        &config.community_lists,
-        &config.as_path_lists,
-        &config.ipv4_acls,
+        &config.policy.prefix_lists,
+        &config.policy.community_lists,
+        &config.policy.as_path_lists,
+        config.ipv4_acls_or_empty(),
     ) {
         return None;
     }
@@ -3644,14 +3634,14 @@ fn seed_ospf_eigrp_connected_routes(
         if !policy.enabled {
             continue;
         }
-        for eigrp_proc in &config.eigrp_processes {
+        for eigrp_proc in &config.routing.eigrp_processes {
             if eigrp_proc.vrf != ospf.vrf || eigrp_proc.asn != src_asn {
                 continue;
             }
             for iface in config.interfaces.values() {
                 if !crate::eigrp_rip::interface_matches_eigrp_process(iface, eigrp_proc)
                     || ospf
-                        .area_for_interface(&iface.name, &iface.ipv4_addresses)
+                        .area_for_interface(&iface.name, iface.ipv4_addresses())
                         .is_some()
                 {
                     continue;
@@ -3692,7 +3682,7 @@ fn seed_ospf_eigrp_iface_prefixes(
         OspfExternalMetricType::E1 => OspfRouteKind::ExternalE1,
         OspfExternalMetricType::E2 => OspfRouteKind::ExternalE2,
     };
-    for addr in &iface.ipv4_addresses {
+    for addr in iface.ipv4_addresses() {
         let prefix = IpPrefix::V4(addr.canonical());
         if prefix == default_prefix || !seeded_prefixes.insert(prefix) {
             continue;
@@ -3717,16 +3707,16 @@ fn seed_ospf_eigrp_iface_prefixes(
             is_external_route: false,
         };
         if let Some(rm_name) = &policy.route_map {
-            let Some(pol) = config.route_policies.get(rm_name) else {
+            let Some(pol) = config.policy.route_policies.get(rm_name) else {
                 continue;
             };
             if !evaluate_route_policy_with_acls(
                 pol,
                 &mut ctx,
-                &config.prefix_lists,
-                &config.community_lists,
-                &config.as_path_lists,
-                &config.ipv4_acls,
+                &config.policy.prefix_lists,
+                &config.policy.community_lists,
+                &config.policy.as_path_lists,
+                config.ipv4_acls_or_empty(),
             ) {
                 continue;
             }
@@ -3835,16 +3825,16 @@ fn seed_default_information_originate(
         is_external_route: false,
     };
     if let Some(rm_name) = &def_cfg.route_map {
-        let Some(pol) = config.route_policies.get(rm_name) else {
+        let Some(pol) = config.policy.route_policies.get(rm_name) else {
             return;
         };
         if !evaluate_route_policy_with_acls(
             pol,
             &mut ctx,
-            &config.prefix_lists,
-            &config.community_lists,
-            &config.as_path_lists,
-            &config.ipv4_acls,
+            &config.policy.prefix_lists,
+            &config.policy.community_lists,
+            &config.policy.as_path_lists,
+            config.ipv4_acls_or_empty(),
         ) {
             return;
         }
@@ -3953,22 +3943,19 @@ fn find_active_ospf_iface<'a>(
     iface_name: &str,
 ) -> Option<(&'a OspfProcess, u32, u32)> {
     let iface = config.interfaces.get(iface_name)?;
-    if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+    if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
         return None;
     }
-    let ospf_match_addrs = if iface.ipv4_addresses.is_empty() {
+    let ospf_match_addrs = if iface.ipv4_addresses().is_empty() {
         iface
-            .unnumbered_donor
-            .as_deref()
+            .unnumbered_donor()
             .and_then(|d| config.interfaces.get(d))
             .filter(|di| di.enabled)
-            .map_or(iface.ipv4_addresses.as_slice(), |di| {
-                di.ipv4_addresses.as_slice()
-            })
+            .map_or_else(|| iface.ipv4_addresses(), |di| di.ipv4_addresses())
     } else {
-        iface.ipv4_addresses.as_slice()
+        iface.ipv4_addresses()
     };
-    for ospf in &config.ospf_processes {
+    for ospf in &config.routing.ospf_processes {
         if ospf.vrf != vrf {
             continue;
         }

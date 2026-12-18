@@ -133,8 +133,9 @@ pub struct ResidualConfig {
     /// constructed programmatically without vendor lowering.
     pub source_platform: Option<Platform>,
     /// Arena-backed `hier_config_core::Tree` holding unmodeled commands under
-    /// their canonical ancestor section headers.
-    pub tree: Tree,
+    /// their canonical ancestor section headers (`Box`-indirected so `DeviceConfig`
+    /// stays `<= 336 B` on the stack).
+    pub tree: Box<Tree>,
     /// Root node indices (`NodeId::index`) in [`Self::tree`] that represent
     /// intentionally dormant (unapplied or disabled) policy/object definitions
     /// rather than genuinely unmodeled vendor syntax.
@@ -159,7 +160,7 @@ impl ResidualConfig {
         };
         Self {
             source_platform: None,
-            tree: Tree::new(driver),
+            tree: Box::new(Tree::new(driver)),
             dormant_roots: BTreeSet::new(),
         }
     }
@@ -178,7 +179,7 @@ impl ResidualConfig {
         };
         Self {
             source_platform: Some(platform),
-            tree: Tree::new(driver),
+            tree: Box::new(Tree::new(driver)),
             dormant_roots: BTreeSet::new(),
         }
     }
@@ -291,7 +292,7 @@ impl ResidualConfig {
 
         Ok(Self {
             source_platform: Some(tree.driver.platform),
-            tree: residual_tree,
+            tree: Box::new(residual_tree),
             dormant_roots,
         })
     }

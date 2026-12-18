@@ -30,7 +30,7 @@ fn v4_prefix(s: &str) -> IrIpv4Prefix {
 fn make_iface(name: &str, v4_addrs: &[&str]) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
     for addr in v4_addrs {
-        iface.ipv4_addresses.push(v4_prefix(addr));
+        iface.l3_mut().ipv4_addresses.push(v4_prefix(addr));
     }
     iface
 }
@@ -96,7 +96,7 @@ const fn empty_acl_line(action: AclAction) -> AclLine {
 fn build_nested_object_group_config() -> NeutralConfig {
     let mut cfg = NeutralConfig::new();
 
-    cfg.network_object_groups.insert(
+    cfg.security_mut().network_object_groups.insert(
         "CORP_ALL".to_string(),
         std::sync::Arc::new(NetworkObjectGroup {
             name: "CORP_ALL".to_string(),
@@ -106,7 +106,7 @@ fn build_nested_object_group_config() -> NeutralConfig {
             nested_groups: vec!["CORP_EXTRA".to_string(), "CYCLE_A".to_string()],
         }),
     );
-    cfg.network_object_groups.insert(
+    cfg.security_mut().network_object_groups.insert(
         "CORP_EXTRA".to_string(),
         std::sync::Arc::new(NetworkObjectGroup {
             name: "CORP_EXTRA".to_string(),
@@ -116,7 +116,7 @@ fn build_nested_object_group_config() -> NeutralConfig {
             nested_groups: Vec::new(),
         }),
     );
-    cfg.network_object_groups.insert(
+    cfg.security_mut().network_object_groups.insert(
         "CYCLE_A".to_string(),
         std::sync::Arc::new(NetworkObjectGroup {
             name: "CYCLE_A".to_string(),
@@ -126,7 +126,7 @@ fn build_nested_object_group_config() -> NeutralConfig {
             nested_groups: vec!["CYCLE_B".to_string()],
         }),
     );
-    cfg.network_object_groups.insert(
+    cfg.security_mut().network_object_groups.insert(
         "CYCLE_B".to_string(),
         std::sync::Arc::new(NetworkObjectGroup {
             name: "CYCLE_B".to_string(),
@@ -136,7 +136,7 @@ fn build_nested_object_group_config() -> NeutralConfig {
             nested_groups: vec!["CYCLE_A".to_string()],
         }),
     );
-    cfg.service_object_groups.insert(
+    cfg.security_mut().service_object_groups.insert(
         "WEB_ALL".to_string(),
         std::sync::Arc::new(ServiceObjectGroup {
             name: "WEB_ALL".to_string(),
@@ -148,7 +148,7 @@ fn build_nested_object_group_config() -> NeutralConfig {
             nested_groups: vec!["WEB_TLS".to_string()],
         }),
     );
-    cfg.service_object_groups.insert(
+    cfg.security_mut().service_object_groups.insert(
         "WEB_TLS".to_string(),
         std::sync::Arc::new(ServiceObjectGroup {
             name: "WEB_TLS".to_string(),
@@ -232,7 +232,7 @@ fn nested_and_cyclic_object_group_acl_permit_deny_shadowing() {
 
 fn build_r_nat() -> NeutralConfig {
     let mut r_nat = NeutralConfig::new();
-    r_nat.hostname = Some("r_nat".to_string());
+    r_nat.system.hostname = Some("r_nat".to_string());
     r_nat
         .interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["192.0.2.1/24"]));
@@ -240,7 +240,7 @@ fn build_r_nat() -> NeutralConfig {
         "Gi0/1".to_string(),
         make_iface("Gi0/1", &["198.51.100.1/30"]),
     );
-    r_nat.static_routes.push(static_ip(
+    r_nat.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "203.0.113.0/24",
         Ipv4Addr::new(198, 51, 100, 2),
@@ -248,14 +248,14 @@ fn build_r_nat() -> NeutralConfig {
 
     let mut nat_acl_line = empty_acl_line(AclAction::Permit);
     nat_acl_line.src_prefix = Some(v4_prefix("192.0.2.64/26"));
-    r_nat.ipv4_acls.insert(
+    r_nat.security_mut().ipv4_acls.insert(
         "DYN_NAT_ACL".to_string(),
         IpAccessList {
             name: "DYN_NAT_ACL".to_string(),
             lines: vec![nat_acl_line],
         },
     );
-    r_nat.nat_pools.insert(
+    r_nat.security_mut().nat_pools.insert(
         "PUB_POOL".to_string(),
         NatPool {
             name: "PUB_POOL".to_string(),
@@ -264,7 +264,7 @@ fn build_r_nat() -> NeutralConfig {
             prefix_len: 24,
         },
     );
-    r_nat.nat_rules.extend([
+    r_nat.security_mut().nat_rules.extend([
         NatRule {
             name: "static_snat_host".to_string(),
             direction: NatDirection::Source,
@@ -341,9 +341,9 @@ fn build_nat_dataplane() -> Dataplane {
     let r_nat = build_r_nat();
 
     let mut r_dst = NeutralConfig::new();
-    r_dst.hostname = Some("r_dst".to_string());
+    r_dst.system.hostname = Some("r_dst".to_string());
     let mut dst_gi0 = make_iface("Gi0/0", &["198.51.100.2/30"]);
-    dst_gi0.ingress_ipv4_acl = Some("ALLOW_NATTED".to_string());
+    dst_gi0.security_mut().ingress_ipv4_acl = Some("ALLOW_NATTED".to_string());
     r_dst.interfaces.insert("Gi0/0".to_string(), dst_gi0);
     r_dst
         .interfaces
@@ -355,7 +355,7 @@ fn build_nat_dataplane() -> Dataplane {
     allow_prefix_host.src_prefix = Some(v4_prefix("198.51.100.142/32"));
     let mut allow_pool = empty_acl_line(AclAction::Permit);
     allow_pool.src_prefix = Some(v4_prefix("198.51.100.10/32"));
-    r_dst.ipv4_acls.insert(
+    r_dst.security_mut().ipv4_acls.insert(
         "ALLOW_NATTED".to_string(),
         IpAccessList {
             name: "ALLOW_NATTED".to_string(),
@@ -513,7 +513,7 @@ fn static_and_dynamic_snat_dnat_symbolic_reachability_equivalence() {
 
 fn build_pbr_r1() -> NeutralConfig {
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("r1".to_string());
+    r1.system.hostname = Some("r1".to_string());
     r1.vrfs.insert(
         "ALT_VRF".to_string(),
         NeutralVrf {
@@ -523,7 +523,7 @@ fn build_pbr_r1() -> NeutralConfig {
     );
 
     let mut r1_gi0 = make_iface("Gi0/0", &["192.0.2.1/24"]);
-    r1_gi0.pbr_policy = Some("PBR_POLICY".to_string());
+    r1_gi0.security_mut().pbr_policy = Some("PBR_POLICY".to_string());
     r1.interfaces.insert("Gi0/0".to_string(), r1_gi0);
     r1.interfaces.insert(
         "Gi0/1".to_string(),
@@ -534,15 +534,15 @@ fn build_pbr_r1() -> NeutralConfig {
         make_iface("Gi0/2", &["198.51.100.5/30"]),
     );
     let mut r1_gi3 = make_iface("Gi0/3", &["198.51.100.9/30"]);
-    r1_gi3.vrf = Some("ALT_VRF".to_string());
+    r1_gi3.l3_mut().vrf = Some("ALT_VRF".to_string());
     r1.interfaces.insert("Gi0/3".to_string(), r1_gi3);
 
-    r1.static_routes.push(static_ip(
+    r1.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "203.0.113.50/32",
         Ipv4Addr::new(198, 51, 100, 2),
     ));
-    r1.static_routes.push(static_ip(
+    r1.routing.static_routes.push(static_ip(
         "ALT_VRF",
         "203.0.113.50/32",
         Ipv4Addr::new(198, 51, 100, 10),
@@ -557,20 +557,22 @@ fn build_pbr_r1() -> NeutralConfig {
             lines: vec![line],
         }
     };
-    r1.ipv4_acls
+    r1.security_mut()
+        .ipv4_acls
         .insert("MATCH_HTTP".to_string(), make_port_acl("MATCH_HTTP", 80));
-    r1.ipv4_acls.insert(
+    r1.security_mut().ipv4_acls.insert(
         "MATCH_TELNET".to_string(),
         make_port_acl("MATCH_TELNET", 23),
     );
-    r1.ipv4_acls
+    r1.security_mut()
+        .ipv4_acls
         .insert("MATCH_HTTPS".to_string(), make_port_acl("MATCH_HTTPS", 443));
-    r1.ipv4_acls.insert(
+    r1.security_mut().ipv4_acls.insert(
         "MATCH_UNREACH".to_string(),
         make_port_acl("MATCH_UNREACH", 8080),
     );
 
-    r1.pbr_policies.insert(
+    r1.overlays_mut().pbr_policies.insert(
         "PBR_POLICY".to_string(),
         PbrPolicy {
             name: "PBR_POLICY".to_string(),
@@ -613,11 +615,11 @@ fn build_pbr_dataplane() -> Dataplane {
     let r1 = build_pbr_r1();
 
     let mut r_fib = NeutralConfig::new();
-    r_fib.hostname = Some("r_fib".to_string());
+    r_fib.system.hostname = Some("r_fib".to_string());
     let mut fib_gi0 = make_iface("Gi0/0", &["198.51.100.2/30"]);
-    fib_gi0.ingress_ipv4_acl = Some("DENY_ALL".to_string());
+    fib_gi0.security_mut().ingress_ipv4_acl = Some("DENY_ALL".to_string());
     r_fib.interfaces.insert("Gi0/0".to_string(), fib_gi0);
-    r_fib.ipv4_acls.insert(
+    r_fib.security_mut().ipv4_acls.insert(
         "DENY_ALL".to_string(),
         IpAccessList {
             name: "DENY_ALL".to_string(),
@@ -626,7 +628,7 @@ fn build_pbr_dataplane() -> Dataplane {
     );
 
     let mut r_pbr = NeutralConfig::new();
-    r_pbr.hostname = Some("r_pbr".to_string());
+    r_pbr.system.hostname = Some("r_pbr".to_string());
     r_pbr.vrfs.insert(
         "ALT_VRF".to_string(),
         NeutralVrf {
@@ -639,9 +641,9 @@ fn build_pbr_dataplane() -> Dataplane {
         make_iface("Gi0/0", &["198.51.100.6/30"]),
     );
     let mut r_pbr_gi1 = make_iface("Gi0/1", &["198.51.100.10/30"]);
-    r_pbr_gi1.vrf = Some("ALT_VRF".to_string());
+    r_pbr_gi1.l3_mut().vrf = Some("ALT_VRF".to_string());
     r_pbr.interfaces.insert("Gi0/1".to_string(), r_pbr_gi1);
-    r_pbr.static_routes.push(StaticRoute {
+    r_pbr.routing.static_routes.push(StaticRoute {
         vrf: "ALT_VRF".to_string(),
         prefix: IrIpPrefix::V4(v4_prefix("203.0.113.50/32")),
         next_hop: StaticRouteNextHop::NextVrf {

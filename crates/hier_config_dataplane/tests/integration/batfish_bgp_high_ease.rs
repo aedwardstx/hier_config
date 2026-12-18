@@ -15,7 +15,6 @@ use hier_config_ir::{
     OspfExternalMetricType, OspfNetwork, OspfProcess, OspfRedistributePolicy,
     OspfRedistributeSource, ResidualConfig, RoutePolicy, RoutePolicyAction, RoutePolicyContext,
     RoutePolicyStatement, StaticRoute, StaticRouteNextHop, evaluate_route_policy,
-    ospf_advanced_key,
 };
 use hier_config_topology::{ExternalBgpAnnouncement, NetworkSnapshot};
 
@@ -33,19 +32,19 @@ fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
 
 fn make_device(hostname: &str) -> NeutralDeviceConfig {
     let mut cfg = NeutralConfig::new();
-    cfg.hostname = Some(hostname.to_string());
+    cfg.system.hostname = Some(hostname.to_string());
     NeutralDeviceConfig::new(cfg, ResidualConfig::default())
 }
 
 fn add_device(snap: NetworkSnapshot, dev: NeutralDeviceConfig) -> NetworkSnapshot {
-    let name = dev.model.hostname.clone().expect("hostname");
+    let name = dev.neutral.system.hostname.clone().expect("hostname");
     snap.with_device(name, dev)
 }
 
 fn add_iface(dev: &mut NeutralDeviceConfig, name: &str, cidr: &str) {
     let mut iface = NeutralInterface::new(name);
-    iface.ipv4_addresses.push(v4_pfx(cidr));
-    dev.model.interfaces.insert(name.to_string(), iface);
+    iface.l3_mut().ipv4_addresses.push(v4_pfx(cidr));
+    dev.neutral.interfaces.insert(name.to_string(), iface);
 }
 
 fn make_neighbor(peer: IpAddr, remote_as: u32) -> BgpNeighbor {
@@ -78,8 +77,8 @@ fn bgp_rejects_routes_whose_next_hop_is_local_active_interface_ip() {
     // Export policy rewrites next-hop to r2's own active Loopback0 IP (2.2.2.2)
     n12.export_policy = Some("SET_NH_TO_R2".to_string());
     bgp1.neighbors.insert(ip4(10, 0, 12, 2), n12);
-    r1.model.bgp_processes.push(bgp1);
-    r1.model.route_policies.insert(
+    r1.neutral.routing.bgp_processes.push(bgp1);
+    r1.neutral.policy_mut().route_policies.insert(
         "SET_NH_TO_R2".to_string(),
         make_permit_policy(
             "SET_NH_TO_R2",
@@ -97,7 +96,7 @@ fn bgp_rejects_routes_whose_next_hop_is_local_active_interface_ip() {
     bgp2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
     bgp2.neighbors
         .insert(ip4(10, 0, 12, 1), make_neighbor(ip4(10, 0, 12, 1), 65_001));
-    r2.model.bgp_processes.push(bgp2);
+    r2.neutral.routing.bgp_processes.push(bgp2);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)
@@ -135,16 +134,16 @@ fn bgp_rejects_routes_whose_next_hop_is_local_active_interface_ip() {
 fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
     let add_vrf_iface = |dev: &mut NeutralDeviceConfig, name: &str, vrf: &str, cidr: &str| {
         let mut iface = NeutralInterface::new(name);
-        iface.vrf = Some(vrf.to_string());
-        iface.ipv4_addresses.push(v4_pfx(cidr));
-        dev.model.interfaces.insert(name.to_string(), iface);
+        iface.l3_mut().vrf = Some(vrf.to_string());
+        iface.l3_mut().ipv4_addresses.push(v4_pfx(cidr));
+        dev.neutral.interfaces.insert(name.to_string(), iface);
     };
 
     // r1 (AS 65001) peers with r2 (AS 65002) inside VRF_A over 10.10.0.0/30.
     //   - 198.51.100.0/24: normal NEXT_HOP 10.10.0.1 (matches r2's VRF_B Loopback20 IP, NOT VRF_A)
     //   - 198.51.101.0/24: rewritten NEXT_HOP 10.99.99.1 (matches r2's VRF_A Loopback10 IP)
     let mut r1 = make_device("r1");
-    r1.model.vrfs.insert(
+    r1.neutral.vrfs.insert(
         "VRF_A".to_string(),
         NeutralVrf {
             name: "VRF_A".to_string(),
@@ -154,7 +153,7 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
     add_vrf_iface(&mut r1, "GigabitEthernet0/0", "VRF_A", "10.10.0.1/30");
     add_vrf_iface(&mut r1, "Loopback1", "VRF_A", "198.51.100.1/24");
     add_vrf_iface(&mut r1, "Loopback2", "VRF_A", "198.51.101.1/24");
-    r1.model.prefix_lists.insert(
+    r1.neutral.policy_mut().prefix_lists.insert(
         "PL_SAME_VRF_NH".to_string(),
         hier_config_ir::PrefixList {
             name: "PL_SAME_VRF_NH".to_string(),
@@ -167,7 +166,7 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
             }],
         },
     );
-    r1.model.route_policies.insert(
+    r1.neutral.policy_mut().route_policies.insert(
         "EXPORT_VRF_A".to_string(),
         RoutePolicy {
             name: "EXPORT_VRF_A".to_string(),
@@ -189,18 +188,18 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
     let mut n12 = make_neighbor(ip4(10, 10, 0, 2), 65_002);
     n12.export_policy = Some("EXPORT_VRF_A".to_string());
     bgp1.neighbors.insert(ip4(10, 10, 0, 2), n12);
-    r1.model.bgp_processes.push(bgp1);
+    r1.neutral.routing.bgp_processes.push(bgp1);
 
     // r2 has VRF_A (peering VRF) and VRF_B (unrelated VRF with overlapping RFC 1918 IPs).
     let mut r2 = make_device("r2");
-    r2.model.vrfs.insert(
+    r2.neutral.vrfs.insert(
         "VRF_A".to_string(),
         NeutralVrf {
             name: "VRF_A".to_string(),
             ..NeutralVrf::default()
         },
     );
-    r2.model.vrfs.insert(
+    r2.neutral.vrfs.insert(
         "VRF_B".to_string(),
         NeutralVrf {
             name: "VRF_B".to_string(),
@@ -212,7 +211,7 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
     // Overlapping IPs owned by VRF_B must NOT cause false NEXT_HOP rejections in VRF_A.
     add_vrf_iface(&mut r2, "Loopback20", "VRF_B", "10.10.0.1/32");
     add_vrf_iface(&mut r2, "Loopback21", "VRF_B", "192.168.50.1/32");
-    r2.model.static_routes.push(StaticRoute {
+    r2.neutral.routing.static_routes.push(StaticRoute {
         vrf: "VRF_A".to_string(),
         prefix: ip_pfx("192.168.50.1/32"),
         next_hop: StaticRouteNextHop::Ip {
@@ -231,7 +230,7 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
     bgp2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
     bgp2.neighbors
         .insert(ip4(10, 10, 0, 1), make_neighbor(ip4(10, 10, 0, 1), 65_001));
-    r2.model.bgp_processes.push(bgp2);
+    r2.neutral.routing.bgp_processes.push(bgp2);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)
@@ -319,7 +318,7 @@ fn bgp_enforces_rfc1997_well_known_community_suppression() {
     add_iface(&mut r_src, "Loopback12", "198.51.102.1/24");
     add_iface(&mut r_src, "Loopback13", "198.51.103.1/24");
 
-    r_src.model.route_policies.insert(
+    r_src.neutral.policy_mut().route_policies.insert(
         "TAG_COMM".to_string(),
         RoutePolicy {
             name: "TAG_COMM".to_string(),
@@ -363,7 +362,7 @@ fn bgp_enforces_rfc1997_well_known_community_suppression() {
     bgp_src
         .neighbors
         .insert(ip4(10, 0, 14, 2), make_neighbor(ip4(10, 0, 14, 2), 65_100));
-    r_src.model.bgp_processes.push(bgp_src);
+    r_src.neutral.routing.bgp_processes.push(bgp_src);
 
     let mut r_ibgp = make_device("r_ibgp");
     add_iface(&mut r_ibgp, "GigabitEthernet0/0", "10.0.12.2/30");
@@ -374,7 +373,7 @@ fn bgp_enforces_rfc1997_well_known_community_suppression() {
     bgp_ibgp
         .neighbors
         .insert(ip4(10, 0, 12, 1), make_neighbor(ip4(10, 0, 12, 1), 65_001));
-    r_ibgp.model.bgp_processes.push(bgp_ibgp);
+    r_ibgp.neutral.routing.bgp_processes.push(bgp_ibgp);
 
     let mut r_confed = make_device("r_confed");
     add_iface(&mut r_confed, "GigabitEthernet0/0", "10.0.13.2/30");
@@ -385,7 +384,7 @@ fn bgp_enforces_rfc1997_well_known_community_suppression() {
     bgp_confed
         .neighbors
         .insert(ip4(10, 0, 13, 1), make_neighbor(ip4(10, 0, 13, 1), 65_001));
-    r_confed.model.bgp_processes.push(bgp_confed);
+    r_confed.neutral.routing.bgp_processes.push(bgp_confed);
 
     let mut r_ext = make_device("r_ext");
     add_iface(&mut r_ext, "GigabitEthernet0/0", "10.0.14.2/30");
@@ -394,7 +393,7 @@ fn bgp_enforces_rfc1997_well_known_community_suppression() {
     bgp_ext
         .neighbors
         .insert(ip4(10, 0, 14, 1), make_neighbor(ip4(10, 0, 14, 1), 65_000));
-    r_ext.model.bgp_processes.push(bgp_ext);
+    r_ext.neutral.routing.bgp_processes.push(bgp_ext);
 
     let snap = NetworkSnapshot::new();
     let snap = add_device(snap, r_src);
@@ -474,7 +473,7 @@ fn bgp_confederation_routes_classified_as_internal_ibgp() {
     let mut n12 = make_neighbor(ip4(10, 0, 12, 2), 65_002);
     n12.default_originate = true;
     bgp1.neighbors.insert(ip4(10, 0, 12, 2), n12);
-    r1.model.bgp_processes.push(bgp1);
+    r1.neutral.routing.bgp_processes.push(bgp1);
 
     let mut r2 = make_device("r2");
     add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
@@ -488,7 +487,7 @@ fn bgp_confederation_routes_classified_as_internal_ibgp() {
     let mut n23 = make_neighbor(ip4(10, 0, 23, 2), 65_002);
     n23.next_hop_self = true;
     bgp2.neighbors.insert(ip4(10, 0, 23, 2), n23);
-    r2.model.bgp_processes.push(bgp2);
+    r2.neutral.routing.bgp_processes.push(bgp2);
 
     let mut r3 = make_device("r3");
     add_iface(&mut r3, "GigabitEthernet0/0", "10.0.23.2/30");
@@ -498,7 +497,7 @@ fn bgp_confederation_routes_classified_as_internal_ibgp() {
     bgp3.confederation_peers = vec![65_001];
     bgp3.neighbors
         .insert(ip4(10, 0, 23, 1), make_neighbor(ip4(10, 0, 23, 1), 65_002));
-    r3.model.bgp_processes.push(bgp3);
+    r3.neutral.routing.bgp_processes.push(bgp3);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)
@@ -561,7 +560,7 @@ fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
             .insert(ip4(10, 0, 3, 2), make_neighbor(ip4(10, 0, 3, 2), 65_001));
         bgp.neighbors
             .insert(ip4(10, 0, 4, 2), make_neighbor(ip4(10, 0, 4, 2), 65_001));
-        r_dst.model.bgp_processes.push(bgp);
+        r_dst.neutral.routing.bgp_processes.push(bgp);
 
         let mk_peer =
             |name: &str, link_cidr: &str, peer_ip: IpAddr, asn: u32, rid: Ipv4Addr, net: &str| {
@@ -572,7 +571,7 @@ fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
                 b.router_id = Some(rid);
                 b.networks.push(ip_pfx(net));
                 b.neighbors.insert(peer_ip, make_neighbor(peer_ip, 65_001));
-                dev.model.bgp_processes.push(b);
+                dev.neutral.routing.bgp_processes.push(b);
                 dev
             };
 
@@ -688,7 +687,7 @@ fn bgp_custom_admin_distances_applied_in_main_rib() {
         .insert(ip4(10, 0, 12, 2), make_neighbor(ip4(10, 0, 12, 2), 65_002));
     bgp1.neighbors
         .insert(ip4(10, 0, 13, 2), make_neighbor(ip4(10, 0, 13, 2), 65_001));
-    r1.model.bgp_processes.push(bgp1);
+    r1.neutral.routing.bgp_processes.push(bgp1);
 
     let mut r2 = make_device("r2");
     add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
@@ -698,7 +697,7 @@ fn bgp_custom_admin_distances_applied_in_main_rib() {
     bgp2.networks.push(ip_pfx("198.51.100.0/24"));
     bgp2.neighbors
         .insert(ip4(10, 0, 12, 1), make_neighbor(ip4(10, 0, 12, 1), 65_001));
-    r2.model.bgp_processes.push(bgp2);
+    r2.neutral.routing.bgp_processes.push(bgp2);
 
     let mut r3 = make_device("r3");
     add_iface(&mut r3, "GigabitEthernet0/0", "10.0.13.2/30");
@@ -708,7 +707,7 @@ fn bgp_custom_admin_distances_applied_in_main_rib() {
     bgp3.networks.push(ip_pfx("198.51.101.0/24"));
     bgp3.neighbors
         .insert(ip4(10, 0, 13, 1), make_neighbor(ip4(10, 0, 13, 1), 65_001));
-    r3.model.bgp_processes.push(bgp3);
+    r3.neutral.routing.bgp_processes.push(bgp3);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)
@@ -747,7 +746,7 @@ fn bgp_maxas_limit_rejects_excessive_as_path_length() {
     add_iface(&mut r1, "GigabitEthernet0/0", "10.0.12.1/30");
     add_iface(&mut r1, "Loopback1", "198.51.100.1/24");
     add_iface(&mut r1, "Loopback2", "198.51.101.1/24");
-    r1.model.route_policies.insert(
+    r1.neutral.policy_mut().route_policies.insert(
         "PREPEND_LONG".to_string(),
         RoutePolicy {
             name: "PREPEND_LONG".to_string(),
@@ -770,7 +769,7 @@ fn bgp_maxas_limit_rejects_excessive_as_path_length() {
     bgp1.redistribute_connected_policy = Some("PREPEND_LONG".to_string());
     bgp1.neighbors
         .insert(ip4(10, 0, 12, 2), make_neighbor(ip4(10, 0, 12, 2), 65_002));
-    r1.model.bgp_processes.push(bgp1);
+    r1.neutral.routing.bgp_processes.push(bgp1);
 
     let mut r2 = make_device("r2");
     add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
@@ -779,7 +778,7 @@ fn bgp_maxas_limit_rejects_excessive_as_path_length() {
     bgp2.maxas_limit = Some(2);
     bgp2.neighbors
         .insert(ip4(10, 0, 12, 1), make_neighbor(ip4(10, 0, 12, 1), 65_001));
-    r2.model.bgp_processes.push(bgp2);
+    r2.neutral.routing.bgp_processes.push(bgp2);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)
@@ -814,7 +813,7 @@ fn bgp_bestpath_med_missing_as_worst_prefers_explicit_med_over_missing() {
             .insert(ip4(10, 0, 1, 2), make_neighbor(ip4(10, 0, 1, 2), 65_002));
         bgp.neighbors
             .insert(ip4(10, 0, 2, 2), make_neighbor(ip4(10, 0, 2, 2), 65_002));
-        r_dst.model.bgp_processes.push(bgp);
+        r_dst.neutral.routing.bgp_processes.push(bgp);
 
         // Peer 1: no MED (0)
         let mut p1 = make_device("p1");
@@ -825,13 +824,13 @@ fn bgp_bestpath_med_missing_as_worst_prefers_explicit_med_over_missing() {
         b1.networks.push(ip_pfx("198.51.100.0/24"));
         b1.neighbors
             .insert(ip4(10, 0, 1, 1), make_neighbor(ip4(10, 0, 1, 1), 65_001));
-        p1.model.bgp_processes.push(b1);
+        p1.neutral.routing.bgp_processes.push(b1);
 
         // Peer 2: explicit MED 50
         let mut p2 = make_device("p2");
         add_iface(&mut p2, "GigabitEthernet0/0", "10.0.2.2/30");
         add_iface(&mut p2, "Loopback0", "198.51.100.2/24");
-        p2.model.route_policies.insert(
+        p2.neutral.policy_mut().route_policies.insert(
             "SET_MED_50".to_string(),
             make_permit_policy(
                 "SET_MED_50",
@@ -847,7 +846,7 @@ fn bgp_bestpath_med_missing_as_worst_prefers_explicit_med_over_missing() {
         let mut n2 = make_neighbor(ip4(10, 0, 2, 1), 65_001);
         n2.export_policy = Some("SET_MED_50".to_string());
         b2.neighbors.insert(ip4(10, 0, 2, 1), n2);
-        p2.model.bgp_processes.push(b2);
+        p2.neutral.routing.bgp_processes.push(b2);
 
         let snap = NetworkSnapshot::new()
             .with_device("r_dst", r_dst)
@@ -890,7 +889,7 @@ fn bgp_final_tie_breakers_lowest_router_id_then_lowest_peer_ip() {
         .insert(ip4(10, 0, 1, 2), make_neighbor(ip4(10, 0, 1, 2), 65_002));
     bgp.neighbors
         .insert(ip4(10, 0, 2, 2), make_neighbor(ip4(10, 0, 2, 2), 65_003));
-    r_dst.model.bgp_processes.push(bgp);
+    r_dst.neutral.routing.bgp_processes.push(bgp);
 
     let mut p_high_rid = make_device("p_high_rid");
     add_iface(&mut p_high_rid, "GigabitEthernet0/0", "10.0.1.2/30");
@@ -900,7 +899,7 @@ fn bgp_final_tie_breakers_lowest_router_id_then_lowest_peer_ip() {
     b1.networks.push(ip_pfx("198.51.100.0/24"));
     b1.neighbors
         .insert(ip4(10, 0, 1, 1), make_neighbor(ip4(10, 0, 1, 1), 65_001));
-    p_high_rid.model.bgp_processes.push(b1);
+    p_high_rid.neutral.routing.bgp_processes.push(b1);
 
     let mut p_low_rid = make_device("p_low_rid");
     add_iface(&mut p_low_rid, "GigabitEthernet0/0", "10.0.2.2/30");
@@ -910,7 +909,7 @@ fn bgp_final_tie_breakers_lowest_router_id_then_lowest_peer_ip() {
     b2.networks.push(ip_pfx("198.51.100.0/24"));
     b2.neighbors
         .insert(ip4(10, 0, 2, 1), make_neighbor(ip4(10, 0, 2, 1), 65_001));
-    p_low_rid.model.bgp_processes.push(b2);
+    p_low_rid.neutral.routing.bgp_processes.push(b2);
 
     let snap = NetworkSnapshot::new()
         .with_device("r_dst", r_dst)
@@ -935,7 +934,7 @@ fn bgp_final_tie_breakers_lowest_router_id_then_lowest_peer_ip() {
         .insert(ip4(10, 1, 1, 2), make_neighbor(ip4(10, 1, 1, 2), 65_002));
     ba.neighbors
         .insert(ip4(10, 1, 2, 2), make_neighbor(ip4(10, 1, 2, 2), 65_002));
-    r_a.model.bgp_processes.push(ba);
+    r_a.neutral.routing.bgp_processes.push(ba);
 
     let mut r_b = make_device("r_b");
     add_iface(&mut r_b, "GigabitEthernet0/0", "10.1.1.2/30");
@@ -948,7 +947,7 @@ fn bgp_final_tie_breakers_lowest_router_id_then_lowest_peer_ip() {
         .insert(ip4(10, 1, 1, 1), make_neighbor(ip4(10, 1, 1, 1), 65_001));
     bb.neighbors
         .insert(ip4(10, 1, 2, 1), make_neighbor(ip4(10, 1, 2, 1), 65_001));
-    r_b.model.bgp_processes.push(bb);
+    r_b.neutral.routing.bgp_processes.push(bb);
 
     let snap2 = NetworkSnapshot::new()
         .with_device("r_a", r_a)
@@ -987,7 +986,7 @@ fn bgp_redistribute_internal_gates_ibgp_to_eigrp_and_eigrp_to_bgp_advertises_to_
         b_ext
             .neighbors
             .insert(ip4(10, 0, 1, 1), make_neighbor(ip4(10, 0, 1, 1), 65_001));
-        r_ext.model.bgp_processes.push(b_ext);
+        r_ext.neutral.routing.bgp_processes.push(b_ext);
 
         let mut r_ibgp = make_device("r_ibgp");
         add_iface(&mut r_ibgp, "GigabitEthernet0/0", "10.0.2.2/30");
@@ -998,13 +997,13 @@ fn bgp_redistribute_internal_gates_ibgp_to_eigrp_and_eigrp_to_bgp_advertises_to_
         b_ibgp
             .neighbors
             .insert(ip4(10, 0, 2, 1), make_neighbor(ip4(10, 0, 2, 1), 65_001));
-        r_ibgp.model.bgp_processes.push(b_ibgp);
+        r_ibgp.neutral.routing.bgp_processes.push(b_ibgp);
 
         let mut r_mid = make_device("r_mid");
         add_iface(&mut r_mid, "GigabitEthernet0/0", "10.0.1.1/30");
         add_iface(&mut r_mid, "GigabitEthernet0/1", "10.0.2.1/30");
         add_iface(&mut r_mid, "GigabitEthernet0/2", "10.0.3.1/30");
-        r_mid.model.route_policies.insert(
+        r_mid.neutral.policy_mut().route_policies.insert(
             "EIGRP_TO_BGP".to_string(),
             make_permit_policy(
                 "EIGRP_TO_BGP",
@@ -1025,14 +1024,14 @@ fn bgp_redistribute_internal_gates_ibgp_to_eigrp_and_eigrp_to_bgp_advertises_to_
         b_mid
             .neighbors
             .insert(ip4(10, 0, 2, 2), make_neighbor(ip4(10, 0, 2, 2), 65_001));
-        r_mid.model.bgp_processes.push(b_mid);
+        r_mid.neutral.routing.bgp_processes.push(b_mid);
 
         let mut e_mid = EigrpProcess::new(100);
         e_mid
             .networks
             .push(EigrpNetwork::new(v4_pfx("10.0.3.0/30")));
         e_mid.redistribute_bgp = true;
-        r_mid.model.eigrp_processes.push(e_mid);
+        r_mid.neutral.routing.eigrp_processes.push(e_mid);
 
         let mut r_eigrp = make_device("r_eigrp");
         add_iface(&mut r_eigrp, "GigabitEthernet0/0", "10.0.3.2/30");
@@ -1044,7 +1043,7 @@ fn bgp_redistribute_internal_gates_ibgp_to_eigrp_and_eigrp_to_bgp_advertises_to_
         e_leaf
             .networks
             .push(EigrpNetwork::new(v4_pfx("172.16.50.0/24")));
-        r_eigrp.model.eigrp_processes.push(e_leaf);
+        r_eigrp.neutral.routing.eigrp_processes.push(e_leaf);
 
         let snap = NetworkSnapshot::new()
             .with_device("r_ext", r_ext)
@@ -1105,7 +1104,7 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
     add_iface(&mut r_asbr, "GigabitEthernet0/0", "10.0.1.1/30");
     add_iface(&mut r_asbr, "Loopback1", "172.20.1.1/32"); // Area 1 intra -> InterArea on r_bgp
     add_iface(&mut r_asbr, "Loopback2", "172.20.2.1/24"); // Redistributed as E2
-    r_asbr.model.static_routes.push(StaticRoute {
+    r_asbr.neutral.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: ip_pfx("172.20.3.0/24"),
         next_hop: StaticRouteNextHop::Discard,
@@ -1136,7 +1135,6 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
         area: 1,
     });
     o_asbr.passive_interfaces.insert("Loopback1".to_string());
-    r_asbr.model.ospf_processes.push(o_asbr);
     let mut adv_asbr = OspfAdvancedConfig::default();
     adv_asbr.redistribute_policies.insert(
         OspfRedistributeSource::Connected,
@@ -1156,10 +1154,8 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
             route_map: None,
         },
     );
-    r_asbr
-        .model
-        .ospf_advanced
-        .insert(ospf_advanced_key(DEFAULT_VRF, "1"), adv_asbr);
+    o_asbr.advanced = Some(Box::new(adv_asbr));
+    r_asbr.neutral.routing.ospf_processes.push(o_asbr);
 
     let mut r_abr = make_device("r_abr");
     add_iface(&mut r_abr, "GigabitEthernet0/0", "10.0.1.2/30");
@@ -1196,13 +1192,13 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
         area: 0,
     });
     o_abr.passive_interfaces.insert("Loopback0".to_string());
-    r_abr.model.ospf_processes.push(o_abr);
+    r_abr.neutral.routing.ospf_processes.push(o_abr);
 
     let mut r_bgp = make_device("r_bgp");
     add_iface(&mut r_bgp, "GigabitEthernet0/0", "10.0.2.2/30");
     add_iface(&mut r_bgp, "GigabitEthernet0/1", "10.0.3.1/30");
     add_iface(&mut r_bgp, "Loopback9", "198.51.200.1/24"); // Connected with AS-path prepend
-    r_bgp.model.static_routes.push(StaticRoute {
+    r_bgp.neutral.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: ip_pfx("198.51.201.0/24"),
         next_hop: StaticRouteNextHop::Discard,
@@ -1228,9 +1224,9 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
         prefix: v4_pfx("10.0.2.0/30"),
         area: 0,
     });
-    r_bgp.model.ospf_processes.push(o_bgp);
+    r_bgp.neutral.routing.ospf_processes.push(o_bgp);
 
-    r_bgp.model.route_policies.insert(
+    r_bgp.neutral.policy_mut().route_policies.insert(
         "PREPEND_65001".to_string(),
         make_permit_policy(
             "PREPEND_65001",
@@ -1250,7 +1246,7 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
     b_bgp
         .neighbors
         .insert(ip4(10, 0, 3, 2), make_neighbor(ip4(10, 0, 3, 2), 65_002));
-    r_bgp.model.bgp_processes.push(b_bgp);
+    r_bgp.neutral.routing.bgp_processes.push(b_bgp);
 
     let mut r_peer = make_device("r_peer");
     add_iface(&mut r_peer, "GigabitEthernet0/0", "10.0.3.2/30");
@@ -1259,7 +1255,7 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
     b_peer
         .neighbors
         .insert(ip4(10, 0, 3, 1), make_neighbor(ip4(10, 0, 3, 1), 65_001));
-    r_peer.model.bgp_processes.push(b_peer);
+    r_peer.neutral.routing.bgp_processes.push(b_peer);
 
     let snap = NetworkSnapshot::new()
         .with_device("r_asbr", r_asbr)
@@ -1375,7 +1371,7 @@ fn bgp_remove_private_as_all_and_replace_as() {
     let mut r_orig = make_device("r_orig");
     add_iface(&mut r_orig, "GigabitEthernet0/0", "10.0.1.1/30");
     add_iface(&mut r_orig, "Loopback0", "198.51.100.1/24");
-    r_orig.model.route_policies.insert(
+    r_orig.neutral.policy_mut().route_policies.insert(
         "PREPEND_PUB".to_string(),
         make_permit_policy(
             "PREPEND_PUB",
@@ -1391,7 +1387,7 @@ fn bgp_remove_private_as_all_and_replace_as() {
     let mut n_orig = make_neighbor(ip4(10, 0, 1, 2), 100);
     n_orig.export_policy = Some("PREPEND_PUB".to_string());
     b_orig.neighbors.insert(ip4(10, 0, 1, 2), n_orig);
-    r_orig.model.bgp_processes.push(b_orig);
+    r_orig.neutral.routing.bgp_processes.push(b_orig);
 
     let mut r_mid = make_device("r_mid");
     add_iface(&mut r_mid, "GigabitEthernet0/0", "10.0.1.2/30");
@@ -1416,7 +1412,7 @@ fn bgp_remove_private_as_all_and_replace_as() {
     n_rep.remove_private_as_all = true;
     n_rep.remove_private_as_replace_as = true;
     b_mid.neighbors.insert(ip4(10, 0, 3, 2), n_rep);
-    r_mid.model.bgp_processes.push(b_mid);
+    r_mid.neutral.routing.bgp_processes.push(b_mid);
 
     let mut r_dst_all = make_device("r_dst_all");
     add_iface(&mut r_dst_all, "GigabitEthernet0/0", "10.0.2.2/30");
@@ -1425,7 +1421,7 @@ fn bgp_remove_private_as_all_and_replace_as() {
     b_all
         .neighbors
         .insert(ip4(10, 0, 2, 1), make_neighbor(ip4(10, 0, 2, 1), 100));
-    r_dst_all.model.bgp_processes.push(b_all);
+    r_dst_all.neutral.routing.bgp_processes.push(b_all);
 
     let mut r_dst_rep = make_device("r_dst_rep");
     add_iface(&mut r_dst_rep, "GigabitEthernet0/0", "10.0.3.2/30");
@@ -1434,7 +1430,7 @@ fn bgp_remove_private_as_all_and_replace_as() {
     b_rep
         .neighbors
         .insert(ip4(10, 0, 3, 1), make_neighbor(ip4(10, 0, 3, 1), 100));
-    r_dst_rep.model.bgp_processes.push(b_rep);
+    r_dst_rep.neutral.routing.bgp_processes.push(b_rep);
 
     let snap = NetworkSnapshot::new()
         .with_device("r_orig", r_orig)
@@ -1479,7 +1475,7 @@ fn bgp_filter_list_default_lp_replace_all_and_match_interfaces() {
     add_iface(&mut r1, "GigabitEthernet0/0", "10.0.12.1/30");
     add_iface(&mut r1, "Loopback1", "198.51.100.1/24");
     add_iface(&mut r1, "Loopback2", "198.51.101.1/24");
-    r1.model.route_policies.insert(
+    r1.neutral.policy_mut().route_policies.insert(
         "ONLY_LO1".to_string(),
         make_permit_policy(
             "ONLY_LO1",
@@ -1489,7 +1485,7 @@ fn bgp_filter_list_default_lp_replace_all_and_match_interfaces() {
             },
         ),
     );
-    r1.model.as_path_lists.insert(
+    r1.neutral.policy_mut().as_path_lists.insert(
         "LOCAL_ONLY".to_string(),
         AsPathAccessList {
             name: "LOCAL_ONLY".to_string(),
@@ -1506,11 +1502,11 @@ fn bgp_filter_list_default_lp_replace_all_and_match_interfaces() {
     let mut n12 = make_neighbor(ip4(10, 0, 12, 2), 65_002);
     n12.filter_list_out = Some("LOCAL_ONLY".to_string());
     b1.neighbors.insert(ip4(10, 0, 12, 2), n12);
-    r1.model.bgp_processes.push(b1);
+    r1.neutral.routing.bgp_processes.push(b1);
 
     let mut r2 = make_device("r2");
     add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
-    r2.model.as_path_lists.insert(
+    r2.neutral.policy_mut().as_path_lists.insert(
         "FROM_65001".to_string(),
         AsPathAccessList {
             name: "FROM_65001".to_string(),
@@ -1526,7 +1522,7 @@ fn bgp_filter_list_default_lp_replace_all_and_match_interfaces() {
     let mut n21 = make_neighbor(ip4(10, 0, 12, 1), 65_001);
     n21.filter_list_in = Some("FROM_65001".to_string());
     b2.neighbors.insert(ip4(10, 0, 12, 1), n21);
-    r2.model.bgp_processes.push(b2);
+    r2.neutral.routing.bgp_processes.push(b2);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)
@@ -1619,7 +1615,7 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
         b_ext
             .neighbors
             .insert(ip4(10, 0, 1, 1), make_neighbor(ip4(10, 0, 1, 1), 65_001));
-        r_ext.model.bgp_processes.push(b_ext);
+        r_ext.neutral.routing.bgp_processes.push(b_ext);
 
         let mut r_ibgp = make_device("r_ibgp");
         add_iface(&mut r_ibgp, "GigabitEthernet0/0", "10.0.2.2/30");
@@ -1630,7 +1626,7 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
         b_ibgp
             .neighbors
             .insert(ip4(10, 0, 2, 1), make_neighbor(ip4(10, 0, 2, 1), 65_001));
-        r_ibgp.model.bgp_processes.push(b_ibgp);
+        r_ibgp.neutral.routing.bgp_processes.push(b_ibgp);
 
         let mut r_as10 = make_device("r_as10");
         add_iface(&mut r_as10, "GigabitEthernet0/0", "10.0.10.2/30");
@@ -1642,7 +1638,7 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
         e10_leaf
             .networks
             .push(EigrpNetwork::new(v4_pfx("172.16.10.0/24")));
-        r_as10.model.eigrp_processes.push(e10_leaf);
+        r_as10.neutral.routing.eigrp_processes.push(e10_leaf);
 
         let mut r_as20 = make_device("r_as20");
         add_iface(&mut r_as20, "GigabitEthernet0/0", "10.0.20.2/30");
@@ -1654,7 +1650,7 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
         e20_leaf
             .networks
             .push(EigrpNetwork::new(v4_pfx("172.16.20.0/24")));
-        r_as20.model.eigrp_processes.push(e20_leaf);
+        r_as20.neutral.routing.eigrp_processes.push(e20_leaf);
 
         let mut r_mid = make_device("r_mid");
         add_iface(&mut r_mid, "GigabitEthernet0/0", "10.0.1.1/30");
@@ -1672,19 +1668,19 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
         b_mid
             .neighbors
             .insert(ip4(10, 0, 2, 2), make_neighbor(ip4(10, 0, 2, 2), 65_001));
-        r_mid.model.bgp_processes.push(b_mid);
+        r_mid.neutral.routing.bgp_processes.push(b_mid);
 
         let mut e10_mid = EigrpProcess::new(10);
         e10_mid
             .networks
             .push(EigrpNetwork::new(v4_pfx("10.0.10.0/30")));
-        r_mid.model.eigrp_processes.push(e10_mid);
+        r_mid.neutral.routing.eigrp_processes.push(e10_mid);
 
         let mut e20_mid = EigrpProcess::new(20);
         e20_mid
             .networks
             .push(EigrpNetwork::new(v4_pfx("10.0.20.0/30")));
-        r_mid.model.eigrp_processes.push(e20_mid);
+        r_mid.neutral.routing.eigrp_processes.push(e20_mid);
 
         let default_seed = EigrpSeedMetric {
             bandwidth_kbps: 10_000,
@@ -1739,7 +1735,7 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
             round_tripped.effective_seed_metric(round_tripped.redistribute_eigrp[&30].metric),
             default_seed
         );
-        r_mid.model.eigrp_processes.push(e100_mid);
+        r_mid.neutral.routing.eigrp_processes.push(e100_mid);
 
         let mut r_eigrp = make_device("r_eigrp");
         add_iface(&mut r_eigrp, "GigabitEthernet0/0", "10.0.3.2/30");
@@ -1751,7 +1747,7 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
         e100_leaf
             .networks
             .push(EigrpNetwork::new(v4_pfx("172.16.100.0/24")));
-        r_eigrp.model.eigrp_processes.push(e100_leaf);
+        r_eigrp.neutral.routing.eigrp_processes.push(e100_leaf);
 
         let snap = NetworkSnapshot::new()
             .with_device("r_ext", r_ext)

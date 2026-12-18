@@ -97,10 +97,10 @@ const fn ipv6_line(action: AclAction, proto: IpProtocol) -> Ipv6AclLine {
 fn build_loop_snapshot(create_loop: bool) -> NetworkSnapshot {
     let mut r1 = NeutralConfig::new();
     let mut r1_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r1_e0.ipv4_addresses.push(v4(192, 0, 2, 1, 30));
+    r1_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 30));
     r1.interfaces
         .insert("GigabitEthernet0/0".to_string(), r1_e0);
-    r1.static_routes.push(StaticRoute {
+    r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(v4(203, 0, 113, 0, 24)),
         next_hop: StaticRouteNextHop::Ip {
@@ -117,12 +117,12 @@ fn build_loop_snapshot(create_loop: bool) -> NetworkSnapshot {
 
     let mut r2 = NeutralConfig::new();
     let mut r2_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r2_e0.ipv4_addresses.push(v4(192, 0, 2, 2, 30));
+    r2_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 2, 30));
     r2.interfaces
         .insert("GigabitEthernet0/0".to_string(), r2_e0);
 
     if create_loop {
-        r2.static_routes.push(StaticRoute {
+        r2.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: IpPrefix::V4(v4(203, 0, 113, 0, 24)),
             next_hop: StaticRouteNextHop::Ip {
@@ -138,7 +138,7 @@ fn build_loop_snapshot(create_loop: bool) -> NetworkSnapshot {
         });
     } else {
         let mut r2_e1 = NeutralInterface::new("GigabitEthernet0/1");
-        r2_e1.ipv4_addresses.push(v4(203, 0, 113, 1, 24));
+        r2_e1.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 1, 24));
         r2.interfaces
             .insert("GigabitEthernet0/1".to_string(), r2_e1);
     }
@@ -212,19 +212,19 @@ fn detect_loops_finds_forwarding_loop_and_returns_empty_when_loop_free() {
 fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     let mut r1 = NeutralConfig::new();
     let mut r1_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r1_e0.ipv4_addresses.push(v4(192, 0, 2, 1, 30));
+    r1_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 30));
     r1.interfaces
         .insert("GigabitEthernet0/0".to_string(), r1_e0);
 
     let mut r1_e1 = NeutralInterface::new("GigabitEthernet0/1");
-    r1_e1.ipv4_addresses.push(v4(192, 0, 2, 5, 30));
+    r1_e1.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 5, 30));
     r1.interfaces
         .insert("GigabitEthernet0/1".to_string(), r1_e1);
 
     // Two equal-cost static routes on r1 to r4's loopback and connected subnet.
     for dst in [v4(203, 0, 113, 4, 32), v4(203, 0, 113, 128, 25)] {
         for nh in [Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 6)] {
-            r1.static_routes.push(StaticRoute {
+            r1.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(dst),
                 next_hop: StaticRouteNextHop::Ip {
@@ -243,15 +243,15 @@ fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
 
     let mut r2 = NeutralConfig::new();
     let mut r2_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r2_e0.ipv4_addresses.push(v4(192, 0, 2, 2, 30));
+    r2_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 2, 30));
     r2.interfaces
         .insert("GigabitEthernet0/0".to_string(), r2_e0);
     let mut r2_e1 = NeutralInterface::new("GigabitEthernet0/1");
-    r2_e1.ipv4_addresses.push(v4(198, 51, 100, 1, 30));
+    r2_e1.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 30));
     r2.interfaces
         .insert("GigabitEthernet0/1".to_string(), r2_e1);
     for dst in [v4(203, 0, 113, 4, 32), v4(203, 0, 113, 128, 25)] {
-        r2.static_routes.push(StaticRoute {
+        r2.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: IpPrefix::V4(dst),
             next_hop: StaticRouteNextHop::Ip {
@@ -269,13 +269,13 @@ fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
 
     let mut r3 = NeutralConfig::new();
     let mut r3_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r3_e0.ipv4_addresses.push(v4(192, 0, 2, 6, 30));
+    r3_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 6, 30));
     if block_on_r3 {
-        r3_e0.ingress_ipv4_acl = Some("BLOCK_DST".to_string());
+        r3_e0.security_mut().ingress_ipv4_acl = Some("BLOCK_DST".to_string());
         let mut deny_line = ipv4_line(AclAction::Deny, IpProtocol::Any);
         deny_line.dst_prefix = Some(v4(203, 0, 113, 0, 24));
         let permit_any = ipv4_line(AclAction::Permit, IpProtocol::Any);
-        r3.ipv4_acls.insert(
+        r3.security_mut().ipv4_acls.insert(
             "BLOCK_DST".to_string(),
             IpAccessList {
                 name: "BLOCK_DST".to_string(),
@@ -286,11 +286,11 @@ fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     r3.interfaces
         .insert("GigabitEthernet0/0".to_string(), r3_e0);
     let mut r3_e1 = NeutralInterface::new("GigabitEthernet0/1");
-    r3_e1.ipv4_addresses.push(v4(198, 51, 100, 5, 30));
+    r3_e1.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 5, 30));
     r3.interfaces
         .insert("GigabitEthernet0/1".to_string(), r3_e1);
     for dst in [v4(203, 0, 113, 4, 32), v4(203, 0, 113, 128, 25)] {
-        r3.static_routes.push(StaticRoute {
+        r3.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: IpPrefix::V4(dst),
             next_hop: StaticRouteNextHop::Ip {
@@ -308,18 +308,18 @@ fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
 
     let mut r4 = NeutralConfig::new();
     let mut r4_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r4_e0.ipv4_addresses.push(v4(198, 51, 100, 2, 30));
+    r4_e0.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 2, 30));
     r4.interfaces
         .insert("GigabitEthernet0/0".to_string(), r4_e0);
     let mut r4_e1 = NeutralInterface::new("GigabitEthernet0/1");
-    r4_e1.ipv4_addresses.push(v4(198, 51, 100, 6, 30));
+    r4_e1.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 6, 30));
     r4.interfaces
         .insert("GigabitEthernet0/1".to_string(), r4_e1);
     let mut r4_lo = NeutralInterface::new("Loopback0");
-    r4_lo.ipv4_addresses.push(v4(203, 0, 113, 4, 32));
+    r4_lo.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 4, 32));
     r4.interfaces.insert("Loopback0".to_string(), r4_lo);
     let mut r4_e2 = NeutralInterface::new("GigabitEthernet0/2");
-    r4_e2.ipv4_addresses.push(v4(203, 0, 113, 129, 25));
+    r4_e2.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 129, 25));
     r4.interfaces
         .insert("GigabitEthernet0/2".to_string(), r4_e2);
 
@@ -447,7 +447,7 @@ fn build_acl_snapshot() -> NetworkSnapshot {
     let mut permit_icmp = ipv4_line(AclAction::Permit, IpProtocol::Icmp);
     permit_icmp.sequence = Some(20);
 
-    r1.ipv4_acls.insert(
+    r1.security_mut().ipv4_acls.insert(
         "EDGE_V1".to_string(),
         IpAccessList {
             name: "EDGE_V1".to_string(),
@@ -463,7 +463,7 @@ fn build_acl_snapshot() -> NetworkSnapshot {
     let mut deny_icmp = ipv4_line(AclAction::Deny, IpProtocol::Icmp);
     deny_icmp.sequence = Some(20);
 
-    r1.ipv4_acls.insert(
+    r1.security_mut().ipv4_acls.insert(
         "EDGE_V2".to_string(),
         IpAccessList {
             name: "EDGE_V2".to_string(),
@@ -542,13 +542,16 @@ fn compare_filters_detects_action_changes_same_snapshot_and_differential() {
     let mut v2 = snap
         .device("r1")
         .expect("r1")
-        .model
-        .ipv4_acls
+        .neutral
+        .ipv4_acls_or_empty()
         .get("EDGE_V2")
         .expect("v2")
         .clone();
     v2.name = "EDGE".to_string();
-    cur_cfg.ipv4_acls.insert("EDGE".to_string(), v2);
+    cur_cfg
+        .security_mut()
+        .ipv4_acls
+        .insert("EDGE".to_string(), v2);
     let cur_snap =
         NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(cur_cfg));
 
@@ -556,13 +559,16 @@ fn compare_filters_detects_action_changes_same_snapshot_and_differential() {
     let mut v1 = snap
         .device("r1")
         .expect("r1")
-        .model
-        .ipv4_acls
+        .neutral
+        .ipv4_acls_or_empty()
         .get("EDGE_V1")
         .expect("v1")
         .clone();
     v1.name = "EDGE".to_string();
-    ref_cfg.ipv4_acls.insert("EDGE".to_string(), v1);
+    ref_cfg
+        .security_mut()
+        .ipv4_acls
+        .insert("EDGE".to_string(), v1);
     let ref_snap =
         NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(ref_cfg));
 
@@ -602,7 +608,7 @@ fn find_matching_filter_lines_matches_ipv4_ipv6_and_action_filters() {
     let mut l2 = ipv4_line(AclAction::Permit, IpProtocol::Udp);
     l2.dst_ports.push(PortRange::single(53));
 
-    r1.ipv4_acls.insert(
+    r1.security_mut().ipv4_acls.insert(
         "INBOUND_V4".to_string(),
         IpAccessList {
             name: "INBOUND_V4".to_string(),
@@ -615,7 +621,7 @@ fn find_matching_filter_lines_matches_ipv4_ipv6_and_action_filters() {
     v6_l0.src_prefix = Some(v6([0x2001, 0x0db8, 1, 0, 0, 0, 0, 0], 48));
     v6_l0.dst_ports.push(PortRange::single(443));
 
-    r1.ipv6_acls.insert(
+    r1.security_mut().ipv6_acls.insert(
         "INBOUND_V6".to_string(),
         Ipv6AccessList {
             name: "INBOUND_V6".to_string(),
@@ -707,22 +713,22 @@ fn find_matching_filter_lines_matches_ipv4_ipv6_and_action_filters() {
 fn build_stateful_firewall_snapshot(include_return_route: bool) -> NetworkSnapshot {
     let mut fw = NeutralConfig::new();
     let mut p1 = NeutralInterface::new("port1");
-    p1.ipv4_addresses.push(v4(192, 0, 2, 1, 24));
+    p1.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 24));
     fw.interfaces.insert("port1".to_string(), p1);
 
     let mut p2 = NeutralInterface::new("port2");
-    p2.ipv4_addresses.push(v4(198, 51, 100, 1, 24));
+    p2.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 24));
     fw.interfaces.insert("port2".to_string(), p2);
 
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "trust".to_string(),
         SecurityZone::new("trust").with_interface("port1"),
     );
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "untrust".to_string(),
         SecurityZone::new("untrust").with_interface("port2"),
     );
-    fw.zone_policies.push(std::sync::Arc::new(
+    fw.security_mut().zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("allow-https", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
@@ -731,7 +737,7 @@ fn build_stateful_firewall_snapshot(include_return_route: bool) -> NetworkSnapsh
             .with_ip_protocol(IpProtocol::Tcp)
             .with_dst_port(PortRange::single(443)),
     ));
-    fw.zone_policies.push(std::sync::Arc::new(
+    fw.security_mut().zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("deny-untrust", AclAction::Deny)
             .with_src_zone("untrust")
             .with_dst_zone("trust"),
@@ -836,21 +842,21 @@ fn bidirectional_reachability_supports_stateful_firewall_and_detects_return_fail
 fn build_bgp_r1_config(target: IpPrefix) -> NeutralConfig {
     let mut r1 = NeutralConfig::new();
     let mut r1_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r1_e0.ipv4_addresses.push(v4(192, 0, 2, 1, 30));
+    r1_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 30));
     r1.interfaces
         .insert("GigabitEthernet0/0".to_string(), r1_e0);
 
     let mut r1_e1 = NeutralInterface::new("GigabitEthernet0/1");
-    r1_e1.ipv4_addresses.push(v4(192, 0, 2, 5, 30));
+    r1_e1.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 5, 30));
     r1.interfaces
         .insert("GigabitEthernet0/1".to_string(), r1_e1);
 
     let mut r1_lan = NeutralInterface::new("GigabitEthernet0/2");
-    r1_lan.ipv4_addresses.push(v4(203, 0, 113, 1, 24));
+    r1_lan.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 1, 24));
     r1.interfaces
         .insert("GigabitEthernet0/2".to_string(), r1_lan);
 
-    r1.prefix_lists.insert(
+    r1.policy_mut().prefix_lists.insert(
         "PL_TARGET".to_string(),
         PrefixList {
             name: "PL_TARGET".to_string(),
@@ -863,7 +869,7 @@ fn build_bgp_r1_config(target: IpPrefix) -> NeutralConfig {
             }],
         },
     );
-    r1.route_policies.insert(
+    r1.policy_mut().route_policies.insert(
         "EXPORT_PERMIT".to_string(),
         RoutePolicy {
             name: "EXPORT_PERMIT".to_string(),
@@ -874,7 +880,7 @@ fn build_bgp_r1_config(target: IpPrefix) -> NeutralConfig {
             }],
         },
     );
-    r1.route_policies.insert(
+    r1.policy_mut().route_policies.insert(
         "EXPORT_DENY".to_string(),
         RoutePolicy {
             name: "EXPORT_DENY".to_string(),
@@ -899,7 +905,7 @@ fn build_bgp_r1_config(target: IpPrefix) -> NeutralConfig {
     n_r3.remote_as = Some(65_003);
     n_r3.export_policy = Some("EXPORT_DENY".to_string());
     bgp1.neighbors.insert(n_r3.peer_ip, n_r3);
-    r1.bgp_processes.push(bgp1);
+    r1.routing.bgp_processes.push(bgp1);
     r1
 }
 
@@ -909,10 +915,10 @@ fn build_bgp_prefix_tracer_snapshot() -> NetworkSnapshot {
 
     let mut r2 = NeutralConfig::new();
     let mut r2_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r2_e0.ipv4_addresses.push(v4(192, 0, 2, 2, 30));
+    r2_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 2, 30));
     r2.interfaces
         .insert("GigabitEthernet0/0".to_string(), r2_e0);
-    r2.route_policies.insert(
+    r2.policy_mut().route_policies.insert(
         "IMPORT_ALL".to_string(),
         RoutePolicy {
             name: "IMPORT_ALL".to_string(),
@@ -928,15 +934,15 @@ fn build_bgp_prefix_tracer_snapshot() -> NetworkSnapshot {
     n_r1_from_r2.remote_as = Some(65_001);
     n_r1_from_r2.import_policy = Some("IMPORT_ALL".to_string());
     bgp2.neighbors.insert(n_r1_from_r2.peer_ip, n_r1_from_r2);
-    r2.bgp_processes.push(bgp2);
+    r2.routing.bgp_processes.push(bgp2);
 
     let mut r3 = NeutralConfig::new();
     let mut r3_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r3_e0.ipv4_addresses.push(v4(192, 0, 2, 6, 30));
+    r3_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 6, 30));
     r3.interfaces
         .insert("GigabitEthernet0/0".to_string(), r3_e0);
     // Unresolved static route on r3 (next-hop 198.51.100.254 has no route) -> rejected.
-    r3.static_routes.push(StaticRoute {
+    r3.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: target,
         next_hop: StaticRouteNextHop::Ip {
@@ -955,7 +961,7 @@ fn build_bgp_prefix_tracer_snapshot() -> NetworkSnapshot {
     let mut n_r1_from_r3 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5)));
     n_r1_from_r3.remote_as = Some(65_001);
     bgp3.neighbors.insert(n_r1_from_r3.peer_ip, n_r1_from_r3);
-    r3.bgp_processes.push(bgp3);
+    r3.routing.bgp_processes.push(bgp3);
 
     NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(r1))

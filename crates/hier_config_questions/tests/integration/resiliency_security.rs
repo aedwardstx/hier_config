@@ -33,7 +33,7 @@ fn ipv4(a: u8, b: u8, c: u8, d: u8, len: u8) -> Ipv4Prefix {
 
 fn make_dev(hostname: &str) -> NeutralDeviceConfig {
     let mut dev = NeutralDeviceConfig::from_model(NeutralConfig::new());
-    dev.model.hostname = Some(hostname.to_string());
+    dev.neutral.system.hostname = Some(hostname.to_string());
     dev
 }
 
@@ -113,12 +113,12 @@ fn mlag_orphan_port_detected_and_cleared_when_remediated() {
         ..MlagDomain::default()
     };
     mlag.member_lags.insert(20, "Port-Channel20".to_string());
-    leaf.model.mlag = Some(mlag);
+    leaf.neutral.switching_mut().mlag = Some(mlag);
 
     let mut orphan = NeutralInterface::new("Ethernet10");
-    orphan.switchport_mode = Some(SwitchportMode::Access);
-    orphan.access_vlan = Some(100);
-    leaf.model
+    orphan.l2_mut().mode = Some(SwitchportMode::Access);
+    orphan.l2_mut().access_vlan = Some(100);
+    leaf.neutral
         .interfaces
         .insert("Ethernet10".to_string(), orphan);
 
@@ -132,11 +132,11 @@ fn mlag_orphan_port_detected_and_cleared_when_remediated() {
     assert_eq!(broken_orphans[0].resource.as_deref(), Some("Ethernet10"));
 
     // Remediate: bind Ethernet10 to MLAG Port-Channel20.
-    leaf.model
+    leaf.neutral
         .interfaces
         .get_mut("Ethernet10")
         .expect("eth10")
-        .bundle_id = Some("Port-Channel20".to_string());
+        .bundle_id = Some("Port-Channel20".into());
     let snap_fixed = NetworkSnapshot::new().with_device("leaf1", leaf);
     let dp_fixed = Dataplane::from_snapshot(&snap_fixed);
     let fixed_orphans: Vec<_> = find_resiliency_issues(&dp_fixed)
@@ -165,7 +165,7 @@ ip route 198.51.100.0/24 192.0.2.2
     assert_eq!(untracked.len(), 1);
 
     // Remediate: attach track_id = Some(1)
-    for r in &mut dev.model.static_routes {
+    for r in &mut dev.neutral.routing.static_routes {
         r.track_id = Some(1);
     }
     let snap_fixed = NetworkSnapshot::new().with_device("edge1", dev);
@@ -181,44 +181,54 @@ ip route 198.51.100.0/24 192.0.2.2
 fn fhrp_stp_trombone_detected_and_cleared_when_aligned() {
     let build_pair = |sw1_vrrp_prio: u16, sw2_vrrp_prio: u16| {
         let mut sw1 = make_dev("sw1");
-        sw1.model.stp = Some(StpConfig {
+        sw1.neutral.switching_mut().stp = Some(StpConfig {
             bridge_priority: Some(4096),
             ..StpConfig::default()
         });
         let mut sw1_e1 = NeutralInterface::new("Ethernet1");
-        sw1_e1.switchport_mode = Some(SwitchportMode::Trunk);
-        sw1_e1.allowed_vlans.insert(20);
-        sw1.model.interfaces.insert("Ethernet1".to_string(), sw1_e1);
+        sw1_e1.l2_mut().mode = Some(SwitchportMode::Trunk);
+        sw1_e1.l2_mut().allowed_vlans.insert(20);
+        sw1.neutral
+            .interfaces
+            .insert("Ethernet1".to_string(), sw1_e1);
         let mut sw1_v20 = NeutralInterface::new("Vlan20");
-        sw1_v20.ipv4_addresses.push(ipv4(10, 20, 0, 2, 24));
-        sw1_v20.fhrp_groups.push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Vrrp,
-            group_id: 20,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
-            priority: sw1_vrrp_prio,
-            preempt: true,
-        });
-        sw1.model.interfaces.insert("Vlan20".to_string(), sw1_v20);
+        sw1_v20.l3_mut().ipv4_addresses.push(ipv4(10, 20, 0, 2, 24));
+        sw1_v20
+            .protocols_mut()
+            .fhrp_groups
+            .push(FirstHopRedundancyGroup {
+                protocol: FhrpProtocol::Vrrp,
+                group_id: 20,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
+                priority: sw1_vrrp_prio,
+                preempt: true,
+            });
+        sw1.neutral.interfaces.insert("Vlan20".to_string(), sw1_v20);
 
         let mut sw2 = make_dev("sw2");
-        sw2.model.stp = Some(StpConfig {
+        sw2.neutral.switching_mut().stp = Some(StpConfig {
             bridge_priority: Some(32_768),
             ..StpConfig::default()
         });
         let mut sw2_e1 = NeutralInterface::new("Ethernet1");
-        sw2_e1.switchport_mode = Some(SwitchportMode::Trunk);
-        sw2_e1.allowed_vlans.insert(20);
-        sw2.model.interfaces.insert("Ethernet1".to_string(), sw2_e1);
+        sw2_e1.l2_mut().mode = Some(SwitchportMode::Trunk);
+        sw2_e1.l2_mut().allowed_vlans.insert(20);
+        sw2.neutral
+            .interfaces
+            .insert("Ethernet1".to_string(), sw2_e1);
         let mut sw2_v20 = NeutralInterface::new("Vlan20");
-        sw2_v20.ipv4_addresses.push(ipv4(10, 20, 0, 3, 24));
-        sw2_v20.fhrp_groups.push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Vrrp,
-            group_id: 20,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
-            priority: sw2_vrrp_prio,
-            preempt: true,
-        });
-        sw2.model.interfaces.insert("Vlan20".to_string(), sw2_v20);
+        sw2_v20.l3_mut().ipv4_addresses.push(ipv4(10, 20, 0, 3, 24));
+        sw2_v20
+            .protocols_mut()
+            .fhrp_groups
+            .push(FirstHopRedundancyGroup {
+                protocol: FhrpProtocol::Vrrp,
+                group_id: 20,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
+                priority: sw2_vrrp_prio,
+                preempt: true,
+            });
+        sw2.neutral.interfaces.insert("Vlan20".to_string(), sw2_v20);
 
         let l1 = Layer1Topology::new().with_bidirectional_edge(
             NodeInterface::new("sw1", "Ethernet1"),
@@ -266,24 +276,24 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
     //     where fw-b has NO session for the return packet -> stateful drop + asymmetric firewall bypass!
     let mut r_left = make_dev("r-left");
     let mut rl_lan = NeutralInterface::new("Ethernet0");
-    rl_lan.ipv4_addresses.push(ipv4(192, 0, 2, 1, 24));
+    rl_lan.l3_mut().ipv4_addresses.push(ipv4(192, 0, 2, 1, 24));
     let mut rl_fwa = NeutralInterface::new("Ethernet1");
-    rl_fwa.ipv4_addresses.push(ipv4(10, 1, 1, 1, 30));
+    rl_fwa.l3_mut().ipv4_addresses.push(ipv4(10, 1, 1, 1, 30));
     let mut rl_fwb = NeutralInterface::new("Ethernet2");
-    rl_fwb.ipv4_addresses.push(ipv4(10, 1, 2, 1, 30));
+    rl_fwb.l3_mut().ipv4_addresses.push(ipv4(10, 1, 2, 1, 30));
     r_left
-        .model
+        .neutral
         .interfaces
         .insert("Ethernet0".to_string(), rl_lan);
     r_left
-        .model
+        .neutral
         .interfaces
         .insert("Ethernet1".to_string(), rl_fwa);
     r_left
-        .model
+        .neutral
         .interfaces
         .insert("Ethernet2".to_string(), rl_fwb);
-    r_left.model.static_routes.push(StaticRoute {
+    r_left.neutral.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
         next_hop: StaticRouteNextHop::Ip {
@@ -297,7 +307,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         color2: None,
         no_resolve: false,
     });
-    r_left.model.static_routes.push(StaticRoute {
+    r_left.neutral.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
         next_hop: StaticRouteNextHop::Ip {
@@ -319,23 +329,23 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
     );
 
     let mut fw_a = make_dev("fw-a");
-    fw_a.model.device_role = Some(DeviceRole::Firewall);
+    fw_a.neutral.system.device_role = Some(DeviceRole::Firewall);
     let mut fwa_e1 = NeutralInterface::new("Ethernet1");
-    fwa_e1.ipv4_addresses.push(ipv4(10, 1, 1, 2, 30));
+    fwa_e1.l3_mut().ipv4_addresses.push(ipv4(10, 1, 1, 2, 30));
     let mut fwa_e2 = NeutralInterface::new("Ethernet2");
-    fwa_e2.ipv4_addresses.push(ipv4(10, 2, 1, 1, 30));
+    fwa_e2.l3_mut().ipv4_addresses.push(ipv4(10, 2, 1, 1, 30));
     let mut fwa_e3 = NeutralInterface::new("Ethernet3");
-    fwa_e3.ipv4_addresses.push(ipv4(10, 2, 3, 1, 30));
-    fw_a.model
+    fwa_e3.l3_mut().ipv4_addresses.push(ipv4(10, 2, 3, 1, 30));
+    fw_a.neutral
         .interfaces
         .insert("Ethernet1".to_string(), fwa_e1);
-    fw_a.model
+    fw_a.neutral
         .interfaces
         .insert("Ethernet2".to_string(), fwa_e2);
-    fw_a.model
+    fw_a.neutral
         .interfaces
         .insert("Ethernet3".to_string(), fwa_e3);
-    fw_a.model.security_zones.insert(
+    fw_a.neutral.security_mut().security_zones.insert(
         "trust".to_string(),
         SecurityZone {
             name: "trust".to_string(),
@@ -343,7 +353,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
             intra_zone_action: AclAction::Permit,
         },
     );
-    fw_a.model.security_zones.insert(
+    fw_a.neutral.security_mut().security_zones.insert(
         "untrust".to_string(),
         SecurityZone {
             name: "untrust".to_string(),
@@ -353,10 +363,11 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
             intra_zone_action: AclAction::Permit,
         },
     );
-    fw_a.model
+    fw_a.neutral
+        .security_mut()
         .zone_policies
         .push(Arc::clone(&allow_trust_to_untrust));
-    fw_a.model.static_routes.push(StaticRoute {
+    fw_a.neutral.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
         next_hop: StaticRouteNextHop::Ip {
@@ -370,7 +381,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         color2: None,
         no_resolve: false,
     });
-    fw_a.model.static_routes.push(StaticRoute {
+    fw_a.neutral.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
         next_hop: StaticRouteNextHop::Ip {
@@ -386,18 +397,18 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
     });
 
     let mut fw_b = make_dev("fw-b");
-    fw_b.model.device_role = Some(DeviceRole::Firewall);
+    fw_b.neutral.system.device_role = Some(DeviceRole::Firewall);
     let mut fwb_e1 = NeutralInterface::new("Ethernet1");
-    fwb_e1.ipv4_addresses.push(ipv4(10, 1, 2, 2, 30));
+    fwb_e1.l3_mut().ipv4_addresses.push(ipv4(10, 1, 2, 2, 30));
     let mut fwb_e2 = NeutralInterface::new("Ethernet2");
-    fwb_e2.ipv4_addresses.push(ipv4(10, 2, 2, 1, 30));
-    fw_b.model
+    fwb_e2.l3_mut().ipv4_addresses.push(ipv4(10, 2, 2, 1, 30));
+    fw_b.neutral
         .interfaces
         .insert("Ethernet1".to_string(), fwb_e1);
-    fw_b.model
+    fw_b.neutral
         .interfaces
         .insert("Ethernet2".to_string(), fwb_e2);
-    fw_b.model.security_zones.insert(
+    fw_b.neutral.security_mut().security_zones.insert(
         "trust".to_string(),
         SecurityZone {
             name: "trust".to_string(),
@@ -405,7 +416,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
             intra_zone_action: AclAction::Permit,
         },
     );
-    fw_b.model.security_zones.insert(
+    fw_b.neutral.security_mut().security_zones.insert(
         "untrust".to_string(),
         SecurityZone {
             name: "untrust".to_string(),
@@ -413,8 +424,11 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
             intra_zone_action: AclAction::Permit,
         },
     );
-    fw_b.model.zone_policies.push(allow_trust_to_untrust);
-    fw_b.model.static_routes.push(StaticRoute {
+    fw_b.neutral
+        .security_mut()
+        .zone_policies
+        .push(allow_trust_to_untrust);
+    fw_b.neutral.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
         next_hop: StaticRouteNextHop::Ip {
@@ -428,7 +442,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         color2: None,
         no_resolve: false,
     });
-    fw_b.model.static_routes.push(StaticRoute {
+    fw_b.neutral.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
         next_hop: StaticRouteNextHop::Ip {
@@ -445,30 +459,36 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
 
     let mut r_right = make_dev("r-right");
     let mut rr_lan = NeutralInterface::new("Ethernet0");
-    rr_lan.ipv4_addresses.push(ipv4(198, 51, 100, 1, 24));
+    rr_lan
+        .l3_mut()
+        .ipv4_addresses
+        .push(ipv4(198, 51, 100, 1, 24));
     let mut rr_fwa = NeutralInterface::new("Ethernet1");
-    rr_fwa.ipv4_addresses.push(ipv4(10, 2, 1, 2, 30));
+    rr_fwa.l3_mut().ipv4_addresses.push(ipv4(10, 2, 1, 2, 30));
     let mut rr_fwb = NeutralInterface::new("Ethernet2");
-    rr_fwb.ipv4_addresses.push(ipv4(10, 2, 2, 2, 30));
+    rr_fwb.l3_mut().ipv4_addresses.push(ipv4(10, 2, 2, 2, 30));
     let mut rr_fwa_ret = NeutralInterface::new("Ethernet3");
-    rr_fwa_ret.ipv4_addresses.push(ipv4(10, 2, 3, 2, 30));
+    rr_fwa_ret
+        .l3_mut()
+        .ipv4_addresses
+        .push(ipv4(10, 2, 3, 2, 30));
     r_right
-        .model
+        .neutral
         .interfaces
         .insert("Ethernet0".to_string(), rr_lan);
     r_right
-        .model
+        .neutral
         .interfaces
         .insert("Ethernet1".to_string(), rr_fwa);
     r_right
-        .model
+        .neutral
         .interfaces
         .insert("Ethernet2".to_string(), rr_fwb);
     r_right
-        .model
+        .neutral
         .interfaces
         .insert("Ethernet3".to_string(), rr_fwa_ret);
-    r_right.model.static_routes.push(StaticRoute {
+    r_right.neutral.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
         next_hop: StaticRouteNextHop::Ip {
@@ -482,7 +502,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         color2: None,
         no_resolve: false,
     });
-    r_right.model.static_routes.push(StaticRoute {
+    r_right.neutral.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
         next_hop: StaticRouteNextHop::Ip {
@@ -594,27 +614,29 @@ router bgp 65001
 fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
     let mut r1 = make_dev("r1");
     let mut r1_pri = NeutralInterface::new("TenGigabitEthernet0/1");
-    r1_pri.ipv4_addresses.push(ipv4(10, 0, 1, 1, 30));
-    r1_pri.eigrp = Some(EigrpInterfaceConfig {
+    r1_pri.l3_mut().ipv4_addresses.push(ipv4(10, 0, 1, 1, 30));
+    r1_pri.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
         bandwidth_kbps: Some(10_000_000), // 10 Gbps
         ..EigrpInterfaceConfig::default()
     });
     let mut r1_bak = NeutralInterface::new("FastEthernet0/1");
-    r1_bak.ipv4_addresses.push(ipv4(10, 0, 2, 1, 30));
-    r1_bak.eigrp = Some(EigrpInterfaceConfig {
+    r1_bak.l3_mut().ipv4_addresses.push(ipv4(10, 0, 2, 1, 30));
+    r1_bak.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
         bandwidth_kbps: Some(100_000), // 100 Mbps
         ..EigrpInterfaceConfig::default()
     });
     let mut r1_lan = NeutralInterface::new("Ethernet0");
-    r1_lan.ipv4_addresses.push(ipv4(192, 0, 2, 1, 24));
-    r1.model
+    r1_lan.l3_mut().ipv4_addresses.push(ipv4(192, 0, 2, 1, 24));
+    r1.neutral
         .interfaces
         .insert("TenGigabitEthernet0/1".to_string(), r1_pri);
-    r1.model
+    r1.neutral
         .interfaces
         .insert("FastEthernet0/1".to_string(), r1_bak);
-    r1.model.interfaces.insert("Ethernet0".to_string(), r1_lan);
-    r1.model.static_routes.push(StaticRoute {
+    r1.neutral
+        .interfaces
+        .insert("Ethernet0".to_string(), r1_lan);
+    r1.neutral.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
         next_hop: StaticRouteNextHop::Ip {
@@ -628,7 +650,7 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
         color2: None,
         no_resolve: false,
     });
-    r1.model.static_routes.push(StaticRoute {
+    r1.neutral.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
         next_hop: StaticRouteNextHop::Ip {
@@ -645,18 +667,23 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
 
     let mut r2 = make_dev("r2");
     let mut r2_pri = NeutralInterface::new("TenGigabitEthernet0/1");
-    r2_pri.ipv4_addresses.push(ipv4(10, 0, 1, 2, 30));
+    r2_pri.l3_mut().ipv4_addresses.push(ipv4(10, 0, 1, 2, 30));
     let mut r2_bak = NeutralInterface::new("FastEthernet0/1");
-    r2_bak.ipv4_addresses.push(ipv4(10, 0, 2, 2, 30));
+    r2_bak.l3_mut().ipv4_addresses.push(ipv4(10, 0, 2, 2, 30));
     let mut r2_lan = NeutralInterface::new("Ethernet0");
-    r2_lan.ipv4_addresses.push(ipv4(198, 51, 100, 1, 24));
-    r2.model
+    r2_lan
+        .l3_mut()
+        .ipv4_addresses
+        .push(ipv4(198, 51, 100, 1, 24));
+    r2.neutral
         .interfaces
         .insert("TenGigabitEthernet0/1".to_string(), r2_pri);
-    r2.model
+    r2.neutral
         .interfaces
         .insert("FastEthernet0/1".to_string(), r2_bak);
-    r2.model.interfaces.insert("Ethernet0".to_string(), r2_lan);
+    r2.neutral
+        .interfaces
+        .insert("Ethernet0".to_string(), r2_lan);
 
     let host_a = HostEndpoint::new("host-a", "eth0")
         .with_ipv4(ipv4(192, 0, 2, 10, 24))

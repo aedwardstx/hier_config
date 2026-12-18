@@ -24,7 +24,7 @@ fn v6(s: &str) -> IpPrefix {
 #[test]
 fn concrete_nat_supports_port_forwarding_nat66_and_nat64() {
     let mut cfg = NeutralConfig::new();
-    cfg.nat_rules.extend([
+    cfg.security_mut().nat_rules.extend([
         NatRule {
             name: "dnat-https-portfwd".into(),
             direction: NatDirection::Destination,
@@ -190,13 +190,16 @@ fn nat_rules_question_queries_all_dnats_and_deduplicates_virtual_servers() {
 
     // Device 3: Standalone load balancer with a VirtualServer + NAT64 rule
     let mut lb_model = NeutralConfig::new();
-    lb_model.hostname = Some("lb-01".into());
+    lb_model.system.hostname = Some("lb-01".into());
     let mut pool = LoadBalancerPool::new("APP_POOL");
     pool.members.push(PoolMember::new(
         IpAddr::V4(Ipv4Addr::new(10, 99, 0, 10)),
         8443,
     ));
-    lb_model.lb_pools.insert("APP_POOL".into(), pool);
+    lb_model
+        .services_mut()
+        .lb_pools
+        .insert("APP_POOL".into(), pool);
     let mut vs = VirtualServer::new(
         "APP_VIP",
         IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
@@ -204,8 +207,11 @@ fn nat_rules_question_queries_all_dnats_and_deduplicates_virtual_servers() {
     );
     vs.protocol = Some(6);
     vs.vip_port = Some(443);
-    lb_model.virtual_servers.insert("APP_VIP".into(), vs);
-    lb_model.nat_rules.push(NatRule {
+    lb_model
+        .services_mut()
+        .virtual_servers
+        .insert("APP_VIP".into(), vs);
+    lb_model.security_mut().nat_rules.push(NatRule {
         name: "nat64-gw".into(),
         direction: NatDirection::Destination,
         kind: NatKind::Static,
@@ -224,14 +230,8 @@ fn nat_rules_question_queries_all_dnats_and_deduplicates_virtual_servers() {
     });
 
     let snap = NetworkSnapshot::new()
-        .with_device(
-            "fgt-01",
-            NeutralDeviceConfig::new(fgt_model, ResidualConfig::default()),
-        )
-        .with_device(
-            "ios-edge-01",
-            NeutralDeviceConfig::new(ios_model, ResidualConfig::default()),
-        )
+        .with_device("fgt-01", fgt_model)
+        .with_device("ios-edge-01", ios_model)
         .with_device(
             "lb-01",
             NeutralDeviceConfig::new(lb_model, ResidualConfig::default()),

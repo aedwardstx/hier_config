@@ -255,22 +255,19 @@ fn compute_stp_port_info(
     endpoint: &NodeInterface,
 ) -> Option<(u32, u8, bool)> {
     let dev = snapshot.device(&endpoint.node)?;
-    if matches!(
-        dev.model.stp.as_ref().map(|s| s.mode),
-        Some(StpMode::Disabled)
-    ) {
+    if matches!(dev.neutral.stp().map(|s| s.mode), Some(StpMode::Disabled)) {
         return None;
     }
     let iface = snapshot.interface(endpoint)?;
     if !iface.enabled
         || !matches!(
-            iface.switchport_mode,
+            iface.switchport_mode(),
             Some(SwitchportMode::Access | SwitchportMode::Trunk)
         )
     {
         return None;
     }
-    let (cost, prio, root_guard) = iface.stp.as_ref().map_or(
+    let (cost, prio, root_guard) = iface.stp().map_or(
         (DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, false),
         |s| {
             (
@@ -287,7 +284,7 @@ fn bridge_id(snapshot: &NetworkSnapshot, node: &str, vlan: u16) -> BridgeId {
     let Some(dev) = snapshot.device(node) else {
         return (DEFAULT_STP_BRIDGE_PRIORITY, node.to_string());
     };
-    match &dev.model.stp {
+    match dev.neutral.stp() {
         Some(stp) => {
             let prio = stp.effective_priority(vlan);
             let id_str = stp

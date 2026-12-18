@@ -122,19 +122,24 @@ fn collect_transparent_bridge_transitions(
     let mut map: BTreeMap<NodeInterface, Vec<BridgeTransition>> = BTreeMap::new();
 
     for (device_name, device) in snapshot.devices() {
-        for chain in &device.model.transparent_bridges {
+        let Some(sw) = device.neutral.switching.as_deref() else {
+            continue;
+        };
+        for chain in &sw.transparent_bridges {
             if chain.ingress_iface == chain.egress_iface {
                 continue;
             }
-            let Some(in_iface) = device.model.interfaces.get(&chain.ingress_iface) else {
+            let Some(in_iface) = device.neutral.interfaces.get(&chain.ingress_iface) else {
                 continue;
             };
-            let Some(out_iface) = device.model.interfaces.get(&chain.egress_iface) else {
+            let Some(out_iface) = device.neutral.interfaces.get(&chain.egress_iface) else {
                 continue;
             };
             // Transparent bump-in-the-wire ports must be enabled and carry NO L3 IPs.
             let is_transparent_l2 = |iface: &hier_config_ir::NeutralInterface| {
-                iface.enabled && iface.ipv4_addresses.is_empty() && iface.ipv6_addresses.is_empty()
+                iface.enabled
+                    && iface.ipv4_addresses().is_empty()
+                    && iface.ipv6_addresses().is_empty()
             };
             if !is_transparent_l2(in_iface) || !is_transparent_l2(out_iface) {
                 continue;
@@ -213,19 +218,19 @@ fn collect_l3_endpoint_addrs(
     let mut endpoints: BTreeMap<NodeInterface, Vec<L3EndpointAddr>> = BTreeMap::new();
 
     for (device_name, device) in snapshot.devices() {
-        for iface in device.model.interfaces.values() {
+        for iface in device.neutral.interfaces.values() {
             if !iface.enabled || iface.bundle_id.is_some() || iface.tunnel.is_some() {
                 continue;
             }
             if matches!(
-                iface.switchport_mode,
+                iface.switchport_mode(),
                 Some(SwitchportMode::Access | SwitchportMode::Trunk)
             ) {
                 continue;
             }
             let endpoint = NodeInterface::new(device_name.clone(), iface.name.clone());
-            let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
-            let addrs = collect_peering_addrs(vrf, &iface.ipv4_addresses, &iface.ipv6_addresses);
+            let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
+            let addrs = collect_peering_addrs(vrf, iface.ipv4_addresses(), iface.ipv6_addresses());
             if !addrs.is_empty() {
                 endpoints.insert(endpoint, addrs);
             }
@@ -261,13 +266,15 @@ fn vlan_filter_allows_endpoint(
         return true;
     };
     let mut configured_vlans = BTreeSet::new();
-    if let Some(v) = iface.access_vlan {
+    if let Some(v) = iface.access_vlan() {
         configured_vlans.insert(v);
     }
-    if let Some(v) = iface.native_vlan {
+    if let Some(v) = iface.native_vlan() {
         configured_vlans.insert(v);
     }
-    configured_vlans.extend(iface.allowed_vlans.iter());
+    if let Some(vlans) = iface.allowed_vlans() {
+        configured_vlans.extend(vlans.iter());
+    }
     if configured_vlans.is_empty() {
         return true;
     }
@@ -359,7 +366,12 @@ fn build_sdwan_index(snapshot: &NetworkSnapshot) -> SdWanIndex<'_> {
     let mut by_color: HashMap<&str, Vec<usize>> = HashMap::new();
 
     for (name, dev) in snapshot.devices() {
-        let Some(cfg) = dev.model.sdwan_overlay.as_ref() else {
+        let Some(cfg) = dev
+            .neutral
+            .overlays
+            .as_deref()
+            .and_then(|o| o.sdwan_overlay.as_ref())
+        else {
             continue;
         };
         let mut enabled_by_color: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -511,7 +523,7 @@ fn sdwan_pair_allowed(
 fn is_sdwan_iface_enabled(snapshot: &NetworkSnapshot, node: &str, iface_name: &str) -> bool {
     snapshot
         .device(node)
-        .and_then(|dev| dev.model.interfaces.get(iface_name))
+        .and_then(|dev| dev.neutral.interfaces.get(iface_name))
         .is_none_or(|iface| iface.enabled)
 }
 
@@ -528,6 +540,7 @@ mod tests {
         let mut cfg = NeutralConfig::new();
         let mut iface = NeutralInterface::new(iface_name);
         iface
+            .l3_mut()
             .ipv4_addresses
             .push(Ipv4Prefix::new(ip, prefix_len).expect("valid v4"));
         cfg.interfaces.insert(iface_name.to_string(), iface);
@@ -546,7 +559,7 @@ mod tests {
         vfw_cfg
             .interfaces
             .insert("Eth2".to_string(), NeutralInterface::new("Eth2"));
-        vfw_cfg.transparent_bridges.push(
+        vfw_cfg.switching_mut().transparent_bridges.push(
             TransparentBridgeChain::new("vfw-wire", "Eth1", "Eth2").with_inline_acl("VFW_POLICY"),
         );
 
@@ -587,7 +600,7 @@ mod tests {
     #[test]
     fn synthesizes_sdwan_full_mesh_and_hub_and_spoke_edges() {
         let mut hub_cfg = NeutralConfig::new();
-        hub_cfg.sdwan_overlay = Some(
+        hub_cfg.overlays_mut().sdwan_overlay = Some(
             SdWanOverlayConfig::new(1, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
                 .with_topology_mode(SdWanTopologyMode::HubAndSpoke {
                     hubs: BTreeSet::from(["hub1".to_string()]),
@@ -597,7 +610,7 @@ mod tests {
         );
 
         let mut spoke1_cfg = NeutralConfig::new();
-        spoke1_cfg.sdwan_overlay = Some(
+        spoke1_cfg.overlays_mut().sdwan_overlay = Some(
             SdWanOverlayConfig::new(2, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)))
                 .with_topology_mode(SdWanTopologyMode::HubAndSpoke {
                     hubs: BTreeSet::from(["hub1".to_string()]),
@@ -607,7 +620,7 @@ mod tests {
         );
 
         let mut spoke2_cfg = NeutralConfig::new();
-        spoke2_cfg.sdwan_overlay = Some(
+        spoke2_cfg.overlays_mut().sdwan_overlay = Some(
             SdWanOverlayConfig::new(3, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12)))
                 .with_topology_mode(SdWanTopologyMode::HubAndSpoke {
                     hubs: BTreeSet::from(["hub1".to_string()]),

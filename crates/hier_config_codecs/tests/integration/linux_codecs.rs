@@ -43,10 +43,16 @@ tc qdisc add dev eth0 parent 1:3 handle 30: netem delay 2s loss 5%
 tc qdisc add dev eth1 ingress
 ";
     let model = parse_linux_network_config(cfg).expect("valid config");
-    assert_eq!(model.static_routes.len(), 4);
-    assert_eq!(model.linux_tc.qdiscs.len(), 5);
-    assert_eq!(model.linux_tc.qdiscs[3].delay_ms, Some(2000));
-    assert_eq!(model.linux_tc.qdiscs[3].loss_pct_x100, Some(500));
+    assert_eq!(model.neutral.routing.static_routes.len(), 4);
+    let tc = &model
+        .vendor_ext
+        .as_deref()
+        .expect("vendor_ext")
+        .data()
+        .linux_tc;
+    assert_eq!(tc.qdiscs.len(), 5);
+    assert_eq!(tc.qdiscs[3].delay_ms, Some(2000));
+    assert_eq!(tc.qdiscs[3].loss_pct_x100, Some(500));
 
     let emitted = emit_linux_network_config(&model);
     assert!(emitted.contains("2001:db8::1/64"));
@@ -81,11 +87,27 @@ table inet mangle_tbl {
 }
 ";
     let model = parse_linux_network_config(cfg).expect("valid iptables+nft");
-    assert_eq!(model.linux_mangle_rules.len(), 3);
-    assert_eq!(model.linux_mangle_rules[0].set_dscp, Some(46));
-    assert_eq!(model.nat_rules.len(), 3);
-    assert!(model.ipv4_acls.contains_key("iptables_input"));
-    assert!(model.ipv4_acls.contains_key("nft_prerouting"));
+    let mangle = &model
+        .vendor_ext
+        .as_deref()
+        .expect("vendor_ext")
+        .data()
+        .linux_mangle_rules;
+    assert_eq!(mangle.len(), 3);
+    assert_eq!(mangle[0].set_dscp, Some(46));
+    assert_eq!(model.neutral.nat_rules().len(), 3);
+    assert!(
+        model
+            .neutral
+            .ipv4_acls()
+            .is_some_and(|m| m.contains_key("iptables_input"))
+    );
+    assert!(
+        model
+            .neutral
+            .ipv4_acls()
+            .is_some_and(|m| m.contains_key("nft_prerouting"))
+    );
 
     let emitted = emit_linux_network_config(&model);
     assert!(emitted.contains("-j DSCP --set-dscp 46"));
@@ -103,18 +125,18 @@ tc filter add dev eth0 egress protocol ip pref 15 u32 match ip src 192.0.2.0/24 
 tc filter add dev eth0 ingress protocol ip pref 20 flower ip_proto igmp action gact drop
 ";
     let model = parse_linux_network_config(cfg).expect("valid tc filters");
-    assert_eq!(model.linux_tc.filters.len(), 4);
-    assert_eq!(model.linux_tc.filters[0].matcher.dscp, Some(46));
-    assert_eq!(model.linux_tc.filters[1].matcher.fwmark, Some(7));
-    assert_eq!(
-        model.linux_tc.filters[2].matcher.protocol,
-        Some(IpProtocol::Tcp)
-    );
-    assert_eq!(model.linux_tc.filters[2].matcher.dscp, Some(46));
-    assert_eq!(
-        model.linux_tc.filters[3].matcher.protocol,
-        Some(IpProtocol::Igmp)
-    );
+    let tc = &model
+        .vendor_ext
+        .as_deref()
+        .expect("vendor_ext")
+        .data()
+        .linux_tc;
+    assert_eq!(tc.filters.len(), 4);
+    assert_eq!(tc.filters[0].matcher.dscp, Some(46));
+    assert_eq!(tc.filters[1].matcher.fwmark, Some(7));
+    assert_eq!(tc.filters[2].matcher.protocol, Some(IpProtocol::Tcp));
+    assert_eq!(tc.filters[2].matcher.dscp, Some(46));
+    assert_eq!(tc.filters[3].matcher.protocol, Some(IpProtocol::Igmp));
 
     let emitted = emit_linux_network_config(&model);
     assert!(emitted.contains("action set_dscp 34"));

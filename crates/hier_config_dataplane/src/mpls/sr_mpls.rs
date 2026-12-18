@@ -92,32 +92,33 @@ impl SrDomainIndex {
     pub fn build(snapshot: &NetworkSnapshot, ted: &TrafficEngineeringDb) -> Self {
         let mut idx = Self::default();
         for (hostname, dev_cfg) in snapshot.devices() {
-            let dev = &dev_cfg.model;
+            let dev = &dev_cfg.neutral;
             let srgb = dev
+                .routing
                 .isis_processes
                 .iter()
                 .find_map(|p| p.srgb)
-                .or_else(|| dev.ospf_processes.iter().find_map(|p| p.srgb))
-                .or_else(|| dev.mpls.as_deref().and_then(|m| m.srgb))
+                .or_else(|| dev.routing.ospf_processes.iter().find_map(|p| p.srgb))
+                .or_else(|| dev.mpls().and_then(|m| m.srgb))
                 .unwrap_or_else(LabelBlock::default_srgb);
             idx.node_srgbs.insert(hostname.clone(), srgb);
 
-            if dev.isis_processes.iter().any(|p| p.sr_mpls_prefer)
-                || dev.ospf_processes.iter().any(|p| p.sr_mpls_prefer)
+            if dev.routing.isis_processes.iter().any(|p| p.sr_mpls_prefer)
+                || dev.routing.ospf_processes.iter().any(|p| p.sr_mpls_prefer)
             {
                 idx.sr_prefer_nodes.insert(hostname.clone());
             }
 
             // Collect Prefix-SIDs from interfaces (typically Loopback0).
             for iface in dev.interfaces.values() {
-                let Some(isis) = iface.isis.as_ref() else {
+                let Some(isis) = iface.isis() else {
                     continue;
                 };
                 if isis.prefix_sids.is_empty() {
                     continue;
                 }
-                let pfx_v4 = iface.ipv4_addresses.first().copied().map(IpPrefix::V4);
-                let pfx_v6 = iface.ipv6_addresses.first().copied().map(IpPrefix::V6);
+                let pfx_v4 = iface.ipv4_addresses().first().copied().map(IpPrefix::V4);
+                let pfx_v6 = iface.ipv6_addresses().first().copied().map(IpPrefix::V6);
                 for sid in &isis.prefix_sids {
                     let Some(prefix) = pfx_v4.or(pfx_v6) else {
                         continue;
@@ -147,16 +148,16 @@ impl SrDomainIndex {
 
         // Resolve configured + deterministic dynamic Adj-SIDs for every TED link.
         for (node, links) in &ted.links_by_node {
-            let dev = snapshot.device(node).map(|d| &d.model);
+            let dev = snapshot.device(node).map(|d| &d.neutral);
             let srlb_start = dev
-                .and_then(|d| d.mpls.as_deref())
+                .and_then(|d| d.mpls())
                 .and_then(|m| m.srlb.map(|b| b.start))
                 .unwrap_or(15_000);
             let mut next_dyn = DYNAMIC_ADJ_SID_BASE;
             for link in links {
                 let configured = dev
                     .and_then(|d| d.interfaces.get(&link.from_iface))
-                    .and_then(|i| i.mpls.as_deref())
+                    .and_then(|i| i.mpls())
                     .and_then(|m| m.adj_sids.first());
                 let (label, protected) = if let Some(adj) = configured {
                     let lbl = if adj.is_absolute {
@@ -242,10 +243,10 @@ pub fn compute_sr_mpls_tables(
 
     // 2. Install Explicit-Null disposition entries and Prefix-SID LFIB/FTN entries.
     for (hostname, dev_cfg) in snapshot.devices() {
-        let dev = &dev_cfg.model;
-        let sr_on = dev.isis_processes.iter().any(|p| p.sr_mpls_enabled)
-            || dev.ospf_processes.iter().any(|p| p.sr_mpls_enabled)
-            || dev.mpls.as_deref().is_some_and(|m| m.srgb.is_some());
+        let dev = &dev_cfg.neutral;
+        let sr_on = dev.routing.isis_processes.iter().any(|p| p.sr_mpls_enabled)
+            || dev.routing.ospf_processes.iter().any(|p| p.sr_mpls_enabled)
+            || dev.mpls().is_some_and(|m| m.srgb.is_some());
         if !sr_on {
             continue;
         }
@@ -408,7 +409,7 @@ pub fn compute_te_tunnels(
     // 1. RSVP-TE tunnels (sorted by setup_priority ascending so higher-priority tunnels reserve first).
     let mut rsvp_jobs: Vec<(u8, String, usize)> = Vec::new();
     for (hostname, dev_cfg) in snapshot.devices() {
-        if let Some(mpls) = dev_cfg.model.mpls.as_deref() {
+        if let Some(mpls) = dev_cfg.neutral.mpls() {
             for (idx, t) in mpls.rsvp_tunnels.iter().enumerate() {
                 rsvp_jobs.push((t.setup_priority, hostname.clone(), idx));
             }
@@ -419,14 +420,14 @@ pub fn compute_te_tunnels(
     for (_prio, headend, t_idx) in rsvp_jobs {
         let Some(tunnel) = snapshot
             .device(&headend)
-            .and_then(|d| d.model.mpls.as_deref())
+            .and_then(|d| d.neutral.mpls())
             .and_then(|m| m.rsvp_tunnels.get(t_idx))
         else {
             continue;
         };
         let explicit_paths = snapshot
             .device(&headend)
-            .and_then(|d| d.model.mpls.as_deref())
+            .and_then(|d| d.neutral.mpls())
             .map(|m| &m.explicit_paths);
         let dest_node = ted.resolve_node(tunnel.destination).map(str::to_string);
         if !tunnel.enabled {
@@ -620,7 +621,7 @@ pub fn compute_te_tunnels(
 
     // 2. SR-TE Policies (explicit & dynamic CSPF) + Binding-SID LFIB + colored FTN.
     for (hostname, dev_cfg) in snapshot.devices() {
-        let Some(mpls) = dev_cfg.model.mpls.as_deref() else {
+        let Some(mpls) = dev_cfg.neutral.mpls() else {
             continue;
         };
         let msd = mpls.maximum_sid_depth;
@@ -987,14 +988,15 @@ mod tests {
         explicit_null: bool,
     ) -> (String, NeutralDeviceConfig) {
         let mut cfg = NeutralConfig::new();
-        cfg.hostname = Some(name.into());
+        cfg.system.hostname = Some(name.into());
         let mut proc = IsisProcess::new("CORE");
         proc.sr_mpls_enabled = true;
         proc.srgb = Some(LabelBlock::new(srgb.0, srgb.1));
-        cfg.isis_processes.push(proc);
+        cfg.routing.isis_processes.push(proc);
 
         let mut lo = NeutralInterface::new("Loopback0");
-        lo.ipv4_addresses
+        lo.l3_mut()
+            .ipv4_addresses
             .push(Ipv4Prefix::new(std::net::Ipv4Addr::from(lo_ip), 32).expect("valid /32"));
         let mut ic = IsisInterfaceConfig::new(Some("CORE".into()));
         ic.prefix_sids.push(SrPrefixSid {
@@ -1006,7 +1008,7 @@ mod tests {
             n_flag_clear: false,
             strict_spf: false,
         });
-        lo.isis = Some(ic);
+        lo.protocols_mut().isis = Some(ic);
         cfg.interfaces.insert("Loopback0".into(), lo);
         (name.into(), NeutralDeviceConfig::from_model(cfg))
     }

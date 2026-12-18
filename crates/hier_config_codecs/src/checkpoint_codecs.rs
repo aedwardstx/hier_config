@@ -34,7 +34,7 @@ pub fn parse_checkpoint_config(input: &str) -> NeutralConfig {
 
 #[derive(Default)]
 struct GaiaParseState {
-    model: NeutralConfig,
+    neutral: NeutralConfig,
     global_router_id: Option<Ipv4Addr>,
     ibgp_peers: Vec<IpAddr>,
     remote_as_import_policy: BTreeMap<u32, String>,
@@ -45,46 +45,48 @@ struct GaiaParseState {
 
 impl GaiaParseState {
     fn ensure_interface(&mut self, ifname: &str) -> &mut NeutralInterface {
-        self.model
-            .defined_structures
+        self.neutral
+            .defined_structures_mut()
             .insert(StructureId::new(StructureKind::Interface, ifname));
-        self.model
+        self.neutral
             .interfaces
             .entry(ifname.to_string())
             .or_insert_with(|| NeutralInterface::new(ifname))
     }
 
     fn ensure_bgp(&mut self) -> &mut BgpProcess {
-        if self.model.bgp_processes.is_empty() {
+        if self.neutral.routing.bgp_processes.is_empty() {
             let mut proc = BgpProcess::new(0);
             proc.router_id = self.global_router_id;
-            self.model.bgp_processes.push(proc);
+            self.neutral.routing.bgp_processes.push(proc);
         }
-        &mut self.model.bgp_processes[0]
+        &mut self.neutral.routing.bgp_processes[0]
     }
 
     fn ensure_ospf(&mut self, instance_id: &str) -> &mut OspfProcess {
         if let Some(pos) = self
-            .model
+            .neutral
+            .routing
             .ospf_processes
             .iter()
             .position(|p| p.process_id == instance_id)
         {
-            return &mut self.model.ospf_processes[pos];
+            return &mut self.neutral.routing.ospf_processes[pos];
         }
         let mut proc = OspfProcess::new(instance_id);
         proc.router_id = self.global_router_id;
-        self.model.ospf_processes.push(proc);
-        let last = self.model.ospf_processes.len() - 1;
-        &mut self.model.ospf_processes[last]
+        self.neutral.routing.ospf_processes.push(proc);
+        let last = self.neutral.routing.ospf_processes.len() - 1;
+        &mut self.neutral.routing.ospf_processes[last]
     }
 
     fn ensure_route_policy_stmt(&mut self, name: &str, seq: u32) -> &mut RoutePolicyStatement {
-        self.model
-            .defined_structures
+        self.neutral
+            .defined_structures_mut()
             .insert(StructureId::new(StructureKind::RoutePolicy, name));
         let pol = self
-            .model
+            .neutral
+            .policy_mut()
             .route_policies
             .entry(name.to_string())
             .or_insert_with(|| RoutePolicy {
@@ -105,12 +107,12 @@ impl GaiaParseState {
         let Some(rid) = self.global_router_id else {
             return;
         };
-        for proc in &mut self.model.bgp_processes {
+        for proc in &mut self.neutral.routing.bgp_processes {
             if proc.router_id.is_none() {
                 proc.router_id = Some(rid);
             }
         }
-        for proc in &mut self.model.ospf_processes {
+        for proc in &mut self.neutral.routing.ospf_processes {
             if proc.router_id.is_none() {
                 proc.router_id = Some(rid);
             }
@@ -119,7 +121,7 @@ impl GaiaParseState {
 
     fn finalize(mut self) -> NeutralConfig {
         self.apply_global_router_id();
-        if let Some(proc) = self.model.bgp_processes.first_mut() {
+        if let Some(proc) = self.neutral.routing.bgp_processes.first_mut() {
             let local_as = proc.local_as;
             for peer_ip in &self.ibgp_peers {
                 if let Some(nbr) = proc.neighbors.get_mut(peer_ip)
@@ -156,11 +158,11 @@ impl GaiaParseState {
                 proc.export_active_rib_routes = true;
             }
         }
-        for pol in self.model.route_policies.values_mut() {
+        for pol in self.neutral.policy_mut().route_policies.values_mut() {
             pol.statements
                 .sort_by_key(|s| s.sequence.unwrap_or(u32::MAX));
         }
-        self.model
+        self.neutral
     }
 }
 
@@ -213,8 +215,8 @@ fn parse_gaia_interface(state: &mut GaiaParseState, toks: &[&str]) {
                 && let Ok(pfx) = Ipv4Prefix::new(ip, plen)
             {
                 let iface = state.ensure_interface(ifname);
-                if !iface.ipv4_addresses.contains(&pfx) {
-                    iface.ipv4_addresses.push(pfx);
+                if !iface.ipv4_addresses().contains(&pfx) {
+                    iface.l3_mut().ipv4_addresses.push(pfx);
                 }
             }
         }
@@ -233,7 +235,7 @@ fn parse_gaia_interface(state: &mut GaiaParseState, toks: &[&str]) {
         }
         "comments" if toks.len() >= 4 => {
             let desc = unquote_gaia(&toks[3..].join(" "));
-            state.ensure_interface(ifname).description = Some(desc);
+            state.ensure_interface(ifname).set_description(desc);
         }
         _ => {}
     }
@@ -247,7 +249,7 @@ fn parse_gaia_static_route(state: &mut GaiaParseState, toks: &[&str]) {
         return;
     };
     if toks[3] == "blackhole" {
-        state.model.static_routes.push(StaticRoute {
+        state.neutral.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix,
             next_hop: StaticRouteNextHop::Discard,
@@ -270,7 +272,7 @@ fn parse_gaia_static_route(state: &mut GaiaParseState, toks: &[&str]) {
             .windows(2)
             .find(|w| matches!(w[0], "priority" | "rank"))
             .and_then(|w| w[1].parse::<u8>().ok());
-        state.model.static_routes.push(StaticRoute {
+        state.neutral.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix,
             next_hop: StaticRouteNextHop::Ip { address: nh },
@@ -327,7 +329,7 @@ fn parse_gaia_bgp_remote_as(state: &mut GaiaParseState, ras: u32, rest: &[&str])
         ["import-routemap", rm, ..] => {
             let name = unquote_gaia(rm);
             state.remote_as_import_policy.insert(ras, name.clone());
-            state.model.structure_references.push(StructureRef {
+            state.neutral.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::RoutePolicy, name),
                 context: format!("checkpoint bgp remote-as {ras} import-routemap"),
                 line_text: None,
@@ -336,7 +338,7 @@ fn parse_gaia_bgp_remote_as(state: &mut GaiaParseState, ras: u32, rest: &[&str])
         ["export-routemap", rm, ..] => {
             let name = unquote_gaia(rm);
             state.remote_as_export_policy.insert(ras, name.clone());
-            state.model.structure_references.push(StructureRef {
+            state.neutral.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::RoutePolicy, name),
                 context: format!("checkpoint bgp remote-as {ras} export-routemap"),
                 line_text: None,
@@ -401,7 +403,7 @@ fn apply_gaia_bgp_peer_attrs(
         }
     }
     if let Some((name, dir)) = ref_policy {
-        state.model.structure_references.push(StructureRef {
+        state.neutral.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::RoutePolicy, name),
             context: format!("checkpoint bgp peer {peer_ip} {dir}"),
             line_text: None,
@@ -598,11 +600,12 @@ fn parse_gaia_routemap(state: &mut GaiaParseState, toks: &[&str]) {
                 let (min_len, max_len) = parse_gaia_prefix_bounds(prefix, rest);
                 let pl_name = format!("cp_rm_{name}_{seq}");
                 state
-                    .model
-                    .defined_structures
+                    .neutral
+                    .defined_structures_mut()
                     .insert(StructureId::new(StructureKind::PrefixList, &pl_name));
                 let pl = state
-                    .model
+                    .neutral
+                    .policy_mut()
                     .prefix_lists
                     .entry(pl_name.clone())
                     .or_insert_with(|| PrefixList {
@@ -693,7 +696,7 @@ fn parse_gaia_inbound_route_filter(state: &mut GaiaParseState, toks: &[&str]) {
     if let ["routemap", rm, ..] = tail {
         let name = unquote_gaia(rm);
         state.remote_as_import_policy.insert(asn, name.clone());
-        state.model.structure_references.push(StructureRef {
+        state.neutral.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::RoutePolicy, name),
             context: format!("checkpoint inbound-route-filter bgp-policy {asn}"),
             line_text: None,
@@ -704,8 +707,8 @@ fn parse_gaia_inbound_route_filter(state: &mut GaiaParseState, toks: &[&str]) {
     let pol_name = format!("cp_inbound_bgp_{asn}");
     state.remote_as_import_policy.insert(asn, pol_name.clone());
     state
-        .model
-        .defined_structures
+        .neutral
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::RoutePolicy, &pol_name));
 
     match tail {
@@ -716,12 +719,16 @@ fn parse_gaia_inbound_route_filter(state: &mut GaiaParseState, toks: &[&str]) {
             let is_deny = rest.contains(&"restrict") || rest.contains(&"deny");
             let (min_len, max_len) = parse_gaia_prefix_bounds(prefix, rest);
             let prefix_list_name = format!("cp_inbound_bgp_{asn}_pfx");
-            state.model.defined_structures.insert(StructureId::new(
-                StructureKind::PrefixList,
-                &prefix_list_name,
-            ));
+            state
+                .neutral
+                .defined_structures_mut()
+                .insert(StructureId::new(
+                    StructureKind::PrefixList,
+                    &prefix_list_name,
+                ));
             let pl = state
-                .model
+                .neutral
+                .policy_mut()
                 .prefix_lists
                 .entry(prefix_list_name.clone())
                 .or_insert_with(|| PrefixList {
@@ -770,7 +777,7 @@ fn parse_checkpoint_gaia_cli(input: &str) -> NeutralConfig {
         }
         match toks[0] {
             "hostname" if toks.len() >= 2 => {
-                state.model.hostname = Some(toks[1].to_string());
+                state.neutral.system.hostname = Some(toks[1].to_string());
             }
             "as" if toks.len() >= 2 => {
                 if let Ok(asn) = toks[1].parse::<u32>() {
@@ -802,7 +809,7 @@ fn parse_checkpoint_management_json(root: &serde_json::Value) -> NeutralConfig {
     let mut obj_prefixes: BTreeMap<String, Ipv4Prefix> = BTreeMap::new();
 
     if let Some(name) = root.get("name").and_then(serde_json::Value::as_str) {
-        model.hostname = Some(name.to_string());
+        model.system.hostname = Some(name.to_string());
     }
 
     // Index host and network objects by UID or name.
@@ -842,6 +849,7 @@ fn parse_checkpoint_management_json(root: &serde_json::Value) -> NeutralConfig {
                     obj_prefixes.insert(name.to_string(), prefix);
                     std::sync::Arc::make_mut(
                         model
+                            .security_mut()
                             .network_object_groups
                             .entry(name.to_string())
                             .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(name))),
@@ -890,7 +898,10 @@ fn parse_checkpoint_management_json(root: &serde_json::Value) -> NeutralConfig {
                     }
                 }
             }
-            model.zone_policies.push(std::sync::Arc::new(zp));
+            model
+                .security_mut()
+                .zone_policies
+                .push(std::sync::Arc::new(zp));
         }
     }
 
@@ -909,9 +920,9 @@ mod tests {
             "set static-route 0.0.0.0/0 nexthop gateway address 192.0.2.254 on\n",
         );
         let m1 = parse_checkpoint_config(gaia);
-        assert_eq!(m1.hostname.as_deref(), Some("cp-gw-01"));
+        assert_eq!(m1.system.hostname.as_deref(), Some("cp-gw-01"));
         assert!(m1.interfaces.contains_key("eth0"));
-        assert_eq!(m1.static_routes.len(), 1);
+        assert_eq!(m1.routing.static_routes.len(), 1);
 
         let mgmt = r#"{
             "name": "cp-gw-01",
@@ -924,10 +935,15 @@ mod tests {
             ]
         }"#;
         let m2 = parse_checkpoint_config(mgmt);
-        assert_eq!(m2.network_object_groups.len(), 2);
-        assert_eq!(m2.zone_policies.len(), 1);
-        assert_eq!(m2.zone_policies[0].action, AclAction::Permit);
-        assert_eq!(m2.zone_policies[0].src_prefixes.len(), 1);
-        assert_eq!(m2.zone_policies[0].dst_prefixes.len(), 1);
+        assert_eq!(
+            m2.security
+                .as_ref()
+                .map_or(0, |s| s.network_object_groups.len()),
+            2
+        );
+        assert_eq!(m2.zone_policies().len(), 1);
+        assert_eq!(m2.zone_policies()[0].action, AclAction::Permit);
+        assert_eq!(m2.zone_policies()[0].src_prefixes.len(), 1);
+        assert_eq!(m2.zone_policies()[0].dst_prefixes.len(), 1);
     }
 }

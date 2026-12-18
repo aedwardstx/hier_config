@@ -254,7 +254,7 @@ config system ntp
             .unwrap_or_else(|e| panic!("translation {src:?} -> {dst:?} failed: {e}"));
         let re = lower_tree(&out.rendered).expect("re-lower translated");
         assert!(
-            !re.model.interfaces.is_empty(),
+            !re.neutral.interfaces.is_empty(),
             "expected translated interfaces on {dst:?}"
         );
         let snap = NetworkSnapshot::new().with_device("dev", re);

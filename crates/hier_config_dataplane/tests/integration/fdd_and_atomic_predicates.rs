@@ -604,7 +604,7 @@ interface GigabitEthernet0/1
     let mut r2_dev = lower_tree(&config_from_text(Platform::CiscoIos, r2_cfg).expect("parse r2"))
         .expect("lower r2");
 
-    r2_dev.model.ipv6_acls.insert(
+    r2_dev.neutral.security_mut().ipv6_acls.insert(
         "V6_EDGE_IN".to_owned(),
         Ipv6AccessList {
             name: "V6_EDGE_IN".to_owned(),
@@ -654,8 +654,8 @@ interface GigabitEthernet0/1
             ],
         },
     );
-    if let Some(iface) = r2_dev.model.interfaces.get_mut("GigabitEthernet0/0") {
-        iface.ingress_ipv6_acl = Some("V6_EDGE_IN".to_owned());
+    if let Some(iface) = r2_dev.neutral.interfaces.get_mut("GigabitEthernet0/0") {
+        iface.security_mut().ingress_ipv6_acl = Some("V6_EDGE_IN".to_owned());
     }
 
     let snap = NetworkSnapshot::new()

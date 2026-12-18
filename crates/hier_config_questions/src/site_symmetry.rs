@@ -434,19 +434,26 @@ fn build_site_signature(site: String, devices: &[(&str, &NeutralDeviceConfig)]) 
 /// a [`NeutralDeviceConfig`].
 #[must_use]
 pub fn extract_device_signature(device: &NeutralDeviceConfig) -> DeviceStructuralSignature {
-    extract_config_signature(&device.model)
+    extract_config_signature_with_ext(&device.neutral, device.vendor_ext.as_deref())
 }
 
 /// Extracts a deterministic, site-agnostic [`DeviceStructuralSignature`] from
 /// a [`NeutralConfig`].
 #[must_use]
 pub fn extract_config_signature(model: &NeutralConfig) -> DeviceStructuralSignature {
+    extract_config_signature_with_ext(model, None)
+}
+
+fn extract_config_signature_with_ext(
+    model: &NeutralConfig,
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
+) -> DeviceStructuralSignature {
     let mut features: BTreeMap<String, usize> = BTreeMap::new();
 
-    if let Some(role) = model.device_role {
+    if let Some(role) = model.system.device_role {
         inc(&mut features, format!("device.role:{role}"));
     }
-    if let Some(fwd) = model.ip_forwarding {
+    if let Some(fwd) = model.system.ip_forwarding {
         inc(&mut features, format!("device.ip_forwarding:{fwd}"));
     }
 
@@ -457,7 +464,7 @@ pub fn extract_config_signature(model: &NeutralConfig) -> DeviceStructuralSignat
     extract_firewall_features(model, &mut features);
     extract_nat_features(model, &mut features);
     extract_l2_overlay_features(model, &mut features);
-    extract_management_and_vendor_ext_features(model, &mut features);
+    extract_management_and_vendor_ext_features(model, vendor_ext, &mut features);
 
     let fingerprint = hash_feature_map(&features);
     DeviceStructuralSignature {
@@ -470,6 +477,7 @@ pub fn extract_config_signature(model: &NeutralConfig) -> DeviceStructuralSignat
 #[allow(clippy::cognitive_complexity)]
 fn extract_management_and_vendor_ext_features(
     model: &NeutralConfig,
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
     features: &mut BTreeMap<String, usize>,
 ) {
     if let Some(mgmt) = model.management.as_deref() {
@@ -505,7 +513,7 @@ fn extract_management_and_vendor_ext_features(
             inc(features, "mgmt.copp.configured".to_string());
         }
     }
-    if let Some(ext) = model.vendor_ext.as_deref() {
+    if let Some(ext) = vendor_ext {
         if let Some(ref prof) = ext.data().tcam_profile {
             inc(features, format!("vendor_ext.tcam:{prof}"));
         }
@@ -714,7 +722,7 @@ fn classify_interface_role(iface: &NeutralInterface) -> &'static str {
     {
         return "tunnel";
     }
-    match iface.switchport_mode {
+    match iface.switchport_mode() {
         Some(SwitchportMode::Access) => "access",
         Some(SwitchportMode::Trunk) => "trunk",
         Some(SwitchportMode::Routed) | None => "routed",
@@ -724,7 +732,7 @@ fn classify_interface_role(iface: &NeutralInterface) -> &'static str {
 fn extract_interface_features(model: &NeutralConfig, features: &mut BTreeMap<String, usize>) {
     for iface in model.interfaces.values() {
         let role = classify_interface_role(iface);
-        let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+        let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
         inc(features, format!("iface.role:{role}"));
         inc(features, format!("iface.vrf:{vrf}"));
         inc(features, format!("iface.role_vrf:{role}:{vrf}"));
@@ -732,19 +740,19 @@ fn extract_interface_features(model: &NeutralConfig, features: &mut BTreeMap<Str
         if !iface.enabled {
             inc(features, "iface.shutdown".to_string());
         }
-        if let Some(acl) = &iface.ingress_ipv4_acl {
+        if let Some(acl) = iface.ingress_ipv4_acl() {
             inc(features, format!("iface.ingress_ipv4_acl:{acl}"));
         }
-        if let Some(acl) = &iface.egress_ipv4_acl {
+        if let Some(acl) = iface.egress_ipv4_acl() {
             inc(features, format!("iface.egress_ipv4_acl:{acl}"));
         }
-        if let Some(acl) = &iface.ingress_ipv6_acl {
+        if let Some(acl) = iface.ingress_ipv6_acl() {
             inc(features, format!("iface.ingress_ipv6_acl:{acl}"));
         }
-        if let Some(acl) = &iface.egress_ipv6_acl {
+        if let Some(acl) = iface.egress_ipv6_acl() {
             inc(features, format!("iface.egress_ipv6_acl:{acl}"));
         }
-        if let Some(pbr) = &iface.pbr_policy {
+        if let Some(pbr) = iface.pbr_policy() {
             inc(features, format!("iface.pbr_policy:{pbr}"));
         }
         if let Some(tunnel) = &iface.tunnel {
@@ -759,7 +767,7 @@ fn extract_interface_fhrp_and_stp(
     iface: &NeutralInterface,
     features: &mut BTreeMap<String, usize>,
 ) {
-    for fhrp in &iface.fhrp_groups {
+    for fhrp in iface.fhrp_groups() {
         inc(
             features,
             format!("fhrp.protocol:{}", fhrp.protocol.as_str()),
@@ -774,7 +782,7 @@ fn extract_interface_fhrp_and_stp(
             inc(features, "fhrp.preempt".to_string());
         }
     }
-    if let Some(stp) = &iface.stp {
+    if let Some(stp) = iface.stp() {
         if stp.portfast {
             inc(features, "stp.portfast_ports".to_string());
         }
@@ -797,7 +805,7 @@ fn extract_routing_features(model: &NeutralConfig, features: &mut BTreeMap<Strin
 }
 
 fn extract_ospf_features(model: &NeutralConfig, features: &mut BTreeMap<String, usize>) {
-    for ospf in &model.ospf_processes {
+    for ospf in &model.routing.ospf_processes {
         let vrf = &ospf.vrf;
         inc(features, format!("ospf.process:{vrf}"));
 
@@ -828,7 +836,7 @@ fn extract_ospf_features(model: &NeutralConfig, features: &mut BTreeMap<String, 
         }
     }
 
-    for ospfv3 in &model.ospfv3_processes {
+    for ospfv3 in &model.routing.ospfv3_processes {
         inc(features, format!("ospfv3.process:{}", ospfv3.vrf));
     }
 }
@@ -842,7 +850,7 @@ const fn bgp_peer_role(local_as: u32, remote_as: Option<u32>) -> &'static str {
 }
 
 fn extract_bgp_features(model: &NeutralConfig, features: &mut BTreeMap<String, usize>) {
-    for bgp in &model.bgp_processes {
+    for bgp in &model.routing.bgp_processes {
         let vrf = &bgp.vrf;
         inc(features, format!("bgp.process:{vrf}"));
         if bgp.multipath_relax {
@@ -947,7 +955,7 @@ fn extract_bgp_neighbor_features(
 }
 
 fn extract_static_and_igp_features(model: &NeutralConfig, features: &mut BTreeMap<String, usize>) {
-    for sr in &model.static_routes {
+    for sr in &model.routing.static_routes {
         inc(features, format!("static_route.vrf:{}", sr.vrf));
         let kind = match sr.next_hop {
             StaticRouteNextHop::Ip { .. } => "ip",
@@ -959,40 +967,40 @@ fn extract_static_and_igp_features(model: &NeutralConfig, features: &mut BTreeMa
         inc(features, format!("static_route.kind:{}:{kind}", sr.vrf));
     }
 
-    for isis in &model.isis_processes {
+    for isis in &model.routing.isis_processes {
         inc(features, format!("isis.process:{}", isis.vrf));
     }
-    for eigrp in &model.eigrp_processes {
+    for eigrp in &model.routing.eigrp_processes {
         inc(features, format!("eigrp.process:{}", eigrp.vrf));
     }
-    for rip in &model.rip_processes {
+    for rip in &model.routing.rip_processes {
         inc(features, format!("rip.process:{}", rip.vrf));
     }
 }
 
 fn extract_policy_features(model: &NeutralConfig, features: &mut BTreeMap<String, usize>) {
-    for (name, acl) in &model.ipv4_acls {
+    for (name, acl) in model.ipv4_acls_or_empty() {
         inc(features, format!("acl.ipv4:{name}"));
         inc(
             features,
             format!("acl.ipv4:{name}:lines={}", acl.lines.len()),
         );
     }
-    for (name, acl) in &model.ipv6_acls {
+    for (name, acl) in model.ipv6_acls_or_empty() {
         inc(features, format!("acl.ipv6:{name}"));
         inc(
             features,
             format!("acl.ipv6:{name}:lines={}", acl.lines.len()),
         );
     }
-    for (name, rp) in &model.route_policies {
+    for (name, rp) in &model.policy.route_policies {
         inc(features, format!("route_policy:{name}"));
         inc(
             features,
             format!("route_policy:{name}:statements={}", rp.statements.len()),
         );
     }
-    for (name, pl) in &model.prefix_lists {
+    for (name, pl) in &model.policy.prefix_lists {
         inc(features, format!("prefix_list:{name}"));
         inc(
             features,
@@ -1002,10 +1010,10 @@ fn extract_policy_features(model: &NeutralConfig, features: &mut BTreeMap<String
 }
 
 fn extract_firewall_features(model: &NeutralConfig, features: &mut BTreeMap<String, usize>) {
-    for zone_name in model.security_zones.keys() {
+    for zone_name in model.security_zones().into_iter().flat_map(BTreeMap::keys) {
         inc(features, format!("security_zone:{zone_name}"));
     }
-    for rule in &model.zone_policies {
+    for rule in model.zone_policies() {
         inc(features, format!("zone_policy.rule:{}", rule.name));
         inc(features, "zone_policy.total_rules".to_string());
         let action = match rule.action {
@@ -1020,15 +1028,15 @@ fn extract_nat_features(model: &NeutralConfig, features: &mut BTreeMap<String, u
     inc_by(
         features,
         "nat.rule_count".to_string(),
-        model.nat_rules.len(),
+        model.nat_rules().len(),
     );
-    for pool_name in model.nat_pools.keys() {
+    for pool_name in model.nat_pools().into_iter().flat_map(BTreeMap::keys) {
         inc(features, format!("nat.pool:{pool_name}"));
     }
 }
 
 fn extract_l2_overlay_features(model: &NeutralConfig, features: &mut BTreeMap<String, usize>) {
-    if let Some(stp) = &model.stp {
+    if let Some(stp) = model.stp() {
         inc(features, format!("stp.mode:{}", stp.mode.as_str()));
         let is_root_candidate = stp
             .bridge_priority
@@ -1045,7 +1053,7 @@ fn extract_l2_overlay_features(model: &NeutralConfig, features: &mut BTreeMap<St
         inc(features, format!("stp.role:{role}"));
     }
 
-    for vni in model.vxlan_vnis.values() {
+    for vni in model.vxlan_vnis().into_iter().flat_map(BTreeMap::values) {
         if vni.is_l3 {
             inc(features, "vxlan.l3_vni".to_string());
             if let Some(vrf) = &vni.vrf {
@@ -1056,7 +1064,7 @@ fn extract_l2_overlay_features(model: &NeutralConfig, features: &mut BTreeMap<St
         }
     }
 
-    if let Some(mlag) = &model.mlag {
+    if let Some(mlag) = model.mlag() {
         inc(features, "mlag.enabled".to_string());
         inc_by(
             features,
@@ -1096,7 +1104,7 @@ mod tests {
                 .expect("ospf net"),
             area: 0,
         });
-        model.ospf_processes.push(ospf);
+        model.routing.ospf_processes.push(ospf);
 
         let mut bgp = BgpProcess::new(asn);
         bgp.router_id = Some(Ipv4Addr::new(10, 255, site_idx, 1));
@@ -1109,9 +1117,9 @@ mod tests {
         nbr.remote_as = Some(65000);
         nbr.export_policy = Some("RM-WAN-OUT".to_string());
         bgp.neighbors.insert(peer_ip, nbr);
-        model.bgp_processes.push(bgp);
+        model.routing.bgp_processes.push(bgp);
 
-        model.static_routes.push(StaticRoute {
+        model.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: "0.0.0.0/0".parse::<IpPrefix>().expect("default route"),
             next_hop: StaticRouteNextHop::Ip {
@@ -1126,7 +1134,7 @@ mod tests {
             no_resolve: false,
         });
 
-        model.ipv4_acls.insert(
+        model.security_mut().ipv4_acls.insert(
             "WAN-IN".to_string(),
             IpAccessList {
                 name: "WAN-IN".to_string(),
@@ -1158,7 +1166,7 @@ mod tests {
             },
         );
 
-        model.route_policies.insert(
+        model.policy_mut().route_policies.insert(
             "RM-WAN-OUT".to_string(),
             RoutePolicy {
                 name: "RM-WAN-OUT".to_string(),
@@ -1169,7 +1177,7 @@ mod tests {
 
     fn make_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
         let mut model = NeutralConfig::new();
-        model.hostname = Some(format!("site{site_idx:02}-rtr1"));
+        model.system.hostname = Some(format!("site{site_idx:02}-rtr1"));
 
         model.vrfs.insert(
             "CORP".to_string(),
@@ -1182,7 +1190,7 @@ mod tests {
         );
 
         let mut lo0 = NeutralInterface::new("Loopback0");
-        lo0.ipv4_addresses.push(
+        lo0.l3_mut().ipv4_addresses.push(
             format!("10.255.{site_idx}.1/32")
                 .parse::<Ipv4Prefix>()
                 .expect("lo0 prefix"),
@@ -1190,48 +1198,57 @@ mod tests {
         model.interfaces.insert("Loopback0".to_string(), lo0);
 
         let mut wan = NeutralInterface::new("GigabitEthernet0/0");
-        wan.switchport_mode = Some(SwitchportMode::Routed);
-        wan.ipv4_addresses.push(
+        wan.l2_mut().mode = Some(SwitchportMode::Routed);
+        wan.l3_mut().ipv4_addresses.push(
             format!("172.16.{site_idx}.1/30")
                 .parse::<Ipv4Prefix>()
                 .expect("wan prefix"),
         );
-        wan.ingress_ipv4_acl = Some("WAN-IN".to_string());
+        wan.security_mut().ingress_ipv4_acl = Some("WAN-IN".to_string());
         model
             .interfaces
             .insert("GigabitEthernet0/0".to_string(), wan);
 
         let mut svi = NeutralInterface::new("Vlan10");
-        svi.vrf = Some("CORP".to_string());
-        svi.ipv4_addresses.push(
+        svi.l3_mut().vrf = Some("CORP".to_string());
+        svi.l3_mut().ipv4_addresses.push(
             format!("10.{site_idx}.10.1/24")
                 .parse::<Ipv4Prefix>()
                 .expect("svi prefix"),
         );
-        svi.fhrp_groups.push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Hsrp,
-            group_id: 10,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, site_idx, 10, 254)),
-            priority: 110,
-            preempt: true,
-        });
+        svi.protocols_mut()
+            .fhrp_groups
+            .push(FirstHopRedundancyGroup {
+                protocol: FhrpProtocol::Hsrp,
+                group_id: 10,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, site_idx, 10, 254)),
+                priority: 110,
+                preempt: true,
+            });
         model.interfaces.insert("Vlan10".to_string(), svi);
 
         add_branch_routing_and_policies(&mut model, site_idx, asn);
 
         model
+            .security_mut()
             .security_zones
             .insert("trust".to_string(), SecurityZone::new("trust"));
         model
+            .security_mut()
             .security_zones
             .insert("untrust".to_string(), SecurityZone::new("untrust"));
-        model.zone_policies.push(Arc::new(ZonePolicyRule::new(
-            "ALLOW-OUT",
-            AclAction::Permit,
-        )));
-
-        model.stp = Some(StpConfig::new(StpMode::RapidPvst).with_bridge_priority(4096));
         model
+            .security_mut()
+            .zone_policies
+            .push(Arc::new(ZonePolicyRule::new(
+                "ALLOW-OUT",
+                AclAction::Permit,
+            )));
+
+        model.switching_mut().stp =
+            Some(StpConfig::new(StpMode::RapidPvst).with_bridge_priority(4096));
+        model
+            .overlays_mut()
             .vxlan_vnis
             .insert(10010, VxlanVniConfig::l3(10010, "CORP"));
 
@@ -1302,7 +1319,7 @@ mod tests {
         let mut snap = NetworkSnapshot::new();
         for idx in 1..=3_u8 {
             let mut dev = make_branch_router(idx, 65100 + u32::from(idx));
-            dev.model.vrfs.insert(
+            dev.neutral.vrfs.insert(
                 format!("UNIQUE-{idx}"),
                 NeutralVrf {
                     name: format!("UNIQUE-{idx}"),

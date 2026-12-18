@@ -473,10 +473,14 @@ fn prepare_scenario(path: &Path) -> PreparedScenario {
     let active_device_mask: Vec<bool> = base_ref_neutrals
         .iter()
         .map(|nd| {
-            let active = nd.model.compute_active_structure_closure();
-            nd.model
+            let active = nd
+                .neutral
+                .compute_active_structure_closure_with_ext(nd.vendor_ext.as_deref());
+            nd.neutral
                 .defined_structures
-                .iter()
+                .as_deref()
+                .into_iter()
+                .flatten()
                 .any(|id| !active.contains(id))
         })
         .collect();
@@ -1121,8 +1125,8 @@ fn verify_connectivity_probes(
                 probe.source_interface.as_deref().and_then(|ifname| {
                     snapshot
                         .device(&probe.source_node)
-                        .and_then(|d| d.model.interfaces.get(ifname))
-                        .and_then(|i| i.vrf.clone())
+                        .and_then(|d| d.neutral.interfaces.get(ifname))
+                        .and_then(|i| i.vrf().map(str::to_owned))
                 })
             })
             .unwrap_or_else(|| hier_config_ir::DEFAULT_VRF.to_string());
@@ -1669,8 +1673,22 @@ fn isp_nfv_sdwan_assertions_and_epistemic_schema_hooks() {
     );
     assert!(snapshot.devices().contains_key("r1"));
     assert!(snapshot.devices().contains_key("isp_65500"));
-    assert_eq!(snapshot.devices()["r1"].model.transparent_bridges.len(), 1);
-    assert!(snapshot.devices()["r1"].model.sdwan_overlay.is_some());
+    assert_eq!(
+        snapshot.devices()["r1"]
+            .neutral
+            .switching
+            .as_deref()
+            .map_or(0, |s| s.transparent_bridges.len()),
+        1
+    );
+    assert!(
+        snapshot.devices()["r1"]
+            .neutral
+            .overlays
+            .as_deref()
+            .and_then(|o| o.sdwan_overlay.as_ref())
+            .is_some()
+    );
     let dp = Dataplane::from_snapshot(&snapshot);
     for check in &scenario.checks {
         run_check(&scenario.name, &snapshot, &dp, check, false);

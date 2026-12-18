@@ -64,7 +64,7 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                             None
                         };
                         if let Some(next_hop) = next_hop {
-                            model.static_routes.push(StaticRoute {
+                            model.routing.static_routes.push(StaticRoute {
                                 vrf: DEFAULT_VRF.to_string(),
                                 prefix,
                                 next_hop,
@@ -106,14 +106,14 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                 current_route_blackhole = false;
             } else if header.starts_with("net routing bgp ") {
                 in_bgp = true;
-                if model.bgp_processes.is_empty() {
-                    model.bgp_processes.push(BgpProcess::new(0));
+                if model.routing.bgp_processes.is_empty() {
+                    model.routing.bgp_processes.push(BgpProcess::new(0));
                 }
             } else if in_bgp && let Ok(peer_ip) = header.parse::<IpAddr>() {
-                if model.bgp_processes.is_empty() {
-                    model.bgp_processes.push(BgpProcess::new(0));
+                if model.routing.bgp_processes.is_empty() {
+                    model.routing.bgp_processes.push(BgpProcess::new(0));
                 }
-                model.bgp_processes[0]
+                model.routing.bgp_processes[0]
                     .neighbors
                     .entry(peer_ip)
                     .or_insert_with(|| BgpNeighbor::new(peer_ip));
@@ -130,7 +130,7 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
 
         // `sys global-settings { hostname <name> }`
         if toks[0] == "hostname" && toks.len() >= 2 {
-            model.hostname = Some(toks[1].trim_matches('"').to_string());
+            model.system.hostname = Some(toks[1].trim_matches('"').to_string());
             continue;
         }
 
@@ -139,14 +139,14 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
             if toks[0] == "address" && toks.len() >= 2 {
                 if let Ok(pfx) = toks[1].parse::<Ipv4Prefix>()
                     && let Some(iface) = model.interfaces.get_mut(self_name)
-                    && !iface.ipv4_addresses.contains(&pfx)
+                    && !iface.ipv4_addresses().contains(&pfx)
                 {
-                    iface.ipv4_addresses.push(pfx);
+                    iface.l3_mut().ipv4_addresses.push(pfx);
                 } else if let Ok(pfx6) = toks[1].parse::<Ipv6Prefix>()
                     && let Some(iface) = model.interfaces.get_mut(self_name)
-                    && !iface.ipv6_addresses.contains(&pfx6)
+                    && !iface.ipv6_addresses().contains(&pfx6)
                 {
-                    iface.ipv6_addresses.push(pfx6);
+                    iface.l3_mut().ipv6_addresses.push(pfx6);
                 }
                 continue;
             }
@@ -163,6 +163,7 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
             && let Ok(vid) = toks[1].parse::<u16>()
         {
             let vlan = model
+                .switching_mut()
                 .vlans
                 .entry(vid)
                 .or_insert_with(|| NeutralVlan::new(vid));
@@ -196,13 +197,13 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
             if toks[0] == "local-as"
                 && toks.len() >= 2
                 && let Ok(asn) = toks[1].parse::<u32>()
-                && let Some(proc) = model.bgp_processes.first_mut()
+                && let Some(proc) = model.routing.bgp_processes.first_mut()
             {
                 proc.local_as = asn;
             } else if toks[0] == "router-id"
                 && toks.len() >= 2
                 && let Ok(rid) = toks[1].parse::<Ipv4Addr>()
-                && let Some(proc) = model.bgp_processes.first_mut()
+                && let Some(proc) = model.routing.bgp_processes.first_mut()
             {
                 proc.router_id = Some(rid);
             } else if toks[0] == "redistribute" && toks.len() >= 2 {
@@ -210,7 +211,7 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
             } else if toks[0] == "aggregate-address"
                 && toks.len() >= 2
                 && let Ok(pfx) = toks[1].parse::<Ipv4Prefix>()
-                && let Some(proc) = model.bgp_processes.first_mut()
+                && let Some(proc) = model.routing.bgp_processes.first_mut()
             {
                 proc.aggregates.push(BgpAggregate {
                     prefix: IpPrefix::V4(pfx),
@@ -221,14 +222,14 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
             } else if toks[0] == "network"
                 && toks.len() >= 2
                 && let Ok(pfx) = toks[1].parse::<Ipv4Prefix>()
-                && let Some(proc) = model.bgp_processes.first_mut()
+                && let Some(proc) = model.routing.bgp_processes.first_mut()
             {
                 let ip_pfx = IpPrefix::V4(pfx);
                 if !proc.networks.contains(&ip_pfx) {
                     proc.networks.push(ip_pfx);
                 }
             } else if let Some(peer_ip) = current_bgp_peer
-                && let Some(proc) = model.bgp_processes.first_mut()
+                && let Some(proc) = model.routing.bgp_processes.first_mut()
                 && let Some(nbr) = proc.neighbors.get_mut(&peer_ip)
             {
                 apply_f5_tmsh_bgp_peer_toks(&toks, nbr);
@@ -244,10 +245,10 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
             if let Some(rest) = line.strip_prefix("router bgp ")
                 && let Some(Ok(asn)) = rest.split_whitespace().next().map(str::parse::<u32>)
             {
-                if model.bgp_processes.is_empty() {
-                    model.bgp_processes.push(BgpProcess::new(asn));
-                } else if model.bgp_processes[0].local_as == 0 {
-                    model.bgp_processes[0].local_as = asn;
+                if model.routing.bgp_processes.is_empty() {
+                    model.routing.bgp_processes.push(BgpProcess::new(asn));
+                } else if model.routing.bgp_processes[0].local_as == 0 {
+                    model.routing.bgp_processes[0].local_as = asn;
                 }
                 in_imish_bgp = true;
             } else if let Some(rest) = line.strip_prefix("route-map ") {
@@ -263,9 +264,12 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
     }
 
     // F5 BIG-IP `redistribute kernel` exports virtual-server (VIP) kernel routes into BGP.
-    if redistribute_kernel && !model.virtual_servers.is_empty() {
-        for proc in &mut model.bgp_processes {
-            for vs in model.virtual_servers.values() {
+    if redistribute_kernel
+        && let Some(virtual_servers) = model.services.as_deref().map(|s| &s.virtual_servers)
+        && !virtual_servers.is_empty()
+    {
+        for proc in &mut model.routing.bgp_processes {
+            for vs in virtual_servers.values() {
                 if !vs.enabled {
                     continue;
                 }
@@ -285,13 +289,13 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
     for (self_name, vlan_name) in self_vlan_refs {
         if let Some(iface) = model.interfaces.get_mut(&self_name) {
             if let Some(&vid) = vlan_name_to_id.get(&vlan_name) {
-                iface.access_vlan = Some(vid);
-                iface.switchport_mode = Some(SwitchportMode::Access);
+                iface.l2_mut().access_vlan = Some(vid);
+                iface.l2_mut().mode = Some(SwitchportMode::Access);
             } else if let Ok(vid) = vlan_name.parse::<u16>() {
-                iface.access_vlan = Some(vid);
-                iface.switchport_mode = Some(SwitchportMode::Access);
+                iface.l2_mut().access_vlan = Some(vid);
+                iface.l2_mut().mode = Some(SwitchportMode::Access);
             } else if iface.description.is_none() {
-                iface.description = Some(format!("vlan:{vlan_name}"));
+                iface.set_description(format!("vlan:{vlan_name}"));
             }
         }
     }
@@ -304,7 +308,7 @@ fn apply_f5_bgp_redistribute(
     model: &mut NeutralConfig,
     redistribute_kernel: &mut bool,
 ) {
-    let Some(proc) = model.bgp_processes.first_mut() else {
+    let Some(proc) = model.routing.bgp_processes.first_mut() else {
         return;
     };
     let rm = rest
@@ -379,7 +383,7 @@ fn parse_f5_imish_bgp_line(
         apply_f5_bgp_redistribute(&toks[1..], model, redistribute_kernel);
         return;
     }
-    let Some(proc) = model.bgp_processes.first_mut() else {
+    let Some(proc) = model.routing.bgp_processes.first_mut() else {
         return;
     };
     match toks {
@@ -433,9 +437,10 @@ fn parse_f5_imish_route_map_header(
     };
     let seq = toks[2].parse::<u32>().ok()?;
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::RoutePolicy, &name));
     let policy = model
+        .policy_mut()
         .route_policies
         .entry(name.clone())
         .or_insert_with(|| RoutePolicy {
@@ -454,7 +459,7 @@ fn parse_f5_imish_route_map_line(
     toks: &[&str],
     model: &mut NeutralConfig,
 ) {
-    let Some(policy) = model.route_policies.get_mut(rm_name) else {
+    let Some(policy) = model.policy_mut().route_policies.get_mut(rm_name) else {
         return;
     };
     let Some(stmt) = policy.statements.get_mut(stmt_idx) else {
@@ -512,9 +517,10 @@ fn parse_f5_imish_prefix_list(rest: &str, model: &mut NeutralConfig) {
         k += 2;
     }
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::PrefixList, &name));
     let pl = model
+        .policy_mut()
         .prefix_lists
         .entry(name.clone())
         .or_insert_with(|| PrefixList {
@@ -567,11 +573,11 @@ mod tests {
         );
 
         let model = parse_f5_tmsh_config(cfg);
-        assert_eq!(model.hostname.as_deref(), Some("f5-edge-01"));
-        assert!(model.vlans.contains_key(&100));
+        assert_eq!(model.system.hostname.as_deref(), Some("f5-edge-01"));
+        assert!(model.vlans().is_some_and(|v| v.contains_key(&100)));
         assert!(model.interfaces.contains_key("self_100"));
-        assert_eq!(model.static_routes.len(), 1);
-        assert_eq!(model.bgp_processes[0].local_as, 65_123);
-        assert_eq!(model.bgp_processes[0].neighbors.len(), 1);
+        assert_eq!(model.routing.static_routes.len(), 1);
+        assert_eq!(model.routing.bgp_processes[0].local_as, 65_123);
+        assert_eq!(model.routing.bgp_processes[0].neighbors.len(), 1);
     }
 }

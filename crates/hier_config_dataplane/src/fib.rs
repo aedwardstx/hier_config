@@ -249,7 +249,7 @@ impl SharedFibCache {
                 let by_vrf = local_ips_by_vrf.get_or_insert_with(|| {
                     snapshot
                         .device(node)
-                        .map_or_else(BTreeMap::new, |d| collect_device_local_ips(&d.model))
+                        .map_or_else(BTreeMap::new, |d| collect_device_local_ips(&d.neutral))
                 });
                 let local_ips = by_vrf.get(vrf).unwrap_or(&empty);
                 let built = build_remote_base_fib(packed, arena, local_ips).map(
@@ -2398,17 +2398,17 @@ pub(crate) fn collect_device_local_ips(
             continue;
         }
         if matches!(
-            iface.switchport_mode,
+            iface.switchport_mode(),
             Some(SwitchportMode::Access | SwitchportMode::Trunk)
         ) {
             continue;
         }
-        let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF).to_string();
+        let vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
         let ips = local_ips_by_vrf.entry(vrf).or_default();
-        for &p in &iface.ipv4_addresses {
+        for &p in iface.ipv4_addresses() {
             ips.insert(IpAddr::V4(p.addr()));
         }
-        for &p in &iface.ipv6_addresses {
+        for &p in iface.ipv6_addresses() {
             ips.insert(IpAddr::V6(p.addr()));
         }
     }
@@ -4295,7 +4295,8 @@ mod tests {
     fn compile_device_and_host_fibs_from_packed_shared_match_unpacked() {
         let mut config = NeutralConfig::new();
         let mut eth0 = hier_config_ir::NeutralInterface::new("Ethernet0");
-        eth0.ipv4_addresses
+        eth0.l3_mut()
+            .ipv4_addresses
             .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 1), 30).expect("v4"));
         config.interfaces.insert("Ethernet0".to_string(), eth0);
 

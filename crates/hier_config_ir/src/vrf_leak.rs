@@ -5,9 +5,10 @@
 //! modular and conflict-free across concurrent protocol work.
 
 use crate::bfd::InterfaceBfdConfig;
+use crate::interface::SwitchportMode;
 use crate::primitives::{IpPrefix, Ipv4Prefix};
 use crate::routing::{OspfArea, OspfProcess, RouterIdSelectionOrder};
-use crate::schema::{DEFAULT_VRF, NeutralConfig, SwitchportMode};
+use crate::schema::{DEFAULT_VRF, NeutralConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -454,17 +455,17 @@ pub fn infer_ospf_router_id_for_process(
         if !iface.enabled
             || iface.bundle_id.is_some()
             || matches!(
-                iface.switchport_mode,
+                iface.switchport_mode(),
                 Some(SwitchportMode::Access | SwitchportMode::Trunk)
             )
-            || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != ospf.vrf
+            || iface.vrf().unwrap_or(DEFAULT_VRF) != ospf.vrf
         {
             continue;
         }
         let is_lo = is_loopback_interface_name(&iface.name);
         if is_lo {
             let lo_idx = parse_loopback_numeric_index(&iface.name).unwrap_or(u64::MAX);
-            for addr in &iface.ipv4_addresses {
+            for addr in iface.ipv4_addresses() {
                 let ip = addr.addr();
                 if ip.is_unspecified() {
                     continue;
@@ -476,7 +477,7 @@ pub fn infer_ospf_router_id_for_process(
                 }
             }
         } else {
-            for addr in &iface.ipv4_addresses {
+            for addr in iface.ipv4_addresses() {
                 let ip = addr.addr();
                 if ip.is_unspecified() {
                     continue;

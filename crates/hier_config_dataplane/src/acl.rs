@@ -387,11 +387,9 @@ fn line_interface_allowed(
         return false;
     }
     if let Some(im) = line_im {
-        let cfg_group = config
-            .and_then(|cfg| cfg.interfaces.get(if_name))
-            .and_then(|iface_cfg| iface_cfg.filter_group.as_deref());
         let extra_groups = ctx.and_then(|c| c.interface_groups.get(if_name));
-        if !im.matches_with_filter_group(if_name, cfg_group, extra_groups) {
+        let _ = config;
+        if !im.matches_with_filter_group(if_name, None, extra_groups) {
             return false;
         }
     }
@@ -1803,7 +1801,11 @@ fn network_og_contains<'a>(
     if !visited.insert(name) {
         return false;
     }
-    let Some(group) = config.network_object_groups.get(name) else {
+    let Some(group) = config
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get(name))
+    else {
         return false;
     };
     if group.prefixes.iter().any(|p| p.contains(ip)) {
@@ -1824,7 +1826,11 @@ fn service_og_matches<'a>(
     if !visited.insert(name) {
         return false;
     }
-    let Some(group) = config.service_object_groups.get(name) else {
+    let Some(group) = config
+        .security
+        .as_deref()
+        .and_then(|s| s.service_object_groups.get(name))
+    else {
         return false;
     };
     if group.entries.iter().any(|entry| {
@@ -2003,7 +2009,11 @@ fn collect_network_og_prefixes_bdd<'a>(
     if !visited.insert(name) {
         return;
     }
-    if let Some(group) = config.network_object_groups.get(name) {
+    if let Some(group) = config
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get(name))
+    {
         out.extend_from_slice(&group.prefixes);
         for nested in &group.nested_groups {
             collect_network_og_prefixes_bdd(config, nested, visited, out);
@@ -2020,7 +2030,11 @@ fn collect_service_og_entries_bdd<'a>(
     if !visited.insert(name) {
         return;
     }
-    if let Some(group) = config.service_object_groups.get(name) {
+    if let Some(group) = config
+        .security
+        .as_deref()
+        .and_then(|s| s.service_object_groups.get(name))
+    {
         out.extend(group.entries.iter());
         for nested in &group.nested_groups {
             collect_service_og_entries_bdd(config, nested, visited, out);

@@ -139,14 +139,14 @@ pub fn resolve_isis_bfd_endpoint<'a>(
     if !isis_bfd.enabled {
         return None;
     }
-    let iface_bfd = binding.interface.bfd.as_ref().filter(|b| b.enabled);
+    let iface_bfd = binding.interface.bfd().filter(|b| b.enabled);
     let isis_prof = isis_bfd
         .profile
         .as_deref()
-        .and_then(|p| config.bfd_profiles.get(p));
+        .and_then(|p| config.routing.bfd_profiles.get(p));
     let iface_prof = iface_bfd
         .and_then(|ib| ib.profile.as_deref())
-        .and_then(|p| config.bfd_profiles.get(p));
+        .and_then(|p| config.routing.bfd_profiles.get(p));
     let explicit_timers = isis_bfd
         .timers
         .or_else(|| isis_prof.map(|p| p.timers))
@@ -223,22 +223,27 @@ pub fn resolve_isis_interface_binding<'a>(
         return None;
     }
     if matches!(
-        iface.switchport_mode,
+        iface.switchport_mode(),
         Some(SwitchportMode::Access | SwitchportMode::Trunk)
     ) {
         return None;
     }
-    let iface_cfg = iface.isis.as_ref()?;
-    let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+    let iface_cfg = iface.isis()?;
+    let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
 
     let process = config
+        .routing
         .isis_processes
         .iter()
         .find(|p| p.vrf == vrf && p.matches_interface_tag(iface_cfg.process_tag.as_deref()))
         .or_else(|| {
             // Fall back to the sole IS-IS process in the same VRF when interface tag is omitted.
             if iface_cfg.process_tag.as_deref().is_none_or(str::is_empty) {
-                let mut same_vrf = config.isis_processes.iter().filter(|p| p.vrf == vrf);
+                let mut same_vrf = config
+                    .routing
+                    .isis_processes
+                    .iter()
+                    .filter(|p| p.vrf == vrf);
                 let first = same_vrf.next()?;
                 if same_vrf.next().is_none() {
                     return Some(first);
@@ -400,7 +405,7 @@ fn assign_isis_dis_and_hold_times(snapshot: &NetworkSnapshot, adjacencies: &mut 
             && dis_endpoints.contains(&(adj.node.clone(), adj.interface.clone()));
         adj.is_dis = is_dis;
         if let Some(dev) = snapshot.devices().get(&adj.node)
-            && let Some(binding) = resolve_isis_interface_binding(&dev.model, &adj.interface)
+            && let Some(binding) = resolve_isis_interface_binding(&dev.neutral, &adj.interface)
         {
             adj.hold_time_secs =
                 compute_isis_hold_time_secs(binding.config, adj.level, adj.network_type, is_dis);
@@ -416,14 +421,14 @@ fn primary_interface_ip(
     let iface = snapshot
         .devices()
         .get(node)?
-        .model
+        .neutral
         .interfaces
         .get(iface_name)?;
     iface
-        .ipv4_addresses
+        .ipv4_addresses()
         .first()
         .map(|p| IpAddr::V4(p.addr()))
-        .or_else(|| iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr())))
+        .or_else(|| iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr())))
 }
 
 fn evaluate_isis_link(
@@ -440,8 +445,8 @@ fn evaluate_isis_link(
     }
     let dev1 = snapshot.devices().get(node1)?;
     let dev2 = snapshot.devices().get(node2)?;
-    let b1 = resolve_isis_interface_binding(&dev1.model, iface1)?;
-    let b2 = resolve_isis_interface_binding(&dev2.model, iface2)?;
+    let b1 = resolve_isis_interface_binding(&dev1.neutral, iface1)?;
+    let b2 = resolve_isis_interface_binding(&dev2.neutral, iface2)?;
 
     if b1.vrf != b2.vrf || b1.passive || b2.passive {
         return None;
@@ -470,7 +475,7 @@ fn evaluate_isis_link(
     };
 
     let (_bfd_enabled, bfd_ok) =
-        evaluate_isis_bfd_compatibility(&dev1.model, &b1, Some(&dev2.model), Some(&b2));
+        evaluate_isis_bfd_compatibility(&dev1.neutral, &b1, Some(&dev2.neutral), Some(&b2));
     if !bfd_ok {
         return None;
     }
@@ -570,7 +575,8 @@ pub(crate) fn step_isis_tables_dirty(
     for key in prev_dirty_rib_vrfs {
         if let Some(dev) = snapshot.devices().get(&key.0)
             && dev
-                .model
+                .neutral
+                .routing
                 .isis_processes
                 .iter()
                 .any(|p| p.vrf == key.1 && p.net_address.is_some() && p.has_redistribution())
@@ -630,7 +636,7 @@ fn seed_local_isis_routes(
     candidates: &mut BTreeMap<NodeVrfKey, Vec<IsisRoute>>,
 ) {
     for (device_name, device) in snapshot.devices() {
-        for proc in &device.model.isis_processes {
+        for proc in &device.neutral.routing.isis_processes {
             if proc.net_address.is_none() {
                 continue;
             }
@@ -642,8 +648,8 @@ fn seed_local_isis_routes(
             }
             let bucket = candidates.entry(key).or_default();
 
-            for iface in device.model.interfaces.values() {
-                let Some(binding) = resolve_isis_interface_binding(&device.model, &iface.name)
+            for iface in device.neutral.interfaces.values() {
+                let Some(binding) = resolve_isis_interface_binding(&device.neutral, &iface.name)
                 else {
                     continue;
                 };
@@ -663,7 +669,7 @@ fn seed_local_isis_routes(
                     .metric_l2
                     .map_or(0, |m| proc.metric_style.clamp_interface_metric(m));
 
-                for addr in &iface.ipv4_addresses {
+                for addr in iface.ipv4_addresses() {
                     push_local_isis_prefix(
                         bucket,
                         IpPrefix::V4(addr.canonical()),
@@ -673,7 +679,7 @@ fn seed_local_isis_routes(
                         &iface.name,
                     );
                 }
-                for addr in &iface.ipv6_addresses {
+                for addr in iface.ipv6_addresses() {
                     push_local_isis_prefix(
                         bucket,
                         IpPrefix::V6(addr.canonical()),
@@ -691,7 +697,7 @@ fn seed_local_isis_routes(
             {
                 seed_redistributed_isis_routes(
                     proc,
-                    &device.model,
+                    &device.neutral,
                     packed_rib,
                     route_arena,
                     bucket,
@@ -741,17 +747,17 @@ fn eval_isis_route_map(
     prefix: IpPrefix,
     initial_metric: u32,
 ) -> Option<u32> {
-    let policy = model.route_policies.get(route_map_name)?;
+    let policy = model.policy.route_policies.get(route_map_name)?;
     let mut ctx = RoutePolicyContext::new(prefix);
     ctx.metric = initial_metric;
     let permitted = evaluate_route_policy_with_all_acls(
         policy,
         &mut ctx,
-        &model.prefix_lists,
-        &model.community_lists,
-        &model.as_path_lists,
-        &model.ipv4_acls,
-        &model.ipv6_acls,
+        &model.policy.prefix_lists,
+        &model.policy.community_lists,
+        &model.policy.as_path_lists,
+        model.ipv4_acls_or_empty(),
+        model.ipv6_acls_or_empty(),
     );
     permitted.then_some(ctx.metric)
 }
@@ -926,7 +932,7 @@ fn apply_isis_summaries(snapshot: &NetworkSnapshot, tables: &mut IsisTables) {
             continue;
         };
         let mut to_insert: Vec<(IsisRouteKey, IsisRoute)> = Vec::new();
-        for proc in &dev.model.isis_processes {
+        for proc in &dev.neutral.routing.isis_processes {
             if proc.vrf != *vrf || proc.summary_addresses.is_empty() {
                 continue;
             }
@@ -991,7 +997,8 @@ fn collect_native_l1_prefixes(
             continue;
         };
         let area_ids: Vec<&str> = dev
-            .model
+            .neutral
+            .routing
             .isis_processes
             .iter()
             .filter(|p| p.vrf == *vrf)
@@ -1030,18 +1037,18 @@ fn eval_l2_to_l1_leak_policy(
         return eval_isis_route_map(model, rm, prefix, route_metric);
     }
     if let Some(pl_name) = &leak.prefix_list {
-        let pl = model.prefix_lists.get(pl_name)?;
+        let pl = model.policy.prefix_lists.get(pl_name)?;
         return prefix_list_matches(pl, prefix).then_some(route_metric);
     }
     if let Some(acl_name) = &leak.acl {
         let matched = match prefix {
             IpPrefix::V4(_) => model
-                .ipv4_acls
-                .get(acl_name)
+                .ipv4_acls()
+                .and_then(|m| m.get(acl_name))
                 .is_some_and(|acl| acl_matches_route_prefix(acl, prefix)),
             IpPrefix::V6(_) => model
-                .ipv6_acls
-                .get(acl_name)
+                .ipv6_acls()
+                .and_then(|m| m.get(acl_name))
                 .is_some_and(|acl| ipv6_acl_matches_route_prefix(acl, prefix)),
         };
         return matched.then_some(route_metric);
@@ -1110,14 +1117,15 @@ fn propagate_isis_across_adjacencies(
         let local_style = snapshot
             .devices()
             .get(&adj.node)
-            .and_then(|d| resolve_isis_interface_binding(&d.model, &adj.interface))
+            .and_then(|d| resolve_isis_interface_binding(&d.neutral, &adj.interface))
             .map_or(IsisMetricStyle::Wide, |b| b.process.metric_style);
         let remote_dev = snapshot.devices().get(&adj.remote_node);
         let remote_proc = remote_dev
-            .and_then(|d| resolve_isis_interface_binding(&d.model, &adj.remote_interface))
+            .and_then(|d| resolve_isis_interface_binding(&d.neutral, &adj.remote_interface))
             .map(|b| b.process);
         let multi_proc_in_vrf = remote_dev.is_some_and(|d| {
-            d.model
+            d.neutral
+                .routing
                 .isis_processes
                 .iter()
                 .filter(|p| p.vrf == adj.vrf)
@@ -1141,7 +1149,7 @@ fn propagate_isis_across_adjacencies(
                 propagate_single_isis_route(
                     local_bucket,
                     adj,
-                    remote_dev.map(|d| &d.model),
+                    remote_dev.map(|d| &d.neutral),
                     remote_proc,
                     multi_proc_in_vrf,
                     local_style,

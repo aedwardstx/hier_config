@@ -18,42 +18,42 @@ fn v6(s: &str) -> Ipv6Prefix {
 
 fn access_iface(name: &str, vlan: u16) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Access);
-    iface.access_vlan = Some(vlan);
+    iface.l2_mut().mode = Some(SwitchportMode::Access);
+    iface.l2_mut().access_vlan = Some(vlan);
     iface
 }
 
 fn trunk_iface(name: &str, native: Option<u16>, allowed: &[u16]) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Trunk);
-    iface.native_vlan = native;
-    iface.allowed_vlans = allowed.iter().copied().collect();
+    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+    iface.l2_mut().native_vlan = native;
+    iface.l2_mut().allowed_vlans = allowed.iter().copied().collect();
     iface
 }
 
 fn svi_iface(name: &str, ipv4: &str) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.ipv4_addresses.push(v4(ipv4));
+    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
     iface
 }
 
 fn routed_iface(name: &str, ipv4: &str) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Routed);
-    iface.ipv4_addresses.push(v4(ipv4));
+    iface.l2_mut().mode = Some(SwitchportMode::Routed);
+    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
     iface
 }
 
 fn dot1q_subiface(name: &str, vlan: u16, ipv4: &str) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.native_vlan = Some(vlan);
-    iface.ipv4_addresses.push(v4(ipv4));
+    iface.l2_mut().native_vlan = Some(vlan);
+    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
     iface
 }
 
 fn loopback_iface(name: &str, ipv4: &str) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.ipv4_addresses.push(v4(ipv4));
+    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
     iface
 }
 
@@ -62,7 +62,7 @@ fn device_with_interfaces(
     interfaces: impl IntoIterator<Item = NeutralInterface>,
 ) -> NeutralDeviceConfig {
     let mut cfg = NeutralConfig::new();
-    cfg.hostname = Some(hostname.to_string());
+    cfg.system.hostname = Some(hostname.to_string());
     for iface in interfaces {
         cfg.interfaces.insert(iface.name.clone(), iface);
     }
@@ -462,7 +462,7 @@ fn is_l3_boundary_interface_classifies_all_interface_types() {
     assert!(!is_l3_boundary_interface(&NeutralInterface::new("Gi0/0")));
 
     let mut unnumbered_routed = NeutralInterface::new("Gi0/1");
-    unnumbered_routed.switchport_mode = Some(SwitchportMode::Routed);
+    unnumbered_routed.l2_mut().mode = Some(SwitchportMode::Routed);
     assert!(is_l3_boundary_interface(&unnumbered_routed));
 
     assert!(is_l3_boundary_interface(&routed_iface(
@@ -471,7 +471,7 @@ fn is_l3_boundary_interface_classifies_all_interface_types() {
     )));
 
     let mut ipv6_only = NeutralInterface::new("Gi0/3");
-    ipv6_only.ipv6_addresses.push(v6("2001:db8::1/64"));
+    ipv6_only.l3_mut().ipv6_addresses.push(v6("2001:db8::1/64"));
     assert!(is_l3_boundary_interface(&ipv6_only));
 
     assert!(is_l3_boundary_interface(&svi_iface(
@@ -494,16 +494,16 @@ fn is_l3_boundary_interface_classifies_all_interface_types() {
     assert!(!is_l3_boundary_interface(&shutdown_routed));
 
     let mut lag_member = routed_iface("Gi0/5", "10.0.0.9/30");
-    lag_member.bundle_id = Some("Port-Channel1".to_string());
+    lag_member.set_bundle_id("Port-Channel1".to_string());
     assert!(!is_l3_boundary_interface(&lag_member));
 
     let mut tunnel = NeutralInterface::new("Tunnel0");
-    tunnel.tunnel = Some(TunnelConfig {
+    tunnel.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some("10.254.0.1".parse().expect("valid IP")),
         destination_ip: Some("10.254.0.2".parse().expect("valid IP")),
         tunnel_key: None,
         ipsec_profile: None,
         pre_shared_key: None,
-    });
+    }));
     assert!(is_l3_boundary_interface(&tunnel));
 }

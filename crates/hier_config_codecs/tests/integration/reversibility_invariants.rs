@@ -718,15 +718,17 @@ fn assert_reversibility_invariants(platform: Platform, raw: &str) {
     // -------------------------------------------------------------------------
     let model = lower_tree_model_only_ref(&source_tree).expect("lower model only");
     assert!(
-        model.hostname.is_some(),
+        model.neutral.system.hostname.is_some(),
         "expected hostname lowered for {platform:?}"
     );
     assert!(
-        !model.interfaces.is_empty(),
+        !model.neutral.interfaces.is_empty(),
         "expected interfaces lowered for {platform:?}"
     );
 
-    let emitted = codec.emit(&model).expect("emit model");
+    let emitted = codec
+        .emit(&model.neutral, model.vendor_ext.as_deref())
+        .expect("emit model");
     let relowered_model = lower_tree_model_only_ref(&emitted).expect("re-lower emitted model tree");
 
     assert_eq!(
@@ -739,8 +741,10 @@ fn assert_reversibility_invariants(platform: Platform, raw: &str) {
 
     // Also verify render_tree with empty residual matches codec.emit() reversibility.
     let model_only_device = NeutralDeviceConfig {
-        model: model.clone(),
+        neutral: model.neutral.clone(),
+        vendor_ext: model.vendor_ext.clone(),
         residual: ResidualConfig::empty_for_platform(platform),
+        provenance: None,
     };
     let rendered_model_only = render_tree(&model_only_device, platform, RenderMode::Strict)
         .expect("render model-only device strict");
@@ -756,8 +760,8 @@ fn assert_reversibility_invariants(platform: Platform, raw: &str) {
     // -------------------------------------------------------------------------
     let lowered_full = lower_tree(&source_tree).expect("full lower_tree");
     assert_eq!(
-        lowered_full.model, model,
-        "lower_tree().model diverged from lower_tree_model_only_ref() for {platform:?}"
+        lowered_full.neutral, model.neutral,
+        "lower_tree().neutral diverged from lower_tree_model_only_ref() for {platform:?}"
     );
     assert!(
         !lowered_full.residual.is_empty(),
@@ -774,8 +778,8 @@ fn assert_reversibility_invariants(platform: Platform, raw: &str) {
     let relowered_full =
         lower_tree(&rendered_full.tree).expect("re-lower full Strict rendered tree");
     assert_eq!(
-        relowered_full.model,
-        lowered_full.model,
+        relowered_full.neutral,
+        lowered_full.neutral,
         "Full lossless round-trip model mismatch for {platform:?}\n\
          --- rendered lines ---\n{}",
         rendered_full
@@ -803,7 +807,12 @@ fn assert_reversibility_invariants(platform: Platform, raw: &str) {
     // -------------------------------------------------------------------------
     // Invariant 3: Idempotent second emit — emit(lower(emit(model))) == emit(model)
     // -------------------------------------------------------------------------
-    let emitted_second = codec.emit(&relowered_model).expect("second emit");
+    let emitted_second = codec
+        .emit(
+            &relowered_model.neutral,
+            relowered_model.vendor_ext.as_deref(),
+        )
+        .expect("second emit");
     let first_lines = emitted.lines(emitted.root, false);
     let second_lines = emitted_second.lines(emitted_second.root, false);
     assert_eq!(
@@ -917,7 +926,7 @@ fn cisco_xr_nested_rpl_statements_survive_reversibility() {
     let source =
         Tree::from_str(Platform::CiscoXr, rich_sample_config(Platform::CiscoXr)).expect("parse xr");
     let model = lower_tree_model_only_ref(&source).expect("lower xr");
-    let policy = &model.route_policies["IN_POLICY"];
+    let policy = &model.neutral.policy.route_policies["IN_POLICY"];
     assert_eq!(policy.statements.len(), 2);
     assert_eq!(policy.statements[0].set_local_preference, Some(250));
     assert_eq!(policy.statements[0].set_metric, Some(50));

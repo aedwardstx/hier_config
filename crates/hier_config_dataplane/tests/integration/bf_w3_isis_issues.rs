@@ -586,19 +586,22 @@ router isis GREEN_P vrf GREEN
 ";
 
     let r1 = parse_ios(r1_raw);
-    assert_eq!(r1.model.isis_processes.len(), 2);
-    assert_eq!(r1.model.isis_processes[0].tag, "BLUE_P");
-    assert_eq!(r1.model.isis_processes[0].vrf, "BLUE");
-    assert!(r1.model.isis_processes[0].ipv6_enabled);
-    assert!(r1.model.isis_processes[0].ipv6_multi_topology);
-    assert_eq!(r1.model.isis_processes[1].tag, "GREEN_P");
-    assert_eq!(r1.model.isis_processes[1].vrf, "GREEN");
-    assert!(r1.model.isis_processes[1].ipv6_enabled);
+    assert_eq!(r1.neutral.routing.isis_processes.len(), 2);
+    assert_eq!(r1.neutral.routing.isis_processes[0].tag, "BLUE_P");
+    assert_eq!(r1.neutral.routing.isis_processes[0].vrf, "BLUE");
+    assert!(r1.neutral.routing.isis_processes[0].ipv6_enabled);
+    assert!(r1.neutral.routing.isis_processes[0].ipv6_multi_topology);
+    assert_eq!(r1.neutral.routing.isis_processes[1].tag, "GREEN_P");
+    assert_eq!(r1.neutral.routing.isis_processes[1].vrf, "GREEN");
+    assert!(r1.neutral.routing.isis_processes[1].ipv6_enabled);
 
     // Codec render round-trip preserves both processes cleanly
     let rendered = render_tree(&r1, Platform::CiscoIos, RenderMode::Strict).expect("render r1");
     let relowered = lower_tree(&rendered.tree).expect("relower r1");
-    assert_eq!(relowered.model.isis_processes, r1.model.isis_processes);
+    assert_eq!(
+        relowered.neutral.routing.isis_processes,
+        r1.neutral.routing.isis_processes
+    );
 
     let snapshot = NetworkSnapshot::new()
         .with_device("r1", r1)

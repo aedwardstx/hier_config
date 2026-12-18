@@ -77,14 +77,19 @@ impl VirtualServersQuestion {
             }
             let device_ribs = dataplane.device_ribs(device_name).unwrap_or(&empty_ribs);
 
-            for vs in device.model.virtual_servers.values() {
+            for vs in device
+                .neutral
+                .virtual_servers()
+                .into_iter()
+                .flat_map(BTreeMap::values)
+            {
                 if !self.vips.is_empty() && !self.vips.contains(&vs.vip) {
                     continue;
                 }
-                let pool = device.model.lb_pools.get(&vs.pool_name);
+                let pool = device.neutral.lb_pools().and_then(|m| m.get(&vs.pool_name));
                 let total_members = pool.map_or(0u64, |p| p.members.len() as u64);
                 let healthy = healthy_pool_members(
-                    &device.model,
+                    &device.neutral,
                     device_ribs,
                     dataplane.tracks(),
                     &vs.pool_name,
@@ -240,19 +245,21 @@ mod tests {
 
     fn sample_lb_snapshot() -> NetworkSnapshot {
         let mut lb = NeutralConfig::new();
-        lb.hostname = Some("lb1".to_string());
+        lb.system.hostname = Some("lb1".to_string());
 
         let mut ext = NeutralInterface::new("Ethernet1");
-        ext.ipv4_addresses
+        ext.l3_mut()
+            .ipv4_addresses
             .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 24).expect("prefix"));
         lb.interfaces.insert(ext.name.clone(), ext);
 
         let mut int = NeutralInterface::new("Ethernet2");
-        int.ipv4_addresses
+        int.l3_mut()
+            .ipv4_addresses
             .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 24).expect("prefix"));
         lb.interfaces.insert(int.name.clone(), int);
 
-        lb.track_objects.insert(
+        lb.routing.track_objects.insert(
             1,
             TrackObject {
                 id: 1,
@@ -263,7 +270,7 @@ mod tests {
                 default_up: true,
             },
         );
-        lb.track_objects.insert(
+        lb.routing.track_objects.insert(
             2,
             TrackObject {
                 id: 2,
@@ -284,7 +291,7 @@ mod tests {
         pool.members.push(
             PoolMember::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12)), 8080).with_track_id(2),
         );
-        lb.lb_pools.insert(pool.name.clone(), pool);
+        lb.services_mut().lb_pools.insert(pool.name.clone(), pool);
 
         let mut vs = VirtualServer::new(
             "web-vip",
@@ -294,7 +301,9 @@ mod tests {
         vs.vip_port = Some(443);
         vs.protocol = Some(6);
         vs.snat = SnatMode::Automap;
-        lb.virtual_servers.insert(vs.name.clone(), vs);
+        lb.services_mut()
+            .virtual_servers
+            .insert(vs.name.clone(), vs);
 
         let mut srv1 = HostEndpoint::new("srv1", "eth0");
         srv1.ipv4_addresses

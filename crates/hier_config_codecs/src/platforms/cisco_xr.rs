@@ -36,7 +36,7 @@ use hier_config_ir::schema::{
 };
 use hier_config_ir::vrf_leak::{
     OspfAdvancedConfig, OspfAreaType, OspfExternalMetricType, OspfNetworkType,
-    OspfRedistributePolicy, OspfRedistributeSource, ospf_advanced_key,
+    OspfRedistributePolicy, OspfRedistributeSource,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -107,6 +107,7 @@ impl PlatformCodec for CiscoXrCodec {
     fn lower(
         &self,
         canonical_tree: &Tree,
+        _vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
         consumed: &mut ConsumedNodes,
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
@@ -136,41 +137,51 @@ impl PlatformCodec for CiscoXrCodec {
             consumed,
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
-        if !model.route_policies.is_empty() {
+        if !model.policy.route_policies.is_empty() {
             model.policy_vendor_semantics = Some(hier_config_ir::PolicyVendorSemantics::cisco_xr());
         }
 
-        model.structure_references.sort_by(|a, b| {
+        model.structure_references_mut().sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
         });
 
         Ok(model)
     }
 
-    fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError> {
+    fn emit(
+        &self,
+        model: &NeutralConfig,
+        vendor_ext: Option<&hier_config_ir::VendorExtension>,
+    ) -> Result<Tree, RenderError> {
         let mut tree = Tree::for_platform(Platform::CiscoXr);
 
-        if let Some(hostname) = &model.hostname {
+        if let Some(hostname) = &model.system.hostname {
             tree.add_child(tree.root, &format!("hostname {hostname}"), false, false)?;
         }
 
         emit_vrfs(&mut tree, model)?;
-        emit_ipv4_acls(&mut tree, &model.ipv4_acls)?;
-        emit_ipv6_acls(&mut tree, &model.ipv6_acls)?;
-        emit_xr_prefix_sets(&mut tree, &model.prefix_lists)?;
-        emit_xr_as_path_sets(&mut tree, &model.as_path_lists)?;
-        emit_xr_community_sets(&mut tree, &model.community_lists)?;
-        emit_xr_route_policies(&mut tree, &model.route_policies)?;
-        emit_xr_qos_class_maps(&mut tree, &model.qos_class_maps)?;
+        if let Some(acls) = model.ipv4_acls() {
+            emit_ipv4_acls(&mut tree, acls)?;
+        }
+        if let Some(acls) = model.ipv6_acls() {
+            emit_ipv6_acls(&mut tree, acls)?;
+        }
+        emit_xr_prefix_sets(&mut tree, &model.policy.prefix_lists)?;
+        emit_xr_as_path_sets(&mut tree, &model.policy.as_path_lists)?;
+        emit_xr_community_sets(&mut tree, &model.policy.community_lists)?;
+        emit_xr_route_policies(&mut tree, &model.policy.route_policies)?;
+        if let Some(qcm) = model.qos_class_maps() {
+            emit_xr_qos_class_maps(&mut tree, qcm)?;
+        }
         emit_interfaces(&mut tree, &model.interfaces)?;
         emit_xr_ospf_processes(&mut tree, model)?;
-        emit_xr_isis_processes(&mut tree, &model.isis_processes, &model.interfaces)?;
-        emit_xr_bgp_processes(&mut tree, &model.bgp_processes)?;
-        emit_xr_track_objects(&mut tree, &model.track_objects)?;
-        emit_router_static(&mut tree, &model.static_routes)?;
+        emit_xr_isis_processes(&mut tree, &model.routing.isis_processes, &model.interfaces)?;
+        emit_xr_bgp_processes(&mut tree, &model.routing.bgp_processes)?;
+        emit_xr_track_objects(&mut tree, &model.routing.track_objects)?;
+        emit_router_static(&mut tree, &model.routing.static_routes)?;
         crate::mpls_codecs::emit_xr_mpls_config(&mut tree, model)?;
         emit_policy_fwd(&mut tree, model)?;
-        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
 
         Ok(tree)
     }
@@ -434,7 +445,7 @@ fn lower_xr_root_node(
     if let Some(rest) = text.strip_prefix("hostname ") {
         let host = rest.trim();
         if !host.is_empty() {
-            model.hostname = Some(host.to_string());
+            model.system.hostname = Some(host.to_string());
             consumed.mark(child_id);
         }
     } else if let Some(rest) = text.strip_prefix("vrf ") {
@@ -532,6 +543,9 @@ fn lower_vrf_stanza(
     if vrf_name.is_empty() || vrf_name.contains(char::is_whitespace) {
         return;
     }
+    model
+        .defined_structures_mut()
+        .insert(StructureId::new(StructureKind::Vrf, vrf_name));
     let vrf = model
         .vrfs
         .entry(vrf_name.to_string())
@@ -539,9 +553,6 @@ fn lower_vrf_stanza(
             name: vrf_name.to_string(),
             ..NeutralVrf::default()
         });
-    model
-        .defined_structures
-        .insert(StructureId::new(StructureKind::Vrf, vrf_name));
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
@@ -578,7 +589,7 @@ fn lower_interface_stanza(
     }
 
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Interface, &name));
     let iface = model
         .interfaces
@@ -604,7 +615,7 @@ fn lower_interface_stanza(
             consumed.mark(child_id);
         }
     }
-    model.structure_references.extend(refs);
+    model.structure_references_mut().extend(refs);
 }
 
 fn lower_interface_leaf(
@@ -617,7 +628,7 @@ fn lower_interface_leaf(
         return true;
     }
     if let Some(desc) = text.strip_prefix("description ") {
-        iface.description = Some(desc.trim().to_string());
+        iface.set_description(desc.trim().to_string());
         return true;
     }
     if lower_xr_urpf_line(text, iface) {
@@ -634,7 +645,7 @@ fn lower_interface_leaf(
     if let Some(rest) = text.strip_prefix("vrf ") {
         let vrf_name = rest.trim();
         if !vrf_name.is_empty() && !vrf_name.contains(char::is_whitespace) {
-            iface.vrf = Some(vrf_name.to_string());
+            iface.l3_mut().vrf = Some(vrf_name.to_string());
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, vrf_name),
                 context: format!("interface {iface_name} vrf"),
@@ -652,7 +663,7 @@ fn lower_interface_leaf(
         return false;
     }
     if let Some((prefix, _secondary)) = parse_xr_ipv4_address(text) {
-        iface.ipv4_addresses.push(prefix);
+        iface.l3_mut().ipv4_addresses.push(prefix);
         return true;
     }
     if let Some(rest) = text.strip_prefix("ipv6 address ") {
@@ -660,13 +671,13 @@ fn lower_interface_leaf(
         if tokens.len() == 1
             && let Ok(prefix) = tokens[0].parse::<Ipv6Prefix>()
         {
-            iface.ipv6_addresses.push(prefix);
+            iface.l3_mut().ipv6_addresses.push(prefix);
             return true;
         }
         return false;
     }
     if let Some(vlan) = parse_dot1q_encap(text) {
-        iface.native_vlan = Some(vlan);
+        iface.l2_mut().native_vlan = Some(vlan);
         refs.push(StructureRef {
             target: StructureId::new(StructureKind::Vlan, vlan.to_string()),
             context: format!("interface {iface_name} encapsulation_dot1q"),
@@ -676,7 +687,7 @@ fn lower_interface_leaf(
     }
     if let Some(bundle_num) = parse_bundle_id(text) {
         let bundle_name = format!("Bundle-Ether{bundle_num}");
-        iface.bundle_id = Some(bundle_name.clone());
+        iface.set_bundle_id(bundle_name.clone());
         refs.push(StructureRef {
             target: StructureId::new(StructureKind::Interface, bundle_name),
             context: format!("interface {iface_name} bundle_id"),
@@ -718,19 +729,19 @@ fn lower_xr_access_group(
     let dir = tokens[1];
     let (kind, field_label) = match (is_v6, dir) {
         (false, "ingress") => {
-            iface.ingress_ipv4_acl = Some(acl_name.to_string());
+            iface.security_mut().ingress_ipv4_acl = Some(acl_name.to_string());
             (StructureKind::Ipv4Acl, "ingress_ipv4_acl")
         }
         (false, "egress") => {
-            iface.egress_ipv4_acl = Some(acl_name.to_string());
+            iface.security_mut().egress_ipv4_acl = Some(acl_name.to_string());
             (StructureKind::Ipv4Acl, "egress_ipv4_acl")
         }
         (true, "ingress") => {
-            iface.ingress_ipv6_acl = Some(acl_name.to_string());
+            iface.security_mut().ingress_ipv6_acl = Some(acl_name.to_string());
             (StructureKind::Ipv6Acl, "ingress_ipv6_acl")
         }
         (true, "egress") => {
-            iface.egress_ipv6_acl = Some(acl_name.to_string());
+            iface.security_mut().egress_ipv6_acl = Some(acl_name.to_string());
             (StructureKind::Ipv6Acl, "egress_ipv6_acl")
         }
         _ => return false,
@@ -765,7 +776,7 @@ fn lower_router_static(
         {
             let nested_vrf = rest.trim();
             if !nested_vrf.is_empty() && !nested_vrf.contains(char::is_whitespace) {
-                model.structure_references.push(StructureRef {
+                model.structure_references_mut().push(StructureRef {
                     target: StructureId::new(StructureKind::Vrf, nested_vrf),
                     context: "router static vrf".to_string(),
                     line_text: Some(text.to_string()),
@@ -815,13 +826,13 @@ fn lower_af_static_routes(
         if let StaticRouteNextHop::Interface { ref interface }
         | StaticRouteNextHop::InterfaceAndIp { ref interface, .. } = next_hop
         {
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Interface, interface.clone()),
                 context: "static_route next_hop".to_string(),
                 line_text: Some(text.to_string()),
             });
         }
-        model.static_routes.push(StaticRoute {
+        model.routing.static_routes.push(StaticRoute {
             vrf: vrf_name.to_string(),
             prefix,
             next_hop,
@@ -895,17 +906,18 @@ fn lower_ipv4_acl_stanza(
     if name.is_empty() || name.contains(char::is_whitespace) {
         return;
     }
+    model
+        .defined_structures_mut()
+        .insert(StructureId::new(StructureKind::Ipv4Acl, name));
+    consumed.record_definition(StructureId::new(StructureKind::Ipv4Acl, name), node_id);
     let acl = model
+        .security_mut()
         .ipv4_acls
         .entry(name.to_string())
         .or_insert_with(|| IpAccessList {
             name: name.to_string(),
             lines: Vec::new(),
         });
-    model
-        .defined_structures
-        .insert(StructureId::new(StructureKind::Ipv4Acl, name));
-    consumed.record_definition(StructureId::new(StructureKind::Ipv4Acl, name), node_id);
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
@@ -936,17 +948,18 @@ fn lower_ipv6_acl_stanza(
     if name.is_empty() || name.contains(char::is_whitespace) {
         return;
     }
+    model
+        .defined_structures_mut()
+        .insert(StructureId::new(StructureKind::Ipv6Acl, name));
+    consumed.record_definition(StructureId::new(StructureKind::Ipv6Acl, name), node_id);
     let acl = model
+        .security_mut()
         .ipv6_acls
         .entry(name.to_string())
         .or_insert_with(|| Ipv6AccessList {
             name: name.to_string(),
             lines: Vec::new(),
         });
-    model
-        .defined_structures
-        .insert(StructureId::new(StructureKind::Ipv6Acl, name));
-    consumed.record_definition(StructureId::new(StructureKind::Ipv6Acl, name), node_id);
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
@@ -1257,13 +1270,13 @@ fn emit_interfaces(
         if let Some(desc) = &iface.description {
             tree.add_child(node, &format!("description {desc}"), false, false)?;
         }
-        if let Some(vrf) = &iface.vrf {
+        if let Some(vrf) = iface.vrf() {
             tree.add_child(node, &format!("vrf {vrf}"), false, false)?;
         }
         if let Some(mtu) = iface.mtu {
             tree.add_child(node, &format!("mtu {mtu}"), false, false)?;
         }
-        if let Some(vlan) = iface.native_vlan {
+        if let Some(vlan) = iface.native_vlan() {
             tree.add_child(node, &format!("encapsulation dot1q {vlan}"), false, false)?;
         }
         if let Some(bundle) = &iface.bundle_id
@@ -1271,12 +1284,12 @@ fn emit_interfaces(
         {
             tree.add_child(node, &format!("bundle id {num} mode active"), false, false)?;
         }
-        for (idx, addr) in iface.ipv4_addresses.iter().enumerate() {
+        for (idx, addr) in iface.ipv4_addresses().iter().enumerate() {
             let suffix = if idx == 0 { "" } else { " secondary" };
             let line = format!("ipv4 address {} {}{suffix}", addr.addr(), addr.mask());
             tree.add_child(node, &line, false, false)?;
         }
-        for addr in &iface.ipv6_addresses {
+        for addr in iface.ipv6_addresses() {
             tree.add_child(node, &format!("ipv6 address {addr}"), false, false)?;
         }
         emit_interface_acls_and_pbr(tree, node, iface)?;
@@ -1293,7 +1306,7 @@ fn emit_interface_acls_and_pbr(
     node: NodeId,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    if let Some(acl) = &iface.ingress_ipv4_acl {
+    if let Some(acl) = iface.ingress_ipv4_acl() {
         tree.add_child(
             node,
             &format!("ipv4 access-group {acl} ingress"),
@@ -1301,7 +1314,7 @@ fn emit_interface_acls_and_pbr(
             false,
         )?;
     }
-    if let Some(acl) = &iface.egress_ipv4_acl {
+    if let Some(acl) = iface.egress_ipv4_acl() {
         tree.add_child(
             node,
             &format!("ipv4 access-group {acl} egress"),
@@ -1309,7 +1322,7 @@ fn emit_interface_acls_and_pbr(
             false,
         )?;
     }
-    if let Some(acl) = &iface.ingress_ipv6_acl {
+    if let Some(acl) = iface.ingress_ipv6_acl() {
         tree.add_child(
             node,
             &format!("ipv6 access-group {acl} ingress"),
@@ -1317,7 +1330,7 @@ fn emit_interface_acls_and_pbr(
             false,
         )?;
     }
-    if let Some(acl) = &iface.egress_ipv6_acl {
+    if let Some(acl) = iface.egress_ipv6_acl() {
         tree.add_child(
             node,
             &format!("ipv6 access-group {acl} egress"),
@@ -1325,7 +1338,7 @@ fn emit_interface_acls_and_pbr(
             false,
         )?;
     }
-    if let Some(pbr) = &iface.pbr_policy {
+    if let Some(pbr) = iface.pbr_policy() {
         tree.add_child(
             node,
             &format!("service-policy type pbr input {pbr}"),
@@ -1739,10 +1752,10 @@ fn lower_xr_prefix_set(
         consumed.mark(node_id);
     }
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::PrefixList, name));
     consumed.record_definition(StructureId::new(StructureKind::PrefixList, name), node_id);
-    model.prefix_lists.insert(
+    model.policy_mut().prefix_lists.insert(
         name.to_string(),
         PrefixList {
             name: name.to_string(),
@@ -1817,7 +1830,7 @@ fn lower_xr_as_path_set(
         StructureId::new(StructureKind::AsPathAccessList, name),
         node_id,
     );
-    model.as_path_lists.insert(
+    model.policy_mut().as_path_lists.insert(
         name.to_string(),
         AsPathAccessList {
             name: name.to_string(),
@@ -1911,7 +1924,7 @@ fn lower_xr_community_set(
         StructureId::new(StructureKind::CommunityList, name),
         node_id,
     );
-    model.community_lists.insert(
+    model.policy_mut().community_lists.insert(
         name.to_string(),
         CommunityList {
             name: name.to_string(),
@@ -1989,13 +2002,13 @@ fn lower_xr_extcommunity_set(
         consumed.mark(node_id);
     }
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::CommunityList, name));
     consumed.record_definition(
         StructureId::new(StructureKind::CommunityList, name),
         node_id,
     );
-    model.community_lists.insert(
+    model.policy_mut().community_lists.insert(
         name.to_string(),
         CommunityList {
             name: name.to_string(),
@@ -2146,7 +2159,7 @@ fn instantiate_xr_param_rpl(
     }
     let concrete_name = format!("{base_name}({})", args.join(","));
     instantiated.insert(base_name);
-    if model.route_policies.contains_key(&concrete_name) {
+    if model.policy.route_policies.contains_key(&concrete_name) {
         return Some(concrete_name);
     }
 
@@ -2174,9 +2187,9 @@ fn instantiate_xr_param_rpl(
 
     record_xr_route_policy_refs(&concrete_name, &statements, model);
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::RoutePolicy, &concrete_name));
-    model.route_policies.insert(
+    model.policy_mut().route_policies.insert(
         concrete_name.clone(),
         RoutePolicy {
             name: concrete_name.clone(),
@@ -2314,7 +2327,7 @@ fn finalize_xr_param_rpl_templates(
             consumed.mark_subtree(tree, template.node_id);
         } else {
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::RoutePolicy, base_name));
             consumed.record_definition(
                 StructureId::new(StructureKind::RoutePolicy, base_name),
@@ -2335,7 +2348,7 @@ fn record_xr_route_policy_refs(
             .iter()
             .chain(&stmt.match_not_prefix_lists)
         {
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::PrefixList, pl),
                 context: format!("route-policy {name}"),
                 line_text: None,
@@ -2346,14 +2359,14 @@ fn record_xr_route_policy_refs(
             .iter()
             .chain(&stmt.match_not_communities)
         {
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::CommunityList, cl),
                 context: format!("route-policy {name}"),
                 line_text: None,
             });
         }
         if let Some(callee) = &stmt.call_policy {
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::RoutePolicy, callee),
                 context: format!("route-policy {name}"),
                 line_text: None,
@@ -2400,10 +2413,10 @@ fn lower_xr_route_policy(
     }
     record_xr_route_policy_refs(name, &statements, model);
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::RoutePolicy, name));
     consumed.record_definition(StructureId::new(StructureKind::RoutePolicy, name), node_id);
-    model.route_policies.insert(
+    model.policy_mut().route_policies.insert(
         name.to_string(),
         RoutePolicy {
             name: name.to_string(),
@@ -2963,7 +2976,7 @@ fn lower_xr_bgp(
     if all_ok {
         consumed.mark(node_id);
     }
-    model.bgp_processes.push(proc);
+    model.routing.bgp_processes.push(proc);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2979,7 +2992,7 @@ fn lower_xr_bgp_vrf_stanza(
 ) -> bool {
     let mut vrf_proc = BgpProcess::new(local_as);
     vrf_proc.vrf = vrf_name.to_string();
-    model.structure_references.push(StructureRef {
+    model.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::Vrf, vrf_name),
         context: format!("router bgp {local_as} vrf"),
         line_text: Some(format!("vrf {vrf_name}")),
@@ -3051,7 +3064,7 @@ fn lower_xr_bgp_vrf_stanza(
             vrf_ok = false;
         }
     }
-    model.bgp_processes.push(vrf_proc);
+    model.routing.bgp_processes.push(vrf_proc);
     vrf_ok
 }
 
@@ -3088,7 +3101,7 @@ fn lower_xr_bgp_af(
             && !rp_name.trim().contains(char::is_whitespace)
         {
             proc.redistribute_connected = true;
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::RoutePolicy, rp_name.trim()),
                 context: format!("router bgp {} vrf {} redistribute", proc.local_as, proc.vrf),
                 line_text: Some(af_line.to_string()),
@@ -3102,7 +3115,7 @@ fn lower_xr_bgp_af(
             && !rp_name.trim().contains(char::is_whitespace)
         {
             proc.redistribute_static = true;
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::RoutePolicy, rp_name.trim()),
                 context: format!("router bgp {} vrf {} redistribute", proc.local_as, proc.vrf),
                 line_text: Some(af_line.to_string()),
@@ -3803,7 +3816,10 @@ fn lower_xr_track(
             _ => None,
         };
         if let Some(k) = kind {
-            model.track_objects.insert(id, TrackObject::new(id, k));
+            model
+                .routing
+                .track_objects
+                .insert(id, TrackObject::new(id, k));
             consumed.mark(cid);
             consumed.mark(node_id);
         }
@@ -4125,7 +4141,7 @@ fn lower_xr_isis_interface(
 ) -> bool {
     let iface_name = canonicalize_xr_interface_name(raw_iface);
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Interface, &iface_name));
     let iface = model
         .interfaces
@@ -4137,6 +4153,7 @@ fn lower_xr_isis_interface(
         Some(proc.tag.clone())
     };
     let cfg = iface
+        .protocols_mut()
         .isis
         .get_or_insert_with(|| IsisInterfaceConfig::new(tag_opt));
 
@@ -4312,7 +4329,7 @@ fn lower_xr_isis(
     if all_ok {
         consumed.mark(node_id);
     }
-    model.isis_processes.push(proc);
+    model.routing.isis_processes.push(proc);
 }
 
 fn lower_xr_isis_child(
@@ -4528,7 +4545,7 @@ fn emit_xr_isis_processes(
         }
         emit_xr_isis_af(tree, proc_id, proc)?;
         for (iface_name, iface) in interfaces {
-            if let Some(cfg) = &iface.isis
+            if let Some(cfg) = iface.isis()
                 && proc.matches_interface_tag(cfg.process_tag.as_deref())
             {
                 emit_xr_isis_interface(tree, proc_id, iface_name, cfg)?;
@@ -4542,8 +4559,8 @@ fn lower_xr_urpf_line(text: &str, iface: &mut NeutralInterface) -> bool {
     let toks: Vec<&str> = text.split_whitespace().collect();
     match toks.as_slice() {
         ["no", "ipv4" | "ipv6", "verify", "unicast", ..] => {
-            iface.urpf_mode = Some(UrpfMode::Disabled);
-            iface.urpf_allow_default = false;
+            iface.l3_mut().urpf_mode = Some(UrpfMode::Disabled);
+            iface.l3_mut().urpf_allow_default = false;
             true
         }
         [
@@ -4558,12 +4575,12 @@ fn lower_xr_urpf_line(text: &str, iface: &mut NeutralInterface) -> bool {
             if !rest.iter().all(|&t| t == "allow-default") {
                 return false;
             }
-            iface.urpf_mode = Some(if *via == "rx" {
+            iface.l3_mut().urpf_mode = Some(if *via == "rx" {
                 UrpfMode::Strict
             } else {
                 UrpfMode::Loose
             });
-            iface.urpf_allow_default = rest.contains(&"allow-default");
+            iface.l3_mut().urpf_allow_default = rest.contains(&"allow-default");
             true
         }
         _ => false,
@@ -4575,15 +4592,15 @@ fn emit_xr_urpf_line(
     node: NodeId,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    let Some(mode) = iface.urpf_mode else {
+    let Some(mode) = iface.urpf_mode() else {
         return Ok(());
     };
-    let af = if iface.ipv4_addresses.is_empty() && !iface.ipv6_addresses.is_empty() {
+    let af = if iface.ipv4_addresses().is_empty() && !iface.ipv6_addresses().is_empty() {
         "ipv6"
     } else {
         "ipv4"
     };
-    let allow_def = if iface.urpf_allow_default {
+    let allow_def = if iface.urpf_allow_default() {
         " allow-default"
     } else {
         ""
@@ -4708,14 +4725,6 @@ fn emit_xr_isis_af(
 // IOS-XR `router ospf <name>` (#7868, LV#51)
 // ---------------------------------------------------------------------------
 
-fn ensure_xr_ospf_advanced<'a>(
-    model: &'a mut NeutralConfig,
-    proc: &OspfProcess,
-) -> &'a mut OspfAdvancedConfig {
-    let key = ospf_advanced_key(&proc.vrf, &proc.process_id);
-    model.ospf_advanced.entry(key).or_default()
-}
-
 fn lower_xr_ospf(
     tree: &Tree,
     node_id: NodeId,
@@ -4742,7 +4751,7 @@ fn lower_xr_ospf(
             && !vrf_s.trim().contains(char::is_whitespace)
         {
             let vrf_name = vrf_s.trim();
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, vrf_name),
                 context: format!("router ospf {process_id} vrf"),
                 line_text: Some(line.to_string()),
@@ -4774,9 +4783,9 @@ fn lower_xr_ospf(
         consumed.mark(node_id);
     }
     if has_base_children || vrf_procs.is_empty() {
-        model.ospf_processes.push(base_proc);
+        model.routing.ospf_processes.push(base_proc);
     }
-    model.ospf_processes.extend(vrf_procs);
+    model.routing.ospf_processes.extend(vrf_procs);
 }
 
 fn lower_xr_ospf_child(
@@ -4890,7 +4899,7 @@ fn lower_xr_ospf_redistribute(
                     return false;
                 };
                 policy.route_map = Some(rp.to_string());
-                model.structure_references.push(StructureRef {
+                model.structure_references_mut().push(StructureRef {
                     target: StructureId::new(StructureKind::RoutePolicy, rp),
                     context: format!("router ospf {} redistribute {src_tok}", proc.process_id),
                     line_text: Some(full_line.to_string()),
@@ -4901,9 +4910,7 @@ fn lower_xr_ospf_redistribute(
         }
     }
     if let Some(asn) = eigrp_asn {
-        ensure_xr_ospf_advanced(model, proc)
-            .redistribute_eigrp
-            .insert(asn, policy);
+        proc.advanced_mut().redistribute_eigrp.insert(asn, policy);
         return true;
     }
     let Some(source) = source else {
@@ -4919,7 +4926,7 @@ fn lower_xr_ospf_redistribute(
         || policy.metric.is_some()
         || policy.metric_type != OspfExternalMetricType::E2
     {
-        ensure_xr_ospf_advanced(model, proc)
+        proc.advanced_mut()
             .redistribute_policies
             .insert(source, policy);
     }
@@ -4948,7 +4955,7 @@ fn lower_xr_ospf_area_stanza(
                 a.stub = true;
             }
             if line == "stub no-summary" {
-                ensure_xr_ospf_advanced(model, proc)
+                proc.advanced_mut()
                     .area_types
                     .insert(area_id, OspfAreaType::TotallyStubby);
             }
@@ -4958,7 +4965,7 @@ fn lower_xr_ospf_area_stanza(
                 a.nssa = true;
             }
             let toks: Vec<&str> = line.split_whitespace().collect();
-            let adv = ensure_xr_ospf_advanced(model, proc);
+            let adv = proc.advanced_mut();
             for &t in &toks[1..] {
                 match t {
                     "no-summary" => {
@@ -4985,7 +4992,7 @@ fn lower_xr_ospf_area_stanza(
         } else if let Some(raw_if) = line.strip_prefix("interface ") {
             let iface_name = canonicalize_xr_interface_name(raw_if.trim());
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::Interface, &iface_name));
             model
                 .interfaces
@@ -5037,7 +5044,7 @@ fn lower_xr_ospf_interface_stanza(
             }
             ["cost-fallback", c_s] => {
                 if let Ok(c) = c_s.parse::<u32>() {
-                    ensure_xr_ospf_advanced(model, proc)
+                    proc.advanced_mut()
                         .ospf_cost_fallback
                         .insert(iface_name.to_string(), (c, None));
                     true
@@ -5047,7 +5054,7 @@ fn lower_xr_ospf_interface_stanza(
             }
             ["cost-fallback", c_s, "threshold-bandwidth", bw_s] => {
                 if let (Ok(c), Ok(bw)) = (c_s.parse::<u32>(), bw_s.parse::<u64>()) {
-                    ensure_xr_ospf_advanced(model, proc)
+                    proc.advanced_mut()
                         .ospf_cost_fallback
                         .insert(iface_name.to_string(), (c, Some(bw)));
                     true
@@ -5064,13 +5071,13 @@ fn lower_xr_ospf_interface_stanza(
                 true
             }
             ["network", "point-to-point"] => {
-                ensure_xr_ospf_advanced(model, proc)
+                proc.advanced_mut()
                     .ospf_network_type
                     .insert(iface_name.to_string(), OspfNetworkType::PointToPoint);
                 true
             }
             ["network", "broadcast"] => {
-                ensure_xr_ospf_advanced(model, proc)
+                proc.advanced_mut()
                     .ospf_network_type
                     .insert(iface_name.to_string(), OspfNetworkType::Broadcast);
                 true
@@ -5089,18 +5096,18 @@ fn lower_xr_ospf_interface_stanza(
 fn lower_xr_ospf_interface_timers_and_bfd(
     toks: &[&str],
     iface_name: &str,
-    proc: &OspfProcess,
-    model: &mut NeutralConfig,
+    proc: &mut OspfProcess,
+    _model: &mut NeutralConfig,
 ) -> bool {
     match toks {
         ["mtu-ignore"] | ["mtu-ignore", "enable"] => {
-            ensure_xr_ospf_advanced(model, proc)
+            proc.advanced_mut()
                 .ospf_mtu_ignore
                 .insert(iface_name.to_string());
             true
         }
         ["bfd", "fast-detect"] | ["bfd", "fast-detect", "ipv4"] => {
-            ensure_xr_ospf_advanced(model, proc).bfd_interfaces.insert(
+            proc.advanced_mut().bfd_interfaces.insert(
                 iface_name.to_string(),
                 InterfaceBfdConfig {
                     enabled: true,
@@ -5111,19 +5118,19 @@ fn lower_xr_ospf_interface_timers_and_bfd(
             true
         }
         ["priority", p_s] => p_s.parse::<u8>().is_ok_and(|p| {
-            ensure_xr_ospf_advanced(model, proc)
+            proc.advanced_mut()
                 .ospf_priority
                 .insert(iface_name.to_string(), p);
             true
         }),
         ["hello-interval", h_s] => h_s.parse::<u16>().is_ok_and(|h| {
-            ensure_xr_ospf_advanced(model, proc)
+            proc.advanced_mut()
                 .ospf_hello_interval
                 .insert(iface_name.to_string(), h);
             true
         }),
         ["dead-interval", d_s] => d_s.parse::<u16>().is_ok_and(|d| {
-            ensure_xr_ospf_advanced(model, proc)
+            proc.advanced_mut()
                 .ospf_dead_interval
                 .insert(iface_name.to_string(), d);
             true
@@ -5133,11 +5140,11 @@ fn lower_xr_ospf_interface_timers_and_bfd(
 }
 
 fn emit_xr_ospf_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    if model.ospf_processes.is_empty() {
+    if model.routing.ospf_processes.is_empty() {
         return Ok(());
     }
     let mut by_pid: BTreeMap<&str, Vec<&OspfProcess>> = BTreeMap::new();
-    for proc in &model.ospf_processes {
+    for proc in &model.routing.ospf_processes {
         by_pid
             .entry(proc.process_id.as_str())
             .or_default()
@@ -5163,8 +5170,7 @@ fn emit_xr_ospf_body(
     proc: &OspfProcess,
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
-    let adv_key = ospf_advanced_key(&proc.vrf, &proc.process_id);
-    let adv = model.ospf_advanced.get(&adv_key);
+    let adv = proc.advanced.as_deref();
     if let Some(rid) = proc.router_id {
         tree.add_child(parent_id, &format!("router-id {rid}"), false, false)?;
     }
@@ -5199,10 +5205,11 @@ fn emit_xr_ospf_body(
         && bgp_pol.enabled
     {
         let bgp_asn = model
+            .routing
             .bgp_processes
             .iter()
             .find(|b| b.vrf == proc.vrf)
-            .or_else(|| model.bgp_processes.first())
+            .or_else(|| model.routing.bgp_processes.first())
             .map_or(65000, |b| b.local_as);
         let line = bgp_pol.route_map.as_ref().map_or_else(
             || format!("redistribute bgp {bgp_asn}"),
@@ -5352,19 +5359,19 @@ fn lower_xr_class_map(
         }
     }
 
-    model.structure_references.extend(pending_refs);
+    model.structure_references_mut().extend(pending_refs);
     if !all_modeled {
         return;
     }
 
     let sid = StructureId::new(StructureKind::QosClassMap, class_name);
-    model.defined_structures.insert(sid.clone());
+    model.defined_structures_mut().insert(sid.clone());
     consumed.record_definition(sid, node_id);
     consumed.mark(node_id);
     for cid in child_ids {
         consumed.mark(cid);
     }
-    model.qos_class_maps.insert(
+    model.services_mut().qos_class_maps.insert(
         class_name.to_string(),
         QosClassMap {
             name: class_name.to_string(),

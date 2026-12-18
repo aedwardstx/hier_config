@@ -241,7 +241,7 @@ fn structure_aware_fuzz_all_deep_vendor_codecs_panic_free_and_deterministic() {
             match (first, second) {
                 (Ok(Ok(a)), Ok(Ok(b))) => {
                     assert_eq!(
-                        a.model, b.model,
+                        a.neutral, b.neutral,
                         "non-deterministic model lowering for {platform:?}"
                     );
                     assert_eq!(

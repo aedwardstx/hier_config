@@ -379,13 +379,13 @@ impl GrammarHarness {
 
         // Determinism check: lowering the same tree twice must yield identical models.
         let deterministic =
-            lower_tree(&tree).is_ok_and(|second| second.model == lowered_first.model);
+            lower_tree(&tree).is_ok_and(|second| second.neutral == lowered_first.neutral);
         let residual_lines = lowered_first.residual.len();
 
         let status = if self.check_strict_roundtrip {
             match render_tree(&lowered_first, platform, RenderMode::Strict) {
                 Ok(rendered) => match lower_tree(&rendered.tree) {
-                    Ok(relowered) if relowered.model == lowered_first.model => {
+                    Ok(relowered) if relowered.neutral == lowered_first.neutral => {
                         FileExerciseStatus::RoundTripOk
                     }
                     Ok(_) => FileExerciseStatus::LoweredWithRoundTripDiff {
@@ -717,7 +717,7 @@ tc qdisc add dev eth0 root handle 1: htb default 10
 tc class add dev eth0 parent 1: classid 1:10 htb rate 100mbit ceil 200mbit
 ";
     let linux_model = parse_linux_network_config(linux_cfg).expect("linux ip/tc parse");
-    assert!(!linux_model.interfaces.is_empty());
+    assert!(!linux_model.neutral.interfaces.is_empty());
     verified += 1;
 
     // 2. Linux iptables filter table
@@ -754,8 +754,8 @@ ltm virtual web_vip {
 ";
     let mut f5_model = NeutralConfig::default();
     parse_f5_bigip_lb(f5_cfg, &mut f5_model);
-    assert!(!f5_model.virtual_servers.is_empty());
-    assert!(!f5_model.lb_pools.is_empty());
+    assert!(!f5_model.virtual_servers().is_none_or(BTreeMap::is_empty));
+    assert!(!f5_model.lb_pools().is_none_or(BTreeMap::is_empty));
     verified += 1;
 
     // 4. A10 SLB virtual-server + service-group
@@ -770,7 +770,7 @@ slb virtual-server vip_web 203.0.113.20
 ";
     let mut a10_model = NeutralConfig::default();
     parse_a10_slb(a10_cfg, &mut a10_model);
-    assert!(!a10_model.virtual_servers.is_empty());
+    assert!(!a10_model.virtual_servers().is_none_or(BTreeMap::is_empty));
     verified += 1;
 
     // 5. HAProxy frontend + backend
@@ -784,8 +784,12 @@ backend app_back
 ";
     let mut haproxy_model = NeutralConfig::default();
     parse_haproxy_lb(haproxy_cfg, &mut haproxy_model);
-    assert!(!haproxy_model.virtual_servers.is_empty());
-    assert!(!haproxy_model.lb_pools.is_empty());
+    assert!(
+        !haproxy_model
+            .virtual_servers()
+            .is_none_or(BTreeMap::is_empty)
+    );
+    assert!(!haproxy_model.lb_pools().is_none_or(BTreeMap::is_empty));
     verified += 1;
 
     verified

@@ -47,6 +47,7 @@ pub fn lower_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
     let trimmed = text.trim();
     if trimmed == "no spanning-tree" {
         let stp = model
+            .switching_mut()
             .stp
             .get_or_insert_with(|| StpConfig::new(StpMode::Disabled));
         stp.mode = StpMode::Disabled;
@@ -67,7 +68,10 @@ pub fn lower_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
                 "none" | "disabled" => StpMode::Disabled,
                 _ => return false,
             };
-            let stp = model.stp.get_or_insert_with(|| StpConfig::new(mode));
+            let stp = model
+                .switching_mut()
+                .stp
+                .get_or_insert_with(|| StpConfig::new(mode));
             stp.mode = mode;
             true
         }
@@ -75,7 +79,10 @@ pub fn lower_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
             let Ok(prio) = prio_str.parse::<u16>() else {
                 return false;
             };
-            let stp = model.stp.get_or_insert_with(StpConfig::default);
+            let stp = model
+                .switching_mut()
+                .stp
+                .get_or_insert_with(StpConfig::default);
             stp.bridge_priority = Some(prio);
             true
         }
@@ -86,7 +93,10 @@ pub fn lower_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
             let Ok(prio) = prio_str.parse::<u16>() else {
                 return false;
             };
-            let stp = model.stp.get_or_insert_with(StpConfig::default);
+            let stp = model
+                .switching_mut()
+                .stp
+                .get_or_insert_with(StpConfig::default);
             for vid in vlans {
                 stp.vlan_priorities.insert(vid, prio);
             }
@@ -108,7 +118,7 @@ pub fn emit_stp_global(
     model: &NeutralConfig,
     is_eos: bool,
 ) -> Result<(), RenderError> {
-    let Some(stp) = &model.stp else {
+    let Some(stp) = model.stp() else {
         return Ok(());
     };
     let mode_str = match stp.mode {
@@ -164,6 +174,7 @@ pub fn lower_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> boo
                 return false;
             };
             iface
+                .protocols_mut()
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default)
                 .cost = Some(cost);
@@ -174,6 +185,7 @@ pub fn lower_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> boo
                 return false;
             };
             iface
+                .protocols_mut()
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default)
                 .port_priority = Some(prio);
@@ -183,6 +195,7 @@ pub fn lower_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> boo
         | ["spanning-tree", "portfast", "edge"]
         | ["spanning-tree", "port", "type", "edge"] => {
             iface
+                .protocols_mut()
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default)
                 .portfast = true;
@@ -190,6 +203,7 @@ pub fn lower_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> boo
         }
         ["spanning-tree", "bpduguard"] | ["spanning-tree", "bpduguard", "enable"] => {
             iface
+                .protocols_mut()
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default)
                 .bpdu_guard = true;
@@ -197,25 +211,32 @@ pub fn lower_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> boo
         }
         ["spanning-tree", "bpdufilter"] | ["spanning-tree", "bpdufilter", "enable"] => {
             iface
+                .protocols_mut()
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default)
                 .bpdu_filter = true;
             true
         }
         ["spanning-tree", "bpdufilter", "disable"] => {
-            if let Some(stp) = iface.stp.as_mut() {
+            if let Some(stp) = iface.protocols.as_deref_mut().and_then(|p| p.stp.as_mut()) {
                 stp.bpdu_filter = false;
             }
             true
         }
         ["spanning-tree", "guard", "root"] => {
-            let stp = iface.stp.get_or_insert_with(StpInterfaceConfig::default);
+            let stp = iface
+                .protocols_mut()
+                .stp
+                .get_or_insert_with(StpInterfaceConfig::default);
             stp.root_guard = true;
             stp.loop_guard = false;
             true
         }
         ["spanning-tree", "guard", "loop"] => {
-            let stp = iface.stp.get_or_insert_with(StpInterfaceConfig::default);
+            let stp = iface
+                .protocols_mut()
+                .stp
+                .get_or_insert_with(StpInterfaceConfig::default);
             stp.loop_guard = true;
             stp.root_guard = false;
             true
@@ -234,7 +255,7 @@ pub fn emit_stp_interface_lines(
     parent: NodeId,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    let Some(stp) = &iface.stp else {
+    let Some(stp) = iface.stp() else {
         return Ok(());
     };
     if let Some(cost) = stp.cost {
@@ -290,6 +311,7 @@ pub fn lower_junos_stp_tokens(tokens: &[&str], model: &mut NeutralConfig) -> boo
         ["protocols", proto @ ("stp" | "rstp" | "mstp"), "disable"] => {
             let _ = proto;
             let stp = model
+                .switching_mut()
                 .stp
                 .get_or_insert_with(|| StpConfig::new(StpMode::Disabled));
             stp.mode = StpMode::Disabled;
@@ -309,7 +331,10 @@ pub fn lower_junos_stp_tokens(tokens: &[&str], model: &mut NeutralConfig) -> boo
                 "mstp" => StpMode::Mstp,
                 _ => StpMode::RapidPvst,
             };
-            let stp = model.stp.get_or_insert_with(|| StpConfig::new(mode));
+            let stp = model
+                .switching_mut()
+                .stp
+                .get_or_insert_with(|| StpConfig::new(mode));
             stp.mode = mode;
             stp.bridge_priority = Some(prio);
             true
@@ -329,6 +354,7 @@ pub fn lower_junos_stp_tokens(tokens: &[&str], model: &mut NeutralConfig) -> boo
                 return false;
             };
             let stp = model
+                .switching_mut()
                 .stp
                 .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
             stp.vlan_priorities.insert(vid, prio);
@@ -353,6 +379,7 @@ pub fn lower_junos_stp_tokens(tokens: &[&str], model: &mut NeutralConfig) -> boo
                 .entry((*iface_name).to_string())
                 .or_insert_with(|| NeutralInterface::new(*iface_name));
             iface
+                .protocols_mut()
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default)
                 .bpdu_guard = true;
@@ -377,6 +404,7 @@ fn lower_junos_stp_interface_tokens(
                 return false;
             };
             iface
+                .protocols_mut()
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default)
                 .cost = Some(cost);
@@ -387,6 +415,7 @@ fn lower_junos_stp_interface_tokens(
                 return false;
             };
             iface
+                .protocols_mut()
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default)
                 .port_priority = Some(prio);
@@ -394,6 +423,7 @@ fn lower_junos_stp_interface_tokens(
         }
         ["edge"] => {
             iface
+                .protocols_mut()
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default)
                 .portfast = true;
@@ -401,6 +431,7 @@ fn lower_junos_stp_interface_tokens(
         }
         ["no-root-port"] => {
             iface
+                .protocols_mut()
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default)
                 .root_guard = true;
@@ -416,13 +447,13 @@ fn lower_junos_stp_interface_tokens(
 ///
 /// Propagates [`RenderError`] if tree insertion fails.
 pub fn emit_junos_stp(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    let proto = match model.stp.as_ref().map(|s| s.mode) {
+    let proto = match model.stp().map(|s| s.mode) {
         Some(StpMode::Pvst) => "stp",
         Some(StpMode::Mstp) => "mstp",
         Some(StpMode::RapidPvst | StpMode::Disabled) | None => "rstp",
     };
 
-    if let Some(stp) = &model.stp {
+    if let Some(stp) = model.stp() {
         if stp.mode == StpMode::Disabled {
             tree.add_child(tree.root, "set protocols rstp disable", false, false)?;
         } else {
@@ -446,7 +477,7 @@ pub fn emit_junos_stp(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
     }
 
     for (iface_name, iface) in &model.interfaces {
-        let Some(stp) = &iface.stp else {
+        let Some(stp) = iface.stp() else {
             continue;
         };
         if let Some(cost) = stp.cost {

@@ -911,10 +911,10 @@ fn all_snapshot_vrfs(snapshot: &NetworkSnapshot) -> BTreeSet<String> {
     let mut vrfs = BTreeSet::new();
     vrfs.insert(DEFAULT_VRF.to_string());
     for dev in snapshot.devices().values() {
-        vrfs.extend(dev.model.vrfs.keys().cloned());
-        for iface in dev.model.interfaces.values() {
-            if let Some(vrf) = &iface.vrf {
-                vrfs.insert(vrf.clone());
+        vrfs.extend(dev.neutral.vrfs.keys().cloned());
+        for iface in dev.neutral.interfaces.values() {
+            if let Some(vrf) = iface.vrf() {
+                vrfs.insert(vrf.to_string());
             }
         }
     }
@@ -927,7 +927,7 @@ fn all_snapshot_vrfs(snapshot: &NetworkSnapshot) -> BTreeSet<String> {
 fn all_snapshot_roles(snapshot: &NetworkSnapshot) -> BTreeSet<String> {
     let mut roles = BTreeSet::new();
     for dev in snapshot.devices().values() {
-        if let Some(role) = dev.model.device_role {
+        if let Some(role) = dev.neutral.system.device_role {
             roles.insert(role.as_str().to_string());
         }
     }
@@ -936,11 +936,11 @@ fn all_snapshot_roles(snapshot: &NetworkSnapshot) -> BTreeSet<String> {
 
 fn device_has_vrf(snapshot: &NetworkSnapshot, node: &str, matched_vrfs: &BTreeSet<String>) -> bool {
     if let Some(dev) = snapshot.device(node) {
-        if dev.model.vrfs.keys().any(|v| matched_vrfs.contains(v)) {
+        if dev.neutral.vrfs.keys().any(|v| matched_vrfs.contains(v)) {
             return true;
         }
-        return dev.model.interfaces.values().any(|iface| {
-            let eff = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+        return dev.neutral.interfaces.values().any(|iface| {
+            let eff = iface.vrf().unwrap_or(DEFAULT_VRF);
             matched_vrfs.contains(eff)
         });
     }
@@ -968,7 +968,8 @@ pub fn resolve_nodes(
                 .devices()
                 .iter()
                 .filter(|(_, dev)| {
-                    dev.model
+                    dev.neutral
+                        .system
                         .device_role
                         .is_some_and(|r| matched_roles.contains(r.as_str()))
                 })
@@ -1009,7 +1010,7 @@ pub fn resolve_nodes(
 fn all_snapshot_interfaces(snapshot: &NetworkSnapshot) -> BTreeSet<(String, String)> {
     let mut set = BTreeSet::new();
     for (node, dev) in snapshot.devices() {
-        for iface in dev.model.interfaces.keys() {
+        for iface in dev.neutral.interfaces.keys() {
             set.insert((node.clone(), iface.clone()));
         }
     }
@@ -1026,10 +1027,10 @@ fn interface_vrf<'a>(
 ) -> Option<&'a str> {
     if let Some(dev) = snapshot.device(node) {
         return dev
-            .model
+            .neutral
             .interfaces
             .get(iface_name)
-            .map(|i| i.vrf.as_deref().unwrap_or(DEFAULT_VRF));
+            .map(|i| i.vrf().unwrap_or(DEFAULT_VRF));
     }
     snapshot
         .host(node)
@@ -1429,9 +1430,9 @@ fn diff_u128_intervals(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u12
 fn ips_of_interface(snapshot: &NetworkSnapshot, node: &str, iface: &str) -> Vec<IpAddr> {
     let mut ips = Vec::new();
     if let Some(dev) = snapshot.device(node) {
-        if let Some(ni) = dev.model.interfaces.get(iface) {
-            ips.extend(ni.ipv4_addresses.iter().map(|p| IpAddr::V4(p.addr())));
-            ips.extend(ni.ipv6_addresses.iter().map(|p| IpAddr::V6(p.addr())));
+        if let Some(ni) = dev.neutral.interfaces.get(iface) {
+            ips.extend(ni.ipv4_addresses().iter().map(|p| IpAddr::V4(p.addr())));
+            ips.extend(ni.ipv6_addresses().iter().map(|p| IpAddr::V6(p.addr())));
         }
     } else if let Some(host) = snapshot.host(node)
         && host.interface == iface
@@ -1530,14 +1531,14 @@ struct ResolvedFilter {
 fn all_snapshot_filters(snapshot: &NetworkSnapshot) -> BTreeSet<ResolvedFilter> {
     let mut set = BTreeSet::new();
     for (node, dev) in snapshot.devices() {
-        for acl in dev.model.ipv4_acls.keys() {
+        for acl in dev.neutral.ipv4_acls_or_empty().keys() {
             set.insert(ResolvedFilter {
                 node: node.clone(),
                 filter_name: acl.clone(),
                 ip_version: "ipv4",
             });
         }
-        for acl in dev.model.ipv6_acls.keys() {
+        for acl in dev.neutral.ipv6_acls_or_empty().keys() {
             set.insert(ResolvedFilter {
                 node: node.clone(),
                 filter_name: acl.clone(),
@@ -1555,26 +1556,26 @@ fn interface_applied_filters(
 ) -> Vec<ResolvedFilter> {
     let mut out = Vec::new();
     let v4 = if ingress {
-        &iface.ingress_ipv4_acl
+        iface.ingress_ipv4_acl()
     } else {
-        &iface.egress_ipv4_acl
+        iface.egress_ipv4_acl()
     };
     let v6 = if ingress {
-        &iface.ingress_ipv6_acl
+        iface.ingress_ipv6_acl()
     } else {
-        &iface.egress_ipv6_acl
+        iface.egress_ipv6_acl()
     };
     if let Some(name) = v4 {
         out.push(ResolvedFilter {
             node: node.to_string(),
-            filter_name: name.clone(),
+            filter_name: name.to_string(),
             ip_version: "ipv4",
         });
     }
     if let Some(name) = v6 {
         out.push(ResolvedFilter {
             node: node.to_string(),
-            filter_name: name.clone(),
+            filter_name: name.to_string(),
             ip_version: "ipv6",
         });
     }
@@ -1628,7 +1629,7 @@ fn resolve_filters(
             let mut result = BTreeSet::new();
             for (node, iface_name) in ifaces {
                 if let Some(dev) = snapshot.device(&node)
-                    && let Some(iface) = dev.model.interfaces.get(&iface_name)
+                    && let Some(iface) = dev.neutral.interfaces.get(&iface_name)
                 {
                     for f in interface_applied_filters(&node, iface, ingress) {
                         result.insert(f);

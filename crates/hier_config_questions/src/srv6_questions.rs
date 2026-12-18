@@ -45,7 +45,7 @@ impl Srv6LocatorsQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == hostname) {
                 continue;
             }
-            let Some(srv6) = dev_cfg.model.srv6.as_deref() else {
+            let Some(srv6) = dev_cfg.neutral.srv6() else {
                 continue;
             };
             let encap = srv6.encap_source_address.map(|a| a.to_string());

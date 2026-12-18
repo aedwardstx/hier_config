@@ -306,11 +306,11 @@ impl VxlanVniPropertiesQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            for (&vni, cfg) in &dev.model.vxlan_vnis {
+            for (&vni, cfg) in dev.neutral.vxlan_vnis().into_iter().flatten() {
                 if !self.vnis.is_empty() && !self.vnis.contains(&vni) {
                     continue;
                 }
-                let vtep_ip = resolve_vtep_ip(&dev.model, cfg);
+                let vtep_ip = resolve_vtep_ip(&dev.neutral, cfg);
                 let flood_vteps: Vec<AnswerValue> = cfg
                     .flood_vteps
                     .iter()
@@ -394,7 +394,7 @@ impl MlagPropertiesQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            let Some(mlag) = &dev.model.mlag else {
+            let Some(mlag) = dev.neutral.mlag() else {
                 continue;
             };
             let member_lags: Vec<AnswerValue> = mlag
@@ -485,12 +485,12 @@ impl VrrpHsrpPropertiesQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            for iface in dev.model.interfaces.values() {
-                if iface.fhrp_groups.is_empty() {
+            for iface in dev.neutral.interfaces.values() {
+                if iface.fhrp_groups().is_empty() {
                     continue;
                 }
-                let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
-                for g in &iface.fhrp_groups {
+                let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
+                for g in iface.fhrp_groups() {
                     let elected = fhrp_active.iter().find(|a| {
                         a.vrf == vrf
                             && a.protocol == g.protocol

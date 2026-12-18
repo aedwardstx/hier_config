@@ -65,29 +65,33 @@ fn build_firewall_snapshot(fw_model: NeutralConfig) -> NetworkSnapshot {
 
 fn base_two_zone_fw_model() -> NeutralConfig {
     let mut fw = NeutralConfig::new();
-    fw.hostname = Some("fw1".to_string());
+    fw.system.hostname = Some("fw1".to_string());
 
     let mut trust_if = NeutralInterface::new("port1");
-    trust_if.ipv4_addresses.push(v4_prefix(192, 0, 2, 1, 24));
+    trust_if
+        .l3_mut()
+        .ipv4_addresses
+        .push(v4_prefix(192, 0, 2, 1, 24));
     fw.interfaces.insert("port1".to_string(), trust_if);
 
     let mut untrust_if = NeutralInterface::new("port2");
     untrust_if
+        .l3_mut()
         .ipv4_addresses
         .push(v4_prefix(198, 51, 100, 1, 24));
     fw.interfaces.insert("port2".to_string(), untrust_if);
 
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "trust".to_string(),
         SecurityZone::new("trust").with_interface("port1"),
     );
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "untrust".to_string(),
         SecurityZone::new("untrust").with_interface("port2"),
     );
 
     // One-way stateful policy: trust -> untrust HTTPS only. No reverse policy!
-    fw.zone_policies.push(std::sync::Arc::new(
+    fw.security_mut().zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("allow-https-out", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
@@ -176,7 +180,7 @@ fn stateful_zone_permit_allows_return_flow_and_blocks_unsolicited_reverse() {
 fn stateless_rule_and_disabled_session_config_block_return_flows() {
     // Case A: rule has stateful = false -> forward succeeds, return denied.
     let mut fw_stateless = base_two_zone_fw_model();
-    std::sync::Arc::make_mut(&mut fw_stateless.zone_policies[0]).stateful = false;
+    std::sync::Arc::make_mut(&mut fw_stateless.security_mut().zone_policies[0]).stateful = false;
     let snap_a = build_firewall_snapshot(fw_stateless);
     let dp_a = Dataplane::from_snapshot(&snap_a);
     let flow = tcp_flow(
@@ -199,7 +203,7 @@ fn stateless_rule_and_disabled_session_config_block_return_flows() {
 
     // Case B: device has firewall_sessions.match_return_flows = false -> return denied.
     let mut fw_no_ret = base_two_zone_fw_model();
-    fw_no_ret.firewall_sessions = FirewallSessionConfig {
+    fw_no_ret.security_mut().firewall_sessions = FirewallSessionConfig {
         enabled: true,
         match_return_flows: false,
         ..Default::default()
@@ -224,9 +228,16 @@ fn intra_zone_action_and_symbolic_zone_policy_bdd_parity() {
     let mut fw = base_two_zone_fw_model();
     // Add a second interface in trust zone and set intra-zone deny.
     let mut trust_if2 = NeutralInterface::new("port3");
-    trust_if2.ipv4_addresses.push(v4_prefix(203, 0, 113, 1, 24));
+    trust_if2
+        .l3_mut()
+        .ipv4_addresses
+        .push(v4_prefix(203, 0, 113, 1, 24));
     fw.interfaces.insert("port3".to_string(), trust_if2);
-    let trust_zone = fw.security_zones.get_mut("trust").expect("trust zone");
+    let trust_zone = fw
+        .security_mut()
+        .security_zones
+        .get_mut("trust")
+        .expect("trust zone");
     trust_zone.interfaces.insert("port3".to_string());
     trust_zone.intra_zone_action = AclAction::Deny;
 
@@ -325,18 +336,23 @@ end
         "expected zero residual lines, got: {:?}",
         ir.residual.tree.lines(ir.residual.tree.root, false)
     );
-    assert_eq!(ir.model.security_zones.len(), 2);
-    assert_eq!(ir.model.zone_policies.len(), 1);
-    assert_eq!(ir.model.zone_policies[0].name, "allow-https");
-    assert!(ir.model.zone_policies[0].applications.contains("HTTPS"));
+    assert_eq!(
+        ir.neutral
+            .security_zones()
+            .map_or(0, std::collections::BTreeMap::len),
+        2
+    );
+    assert_eq!(ir.neutral.zone_policies().len(), 1);
+    assert_eq!(ir.neutral.zone_policies()[0].name, "allow-https");
+    assert!(ir.neutral.zone_policies()[0].applications.contains("HTTPS"));
 
     let rendered =
         render_tree(&ir, Platform::FortinetFortios, RenderMode::Strict).expect("render fortios");
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower fortios");
-    assert_eq!(re_lowered.model, ir.model);
+    assert_eq!(re_lowered.neutral, ir.neutral);
 
     // End-to-end stateful trace using the lowered FortiOS config.
-    let snapshot = build_firewall_snapshot(ir.model);
+    let snapshot = build_firewall_snapshot(ir.neutral);
     let dp = Dataplane::from_snapshot(&snapshot);
     let flow = tcp_flow(
         Ipv4Addr::new(192, 0, 2, 10),
@@ -383,22 +399,27 @@ zone-pair security allow-web source trust destination untrust
         "expected zero residual lines, got: {:?}",
         ir.residual.tree.lines(ir.residual.tree.root, false)
     );
-    assert_eq!(ir.model.security_zones.len(), 2);
+    assert_eq!(
+        ir.neutral
+            .security_zones()
+            .map_or(0, std::collections::BTreeMap::len),
+        2
+    );
     assert!(
-        ir.model.security_zones["trust"]
+        ir.neutral.security_zones().expect("zones")["trust"]
             .interfaces
             .contains("GigabitEthernet0/0")
     );
-    assert_eq!(ir.model.zone_policies.len(), 1);
-    assert_eq!(ir.model.zone_policies[0].name, "allow-web");
-    assert!(ir.model.zone_policies[0].stateful);
+    assert_eq!(ir.neutral.zone_policies().len(), 1);
+    assert_eq!(ir.neutral.zone_policies()[0].name, "allow-web");
+    assert!(ir.neutral.zone_policies()[0].stateful);
 
     let rendered = render_tree(&ir, Platform::CiscoIos, RenderMode::Strict).expect("render ios");
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower ios");
-    assert_eq!(re_lowered.model, ir.model);
+    assert_eq!(re_lowered.neutral, ir.neutral);
 
     // Run stateful trace over the lowered IOS ZBFW config.
-    let snapshot = build_firewall_snapshot(ir.model);
+    let snapshot = build_firewall_snapshot(ir.neutral);
     let dp = Dataplane::from_snapshot(&snapshot);
     let flow = tcp_flow(
         Ipv4Addr::new(192, 0, 2, 10),
@@ -445,19 +466,28 @@ set security policies from-zone trust to-zone untrust policy allow-ssh then log 
         "expected zero residual lines, got: {:?}",
         ir.residual.tree.lines(ir.residual.tree.root, false)
     );
-    assert_eq!(ir.model.security_zones.len(), 2);
-    assert_eq!(ir.model.zone_policies.len(), 1);
-    assert_eq!(ir.model.zone_policies[0].name, "allow-ssh");
-    assert!(ir.model.zone_policies[0].applications.contains("junos-ssh"));
-    assert!(ir.model.zone_policies[0].log);
+    assert_eq!(
+        ir.neutral
+            .security_zones()
+            .map_or(0, std::collections::BTreeMap::len),
+        2
+    );
+    assert_eq!(ir.neutral.zone_policies().len(), 1);
+    assert_eq!(ir.neutral.zone_policies()[0].name, "allow-ssh");
+    assert!(
+        ir.neutral.zone_policies()[0]
+            .applications
+            .contains("junos-ssh")
+    );
+    assert!(ir.neutral.zone_policies()[0].log);
 
     let rendered =
         render_tree(&ir, Platform::JuniperJunos, RenderMode::Strict).expect("render junos");
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower junos");
-    assert_eq!(re_lowered.model, ir.model);
+    assert_eq!(re_lowered.neutral, ir.neutral);
 
     // Run stateful trace over the lowered SRX config.
-    let snapshot = build_firewall_snapshot(ir.model);
+    let snapshot = build_firewall_snapshot(ir.neutral);
     let dp = Dataplane::from_snapshot(&snapshot);
     let ssh_flow = tcp_flow(
         Ipv4Addr::new(192, 0, 2, 10),
@@ -532,34 +562,38 @@ end
     let fgt_tree = Tree::from_str(Platform::FortinetFortios, fgt_raw).expect("parse fgt");
     let mut fgt_ir = lower_tree(&fgt_tree).expect("lower fgt");
     assert_eq!(
-        fgt_ir.model.security_zones["dmz"].intra_zone_action,
+        fgt_ir.neutral.security_zones().expect("zones")["dmz"].intra_zone_action,
         AclAction::Deny
     );
-    assert_eq!(fgt_ir.model.zone_policies.len(), 2);
-    assert_eq!(fgt_ir.model.zone_policies[1].action, AclAction::Deny);
-    assert!(fgt_ir.model.zone_policies[1].log);
+    assert_eq!(fgt_ir.neutral.zone_policies().len(), 2);
+    assert_eq!(fgt_ir.neutral.zone_policies()[1].action, AclAction::Deny);
+    assert!(fgt_ir.neutral.zone_policies()[1].log);
 
     // Add a programmatic rule with explicit protocols and port ranges to exercise FortiOS service emission.
-    fgt_ir.model.zone_policies.push(std::sync::Arc::new(
-        ZonePolicyRule::new("proto-ports", AclAction::Permit)
-            .with_src_zone("dmz")
-            .with_dst_zone("port1")
-            .with_ip_protocol(IpProtocol::Tcp)
-            .with_ip_protocol(IpProtocol::Udp)
-            .with_ip_protocol(IpProtocol::Icmp)
-            .with_ip_protocol(IpProtocol::Icmpv6)
-            .with_ip_protocol(IpProtocol::Igmp)
-            .with_ip_protocol(IpProtocol::Gre)
-            .with_ip_protocol(IpProtocol::Esp)
-            .with_ip_protocol(IpProtocol::Ah)
-            .with_ip_protocol(IpProtocol::Ospf)
-            .with_ip_protocol(IpProtocol::Number(132))
-            .with_dst_port(PortRange::single(80))
-            .with_dst_port(PortRange::single(53))
-            .with_dst_port(PortRange::new(8000, 8080).expect("range")),
-    ));
+    fgt_ir
+        .neutral
+        .security_mut()
+        .zone_policies
+        .push(std::sync::Arc::new(
+            ZonePolicyRule::new("proto-ports", AclAction::Permit)
+                .with_src_zone("dmz")
+                .with_dst_zone("port1")
+                .with_ip_protocol(IpProtocol::Tcp)
+                .with_ip_protocol(IpProtocol::Udp)
+                .with_ip_protocol(IpProtocol::Icmp)
+                .with_ip_protocol(IpProtocol::Icmpv6)
+                .with_ip_protocol(IpProtocol::Igmp)
+                .with_ip_protocol(IpProtocol::Gre)
+                .with_ip_protocol(IpProtocol::Esp)
+                .with_ip_protocol(IpProtocol::Ah)
+                .with_ip_protocol(IpProtocol::Ospf)
+                .with_ip_protocol(IpProtocol::Number(132))
+                .with_dst_port(PortRange::single(80))
+                .with_dst_port(PortRange::single(53))
+                .with_dst_port(PortRange::new(8000, 8080).expect("range")),
+        ));
     let fgt_rendered = render_tree(
-        &NeutralDeviceConfig::from_model(fgt_ir.model),
+        &NeutralDeviceConfig::from_model(fgt_ir.neutral),
         Platform::FortinetFortios,
         RenderMode::Strict,
     )
@@ -589,14 +623,14 @@ zone-pair security dmz-untrust source dmz destination untrust
 ";
     let ios_tree = Tree::from_str(Platform::CiscoIos, ios_raw).expect("parse ios");
     let ios_ir = lower_tree(&ios_tree).expect("lower ios");
-    assert_eq!(ios_ir.model.zone_policies.len(), 3);
-    assert!(!ios_ir.model.zone_policies[0].stateful);
-    assert_eq!(ios_ir.model.zone_policies[1].action, AclAction::Deny);
-    assert!(ios_ir.model.zone_policies[1].log);
+    assert_eq!(ios_ir.neutral.zone_policies().len(), 3);
+    assert!(!ios_ir.neutral.zone_policies()[0].stateful);
+    assert_eq!(ios_ir.neutral.zone_policies()[1].action, AclAction::Deny);
+    assert!(ios_ir.neutral.zone_policies()[1].log);
     let ios_rendered =
         render_tree(&ios_ir, Platform::CiscoIos, RenderMode::Strict).expect("render ios");
     let ios_relowered = lower_tree(&ios_rendered.tree).expect("re-lower ios");
-    assert_eq!(ios_relowered.model.zone_policies.len(), 3);
+    assert_eq!(ios_relowered.neutral.zone_policies().len(), 3);
 
     // 3. Junos SRX with address-book, wildcard any, and deny rule.
     let srx_raw = "\
@@ -615,19 +649,19 @@ set security policies from-zone any to-zone any policy deny-rest then deny
 ";
     let srx_tree = Tree::from_str(Platform::JuniperJunos, srx_raw).expect("parse srx");
     let srx_ir = lower_tree(&srx_tree).expect("lower srx");
-    assert_eq!(srx_ir.model.zone_policies.len(), 2);
-    assert_eq!(srx_ir.model.zone_policies[0].src_prefixes.len(), 1);
-    assert_eq!(srx_ir.model.zone_policies[1].action, AclAction::Deny);
+    assert_eq!(srx_ir.neutral.zone_policies().len(), 2);
+    assert_eq!(srx_ir.neutral.zone_policies()[0].src_prefixes.len(), 1);
+    assert_eq!(srx_ir.neutral.zone_policies()[1].action, AclAction::Deny);
     let srx_rendered = render_tree(
-        &NeutralDeviceConfig::from_model(srx_ir.model.clone()),
+        &NeutralDeviceConfig::from_model(srx_ir.neutral.clone()),
         Platform::JuniperJunos,
         RenderMode::Strict,
     )
     .expect("render srx");
     let srx_relowered = lower_tree(&srx_rendered.tree).expect("re-lower srx");
     assert_eq!(
-        srx_relowered.model.zone_policies,
-        srx_ir.model.zone_policies
+        srx_relowered.neutral.zone_policies(),
+        srx_ir.neutral.zone_policies()
     );
 }
 
@@ -639,7 +673,7 @@ fn dataplane_firewall_icmp_sessions_and_symbolic_app_rules() {
 
     let mut fw = base_two_zone_fw_model();
     // Add an ICMP stateful rule and an explicit deny rule for HTTP, plus an IPv6 rule.
-    fw.zone_policies.insert(
+    fw.security_mut().zone_policies.insert(
         0,
         std::sync::Arc::new(
             ZonePolicyRule::new("deny-http", AclAction::Deny)
@@ -648,14 +682,14 @@ fn dataplane_firewall_icmp_sessions_and_symbolic_app_rules() {
                 .with_application("HTTP"),
         ),
     );
-    fw.zone_policies.push(std::sync::Arc::new(
+    fw.security_mut().zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("allow-icmp", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
             .with_application("PING")
             .with_stateful(true),
     ));
-    fw.zone_policies.push(std::sync::Arc::new(
+    fw.security_mut().zone_policies.push(std::sync::Arc::new(
         ZonePolicyRule::new("allow-v6-ospf", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")

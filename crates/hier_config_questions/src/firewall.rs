@@ -86,7 +86,7 @@ impl ZonePoliciesQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node_name) {
                 continue;
             }
-            for (idx, rule) in device.model.zone_policies.iter().enumerate() {
+            for (idx, rule) in device.neutral.zone_policies().iter().enumerate() {
                 if !self.actions.is_empty() && !self.actions.contains(&rule.action) {
                     continue;
                 }
@@ -241,22 +241,22 @@ mod tests {
     fn build_snapshot() -> NetworkSnapshot {
         let mut fw = NeutralConfig::new();
         let mut p1 = NeutralInterface::new("port1");
-        p1.ipv4_addresses.push(v4(192, 0, 2, 1, 24));
+        p1.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 24));
         fw.interfaces.insert("port1".to_string(), p1);
 
         let mut p2 = NeutralInterface::new("port2");
-        p2.ipv4_addresses.push(v4(198, 51, 100, 1, 24));
+        p2.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 24));
         fw.interfaces.insert("port2".to_string(), p2);
 
-        fw.security_zones.insert(
+        fw.security_mut().security_zones.insert(
             "trust".to_string(),
             SecurityZone::new("trust").with_interface("port1"),
         );
-        fw.security_zones.insert(
+        fw.security_mut().security_zones.insert(
             "untrust".to_string(),
             SecurityZone::new("untrust").with_interface("port2"),
         );
-        fw.zone_policies.push(std::sync::Arc::new(
+        fw.security_mut().zone_policies.push(std::sync::Arc::new(
             ZonePolicyRule::new("allow-https", AclAction::Permit)
                 .with_src_zone("trust")
                 .with_dst_zone("untrust")
@@ -267,7 +267,7 @@ mod tests {
                 .with_application("HTTPS")
                 .with_log(true),
         ));
-        fw.zone_policies.push(std::sync::Arc::new(
+        fw.security_mut().zone_policies.push(std::sync::Arc::new(
             ZonePolicyRule::new("deny-all", AclAction::Deny)
                 .with_src_zone("untrust")
                 .with_dst_zone("trust"),

@@ -52,17 +52,19 @@ fn make_acl_line(
 fn build_r_a_and_r_z() -> (NeutralDeviceConfig, NeutralDeviceConfig) {
     let mut r_a = NeutralConfig::new();
     let mut a_lo = NeutralInterface::new("Loopback0");
-    a_lo.ipv4_addresses
+    a_lo.l3_mut()
+        .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32).expect("v4"));
     r_a.interfaces.insert("Loopback0".to_string(), a_lo);
 
     let mut a_eth = NeutralInterface::new("Eth1");
     a_eth
+        .l3_mut()
         .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 1), 30).expect("v4"));
     r_a.interfaces.insert("Eth1".to_string(), a_eth);
 
-    r_a.static_routes.push(StaticRoute {
+    r_a.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24).expect("v4")),
         next_hop: StaticRouteNextHop::Ip {
@@ -80,16 +82,18 @@ fn build_r_a_and_r_z() -> (NeutralDeviceConfig, NeutralDeviceConfig) {
     let mut r_z = NeutralConfig::new();
     let mut z_eth = NeutralInterface::new("Eth1");
     z_eth
+        .l3_mut()
         .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 2), 30).expect("v4"));
     r_z.interfaces.insert("Eth1".to_string(), z_eth);
 
     let mut z_lo = NeutralInterface::new("Loopback0");
-    z_lo.ipv4_addresses
+    z_lo.l3_mut()
+        .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 10), 32).expect("v4"));
     r_z.interfaces.insert("Loopback0".to_string(), z_lo);
 
-    r_z.static_routes.push(StaticRoute {
+    r_z.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24).expect("v4")),
         next_hop: StaticRouteNextHop::Ip {
@@ -132,7 +136,7 @@ fn build_inline_vfw_dataplane() -> Dataplane {
         .insert("Eth1".to_string(), NeutralInterface::new("Eth1"));
     vfw.interfaces
         .insert("Eth2".to_string(), NeutralInterface::new("Eth2"));
-    vfw.ipv4_acls.insert(
+    vfw.security_mut().ipv4_acls.insert(
         "INLINE_VFW".to_string(),
         IpAccessList {
             name: "INLINE_VFW".to_string(),
@@ -142,7 +146,7 @@ fn build_inline_vfw_dataplane() -> Dataplane {
             ],
         },
     );
-    vfw.transparent_bridges.push(
+    vfw.switching_mut().transparent_bridges.push(
         TransparentBridgeChain::new("vfw-vwire-1", "Eth1", "Eth2")
             .with_inline_acl("INLINE_VFW")
             .with_rewrite_dscp(46),
@@ -259,7 +263,7 @@ fn multi_hop_sfc_vfw_plus_ips_chaining_and_fail_open_behavior() {
         .insert("Eth1".to_string(), NeutralInterface::new("Eth1"));
     vfw.interfaces
         .insert("Eth2".to_string(), NeutralInterface::new("Eth2"));
-    vfw.ipv4_acls.insert(
+    vfw.security_mut().ipv4_acls.insert(
         "VFW_ACL".to_string(),
         IpAccessList {
             name: "VFW_ACL".to_string(),
@@ -269,7 +273,8 @@ fn multi_hop_sfc_vfw_plus_ips_chaining_and_fail_open_behavior() {
             ],
         },
     );
-    vfw.transparent_bridges
+    vfw.switching_mut()
+        .transparent_bridges
         .push(TransparentBridgeChain::new("vfw-chain", "Eth1", "Eth2").with_inline_acl("VFW_ACL"));
 
     // Hop 2: IPS drops TCP/80, permits TCP/443.
@@ -278,7 +283,7 @@ fn multi_hop_sfc_vfw_plus_ips_chaining_and_fail_open_behavior() {
         .insert("Eth1".to_string(), NeutralInterface::new("Eth1"));
     ips.interfaces
         .insert("Eth2".to_string(), NeutralInterface::new("Eth2"));
-    ips.ipv4_acls.insert(
+    ips.security_mut().ipv4_acls.insert(
         "IPS_ACL".to_string(),
         IpAccessList {
             name: "IPS_ACL".to_string(),
@@ -290,7 +295,8 @@ fn multi_hop_sfc_vfw_plus_ips_chaining_and_fail_open_behavior() {
             )],
         },
     );
-    ips.transparent_bridges
+    ips.switching_mut()
+        .transparent_bridges
         .push(TransparentBridgeChain::new("ips-chain", "Eth1", "Eth2").with_inline_acl("IPS_ACL"));
 
     let l1 = Layer1Topology::new()
@@ -352,7 +358,7 @@ fn sdwan_sla_degradation_triggers_failover_across_overlay_tunnels() {
         .with_backup_colors(["biz-internet", "lte"]);
 
     let mut branch = NeutralConfig::new();
-    branch.sdwan_overlay = Some(
+    branch.overlays_mut().sdwan_overlay = Some(
         SdWanOverlayConfig::new(10, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
             .with_topology_mode(SdWanTopologyMode::HubAndSpoke {
                 hubs: BTreeSet::from(["hub_dc".to_string()]),
@@ -366,7 +372,7 @@ fn sdwan_sla_degradation_triggers_failover_across_overlay_tunnels() {
     );
 
     let mut hub = NeutralConfig::new();
-    hub.sdwan_overlay = Some(
+    hub.overlays_mut().sdwan_overlay = Some(
         SdWanOverlayConfig::new(1, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
             .with_topology_mode(SdWanTopologyMode::HubAndSpoke {
                 hubs: BTreeSet::from(["hub_dc".to_string()]),

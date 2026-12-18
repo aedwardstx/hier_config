@@ -68,6 +68,7 @@ impl PlatformCodec for NokiaSrlCodec {
     fn lower(
         &self,
         canonical_tree: &Tree,
+        _vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
         consumed: &mut ConsumedNodes,
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
@@ -86,9 +87,13 @@ impl PlatformCodec for NokiaSrlCodec {
         Ok(model)
     }
 
-    fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError> {
+    fn emit(
+        &self,
+        model: &NeutralConfig,
+        vendor_ext: Option<&hier_config_ir::VendorExtension>,
+    ) -> Result<Tree, RenderError> {
         let mut tree = Tree::for_platform(Platform::NokiaSrl);
-        if let Some(hostname) = &model.hostname {
+        if let Some(hostname) = &model.system.hostname {
             tree.add_child(
                 tree.root,
                 &format!("set system name host-name {hostname}"),
@@ -117,7 +122,7 @@ impl PlatformCodec for NokiaSrlCodec {
                 tree.add_child(tree.root, &line, false, false)?;
             }
             let sub_idx = sub.unwrap_or("0");
-            for addr in &iface.ipv4_addresses {
+            for addr in iface.ipv4_addresses() {
                 tree.add_child(
                     tree.root,
                     &format!("set interface {base} subinterface {sub_idx} ipv4 address {addr}"),
@@ -125,7 +130,7 @@ impl PlatformCodec for NokiaSrlCodec {
                     false,
                 )?;
             }
-            for addr in &iface.ipv6_addresses {
+            for addr in iface.ipv6_addresses() {
                 tree.add_child(
                     tree.root,
                     &format!("set interface {base} subinterface {sub_idx} ipv6 address {addr}"),
@@ -134,7 +139,7 @@ impl PlatformCodec for NokiaSrlCodec {
                 )?;
             }
         }
-        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
         Ok(tree)
     }
 }
@@ -148,7 +153,7 @@ fn split_srl_interface_name(name: &str) -> (&str, Option<&str>) {
 
 fn ensure_iface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralInterface {
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Interface, name));
     model
         .interfaces
@@ -160,7 +165,7 @@ fn lower_nokia_srl_line(text: &str, model: &mut NeutralConfig) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     match tokens.as_slice() {
         ["set", "system", "name", "host-name", host] => {
-            model.hostname = Some((*host).to_string());
+            model.system.hostname = Some((*host).to_string());
             true
         }
         ["set", "interface", iface, "admin-state", "disable"] => {
@@ -169,7 +174,7 @@ fn lower_nokia_srl_line(text: &str, model: &mut NeutralConfig) -> bool {
         }
         ["set", "interface", iface, "description", ..] => {
             if let Some(desc) = text.split_once(" description ").map(|(_, d)| d.trim()) {
-                ensure_iface(model, iface).description = Some(desc.to_string());
+                ensure_iface(model, iface).set_description(desc);
                 return true;
             }
             false
@@ -198,7 +203,7 @@ fn lower_nokia_srl_line(text: &str, model: &mut NeutralConfig) -> bool {
         ] => {
             if let Some(desc) = text.split_once(" description ").map(|(_, d)| d.trim()) {
                 let logical = format!("{iface}.{idx}");
-                ensure_iface(model, &logical).description = Some(desc.to_string());
+                ensure_iface(model, &logical).set_description(desc);
                 return true;
             }
             false
@@ -215,7 +220,10 @@ fn lower_nokia_srl_line(text: &str, model: &mut NeutralConfig) -> bool {
         ] => {
             if let Ok(prefix) = cidr.parse::<Ipv4Prefix>() {
                 let logical = format!("{iface}.{idx}");
-                ensure_iface(model, &logical).ipv4_addresses.push(prefix);
+                ensure_iface(model, &logical)
+                    .l3_mut()
+                    .ipv4_addresses
+                    .push(prefix);
                 true
             } else {
                 false
@@ -233,7 +241,10 @@ fn lower_nokia_srl_line(text: &str, model: &mut NeutralConfig) -> bool {
         ] => {
             if let Ok(prefix) = cidr.parse::<Ipv6Prefix>() {
                 let logical = format!("{iface}.{idx}");
-                ensure_iface(model, &logical).ipv6_addresses.push(prefix);
+                ensure_iface(model, &logical)
+                    .l3_mut()
+                    .ipv6_addresses
+                    .push(prefix);
                 true
             } else {
                 false
@@ -316,14 +327,24 @@ macro_rules! impl_hierarchical_baseline_codec {
             fn lower(
                 &self,
                 canonical_tree: &Tree,
+                _vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
                 consumed: &mut ConsumedNodes,
             ) -> Result<NeutralConfig, LowerError> {
                 Ok(lower_hierarchical(canonical_tree, consumed, &$syntax))
             }
 
-            fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError> {
+            fn emit(
+                &self,
+                model: &NeutralConfig,
+                vendor_ext: Option<&hier_config_ir::VendorExtension>,
+            ) -> Result<Tree, RenderError> {
                 let mut tree = emit_hierarchical(model, &$syntax)?;
-                crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
+                crate::emit_platform_management_and_ext(
+                    self.platform(),
+                    model,
+                    vendor_ext,
+                    &mut tree,
+                )?;
                 Ok(tree)
             }
         }
@@ -497,7 +518,7 @@ fn lower_hierarchical(
         {
             let host = strip_quotes(host_rest);
             if !host.is_empty() {
-                model.hostname = Some(host.to_string());
+                model.system.hostname = Some(host.to_string());
                 consumed.mark(child_id);
             }
         } else if let Some(iface_rest) = text.strip_prefix("interface ") {
@@ -520,7 +541,7 @@ fn lower_hierarchical(
                 }
                 let ltext = leaf.text.trim();
                 if let Some(desc_rest) = ltext.strip_prefix(&desc_prefix) {
-                    iface.description = Some(strip_quotes(desc_rest).to_string());
+                    iface.set_description(strip_quotes(desc_rest).to_string());
                     consumed.mark(leaf_id);
                 } else if ltext == syntax.disable_kw {
                     iface.enabled = false;
@@ -529,13 +550,13 @@ fn lower_hierarchical(
                     iface.enabled = true;
                     consumed.mark(leaf_id);
                 } else if let Some(prefix) = parse_ipv4_cmd(ltext) {
-                    iface.ipv4_addresses.push(prefix);
+                    iface.l3_mut().ipv4_addresses.push(prefix);
                     consumed.mark(leaf_id);
                 } else if syntax.supports_ipv6
                     && let Some(v6_rest) = ltext.strip_prefix("ipv6 address ")
                     && let Ok(prefix) = v6_rest.trim().parse::<Ipv6Prefix>()
                 {
-                    iface.ipv6_addresses.push(prefix);
+                    iface.l3_mut().ipv6_addresses.push(prefix);
                     consumed.mark(leaf_id);
                 } else if syntax.supports_mtu
                     && let Some(mtu_rest) = ltext.strip_prefix("mtu ")
@@ -556,7 +577,7 @@ fn emit_hierarchical(
     syntax: &HierarchicalSyntax,
 ) -> Result<Tree, RenderError> {
     let mut tree = Tree::for_platform(syntax.platform);
-    if let Some(hostname) = &model.hostname {
+    if let Some(hostname) = &model.system.hostname {
         let line = format!(
             "{} {}",
             syntax.hostname_kw,
@@ -585,7 +606,7 @@ fn emit_hierarchical(
         {
             tree.add_child(node, &format!("mtu {mtu}"), false, false)?;
         }
-        for addr in &iface.ipv4_addresses {
+        for addr in iface.ipv4_addresses() {
             tree.add_child(
                 node,
                 &format_ipv4_cmd(*addr, syntax.ipv4_format),
@@ -594,7 +615,7 @@ fn emit_hierarchical(
             )?;
         }
         if syntax.supports_ipv6 {
-            for addr in &iface.ipv6_addresses {
+            for addr in iface.ipv6_addresses() {
                 tree.add_child(node, &format!("ipv6 address {addr}"), false, false)?;
             }
         }

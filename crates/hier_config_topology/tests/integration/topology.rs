@@ -20,29 +20,29 @@ fn v6(s: &str) -> Ipv6Prefix {
 
 fn routed_iface(name: &str, ipv4: &[&str]) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Routed);
-    iface.ipv4_addresses = ipv4.iter().map(|s| v4(s)).collect();
+    iface.l2_mut().mode = Some(SwitchportMode::Routed);
+    iface.l3_mut().ipv4_addresses = ipv4.iter().map(|s| v4(s)).collect();
     iface
 }
 
 fn access_iface(name: &str, vlan: u16) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Access);
-    iface.access_vlan = Some(vlan);
+    iface.l2_mut().mode = Some(SwitchportMode::Access);
+    iface.l2_mut().access_vlan = Some(vlan);
     iface
 }
 
 fn trunk_iface(name: &str, native: Option<u16>, allowed: &[u16]) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Trunk);
-    iface.native_vlan = native;
-    iface.allowed_vlans = allowed.iter().copied().collect();
+    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+    iface.l2_mut().native_vlan = native;
+    iface.l2_mut().allowed_vlans = allowed.iter().copied().collect();
     iface
 }
 
 fn svi_iface(name: &str, ipv4: &str) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.ipv4_addresses.push(v4(ipv4));
+    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
     iface
 }
 
@@ -51,7 +51,7 @@ fn device_with_interfaces(
     interfaces: impl IntoIterator<Item = NeutralInterface>,
 ) -> NeutralDeviceConfig {
     let mut cfg = NeutralConfig::new();
-    cfg.hostname = Some(hostname.to_string());
+    cfg.system.hostname = Some(hostname.to_string());
     for iface in interfaces {
         cfg.interfaces.insert(iface.name.clone(), iface);
     }
@@ -270,20 +270,20 @@ fn access_to_trunk_mismatch_blocks_svi_l3_adjacency() {
 #[test]
 fn lag_bundling_and_svi_reachability_survive_single_member_failure() {
     let mut sw1_m1 = NeutralInterface::new("GigabitEthernet0/1");
-    sw1_m1.bundle_id = Some("Port-Channel1".to_string());
+    sw1_m1.set_bundle_id("Port-Channel1".to_string());
     sw1_m1.enabled = false; // First member is down.
 
     let mut sw1_m2 = NeutralInterface::new("GigabitEthernet0/2");
-    sw1_m2.bundle_id = Some("Port-Channel1".to_string());
+    sw1_m2.set_bundle_id("Port-Channel1".to_string());
 
     let sw1_po = trunk_iface("Port-Channel1", Some(1), &[1, 100]);
     let sw1_svi = svi_iface("Vlan100", "10.100.0.1/24");
 
     let mut sw2_m1 = NeutralInterface::new("xe-0/0/1");
-    sw2_m1.bundle_id = Some("ae0".to_string());
+    sw2_m1.set_bundle_id("ae0".to_string());
 
     let mut sw2_m2 = NeutralInterface::new("xe-0/0/2");
-    sw2_m2.bundle_id = Some("ae0".to_string());
+    sw2_m2.set_bundle_id("ae0".to_string());
 
     let sw2_ae = trunk_iface("ae0", Some(1), &[1, 100]);
     let sw2_svi = svi_iface("irb.100", "10.100.0.2/24");
@@ -332,7 +332,7 @@ fn lag_bundling_and_svi_reachability_survive_single_member_failure() {
     // Shutting down the parent Port-Channel1 tears down L2 and L3 adjacency.
     let mut sw1_down = snapshot.device("sw1").expect("sw1").clone();
     sw1_down
-        .model
+        .neutral
         .interfaces
         .get_mut("Port-Channel1")
         .expect("po1")
@@ -355,7 +355,7 @@ fn inactive_vlan_blocks_switching_and_svi_attachment() {
             svi_iface("Vlan10", "10.0.10.1/24"),
         ],
     );
-    sw1.model.vlans.insert(
+    sw1.neutral.switching_mut().vlans.insert(
         10,
         NeutralVlan {
             id: 10,
@@ -371,7 +371,10 @@ fn inactive_vlan_blocks_switching_and_svi_attachment() {
             svi_iface("Vlan10", "10.0.10.2/24"),
         ],
     );
-    sw2.model.vlans.insert(10, NeutralVlan::new(10));
+    sw2.neutral
+        .switching_mut()
+        .vlans
+        .insert(10, NeutralVlan::new(10));
 
     let l1 = Layer1Topology::new().with_bidirectional_edge(
         NodeInterface::new("sw1", "Ethernet1"),
@@ -393,9 +396,9 @@ fn inactive_vlan_blocks_switching_and_svi_attachment() {
 #[test]
 fn rfc3021_slash31_p2p_vs_slash24_broadcast_and_ipv6_peering() {
     let mut r1_p2p = routed_iface("Ethernet1", &["10.1.0.0/31"]);
-    r1_p2p.ipv6_addresses.push(v6("2001:db8:1::/127"));
+    r1_p2p.l3_mut().ipv6_addresses.push(v6("2001:db8:1::/127"));
     let mut r2_p2p = routed_iface("Ethernet1", &["10.1.0.1/31"]);
-    r2_p2p.ipv6_addresses.push(v6("2001:db8:1::1/127"));
+    r2_p2p.l3_mut().ipv6_addresses.push(v6("2001:db8:1::1/127"));
 
     // Broadcast /24 valid hosts + invalid network/broadcast addresses + mismatched mask.
     let r1_lan = routed_iface("Ethernet2", &["10.2.0.1/24", "10.3.0.0/24"]);
@@ -406,10 +409,12 @@ fn rfc3021_slash31_p2p_vs_slash24_broadcast_and_ipv6_peering() {
     // IPv6 /64 valid peering vs subnet-router anycast (::/64) exclusion.
     let mut r1_v6 = routed_iface("Ethernet3", &[]);
     r1_v6
+        .l3_mut()
         .ipv6_addresses
         .extend([v6("2001:db8:2::1/64"), v6("2001:db8:3::/64")]);
     let mut r2_v6 = routed_iface("Ethernet3", &[]);
     r2_v6
+        .l3_mut()
         .ipv6_addresses
         .extend([v6("2001:db8:2::2/64"), v6("2001:db8:3::1/64")]);
 
@@ -468,9 +473,9 @@ fn rfc3021_slash31_p2p_vs_slash24_broadcast_and_ipv6_peering() {
 #[test]
 fn loopback_slash32_and_slash128_are_excluded_from_l3_adjacencies() {
     let mut r1_lo = routed_iface("Loopback0", &["192.0.2.1/32"]);
-    r1_lo.ipv6_addresses.push(v6("2001:db8::1/128"));
+    r1_lo.l3_mut().ipv6_addresses.push(v6("2001:db8::1/128"));
     let mut r2_lo = routed_iface("Loopback0", &["192.0.2.2/32"]);
-    r2_lo.ipv6_addresses.push(v6("2001:db8::2/128"));
+    r2_lo.l3_mut().ipv6_addresses.push(v6("2001:db8::2/128"));
 
     let snapshot = NetworkSnapshot::new()
         .with_device("r1", device_with_interfaces("r1", [r1_lo]))
@@ -491,13 +496,13 @@ fn loopback_slash32_and_slash128_are_excluded_from_l3_adjacencies() {
 #[test]
 fn strict_vrf_isolation_prevents_cross_vrf_peering() {
     let mut r1_red = routed_iface("Ethernet1", &["10.10.0.1/24"]);
-    r1_red.vrf = Some("red".to_string());
+    r1_red.l3_mut().vrf = Some("red".to_string());
 
     let mut r2_blue = routed_iface("Ethernet1", &["10.10.0.2/24"]);
-    r2_blue.vrf = Some("blue".to_string());
+    r2_blue.l3_mut().vrf = Some("blue".to_string());
 
     let mut r3_red = routed_iface("Ethernet1", &["10.10.0.3/24"]);
-    r3_red.vrf = Some("red".to_string());
+    r3_red.l3_mut().vrf = Some("red".to_string());
 
     // Even with explicit L1 wiring between r1 (red) and r2 (blue), VRF isolation blocks L3.
     let l1 = Layer1Topology::new()
@@ -666,7 +671,7 @@ fn svi_name_parsing_and_layer2_node_helpers() {
 
     // Verify default/empty constructors and L2-only switchport exclusion from L3.
     let mut sw_only = access_iface("Ethernet1", 10);
-    sw_only.ipv4_addresses.push(v4("10.0.10.99/24"));
+    sw_only.l3_mut().ipv4_addresses.push(v4("10.0.10.99/24"));
     let snapshot = NetworkSnapshot::new()
         .with_device("sw1", device_with_interfaces("sw1", [sw_only]))
         .with_device(
@@ -684,21 +689,21 @@ fn svi_name_parsing_and_layer2_node_helpers() {
 #[test]
 fn routed_dot1q_subinterfaces_on_lag_peer_with_switch_svis() {
     let mut r1_m1 = NeutralInterface::new("GigabitEthernet0/1");
-    r1_m1.bundle_id = Some("Port-channel1".to_string());
+    r1_m1.set_bundle_id("Port-channel1".to_string());
     let r1_po = NeutralInterface::new("Port-channel1");
 
     let mut r1_sub10 = routed_iface("Port-channel1.10", &["192.0.2.3/24"]);
-    r1_sub10.native_vlan = Some(10);
-    r1_sub10.switchport_mode = None;
+    r1_sub10.l2_mut().native_vlan = Some(10);
+    r1_sub10.l2_mut().mode = None;
 
     let mut r1_sub20 = routed_iface("Port-channel1.20", &["198.51.100.3/24"]);
-    r1_sub20.native_vlan = Some(20);
-    r1_sub20.switchport_mode = None;
+    r1_sub20.l2_mut().native_vlan = Some(20);
+    r1_sub20.l2_mut().mode = None;
 
     let r1 = device_with_interfaces("r1", [r1_m1, r1_po, r1_sub10, r1_sub20]);
 
     let mut sw1_m1 = NeutralInterface::new("Ethernet1");
-    sw1_m1.bundle_id = Some("Port-Channel1".to_string());
+    sw1_m1.set_bundle_id("Port-Channel1".to_string());
     let sw1_po = trunk_iface("Port-Channel1", None, &[10, 20]);
     let sw1_svi10 = svi_iface("Vlan10", "192.0.2.1/24");
     let sw1_svi20 = svi_iface("Vlan20", "198.51.100.1/24");

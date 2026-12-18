@@ -20,12 +20,10 @@ fn p4(s: &str) -> IpPrefix {
 }
 
 fn build_test_snapshot() -> NetworkSnapshot {
-    let mut cfg = NeutralConfig {
-        hostname: Some("edge-r1".to_string()),
-        ..NeutralConfig::default()
-    };
+    let mut cfg = NeutralConfig::new();
+    cfg.system.hostname = Some("edge-r1".to_string());
 
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "RFC5737_A".to_string(),
         PrefixList {
             name: "RFC5737_A".to_string(),
@@ -38,7 +36,7 @@ fn build_test_snapshot() -> NetworkSnapshot {
             }],
         },
     );
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "RFC5737_B".to_string(),
         PrefixList {
             name: "RFC5737_B".to_string(),
@@ -60,7 +58,7 @@ fn build_test_snapshot() -> NetworkSnapshot {
     permit_a.match_prefix_lists = vec!["RFC5737_A".to_string()];
     permit_a.set_local_preference = Some(200);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "SAFE_IN".to_string(),
         RoutePolicy {
             name: "SAFE_IN".to_string(),
@@ -69,7 +67,7 @@ fn build_test_snapshot() -> NetworkSnapshot {
     );
 
     // EQUIV_IN: directly permits only 192.0.2.0/24..28 with LP=200 (equivalent to SAFE_IN!)
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "EQUIV_IN".to_string(),
         RoutePolicy {
             name: "EQUIV_IN".to_string(),
@@ -82,7 +80,7 @@ fn build_test_snapshot() -> NetworkSnapshot {
     permit_b.match_prefix_lists = vec!["RFC5737_B".to_string()];
     permit_b.set_local_preference = Some(150);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "LEAKY_IN".to_string(),
         RoutePolicy {
             name: "LEAKY_IN".to_string(),
@@ -101,7 +99,7 @@ fn build_test_snapshot() -> NetworkSnapshot {
     let mut bgp = BgpProcess::new(65001);
     bgp.peer_groups.insert(pg_safe.name.clone(), pg_safe);
     bgp.peer_groups.insert(pg_equiv.name.clone(), pg_equiv);
-    cfg.bgp_processes.push(bgp);
+    cfg.routing.bgp_processes.push(bgp);
 
     NetworkSnapshot::new().with_device("edge-r1", NeutralDeviceConfig::from_model(cfg))
 }

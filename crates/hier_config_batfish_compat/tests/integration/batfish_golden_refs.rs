@@ -1113,7 +1113,7 @@ fn golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs() {
         if let Some(golden_acls) = node_json["ipAccessLists"].as_object() {
             for acl_name in golden_acls.keys() {
                 assert!(
-                    dev.model.ipv4_acls.contains_key(acl_name),
+                    dev.neutral.ipv4_acls_or_empty().contains_key(acl_name),
                     "viModel.ref ACL '{acl_name}' missing on router '{node_name}'"
                 );
             }
@@ -1121,7 +1121,7 @@ fn golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs() {
         if let Some(golden_ifaces) = node_json["interfaces"].as_object() {
             for iface_name in golden_ifaces.keys() {
                 assert!(
-                    dev.model.interfaces.contains_key(iface_name),
+                    dev.neutral.interfaces.contains_key(iface_name),
                     "viModel.ref interface '{iface_name}' missing on router '{node_name}'"
                 );
             }

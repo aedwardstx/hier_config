@@ -326,7 +326,7 @@ fn find_ospfv3_af_iface_cfg<'a>(
     iface_name: &str,
     iface_ospfv3: Option<&'a Ospfv3InterfaceConfig>,
 ) -> Option<(&'a Ospfv3InterfaceConfig, bool)> {
-    for proc in &model.ospfv3_processes {
+    for proc in &model.routing.ospfv3_processes {
         if proc.vrf != vrf || proc.address_family != af {
             continue;
         }
@@ -359,17 +359,17 @@ pub fn compute_ospfv3_adjacencies(
         let Some(dev2) = snapshot.devices().get(&edge.node2.node) else {
             continue;
         };
-        let Some(iface1) = dev1.model.interfaces.get(&edge.node1.interface) else {
+        let Some(iface1) = dev1.neutral.interfaces.get(&edge.node1.interface) else {
             continue;
         };
-        let Some(iface2) = dev2.model.interfaces.get(&edge.node2.interface) else {
+        let Some(iface2) = dev2.neutral.interfaces.get(&edge.node2.interface) else {
             continue;
         };
         if !iface1.enabled || !iface2.enabled {
             continue;
         }
-        let vrf1 = iface1.vrf.as_deref().unwrap_or(DEFAULT_VRF);
-        let vrf2 = iface2.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+        let vrf1 = iface1.vrf().unwrap_or(DEFAULT_VRF);
+        let vrf2 = iface2.vrf().unwrap_or(DEFAULT_VRF);
         if vrf1 != edge.vrf || vrf2 != edge.vrf {
             continue;
         }
@@ -378,18 +378,18 @@ pub fn compute_ospfv3_adjacencies(
         if let (IpAddr::V6(_ip1), IpAddr::V6(ip2)) = (edge.ip1, edge.ip2)
             && let (Some((cfg1, p1)), Some((cfg2, p2))) = (
                 find_ospfv3_af_iface_cfg(
-                    &dev1.model,
+                    &dev1.neutral,
                     vrf1,
                     Ospfv3AddressFamily::Ipv6Unicast,
                     &iface1.name,
-                    iface1.ospfv3.as_ref(),
+                    iface1.ospfv3(),
                 ),
                 find_ospfv3_af_iface_cfg(
-                    &dev2.model,
+                    &dev2.neutral,
                     vrf2,
                     Ospfv3AddressFamily::Ipv6Unicast,
                     &iface2.name,
-                    iface2.ospfv3.as_ref(),
+                    iface2.ospfv3(),
                 ),
             )
             && !p1
@@ -437,10 +437,10 @@ pub fn compute_ospfv3_adjacencies(
         // 2. IPv4 Unicast (`realm ipv4-unicast`, #8321) OSPFv3 adjacencies over shared L3 links.
         insert_ospfv3_ipv4_adjacency(
             edge,
-            &dev1.model,
+            &dev1.neutral,
             vrf1,
             iface1,
-            &dev2.model,
+            &dev2.neutral,
             vrf2,
             iface2,
             &mut best_by_link,
@@ -495,17 +495,17 @@ fn insert_ospfv3_ipv4_adjacency(
     let nh_ip = match edge.ip2 {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => iface2
-            .ipv4_addresses
+            .ipv4_addresses()
             .first()
             .map_or(IpAddr::V6(v6), |p| IpAddr::V4(p.addr())),
     };
     let peer_v6 = match edge.ip2 {
         IpAddr::V6(v6) => v6,
         IpAddr::V4(_) => iface2
-            .ipv6_addresses
+            .ipv6_addresses()
             .iter()
             .find(|p| is_ipv6_link_local(p.addr()))
-            .or_else(|| iface2.ipv6_addresses.first())
+            .or_else(|| iface2.ipv6_addresses().first())
             .map_or(Ipv6Addr::UNSPECIFIED, |p| p.addr()),
     };
     let cost = cfg1.cost.unwrap_or(1).max(1);
@@ -554,7 +554,7 @@ fn is_ospfv3_iface_passive(
     if iface_passive {
         return true;
     }
-    model.ospfv3_processes.iter().any(|p| {
+    model.routing.ospfv3_processes.iter().any(|p| {
         p.vrf == vrf
             && p.address_family == Ospfv3AddressFamily::Ipv6Unicast
             && p.is_interface_passive(iface_name)
@@ -600,23 +600,23 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
     let mut af_vrfs_seen: BTreeSet<(Ospfv3AddressFamily, String)> = BTreeSet::new();
 
     for (node, dev) in snapshot.devices() {
-        for iface in dev.model.interfaces.values() {
+        for iface in dev.neutral.interfaces.values() {
             if !iface.enabled {
                 continue;
             }
-            let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF).to_string();
+            let vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
             if let Some((cfg, _passive)) = find_ospfv3_af_iface_cfg(
-                &dev.model,
+                &dev.neutral,
                 &vrf,
                 Ospfv3AddressFamily::Ipv6Unicast,
                 &iface.name,
-                iface.ospfv3.as_ref(),
+                iface.ospfv3(),
             ) {
                 af_vrfs_seen.insert((Ospfv3AddressFamily::Ipv6Unicast, vrf.clone()));
                 let key = (Ospfv3AddressFamily::Ipv6Unicast, node.clone(), vrf.clone());
                 node_areas.entry(key.clone()).or_default().insert(cfg.area);
                 let stub_cost = cfg.cost.unwrap_or(1).max(1);
-                for &v6_prefix in &iface.ipv6_addresses {
+                for &v6_prefix in iface.ipv6_addresses() {
                     if is_ipv6_link_local(v6_prefix.addr()) {
                         continue;
                     }
@@ -631,7 +631,7 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
                 }
             }
             if let Some((cfg, _passive)) = find_ospfv3_af_iface_cfg(
-                &dev.model,
+                &dev.neutral,
                 &vrf,
                 Ospfv3AddressFamily::Ipv4Unicast,
                 &iface.name,
@@ -641,7 +641,7 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
                 let key = (Ospfv3AddressFamily::Ipv4Unicast, node.clone(), vrf);
                 node_areas.entry(key.clone()).or_default().insert(cfg.area);
                 let stub_cost = cfg.cost.unwrap_or(1).max(1);
-                for &v4_prefix in &iface.ipv4_addresses {
+                for &v4_prefix in iface.ipv4_addresses() {
                     intra_originated
                         .entry(key.clone())
                         .or_default()
@@ -654,7 +654,7 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
             }
         }
 
-        for proc in &dev.model.ospfv3_processes {
+        for proc in &dev.neutral.routing.ospfv3_processes {
             let af = proc.address_family;
             if af == Ospfv3AddressFamily::Ipv6Multicast {
                 continue;
@@ -1032,14 +1032,14 @@ pub(crate) fn step_ospfv3_tables_dirty(
     ospfv3_tables: &mut Ospfv3Tables,
 ) -> FxHashSet<NodeVrfKey> {
     if iter > 1 {
-        let any_redist_dirty = prev_dirty_rib_vrfs.iter().any(|(dev_name, vrf)| {
-            snapshot.devices().get(dev_name).is_some_and(|d| {
-                d.model
-                    .ospfv3_processes
-                    .iter()
-                    .any(|p| p.vrf == *vrf && (p.redistribute_connected || p.redistribute_static))
-            })
-        });
+        let any_redist_dirty =
+            prev_dirty_rib_vrfs.iter().any(|(dev_name, vrf)| {
+                snapshot.devices().get(dev_name).is_some_and(|d| {
+                    d.neutral.routing.ospfv3_processes.iter().any(|p| {
+                        p.vrf == *vrf && (p.redistribute_connected || p.redistribute_static)
+                    })
+                })
+            });
         if !any_redist_dirty {
             return FxHashSet::default();
         }
@@ -1079,7 +1079,7 @@ pub(crate) fn step_bgp_v6_tables_dirty(
     if iter > 1 && prev_dirty_bgp_v6_vrfs.is_empty() {
         let any_v6_rib_dirty = prev_dirty_rib_vrfs.iter().any(|(dev_name, vrf)| {
             snapshot.devices().get(dev_name).is_some_and(|d| {
-                d.model.bgp_processes.iter().any(|p| {
+                d.neutral.routing.bgp_processes.iter().any(|p| {
                     p.vrf == *vrf && p.ipv6_unicast.as_ref().is_some_and(|v6| !v6.is_empty())
                 })
             })
@@ -1145,12 +1145,12 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
     // 1. Index global IPv6 interface addresses -> (node, vrf, iface) for non-link-local peer lookup.
     let mut v6_owner: BTreeMap<(String, Ipv6Addr), String> = BTreeMap::new();
     for (node, dev) in snapshot.devices() {
-        for iface in dev.model.interfaces.values() {
+        for iface in dev.neutral.interfaces.values() {
             if !iface.enabled {
                 continue;
             }
-            let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
-            for &p in &iface.ipv6_addresses {
+            let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
+            for &p in iface.ipv6_addresses() {
                 if !is_ipv6_link_local(p.addr()) {
                     v6_owner.insert((vrf.to_string(), p.addr()), node.clone());
                 }
@@ -1162,14 +1162,14 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
     let mut candidates: BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, Vec<BgpV6Route>>> = BTreeMap::new();
 
     for (node, dev) in snapshot.devices() {
-        for proc in &dev.model.bgp_processes {
+        for proc in &dev.neutral.routing.bgp_processes {
             let Some(v6_cfg) = &proc.ipv6_unicast else {
                 continue;
             };
             if v6_cfg.is_empty() {
                 continue;
             }
-            let router_id = effective_bgp_router_id(&dev.model, proc);
+            let router_id = effective_bgp_router_id(&dev.neutral, proc);
             let nv_key = (node.clone(), proc.vrf.clone());
 
             // Explicitly configured `network <v6>` statements.
@@ -1237,7 +1237,7 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
 
     // 3. Resolve established MP-BGP IPv6 sessions and exchange routes from prev_tables.
     for (node, dev) in snapshot.devices() {
-        for proc in &dev.model.bgp_processes {
+        for proc in &dev.neutral.routing.bgp_processes {
             let Some(v6_cfg) = &proc.ipv6_unicast else {
                 continue;
             };
@@ -1248,7 +1248,7 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                     &v6_owner,
                     ribs,
                     node,
-                    &dev.model,
+                    &dev.neutral,
                     proc,
                     local_v6_nbr.peer_ip,
                 ) else {
@@ -1258,7 +1258,8 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                     continue;
                 };
                 let Some(peer_proc) = peer_dev
-                    .model
+                    .neutral
+                    .routing
                     .bgp_processes
                     .iter()
                     .find(|p| p.vrf == session.vrf && p.local_as == session.peer_as)
@@ -1279,7 +1280,7 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                     continue;
                 };
 
-                let peer_router_id = effective_bgp_router_id(&peer_dev.model, peer_proc);
+                let peer_router_id = effective_bgp_router_id(&peer_dev.neutral, peer_proc);
                 let is_rr_session = peer_nbr.is_some_and(|n| n.route_reflector_client)
                     || local_nbr.is_some_and(|n| n.route_reflector_client);
                 let export_pol_name = peer_v6_nbr
@@ -1332,15 +1333,15 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                     };
 
                     if let Some(pol_name) = export_pol_name
-                        && let Some(policy) = peer_dev.model.route_policies.get(pol_name)
+                        && let Some(policy) = peer_dev.neutral.policy.route_policies.get(pol_name)
                         && !evaluate_route_policy_full(
                             policy,
                             &mut ctx,
-                            &peer_dev.model.prefix_lists,
-                            &peer_dev.model.community_lists,
-                            &peer_dev.model.as_path_lists,
-                            &peer_dev.model.ipv4_acls,
-                            &peer_dev.model.route_policies,
+                            &peer_dev.neutral.policy.prefix_lists,
+                            &peer_dev.neutral.policy.community_lists,
+                            &peer_dev.neutral.policy.as_path_lists,
+                            peer_dev.neutral.ipv4_acls_or_empty(),
+                            &peer_dev.neutral.policy.route_policies,
                         )
                     {
                         continue;
@@ -1373,17 +1374,17 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
 
                     // Evaluate import policy on receiving router.
                     if let Some(pol_name) = import_pol_name
-                        && let Some(policy) = dev.model.route_policies.get(pol_name)
+                        && let Some(policy) = dev.neutral.policy.route_policies.get(pol_name)
                     {
                         ctx.next_hop = None;
                         if !evaluate_route_policy_full(
                             policy,
                             &mut ctx,
-                            &dev.model.prefix_lists,
-                            &dev.model.community_lists,
-                            &dev.model.as_path_lists,
-                            &dev.model.ipv4_acls,
-                            &dev.model.route_policies,
+                            &dev.neutral.policy.prefix_lists,
+                            &dev.neutral.policy.community_lists,
+                            &dev.neutral.policy.as_path_lists,
+                            dev.neutral.ipv4_acls_or_empty(),
+                            &dev.neutral.policy.route_policies,
                         ) {
                             continue;
                         }
@@ -1543,7 +1544,7 @@ fn resolve_local_bgp_v6_ip(
         && let Some(iface) = model.interfaces.get(src_iface)
         && iface.enabled
         && let Some(p) = iface
-            .ipv6_addresses
+            .ipv6_addresses()
             .iter()
             .find(|p| !is_ipv6_link_local(p.addr()))
     {
@@ -1553,11 +1554,11 @@ fn resolve_local_bgp_v6_ip(
         if !iface.enabled {
             continue;
         }
-        if iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+        if iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
             continue;
         }
         if let Some(p) = iface
-            .ipv6_addresses
+            .ipv6_addresses()
             .iter()
             .find(|p| !is_ipv6_link_local(p.addr()))
         {
@@ -1628,8 +1629,8 @@ pub fn append_bgp_v6_rib_routes(
 #[must_use]
 pub fn has_ospfv3(snapshot: &NetworkSnapshot) -> bool {
     snapshot.devices().values().any(|d| {
-        !d.model.ospfv3_processes.is_empty()
-            || d.model.interfaces.values().any(|i| i.ospfv3.is_some())
+        !d.neutral.routing.ospfv3_processes.is_empty()
+            || d.neutral.interfaces.values().any(|i| i.ospfv3().is_some())
     })
 }
 
@@ -1637,7 +1638,8 @@ pub fn has_ospfv3(snapshot: &NetworkSnapshot) -> bool {
 #[must_use]
 pub fn has_bgp_v6(snapshot: &NetworkSnapshot) -> bool {
     snapshot.devices().values().any(|d| {
-        d.model
+        d.neutral
+            .routing
             .bgp_processes
             .iter()
             .any(|p| p.ipv6_unicast.as_ref().is_some_and(|v6| !v6.is_empty()))
@@ -1654,6 +1656,7 @@ pub fn is_bgp_v6_neighbor_activated(neighbors: &[BgpIpv6Neighbor], peer_ip: Ipv6
 #[must_use]
 pub fn ospfv3_processes_in_vrf<'a>(model: &'a NeutralConfig, vrf: &str) -> Vec<&'a Ospfv3Process> {
     model
+        .routing
         .ospfv3_processes
         .iter()
         .filter(|p| p.vrf == vrf)

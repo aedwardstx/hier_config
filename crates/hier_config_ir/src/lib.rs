@@ -13,9 +13,11 @@ pub mod bfd;
 pub mod canonical_acl;
 pub mod catalog;
 pub mod codec;
+pub mod device;
 pub mod eigrp_rip;
 pub mod evpn;
 pub mod firewall;
+pub mod interface;
 pub mod ipv6_routing;
 pub mod isis;
 pub mod linux_tc;
@@ -24,6 +26,7 @@ pub mod management;
 pub mod mpls;
 pub mod nac;
 pub mod nfv_sdwan;
+pub mod overlays;
 pub mod policy_fwd;
 pub mod primitives;
 pub mod qos;
@@ -31,8 +34,12 @@ pub mod residual;
 pub mod routing;
 pub mod schema;
 pub mod secret;
+pub mod security;
+pub mod services;
 pub mod srv6;
 pub mod stp;
+pub mod switching;
+pub mod system;
 pub mod vendor_ext;
 pub mod vlan_set;
 pub mod vrf_leak;
@@ -55,6 +62,7 @@ pub use codec::{
     lower_tree_model_only_with_codec_opts, lower_tree_with_codec, lower_tree_with_codec_opts,
     render_tree_with_codec,
 };
+pub use device::{DeviceConfig, NeutralDeviceConfig, SourceProvenance};
 pub use eigrp_rip::{
     DEFAULT_EIGRP_BANDWIDTH_KBPS, DEFAULT_EIGRP_DELAY_TENS_USEC, DEFAULT_EIGRP_EXTERNAL_AD,
     DEFAULT_EIGRP_INTERNAL_AD, DEFAULT_EIGRP_LOAD, DEFAULT_EIGRP_MTU, DEFAULT_EIGRP_RELIABILITY,
@@ -70,6 +78,11 @@ pub use firewall::{
     CbacInspectGroup, FilterInterfaceMatch, FirewallSessionConfig, InterfaceFilterContext,
     SecurityZone, WebfilterProfile, WebfilterUrlAction, WebfilterUrlEntry, WebfilterUrlMatchType,
     ZonePolicyRule, resolve_firewall_application,
+};
+pub use interface::{
+    EvpnEsiConfig, InterfaceConfig, InterfaceProtocols, InterfaceSecurityConfig,
+    Layer3InterfaceConfig, NeutralInterface, StaticArpEntry, SwitchportConfig, SwitchportMode,
+    UrpfMode,
 };
 pub use ipv6_routing::{
     BgpIpv6Neighbor, BgpIpv6UnicastConfig, Ospfv3AddressFamily, Ospfv3InterfaceConfig,
@@ -106,6 +119,7 @@ pub use nfv_sdwan::{
     LinkSlaMetrics, SdWanOverlayConfig, SdWanPathPolicy, SdWanSlaClass, SdWanTopologyMode,
     TransparentBridgeChain,
 };
+pub use overlays::OverlayTeConfig;
 pub use policy_fwd::{
     NatDirection, NatKind, NatPool, NatRule, NetworkObjectGroup, PbrEntry, PbrPolicy,
     ServiceObjectEntry, ServiceObjectGroup,
@@ -119,28 +133,30 @@ pub use residual::{ConsumedNodes, DefinitionProvenance, ResidualConfig};
 pub use routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpAggregator, BgpDynamicPeerRange,
     BgpInterfaceNeighbor, BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList,
-    CommunityListEntry, MetricOp, OspfArea, OspfNetwork, OspfProcess, RouteExistenceCondition,
-    RouteMetricMatch, RoutePolicyContext, RouteSourceProtocol, RouterIdSelectionOrder, TrackKind,
-    TrackObject, acl_matches_route_prefix, empty_satisfied_conditions, evaluate_policy_chain,
-    evaluate_policy_chain_with_default, evaluate_policy_chain_with_interface,
-    evaluate_route_policy, evaluate_route_policy_full, evaluate_route_policy_full_with_all_acls,
-    evaluate_route_policy_full_with_default, evaluate_route_policy_full_with_interface,
-    evaluate_route_policy_with_acls, evaluate_route_policy_with_all_acls,
-    expand_community_list_literals, format_as_path, format_ospf_area_dotted,
-    ipv6_acl_matches_route_prefix, is_private_as, matches_as_path_regex, parse_ospf_area,
-    prefix_list_matches, route_protocol_token_matches,
+    CommunityListEntry, MetricOp, OspfArea, OspfNetwork, OspfProcess, PolicyCatalog,
+    RouteExistenceCondition, RouteMetricMatch, RoutePolicyContext, RouteSourceProtocol,
+    RouterIdSelectionOrder, RoutingConfig, TrackKind, TrackObject, acl_matches_route_prefix,
+    empty_satisfied_conditions, evaluate_policy_chain, evaluate_policy_chain_with_default,
+    evaluate_policy_chain_with_interface, evaluate_route_policy, evaluate_route_policy_full,
+    evaluate_route_policy_full_with_all_acls, evaluate_route_policy_full_with_default,
+    evaluate_route_policy_full_with_interface, evaluate_route_policy_with_acls,
+    evaluate_route_policy_with_all_acls, expand_community_list_literals, format_as_path,
+    format_ospf_area_dotted, ipv6_acl_matches_route_prefix, is_private_as, matches_as_path_regex,
+    parse_ospf_area, prefix_list_matches, route_protocol_token_matches,
 };
 pub use schema::{
-    AaaLoginMethodList, AclAction, AclLine, DEFAULT_VRF, EvpnEsiConfig, FabricRedundancyMode,
-    IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, NeutralVlan, NeutralVrf, PolicyVendorSemantics, PrefixList, PrefixListEntry,
-    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SnmpCommunity, StaticArpEntry,
-    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode,
-    UrpfMode, effective_interface_bandwidth_kbps,
+    AaaLoginMethodList, AaaServer, AaaServerProtocol, AclAction, AclLine, DEFAULT_VRF,
+    FabricRedundancyMode, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig, NeutralVlan,
+    NeutralVrf, PolicyVendorSemantics, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
+    RoutePolicyStatement, SnmpCommunity, StaticRoute, StaticRouteNextHop, StructureId,
+    StructureKind, StructureRef, VrfConfig, VtpMode, effective_interface_bandwidth_kbps,
+    effective_interface_bandwidth_kbps_with_ext,
 };
 pub use secret::{
     REDACTION_PLACEHOLDER, SecretValue, redact_lineage, redact_secret_line, serialize_with_secrets,
 };
+pub use security::SecurityConfig;
+pub use services::ServiceConfig;
 pub use srv6::{
     Srv6Behavior, Srv6BgpAllocMode, Srv6CandidatePath, Srv6CandidatePathKind, Srv6Config,
     Srv6Locator, Srv6OdnTemplate, Srv6SidFormat, Srv6StaticSid, Srv6TePolicy,
@@ -149,6 +165,8 @@ pub use stp::{
     DEFAULT_STP_BRIDGE_PRIORITY, DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, DeviceRole,
     StpConfig, StpInterfaceConfig, StpMode,
 };
+pub use switching::SwitchingConfig;
+pub use system::SystemIdentity;
 pub use vendor_ext::{
     PlatformExtensionData, TelemetryAgentPosture, VendorExtDisposition, VendorExtRow,
     VendorExtension,

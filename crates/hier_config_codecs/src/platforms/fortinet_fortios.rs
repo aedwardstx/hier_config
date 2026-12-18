@@ -38,24 +38,21 @@ pub static FORTINET_FORTIOS_CODEC: FortinetFortiosCodec = FortinetFortiosCodec;
 fn promote_single_root_vdom(model: &mut NeutralConfig, has_vdom_stanza: bool) {
     if has_vdom_stanza
         || model.interfaces.is_empty()
-        || !model
-            .interfaces
-            .values()
-            .all(|i| i.vrf.as_deref() == Some("root"))
+        || !model.interfaces.values().all(|i| i.vrf() == Some("root"))
     {
         return;
     }
-    for bgp in &mut model.bgp_processes {
+    for bgp in &mut model.routing.bgp_processes {
         if bgp.vrf == DEFAULT_VRF {
             bgp.vrf = "root".to_string();
         }
     }
-    for ospf in &mut model.ospf_processes {
+    for ospf in &mut model.routing.ospf_processes {
         if ospf.vrf == DEFAULT_VRF {
             ospf.vrf = "root".to_string();
         }
     }
-    for route in &mut model.static_routes {
+    for route in &mut model.routing.static_routes {
         if route.vrf == DEFAULT_VRF {
             route.vrf = "root".to_string();
         }
@@ -100,6 +97,7 @@ impl PlatformCodec for FortinetFortiosCodec {
     fn lower(
         &self,
         canonical_tree: &Tree,
+        _vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
         consumed: &mut ConsumedNodes,
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
@@ -177,17 +175,21 @@ impl PlatformCodec for FortinetFortiosCodec {
         crate::firewall_codecs::lower_fortios_firewall(canonical_tree, &mut model, consumed);
         bind_fortios_policy_application_lists(canonical_tree, &mut model, consumed);
 
-        model.structure_references.sort_by(|a, b| {
+        model.structure_references_mut().sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
         });
 
         Ok(model)
     }
 
-    fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError> {
+    fn emit(
+        &self,
+        model: &NeutralConfig,
+        vendor_ext: Option<&hier_config_ir::VendorExtension>,
+    ) -> Result<Tree, RenderError> {
         let mut tree = Tree::for_platform(Platform::FortinetFortios);
 
-        if let Some(hostname) = &model.hostname {
+        if let Some(hostname) = &model.system.hostname {
             let global = tree.add_child(tree.root, "config system global", false, false)?;
             tree.add_child(
                 global,
@@ -199,17 +201,19 @@ impl PlatformCodec for FortinetFortiosCodec {
 
         emit_interfaces(&mut tree, &model.interfaces)?;
         emit_vpn_ipsec_phase1(&mut tree, &model.interfaces)?;
-        emit_firewall_object_groups(&mut tree, &model.network_object_groups)?;
-        emit_firewall_service_custom(&mut tree, &model.service_object_groups)?;
-        emit_firewall_service_groups(&mut tree, &model.application_groups)?;
+        if let Some(sec) = model.security.as_deref() {
+            emit_firewall_object_groups(&mut tree, &sec.network_object_groups)?;
+            emit_firewall_service_custom(&mut tree, &sec.service_object_groups)?;
+            emit_firewall_service_groups(&mut tree, &sec.application_groups)?;
+        }
         emit_firewall_nat(&mut tree, model)?;
-        emit_router_prefix_lists(&mut tree, &model.prefix_lists)?;
-        emit_router_route_maps(&mut tree, &model.route_policies)?;
-        emit_router_bgp(&mut tree, &model.bgp_processes)?;
-        emit_router_ospf(&mut tree, &model.ospf_processes)?;
-        emit_static_routes(&mut tree, &model.static_routes)?;
+        emit_router_prefix_lists(&mut tree, &model.policy.prefix_lists)?;
+        emit_router_route_maps(&mut tree, &model.policy.route_policies)?;
+        emit_router_bgp(&mut tree, &model.routing.bgp_processes)?;
+        emit_router_ospf(&mut tree, &model.routing.ospf_processes)?;
+        emit_static_routes(&mut tree, &model.routing.static_routes)?;
         crate::firewall_codecs::emit_fortios_firewall(&mut tree, model)?;
-        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
 
         Ok(tree)
     }
@@ -238,7 +242,7 @@ fn ensure_vdom_vrf(model: &mut NeutralConfig, vdom: &str) {
             ..NeutralVrf::default()
         });
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Vrf, vdom));
 }
 
@@ -1134,7 +1138,7 @@ fn lower_system_global(
         if let Some(rest) = child.text.trim().strip_prefix("set hostname ") {
             let host = strip_quotes(rest);
             if !host.is_empty() {
-                model.hostname = Some(host.to_string());
+                model.system.hostname = Some(host.to_string());
                 consumed.mark(child_id);
             }
         }
@@ -1161,16 +1165,16 @@ fn lower_system_interface(
             continue;
         }
         model
-            .defined_structures
+            .defined_structures_mut()
             .insert(StructureId::new(StructureKind::Interface, &name));
         let iface = model
             .interfaces
             .entry(name.clone())
             .or_insert_with(|| NeutralInterface::new(&name));
-        if iface.vrf.is_none()
+        if iface.vrf().is_none()
             && let Some(v) = vdom
         {
-            iface.vrf = Some(v.to_string());
+            iface.l3_mut().vrf = Some(v.to_string());
         }
 
         let children: Vec<NodeId> = tree.arena[edit_id].children.iter().collect();
@@ -1207,25 +1211,25 @@ fn lower_system_interface(
                 consumed.mark(child_id);
             }
         }
-        if let Some(vrf_name) = iface.vrf.clone() {
+        if let Some(vrf_name) = iface.vrf().map(str::to_string) {
             ensure_vdom_vrf(model, &vrf_name);
         }
         for member_name in agg_members {
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::Interface, &member_name));
             let member = model
                 .interfaces
                 .entry(member_name.clone())
                 .or_insert_with(|| NeutralInterface::new(&member_name));
-            member.bundle_id = Some(name.clone());
+            member.set_bundle_id(name.clone());
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Interface, &name),
                 context: format!("interface {member_name} bundle_id"),
                 line_text: Some(format!("set interface \"{name}\"")),
             });
         }
-        model.structure_references.extend(refs);
+        model.structure_references_mut().extend(refs);
     }
 }
 
@@ -1250,8 +1254,8 @@ fn lower_interface_ipv6(
                 && let Ok(v6) = strip_quotes(rest).parse::<Ipv6Prefix>()
             {
                 let is_unset = v6.addr().is_unspecified() && v6.prefix_len() == 0;
-                if !is_unset && !iface.ipv6_addresses.contains(&v6) {
-                    iface.ipv6_addresses.push(v6);
+                if !is_unset && !iface.ipv6_addresses().contains(&v6) {
+                    iface.l3_mut().ipv6_addresses.push(v6);
                 }
                 consumed.mark(sub_id);
             }
@@ -1262,8 +1266,8 @@ fn lower_interface_ipv6(
                 };
                 if let Some(rest) = edit_node.text.trim().strip_prefix("edit ") {
                     if let Ok(v6) = strip_quotes(rest).parse::<Ipv6Prefix>() {
-                        if !iface.ipv6_addresses.contains(&v6) {
-                            iface.ipv6_addresses.push(v6);
+                        if !iface.ipv6_addresses().contains(&v6) {
+                            iface.l3_mut().ipv6_addresses.push(v6);
                         }
                         consumed.mark(edit_id);
                         continue;
@@ -1275,8 +1279,8 @@ fn lower_interface_ipv6(
                         if let Some(pfx_rest) = leaf.text.trim().strip_prefix("set prefix ")
                             && let Ok(v6) = strip_quotes(pfx_rest).parse::<Ipv6Prefix>()
                         {
-                            if !iface.ipv6_addresses.contains(&v6) {
-                                iface.ipv6_addresses.push(v6);
+                            if !iface.ipv6_addresses().contains(&v6) {
+                                iface.l3_mut().ipv6_addresses.push(v6);
                             }
                             consumed.mark(leaf_id);
                         }
@@ -1308,8 +1312,8 @@ fn lower_interface_secondary_ip(
                 && let Some(prefix) = parse_fortios_ipv4(leaf.text.trim(), "set ip ")
             {
                 let is_unset = prefix.addr().is_unspecified() && prefix.prefix_len() == 0;
-                if !is_unset && !iface.ipv4_addresses.contains(&prefix) {
-                    iface.ipv4_addresses.push(prefix);
+                if !is_unset && !iface.ipv4_addresses().contains(&prefix) {
+                    iface.l3_mut().ipv4_addresses.push(prefix);
                 }
                 consumed.mark(leaf_id);
             }
@@ -1325,13 +1329,13 @@ fn lower_interface_leaf(
 ) -> bool {
     if let Some(prefix) = parse_fortios_ipv4(text, "set ip ") {
         let is_unset = prefix.addr().is_unspecified() && prefix.prefix_len() == 0;
-        if !is_unset && !iface.ipv4_addresses.contains(&prefix) {
-            iface.ipv4_addresses.push(prefix);
+        if !is_unset && !iface.ipv4_addresses().contains(&prefix) {
+            iface.l3_mut().ipv4_addresses.push(prefix);
         }
         return true;
     }
     if let Some(rest) = text.strip_prefix("set description ") {
-        iface.description = Some(strip_quotes(rest).to_string());
+        iface.set_description(strip_quotes(rest).to_string());
         return true;
     }
     if matches!(text, "set status down" | "set status disable") {
@@ -1351,7 +1355,7 @@ fn lower_interface_leaf(
     if let Some(rest) = text.strip_prefix("set vdom ") {
         let vdom = strip_quotes(rest);
         if !vdom.is_empty() {
-            iface.vrf = Some(vdom.to_string());
+            iface.l3_mut().vrf = Some(vdom.to_string());
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, vdom),
                 context: format!("interface {iface_name} vrf"),
@@ -1365,7 +1369,7 @@ fn lower_interface_leaf(
     {
         if vrf_id > 0 {
             let vrf_s = vrf_id.to_string();
-            iface.vrf = Some(vrf_s.clone());
+            iface.l3_mut().vrf = Some(vrf_s.clone());
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, &vrf_s),
                 context: format!("interface {iface_name} vrf"),
@@ -1378,14 +1382,16 @@ fn lower_interface_leaf(
         return true;
     }
     if text == "set type tunnel" {
-        iface.tunnel.get_or_insert_with(TunnelConfig::default);
+        iface
+            .tunnel
+            .get_or_insert_with(|| Box::new(TunnelConfig::default()));
         return true;
     }
     if let Some(rest) = text.strip_prefix("set vlanid ")
         && let Ok(vid) = rest.trim().parse::<u16>()
         && (1..=4094).contains(&vid)
     {
-        iface.native_vlan = Some(vid);
+        iface.l2_mut().native_vlan = Some(vid);
         refs.push(StructureRef {
             target: StructureId::new(StructureKind::Vlan, vid.to_string()),
             context: format!("interface {iface_name} vlanid"),
@@ -1396,7 +1402,7 @@ fn lower_interface_leaf(
     if let Some(rest) = text.strip_prefix("set interface ") {
         let parent = strip_quotes(rest);
         if !parent.is_empty() {
-            iface.bundle_id = Some(parent.to_string());
+            iface.set_bundle_id(parent.to_string());
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Interface, parent),
                 context: format!("interface {iface_name} bundle_id"),
@@ -1508,7 +1514,7 @@ fn lower_router_static(
         } else {
             match (draft.device, draft.gateway) {
                 (Some(interface), Some(address)) => {
-                    model.structure_references.push(StructureRef {
+                    model.structure_references_mut().push(StructureRef {
                         target: StructureId::new(StructureKind::Interface, &interface),
                         context: "static_route next_hop".to_string(),
                         line_text: Some(format!("set device \"{interface}\"")),
@@ -1517,7 +1523,7 @@ fn lower_router_static(
                 }
                 (None, Some(address)) => StaticRouteNextHop::Ip { address },
                 (Some(interface), None) => {
-                    model.structure_references.push(StructureRef {
+                    model.structure_references_mut().push(StructureRef {
                         target: StructureId::new(StructureKind::Interface, &interface),
                         context: "static_route next_hop".to_string(),
                         line_text: Some(format!("set device \"{interface}\"")),
@@ -1531,7 +1537,7 @@ fn lower_router_static(
         for id in matched_ids {
             consumed.mark(id);
         }
-        model.static_routes.push(StaticRoute {
+        model.routing.static_routes.push(StaticRoute {
             vrf: route_vrf,
             prefix,
             next_hop,
@@ -1571,6 +1577,7 @@ fn lower_firewall_address(
         );
         let group = std::sync::Arc::make_mut(
             model
+                .security_mut()
                 .network_object_groups
                 .entry(name.clone())
                 .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(&name))),
@@ -1655,6 +1662,7 @@ fn lower_firewall_wildcard_fqdn(
         );
         let group = std::sync::Arc::make_mut(
             model
+                .security_mut()
                 .network_object_groups
                 .entry(name.clone())
                 .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(&name))),
@@ -1708,6 +1716,7 @@ fn lower_firewall_addrgrp(
         );
         let group = std::sync::Arc::make_mut(
             model
+                .security_mut()
                 .network_object_groups
                 .entry(name.clone())
                 .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(&name))),
@@ -1758,6 +1767,7 @@ fn lower_firewall_service_group(
             continue;
         }
         let group = model
+            .security_mut()
             .application_groups
             .entry(name.clone())
             .or_insert_with(|| ApplicationGroup::new(&name));
@@ -1808,6 +1818,7 @@ fn lower_application_list(
         collect_fortios_app_list_members(tree, edit_id, &mut members, &mut matched_ids);
         if !members.is_empty() {
             let group = model
+                .security_mut()
                 .application_groups
                 .entry(name.clone())
                 .or_insert_with(|| ApplicationGroup::new(&name));
@@ -1891,6 +1902,7 @@ fn bind_fortios_policy_application_lists(
             }
             if !app_lists.is_empty()
                 && let Some(rule_arc) = model
+                    .security_mut()
                     .zone_policies
                     .iter_mut()
                     .find(|r| r.name == policy_name)
@@ -2019,7 +2031,7 @@ fn lower_firewall_vip(
             && let (Ok(ext_pfx), Ok(mapped_pfx)) =
                 (Ipv4Prefix::new(ext, 32), Ipv4Prefix::new(mapped, 32))
         {
-            model.nat_rules.push(NatRule {
+            model.security_mut().nat_rules.push(NatRule {
                 name: name.clone(),
                 direction: NatDirection::Destination,
                 kind: NatKind::Static,
@@ -2044,14 +2056,20 @@ fn lower_firewall_vip(
                     IpAddr::V4(mapped),
                     entry.mappedport.or(entry.extport).unwrap_or(0),
                 ));
-                model.lb_pools.insert(pool_name.clone(), pool);
+                model
+                    .services_mut()
+                    .lb_pools
+                    .insert(pool_name.clone(), pool);
 
                 let mut vs = VirtualServer::new(&name, IpAddr::V4(ext), pool_name);
                 vs.vip_port = entry.extport;
                 vs.protocol = entry.protocol;
-                model.virtual_servers.insert(name.clone(), vs);
                 model
-                    .defined_structures
+                    .services_mut()
+                    .virtual_servers
+                    .insert(name.clone(), vs);
+                model
+                    .defined_structures_mut()
                     .insert(StructureId::new(StructureKind::VirtualServer, &name));
             }
 
@@ -2120,7 +2138,7 @@ fn lower_firewall_ippool(
                 .or_else(|| Ipv4Prefix::new(start, 32).ok());
             let prefix_len = translated_pfx.map_or(32, Ipv4Prefix::prefix_len);
 
-            model.nat_pools.insert(
+            model.security_mut().nat_pools.insert(
                 name.clone(),
                 NatPool {
                     name: name.clone(),
@@ -2130,9 +2148,9 @@ fn lower_firewall_ippool(
                 },
             );
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::NatPool, &name));
-            model.nat_rules.push(NatRule {
+            model.security_mut().nat_rules.push(NatRule {
                 name: name.clone(),
                 direction: NatDirection::Source,
                 kind: NatKind::DynamicPool,
@@ -2181,7 +2199,7 @@ fn emit_firewall_service_groups(
 
 fn emit_firewall_nat(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     let vips: Vec<&NatRule> = model
-        .nat_rules
+        .nat_rules()
         .iter()
         .filter(|r| r.direction == NatDirection::Destination)
         .collect();
@@ -2203,7 +2221,7 @@ fn emit_firewall_nat(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
             if let Some(iface) = &vip.interface {
                 tree.add_child(edit, &format!("set extintf \"{iface}\""), false, false)?;
             }
-            if let Some(vs) = model.virtual_servers.get(&vip.name) {
+            if let Some(vs) = model.virtual_servers().and_then(|m| m.get(&vip.name)) {
                 tree.add_child(edit, "set portforward enable", false, false)?;
                 if let Some(proto) = vs.protocol {
                     let pname = if proto == 17 { "udp" } else { "tcp" };
@@ -2212,7 +2230,7 @@ fn emit_firewall_nat(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
                 if let Some(ep) = vs.vip_port {
                     tree.add_child(edit, &format!("set extport {ep}"), false, false)?;
                 }
-                if let Some(pool) = model.lb_pools.get(&vs.pool_name)
+                if let Some(pool) = model.lb_pools().and_then(|m| m.get(&vs.pool_name))
                     && let Some(member) = pool.members.first()
                     && member.port != 0
                 {
@@ -2227,9 +2245,11 @@ fn emit_firewall_nat(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
         }
     }
 
-    if !model.nat_pools.is_empty() {
+    if let Some(nat_pools) = model.nat_pools()
+        && !nat_pools.is_empty()
+    {
         let section = tree.add_child(tree.root, "config firewall ippool", false, false)?;
-        for pool in model.nat_pools.values() {
+        for pool in nat_pools.values() {
             let edit = tree.add_child(section, &format!("edit \"{}\"", pool.name), false, false)?;
             tree.add_child(
                 edit,
@@ -2274,8 +2294,8 @@ fn lower_router_bgp(
     }
 
     if saw_any {
-        model.structure_references.extend(refs);
-        model.bgp_processes.push(bgp);
+        model.structure_references_mut().extend(refs);
+        model.routing.bgp_processes.push(bgp);
     }
 }
 
@@ -2835,7 +2855,7 @@ fn lower_router_ospf(
     }
 
     if saw_any {
-        model.ospf_processes.push(ospf);
+        model.routing.ospf_processes.push(ospf);
     }
 }
 
@@ -3117,13 +3137,13 @@ fn emit_interfaces(
     }
     let mut agg_members: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for iface in interfaces.values() {
-        if let Some(parent) = &iface.bundle_id
-            && iface.native_vlan.is_none()
+        if let Some(parent) = iface.bundle_id()
+            && iface.native_vlan().is_none()
             && iface.tunnel.is_none()
-            && interfaces.contains_key(parent.as_str())
+            && interfaces.contains_key(parent)
         {
             agg_members
-                .entry(parent.as_str())
+                .entry(parent)
                 .or_default()
                 .push(iface.name.as_str());
         }
@@ -3132,7 +3152,7 @@ fn emit_interfaces(
     let section = tree.add_child(tree.root, "config system interface", false, false)?;
     for iface in interfaces.values() {
         let edit = tree.add_child(section, &format!("edit \"{}\"", iface.name), false, false)?;
-        if let Some(vrf) = &iface.vrf {
+        if let Some(vrf) = iface.vrf() {
             tree.add_child(edit, &format!("set vdom \"{vrf}\""), false, false)?;
         }
         if iface.tunnel.is_some() {
@@ -3146,17 +3166,17 @@ fn emit_interfaces(
                 false,
             )?;
         }
-        if let Some(vid) = iface.native_vlan {
+        if let Some(vid) = iface.native_vlan() {
             tree.add_child(edit, &format!("set vlanid {vid}"), false, false)?;
         }
-        if let Some(parent) = &iface.bundle_id
-            && (iface.native_vlan.is_some()
+        if let Some(parent) = iface.bundle_id()
+            && (iface.native_vlan().is_some()
                 || iface.tunnel.is_some()
-                || !interfaces.contains_key(parent.as_str()))
+                || !interfaces.contains_key(parent))
         {
             tree.add_child(edit, &format!("set interface \"{parent}\""), false, false)?;
         }
-        if let Some(primary) = iface.ipv4_addresses.first() {
+        if let Some(primary) = iface.ipv4_addresses().first() {
             tree.add_child(
                 edit,
                 &format!("set ip {} {}", primary.addr(), primary.mask()),
@@ -3164,10 +3184,10 @@ fn emit_interfaces(
                 false,
             )?;
         }
-        if iface.ipv4_addresses.len() > 1 {
+        if iface.ipv4_addresses().len() > 1 {
             tree.add_child(edit, "set secondary-IP enable", false, false)?;
             let sec = tree.add_child(edit, "config secondaryip", false, false)?;
-            for (idx, extra) in iface.ipv4_addresses.iter().skip(1).enumerate() {
+            for (idx, extra) in iface.ipv4_addresses().iter().skip(1).enumerate() {
                 let sec_edit = tree.add_child(sec, &format!("edit {}", idx + 1), false, false)?;
                 tree.add_child(
                     sec_edit,
@@ -3177,7 +3197,7 @@ fn emit_interfaces(
                 )?;
             }
         }
-        emit_interface_ipv6(tree, edit, &iface.ipv6_addresses)?;
+        emit_interface_ipv6(tree, edit, iface.ipv6_addresses())?;
         if let Some(desc) = &iface.description {
             tree.add_child(edit, &format!("set description \"{desc}\""), false, false)?;
         }
@@ -3747,9 +3767,9 @@ fn lower_router_prefix_list(
 
         if saw_rule || tree.arena[edit_id].children.is_empty() {
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::PrefixList, &name));
-            model.prefix_lists.insert(name, pl);
+            model.policy_mut().prefix_lists.insert(name, pl);
         }
     }
 }
@@ -3906,10 +3926,10 @@ fn lower_router_route_map(
         }
 
         model
-            .defined_structures
+            .defined_structures_mut()
             .insert(StructureId::new(StructureKind::RoutePolicy, &name));
-        model.structure_references.extend(refs);
-        model.route_policies.insert(name, policy);
+        model.structure_references_mut().extend(refs);
+        model.policy_mut().route_policies.insert(name, policy);
     }
 }
 
@@ -4119,16 +4139,16 @@ fn lower_vpn_ipsec_phase1(
         }
         let name = scope_vdom_name(vdom, raw_name);
         model
-            .defined_structures
+            .defined_structures_mut()
             .insert(StructureId::new(StructureKind::Interface, &name));
         let iface = model
             .interfaces
             .entry(name.clone())
             .or_insert_with(|| NeutralInterface::new(&name));
-        if iface.vrf.is_none()
+        if iface.vrf().is_none()
             && let Some(v) = vdom
         {
-            iface.vrf = Some(v.to_string());
+            iface.l3_mut().vrf = Some(v.to_string());
         }
         let mut tunnel = iface.tunnel.take().unwrap_or_default();
         let mut refs: Vec<StructureRef> = Vec::new();
@@ -4149,7 +4169,7 @@ fn lower_vpn_ipsec_phase1(
             tunnel.ipsec_profile = Some(name);
         }
         iface.tunnel = Some(tunnel);
-        model.structure_references.extend(refs);
+        model.structure_references_mut().extend(refs);
     }
 }
 
@@ -4163,7 +4183,7 @@ fn lower_ipsec_phase1_leaf(
     if let Some(rest) = text.strip_prefix("set interface ") {
         let underlay = strip_quotes(rest);
         if !underlay.is_empty() {
-            iface.bundle_id = Some(underlay.to_string());
+            iface.set_bundle_id(underlay.to_string());
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Interface, underlay),
                 context: format!("vpn ipsec phase1 {vpn_name} interface"),
@@ -4251,7 +4271,7 @@ fn lower_vpn_ipsec_phase2(
         }
 
         if let Some(p1) = phase1_name {
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Interface, &p1),
                 context: format!("vpn ipsec phase2 {raw_name} phase1name"),
                 line_text: Some(format!("set phase1name \"{p1}\"")),
@@ -4260,7 +4280,9 @@ fn lower_vpn_ipsec_phase2(
                 .interfaces
                 .entry(p1.clone())
                 .or_insert_with(|| NeutralInterface::new(&p1));
-            let tunnel = iface.tunnel.get_or_insert_with(TunnelConfig::default);
+            let tunnel = iface
+                .tunnel
+                .get_or_insert_with(|| Box::new(TunnelConfig::default()));
             if tunnel.ipsec_profile.is_none() {
                 tunnel.ipsec_profile = proposal.or_else(|| Some(raw_name.to_string()));
             }
@@ -4345,9 +4367,10 @@ fn lower_firewall_service_custom(
                 consumed.mark(id);
             }
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::ServiceObjectGroup, &name));
             model
+                .security_mut()
                 .service_object_groups
                 .insert(name, std::sync::Arc::new(group));
         }
@@ -4388,6 +4411,7 @@ fn lower_system_sdwan(
 
     for (zname, ifaces) in zone_members {
         let zone = model
+            .security_mut()
             .security_zones
             .entry(zname.clone())
             .or_insert_with(|| SecurityZone::new(&zname));
@@ -4498,12 +4522,12 @@ fn lower_router_policy(
             if let Some(dev) = input_dev
                 && let Some(iface) = model.interfaces.get_mut(&dev)
             {
-                iface.pbr_policy = Some(policy_name.clone());
+                iface.security_mut().pbr_policy = Some(policy_name.clone());
             }
         }
     }
     if !pbr.entries.is_empty() {
-        model.pbr_policies.insert(policy_name, pbr);
+        model.overlays_mut().pbr_policies.insert(policy_name, pbr);
     }
 }
 
@@ -4547,10 +4571,10 @@ fn lower_firewall_central_snat(
         if nat_enabled && (dst_intf.is_some() || pool_name.is_some()) {
             let translated_prefix = pool_name
                 .as_ref()
-                .and_then(|p| model.nat_pools.get(p))
+                .and_then(|p| model.nat_pools().and_then(|m| m.get(p)))
                 .and_then(|pool| Ipv4Prefix::new(pool.start_ip, pool.prefix_len).ok())
                 .map(IpPrefix::V4);
-            model.nat_rules.push(NatRule {
+            model.security_mut().nat_rules.push(NatRule {
                 name,
                 direction: NatDirection::Source,
                 kind: NatKind::DynamicPool,

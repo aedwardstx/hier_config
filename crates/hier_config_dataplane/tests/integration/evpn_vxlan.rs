@@ -12,9 +12,12 @@ use std::net::{IpAddr, Ipv4Addr};
 
 fn routed_iface(name: &str, ipv4: &str, vrf: Option<&str>) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Routed);
-    iface.vrf = vrf.map(str::to_string);
-    iface.ipv4_addresses.push(ipv4.parse().expect("valid ipv4"));
+    iface.l2_mut().mode = Some(SwitchportMode::Routed);
+    iface.l3_mut().vrf = vrf.map(str::to_string);
+    iface
+        .l3_mut()
+        .ipv4_addresses
+        .push(ipv4.parse().expect("valid ipv4"));
     iface
 }
 
@@ -39,6 +42,7 @@ fn build_leaf(
             import_route_targets: BTreeSet::from([l3_rt.to_string()]),
             export_route_targets: BTreeSet::from([l3_rt.to_string()]),
             max_ecmp_paths: None,
+            leak_policy: None,
         },
     );
 
@@ -56,7 +60,7 @@ fn build_leaf(
     );
 
     // Underlay reachability to remote VTEP loopback.
-    cfg.static_routes.push(StaticRoute {
+    cfg.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: remote_loopback_prefix.parse().expect("valid prefix"),
         next_hop: StaticRouteNextHop::Ip {
@@ -76,14 +80,14 @@ fn build_leaf(
     l2_vni.source_interface = Some("Loopback1".to_string());
     l2_vni.import_rts.insert(l2_rt.to_string());
     l2_vni.export_rts.insert(l2_rt.to_string());
-    cfg.vxlan_vnis.insert(10010, l2_vni);
+    cfg.overlays_mut().vxlan_vnis.insert(10010, l2_vni);
 
     // L3 VNI 50001 for TENANT_A symmetric IRB.
     let mut l3_vni = VxlanVniConfig::l3(50001, "TENANT_A");
     l3_vni.source_interface = Some("Loopback1".to_string());
     l3_vni.import_rts.insert(l3_rt.to_string());
     l3_vni.export_rts.insert(l3_rt.to_string());
-    cfg.vxlan_vnis.insert(50001, l3_vni);
+    cfg.overlays_mut().vxlan_vnis.insert(50001, l3_vni);
 
     if let Some((mac, host_ip)) = local_mac {
         let vtep_ip: IpAddr = loopback_ip
@@ -92,15 +96,17 @@ fn build_leaf(
             .expect("ip")
             .parse()
             .expect("valid vtep ip");
-        cfg.local_evpn_type2_routes.push(EvpnType2Route {
-            vni: 10010,
-            mac: mac.to_string(),
-            ip: Some(host_ip),
-            vtep_ip,
-            route_distinguisher: String::new(),
-            route_targets: BTreeSet::new(),
-            origin_node: String::new(),
-        });
+        cfg.overlays_mut()
+            .local_evpn_type2_routes
+            .push(EvpnType2Route {
+                vni: 10010,
+                mac: mac.to_string(),
+                ip: Some(host_ip),
+                vtep_ip,
+                route_distinguisher: String::new(),
+                route_targets: BTreeSet::new(),
+                origin_node: String::new(),
+            });
     }
 
     cfg
@@ -238,7 +244,7 @@ fn build_l2_vtep_snapshot(
             l2_vni.source_interface = Some("Loopback0".to_string());
             l2_vni.import_rts.insert(rt.clone());
             l2_vni.export_rts.insert(rt);
-            cfg.vxlan_vnis.insert(vni, l2_vni);
+            cfg.overlays_mut().vxlan_vnis.insert(vni, l2_vni);
         }
 
         snapshot = snapshot.with_device(

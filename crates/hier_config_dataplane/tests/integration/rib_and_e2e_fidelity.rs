@@ -97,10 +97,10 @@ const fn tcp_v6_flow(src: Ipv6Addr, dst: Ipv6Addr) -> Flow {
 fn make_iface(name: &str, v4_addrs: &[&str], v6_addrs: &[&str]) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
     for a in v4_addrs {
-        iface.ipv4_addresses.push(v4(a));
+        iface.l3_mut().ipv4_addresses.push(v4(a));
     }
     for a in v6_addrs {
-        iface.ipv6_addresses.push(v6(a));
+        iface.l3_mut().ipv6_addresses.push(v6(a));
     }
     iface
 }
@@ -109,7 +109,7 @@ fn attach_ospfv3(iface: &mut NeutralInterface, area: u32, cost: u32, passive: bo
     let mut cfg = Ospfv3InterfaceConfig::new("1", area);
     cfg.cost = Some(cost);
     cfg.passive = passive;
-    iface.ospfv3 = Some(cfg);
+    iface.protocols_mut().ospfv3 = Some(cfg);
 }
 
 fn make_static(
@@ -155,7 +155,7 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
     let name = format!("spine{spine_idx}");
     let peer_idx = if spine_idx == 1 { 2u8 } else { 1u8 };
     let mut cfg = NeutralConfig::new();
-    cfg.hostname = Some(name);
+    cfg.system.hostname = Some(name);
 
     // Loopback0 (dual-stack)
     let lo_v4 = format!("10.0.0.{spine_idx}/32");
@@ -230,20 +230,20 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
             area: 0,
         });
     }
-    cfg.ospf_processes.push(ospf);
+    cfg.routing.ospf_processes.push(ospf);
 
     // OSPFv3 IPv6 process across the whole fabric
     let mut ospfv3 = Ospfv3Process::new("1");
     ospfv3.router_id = Some(Ipv4Addr::new(10, 0, 0, spine_idx));
-    cfg.ospfv3_processes.push(ospfv3);
+    cfg.routing.ospfv3_processes.push(ospfv3);
 
     // Route policies on spine1 for WAN1 import (sets LP 250 and tag 77 on 198.51.100.0/24)
     if spine_idx == 1 {
-        cfg.prefix_lists.insert(
+        cfg.policy_mut().prefix_lists.insert(
             "PL_WAN_PREF".to_string(),
             permit_prefix_list("PL_WAN_PREF", &["198.51.100.0/24"]),
         );
-        cfg.route_policies.insert(
+        cfg.policy_mut().route_policies.insert(
             "FROM_WAN1".to_string(),
             RoutePolicy {
                 name: "FROM_WAN1".to_string(),
@@ -303,7 +303,7 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
     }
     bgp.neighbors.insert(wan_ip, wan_nbr);
 
-    cfg.bgp_processes.push(bgp);
+    cfg.routing.bgp_processes.push(bgp);
     NeutralDeviceConfig::from_model(cfg)
 }
 
@@ -311,7 +311,7 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
 fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
     let name = format!("leaf{leaf_idx}");
     let mut cfg = NeutralConfig::new();
-    cfg.hostname = Some(name);
+    cfg.system.hostname = Some(name);
 
     // Multi-VRF: TENANT VRF alongside default
     cfg.vrfs.insert(
@@ -350,13 +350,13 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
     let tenant_v4 = format!("10.20.{leaf_idx}.1/24");
     let tenant_v6 = format!("2001:db8:200:{leaf_idx}::1/64");
     let mut eth4 = make_iface("Ethernet4", &[&tenant_v4], &[&tenant_v6]);
-    eth4.vrf = Some(TENANT_VRF.to_string());
+    eth4.l3_mut().vrf = Some(TENANT_VRF.to_string());
     cfg.interfaces.insert("Ethernet4".to_string(), eth4);
 
     // OSPFv3 on all leaves for dual-stack IPv6 ECMP
     let mut ospfv3 = Ospfv3Process::new("1");
     ospfv3.router_id = Some(Ipv4Addr::new(10, 0, 1, leaf_idx));
-    cfg.ospfv3_processes.push(ospfv3);
+    cfg.routing.ospfv3_processes.push(ospfv3);
 
     // Special routes on leaf1 for AD precedence, Null0 discard, recursive static, and VRF leak:
     if leaf_idx == 1 {
@@ -367,10 +367,10 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
             prefix: v4("10.1.1.0/30"),
             area: 0,
         });
-        cfg.ospf_processes.push(ospf);
+        cfg.routing.ospf_processes.push(ospf);
 
         // Connected (AD 0) vs Static (AD 1): static for leaf1's connected LAN loses to Connected.
-        cfg.static_routes.push(make_static(
+        cfg.routing.static_routes.push(make_static(
             DEFAULT_VRF,
             "10.10.1.0/24",
             StaticRouteNextHop::Discard,
@@ -379,7 +379,7 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
         ));
 
         // Static (AD 1) vs eBGP (AD 20): static for 192.0.2.128/25 beats eBGP from spine1.
-        cfg.static_routes.push(make_static(
+        cfg.routing.static_routes.push(make_static(
             DEFAULT_VRF,
             "192.0.2.128/25",
             StaticRouteNextHop::Ip {
@@ -390,14 +390,14 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
         ));
 
         // Null0 discard routes (IPv4 + IPv6)
-        cfg.static_routes.push(make_static(
+        cfg.routing.static_routes.push(make_static(
             DEFAULT_VRF,
             "192.0.2.240/28",
             StaticRouteNextHop::Discard,
             None,
             Some(666),
         ));
-        cfg.static_routes.push(make_static(
+        cfg.routing.static_routes.push(make_static(
             DEFAULT_VRF,
             "2001:db8:dead::/48",
             StaticRouteNextHop::Discard,
@@ -406,7 +406,7 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
         ));
 
         // Recursive static route resolving through leaf4's Loopback0 (10.0.1.4/32, ECMP via spine1 & spine2)
-        cfg.static_routes.push(make_static(
+        cfg.routing.static_routes.push(make_static(
             DEFAULT_VRF,
             "192.0.2.192/28",
             StaticRouteNextHop::Ip {
@@ -417,7 +417,7 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
         ));
 
         // Cross-VRF leak: TENANT VRF -> default VRF for Pod 2 host4 subnet (10.10.4.0/24)
-        cfg.static_routes.push(make_static(
+        cfg.routing.static_routes.push(make_static(
             TENANT_VRF,
             "10.10.4.0/24",
             StaticRouteNextHop::NextVrf {
@@ -443,14 +443,14 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
         bgp.neighbors.insert(spine_ip, nbr);
     }
 
-    cfg.bgp_processes.push(bgp);
+    cfg.routing.bgp_processes.push(bgp);
     NeutralDeviceConfig::from_model(cfg)
 }
 
 fn build_wan(wan_idx: u8) -> NeutralDeviceConfig {
     let name = format!("wan{wan_idx}");
     let mut cfg = NeutralConfig::new();
-    cfg.hostname = Some(name);
+    cfg.system.hostname = Some(name);
 
     let lo_v4 = format!("10.0.2.{wan_idx}/32");
     cfg.interfaces.insert(
@@ -502,7 +502,7 @@ fn build_wan(wan_idx: u8) -> NeutralDeviceConfig {
             ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
         }
     };
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         policy_name.clone(),
         RoutePolicy {
             name: policy_name.clone(),
@@ -524,7 +524,7 @@ fn build_wan(wan_idx: u8) -> NeutralDeviceConfig {
     nbr.export_policy = Some(policy_name);
     bgp.neighbors.insert(spine_ip, nbr);
 
-    cfg.bgp_processes.push(bgp);
+    cfg.routing.bgp_processes.push(bgp);
     NeutralDeviceConfig::from_model(cfg)
 }
 
@@ -741,18 +741,18 @@ fn fabric_rib_precedence_bgp_attributes_static_and_vrf_leak() {
 fn collect_local_ips(snap: &NetworkSnapshot, node: &str, vrf: &str) -> BTreeSet<IpAddr> {
     let mut locals = BTreeSet::new();
     if let Some(dev) = snap.device(node) {
-        for iface in dev.model.interfaces.values() {
+        for iface in dev.neutral.interfaces.values() {
             if !iface.enabled {
                 continue;
             }
-            let iface_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
             if iface_vrf != vrf {
                 continue;
             }
-            for p in &iface.ipv4_addresses {
+            for p in iface.ipv4_addresses() {
                 locals.insert(IpAddr::V4(p.addr()));
             }
-            for p in &iface.ipv6_addresses {
+            for p in iface.ipv6_addresses() {
                 locals.insert(IpAddr::V6(p.addr()));
             }
         }
@@ -1113,7 +1113,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
     assert!(
         snap.device("leaf1")
             .expect("orig leaf1")
-            .model
+            .neutral
             .interfaces
             .get("Ethernet1")
             .expect("orig Ethernet1")
@@ -1123,7 +1123,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
         .devices_mut()
         .get_mut("leaf1")
         .expect("leaf1")
-        .model
+        .neutral
         .interfaces
         .get_mut("Ethernet1")
         .expect("Ethernet1")
@@ -1162,7 +1162,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
         .devices_mut()
         .get_mut("leaf1")
         .expect("leaf1")
-        .model
+        .neutral
         .interfaces
         .get_mut("Ethernet2")
         .expect("Ethernet2")
@@ -1210,7 +1210,7 @@ fn fork_with_snapshot_reuses_routing_state_on_acl_only_delta() {
 
     // Mutate only an interface packet-filter ACL on leaf1 Ethernet3 (host1-facing LAN).
     let mut delta = snap;
-    let leaf1 = &mut delta.devices_mut().get_mut("leaf1").expect("leaf1").model;
+    let leaf1 = &mut delta.devices_mut().get_mut("leaf1").expect("leaf1").neutral;
     let deny_h4 = hier_config_ir::AclLine {
         name: None,
         sequence: Some(10),
@@ -1253,7 +1253,7 @@ fn fork_with_snapshot_reuses_routing_state_on_acl_only_delta() {
         tracked: false,
         interface_match: None,
     };
-    leaf1.ipv4_acls.insert(
+    leaf1.security_mut().ipv4_acls.insert(
         "BLOCK_HOST4".to_string(),
         hier_config_ir::IpAccessList {
             name: "BLOCK_HOST4".to_string(),
@@ -1264,6 +1264,7 @@ fn fork_with_snapshot_reuses_routing_state_on_acl_only_delta() {
         .interfaces
         .get_mut("Ethernet3")
         .expect("leaf1 Ethernet3")
+        .security_mut()
         .ingress_ipv4_acl = Some("BLOCK_HOST4".to_string());
 
     let forked = dp.fork_with_snapshot(&delta);
@@ -1320,13 +1321,13 @@ fn fork_with_snapshot_reconverges_on_routing_delta() {
 
     // Mutate routing state on leaf1: shut down Ethernet1 (to spine1) and add a Null0 static route.
     let mut delta = snap;
-    let leaf1 = &mut delta.devices_mut().get_mut("leaf1").expect("leaf1").model;
+    let leaf1 = &mut delta.devices_mut().get_mut("leaf1").expect("leaf1").neutral;
     leaf1
         .interfaces
         .get_mut("Ethernet1")
         .expect("leaf1 Ethernet1")
         .enabled = false;
-    leaf1.static_routes.push(make_static(
+    leaf1.routing.static_routes.push(make_static(
         DEFAULT_VRF,
         "198.18.0.0/24",
         StaticRouteNextHop::Discard,

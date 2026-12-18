@@ -289,7 +289,7 @@ fn apply_oper_status_overrides(
     for (dev_name, iface_name) in down_targets {
         if let Some(iface) = devices
             .get_mut(&dev_name)
-            .and_then(|dev| dev.model.interfaces.get_mut(&iface_name))
+            .and_then(|dev| dev.neutral.interfaces.get_mut(&iface_name))
             && iface.enabled
         {
             iface.enabled = false;

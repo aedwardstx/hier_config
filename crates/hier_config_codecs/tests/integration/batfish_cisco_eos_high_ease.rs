@@ -36,29 +36,29 @@ interface Ethernet4
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
     assert!(
-        ir.model.interfaces["Ethernet1"].enabled,
+        ir.neutral.interfaces["Ethernet1"].enabled,
         "EOS interface without shutdown must default to enabled = true"
     );
     assert!(
-        ir.model.interfaces["Ethernet2"].enabled,
+        ir.neutral.interfaces["Ethernet2"].enabled,
         "bare EOS interface must default to enabled = true"
     );
     assert!(
-        !ir.model.interfaces["Ethernet3"].enabled,
+        !ir.neutral.interfaces["Ethernet3"].enabled,
         "EOS interface with explicit shutdown must have enabled = false"
     );
-    assert!(ir.model.interfaces["Ethernet4"].enabled);
+    assert!(ir.neutral.interfaces["Ethernet4"].enabled);
 
     // Round-trip preserves enabled state.
     let rendered = render_tree(&ir, Platform::AristaEos, RenderMode::Strict).expect("render");
     let ir2 = lower_tree(&rendered.tree).expect("re-lower");
     assert_eq!(
-        ir.model.interfaces["Ethernet1"].enabled,
-        ir2.model.interfaces["Ethernet1"].enabled
+        ir.neutral.interfaces["Ethernet1"].enabled,
+        ir2.neutral.interfaces["Ethernet1"].enabled
     );
     assert_eq!(
-        ir.model.interfaces["Ethernet3"].enabled,
-        ir2.model.interfaces["Ethernet3"].enabled
+        ir.neutral.interfaces["Ethernet3"].enabled,
+        ir2.neutral.interfaces["Ethernet3"].enabled
     );
 }
 
@@ -79,37 +79,40 @@ ip route 10.20.0.0/16 Eth1 192.0.2.2
 ip route 10.30.0.0 255.255.0.0 Ethernet 1 192.0.2.2
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
-    assert_eq!(ir.model.static_routes.len(), 4);
+    assert_eq!(ir.neutral.routing.static_routes.len(), 4);
 
-    assert_eq!(ir.model.static_routes[0].vrf, "default");
+    assert_eq!(ir.neutral.routing.static_routes[0].vrf, "default");
     assert_eq!(
-        ir.model.static_routes[0].next_hop,
+        ir.neutral.routing.static_routes[0].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet1".to_string(),
             address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
         }
     );
 
-    assert_eq!(ir.model.static_routes[1].vrf, "MGMT");
+    assert_eq!(ir.neutral.routing.static_routes[1].vrf, "MGMT");
     assert_eq!(
-        ir.model.static_routes[1].next_hop,
+        ir.neutral.routing.static_routes[1].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Management1".to_string(),
             address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
         }
     );
-    assert_eq!(ir.model.static_routes[1].admin_distance, Some(200));
-    assert_eq!(ir.model.static_routes[1].tag, Some(42));
+    assert_eq!(
+        ir.neutral.routing.static_routes[1].admin_distance,
+        Some(200)
+    );
+    assert_eq!(ir.neutral.routing.static_routes[1].tag, Some(42));
 
     assert_eq!(
-        ir.model.static_routes[2].next_hop,
+        ir.neutral.routing.static_routes[2].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet1".to_string(),
             address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
         }
     );
     assert_eq!(
-        ir.model.static_routes[3].next_hop,
+        ir.neutral.routing.static_routes[3].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet1".to_string(),
             address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
@@ -128,7 +131,11 @@ ip access-list EDGE_IN
    40 deny ip any any ttl range 1 10 tracked log
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
-    let acl = ir.model.ipv4_acls.get("EDGE_IN").expect("EDGE_IN ACL");
+    let acl = ir
+        .neutral
+        .ipv4_acls()
+        .and_then(|m| m.get("EDGE_IN"))
+        .expect("EDGE_IN ACL");
     assert_eq!(
         acl.lines.len(),
         4,
@@ -164,31 +171,34 @@ ip route 10.3.0.0 255.255.255.0 permanent
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
     assert_eq!(
-        ir.model.static_routes.len(),
+        ir.neutral.routing.static_routes.len(),
         3,
         "3 valid permanent routes must parse and invalid 'permanent' as target must be rejected"
     );
     assert_eq!(
-        ir.model.static_routes[0].next_hop,
+        ir.neutral.routing.static_routes[0].next_hop,
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         }
     );
     assert_eq!(
-        ir.model.static_routes[1].next_hop,
+        ir.neutral.routing.static_routes[1].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "GigabitEthernet0/0".to_string(),
             address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
         }
     );
-    assert_eq!(ir.model.static_routes[1].admin_distance, Some(200));
     assert_eq!(
-        ir.model.static_routes[2].next_hop,
+        ir.neutral.routing.static_routes[1].admin_distance,
+        Some(200)
+    );
+    assert_eq!(
+        ir.neutral.routing.static_routes[2].next_hop,
         StaticRouteNextHop::Discard
     );
 
     // Ensure no route misparsed "permanent" as an interface name.
-    for route in &ir.model.static_routes {
+    for route in &ir.neutral.routing.static_routes {
         if let StaticRouteNextHop::Interface { interface }
         | StaticRouteNextHop::InterfaceAndIp { interface, .. } = &route.next_hop
         {
@@ -213,9 +223,10 @@ router isis CORE
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
     let referenced_rms: Vec<&str> = ir
-        .model
+        .neutral
         .structure_references
         .iter()
+        .flat_map(|v| v.iter())
         .filter(|r| r.target.kind == StructureKind::RoutePolicy)
         .map(|r| r.target.name.as_str())
         .collect();
@@ -245,24 +256,25 @@ ip nat inside source route-map NAT_RM pool PUB_POOL overload reversible
 ip nat inside source route-map NAT_RM pool PUB_POOL vrf CUST reversible
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert_eq!(ir.model.nat_rules.len(), 2);
+    assert_eq!(ir.neutral.nat_rules().len(), 2);
 
-    let r0 = &ir.model.nat_rules[0];
+    let r0 = &ir.neutral.nat_rules()[0];
     assert_eq!(r0.direction, NatDirection::Source);
     assert_eq!(r0.kind, NatKind::DynamicPool);
     assert_eq!(r0.pool_name.as_deref(), Some("PUB_POOL"));
     assert!(r0.overload);
     assert_eq!(r0.vrf, None);
 
-    let r1 = &ir.model.nat_rules[1];
+    let r1 = &ir.neutral.nat_rules()[1];
     assert_eq!(r1.pool_name.as_deref(), Some("PUB_POOL"));
     assert!(!r1.overload);
     assert_eq!(r1.vrf.as_deref(), Some("CUST"));
 
     assert!(
-        ir.model
+        ir.neutral
             .structure_references
             .iter()
+            .flat_map(|v| v.iter())
             .any(|r| { r.target == StructureId::new(StructureKind::RoutePolicy, "NAT_RM") }),
         "NAT route-map reference must be recorded"
     );
@@ -295,7 +307,8 @@ end-policy
 ";
     let ir = lower_raw(Platform::CiscoXr, cfg);
     let rt_set = ir
-        .model
+        .neutral
+        .policy
         .community_lists
         .get("RT_4BYTE")
         .expect("RT_4BYTE extcommunity-set must be parsed");
@@ -310,11 +323,12 @@ end-policy
     assert!(flat_rts.contains(&"rt:16:32"));
 
     assert!(
-        ir.model.prefix_lists.contains_key("AFTER_EXTCOMM"),
+        ir.neutral.policy.prefix_lists.contains_key("AFTER_EXTCOMM"),
         "prefix-set following extcommunity-set must not be dropped"
     );
     let rp = ir
-        .model
+        .neutral
+        .policy
         .route_policies
         .get("MATCH_RT")
         .expect("route-policy following extcommunity-set must not be dropped");
@@ -342,7 +356,8 @@ router bgp 65001
 ";
     let ir = lower_raw(Platform::CiscoXr, cfg);
     let default_bgp = ir
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter()
         .find(|p| p.vrf == "default")
@@ -351,7 +366,8 @@ router bgp 65001
     assert!(!default_bgp.redistribute_connected);
 
     let vrf_bgp = ir
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter()
         .find(|p| p.vrf == "CUST_A")
@@ -363,7 +379,8 @@ router bgp 65001
     let rendered = render_tree(&ir, Platform::CiscoXr, RenderMode::Strict).expect("render");
     let ir2 = lower_tree(&rendered.tree).expect("re-lower");
     let vrf_bgp2 = ir2
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter()
         .find(|p| p.vrf == "CUST_A")
@@ -392,7 +409,8 @@ end-policy
 ";
     let ir = lower_raw(Platform::CiscoXr, cfg);
     let ps = ir
-        .model
+        .neutral
+        .policy
         .prefix_lists
         .get("DEFAULT_DUAL_STACK")
         .expect("mixed IPv4/IPv6 prefix-set");
@@ -401,7 +419,8 @@ end-policy
     assert!(matches!(ps.entries[1].prefix, IpPrefix::V6(_)));
 
     let inline_ps = ir
-        .model
+        .neutral
+        .policy
         .prefix_lists
         .get("INLINE_DUAL_STACK")
         .expect("inline comma-separated dual-stack prefix-set");
@@ -410,7 +429,8 @@ end-policy
     assert_eq!(inline_ps.entries[1].max_prefix_len, Some(48));
 
     let rp = ir
-        .model
+        .neutral
+        .policy
         .route_policies
         .get("ALLOW_DEFAULT")
         .expect("dual-stack route-policy");
@@ -439,7 +459,10 @@ object-group service WEB_PORTS tcp
 access-list outside_in extended permit tcp any4 host 192.0.2.10 object-group WEB_PORTS
 ";
     let model = parse_cisco_asa_config(cfg);
-    let acl = model.ipv4_acls.get("outside_in").expect("outside_in ACL");
+    let acl = model
+        .ipv4_acls()
+        .and_then(|m| m.get("outside_in"))
+        .expect("outside_in ACL");
     assert_eq!(acl.lines.len(), 1);
     let line = &acl.lines[0];
     assert_eq!(line.protocol, IpProtocol::Tcp);
@@ -479,16 +502,12 @@ access-list dmz_out extended permit tcp any4 any4 eq https
 ";
     let model = parse_cisco_asa_config(cfg);
     assert_eq!(
-        model.interfaces["Port-channel1"]
-            .ingress_ipv4_acl
-            .as_deref(),
+        model.interfaces["Port-channel1"].ingress_ipv4_acl(),
         Some("inside_in"),
         "case-insensitive nameif access-group must bind onto Port-channel1"
     );
     assert_eq!(
-        model.interfaces["Port-channel1.100"]
-            .egress_ipv4_acl
-            .as_deref(),
+        model.interfaces["Port-channel1.100"].egress_ipv4_acl(),
         Some("dmz_out"),
         "subinterface nameif access-group must bind onto Port-channel1.100"
     );
@@ -512,7 +531,10 @@ object-group protocol TCP_UDP_ICMP
 access-list outside_in extended permit object-group TCP_UDP_ICMP any4 host 192.0.2.53 eq domain
 ";
     let model = parse_cisco_asa_config(cfg);
-    let acl = model.ipv4_acls.get("outside_in").expect("outside_in ACL");
+    let acl = model
+        .ipv4_acls()
+        .and_then(|m| m.get("outside_in"))
+        .expect("outside_in ACL");
     assert_eq!(
         acl.lines.len(),
         3,
@@ -545,14 +567,20 @@ access-list vpn_in extended permit object ip any4 any4
     let model = parse_cisco_asa_config(cfg);
     for builtin in ["icmp", "tcp", "udp", "ip", "esp", "ah", "gre"] {
         assert!(
-            model.service_object_groups.contains_key(builtin),
+            model
+                .security
+                .as_deref()
+                .is_some_and(|s| s.service_object_groups.contains_key(builtin)),
             "built-in ASA service object '{builtin}' must be pre-populated"
         );
         assert!(
-            model.defined_structures.contains(&StructureId::new(
-                StructureKind::ServiceObjectGroup,
-                builtin
-            )),
+            model
+                .defined_structures
+                .as_deref()
+                .is_some_and(|s| s.contains(&StructureId::new(
+                    StructureKind::ServiceObjectGroup,
+                    builtin
+                ))),
             "built-in ASA service object '{builtin}' must be in defined_structures"
         );
     }
@@ -561,15 +589,24 @@ access-list vpn_in extended permit object ip any4 any4
     let undefined: Vec<&StructureId> = model
         .structure_references
         .iter()
+        .flat_map(|v| v.iter())
         .map(|r| &r.target)
-        .filter(|t| !model.defined_structures.contains(t))
+        .filter(|t| {
+            !model
+                .defined_structures
+                .as_deref()
+                .is_some_and(|s| s.contains(t))
+        })
         .collect();
     assert!(
         undefined.is_empty(),
         "built-in service object references must not be flagged undefined: {undefined:?}"
     );
 
-    let acl = model.ipv4_acls.get("vpn_in").expect("vpn_in ACL");
+    let acl = model
+        .ipv4_acls()
+        .and_then(|m| m.get("vpn_in"))
+        .expect("vpn_in ACL");
     let protos: Vec<IpProtocol> = acl.lines.iter().map(|l| l.protocol).collect();
     assert_eq!(
         protos,

@@ -16,8 +16,7 @@ use hier_config_dataplane::{
     classify_tc_qos,
 };
 use hier_config_ir::{
-    LinuxRuleAction, NatDirection, NeutralConfig, NeutralDeviceConfig, TcAction, TcDirection,
-    TcQdiscKind,
+    LinuxRuleAction, NatDirection, NeutralDeviceConfig, TcAction, TcDirection, TcQdiscKind,
 };
 use hier_config_topology::NetworkSnapshot;
 
@@ -47,14 +46,12 @@ const fn udp_flow(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16) -> Flow 
     }
 }
 
-fn add_device(snapshot: &mut NetworkSnapshot, name: &str, mut model: NeutralConfig) {
-    model.hostname = Some(name.to_string());
-    snapshot
-        .devices_mut()
-        .insert(name.to_string(), NeutralDeviceConfig::from_model(model));
+fn add_device(snapshot: &mut NetworkSnapshot, name: &str, mut dev: NeutralDeviceConfig) {
+    dev.neutral.system.hostname = Some(name.to_string());
+    snapshot.devices_mut().insert(name.to_string(), dev);
 }
 
-fn build_multi_table_dataplane() -> (NeutralConfig, Dataplane) {
+fn build_multi_table_dataplane() -> (NeutralDeviceConfig, Dataplane) {
     let r1_cfg = "\
 # Interfaces
 ip addr add 192.0.2.1/24 dev eth0
@@ -100,16 +97,26 @@ COMMIT
 #[test]
 fn iptables_mangle_mark_and_ip_rule_roundtrip_and_routing() {
     let (r1, dp) = build_multi_table_dataplane();
-    assert_eq!(r1.linux_policy_rules.len(), 4);
-    assert_eq!(r1.linux_mangle_rules.len(), 1);
-    assert_eq!(r1.nat_rules.len(), 1);
+    let r1_ext = r1.vendor_ext.as_deref().expect("linux ext").data();
+    assert_eq!(r1_ext.linux_policy_rules.len(), 4);
+    assert_eq!(r1_ext.linux_mangle_rules.len(), 1);
+    assert_eq!(r1.neutral.nat_rules().len(), 1);
 
     let emitted = emit_linux_network_config(&r1);
     assert!(emitted.contains("ip rule add pref 100 fwmark 0x10 iif eth0 lookup wan2"));
     assert!(emitted.contains("-j MARK --set-mark 0x10"));
     assert!(emitted.contains("ip route add 0.0.0.0/0 via 203.0.113.2 dev eth2 table wan2"));
     let reparsed = parse_linux_network_config(&emitted).expect("emitted config reparses");
-    assert_eq!(reparsed.linux_policy_rules.len(), 4);
+    assert_eq!(
+        reparsed
+            .vendor_ext
+            .as_deref()
+            .expect("linux ext")
+            .data()
+            .linux_policy_rules
+            .len(),
+        4
+    );
 
     // HTTPS flow -> marked 0x10 -> lookup wan2 -> isp2 + SNAT.
     let https = tcp_flow(
@@ -170,7 +177,7 @@ fn ip_rule_fallback_blackhole_and_unreachable() {
     assert_eq!(unreach_traces[0].disposition, FlowDisposition::NoRoute);
 }
 
-fn build_tc_flower_dataplane() -> (NeutralConfig, Dataplane) {
+fn build_tc_flower_dataplane() -> (NeutralDeviceConfig, Dataplane) {
     let r1_cfg = "\
 ip addr add 192.0.2.1/24 dev eth0
 ip addr add 198.51.100.1/24 dev eth1
@@ -202,8 +209,9 @@ tc filter add dev eth0 ingress protocol ip pref 40 flower ip_proto tcp dst_port 
 #[test]
 fn tc_flower_drop_and_mirred_redirect() {
     let (r1, dp) = build_tc_flower_dataplane();
-    assert_eq!(r1.linux_tc.qdiscs[0].kind, TcQdiscKind::Clsact);
-    assert_eq!(r1.linux_tc.filters.len(), 4);
+    let r1_tc = &r1.vendor_ext.as_deref().expect("linux ext").data().linux_tc;
+    assert_eq!(r1_tc.qdiscs[0].kind, TcQdiscKind::Clsact);
+    assert_eq!(r1_tc.filters.len(), 4);
 
     let emitted = emit_linux_network_config(&r1);
     assert!(emitted.contains("tc qdisc add dev eth0 clsact"));
@@ -346,14 +354,20 @@ tc qdisc add dev eth0 root handle 1: netem delay 25ms loss 1.5%
 tc filter add dev eth0 egress protocol ip pref 5 flower src_ip 192.0.2.0/24 action police rate 10mbit conform-exceed drop
 ";
     let model = parse_linux_network_config(snippet).expect("valid netns+netem snippet");
-    assert!(model.vrfs.contains_key("tenant_a"));
-    assert_eq!(model.interfaces["eth0"].vrf.as_deref(), Some("tenant_a"));
-    assert!(!model.interfaces["eth1"].enabled);
-    assert_eq!(model.linux_tc.qdiscs[0].kind, TcQdiscKind::Netem);
-    assert_eq!(model.linux_tc.qdiscs[0].delay_ms, Some(25));
-    assert_eq!(model.linux_tc.qdiscs[0].loss_pct_x100, Some(150));
+    assert!(model.neutral.vrfs.contains_key("tenant_a"));
+    assert_eq!(model.neutral.interfaces["eth0"].vrf(), Some("tenant_a"));
+    assert!(!model.neutral.interfaces["eth1"].enabled);
+    let tc = &model
+        .vendor_ext
+        .as_deref()
+        .expect("linux ext")
+        .data()
+        .linux_tc;
+    assert_eq!(tc.qdiscs[0].kind, TcQdiscKind::Netem);
+    assert_eq!(tc.qdiscs[0].delay_ms, Some(25));
+    assert_eq!(tc.qdiscs[0].loss_pct_x100, Some(150));
     assert!(matches!(
-        model.linux_tc.filters[0].actions[0],
+        tc.filters[0].actions[0],
         TcAction::Police {
             rate_bps: 10_000_000,
             exceed_drop: true
@@ -364,9 +378,17 @@ tc filter add dev eth0 egress protocol ip pref 5 flower src_ip 192.0.2.0/24 acti
     assert!(emitted.contains("netem delay 25ms loss 1.50%"));
     assert!(emitted.contains("action police rate 10mbit conform-exceed drop"));
 
-    let json = model.to_json(false).expect("serialize NeutralConfig");
-    let roundtripped: NeutralConfig = serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(roundtripped.linux_tc, model.linux_tc);
+    let json = model.to_json(false).expect("serialize NeutralDeviceConfig");
+    let roundtripped: NeutralDeviceConfig = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(
+        roundtripped
+            .vendor_ext
+            .as_deref()
+            .expect("linux ext")
+            .data()
+            .linux_tc,
+        *tc
+    );
     let _ = LinuxRuleAction::Blackhole;
 }
 
@@ -384,9 +406,18 @@ nft add rule ip nat postrouting oifname \"eth0\" ip saddr 192.0.2.0/24 masquerad
 nft add rule inet filter input iifname \"eth0\" ip saddr 192.0.2.99/32 drop
 ";
     let model = parse_linux_network_config(snippet).expect("valid nftables snippet");
-    assert_eq!(model.linux_mangle_rules[0].set_mark, Some(0x42));
-    assert_eq!(model.nat_rules.len(), 2);
-    assert!(model.ipv4_acls.contains_key("nft_input"));
+    assert_eq!(
+        model
+            .vendor_ext
+            .as_deref()
+            .expect("linux ext")
+            .data()
+            .linux_mangle_rules[0]
+            .set_mark,
+        Some(0x42)
+    );
+    assert_eq!(model.neutral.nat_rules().len(), 2);
+    assert!(model.neutral.ipv4_acls_or_empty().contains_key("nft_input"));
 
     let emitted = emit_linux_network_config(&model);
     assert!(emitted.contains("-j MASQUERADE"));

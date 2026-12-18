@@ -74,6 +74,7 @@ impl PlatformCodec for AristaEosCodec {
     fn lower(
         &self,
         canonical_tree: &Tree,
+        vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
         consumed: &mut ConsumedNodes,
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
@@ -87,6 +88,7 @@ impl PlatformCodec for AristaEosCodec {
                 canonical_tree,
                 child_id,
                 &mut model,
+                vendor_ext,
                 consumed,
                 &mut ip_routing_vrf_nodes,
                 &mut no_ip_routing_vrf_nodes,
@@ -125,7 +127,6 @@ impl PlatformCodec for AristaEosCodec {
             canonicalize_eos_interface_name,
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
-        crate::aaa_snmp_codecs::lower_cisco_aaa_snmp(canonical_tree, &mut model, consumed);
 
         for (node_id, vrf_name) in ip_routing_vrf_nodes {
             model
@@ -136,9 +137,9 @@ impl PlatformCodec for AristaEosCodec {
                     ..NeutralVrf::default()
                 });
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::Vrf, vrf_name.clone()));
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, vrf_name.clone()),
                 context: format!("ip routing vrf {vrf_name}"),
                 line_text: Some(format!("ip routing vrf {vrf_name}")),
@@ -154,9 +155,9 @@ impl PlatformCodec for AristaEosCodec {
                     ..NeutralVrf::default()
                 });
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::Vrf, vrf_name.clone()));
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, vrf_name.clone()),
                 context: format!("no ip routing vrf {vrf_name}"),
                 line_text: Some(format!("no ip routing vrf {vrf_name}")),
@@ -164,24 +165,31 @@ impl PlatformCodec for AristaEosCodec {
             consumed.mark(node_id);
         }
 
-        if !model.route_policies.is_empty() {
+        if !model.policy.route_policies.is_empty() {
             model.policy_vendor_semantics =
                 Some(hier_config_ir::PolicyVendorSemantics::arista_eos());
         }
-        model.structure_references.sort_by(|a, b| {
+        model.structure_references_mut().sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
         });
 
         Ok(model)
     }
 
-    fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError> {
+    #[allow(clippy::too_many_lines)]
+    fn emit(
+        &self,
+        model: &NeutralConfig,
+        vendor_ext: Option<&hier_config_ir::VendorExtension>,
+    ) -> Result<Tree, RenderError> {
         let mut tree = Tree::for_platform(Platform::AristaEos);
 
-        if let Some(hostname) = &model.hostname {
+        if let Some(hostname) = &model.system.hostname {
             tree.add_child(tree.root, &format!("hostname {hostname}"), false, false)?;
         }
-        if let Some(varp_mac) = &model.varp_virtual_router_mac {
+        if let Some(varp_mac) =
+            vendor_ext.and_then(|ve| ve.data().varp_virtual_router_mac.as_deref())
+        {
             tree.add_child(
                 tree.root,
                 &format!("ip virtual-router mac-address {varp_mac}"),
@@ -190,18 +198,25 @@ impl PlatformCodec for AristaEosCodec {
             )?;
         }
 
-        crate::aaa_snmp_codecs::emit_cisco_aaa_snmp(&mut tree, model)?;
-        emit_eos_tacacs_groups(&mut tree, model)?;
-
-        emit_vlans(&mut tree, &model.vlans)?;
+        if let Some(vlans) = model.vlans() {
+            emit_vlans(&mut tree, vlans)?;
+        }
         emit_stp_global(&mut tree, model, true)?;
         emit_vrfs(&mut tree, &model.vrfs)?;
-        emit_ipv4_acls(&mut tree, &model.ipv4_acls)?;
-        emit_ipv6_acls(&mut tree, &model.ipv6_acls)?;
-        emit_prefix_lists(&mut tree, &model.prefix_lists)?;
-        emit_community_lists(&mut tree, &model.community_lists)?;
-        emit_as_path_lists(&mut tree, &model.as_path_lists)?;
-        emit_route_policies(&mut tree, &model.route_policies, &model.community_lists)?;
+        if let Some(acls) = model.ipv4_acls() {
+            emit_ipv4_acls(&mut tree, acls)?;
+        }
+        if let Some(acls) = model.ipv6_acls() {
+            emit_ipv6_acls(&mut tree, acls)?;
+        }
+        emit_prefix_lists(&mut tree, &model.policy.prefix_lists)?;
+        emit_community_lists(&mut tree, &model.policy.community_lists)?;
+        emit_as_path_lists(&mut tree, &model.policy.as_path_lists)?;
+        emit_route_policies(
+            &mut tree,
+            &model.policy.route_policies,
+            &model.policy.community_lists,
+        )?;
         crate::ospf_vrf_codecs::emit_ios_eos_bfd_templates(&mut tree, model, false)?;
         emit_interfaces(&mut tree, model)?;
         emit_eos_vxlan(&mut tree, model)?;
@@ -210,7 +225,9 @@ impl PlatformCodec for AristaEosCodec {
         let routed_vrfs = ipv4_routed_vrfs(model);
         let explicit_ip_routing_vrfs: BTreeSet<&str> = model
             .structure_references
-            .iter()
+            .as_deref()
+            .into_iter()
+            .flatten()
             .filter_map(|r| {
                 if r.target.kind == StructureKind::Vrf
                     && r.context == format!("ip routing vrf {}", r.target.name)
@@ -223,7 +240,9 @@ impl PlatformCodec for AristaEosCodec {
             .collect();
         let no_ip_routing_vrfs: BTreeSet<&str> = model
             .structure_references
-            .iter()
+            .as_deref()
+            .into_iter()
+            .flatten()
             .filter_map(|r| {
                 if r.target.kind == StructureKind::Vrf
                     && r.context == format!("no ip routing vrf {}", r.target.name)
@@ -254,15 +273,20 @@ impl PlatformCodec for AristaEosCodec {
             }
         }
 
-        emit_ospf_processes(&mut tree, &model.ospf_processes, model)?;
+        emit_ospf_processes(&mut tree, &model.routing.ospf_processes, model)?;
         crate::ipv6_routing_codecs::emit_ios_eos_ospfv3_processes(&mut tree, model, false)?;
-        emit_isis_processes(&mut tree, &model.isis_processes)?;
+        emit_isis_processes(&mut tree, &model.routing.isis_processes)?;
         crate::eigrp_rip_codecs::emit_eigrp_and_rip_processes(&mut tree, model, false)?;
-        emit_bgp_processes(&mut tree, &model.bgp_processes, &model.vxlan_vnis)?;
-        emit_eos_track_objects(&mut tree, &model.track_objects)?;
-        emit_static_routes(&mut tree, &model.static_routes)?;
+        let empty_vnis = BTreeMap::new();
+        emit_bgp_processes(
+            &mut tree,
+            &model.routing.bgp_processes,
+            model.vxlan_vnis().unwrap_or(&empty_vnis),
+        )?;
+        emit_eos_track_objects(&mut tree, &model.routing.track_objects)?;
+        emit_static_routes(&mut tree, &model.routing.static_routes)?;
         emit_policy_fwd(&mut tree, model)?;
-        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
 
         Ok(tree)
     }
@@ -732,6 +756,7 @@ fn lower_eos_root_node(
     tree: &Tree,
     child_id: NodeId,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
     consumed: &mut ConsumedNodes,
     ip_routing_vrf_nodes: &mut Vec<(NodeId, String)>,
     no_ip_routing_vrf_nodes: &mut Vec<(NodeId, String)>,
@@ -746,7 +771,7 @@ fn lower_eos_root_node(
     if let Some(rest) = text.strip_prefix("hostname ") {
         let host = rest.trim();
         if !host.is_empty() {
-            model.hostname = Some(host.to_string());
+            model.system.hostname = Some(host.to_string());
             consumed.mark(child_id);
         }
     } else if let Some(rest) = text
@@ -781,7 +806,14 @@ fn lower_eos_root_node(
     } else if let Some(rest) = text.strip_prefix("ip virtual-router mac-address ") {
         let mac = rest.trim();
         if !mac.is_empty() && node.is_leaf() {
-            model.varp_virtual_router_mac = Some(mac.to_string());
+            vendor_ext
+                .get_or_insert_with(|| {
+                    Box::new(hier_config_ir::VendorExtension::for_platform(
+                        Platform::AristaEos,
+                    ))
+                })
+                .data_mut()
+                .varp_virtual_router_mac = Some(mac.to_string());
             consumed.mark(child_id);
         }
     } else if text == "mlag configuration" {
@@ -889,6 +921,9 @@ fn lower_vrf_stanza(
     if vrf_name.is_empty() {
         return;
     }
+    model
+        .defined_structures_mut()
+        .insert(StructureId::new(StructureKind::Vrf, vrf_name));
     let vrf = model
         .vrfs
         .entry(vrf_name.to_string())
@@ -896,9 +931,6 @@ fn lower_vrf_stanza(
             name: vrf_name.to_string(),
             ..NeutralVrf::default()
         });
-    model
-        .defined_structures
-        .insert(StructureId::new(StructureKind::Vrf, vrf_name));
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
@@ -944,13 +976,14 @@ fn lower_vlan_stanza(
         return;
     }
 
+    model
+        .defined_structures_mut()
+        .insert(StructureId::new(StructureKind::Vlan, vlan_id.to_string()));
     let vlan = model
+        .switching_mut()
         .vlans
         .entry(vlan_id)
         .or_insert_with(|| NeutralVlan::new(vlan_id));
-    model
-        .defined_structures
-        .insert(StructureId::new(StructureKind::Vlan, vlan_id.to_string()));
 
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
@@ -1021,7 +1054,7 @@ fn lower_interface_stanza(
     }
 
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Interface, &name));
     let iface = model
         .interfaces
@@ -1064,15 +1097,16 @@ fn lower_interface_stanza(
             consumed.mark(child_id);
         }
     }
-    model.nat_rules.extend(pending_nat_rules);
+    model.security_mut().nat_rules.extend(pending_nat_rules);
     if let Some(id) = mlag_id {
         model
+            .switching_mut()
             .mlag
             .get_or_insert_with(hier_config_ir::MlagDomain::default)
             .member_lags
             .insert(id, name);
     }
-    model.structure_references.extend(refs);
+    model.structure_references_mut().extend(refs);
 }
 
 fn lower_interface_leaf(
@@ -1108,15 +1142,15 @@ fn lower_interface_l3_leaf(
     refs: &mut Vec<StructureRef>,
 ) -> bool {
     if let Some(desc) = text.strip_prefix("description ") {
-        iface.description = Some(desc.trim().to_string());
+        iface.set_description(desc.trim().to_string());
         return true;
     }
     if text == "no snmp trap link-status" {
-        iface.snmp_trap_link_status = Some(false);
+        iface.protocols_mut().snmp_trap_link_status = Some(false);
         return true;
     }
     if text == "snmp trap link-status" {
-        iface.snmp_trap_link_status = Some(true);
+        iface.protocols_mut().snmp_trap_link_status = Some(true);
         return true;
     }
     if lower_ios_urpf_line(text, iface) {
@@ -1136,7 +1170,7 @@ fn lower_interface_l3_leaf(
     {
         let vrf_name = rest.trim();
         if !vrf_name.is_empty() && !vrf_name.contains(char::is_whitespace) {
-            iface.vrf = Some(vrf_name.to_string());
+            iface.l3_mut().vrf = Some(vrf_name.to_string());
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, vrf_name),
                 context: format!("interface {iface_name} vrf"),
@@ -1157,7 +1191,7 @@ fn lower_interface_l3_leaf(
         if let Some(donor) = rest.strip_prefix("unnumbered ").map(str::trim)
             && !donor.is_empty()
         {
-            iface.unnumbered_donor = Some(canonicalize_eos_interface_name(donor));
+            iface.l3_mut().unnumbered_donor = Some(canonicalize_eos_interface_name(donor));
             return false;
         }
         let effective = rest.strip_prefix("virtual ").unwrap_or(rest).trim();
@@ -1166,7 +1200,7 @@ fn lower_interface_l3_leaf(
             && let Ok(prefix) = first.parse::<Ipv4Prefix>()
             && (tokens.len() == 1 || (tokens.len() == 2 && tokens[1] == "secondary"))
         {
-            iface.ipv4_addresses.push(prefix);
+            iface.l3_mut().ipv4_addresses.push(prefix);
             return true;
         }
         if tokens.len() >= 2
@@ -1176,7 +1210,7 @@ fn lower_interface_l3_leaf(
             && let Some(len) = mask_to_prefix_len(mask)
             && let Ok(prefix) = Ipv4Prefix::new(ip, len)
         {
-            iface.ipv4_addresses.push(prefix);
+            iface.l3_mut().ipv4_addresses.push(prefix);
             return true;
         }
         return false;
@@ -1184,27 +1218,27 @@ fn lower_interface_l3_leaf(
     if let Some(donor) = text.strip_prefix("ip unnumbered ").map(str::trim)
         && !donor.is_empty()
     {
-        iface.unnumbered_donor = Some(canonicalize_eos_interface_name(donor));
+        iface.l3_mut().unnumbered_donor = Some(canonicalize_eos_interface_name(donor));
         return false;
     }
     if text == "ipv6 enable" {
-        iface.ipv4_forwarding_enabled = true;
+        iface.l3_mut().ipv4_forwarding_enabled = true;
         return false;
     }
     if let Some(rest) = text.strip_prefix("ip virtual-router address ") {
         let tok = rest.trim();
         if let Ok(prefix) = tok.parse::<Ipv4Prefix>() {
-            iface.ipv4_addresses.push(prefix);
+            iface.l3_mut().ipv4_addresses.push(prefix);
             return true;
         }
         if let Ok(ip) = tok.parse::<Ipv4Addr>() {
             let prefix_len = iface
-                .ipv4_addresses
+                .ipv4_addresses()
                 .first()
                 .copied()
                 .map_or(32, Ipv4Prefix::prefix_len);
             if let Ok(prefix) = Ipv4Prefix::new(ip, prefix_len) {
-                iface.ipv4_addresses.push(prefix);
+                iface.l3_mut().ipv4_addresses.push(prefix);
                 return true;
             }
         }
@@ -1216,7 +1250,7 @@ fn lower_interface_l3_leaf(
         if tokens.len() == 1
             && let Ok(prefix) = tokens[0].parse::<Ipv6Prefix>()
         {
-            iface.ipv6_addresses.push(prefix);
+            iface.l3_mut().ipv6_addresses.push(prefix);
             return true;
         }
         return false;
@@ -1231,20 +1265,20 @@ fn lower_interface_l2_and_acl_leaf(
     refs: &mut Vec<StructureRef>,
 ) -> bool {
     if text == "no switchport" {
-        iface.switchport_mode = Some(SwitchportMode::Routed);
+        iface.l2_mut().mode = Some(SwitchportMode::Routed);
         return true;
     }
     if text == "switchport mode access" {
-        iface.switchport_mode = Some(SwitchportMode::Access);
+        iface.l2_mut().mode = Some(SwitchportMode::Access);
         return true;
     }
     if text == "switchport mode trunk" {
-        iface.switchport_mode = Some(SwitchportMode::Trunk);
+        iface.l2_mut().mode = Some(SwitchportMode::Trunk);
         return true;
     }
     if let Some(rest) = text.strip_prefix("switchport access vlan ") {
         if let Ok(vid) = rest.trim().parse::<u16>() {
-            iface.access_vlan = Some(vid);
+            iface.l2_mut().access_vlan = Some(vid);
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Vlan, vid.to_string()),
                 context: format!("interface {iface_name} access_vlan"),
@@ -1256,7 +1290,7 @@ fn lower_interface_l2_and_acl_leaf(
     }
     if let Some(rest) = text.strip_prefix("switchport trunk native vlan ") {
         if let Ok(vid) = rest.trim().parse::<u16>() {
-            iface.native_vlan = Some(vid);
+            iface.l2_mut().native_vlan = Some(vid);
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Vlan, vid.to_string()),
                 context: format!("interface {iface_name} native_vlan"),
@@ -1270,7 +1304,7 @@ fn lower_interface_l2_and_acl_leaf(
         let raw_list = rest.strip_prefix("add ").unwrap_or(rest).trim();
         if let Some(vlans) = parse_vlan_list(raw_list) {
             for vid in vlans {
-                iface.allowed_vlans.insert(vid);
+                iface.l2_mut().allowed_vlans.insert(vid);
                 refs.push(StructureRef {
                     target: StructureId::new(StructureKind::Vlan, vid.to_string()),
                     context: format!("interface {iface_name} allowed_vlans"),
@@ -1288,7 +1322,7 @@ fn lower_interface_l2_and_acl_leaf(
             && let Ok(group_id) = tokens[0].parse::<u32>()
         {
             let bundle_name = format!("Port-Channel{group_id}");
-            iface.bundle_id = Some(bundle_name.clone());
+            iface.set_bundle_id(bundle_name.clone());
             refs.push(StructureRef {
                 target: StructureId::new(StructureKind::Interface, bundle_name),
                 context: format!("interface {iface_name} bundle_id"),
@@ -1327,19 +1361,19 @@ fn lower_access_group(
     let dir = tokens[1];
     let (kind, field_label) = match (is_v6, dir) {
         (false, "in") => {
-            iface.ingress_ipv4_acl = Some(acl_name.to_string());
+            iface.security_mut().ingress_ipv4_acl = Some(acl_name.to_string());
             (StructureKind::Ipv4Acl, "ingress_ipv4_acl")
         }
         (false, "out") => {
-            iface.egress_ipv4_acl = Some(acl_name.to_string());
+            iface.security_mut().egress_ipv4_acl = Some(acl_name.to_string());
             (StructureKind::Ipv4Acl, "egress_ipv4_acl")
         }
         (true, "in") => {
-            iface.ingress_ipv6_acl = Some(acl_name.to_string());
+            iface.security_mut().ingress_ipv6_acl = Some(acl_name.to_string());
             (StructureKind::Ipv6Acl, "ingress_ipv6_acl")
         }
         (true, "out") => {
-            iface.egress_ipv6_acl = Some(acl_name.to_string());
+            iface.security_mut().egress_ipv6_acl = Some(acl_name.to_string());
             (StructureKind::Ipv6Acl, "egress_ipv6_acl")
         }
         _ => return false,
@@ -1416,14 +1450,14 @@ fn lower_ipv4_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
     };
 
     if vrf != DEFAULT_VRF {
-        model.structure_references.push(StructureRef {
+        model.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::Vrf, &vrf),
             context: format!("static_route {prefix} vrf"),
             line_text: Some(full_line.to_string()),
         });
     }
 
-    model.static_routes.push(StaticRoute {
+    model.routing.static_routes.push(StaticRoute {
         vrf,
         prefix: IpPrefix::V4(prefix),
         next_hop,
@@ -1490,14 +1524,14 @@ fn lower_ipv6_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
     };
 
     if vrf != DEFAULT_VRF {
-        model.structure_references.push(StructureRef {
+        model.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::Vrf, &vrf),
             context: format!("static_route {prefix} vrf"),
             line_text: Some(full_line.to_string()),
         });
     }
 
-    model.static_routes.push(StaticRoute {
+    model.routing.static_routes.push(StaticRoute {
         vrf,
         prefix: IpPrefix::V6(prefix),
         next_hop,
@@ -1588,10 +1622,11 @@ fn lower_ipv4_acl_stanza(
     };
 
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Ipv4Acl, acl_name));
     consumed.record_definition(StructureId::new(StructureKind::Ipv4Acl, acl_name), node_id);
     let acl = model
+        .security_mut()
         .ipv4_acls
         .entry(acl_name.to_string())
         .or_insert_with(|| IpAccessList {
@@ -1633,10 +1668,11 @@ fn lower_ipv6_acl_stanza(
     };
 
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Ipv6Acl, acl_name));
     consumed.record_definition(StructureId::new(StructureKind::Ipv6Acl, acl_name), node_id);
     let acl = model
+        .security_mut()
         .ipv6_acls
         .entry(acl_name.to_string())
         .or_insert_with(|| Ipv6AccessList {
@@ -1971,13 +2007,13 @@ fn parse_acl_tail_options(tokens: &[&str]) -> Option<AclTailOptions> {
 fn ipv4_routed_vrfs(model: &NeutralConfig) -> BTreeSet<String> {
     let mut vrfs = BTreeSet::new();
     for iface in model.interfaces.values() {
-        if let Some(vrf) = &iface.vrf
-            && !iface.ipv4_addresses.is_empty()
+        if let Some(vrf) = iface.vrf()
+            && !iface.ipv4_addresses().is_empty()
         {
-            vrfs.insert(vrf.clone());
+            vrfs.insert(vrf.to_string());
         }
     }
-    for route in &model.static_routes {
+    for route in &model.routing.static_routes {
         if route.vrf != DEFAULT_VRF && route.prefix.is_ipv4() {
             vrfs.insert(route.vrf.clone());
         }
@@ -2240,7 +2276,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         )?;
         emit_interface_l2_and_general(tree, parent, iface)?;
         emit_interface_l3_and_acls(tree, parent, iface)?;
-        for ospf in &model.ospf_processes {
+        for ospf in &model.routing.ospf_processes {
             if let Some(&area) = ospf.interface_areas.get(&iface.name) {
                 tree.add_child(parent, &format!("ip ospf area {area}"), false, false)?;
             }
@@ -2252,7 +2288,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
             tree,
             parent,
             &iface.name,
-            iface.vrf.as_deref().unwrap_or(DEFAULT_VRF),
+            iface.vrf().unwrap_or(DEFAULT_VRF),
             model,
             false,
         )?;
@@ -2260,7 +2296,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         crate::ospf_vrf_codecs::emit_ios_eos_interface_bfd(tree, parent, iface, false)?;
         crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, parent, iface, false)?;
         crate::ipv6_routing_codecs::emit_ios_eos_interface_ospfv3(tree, parent, iface, false)?;
-        if let Some(mlag) = &model.mlag {
+        if let Some(mlag) = model.mlag() {
             for (&id, member) in &mlag.member_lags {
                 if member == &iface.name {
                     tree.add_child(parent, &format!("mlag {id}"), false, false)?;
@@ -2279,13 +2315,13 @@ fn emit_interface_l2_and_general(
     if let Some(desc) = &iface.description {
         tree.add_child(parent, &format!("description {desc}"), false, false)?;
     }
-    if let Some(vrf) = &iface.vrf {
+    if let Some(vrf) = iface.vrf() {
         tree.add_child(parent, &format!("vrf {vrf}"), false, false)?;
     }
     if let Some(mtu) = iface.mtu {
         tree.add_child(parent, &format!("mtu {mtu}"), false, false)?;
     }
-    if let Some(mode) = iface.switchport_mode {
+    if let Some(mode) = iface.switchport_mode() {
         let cmd = match mode {
             SwitchportMode::Access => "switchport mode access",
             SwitchportMode::Trunk => "switchport mode trunk",
@@ -2293,7 +2329,7 @@ fn emit_interface_l2_and_general(
         };
         tree.add_child(parent, cmd, false, false)?;
     }
-    if let Some(vid) = iface.access_vlan {
+    if let Some(vid) = iface.access_vlan() {
         tree.add_child(
             parent,
             &format!("switchport access vlan {vid}"),
@@ -2301,7 +2337,7 @@ fn emit_interface_l2_and_general(
             false,
         )?;
     }
-    if let Some(vid) = iface.native_vlan {
+    if let Some(vid) = iface.native_vlan() {
         tree.add_child(
             parent,
             &format!("switchport trunk native vlan {vid}"),
@@ -2309,12 +2345,12 @@ fn emit_interface_l2_and_general(
             false,
         )?;
     }
-    if !iface.allowed_vlans.is_empty() {
+    if let Some(allowed) = iface.allowed_vlans() {
         tree.add_child(
             parent,
             &format!(
                 "switchport trunk allowed vlan {}",
-                format_vlan_ranges(&iface.allowed_vlans.to_btree_set())
+                format_vlan_ranges(&allowed.to_btree_set())
             ),
             false,
             false,
@@ -2342,7 +2378,7 @@ fn emit_interface_l3_and_acls(
     parent: NodeId,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    for (idx, addr) in iface.ipv4_addresses.iter().enumerate() {
+    for (idx, addr) in iface.ipv4_addresses().iter().enumerate() {
         let cmd = if idx == 0 {
             format!("ip address {addr}")
         } else {
@@ -2350,19 +2386,19 @@ fn emit_interface_l3_and_acls(
         };
         tree.add_child(parent, &cmd, false, false)?;
     }
-    for addr in &iface.ipv6_addresses {
+    for addr in iface.ipv6_addresses() {
         tree.add_child(parent, &format!("ipv6 address {addr}"), false, false)?;
     }
-    if let Some(acl) = &iface.ingress_ipv4_acl {
+    if let Some(acl) = iface.ingress_ipv4_acl() {
         tree.add_child(parent, &format!("ip access-group {acl} in"), false, false)?;
     }
-    if let Some(acl) = &iface.egress_ipv4_acl {
+    if let Some(acl) = iface.egress_ipv4_acl() {
         tree.add_child(parent, &format!("ip access-group {acl} out"), false, false)?;
     }
-    if let Some(acl) = &iface.ingress_ipv6_acl {
+    if let Some(acl) = iface.ingress_ipv6_acl() {
         tree.add_child(parent, &format!("ipv6 access-group {acl} in"), false, false)?;
     }
-    if let Some(acl) = &iface.egress_ipv6_acl {
+    if let Some(acl) = iface.egress_ipv6_acl() {
         tree.add_child(
             parent,
             &format!("ipv6 access-group {acl} out"),
@@ -2370,11 +2406,11 @@ fn emit_interface_l3_and_acls(
             false,
         )?;
     }
-    if let Some(pbr) = &iface.pbr_policy {
+    if let Some(pbr) = iface.pbr_policy() {
         tree.add_child(parent, &format!("ip policy route-map {pbr}"), false, false)?;
     }
     emit_ios_urpf_line(tree, parent, iface, false)?;
-    match iface.snmp_trap_link_status {
+    match iface.snmp_trap_link_status() {
         Some(false) => {
             tree.add_child(parent, "no snmp trap link-status", false, false)?;
         }
@@ -2628,9 +2664,14 @@ fn attach_eos_iface_ospf(
         let iface_vrf = model
             .interfaces
             .get(&iface_name)
-            .and_then(|i| i.vrf.as_deref())
+            .and_then(|i| i.vrf())
             .unwrap_or(DEFAULT_VRF);
-        if let Some(ospf) = model.ospf_processes.iter_mut().find(|p| p.vrf == iface_vrf) {
+        if let Some(ospf) = model
+            .routing
+            .ospf_processes
+            .iter_mut()
+            .find(|p| p.vrf == iface_vrf)
+        {
             ospf.interface_areas.insert(iface_name, area);
             ospf.areas.entry(area).or_insert(OspfArea {
                 id: area,
@@ -2644,9 +2685,14 @@ fn attach_eos_iface_ospf(
         let iface_vrf = model
             .interfaces
             .get(&iface_name)
-            .and_then(|i| i.vrf.as_deref())
+            .and_then(|i| i.vrf())
             .unwrap_or(DEFAULT_VRF);
-        if let Some(ospf) = model.ospf_processes.iter_mut().find(|p| p.vrf == iface_vrf) {
+        if let Some(ospf) = model
+            .routing
+            .ospf_processes
+            .iter_mut()
+            .find(|p| p.vrf == iface_vrf)
+        {
             ospf.interface_costs.insert(iface_name, cost);
             consumed.mark(node_id);
         }
@@ -2768,9 +2814,10 @@ fn parse_eos_prefix_list_entry(name: &str, entry_text: &str, model: &mut Neutral
     }
 
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::PrefixList, name));
     model
+        .policy_mut()
         .prefix_lists
         .entry(name.to_string())
         .or_insert_with(|| PrefixList {
@@ -2812,9 +2859,10 @@ fn lower_eos_extcommunity_list_line(text: &str, model: &mut NeutralConfig) -> Op
         parse_cisco_extcomm_literals(tail)?
     };
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::CommunityList, name));
     let entry = model
+        .policy_mut()
         .community_lists
         .entry(name.to_string())
         .or_insert_with(|| CommunityList {
@@ -2857,6 +2905,7 @@ fn lower_community_list_line(text: &str, model: &mut NeutralConfig) -> bool {
     }
 
     let entry = model
+        .policy_mut()
         .community_lists
         .entry(name.to_string())
         .or_insert_with(|| CommunityList {
@@ -2892,6 +2941,7 @@ fn lower_as_path_list_line(text: &str, model: &mut NeutralConfig) -> bool {
     }
 
     model
+        .policy_mut()
         .as_path_lists
         .entry(name.to_string())
         .or_insert_with(|| AsPathAccessList {
@@ -2932,7 +2982,7 @@ fn lower_route_map_stanza(
     consumed.mark(node_id);
     consumed.record_definition(StructureId::new(StructureKind::RoutePolicy, name), node_id);
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::RoutePolicy, name));
 
     let mut stmt = RoutePolicyStatement {
@@ -2948,12 +2998,18 @@ fn lower_route_map_stanza(
             continue;
         }
         let child_text = child.text.trim();
-        if lower_eos_route_map_child(child_text, name, &mut stmt, &mut model.structure_references) {
+        if lower_eos_route_map_child(
+            child_text,
+            name,
+            &mut stmt,
+            model.structure_references_mut(),
+        ) {
             consumed.mark(cid);
         }
     }
 
     model
+        .policy_mut()
         .route_policies
         .entry(name.to_string())
         .or_insert_with(|| RoutePolicy {
@@ -3151,7 +3207,7 @@ fn lower_ospf_stanza(
     let (proc_id, vrf) = match tokens.as_slice() {
         [id] => ((*id).to_string(), DEFAULT_VRF.to_string()),
         [id, "vrf", vrf_name] => {
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, *vrf_name),
                 context: format!("router ospf {id} vrf"),
                 line_text: Some(text.to_string()),
@@ -3182,7 +3238,7 @@ fn lower_ospf_stanza(
         }
     }
 
-    model.ospf_processes.push(proc);
+    model.routing.ospf_processes.push(proc);
 }
 
 fn lower_eos_ospf_child(child: &str, proc: &mut OspfProcess) -> bool {
@@ -3323,7 +3379,7 @@ fn lower_bgp_stanza(
                 tree,
                 cid,
                 &mut default_proc,
-                &mut model.structure_references,
+                model.structure_references_mut(),
                 consumed,
                 false,
             );
@@ -3340,7 +3396,7 @@ fn lower_bgp_stanza(
                     && lower_eos_bgp_child(
                         af_child.text.trim(),
                         &mut default_proc,
-                        &mut model.structure_references,
+                        model.structure_references_mut(),
                     )
                 {
                     consumed.mark(af_cid);
@@ -3379,7 +3435,7 @@ fn lower_bgp_stanza(
             && lower_eos_bgp_child(
                 child_text,
                 &mut default_proc,
-                &mut model.structure_references,
+                model.structure_references_mut(),
             )
         {
             consumed.mark(cid);
@@ -3389,8 +3445,8 @@ fn lower_bgp_stanza(
     default_proc.resolve_peer_group_inheritance();
     resolve_eos_vrf_bgp_peer_groups(&default_proc, &mut vrf_procs);
 
-    model.bgp_processes.push(default_proc);
-    model.bgp_processes.extend(vrf_procs.into_values());
+    model.routing.bgp_processes.push(default_proc);
+    model.routing.bgp_processes.extend(vrf_procs.into_values());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3404,7 +3460,7 @@ fn lower_eos_bgp_vrf_stanza(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    model.structure_references.push(StructureRef {
+    model.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::Vrf, vrf_name),
         context: format!("router bgp {local_as} vrf"),
         line_text: Some(child_text.to_string()),
@@ -3437,7 +3493,7 @@ fn lower_eos_bgp_vrf_stanza(
                 tree,
                 vrf_cid,
                 vrf_proc,
-                &mut model.structure_references,
+                model.structure_references_mut(),
                 consumed,
                 false,
             );
@@ -3455,7 +3511,7 @@ fn lower_eos_bgp_vrf_stanza(
                 .route_distinguisher = Some(rd.to_string());
             consumed.mark(vrf_cid);
         } else if vc.is_leaf()
-            && lower_eos_bgp_child(vc_text, vrf_proc, &mut model.structure_references)
+            && lower_eos_bgp_child(vc_text, vrf_proc, model.structure_references_mut())
         {
             consumed.mark(vrf_cid);
         }
@@ -3474,7 +3530,7 @@ fn lower_eos_bgp_ipv4_af_children(
     for af_cid in tree.arena[af_node].children.iter() {
         if let Some(af_child) = tree.get(af_cid)
             && af_child.is_leaf()
-            && lower_eos_bgp_child(af_child.text.trim(), proc, &mut model.structure_references)
+            && lower_eos_bgp_child(af_child.text.trim(), proc, model.structure_references_mut())
         {
             consumed.mark(af_cid);
         } else {
@@ -3511,19 +3567,21 @@ fn lower_eos_bgp_evpn_vlan(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    model.structure_references.push(StructureRef {
+    model.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::Vlan, vlan_id.to_string()),
         context: format!("router bgp {local_as} vlan"),
         line_text: Some(format!("vlan {vlan_id}")),
     });
 
     let existing_vni_key = model
-        .vxlan_vnis
-        .iter()
+        .vxlan_vnis()
+        .into_iter()
+        .flatten()
         .find(|(_, v)| !v.is_l3 && v.vlan == Some(vlan_id))
         .map(|(&k, _)| k);
     let vni_key = existing_vni_key.unwrap_or_else(|| u32::from(vlan_id));
     let vni_cfg = model
+        .overlays_mut()
         .vxlan_vnis
         .entry(vni_key)
         .or_insert_with(|| hier_config_ir::VxlanVniConfig::l2(vni_key, vlan_id));
@@ -5304,7 +5362,10 @@ fn lower_eos_track_line(text: &str, model: &mut NeutralConfig) -> bool {
         }
         _ => return false,
     };
-    model.track_objects.insert(id, TrackObject::new(id, kind));
+    model
+        .routing
+        .track_objects
+        .insert(id, TrackObject::new(id, kind));
     true
 }
 
@@ -5369,7 +5430,10 @@ fn lower_interface_isis_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
     if let Some(tag) = text.strip_prefix("isis enable ") {
         let tag = tag.trim();
         if !tag.is_empty() && !tag.contains(char::is_whitespace) {
-            let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+            let cfg = iface
+                .protocols_mut()
+                .isis
+                .get_or_insert_with(IsisInterfaceConfig::default);
             cfg.process_tag = Some(tag.to_string());
             return true;
         }
@@ -5377,7 +5441,10 @@ fn lower_interface_isis_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
     if let Some(lvl_s) = text.strip_prefix("isis circuit-type ")
         && let Some(level) = parse_eos_isis_level(lvl_s.trim())
     {
-        let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+        let cfg = iface
+            .protocols_mut()
+            .isis
+            .get_or_insert_with(IsisInterfaceConfig::default);
         cfg.level = Some(level);
         return true;
     }
@@ -5386,7 +5453,10 @@ fn lower_interface_isis_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
         match tokens.as_slice() {
             [m_s] => {
                 if let Ok(m) = m_s.parse::<u32>() {
-                    let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+                    let cfg = iface
+                        .protocols_mut()
+                        .isis
+                        .get_or_insert_with(IsisInterfaceConfig::default);
                     cfg.metric_l1 = Some(m);
                     cfg.metric_l2 = Some(m);
                     return true;
@@ -5394,14 +5464,20 @@ fn lower_interface_isis_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
             }
             [m_s, "level-1"] => {
                 if let Ok(m) = m_s.parse::<u32>() {
-                    let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+                    let cfg = iface
+                        .protocols_mut()
+                        .isis
+                        .get_or_insert_with(IsisInterfaceConfig::default);
                     cfg.metric_l1 = Some(m);
                     return true;
                 }
             }
             [m_s, "level-2"] => {
                 if let Ok(m) = m_s.parse::<u32>() {
-                    let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+                    let cfg = iface
+                        .protocols_mut()
+                        .isis
+                        .get_or_insert_with(IsisInterfaceConfig::default);
                     cfg.metric_l2 = Some(m);
                     return true;
                 }
@@ -5410,17 +5486,26 @@ fn lower_interface_isis_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
         }
     }
     if text == "isis network point-to-point" {
-        let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+        let cfg = iface
+            .protocols_mut()
+            .isis
+            .get_or_insert_with(IsisInterfaceConfig::default);
         cfg.network_type = Some(IsisNetworkType::PointToPoint);
         return true;
     }
     if text == "isis network broadcast" {
-        let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+        let cfg = iface
+            .protocols_mut()
+            .isis
+            .get_or_insert_with(IsisInterfaceConfig::default);
         cfg.network_type = Some(IsisNetworkType::Broadcast);
         return true;
     }
     if text == "isis passive" {
-        let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+        let cfg = iface
+            .protocols_mut()
+            .isis
+            .get_or_insert_with(IsisInterfaceConfig::default);
         cfg.passive = true;
         return true;
     }
@@ -5431,7 +5516,10 @@ fn lower_interface_isis_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
             _ => None,
         };
         if let Some(key) = key_opt {
-            let cfg = iface.isis.get_or_insert_with(IsisInterfaceConfig::default);
+            let cfg = iface
+                .protocols_mut()
+                .isis
+                .get_or_insert_with(IsisInterfaceConfig::default);
             cfg.authentication_key = Some(SecretValue::new(key));
             return true;
         }
@@ -5453,7 +5541,7 @@ fn lower_isis_stanza(
     let (tag, vrf) = match tokens.as_slice() {
         [tag] => ((*tag).to_string(), DEFAULT_VRF.to_string()),
         [tag, "vrf", vrf_name] => {
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, *vrf_name),
                 context: format!("router isis {tag} vrf"),
                 line_text: Some(text.to_string()),
@@ -5490,7 +5578,7 @@ fn lower_isis_stanza(
         }
     }
 
-    model.isis_processes.push(proc);
+    model.routing.isis_processes.push(proc);
 }
 
 fn lower_isis_child(child: &str, proc: &mut IsisProcess, model: &mut NeutralConfig) -> bool {
@@ -5509,7 +5597,7 @@ fn lower_isis_child(child: &str, proc: &mut IsisProcess, model: &mut NeutralConf
     if let Some(vrf_s) = child.strip_prefix("vrf ") {
         let vrf_name = vrf_s.trim();
         if !vrf_name.is_empty() && !vrf_name.contains(char::is_whitespace) {
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, vrf_name),
                 context: format!("router isis {} vrf", proc.tag),
                 line_text: Some(child.to_string()),
@@ -5552,7 +5640,7 @@ fn emit_interface_isis(
     parent: NodeId,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    let Some(cfg) = &iface.isis else {
+    let Some(cfg) = iface.isis() else {
         return Ok(());
     };
     let tag = cfg
@@ -5657,7 +5745,10 @@ const EOS_IMPORT_LOCALPREF_PREFIX: &str = "__eos_import_localpref_";
 /// - Canonicalizes `source_interface` names (e.g. `loopback1` -> `Loopback1`).
 /// - Propagates VRF RD and import/export route-targets onto L3 VNIs.
 fn reconcile_eos_evpn_vxlan(model: &mut NeutralConfig) {
-    for cfg in model.vxlan_vnis.values_mut() {
+    let Some(overlays) = model.overlays.as_deref_mut() else {
+        return;
+    };
+    for cfg in overlays.vxlan_vnis.values_mut() {
         if let Some(src) = cfg.source_interface.as_deref() {
             cfg.source_interface = Some(canonicalize_eos_interface_name(src));
         }
@@ -5680,7 +5771,7 @@ fn reconcile_eos_evpn_vxlan(model: &mut NeutralConfig) {
 /// directives so dataplane BGP import applies `set_local_preference = Some(lp)`.
 fn materialize_eos_import_localpref_policies(model: &mut NeutralConfig) {
     let mut needed_lps: BTreeSet<u32> = BTreeSet::new();
-    for proc in &model.bgp_processes {
+    for proc in &model.routing.bgp_processes {
         for pg in proc.peer_groups.values() {
             if let Some(lp) = parse_import_localpref_policy(pg.import_policy.as_deref()) {
                 needed_lps.insert(lp);
@@ -5702,7 +5793,7 @@ fn materialize_eos_import_localpref_policies(model: &mut NeutralConfig) {
         let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
         stmt.sequence = Some(10);
         stmt.set_local_preference = Some(lp);
-        model.route_policies.insert(
+        model.policy_mut().route_policies.insert(
             name.clone(),
             RoutePolicy {
                 name,
@@ -5722,9 +5813,8 @@ fn parse_import_localpref_policy(name: Option<&str>) -> Option<u32> {
 /// Populates `model.aaa_servers` and VRF structure references from EOS
 /// `aaa group server tacacs+ <group>` (`server <ip> [vrf <vrf>]`) and
 /// `tacacs-server host <ip> [vrf <vrf>]` directives (#8156).
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
-    use hier_config_ir::schema::{AaaServer, AaaServerProtocol};
-
     for top_id in tree.arena[tree.root].children.iter() {
         let text = tree.arena[top_id].text.trim();
         if let Some(group_name) = text
@@ -5742,38 +5832,87 @@ fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &
                 let tokens: Vec<&str> = line.split_whitespace().collect();
                 match tokens.as_slice() {
                     ["server", addr] => {
-                        let mut srv = AaaServer::new(*addr, AaaServerProtocol::TacacsPlus);
-                        srv.group = Some(group_name.to_string());
-                        if !model.aaa_servers.contains(&srv) {
-                            model.aaa_servers.push(srv);
+                        let grp = model
+                            .management_mut()
+                            .aaa
+                            .server_groups
+                            .entry(group_name.to_string())
+                            .or_insert_with(|| hier_config_ir::AaaServerGroup {
+                                name: group_name.to_string(),
+                                protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
+                                vrf: None,
+                                source_iface: None,
+                                servers: Vec::new(),
+                            });
+                        if !grp.servers.iter().any(|s| s.host == *addr) {
+                            grp.servers.push(hier_config_ir::AaaGroupMember {
+                                host: (*addr).to_string(),
+                                port: None,
+                                key: None,
+                                timeout_secs: None,
+                            });
                         }
                         consumed.mark(cid);
                     }
                     ["server", addr, "vrf", vrf_name] => {
-                        model.structure_references.push(StructureRef {
+                        model.structure_references_mut().push(StructureRef {
                             target: StructureId::new(StructureKind::Vrf, *vrf_name),
                             context: format!("aaa group server tacacs+ {group_name} server"),
                             line_text: Some(line.to_string()),
                         });
-                        let mut srv = AaaServer::new(*addr, AaaServerProtocol::TacacsPlus);
-                        srv.group = Some(group_name.to_string());
-                        srv.vrf = Some((*vrf_name).to_string());
-                        if !model.aaa_servers.contains(&srv) {
-                            model.aaa_servers.push(srv);
+                        let grp = model
+                            .management_mut()
+                            .aaa
+                            .server_groups
+                            .entry(group_name.to_string())
+                            .or_insert_with(|| hier_config_ir::AaaServerGroup {
+                                name: group_name.to_string(),
+                                protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
+                                vrf: Some((*vrf_name).to_string()),
+                                source_iface: None,
+                                servers: Vec::new(),
+                            });
+                        if grp.vrf.is_none() {
+                            grp.vrf = Some((*vrf_name).to_string());
+                        }
+                        if !grp.servers.iter().any(|s| s.host == *addr) {
+                            grp.servers.push(hier_config_ir::AaaGroupMember {
+                                host: (*addr).to_string(),
+                                port: None,
+                                key: None,
+                                timeout_secs: None,
+                            });
                         }
                         consumed.mark(cid);
                     }
                     ["server", addr, "vrf", vrf_name, ..] => {
-                        model.structure_references.push(StructureRef {
+                        model.structure_references_mut().push(StructureRef {
                             target: StructureId::new(StructureKind::Vrf, *vrf_name),
                             context: format!("aaa group server tacacs+ {group_name} server"),
                             line_text: Some(line.to_string()),
                         });
-                        let mut srv = AaaServer::new(*addr, AaaServerProtocol::TacacsPlus);
-                        srv.group = Some(group_name.to_string());
-                        srv.vrf = Some((*vrf_name).to_string());
-                        if !model.aaa_servers.contains(&srv) {
-                            model.aaa_servers.push(srv);
+                        let grp = model
+                            .management_mut()
+                            .aaa
+                            .server_groups
+                            .entry(group_name.to_string())
+                            .or_insert_with(|| hier_config_ir::AaaServerGroup {
+                                name: group_name.to_string(),
+                                protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
+                                vrf: Some((*vrf_name).to_string()),
+                                source_iface: None,
+                                servers: Vec::new(),
+                            });
+                        if grp.vrf.is_none() {
+                            grp.vrf = Some((*vrf_name).to_string());
+                        }
+                        if !grp.servers.iter().any(|s| s.host == *addr) {
+                            grp.servers.push(hier_config_ir::AaaGroupMember {
+                                host: (*addr).to_string(),
+                                port: None,
+                                key: None,
+                                timeout_secs: None,
+                            });
                         }
                         all_children_clean = false;
                     }
@@ -5793,49 +5932,35 @@ fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &
                     .position(|&t| t == "vrf")
                     .and_then(|pos| tokens.get(pos + 1).copied());
                 if let Some(vrf_name) = vrf_opt {
-                    model.structure_references.push(StructureRef {
+                    model.structure_references_mut().push(StructureRef {
                         target: StructureId::new(StructureKind::Vrf, vrf_name),
                         context: "tacacs-server host vrf".to_string(),
                         line_text: Some(text.to_string()),
                     });
                 }
-                let mut srv = AaaServer::new(addr, AaaServerProtocol::TacacsPlus);
-                srv.vrf = vrf_opt.map(ToString::to_string);
-                if !model.aaa_servers.contains(&srv) {
-                    model.aaa_servers.push(srv);
+                let grp = model
+                    .management_mut()
+                    .aaa
+                    .server_groups
+                    .entry("tacacs+".to_string())
+                    .or_insert_with(|| hier_config_ir::AaaServerGroup {
+                        name: "tacacs+".to_string(),
+                        protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
+                        vrf: vrf_opt.map(ToString::to_string),
+                        source_iface: None,
+                        servers: Vec::new(),
+                    });
+                if !grp.servers.iter().any(|s| s.host == addr) {
+                    grp.servers.push(hier_config_ir::AaaGroupMember {
+                        host: addr.to_string(),
+                        port: None,
+                        key: None,
+                        timeout_secs: None,
+                    });
                 }
             }
         }
     }
-}
-
-fn emit_eos_tacacs_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    use hier_config_ir::schema::AaaServerProtocol;
-
-    let mut groups: Vec<String> = Vec::new();
-    for srv in &model.aaa_servers {
-        if srv.protocol == AaaServerProtocol::TacacsPlus
-            && let Some(group) = &srv.group
-            && !groups.contains(group)
-        {
-            groups.push(group.clone());
-        }
-    }
-    for group in groups {
-        let header = format!("aaa group server tacacs+ {group}");
-        let group_id = tree.add_child(tree.root, &header, false, false)?;
-        for srv in &model.aaa_servers {
-            if srv.protocol == AaaServerProtocol::TacacsPlus && srv.group.as_deref() == Some(&group)
-            {
-                let line = match &srv.vrf {
-                    Some(vrf) => format!("server {} vrf {vrf}", srv.address),
-                    None => format!("server {}", srv.address),
-                };
-                tree.add_child(group_id, &line, false, false)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Lowers EOS stanza-style `ip nat pool <name> prefix-length <len>` with child `range <start> <end>`.
@@ -5871,7 +5996,7 @@ fn lower_eos_nat_pool_stanza(
     let Some((start_ip, end_ip)) = range else {
         return;
     };
-    model.nat_pools.insert(
+    model.security_mut().nat_pools.insert(
         (*name).to_string(),
         hier_config_ir::NatPool {
             name: (*name).to_string(),
@@ -5997,8 +6122,11 @@ fn lower_eos_interface_nat_line(
 /// no destination object-group, and no L4 port constraints). Rules referencing a defined
 /// ACL that violates these constraints are rejected while retaining their structure references.
 fn validate_eos_source_nat_acls(model: &mut NeutralConfig) {
-    let acls = &model.ipv4_acls;
-    model.nat_rules.retain(|rule| {
+    let Some(sec) = model.security.as_deref_mut() else {
+        return;
+    };
+    let acls = &sec.ipv4_acls;
+    sec.nat_rules.retain(|rule| {
         if rule.direction != hier_config_ir::NatDirection::Source
             || rule.kind != hier_config_ir::NatKind::DynamicPool
         {

@@ -285,7 +285,7 @@ fn assert_vpc_and_igw_parity(snap: &NetworkSnapshot, dp: &Dataplane, expected: &
             .unwrap_or_else(|| panic!("missing VPC device '{vpc_id}' in lowered snapshot"));
         for sub_id in subnets {
             assert!(
-                dev.model.interfaces.contains_key(sub_id),
+                dev.neutral.interfaces.contains_key(sub_id),
                 "VPC '{vpc_id}' missing subnet SVI interface '{sub_id}'"
             );
         }
@@ -301,8 +301,8 @@ fn assert_vpc_and_igw_parity(snap: &NetworkSnapshot, dp: &Dataplane, expected: &
     for (vpc_id, igw_id) in &expected.vpc_igw_pairs {
         let vpc_dev = snap.devices().get(vpc_id).expect("vpc present");
         let igw_dev = snap.devices().get(igw_id).expect("igw present");
-        assert!(vpc_dev.model.interfaces.contains_key(igw_id));
-        assert!(igw_dev.model.interfaces.contains_key(vpc_id));
+        assert!(vpc_dev.neutral.interfaces.contains_key(igw_id));
+        assert!(igw_dev.neutral.interfaces.contains_key(vpc_id));
         assert!(
             has_rib_route_with_protocol(dp, vpc_id, "0.0.0.0/0", RouteProtocol::Static),
             "VPC '{vpc_id}' must install default route 0.0.0.0/0 -> '{igw_id}'"

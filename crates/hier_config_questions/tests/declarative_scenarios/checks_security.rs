@@ -1543,17 +1543,19 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                 let mut leaf1 = NeutralConfig::new();
                 let mut l1_lo = NeutralInterface::new("Loopback0");
                 l1_lo
+                    .l3_mut()
                     .ipv4_addresses
                     .push("10.255.0.1/32".parse().expect("v4"));
                 leaf1.interfaces.insert("Loopback0".into(), l1_lo);
                 let mut l1_e1 = NeutralInterface::new("Ethernet1");
                 l1_e1
+                    .l3_mut()
                     .ipv4_addresses
                     .push("10.0.1.1/30".parse().expect("v4"));
                 l1_e1.mtu = Some(9000);
                 leaf1.interfaces.insert("Ethernet1".into(), l1_e1);
                 if include_routes {
-                    leaf1.static_routes.push(StaticRoute {
+                    leaf1.routing.static_routes.push(StaticRoute {
                         vrf: DEFAULT_VRF.into(),
                         prefix: IpPrefix::V4("10.255.0.2/32".parse().expect("v4")),
                         next_hop: StaticRouteNextHop::Ip {
@@ -1570,26 +1572,28 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                 }
                 let mut vni1 = VxlanVniConfig::l2(10_010, 10);
                 vni1.source_interface = Some("Loopback0".into());
-                leaf1.vxlan_vnis.insert(10_010, vni1);
+                leaf1.overlays_mut().vxlan_vnis.insert(10_010, vni1);
 
                 let mut spine = NeutralConfig::new();
                 let mut sp_e1 = NeutralInterface::new("Ethernet1");
                 sp_e1
+                    .l3_mut()
                     .ipv4_addresses
                     .push("10.0.1.2/30".parse().expect("v4"));
                 sp_e1.mtu = spine_mtu;
                 if let Some(acl) = spine_acl {
-                    sp_e1.ingress_ipv4_acl = Some(acl.name.clone());
-                    spine.ipv4_acls.insert(acl.name.clone(), acl);
+                    sp_e1.security_mut().ingress_ipv4_acl = Some(acl.name.clone());
+                    spine.security_mut().ipv4_acls.insert(acl.name.clone(), acl);
                 }
                 spine.interfaces.insert("Ethernet1".into(), sp_e1);
                 let mut sp_e2 = NeutralInterface::new("Ethernet2");
                 sp_e2
+                    .l3_mut()
                     .ipv4_addresses
                     .push("10.0.2.1/30".parse().expect("v4"));
                 sp_e2.mtu = spine_mtu;
                 spine.interfaces.insert("Ethernet2".into(), sp_e2);
-                spine.static_routes.push(StaticRoute {
+                spine.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.into(),
                     prefix: IpPrefix::V4("10.255.0.1/32".parse().expect("v4")),
                     next_hop: StaticRouteNextHop::Ip {
@@ -1603,7 +1607,7 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                     color2: None,
                     no_resolve: false,
                 });
-                spine.static_routes.push(StaticRoute {
+                spine.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.into(),
                     prefix: IpPrefix::V4("10.255.0.2/32".parse().expect("v4")),
                     next_hop: StaticRouteNextHop::Ip {
@@ -1621,17 +1625,19 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                 let mut leaf2 = NeutralConfig::new();
                 let mut l2_lo = NeutralInterface::new("Loopback0");
                 l2_lo
+                    .l3_mut()
                     .ipv4_addresses
                     .push("10.255.0.2/32".parse().expect("v4"));
                 leaf2.interfaces.insert("Loopback0".into(), l2_lo);
                 let mut l2_e1 = NeutralInterface::new("Ethernet1");
                 l2_e1
+                    .l3_mut()
                     .ipv4_addresses
                     .push("10.0.2.2/30".parse().expect("v4"));
                 l2_e1.mtu = Some(9000);
                 leaf2.interfaces.insert("Ethernet1".into(), l2_e1);
                 if include_routes {
-                    leaf2.static_routes.push(StaticRoute {
+                    leaf2.routing.static_routes.push(StaticRoute {
                         vrf: DEFAULT_VRF.into(),
                         prefix: IpPrefix::V4("10.255.0.1/32".parse().expect("v4")),
                         next_hop: StaticRouteNextHop::Ip {
@@ -1648,7 +1654,7 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                 }
                 let mut vni2 = VxlanVniConfig::l2(10_010, 10);
                 vni2.source_interface = Some("Loopback0".into());
-                leaf2.vxlan_vnis.insert(10_010, vni2);
+                leaf2.overlays_mut().vxlan_vnis.insert(10_010, vni2);
 
                 NetworkSnapshot::new()
                     .with_device("leaf1", NeutralDeviceConfig::from_model(leaf1))
@@ -1743,16 +1749,18 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
         let mut v6_l1 = NeutralConfig::new();
         let mut v6_l1_lo = NeutralInterface::new("Loopback0");
         v6_l1_lo
+            .l3_mut()
             .ipv6_addresses
             .push("2001:db8:ffff::1/128".parse().expect("v6"));
         v6_l1.interfaces.insert("Loopback0".into(), v6_l1_lo);
         let mut v6_l1_e1 = NeutralInterface::new("Ethernet1");
         v6_l1_e1
+            .l3_mut()
             .ipv6_addresses
             .push("2001:db8:1::1/64".parse().expect("v6"));
         v6_l1_e1.mtu = Some(1560);
         v6_l1.interfaces.insert("Ethernet1".into(), v6_l1_e1);
-        v6_l1.static_routes.push(StaticRoute {
+        v6_l1.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.into(),
             prefix: IpPrefix::V6("2001:db8:ffff::2/128".parse().expect("v6")),
             next_hop: StaticRouteNextHop::Ip {
@@ -1768,21 +1776,23 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
         });
         let mut v6_vni1 = VxlanVniConfig::l2(20_020, 20);
         v6_vni1.source_interface = Some("Loopback0".into());
-        v6_l1.vxlan_vnis.insert(20_020, v6_vni1);
+        v6_l1.overlays_mut().vxlan_vnis.insert(20_020, v6_vni1);
 
         let mut v6_l2 = NeutralConfig::new();
         let mut v6_l2_lo = NeutralInterface::new("Loopback0");
         v6_l2_lo
+            .l3_mut()
             .ipv6_addresses
             .push("2001:db8:ffff::2/128".parse().expect("v6"));
         v6_l2.interfaces.insert("Loopback0".into(), v6_l2_lo);
         let mut v6_l2_e1 = NeutralInterface::new("Ethernet1");
         v6_l2_e1
+            .l3_mut()
             .ipv6_addresses
             .push("2001:db8:1::2/64".parse().expect("v6"));
         v6_l2_e1.mtu = Some(1560);
         v6_l2.interfaces.insert("Ethernet1".into(), v6_l2_e1);
-        v6_l2.static_routes.push(StaticRoute {
+        v6_l2.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.into(),
             prefix: IpPrefix::V6("2001:db8:ffff::1/128".parse().expect("v6")),
             next_hop: StaticRouteNextHop::Ip {
@@ -1798,7 +1808,7 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
         });
         let mut v6_vni2 = VxlanVniConfig::l2(20_020, 20);
         v6_vni2.source_interface = Some("Loopback0".into());
-        v6_l2.vxlan_vnis.insert(20_020, v6_vni2);
+        v6_l2.overlays_mut().vxlan_vnis.insert(20_020, v6_vni2);
 
         let snap_v6 = NetworkSnapshot::new()
             .with_device("leaf1", NeutralDeviceConfig::from_model(v6_l1))

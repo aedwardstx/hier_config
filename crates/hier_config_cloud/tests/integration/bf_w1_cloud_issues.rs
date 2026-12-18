@@ -48,16 +48,17 @@ fn make_onprem_bgp_router(
     lan_plen: u8,
 ) -> NeutralDeviceConfig {
     let mut cfg = NeutralConfig::new();
-    cfg.hostname = Some(name.to_string());
+    cfg.system.hostname = Some(name.to_string());
 
     let mut wan = NeutralInterface::new(wan_iface);
-    wan.ipv4_addresses
+    wan.l3_mut()
+        .ipv4_addresses
         .push(Ipv4Prefix::new(wan_ip, wan_plen).expect("valid wan prefix"));
     cfg.interfaces.insert(wan_iface.to_string(), wan);
 
     let mut lan = NeutralInterface::new("Loopback0");
     let lan_pfx = Ipv4Prefix::new(lan_ip, lan_plen).expect("valid lan prefix");
-    lan.ipv4_addresses.push(lan_pfx);
+    lan.l3_mut().ipv4_addresses.push(lan_pfx);
     cfg.interfaces.insert("Loopback0".to_string(), lan);
 
     let mut bgp = BgpProcess::new(asn);
@@ -68,7 +69,7 @@ fn make_onprem_bgp_router(
     let mut nbr = BgpNeighbor::new(IpAddr::V4(peer_ip));
     nbr.remote_as = Some(peer_asn);
     bgp.neighbors.insert(IpAddr::V4(peer_ip), nbr);
-    cfg.bgp_processes.push(bgp);
+    cfg.routing.bgp_processes.push(bgp);
 
     NeutralDeviceConfig::from_model(cfg)
 }
@@ -745,7 +746,8 @@ fn issue_761_aws_multi_eni_ec2_primary_default_route_and_source_based_routing() 
         .device("i-multi")
         .expect("multi-ENI instance should be lowered as a NeutralDeviceConfig");
     let default_route = multi_dev
-        .model
+        .neutral
+        .routing
         .static_routes
         .iter()
         .find(|r| r.vrf == DEFAULT_VRF && r.prefix.to_string() == "0.0.0.0/0")

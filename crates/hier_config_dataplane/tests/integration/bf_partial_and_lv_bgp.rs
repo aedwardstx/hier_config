@@ -43,23 +43,27 @@ fn lower_and_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConfig {
     let rendered = render_tree(&dev, platform, RenderMode::Strict).expect("render strict");
     let mut re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered config");
     let lhs_targets: BTreeSet<_> = dev
-        .model
+        .neutral
         .structure_references
-        .iter()
+        .as_deref()
+        .into_iter()
+        .flatten()
         .map(|r| r.target.clone())
         .collect();
     let rhs_targets: BTreeSet<_> = re_lowered
-        .model
+        .neutral
         .structure_references
-        .iter()
+        .as_deref()
+        .into_iter()
+        .flatten()
         .map(|r| r.target.clone())
         .collect();
     assert_eq!(lhs_targets, rhs_targets, "referenced structures mismatch");
-    let mut lhs = dev.model.clone();
-    lhs.structure_references.clear();
-    re_lowered.model.structure_references.clear();
+    let mut lhs = dev.neutral.clone();
+    lhs.structure_references_mut().clear();
+    re_lowered.neutral.structure_references_mut().clear();
     assert_eq!(
-        lhs, re_lowered.model,
+        lhs, re_lowered.neutral,
         "lossless Vendor -> Neutral -> Vendor model round-trip mismatch on {platform:?}"
     );
     dev
@@ -118,12 +122,11 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
         Platform::JuniperJunos,
         &make_junos_peer("r2", "10.0.12.2/30", "10.0.12.1", 65002, 65001),
     );
-    let mut r3_model = NeutralConfig {
-        hostname: Some("r3".to_string()),
-        ..NeutralConfig::default()
-    };
+    let mut r3_model = NeutralConfig::default();
+    r3_model.system.hostname = Some("r3".to_string());
     let mut r3_if = NeutralInterface::new("eth0");
     r3_if
+        .l3_mut()
         .ipv4_addresses
         .push("10.0.13.2/30".parse().expect("cidr"));
     r3_model.interfaces.insert("eth0".to_string(), r3_if);
@@ -146,7 +149,7 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
 
     // Also verify `redistribute_static` into BGP preserves `StaticRoute::as_path`.
     let mut r_redist = lower_and_roundtrip(Platform::JuniperJunos, r1_cfg);
-    r_redist.model.bgp_processes[0].redistribute_static = true;
+    r_redist.neutral.routing.bgp_processes[0].redistribute_static = true;
     let snap2 = NetworkSnapshot::new()
         .with_device("r1", r_redist)
         .with_device(
@@ -154,7 +157,9 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
             from_model({
                 let mut m = NeutralConfig::default();
                 let mut i = NeutralInterface::new("eth0");
-                i.ipv4_addresses.push("10.0.13.2/30".parse().expect("cidr"));
+                i.l3_mut()
+                    .ipv4_addresses
+                    .push("10.0.13.2/30".parse().expect("cidr"));
                 m.interfaces.insert("eth0".to_string(), i);
                 m
             }),
@@ -276,6 +281,7 @@ set protocols bgp group EBGP neighbor 10.0.12.1 peer-as 65001
     let mut r3_model = NeutralConfig::default();
     let mut r3_if = NeutralInterface::new("eth0");
     r3_if
+        .l3_mut()
         .ipv4_addresses
         .push("10.0.13.2/30".parse().expect("cidr"));
     r3_model.interfaces.insert("eth0".to_string(), r3_if);
@@ -355,7 +361,7 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
 
     // Verify Minesweeper symbolic search also handles `from policy` + `default-action accept`.
     let witness = search_route_policy(
-        &r1.model,
+        &r1.neutral,
         "OUTER_1",
         &BgpRouteConstraints::new(),
         RoutePolicyAction::Permit,
@@ -429,7 +435,7 @@ route-map RM_EOS permit 20
     // Verify Minesweeper exact preimage solving for `set metric +50` -> output MED in 150..=150 => input MED == 100!
     let out_c = BgpRouteConstraints::new().with_med(150..=150);
     let witness = search_route_policy(
-        &r1.model,
+        &r1.neutral,
         "RM_OUT",
         &BgpRouteConstraints::new(),
         RoutePolicyAction::Permit,
@@ -478,16 +484,18 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
             &tree,
             LoweringOptions {
                 mode: LoweringMode::ActiveOnly,
+                ..LoweringOptions::default()
             },
         )
         .expect("active_only lower");
         assert!(
             active_dev
-                .model
+                .neutral
+                .policy
                 .route_conditions
                 .contains_key("HAS_TRIGGER")
         );
-        let closure = active_dev.model.compute_active_structure_closure();
+        let closure = active_dev.neutral.compute_active_structure_closure();
         assert!(closure.contains(&StructureId::new(
             StructureKind::RouteCondition,
             "HAS_TRIGGER"
@@ -602,16 +610,16 @@ router bgp 65010
 
     let r1 = lower_and_roundtrip(Platform::CiscoNxos, nxos_r1);
     assert!(
-        r1.model
+        r1.neutral
             .interfaces
             .get("Ethernet1/1")
-            .is_some_and(|i| i.ipv4_forwarding_enabled)
+            .is_some_and(|i| i.ipv4_forwarding_enabled())
     );
     let r2 = lower_and_roundtrip(Platform::AristaEos, eos_r2);
     let _ = lower_and_roundtrip(Platform::CiscoIos, ios_enh);
     let xr_dev = lower_and_roundtrip(Platform::CiscoXr, xr_enh);
     assert!(
-        xr_dev.model.bgp_processes[0]
+        xr_dev.neutral.routing.bgp_processes[0]
             .peer_groups
             .get("NG_V6")
             .is_some_and(|pg| pg.extended_nexthop)
@@ -619,7 +627,7 @@ router bgp 65010
     let _ = lower_and_roundtrip(Platform::JuniperJunos, junos_enh);
     let frr_model = parse_frr_cumulus_sonic_config(frr_enh);
     assert!(
-        frr_model.bgp_processes[0]
+        frr_model.routing.bgp_processes[0]
             .neighbors
             .values()
             .next()
@@ -1045,7 +1053,7 @@ set protocols bgp group EBGP neighbor 10.0.12.1 peer-as 65001
     let r1 = lower_and_roundtrip(Platform::JuniperJunos, r1_cfg);
     let r2 = lower_and_roundtrip(Platform::JuniperJunos, r2_cfg);
     assert_eq!(
-        r2.model.bgp_processes[0]
+        r2.neutral.routing.bgp_processes[0]
             .neighbors
             .values()
             .next()
@@ -1108,14 +1116,16 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
     let mut r1 = lower_and_roundtrip(Platform::JuniperJunos, r1_cfg);
     let mut lo_vtep = NeutralInterface::new("lo0.0");
     lo_vtep
+        .l3_mut()
         .ipv4_addresses
         .push("192.0.2.1/32".parse().expect("lo"));
-    r1.model.interfaces.insert("lo0.0".to_string(), lo_vtep);
+    r1.neutral.interfaces.insert("lo0.0".to_string(), lo_vtep);
     let mut g2 = NeutralInterface::new("ge-0/0/2.0");
-    g2.ipv4_addresses
+    g2.l3_mut()
+        .ipv4_addresses
         .push("10.0.19.1/30".parse().expect("vtep link"));
-    r1.model.interfaces.insert("ge-0/0/2.0".to_string(), g2);
-    r1.model.vrfs.insert(
+    r1.neutral.interfaces.insert("ge-0/0/2.0".to_string(), g2);
+    r1.neutral.vrfs.insert(
         DEFAULT_VRF.to_string(),
         NeutralVrf {
             name: DEFAULT_VRF.to_string(),
@@ -1124,43 +1134,51 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
             export_route_targets: BTreeSet::from(["65001:50001".to_string()]),
             description: None,
             max_ecmp_paths: None,
+            leak_policy: None,
         },
     );
     let mut r1_l3_vni = VxlanVniConfig::l3(50001, DEFAULT_VRF);
     r1_l3_vni.source_interface = Some("lo0.0".to_string());
     r1_l3_vni.import_rts.insert("65001:50001".to_string());
     r1_l3_vni.export_rts.insert("65001:50001".to_string());
-    r1.model.vxlan_vnis.insert(50001, r1_l3_vni);
-    r1.model.static_routes.push(hier_config_ir::StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: pfx("192.0.2.19/32"),
-        next_hop: hier_config_ir::StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 19, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r1.neutral
+        .overlays_mut()
+        .vxlan_vnis
+        .insert(50001, r1_l3_vni);
+    r1.neutral
+        .routing
+        .static_routes
+        .push(hier_config_ir::StaticRoute {
+            vrf: DEFAULT_VRF.to_string(),
+            prefix: pfx("192.0.2.19/32"),
+            next_hop: hier_config_ir::StaticRouteNextHop::Ip {
+                address: IpAddr::V4(Ipv4Addr::new(10, 0, 19, 2)),
+            },
+            admin_distance: None,
+            tag: None,
+            track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
+            no_resolve: false,
+        });
 
-    let mut r_vtep = NeutralConfig {
-        hostname: Some("r-vtep".to_string()),
-        ..NeutralConfig::default()
-    };
+    let mut r_vtep = NeutralConfig::default();
+    r_vtep.system.hostname = Some("r-vtep".to_string());
     let mut v_lo = NeutralInterface::new("lo0.0");
-    v_lo.ipv4_addresses
+    v_lo.l3_mut()
+        .ipv4_addresses
         .push("192.0.2.19/32".parse().expect("vtep lo"));
     r_vtep.interfaces.insert("lo0.0".to_string(), v_lo);
     let mut v_link = NeutralInterface::new("eth0");
     v_link
+        .l3_mut()
         .ipv4_addresses
         .push("10.0.19.2/30".parse().expect("vtep link"));
     r_vtep.interfaces.insert("eth0".to_string(), v_link);
     let mut v_lan = NeutralInterface::new("eth1");
     v_lan
+        .l3_mut()
         .ipv4_addresses
         .push("172.30.0.1/24".parse().expect("evpn subnet"));
     r_vtep.interfaces.insert("eth1".to_string(), v_lan);
@@ -1173,27 +1191,31 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
             export_route_targets: BTreeSet::from(["65001:50001".to_string()]),
             description: None,
             max_ecmp_paths: None,
+            leak_policy: None,
         },
     );
     let mut v_l3_vni = VxlanVniConfig::l3(50001, DEFAULT_VRF);
     v_l3_vni.source_interface = Some("lo0.0".to_string());
     v_l3_vni.import_rts.insert("65001:50001".to_string());
     v_l3_vni.export_rts.insert("65001:50001".to_string());
-    r_vtep.vxlan_vnis.insert(50001, v_l3_vni);
-    r_vtep.static_routes.push(hier_config_ir::StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: pfx("192.0.2.1/32"),
-        next_hop: hier_config_ir::StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 19, 1)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r_vtep.overlays_mut().vxlan_vnis.insert(50001, v_l3_vni);
+    r_vtep
+        .routing
+        .static_routes
+        .push(hier_config_ir::StaticRoute {
+            vrf: DEFAULT_VRF.to_string(),
+            prefix: pfx("192.0.2.1/32"),
+            next_hop: hier_config_ir::StaticRouteNextHop::Ip {
+                address: IpAddr::V4(Ipv4Addr::new(10, 0, 19, 1)),
+            },
+            admin_distance: None,
+            tag: None,
+            track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
+            no_resolve: false,
+        });
 
     let r2 = lower_and_roundtrip(
         Platform::JuniperJunos,
@@ -1267,6 +1289,7 @@ router bgp 65002
     let mut sink = NeutralConfig::default();
     let mut sink_if = NeutralInterface::new("eth0");
     sink_if
+        .l3_mut()
         .ipv4_addresses
         .push("10.0.99.2/30".parse().expect("cidr"));
     sink.interfaces.insert("eth0".to_string(), sink_if);
@@ -1330,14 +1353,14 @@ set network virtual-router default protocol bgp redist-rules ethernet1/5 enable 
     let emitted = emit_palo_alto_set(&fw_model);
     assert!(emitted.contains("set deviceconfig system hostname fw1"));
     assert_eq!(
-        fw_model.bgp_processes[0]
+        fw_model.routing.bgp_processes[0]
             .peer_groups
             .get("PG_DEFAULT_STRIP")
             .map(|g| g.remove_private_as),
         Some(true)
     );
     assert_eq!(
-        fw_model.bgp_processes[0]
+        fw_model.routing.bgp_processes[0]
             .peer_groups
             .get("PG_KEEP_PRIV")
             .map(|g| g.remove_private_as),

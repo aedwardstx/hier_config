@@ -55,21 +55,21 @@ fn build_ospfv3_router(
     ifaces: Vec<Ospfv3IfaceSpec<'_>>,
 ) -> NeutralDeviceConfig {
     let mut model = NeutralConfig::new();
-    model.hostname = Some(hostname.to_string());
+    model.system.hostname = Some(hostname.to_string());
     let mut proc = Ospfv3Process::new("1");
     proc.router_id = Some(router_id);
-    model.ospfv3_processes.push(proc);
+    model.routing.ospfv3_processes.push(proc);
 
     for (name, addrs, ospfv3_spec) in ifaces {
         let mut iface = NeutralInterface::new(name);
         for a in addrs {
-            iface.ipv6_addresses.push(v6_prefix(a));
+            iface.l3_mut().ipv6_addresses.push(v6_prefix(a));
         }
         if let Some((area, cost, passive)) = ospfv3_spec {
             let mut cfg = Ospfv3InterfaceConfig::new("1", area);
             cfg.cost = cost;
             cfg.passive = passive;
-            iface.ospfv3 = Some(cfg);
+            iface.protocols_mut().ospfv3 = Some(cfg);
         }
         model.interfaces.insert(name.to_string(), iface);
     }
@@ -208,8 +208,8 @@ fn ospfv3_redistribute_static_installs_ospf_e2() {
             Some((0, Some(5), false)),
         )],
     );
-    r1.model.ospfv3_processes[0].redistribute_static = true;
-    r1.model.static_routes.push(StaticRoute {
+    r1.neutral.routing.ospfv3_processes[0].redistribute_static = true;
+    r1.neutral.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V6(v6_prefix("2001:db8:99::/48")),
         next_hop: StaticRouteNextHop::Discard,
@@ -262,13 +262,22 @@ fn multi_as_mp_bgp_ipv6_ebgp_ibgp_policy_and_link_local_next_hop() {
 
     // --- r1 (AS 65001) ---
     let mut r1_model = NeutralConfig::new();
-    r1_model.hostname = Some("r1".to_string());
+    r1_model.system.hostname = Some("r1".to_string());
     let mut r1_lo0 = NeutralInterface::new("Loopback0");
-    r1_lo0.ipv6_addresses.push(v6_prefix("2001:db8:100::1/48"));
-    r1_lo0.ipv6_addresses.push(v6_prefix("2001:db8:200::1/48"));
+    r1_lo0
+        .l3_mut()
+        .ipv6_addresses
+        .push(v6_prefix("2001:db8:100::1/48"));
+    r1_lo0
+        .l3_mut()
+        .ipv6_addresses
+        .push(v6_prefix("2001:db8:200::1/48"));
     r1_model.interfaces.insert("Loopback0".to_string(), r1_lo0);
     let mut r1_eth0 = NeutralInterface::new("GigabitEthernet0/0");
-    r1_eth0.ipv6_addresses.push(v6_prefix("fe80::1/64"));
+    r1_eth0
+        .l3_mut()
+        .ipv6_addresses
+        .push(v6_prefix("fe80::1/64"));
     r1_model
         .interfaces
         .insert("GigabitEthernet0/0".to_string(), r1_eth0);
@@ -287,23 +296,29 @@ fn multi_as_mp_bgp_ipv6_ebgp_ibgp_policy_and_link_local_next_hop() {
         redistribute_connected: false,
         redistribute_static: false,
     });
-    r1_model.bgp_processes.push(r1_bgp);
+    r1_model.routing.bgp_processes.push(r1_bgp);
 
     // --- r2 (AS 65002) ---
     let mut r2_model = NeutralConfig::new();
-    r2_model.hostname = Some("r2".to_string());
+    r2_model.system.hostname = Some("r2".to_string());
     let mut r2_eth0 = NeutralInterface::new("GigabitEthernet0/0");
-    r2_eth0.ipv6_addresses.push(v6_prefix("fe80::2/64"));
+    r2_eth0
+        .l3_mut()
+        .ipv6_addresses
+        .push(v6_prefix("fe80::2/64"));
     r2_model
         .interfaces
         .insert("GigabitEthernet0/0".to_string(), r2_eth0);
     let mut r2_eth1 = NeutralInterface::new("GigabitEthernet0/1");
-    r2_eth1.ipv6_addresses.push(v6_prefix("2001:db8:23::1/64"));
+    r2_eth1
+        .l3_mut()
+        .ipv6_addresses
+        .push(v6_prefix("2001:db8:23::1/64"));
     r2_model
         .interfaces
         .insert("GigabitEthernet0/1".to_string(), r2_eth1);
 
-    r2_model.prefix_lists.insert(
+    r2_model.policy_mut().prefix_lists.insert(
         "ALLOW_100".to_string(),
         PrefixList {
             name: "ALLOW_100".to_string(),
@@ -320,7 +335,7 @@ fn multi_as_mp_bgp_ipv6_ebgp_ibgp_policy_and_link_local_next_hop() {
     stmt.sequence = Some(10);
     stmt.match_prefix_lists.push("ALLOW_100".to_string());
     stmt.set_local_preference = Some(250);
-    r2_model.route_policies.insert(
+    r2_model.policy_mut().route_policies.insert(
         "FILTER_IN".to_string(),
         RoutePolicy {
             name: "FILTER_IN".to_string(),
@@ -347,18 +362,24 @@ fn multi_as_mp_bgp_ipv6_ebgp_ibgp_policy_and_link_local_next_hop() {
         redistribute_connected: false,
         redistribute_static: false,
     });
-    r2_model.bgp_processes.push(r2_bgp);
+    r2_model.routing.bgp_processes.push(r2_bgp);
 
     // --- r3 (AS 65002) ---
     let mut r3_model = NeutralConfig::new();
-    r3_model.hostname = Some("r3".to_string());
+    r3_model.system.hostname = Some("r3".to_string());
     let mut r3_eth0 = NeutralInterface::new("GigabitEthernet0/0");
-    r3_eth0.ipv6_addresses.push(v6_prefix("2001:db8:23::2/64"));
+    r3_eth0
+        .l3_mut()
+        .ipv6_addresses
+        .push(v6_prefix("2001:db8:23::2/64"));
     r3_model
         .interfaces
         .insert("GigabitEthernet0/0".to_string(), r3_eth0);
     let mut r3_lo0 = NeutralInterface::new("Loopback0");
-    r3_lo0.ipv6_addresses.push(v6_prefix("2001:db8:300::1/64"));
+    r3_lo0
+        .l3_mut()
+        .ipv6_addresses
+        .push(v6_prefix("2001:db8:300::1/64"));
     r3_model.interfaces.insert("Loopback0".to_string(), r3_lo0);
 
     let mut r3_bgp = BgpProcess::new(65002);
@@ -372,7 +393,7 @@ fn multi_as_mp_bgp_ipv6_ebgp_ibgp_policy_and_link_local_next_hop() {
         redistribute_connected: false,
         redistribute_static: false,
     });
-    r3_model.bgp_processes.push(r3_bgp);
+    r3_model.routing.bgp_processes.push(r3_bgp);
 
     let mut l1 = Layer1Topology::new();
     l1.add_bidirectional_edge(
@@ -455,12 +476,18 @@ fn mp_bgp_ipv6_as_path_loop_detection_blocks_own_as() {
     // r2 re-advertises back to r1; r1 must NOT accept its own AS 65001 back as an eBGP route.
     let mut r1_model = NeutralConfig::new();
     let mut r1_eth0 = NeutralInterface::new("GigabitEthernet0/0");
-    r1_eth0.ipv6_addresses.push(v6_prefix("2001:db8:12::1/64"));
+    r1_eth0
+        .l3_mut()
+        .ipv6_addresses
+        .push(v6_prefix("2001:db8:12::1/64"));
     r1_model
         .interfaces
         .insert("GigabitEthernet0/0".to_string(), r1_eth0);
     let mut r1_lo0 = NeutralInterface::new("Loopback0");
-    r1_lo0.ipv6_addresses.push(v6_prefix("2001:db8:1::1/64"));
+    r1_lo0
+        .l3_mut()
+        .ipv6_addresses
+        .push(v6_prefix("2001:db8:1::1/64"));
     r1_model.interfaces.insert("Loopback0".to_string(), r1_lo0);
     let mut r1_bgp = BgpProcess::new(65001);
     let mut n1 = BgpNeighbor::new(IpAddr::V6(v6_addr("2001:db8:12::2")));
@@ -472,11 +499,14 @@ fn mp_bgp_ipv6_as_path_loop_detection_blocks_own_as() {
         redistribute_connected: false,
         redistribute_static: false,
     });
-    r1_model.bgp_processes.push(r1_bgp);
+    r1_model.routing.bgp_processes.push(r1_bgp);
 
     let mut r2_model = NeutralConfig::new();
     let mut r2_eth0 = NeutralInterface::new("GigabitEthernet0/0");
-    r2_eth0.ipv6_addresses.push(v6_prefix("2001:db8:12::2/64"));
+    r2_eth0
+        .l3_mut()
+        .ipv6_addresses
+        .push(v6_prefix("2001:db8:12::2/64"));
     r2_model
         .interfaces
         .insert("GigabitEthernet0/0".to_string(), r2_eth0);
@@ -490,7 +520,7 @@ fn mp_bgp_ipv6_as_path_loop_detection_blocks_own_as() {
         redistribute_connected: false,
         redistribute_static: false,
     });
-    r2_model.bgp_processes.push(r2_bgp);
+    r2_model.routing.bgp_processes.push(r2_bgp);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(r1_model))
@@ -522,8 +552,8 @@ fn assert_lossless_v6_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceC
         render_tree(&lowered, platform, RenderMode::Strict).expect("strict render vendor config");
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered vendor config");
     assert_eq!(
-        lowered.model,
-        re_lowered.model,
+        lowered.neutral,
+        re_lowered.neutral,
         "model mismatch after {platform:?} round-trip:\n--- rendered ---\n{:?}",
         rendered.tree.lines(rendered.tree.root, false)
     );
@@ -567,21 +597,20 @@ router bgp 65001
   exit-address-family
 ";
     let lowered = assert_lossless_v6_roundtrip(Platform::CiscoIos, raw);
-    assert_eq!(lowered.model.ospfv3_processes.len(), 1);
+    assert_eq!(lowered.neutral.routing.ospfv3_processes.len(), 1);
     assert_eq!(
-        lowered.model.ospfv3_processes[0].router_id,
+        lowered.neutral.routing.ospfv3_processes[0].router_id,
         Some(Ipv4Addr::new(1, 1, 1, 1))
     );
-    assert!(lowered.model.ospfv3_processes[0].redistribute_static);
-    let iface_cfg = lowered.model.interfaces["GigabitEthernet0/0"]
-        .ospfv3
-        .as_ref()
+    assert!(lowered.neutral.routing.ospfv3_processes[0].redistribute_static);
+    let iface_cfg = lowered.neutral.interfaces["GigabitEthernet0/0"]
+        .ospfv3()
         .expect("Gi0/0 OSPFv3 config");
     assert_eq!(iface_cfg.process_id, "1");
     assert_eq!(iface_cfg.area, 0);
     assert_eq!(iface_cfg.cost, Some(10));
 
-    let v6_bgp = lowered.model.bgp_processes[0]
+    let v6_bgp = lowered.neutral.routing.bgp_processes[0]
         .ipv6_unicast
         .as_ref()
         .expect("IOS BGP IPv6 unicast");
@@ -620,16 +649,15 @@ router bgp 65002
   neighbor 2001:db8:12::2 route-map EOS_IN in
 ";
     let lowered = assert_lossless_v6_roundtrip(Platform::AristaEos, raw);
-    assert_eq!(lowered.model.ospfv3_processes.len(), 1);
-    assert!(lowered.model.ospfv3_processes[0].redistribute_connected);
+    assert_eq!(lowered.neutral.routing.ospfv3_processes.len(), 1);
+    assert!(lowered.neutral.routing.ospfv3_processes[0].redistribute_connected);
     assert_eq!(
-        lowered.model.interfaces["Ethernet1"]
-            .ospfv3
-            .as_ref()
+        lowered.neutral.interfaces["Ethernet1"]
+            .ospfv3()
             .and_then(|c| c.cost),
         Some(20)
     );
-    let v6_bgp = lowered.model.bgp_processes[0]
+    let v6_bgp = lowered.neutral.routing.bgp_processes[0]
         .ipv6_unicast
         .as_ref()
         .expect("EOS BGP IPv6 unicast");
@@ -664,14 +692,13 @@ router bgp 65003
    next-hop-self
 ";
     let lowered = assert_lossless_v6_roundtrip(Platform::CiscoNxos, raw);
-    assert_eq!(lowered.model.ospfv3_processes.len(), 1);
-    assert!(lowered.model.ospfv3_processes[0].redistribute_connected);
-    let iface_cfg = lowered.model.interfaces["Ethernet1/1"]
-        .ospfv3
-        .as_ref()
+    assert_eq!(lowered.neutral.routing.ospfv3_processes.len(), 1);
+    assert!(lowered.neutral.routing.ospfv3_processes[0].redistribute_connected);
+    let iface_cfg = lowered.neutral.interfaces["Ethernet1/1"]
+        .ospfv3()
         .expect("NX-OS OSPFv3 iface");
     assert_eq!(iface_cfg.cost, Some(15));
-    let v6_bgp = lowered.model.bgp_processes[0]
+    let v6_bgp = lowered.neutral.routing.bgp_processes[0]
         .ipv6_unicast
         .as_ref()
         .expect("NX-OS BGP IPv6 unicast");
@@ -706,25 +733,23 @@ set protocols bgp group EBGP_V6 neighbor 2001:db8:12::2 import POL_IN
 set protocols bgp group EBGP_V6 neighbor 2001:db8:12::2 export POL_OUT
 ";
     let lowered = assert_lossless_v6_roundtrip(Platform::JuniperJunos, raw);
-    assert_eq!(lowered.model.ospfv3_processes.len(), 1);
+    assert_eq!(lowered.neutral.routing.ospfv3_processes.len(), 1);
     assert_eq!(
-        lowered.model.ospfv3_processes[0].router_id,
+        lowered.neutral.routing.ospfv3_processes[0].router_id,
         Some(Ipv4Addr::new(4, 4, 4, 4))
     );
     assert_eq!(
-        lowered.model.interfaces["ge-0/0/0.0"]
-            .ospfv3
-            .as_ref()
+        lowered.neutral.interfaces["ge-0/0/0.0"]
+            .ospfv3()
             .and_then(|c| c.cost),
         Some(25)
     );
     assert!(
-        lowered.model.interfaces["lo0.0"]
-            .ospfv3
-            .as_ref()
+        lowered.neutral.interfaces["lo0.0"]
+            .ospfv3()
             .is_some_and(|c| c.passive)
     );
-    let v6_bgp = lowered.model.bgp_processes[0]
+    let v6_bgp = lowered.neutral.routing.bgp_processes[0]
         .ipv6_unicast
         .as_ref()
         .expect("Junos BGP IPv6 unicast");
@@ -795,7 +820,8 @@ ipv6 router ospf 1
 fn ipv4_only_snapshot_does_not_activate_ipv6_dynamic_protocols() {
     let mut r1 = NeutralConfig::new();
     let mut eth0 = NeutralInterface::new("GigabitEthernet0/0");
-    eth0.ipv4_addresses
+    eth0.l3_mut()
+        .ipv4_addresses
         .push("192.0.2.1/30".parse().expect("valid v4"));
     r1.interfaces.insert("GigabitEthernet0/0".to_string(), eth0);
     let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1));

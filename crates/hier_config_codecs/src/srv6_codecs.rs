@@ -472,7 +472,7 @@ fn lower_xr_srv6_candidate_paths(
 ///
 /// Returns [`RenderError`] if inserting a child node into `tree` fails.
 pub fn emit_xr_srv6_config(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    let Some(srv6) = model.srv6.as_deref() else {
+    let Some(srv6) = model.srv6() else {
         return Ok(());
     };
     if !srv6.enabled

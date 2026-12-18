@@ -59,7 +59,7 @@ fn assert_lossless_ios_roundtrip(source: &Tree) -> NeutralDeviceConfig {
 
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered");
     assert_eq!(
-        re_lowered.model, lowered.model,
+        re_lowered.neutral, lowered.neutral,
         "lower(render(lower(source))) must equal lower(source)"
     );
     lowered
@@ -151,9 +151,14 @@ interface Gi0/1
     let source = Tree::from_str(Platform::CiscoIos, raw).expect("parse IOS config");
     let lowered = assert_lossless_ios_roundtrip(&source);
 
-    assert_eq!(lowered.model.hostname.as_deref(), Some("edge-r1"));
-    assert!(lowered.model.interfaces.contains_key("GigabitEthernet0/1"));
-    assert!(!lowered.model.interfaces.contains_key("Gi0/1"));
+    assert_eq!(lowered.neutral.system.hostname.as_deref(), Some("edge-r1"));
+    assert!(
+        lowered
+            .neutral
+            .interfaces
+            .contains_key("GigabitEthernet0/1")
+    );
+    assert!(!lowered.neutral.interfaces.contains_key("Gi0/1"));
 
     // Residual must hold only the two unmodeled children under canonical header.
     let lineages = lowered.residual.leaf_lineages();
@@ -189,18 +194,21 @@ fn fixture_static_l3_r1_ios_roundtrips_losslessly() {
     let source = load_ios_fixture("testdata/batfish/static_l3_ios_eos_junos/configs/r1-ios.cfg");
     let lowered = assert_lossless_ios_roundtrip(&source);
 
-    assert_eq!(lowered.model.hostname.as_deref(), Some("r1-ios"));
-    assert_eq!(lowered.model.interfaces.len(), 3);
+    assert_eq!(lowered.neutral.system.hostname.as_deref(), Some("r1-ios"));
+    assert_eq!(lowered.neutral.interfaces.len(), 3);
     assert!(lowered.residual.is_empty(), "all lines in r1-ios modeled");
 
-    let g0 = &lowered.model.interfaces["GigabitEthernet0/0"];
+    let g0 = &lowered.neutral.interfaces["GigabitEthernet0/0"];
     assert_eq!(g0.description.as_deref(), Some("Access segment to host1"));
-    assert_eq!(g0.ipv4_addresses, vec!["192.0.2.1/26".parse().unwrap()]);
-    assert_eq!(g0.ipv6_addresses, vec!["2001:db8:1::1/64".parse().unwrap()]);
+    assert_eq!(g0.ipv4_addresses(), vec!["192.0.2.1/26".parse().unwrap()]);
+    assert_eq!(
+        g0.ipv6_addresses(),
+        vec!["2001:db8:1::1/64".parse().unwrap()]
+    );
     assert!(g0.enabled);
 
-    assert_eq!(lowered.model.static_routes.len(), 4);
-    assert_eq!(lowered.model.static_routes[0].vrf, DEFAULT_VRF);
+    assert_eq!(lowered.neutral.routing.static_routes.len(), 4);
+    assert_eq!(lowered.neutral.routing.static_routes[0].vrf, DEFAULT_VRF);
 }
 
 #[test]
@@ -208,14 +216,14 @@ fn fixture_acl_shadowing_fw1_ios_roundtrips_losslessly() {
     let source = load_ios_fixture("testdata/batfish/acl_shadowing_ios/configs/fw1-ios.cfg");
     let lowered = assert_lossless_ios_roundtrip(&source);
 
-    assert_eq!(lowered.model.hostname.as_deref(), Some("fw1-ios"));
+    assert_eq!(lowered.neutral.system.hostname.as_deref(), Some("fw1-ios"));
     assert!(lowered.residual.is_empty(), "all lines in fw1-ios modeled");
-    assert_fw1_acls(&lowered.model);
-    assert_fw1_interfaces_and_refs(&lowered.model);
+    assert_fw1_acls(&lowered.neutral);
+    assert_fw1_interfaces_and_refs(&lowered.neutral);
 }
 
 fn assert_fw1_acls(model: &NeutralConfig) {
-    let std_mgmt = &model.ipv4_acls["STD_MGMT"];
+    let std_mgmt = &model.ipv4_acls().unwrap()["STD_MGMT"];
     assert_eq!(std_mgmt.lines.len(), 3);
     assert_eq!(std_mgmt.lines[0].action, AclAction::Permit);
     assert_eq!(
@@ -224,7 +232,7 @@ fn assert_fw1_acls(model: &NeutralConfig) {
     );
     assert_eq!(std_mgmt.lines[2].src_prefix, None);
 
-    let ext = &model.ipv4_acls["EXT_EDGE_IN"];
+    let ext = &model.ipv4_acls().unwrap()["EXT_EDGE_IN"];
     assert_eq!(ext.lines.len(), 5);
     assert_eq!(ext.lines[0].dst_ports, vec![PortRange::single(443)]);
     assert_eq!(
@@ -233,25 +241,27 @@ fn assert_fw1_acls(model: &NeutralConfig) {
     );
     assert_eq!(ext.lines[3].protocol, IpProtocol::Icmp);
 
-    let v6 = &model.ipv6_acls["V6_EDGE_IN"];
+    let v6 = &model.ipv6_acls().unwrap()["V6_EDGE_IN"];
     assert_eq!(v6.lines.len(), 3);
     assert_eq!(v6.lines[0].dst_ports, vec![PortRange::single(443)]);
 }
 
 fn assert_fw1_interfaces_and_refs(model: &NeutralConfig) {
     let g0 = &model.interfaces["GigabitEthernet0/0"];
-    assert_eq!(g0.ingress_ipv4_acl.as_deref(), Some("EXT_EDGE_IN"));
-    assert_eq!(g0.ingress_ipv6_acl.as_deref(), Some("V6_EDGE_IN"));
+    assert_eq!(g0.ingress_ipv4_acl(), Some("EXT_EDGE_IN"));
+    assert_eq!(g0.ingress_ipv6_acl(), Some("V6_EDGE_IN"));
 
     assert!(
         model
             .defined_structures
-            .contains(&StructureId::new(StructureKind::Ipv4Acl, "EXT_EDGE_IN"))
+            .as_deref()
+            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Ipv4Acl, "EXT_EDGE_IN")))
     );
     assert!(
         model
             .structure_references
             .iter()
+            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::Ipv4Acl, "EXT_EDGE_IN"))
     );
 }
@@ -261,26 +271,32 @@ fn fixture_vlan_lag_vrf_r1_and_r2_ios_roundtrip_losslessly() {
     let r1 = load_ios_fixture("testdata/batfish/vlan_lag_vrf/configs/r1-ios.cfg");
     let lowered_r1 = assert_lossless_ios_roundtrip(&r1);
 
-    assert_eq!(lowered_r1.model.hostname.as_deref(), Some("r1-ios"));
-    assert!(lowered_r1.model.vrfs.contains_key("BLUE"));
-    assert!(lowered_r1.model.vrfs.contains_key("RED"));
+    assert_eq!(
+        lowered_r1.neutral.system.hostname.as_deref(),
+        Some("r1-ios")
+    );
+    assert!(lowered_r1.neutral.vrfs.contains_key("BLUE"));
+    assert!(lowered_r1.neutral.vrfs.contains_key("RED"));
     // `address-family ipv4` under `vrf definition BLUE/RED` is now modeled cleanly.
     assert!(lowered_r1.residual.is_empty());
 
-    let po1_10 = &lowered_r1.model.interfaces["Port-channel1.10"];
-    assert_eq!(po1_10.native_vlan, Some(10));
-    assert_eq!(po1_10.vrf.as_deref(), Some("BLUE"));
+    let po1_10 = &lowered_r1.neutral.interfaces["Port-channel1.10"];
+    assert_eq!(po1_10.native_vlan(), Some(10));
+    assert_eq!(po1_10.vrf(), Some("BLUE"));
 
-    let g01 = &lowered_r1.model.interfaces["GigabitEthernet0/1"];
-    assert_eq!(g01.bundle_id.as_deref(), Some("Port-channel1"));
+    let g01 = &lowered_r1.neutral.interfaces["GigabitEthernet0/1"];
+    assert_eq!(g01.bundle_id(), Some("Port-channel1"));
 
     let r2 = load_ios_fixture("testdata/batfish/vlan_lag_vrf/configs/r2-ios.cfg");
     let lowered_r2 = assert_lossless_ios_roundtrip(&r2);
 
-    assert_eq!(lowered_r2.model.hostname.as_deref(), Some("r2-ios"));
-    assert_eq!(lowered_r2.model.static_routes.len(), 2);
-    assert_eq!(lowered_r2.model.static_routes[0].vrf, "BLUE");
-    assert_eq!(lowered_r2.model.static_routes[1].vrf, "RED");
+    assert_eq!(
+        lowered_r2.neutral.system.hostname.as_deref(),
+        Some("r2-ios")
+    );
+    assert_eq!(lowered_r2.neutral.routing.static_routes.len(), 2);
+    assert_eq!(lowered_r2.neutral.routing.static_routes[0].vrf, "BLUE");
+    assert_eq!(lowered_r2.neutral.routing.static_routes[1].vrf, "RED");
 }
 
 #[test]
@@ -355,7 +371,7 @@ ipv6 route 2001:db8:bb::/48 Tu0
 
     assert!(lowered.residual.is_empty());
     assert_comprehensive_secrets(&lowered);
-    assert_comprehensive_vrf_vlan_and_acl(&lowered.model);
+    assert_comprehensive_vrf_vlan_and_acl(&lowered.neutral);
 }
 
 fn assert_comprehensive_secrets(lowered: &NeutralDeviceConfig) {
@@ -374,17 +390,21 @@ fn assert_comprehensive_vrf_vlan_and_acl(model: &NeutralConfig) {
     assert!(corp.import_route_targets.contains("65001:100"));
     assert!(corp.export_route_targets.contains("65001:100"));
 
-    assert!(model.vlans[&10].active);
-    assert!(!model.vlans[&20].active);
+    assert!(model.vlans().unwrap()[&10].active);
+    assert!(!model.vlans().unwrap()[&20].active);
     let g01 = &model.interfaces["GigabitEthernet0/1"];
-    assert_eq!(g01.allowed_vlans, BTreeSet::from([10, 20, 21, 22, 23, 30]));
-    assert_eq!(g01.bundle_id.as_deref(), Some("Port-channel5"));
+    assert_eq!(
+        g01.allowed_vlans()
+            .map(|v| v.iter().collect::<BTreeSet<_>>()),
+        Some(BTreeSet::from([10, 20, 21, 22, 23, 30]))
+    );
+    assert_eq!(g01.bundle_id(), Some("Port-channel5"));
 
     let vl10 = &model.interfaces["Vlan10"];
-    assert_eq!(vl10.ipv4_addresses.len(), 2);
-    assert_eq!(vl10.vrf.as_deref(), Some("CORP"));
+    assert_eq!(vl10.ipv4_addresses().len(), 2);
+    assert_eq!(vl10.vrf(), Some("CORP"));
 
-    let acl100 = &model.ipv4_acls["100"];
+    let acl100 = &model.ipv4_acls().unwrap()["100"];
     assert_eq!(acl100.lines[0].src_ports, vec![PortRange::single(80)]);
     assert_eq!(acl100.lines[0].dst_ports, vec![PortRange::single(443)]);
     assert_eq!(
@@ -398,7 +418,7 @@ fn assert_comprehensive_vrf_vlan_and_acl(model: &NeutralConfig) {
 #[test]
 fn emit_rejects_unsupported_next_vrf_static_route() {
     let mut model = NeutralConfig::new();
-    model.static_routes.push(StaticRoute {
+    model.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: "10.0.0.0/8".parse().unwrap(),
         next_hop: StaticRouteNextHop::NextVrf {
@@ -412,7 +432,7 @@ fn emit_rejects_unsupported_next_vrf_static_route() {
         color2: None,
         no_resolve: false,
     });
-    let err = CISCO_IOS_CODEC.emit(&model).expect_err("must reject");
+    let err = CISCO_IOS_CODEC.emit(&model, None).expect_err("must reject");
     assert_eq!(
         err,
         RenderError::UnsupportedFeature {
@@ -491,22 +511,22 @@ interface Vlan10
     let tree = Tree::from_str(Platform::CiscoIos, raw).expect("parse parity config");
     let view = config_view(&tree).expect("CiscoIos ConfigView");
     let lowered = assert_lossless_ios_roundtrip(&tree);
-    let model = &lowered.model;
+    let model = &lowered.neutral;
 
     // 1. Hostname parity (ConfigView lowercases IOS hostnames).
     assert_eq!(
-        model.hostname.as_deref().map(str::to_lowercase),
+        model.system.hostname.as_deref().map(str::to_lowercase),
         view.hostname()
     );
 
     // 2. Explicit VLAN parity (IDs and names).
     for v in view.vlans() {
         let id = u16::try_from(v.id).expect("vlan fits u16");
-        if let Some(neutral_vlan) = model.vlans.get(&id) {
+        if let Some(neutral_vlan) = model.vlans().and_then(|m| m.get(&id)) {
             assert_eq!(neutral_vlan.name, v.name, "vlan {id} name mismatch");
         }
     }
-    for (&id, neutral_vlan) in &model.vlans {
+    for (&id, neutral_vlan) in model.vlans().into_iter().flat_map(|m| m.iter()) {
         let view_vlan = view
             .vlans()
             .into_iter()
@@ -542,14 +562,14 @@ fn assert_interface_view_parity(
         iv.name()
     );
     assert_eq!(
-        iface.vrf.as_deref().unwrap_or(""),
+        iface.vrf().unwrap_or(""),
         iv.vrf(),
         "vrf mismatch on {}",
         iv.name()
     );
 
     let neutral_v4: Vec<(Ipv4Addr, u8)> = iface
-        .ipv4_addresses
+        .ipv4_addresses()
         .iter()
         .map(|p| (p.addr(), p.prefix_len()))
         .collect();
@@ -566,8 +586,8 @@ fn assert_interface_view_parity(
     );
 
     assert_eq!(
-        iface.bundle_id,
-        iv.bundle_name(),
+        iface.bundle_id(),
+        iv.bundle_name().as_deref(),
         "bundle_name mismatch on {}",
         iv.name()
     );
@@ -596,26 +616,32 @@ fn derive_dot1q_mode_from_neutral(iface: &NeutralInterface) -> Option<InterfaceD
     let is_loopback = iface.name.starts_with("Loopback");
     let is_subif = iface.name.contains('.');
 
-    if iface.switchport_mode == Some(SwitchportMode::Trunk) {
-        if iface.allowed_vlans.is_empty() {
+    if iface.switchport_mode() == Some(SwitchportMode::Trunk) {
+        if iface
+            .allowed_vlans()
+            .is_none_or(hier_config_ir::VlanSet::is_empty)
+        {
             return Some(InterfaceDot1qMode::TaggedAll);
         }
         return Some(InterfaceDot1qMode::Tagged);
     }
-    if !iface.allowed_vlans.is_empty() {
+    if !iface
+        .allowed_vlans()
+        .is_none_or(hier_config_ir::VlanSet::is_empty)
+    {
         return Some(InterfaceDot1qMode::Tagged);
     }
-    if is_subif && iface.native_vlan.is_some() {
+    if is_subif && iface.native_vlan().is_some() {
         return Some(InterfaceDot1qMode::Access);
     }
-    if iface.switchport_mode == Some(SwitchportMode::Routed)
-        || !iface.ipv4_addresses.is_empty()
+    if iface.switchport_mode() == Some(SwitchportMode::Routed)
+        || !iface.ipv4_addresses().is_empty()
         || is_loopback
         || is_svi
     {
         return None;
     }
-    if iface.switchport_mode == Some(SwitchportMode::Access) || iface.access_vlan.is_some() {
+    if iface.switchport_mode() == Some(SwitchportMode::Access) || iface.access_vlan().is_some() {
         return Some(InterfaceDot1qMode::Access);
     }
     // IOS switchport defaults to access VLAN 1 when neither routed nor trunk.
@@ -739,7 +765,7 @@ fn build_arb_neutral_config(
     dst_port: u16,
 ) -> NeutralConfig {
     let mut model = NeutralConfig::new();
-    model.hostname = Some(host);
+    model.system.hostname = Some(host);
 
     let vrf_name = format!("TENANT_{vlan_id}");
     model.vrfs.insert(
@@ -751,33 +777,34 @@ fn build_arb_neutral_config(
             import_route_targets: BTreeSet::from([format!("65000:{vlan_id}")]),
             export_route_targets: BTreeSet::from([format!("65000:{vlan_id}")]),
             max_ecmp_paths: None,
+            leak_policy: None,
         },
     );
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Vrf, &vrf_name));
 
     let mut vlan = NeutralVlan::new(vlan_id);
     vlan.name = Some(format!("VL_{vlan_id}"));
-    model.vlans.insert(vlan_id, vlan);
+    model.switching_mut().vlans.insert(vlan_id, vlan);
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Vlan, vlan_id.to_string()));
 
     populate_arb_acls(&mut model, v4, v6, dst_port);
 
     let mut iface = NeutralInterface::new("GigabitEthernet0/1");
-    iface.description = Some("Generated interface".to_string());
+    iface.set_description("Generated interface".to_string());
     iface.enabled = enabled;
-    iface.ipv4_addresses.push(v4);
-    iface.ipv6_addresses.push(v6);
+    iface.l3_mut().ipv4_addresses.push(v4);
+    iface.l3_mut().ipv6_addresses.push(v6);
     model.interfaces.insert(iface.name.clone(), iface);
-    model.defined_structures.insert(StructureId::new(
+    model.defined_structures_mut().insert(StructureId::new(
         StructureKind::Interface,
         "GigabitEthernet0/1",
     ));
 
-    model.static_routes.push(StaticRoute {
+    model.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(v4.canonical()),
         next_hop: StaticRouteNextHop::Ip {
@@ -792,14 +819,14 @@ fn build_arb_neutral_config(
         no_resolve: false,
     });
     model
-        .secrets
+        .secrets_mut()
         .insert("enable_secret".to_string(), SecretValue::new("5 $1$test"));
     model
 }
 
 fn populate_arb_acls(model: &mut NeutralConfig, v4: Ipv4Prefix, v6: Ipv6Prefix, dst_port: u16) {
     let acl_name = "FILTER_V4".to_string();
-    model.ipv4_acls.insert(
+    model.security_mut().ipv4_acls.insert(
         acl_name.clone(),
         IpAccessList {
             name: acl_name.clone(),
@@ -850,11 +877,11 @@ fn populate_arb_acls(model: &mut NeutralConfig, v4: Ipv4Prefix, v6: Ipv6Prefix, 
         },
     );
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Ipv4Acl, &acl_name));
 
     let v6_acl_name = "FILTER_V6".to_string();
-    model.ipv6_acls.insert(
+    model.security_mut().ipv6_acls.insert(
         v6_acl_name.clone(),
         Ipv6AccessList {
             name: v6_acl_name.clone(),
@@ -882,7 +909,7 @@ fn populate_arb_acls(model: &mut NeutralConfig, v4: Ipv4Prefix, v6: Ipv6Prefix, 
         },
     );
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Ipv6Acl, &v6_acl_name));
 }
 
@@ -903,7 +930,7 @@ proptest! {
             rem.lines(rem.root, false)
         );
         let re_lowered = lower_tree(&rendered.tree).expect("re-lower");
-        prop_assert_eq!(re_lowered.model, lowered.model);
+        prop_assert_eq!(re_lowered.neutral, lowered.neutral);
     }
 
     #[test]
@@ -912,7 +939,7 @@ proptest! {
         let rendered = render_tree(&envelope, Platform::CiscoIos, RenderMode::Strict)
             .expect("render neutral");
         let re_lowered = lower_tree(&rendered.tree).expect("lower rendered");
-        prop_assert_eq!(re_lowered.model, neutral);
+        prop_assert_eq!(re_lowered.neutral, neutral);
         prop_assert!(re_lowered.residual.is_empty());
     }
 }

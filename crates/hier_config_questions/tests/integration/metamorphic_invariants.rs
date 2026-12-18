@@ -488,24 +488,26 @@ fn answer_value_to_flow(val: &AnswerValue) -> Flow {
 #[test]
 fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
     let mut fw1 = NeutralConfig::new();
-    fw1.hostname = Some("fw1".to_string());
+    fw1.system.hostname = Some("fw1".to_string());
     let mut port1 = NeutralInterface::new("port1");
     port1
+        .l3_mut()
         .ipv4_addresses
         .push("10.0.0.1/24".parse::<IrIpv4Prefix>().expect("cidr"));
     fw1.interfaces.insert("port1".to_string(), port1);
 
     let mut port2 = NeutralInterface::new("port2");
     port2
+        .l3_mut()
         .ipv4_addresses
         .push("10.0.12.1/30".parse::<IrIpv4Prefix>().expect("cidr"));
     fw1.interfaces.insert("port2".to_string(), port2);
 
-    fw1.security_zones.insert(
+    fw1.security_mut().security_zones.insert(
         "TRUST".to_string(),
         SecurityZone::new("TRUST").with_interface("port1"),
     );
-    fw1.security_zones.insert(
+    fw1.security_mut().security_zones.insert(
         "UNTRUST".to_string(),
         SecurityZone::new("UNTRUST").with_interface("port2"),
     );
@@ -514,7 +516,7 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
     //   src NOT in 10.0.1.0/24
     //   dst NOT in 198.51.100.0/24
     //   service NOT HTTPS (tcp/443)
-    fw1.zone_policies.push(Arc::new(
+    fw1.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow-negated", AclAction::Permit)
             .with_src_zone("TRUST")
             .with_dst_zone("UNTRUST")
@@ -525,7 +527,7 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
             .with_application("HTTPS")
             .with_negate_services(true),
     ));
-    fw1.static_routes.push(StaticRoute {
+    fw1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IrIpPrefix::V4("192.0.2.0/24".parse().expect("pfx")),
         next_hop: StaticRouteNextHop::Ip {
@@ -539,7 +541,7 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
         color2: None,
         no_resolve: false,
     });
-    fw1.static_routes.push(StaticRoute {
+    fw1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IrIpPrefix::V4("198.51.100.0/24".parse().expect("pfx")),
         next_hop: StaticRouteNextHop::Ip {
@@ -555,17 +557,20 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
     });
 
     let mut r_dst = NeutralConfig::new();
-    r_dst.hostname = Some("r_dst".to_string());
+    r_dst.system.hostname = Some("r_dst".to_string());
     let mut eth0 = NeutralInterface::new("eth0");
-    eth0.ipv4_addresses
+    eth0.l3_mut()
+        .ipv4_addresses
         .push("10.0.12.2/30".parse::<IrIpv4Prefix>().expect("cidr"));
     r_dst.interfaces.insert("eth0".to_string(), eth0);
     let mut lo0 = NeutralInterface::new("Loopback0");
-    lo0.ipv4_addresses
+    lo0.l3_mut()
+        .ipv4_addresses
         .push("192.0.2.1/32".parse::<IrIpv4Prefix>().expect("cidr"));
     r_dst.interfaces.insert("Loopback0".to_string(), lo0);
     let mut lo1 = NeutralInterface::new("Loopback1");
-    lo1.ipv4_addresses
+    lo1.l3_mut()
+        .ipv4_addresses
         .push("198.51.100.1/32".parse::<IrIpv4Prefix>().expect("cidr"));
     r_dst.interfaces.insert("Loopback1".to_string(), lo1);
 
@@ -681,24 +686,28 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
 #[test]
 fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically() {
     let mut gw = NeutralConfig::new();
-    gw.hostname = Some("gw".to_string());
+    gw.system.hostname = Some("gw".to_string());
     let mut eth0 = NeutralInterface::new("eth0");
-    eth0.ipv4_addresses
+    eth0.l3_mut()
+        .ipv4_addresses
         .push("10.0.0.1/24".parse::<IrIpv4Prefix>().expect("v4"));
-    eth0.ipv6_addresses
+    eth0.l3_mut()
+        .ipv6_addresses
         .push("2001:db8:1::1/64".parse::<IrIpv6Prefix>().expect("v6"));
     gw.interfaces.insert("eth0".to_string(), eth0);
 
     let mut eth1 = NeutralInterface::new("eth1");
-    eth1.ipv4_addresses
+    eth1.l3_mut()
+        .ipv4_addresses
         .push("10.0.12.1/30".parse::<IrIpv4Prefix>().expect("v4"));
-    eth1.ipv6_addresses
+    eth1.l3_mut()
+        .ipv6_addresses
         .push("2001:db8:12::1/64".parse::<IrIpv6Prefix>().expect("v6"));
-    eth1.egress_ipv6_acl = Some("POST_NAT66_OUT".to_string());
+    eth1.security_mut().egress_ipv6_acl = Some("POST_NAT66_OUT".to_string());
     gw.interfaces.insert("eth1".to_string(), eth1);
 
     // Static dual-stack routes to srv.
-    gw.static_routes.push(StaticRoute {
+    gw.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IrIpPrefix::V4("198.51.100.0/24".parse().expect("v4")),
         next_hop: StaticRouteNextHop::Ip {
@@ -712,7 +721,7 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
         color2: None,
         no_resolve: false,
     });
-    gw.static_routes.push(StaticRoute {
+    gw.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IrIpPrefix::V6("2001:db8:200::/64".parse().expect("v6")),
         next_hop: StaticRouteNextHop::Ip {
@@ -728,7 +737,7 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
     });
 
     // DNAT66 on ingress eth0: 2001:db8:100::/64 -> 2001:db8:200::/64
-    gw.nat_rules.push(NatRule {
+    gw.security_mut().nat_rules.push(NatRule {
         name: "dnat66".to_string(),
         vrf: None,
         direction: NatDirection::Destination,
@@ -746,7 +755,7 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
         reversible: false,
     });
     // SNAT66 on egress eth1: 2001:db8:1::/64 -> 2001:db8:99::/64
-    gw.nat_rules.push(NatRule {
+    gw.security_mut().nat_rules.push(NatRule {
         name: "snat66".to_string(),
         vrf: None,
         direction: NatDirection::Source,
@@ -765,7 +774,7 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
     });
 
     // Post-SNAT66 / post-DNAT66 egress IPv6 ACL: permit translated src+dst on TCP/443, deny all else.
-    gw.ipv6_acls.insert(
+    gw.security_mut().ipv6_acls.insert(
         "POST_NAT66_OUT".to_string(),
         Ipv6AccessList {
             name: "POST_NAT66_OUT".to_string(),
@@ -817,20 +826,24 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
     );
 
     let mut srv = NeutralConfig::new();
-    srv.hostname = Some("srv".to_string());
+    srv.system.hostname = Some("srv".to_string());
     let mut srv_eth0 = NeutralInterface::new("eth0");
     srv_eth0
+        .l3_mut()
         .ipv4_addresses
         .push("10.0.12.2/30".parse::<IrIpv4Prefix>().expect("v4"));
     srv_eth0
+        .l3_mut()
         .ipv6_addresses
         .push("2001:db8:12::2/64".parse::<IrIpv6Prefix>().expect("v6"));
     srv.interfaces.insert("eth0".to_string(), srv_eth0);
     let mut srv_lo0 = NeutralInterface::new("Loopback0");
     srv_lo0
+        .l3_mut()
         .ipv4_addresses
         .push("198.51.100.1/32".parse::<IrIpv4Prefix>().expect("v4"));
     srv_lo0
+        .l3_mut()
         .ipv6_addresses
         .push("2001:db8:200::1/128".parse::<IrIpv6Prefix>().expect("v6"));
     srv.interfaces.insert("Loopback0".to_string(), srv_lo0);
@@ -900,19 +913,21 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
 #[test]
 fn metamorphic_junos_lo0_protect_re_symbolic_and_filter_witnesses_replay_identically() {
     let mut model = NeutralConfig::new();
-    model.hostname = Some("r1".to_string());
+    model.system.hostname = Some("r1".to_string());
     let mut ge0 = NeutralInterface::new("ge-0/0/0.0");
-    ge0.ipv4_addresses
+    ge0.l3_mut()
+        .ipv4_addresses
         .push("10.0.0.1/30".parse::<IrIpv4Prefix>().expect("cidr"));
     model.interfaces.insert("ge-0/0/0.0".to_string(), ge0);
 
     let mut lo0 = NeutralInterface::new("lo0.0");
-    lo0.ipv4_addresses
+    lo0.l3_mut()
+        .ipv4_addresses
         .push("192.0.2.1/32".parse::<IrIpv4Prefix>().expect("cidr"));
-    lo0.ingress_ipv4_acl = Some("PROTECT_RE".to_string());
+    lo0.security_mut().ingress_ipv4_acl = Some("PROTECT_RE".to_string());
     model.interfaces.insert("lo0.0".to_string(), lo0);
 
-    model.ipv4_acls.insert(
+    model.security_mut().ipv4_acls.insert(
         "PROTECT_RE".to_string(),
         IpAccessList {
             name: "PROTECT_RE".to_string(),

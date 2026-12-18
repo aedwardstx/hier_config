@@ -97,8 +97,8 @@ router bgp 65001
 }
 
 fn assert_ios_ospf_and_bgp_fields(lowered: &hier_config_ir::NeutralDeviceConfig) {
-    assert_eq!(lowered.model.ospf_processes.len(), 1);
-    let ospf = &lowered.model.ospf_processes[0];
+    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
+    let ospf = &lowered.neutral.routing.ospf_processes[0];
     assert_eq!(ospf.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
     assert!(ospf.passive_interface_default);
     assert!(!ospf.is_interface_passive("GigabitEthernet0/1"));
@@ -109,8 +109,8 @@ fn assert_ios_ospf_and_bgp_fields(lowered: &hier_config_ir::NeutralDeviceConfig)
 }
 
 fn assert_ios_bgp_fields(lowered: &hier_config_ir::NeutralDeviceConfig) {
-    assert_eq!(lowered.model.bgp_processes.len(), 2);
-    let bgp = &lowered.model.bgp_processes[0];
+    assert_eq!(lowered.neutral.routing.bgp_processes.len(), 2);
+    let bgp = &lowered.neutral.routing.bgp_processes[0];
     assert_eq!(bgp.local_as, 65001);
     let nbr = bgp
         .neighbors
@@ -192,10 +192,10 @@ router bgp 65002
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::AristaEos, raw);
-    assert_eq!(lowered.model.ospf_processes.len(), 1);
-    assert_eq!(lowered.model.bgp_processes.len(), 2);
-    assert_eq!(lowered.model.prefix_lists.len(), 1);
-    assert_eq!(lowered.model.route_policies.len(), 2);
+    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
+    assert_eq!(lowered.neutral.routing.bgp_processes.len(), 2);
+    assert_eq!(lowered.neutral.policy.prefix_lists.len(), 1);
+    assert_eq!(lowered.neutral.policy.route_policies.len(), 2);
 
     let json = lowered.to_json(false).expect("json");
     assert!(!json.contains("EosSecretKey"));
@@ -237,9 +237,9 @@ set protocols bgp group EBGP neighbor 10.0.23.1 authentication-key JunosAuthKey9
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::JuniperJunos, raw);
-    assert_eq!(lowered.model.ospf_processes.len(), 1);
-    assert_eq!(lowered.model.bgp_processes.len(), 1);
-    assert_eq!(lowered.model.bgp_processes[0].local_as, 65003);
+    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
+    assert_eq!(lowered.neutral.routing.bgp_processes.len(), 1);
+    assert_eq!(lowered.neutral.routing.bgp_processes[0].local_as, 65003);
 
     let json = lowered.to_json(false).expect("json");
     assert!(!json.contains("JunosAuthKey99"));
@@ -424,8 +424,8 @@ route-map as2_to_as1 permit 100
     let tree = hier_config_core::config_from_text(Platform::CiscoIos, cfg).expect("parse ios");
     let lowered = lower_tree(&tree).expect("lower ios");
 
-    assert!(lowered.model.ospf_processes[0].redistribute_connected);
-    let bgp = &lowered.model.bgp_processes[0];
+    assert!(lowered.neutral.routing.ospf_processes[0].redistribute_connected);
+    let bgp = &lowered.neutral.routing.bgp_processes[0];
     assert_eq!(bgp.peer_groups.len(), 2);
     assert_eq!(bgp.maximum_paths_eibgp, Some(5));
     assert_eq!(bgp.aggregates.len(), 1);
@@ -452,7 +452,7 @@ route-map as2_to_as1 permit 100
     // Lossless round-trip: re-lowering rendered output yields the exact same NeutralConfig.
     let rendered = render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render");
     let relowered = lower_tree(&rendered.tree).expect("relower");
-    assert_eq!(lowered.model, relowered.model);
+    assert_eq!(lowered.neutral, relowered.neutral);
 }
 
 #[test]
@@ -472,7 +472,8 @@ route-map as1_to_as2 permit 1
     let lowered = lower_tree(&tree).expect("lower ios");
 
     let cl = lowered
-        .model
+        .neutral
+        .policy
         .community_lists
         .get("as2_community")
         .expect("expanded cl");
@@ -482,7 +483,11 @@ route-map as1_to_as2 permit 1
     assert!(!cl.matches(&BTreeSet::from(["1:2".to_string()])));
     assert!(!cl.matches(&BTreeSet::from(["12:1".to_string()])));
 
-    let acl_101 = lowered.model.ipv4_acls.get("101").expect("acl 101");
+    let acl_101 = lowered
+        .neutral
+        .ipv4_acls()
+        .and_then(|m| m.get("101"))
+        .expect("acl 101");
     assert!(acl_matches_route_prefix(
         acl_101,
         "203.0.113.0/26".parse().expect("p")
@@ -497,7 +502,8 @@ route-map as1_to_as2 permit 1
     ));
 
     let rm_out = lowered
-        .model
+        .neutral
+        .policy
         .route_policies
         .get("as1_to_as2")
         .expect("rm out");
@@ -523,10 +529,10 @@ route-map as1_to_as2 permit 1
     assert!(evaluate_route_policy_with_acls(
         rm_out,
         &mut ctx,
-        &lowered.model.prefix_lists,
-        &lowered.model.community_lists,
-        &lowered.model.as_path_lists,
-        &lowered.model.ipv4_acls,
+        &lowered.neutral.policy.prefix_lists,
+        &lowered.neutral.policy.community_lists,
+        &lowered.neutral.policy.as_path_lists,
+        lowered.neutral.ipv4_acls_or_empty(),
     ));
     assert_eq!(ctx.metric, 50);
     assert!(ctx.communities.contains("1:2"));
@@ -548,7 +554,7 @@ router bgp 65002
     let eos_tree =
         hier_config_core::config_from_text(Platform::AristaEos, eos_cfg).expect("parse eos");
     let eos_lowered = lower_tree(&eos_tree).expect("lower eos");
-    let eos_nbr = eos_lowered.model.bgp_processes[0]
+    let eos_nbr = eos_lowered.neutral.routing.bgp_processes[0]
         .neighbors
         .get(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
         .expect("eos nbr");
@@ -559,7 +565,7 @@ router bgp 65002
     let eos_rendered =
         render_tree(&eos_lowered, Platform::AristaEos, RenderMode::Strict).expect("render eos");
     let eos_relowered = lower_tree(&eos_rendered.tree).expect("relower eos");
-    assert_eq!(eos_lowered.model, eos_relowered.model);
+    assert_eq!(eos_lowered.neutral, eos_relowered.neutral);
 
     let junos_cfg = "\
 set system host-name junos-rr
@@ -573,7 +579,7 @@ set protocols bgp group RR-CLIENTS neighbor 198.51.100.10
     let junos_tree =
         hier_config_core::config_from_text(Platform::JuniperJunos, junos_cfg).expect("parse junos");
     let junos_lowered = lower_tree(&junos_tree).expect("lower junos");
-    let junos_nbr = junos_lowered.model.bgp_processes[0]
+    let junos_nbr = junos_lowered.neutral.routing.bgp_processes[0]
         .neighbors
         .get(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))
         .expect("junos nbr");
@@ -621,7 +627,7 @@ router bgp 65100
     assert!(ios_revealed.contains("012345"));
     let ios_ren = render_tree(&ios_low, Platform::CiscoIos, RenderMode::Strict).expect("ren ios");
     let ios_re = lower_tree(&ios_ren.tree).expect("re ios");
-    assert_eq!(ios_low.model, ios_re.model);
+    assert_eq!(ios_low.neutral, ios_re.neutral);
 
     let eos_cfg = "\
 hostname eos-pg
@@ -659,7 +665,7 @@ router bgp 65100
     assert!(eos_revealed.contains("012345"));
     let eos_ren = render_tree(&eos_low, Platform::AristaEos, RenderMode::Strict).expect("ren eos");
     let eos_re = lower_tree(&eos_ren.tree).expect("re eos");
-    assert_eq!(eos_low.model, eos_re.model);
+    assert_eq!(eos_low.neutral, eos_re.neutral);
 }
 
 #[test]
@@ -712,13 +718,13 @@ router bgp 65001
  neighbor 192.0.2.2 distribute-list 21 out
 ";
     let ios_low = assert_lossless_roundtrip(Platform::CiscoIos, ios_cfg);
-    let ios_bgp = &ios_low.model.bgp_processes[0];
+    let ios_bgp = &ios_low.neutral.routing.bgp_processes[0];
     assert_eq!(ios_bgp.confederation_id, Some(64510));
     assert_eq!(ios_bgp.confederation_peers, vec![65002, 65003]);
     assert_eq!(ios_bgp.dynamic_peer_ranges.len(), 1);
     assert!(ios_bgp.multipath_relax);
-    assert_eq!(ios_low.model.track_objects.len(), 3);
-    assert_eq!(ios_low.model.static_routes[0].track_id, Some(1));
+    assert_eq!(ios_low.neutral.routing.track_objects.len(), 3);
+    assert_eq!(ios_low.neutral.routing.static_routes[0].track_id, Some(1));
 
     let eos_cfg = "\
 hostname eos-adv
@@ -765,10 +771,16 @@ router bgp 65001
  neighbor 192.0.2.2 weight 400
 ";
     let eos_low = assert_lossless_roundtrip(Platform::AristaEos, eos_cfg);
-    assert_eq!(eos_low.model.bgp_processes[0].confederation_id, Some(64510));
-    assert_eq!(eos_low.model.bgp_processes[0].maximum_paths, Some(4));
-    assert_eq!(eos_low.model.track_objects.len(), 3);
-    assert_eq!(eos_low.model.static_routes[0].track_id, Some(1));
+    assert_eq!(
+        eos_low.neutral.routing.bgp_processes[0].confederation_id,
+        Some(64510)
+    );
+    assert_eq!(
+        eos_low.neutral.routing.bgp_processes[0].maximum_paths,
+        Some(4)
+    );
+    assert_eq!(eos_low.neutral.routing.track_objects.len(), 3);
+    assert_eq!(eos_low.neutral.routing.static_routes[0].track_id, Some(1));
 }
 
 #[test]
@@ -829,11 +841,14 @@ track 20
 ";
     let xr_tree = hier_config_core::config_from_text(Platform::CiscoXr, xr_cfg).expect("parse xr");
     let xr_low = lower_tree(&xr_tree).expect("lower xr");
-    assert_eq!(xr_low.model.bgp_processes[0].confederation_id, Some(64510));
-    assert_eq!(xr_low.model.track_objects.len(), 2);
+    assert_eq!(
+        xr_low.neutral.routing.bgp_processes[0].confederation_id,
+        Some(64510)
+    );
+    assert_eq!(xr_low.neutral.routing.track_objects.len(), 2);
     let xr_ren = render_tree(&xr_low, Platform::CiscoXr, RenderMode::Strict).expect("render xr");
     let xr_re = lower_tree(&xr_ren.tree).expect("relower xr");
-    assert_eq!(xr_low.model, xr_re.model);
+    assert_eq!(xr_low.neutral, xr_re.neutral);
 
     let nxos_cfg = "\
 hostname nx-edge
@@ -878,13 +893,16 @@ router bgp 65002
     let nx_tree =
         hier_config_core::config_from_text(Platform::CiscoNxos, nxos_cfg).expect("parse nxos");
     let nx_low = lower_tree(&nx_tree).expect("lower nxos");
-    assert_eq!(nx_low.model.bgp_processes[0].confederation_id, Some(64510));
-    assert_eq!(nx_low.model.track_objects.len(), 3);
-    assert_eq!(nx_low.model.static_routes[0].track_id, Some(1));
+    assert_eq!(
+        nx_low.neutral.routing.bgp_processes[0].confederation_id,
+        Some(64510)
+    );
+    assert_eq!(nx_low.neutral.routing.track_objects.len(), 3);
+    assert_eq!(nx_low.neutral.routing.static_routes[0].track_id, Some(1));
     let nx_ren =
         render_tree(&nx_low, Platform::CiscoNxos, RenderMode::Strict).expect("render nxos");
     let nx_re = lower_tree(&nx_ren.tree).expect("relower nxos");
-    assert_eq!(nx_low.model, nx_re.model);
+    assert_eq!(nx_low.neutral, nx_re.neutral);
 
     let junos_cfg = "\
 set system host-name junos-adv
@@ -913,7 +931,7 @@ set protocols bgp group EBGP neighbor 192.0.2.4 remove-private
     let j_tree =
         hier_config_core::config_from_text(Platform::JuniperJunos, junos_cfg).expect("parse junos");
     let j_low = lower_tree(&j_tree).expect("lower junos");
-    let j_bgp = &j_low.model.bgp_processes[0];
+    let j_bgp = &j_low.neutral.routing.bgp_processes[0];
     assert_eq!(j_bgp.confederation_id, Some(64510));
     assert_eq!(j_bgp.confederation_peers, vec![65001]);
     assert!(j_bgp.multipath_relax);
@@ -934,9 +952,15 @@ set protocols bgp group EBGP neighbor 192.0.2.4 remove-private
     let j_ren =
         render_tree(&j_low, Platform::JuniperJunos, RenderMode::Strict).expect("render junos");
     let j_re = lower_tree(&j_ren.tree).expect("relower junos");
-    assert_eq!(j_re.model.bgp_processes[0].confederation_id, Some(64510));
-    assert_eq!(j_re.model.bgp_processes[0].confederation_peers, vec![65001]);
-    assert_eq!(j_re.model.route_policies.len(), 2);
+    assert_eq!(
+        j_re.neutral.routing.bgp_processes[0].confederation_id,
+        Some(64510)
+    );
+    assert_eq!(
+        j_re.neutral.routing.bgp_processes[0].confederation_peers,
+        vec![65001]
+    );
+    assert_eq!(j_re.neutral.policy.route_policies.len(), 2);
 }
 
 #[test]
@@ -976,7 +1000,7 @@ router bgp 65001
     let ios_low = lower_tree(&ios_tree).expect("lower ios");
     let ios_ren = render_tree(&ios_low, Platform::CiscoIos, RenderMode::Strict).expect("render");
     let ios_re = lower_tree(&ios_ren.tree).expect("relower");
-    assert_eq!(ios_low.model, ios_re.model);
+    assert_eq!(ios_low.neutral, ios_re.neutral);
 
     // EOS edge cases: origins igp/egp, continue without seq, allowas-in default, add-path variants,
     // no multipath-relax, ipv6 tracked static, network with mask.
@@ -1010,7 +1034,7 @@ router bgp 65001
     let eos_low = lower_tree(&eos_tree).expect("lower eos");
     let eos_ren = render_tree(&eos_low, Platform::AristaEos, RenderMode::Strict).expect("render");
     let eos_re = lower_tree(&eos_ren.tree).expect("relower");
-    assert_eq!(eos_low.model, eos_re.model);
+    assert_eq!(eos_low.neutral, eos_re.neutral);
 
     // XR RPL branches: elseif, else, drop, not destination in, set community non-additive,
     // origin igp/incomplete, shutdown neighbor, IP SLA track emission.
@@ -1038,7 +1062,7 @@ router bgp 65001
 ";
     let xr_tree = hier_config_core::config_from_text(Platform::CiscoXr, xr_edge).expect("xr");
     let mut xr_low = lower_tree(&xr_tree).expect("lower xr");
-    xr_low.model.track_objects.insert(
+    xr_low.neutral.routing.track_objects.insert(
         99,
         hier_config_ir::TrackObject::new(
             99,
@@ -1074,7 +1098,7 @@ router bgp 65001
     let nx_low = lower_tree(&nx_tree).expect("lower nx");
     let nx_ren = render_tree(&nx_low, Platform::CiscoNxos, RenderMode::Strict).expect("render nx");
     let nx_re = lower_tree(&nx_ren.tree).expect("relower nx");
-    assert_eq!(nx_low.model, nx_re.model);
+    assert_eq!(nx_low.neutral, nx_re.neutral);
 }
 
 #[test]
@@ -1271,8 +1295,8 @@ router ospf 1
 ";
     let tree = hier_config_core::config_from_text(Platform::CiscoNxos, cfg).expect("parse nxos");
     let lowered = lower_tree(&tree).expect("lower nxos");
-    assert_eq!(lowered.model.ospf_processes.len(), 1);
-    let proc = &lowered.model.ospf_processes[0];
+    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
+    let proc = &lowered.neutral.routing.ospf_processes[0];
     assert_eq!(proc.process_id, "1");
     assert_eq!(proc.router_id, Some("10.254.0.2".parse().expect("rid")));
     assert_eq!(proc.interface_areas.get("loopback0"), Some(&0));
@@ -1283,5 +1307,5 @@ router ospf 1
     let rendered =
         render_tree(&lowered, Platform::CiscoNxos, RenderMode::Strict).expect("render nxos");
     let relowered = lower_tree(&rendered.tree).expect("relower nxos");
-    assert_eq!(lowered.model, relowered.model);
+    assert_eq!(lowered.neutral, relowered.neutral);
 }

@@ -10,12 +10,12 @@
 //!   `nat`, `skbedit mark`, `police`, `flowid`/`classid`).
 
 use hier_config_ir::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
+    AclAction, AclLine, DEFAULT_VRF, DeviceConfig, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
     Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, LinuxMangleRule, LinuxPolicyRule, LinuxRuleAction,
     NatDirection, NatKind, NatRule, NetworkObjectGroup, NeutralConfig, NeutralInterface,
-    NeutralVrf, PortRange, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    StructureRef, TcAction, TcClass, TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
-    TcpFlags,
+    NeutralVrf, PlatformExtensionData, PortRange, StaticRoute, StaticRouteNextHop, StructureId,
+    StructureKind, StructureRef, TcAction, TcClass, TcDirection, TcFilter, TcMatch, TcQdisc,
+    TcQdiscKind, TcpFlags, VendorExtension,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -81,40 +81,56 @@ impl ConntrackState {
     }
 }
 
+fn linux_ext_mut(vendor_ext: &mut Option<Box<VendorExtension>>) -> &mut PlatformExtensionData {
+    vendor_ext
+        .get_or_insert_with(|| Box::new(VendorExtension::Linux(PlatformExtensionData::default())))
+        .data_mut()
+}
+
 /// Parses a Linux networking snippet (`ip`, `iptables-save`, `ip6tables-save`, `nftables`, `tc`)
-/// into a fresh [`NeutralConfig`].
+/// into a fresh [`DeviceConfig`].
 ///
 /// # Errors
 ///
 /// Returns [`LinuxParseError`] if a recognized command has malformed arguments.
-pub fn parse_linux_network_config(input: &str) -> Result<NeutralConfig, LinuxParseError> {
-    let mut model = NeutralConfig::new();
-    parse_linux_network_config_into(input, &mut model)?;
-    Ok(model)
+pub fn parse_linux_network_config(input: &str) -> Result<DeviceConfig, LinuxParseError> {
+    let mut device = DeviceConfig::from_model(NeutralConfig::new());
+    parse_linux_network_config_into(input, &mut device)?;
+    Ok(device)
 }
 
-/// Parses a Linux networking snippet and merges the extracted entities into `model`.
+/// Parses a Linux networking snippet and merges the extracted entities into `device`.
 ///
 /// # Errors
 ///
 /// Returns [`LinuxParseError`] if a recognized command has malformed arguments.
 pub fn parse_linux_network_config_into(
     input: &str,
-    model: &mut NeutralConfig,
+    device: &mut DeviceConfig,
 ) -> Result<(), LinuxParseError> {
-    parse_linux_network_config_with_family_into(input, IptablesFamily::V4, model)
+    parse_linux_network_config_with_family_into(
+        input,
+        IptablesFamily::V4,
+        &mut device.neutral,
+        &mut device.vendor_ext,
+    )
 }
 
-/// Parses an `ip6tables-save` (IPv6) rule set and merges it into `model.ipv6_acls`.
+/// Parses an `ip6tables-save` (IPv6) rule set and merges it into `device.neutral.ipv6_acls`.
 ///
 /// # Errors
 ///
 /// Returns [`LinuxParseError`] if a recognized command has malformed arguments.
 pub fn parse_ip6tables_save_into(
     input: &str,
-    model: &mut NeutralConfig,
+    device: &mut DeviceConfig,
 ) -> Result<(), LinuxParseError> {
-    parse_linux_network_config_with_family_into(input, IptablesFamily::V6, model)
+    parse_linux_network_config_with_family_into(
+        input,
+        IptablesFamily::V6,
+        &mut device.neutral,
+        &mut device.vendor_ext,
+    )
 }
 
 /// Parses both an IPv4 `iptables-save` snippet and an IPv6 `ip6tables-save` snippet
@@ -126,14 +142,14 @@ pub fn parse_ip6tables_save_into(
 pub fn parse_linux_dual_stack_iptables(
     iptables_v4: &str,
     ip6tables_v6: &str,
-) -> Result<NeutralConfig, LinuxParseError> {
-    let mut model = NeutralConfig::new();
-    parse_linux_dual_stack_iptables_into(iptables_v4, ip6tables_v6, &mut model)?;
-    Ok(model)
+) -> Result<DeviceConfig, LinuxParseError> {
+    let mut device = DeviceConfig::from_model(NeutralConfig::new());
+    parse_linux_dual_stack_iptables_into(iptables_v4, ip6tables_v6, &mut device)?;
+    Ok(device)
 }
 
 /// Parses both an IPv4 `iptables-save` snippet and an IPv6 `ip6tables-save` snippet
-/// and merges them into `model`, populating both `ipv4_acls` and `ipv6_acls`.
+/// and merges them into `device`, populating both `ipv4_acls` and `ipv6_acls`.
 ///
 /// # Errors
 ///
@@ -141,10 +157,20 @@ pub fn parse_linux_dual_stack_iptables(
 pub fn parse_linux_dual_stack_iptables_into(
     iptables_v4: &str,
     ip6tables_v6: &str,
-    model: &mut NeutralConfig,
+    device: &mut DeviceConfig,
 ) -> Result<(), LinuxParseError> {
-    parse_linux_network_config_with_family_into(iptables_v4, IptablesFamily::V4, model)?;
-    parse_linux_network_config_with_family_into(ip6tables_v6, IptablesFamily::V6, model)?;
+    parse_linux_network_config_with_family_into(
+        iptables_v4,
+        IptablesFamily::V4,
+        &mut device.neutral,
+        &mut device.vendor_ext,
+    )?;
+    parse_linux_network_config_with_family_into(
+        ip6tables_v6,
+        IptablesFamily::V6,
+        &mut device.neutral,
+        &mut device.vendor_ext,
+    )?;
     Ok(())
 }
 
@@ -152,20 +178,21 @@ fn parse_linux_network_config_with_family_into(
     input: &str,
     default_family: IptablesFamily,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<(), LinuxParseError> {
     let trimmed_all = input.trim();
     if trimmed_all.starts_with('{')
         && let Ok(json_val) = serde_json::from_str::<serde_json::Value>(trimmed_all)
         && json_val.get("nftables").is_some()
     {
-        parse_nftables_json_into(&json_val, model);
+        parse_nftables_json_into(&json_val, model, vendor_ext);
         return Ok(());
     }
 
     let mut current_iptables_table: Option<String> = None;
     let mut current_iptables_family = default_family;
     let mut nft_state = NftTextState::default();
-    let mut nat_seq: usize = model.nat_rules.len();
+    let mut nat_seq: usize = model.nat_rules().len();
     let mut ipset_types: BTreeMap<String, String> = BTreeMap::new();
     let mut ipset_families: BTreeMap<String, IptablesFamily> = BTreeMap::new();
 
@@ -202,16 +229,24 @@ fn parse_linux_network_config_with_family_into(
                 line_no,
                 &mut nat_seq,
                 model,
+                vendor_ext,
             )?;
             continue;
         }
-        if handle_nft_line(trimmed, &mut nft_state, line_no, &mut nat_seq, model)? {
+        if handle_nft_line(
+            trimmed,
+            &mut nft_state,
+            line_no,
+            &mut nat_seq,
+            model,
+            vendor_ext,
+        )? {
             continue;
         }
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         match tokens.first().copied() {
-            Some("ip") => parse_ip_command(&tokens[1..], line_no, model)?,
-            Some("tc") => parse_tc_command(&tokens[1..], line_no, model)?,
+            Some("ip") => parse_ip_command(&tokens[1..], line_no, model, vendor_ext)?,
+            Some("tc") => parse_tc_command(&tokens[1..], line_no, vendor_ext)?,
             Some("ipset") => parse_ipset_command(
                 &tokens[1..],
                 &mut ipset_types,
@@ -250,6 +285,7 @@ fn handle_nft_line(
     line_no: usize,
     nat_seq: &mut usize,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<bool, LinuxParseError> {
     if state.set_name.is_some() {
         return Ok(handle_nft_set_body_line(trimmed, state, model));
@@ -292,7 +328,7 @@ fn handle_nft_line(
         return Ok(true);
     }
     if let Some(rest) = trimmed.strip_prefix("nft add rule ") {
-        parse_nft_add_rule(rest, line_no, nat_seq, model)?;
+        parse_nft_add_rule(rest, line_no, nat_seq, model, vendor_ext)?;
         return Ok(true);
     }
     if let Some(chain) = state.chain.as_deref() {
@@ -303,6 +339,7 @@ fn handle_nft_line(
             line_no,
             nat_seq,
             model,
+            vendor_ext,
         )?;
         return Ok(true);
     }
@@ -397,25 +434,31 @@ fn append_nft_default_drop_policy(chain: &str, family: Option<&str>, model: &mut
 /// Emits a canonical Linux networking snippet (`ip`, `iptables-save`, `tc`)
 /// representing the Linux-relevant fields of `model`.
 #[must_use]
-pub fn emit_linux_network_config(model: &NeutralConfig) -> String {
+pub fn emit_linux_network_config(device: &DeviceConfig) -> String {
+    let model = &device.neutral;
+    let ext = device.vendor_ext.as_deref().map(VendorExtension::data);
     let mut out = String::new();
     emit_interfaces(&mut out, model);
     emit_routes(&mut out, model);
-    emit_policy_rules(&mut out, model);
-    emit_iptables_mangle(&mut out, model);
+    if let Some(ext) = ext {
+        emit_policy_rules(&mut out, ext);
+        emit_iptables_mangle(&mut out, ext);
+    }
     emit_iptables_nat(&mut out, model);
-    emit_tc_qdiscs(&mut out, model);
-    emit_tc_classes(&mut out, model);
-    emit_tc_filters(&mut out, model);
+    if let Some(ext) = ext {
+        emit_tc_qdiscs(&mut out, ext);
+        emit_tc_classes(&mut out, ext);
+        emit_tc_filters(&mut out, ext);
+    }
     out
 }
 
 fn emit_interfaces(out: &mut String, model: &NeutralConfig) {
     for iface in model.interfaces.values() {
-        for addr in &iface.ipv4_addresses {
+        for addr in iface.ipv4_addresses() {
             let _ = writeln!(out, "ip addr add {addr} dev {}", iface.name);
         }
-        for addr in &iface.ipv6_addresses {
+        for addr in iface.ipv6_addresses() {
             let _ = writeln!(out, "ip addr add {addr} dev {}", iface.name);
         }
         if !iface.enabled {
@@ -425,7 +468,7 @@ fn emit_interfaces(out: &mut String, model: &NeutralConfig) {
 }
 
 fn emit_routes(out: &mut String, model: &NeutralConfig) {
-    for route in &model.static_routes {
+    for route in &model.routing.static_routes {
         let mut line = match &route.next_hop {
             StaticRouteNextHop::Ip { address } => {
                 format!("ip route add {} via {address}", route.prefix)
@@ -452,8 +495,8 @@ fn emit_routes(out: &mut String, model: &NeutralConfig) {
     }
 }
 
-fn emit_policy_rules(out: &mut String, model: &NeutralConfig) {
-    let mut rules = model.linux_policy_rules.clone();
+fn emit_policy_rules(out: &mut String, ext: &PlatformExtensionData) {
+    let mut rules = ext.linux_policy_rules.clone();
     rules.sort_by_key(|r| r.priority);
     for rule in &rules {
         let mut line = format!("ip rule add pref {}", rule.priority);
@@ -480,12 +523,12 @@ fn emit_policy_rules(out: &mut String, model: &NeutralConfig) {
     }
 }
 
-fn emit_iptables_mangle(out: &mut String, model: &NeutralConfig) {
-    if model.linux_mangle_rules.is_empty() {
+fn emit_iptables_mangle(out: &mut String, ext: &PlatformExtensionData) {
+    if ext.linux_mangle_rules.is_empty() {
         return;
     }
     out.push_str("*mangle\n");
-    for rule in &model.linux_mangle_rules {
+    for rule in &ext.linux_mangle_rules {
         let mut line = String::from("-A PREROUTING");
         if let Some(iface) = &rule.interface {
             let _ = write!(line, " -i {iface}");
@@ -502,11 +545,11 @@ fn emit_iptables_mangle(out: &mut String, model: &NeutralConfig) {
 }
 
 fn emit_iptables_nat(out: &mut String, model: &NeutralConfig) {
-    if model.nat_rules.is_empty() {
+    if model.nat_rules().is_empty() {
         return;
     }
     out.push_str("*nat\n");
-    for nat in &model.nat_rules {
+    for nat in model.nat_rules() {
         let (chain, iface_flag, prefix_flag) = match nat.direction {
             NatDirection::Destination => ("PREROUTING", "-i", "-d"),
             NatDirection::Source => ("POSTROUTING", "-o", "-s"),
@@ -547,8 +590,8 @@ fn emit_iptables_nat(out: &mut String, model: &NeutralConfig) {
     out.push_str("COMMIT\n");
 }
 
-fn emit_tc_qdiscs(out: &mut String, model: &NeutralConfig) {
-    for qdisc in &model.linux_tc.qdiscs {
+fn emit_tc_qdiscs(out: &mut String, ext: &PlatformExtensionData) {
+    for qdisc in &ext.linux_tc.qdiscs {
         let mut line = format!("tc qdisc add dev {}", qdisc.interface);
         match qdisc.kind {
             TcQdiscKind::Clsact => line.push_str(" clsact"),
@@ -586,8 +629,8 @@ fn emit_non_hook_qdisc(line: &mut String, qdisc: &TcQdisc) {
     }
 }
 
-fn emit_tc_classes(out: &mut String, model: &NeutralConfig) {
-    for class in &model.linux_tc.classes {
+fn emit_tc_classes(out: &mut String, ext: &PlatformExtensionData) {
+    for class in &ext.linux_tc.classes {
         let mut line = format!(
             "tc class add dev {} parent {} classid {} htb rate {}",
             class.interface,
@@ -605,8 +648,8 @@ fn emit_tc_classes(out: &mut String, model: &NeutralConfig) {
     }
 }
 
-fn emit_tc_filters(out: &mut String, model: &NeutralConfig) {
-    let mut filters = model.linux_tc.filters.clone();
+fn emit_tc_filters(out: &mut String, ext: &PlatformExtensionData) {
+    let mut filters = ext.linux_tc.filters.clone();
     filters.sort_by_key(|f| (f.interface.clone(), f.direction as u8, f.priority));
     for filter in &filters {
         let dir = match filter.direction {
@@ -776,6 +819,7 @@ fn parse_ip_command(
     mut tokens: &[&str],
     line_no: usize,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<(), LinuxParseError> {
     let mut netns: Option<String> = None;
 
@@ -800,14 +844,14 @@ fn parse_ip_command(
     let rest = &tokens[1..];
 
     match subcmd {
-        "netns" => parse_ip_netns(rest, line_no, model),
+        "netns" => parse_ip_netns(rest, line_no, model, vendor_ext),
         "addr" | "address" | "a" => parse_ip_addr(rest, netns.as_deref(), line_no, model),
         "link" | "l" => {
             parse_ip_link(rest, netns.as_deref(), model);
             Ok(())
         }
         "route" | "r" => parse_ip_route(rest, netns.as_deref(), line_no, model),
-        "rule" | "ru" => parse_ip_rule(rest, line_no, model),
+        "rule" | "ru" => parse_ip_rule(rest, line_no, model, vendor_ext),
         _ => Ok(()),
     }
 }
@@ -816,6 +860,7 @@ fn parse_ip_netns(
     tokens: &[&str],
     line_no: usize,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<(), LinuxParseError> {
     match tokens.first().copied() {
         Some("add") => {
@@ -836,10 +881,10 @@ fn parse_ip_netns(
             if inner.first().copied() == Some("ip") {
                 let mut prefixed = vec!["-n", ns];
                 prefixed.extend_from_slice(&inner[1..]);
-                return parse_ip_command(&prefixed, line_no, model);
+                return parse_ip_command(&prefixed, line_no, model, vendor_ext);
             }
             if inner.first().copied() == Some("tc") {
-                return parse_tc_command(&inner[1..], line_no, model);
+                return parse_tc_command(&inner[1..], line_no, vendor_ext);
             }
             Ok(())
         }
@@ -873,11 +918,15 @@ fn parse_ip_addr(
         .entry(dev.to_string())
         .or_insert_with(|| NeutralInterface::new(dev));
     if let Some(ns) = netns {
-        iface.vrf = Some(ns.to_string());
+        iface.l3_mut().vrf = Some(ns.to_string());
     }
     match prefix {
-        IpPrefix::V4(v4) if !iface.ipv4_addresses.contains(&v4) => iface.ipv4_addresses.push(v4),
-        IpPrefix::V6(v6) if !iface.ipv6_addresses.contains(&v6) => iface.ipv6_addresses.push(v6),
+        IpPrefix::V4(v4) if !iface.ipv4_addresses().contains(&v4) => {
+            iface.l3_mut().ipv4_addresses.push(v4);
+        }
+        IpPrefix::V6(v6) if !iface.ipv6_addresses().contains(&v6) => {
+            iface.l3_mut().ipv6_addresses.push(v6);
+        }
         _ => {}
     }
     Ok(())
@@ -929,7 +978,7 @@ fn parse_ip_link(tokens: &[&str], netns: Option<&str>, model: &mut NeutralConfig
             iface.enabled = en;
         }
         if let Some(v) = vrf {
-            iface.vrf = Some(v);
+            iface.l3_mut().vrf = Some(v);
         }
     }
 }
@@ -966,7 +1015,7 @@ fn parse_ip_route(
     };
     let next_hop = build_route_next_hop(is_blackhole, dev, via, line_no)?;
 
-    model.static_routes.push(StaticRoute {
+    model.routing.static_routes.push(StaticRoute {
         vrf,
         prefix,
         next_hop,
@@ -1076,6 +1125,7 @@ fn parse_ip_rule(
     tokens: &[&str],
     line_no: usize,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<(), LinuxParseError> {
     let args = match tokens.first().copied() {
         Some("add") => &tokens[1..],
@@ -1169,14 +1219,16 @@ fn parse_ip_rule(
         )
     })?;
 
-    model.linux_policy_rules.push(LinuxPolicyRule {
-        priority,
-        src_prefix,
-        dst_prefix,
-        fwmark,
-        iif,
-        action,
-    });
+    linux_ext_mut(vendor_ext)
+        .linux_policy_rules
+        .push(LinuxPolicyRule {
+            priority,
+            src_prefix,
+            dst_prefix,
+            fwmark,
+            iif,
+            action,
+        });
     Ok(())
 }
 
@@ -1213,6 +1265,7 @@ struct ParsedFirewallRule {
     explicit_ip_family: Option<IptablesFamily>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_iptables_append(
     line: &str,
     table: &str,
@@ -1221,6 +1274,7 @@ fn parse_iptables_append(
     line_no: usize,
     nat_seq: &mut usize,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<(), LinuxParseError> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() < 2 || tokens[0] != "-A" {
@@ -1228,7 +1282,16 @@ fn parse_iptables_append(
     }
     let chain = tokens[1];
     let parsed = parse_iptables_tokens(&tokens[2..], line_no)?;
-    apply_iptables_rule(table, chain, family, ipset_families, parsed, nat_seq, model);
+    apply_iptables_rule(
+        table,
+        chain,
+        family,
+        ipset_families,
+        parsed,
+        nat_seq,
+        model,
+        vendor_ext,
+    );
     Ok(())
 }
 
@@ -1505,6 +1568,7 @@ fn split_ip_and_port(raw: &str) -> Option<(IpAddr, Option<u16>)> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_iptables_rule(
     table: &str,
     chain: &str,
@@ -1513,18 +1577,21 @@ fn apply_iptables_rule(
     mut rule: ParsedFirewallRule,
     nat_seq: &mut usize,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) {
     match table {
         "mangle" => {
             if matches!(rule.target.as_deref(), Some("MARK" | "DSCP"))
                 && (rule.set_mark.is_some() || rule.set_dscp.is_some())
             {
-                model.linux_mangle_rules.push(LinuxMangleRule {
-                    interface: rule.in_iface,
-                    matcher: rule.matcher,
-                    set_mark: rule.set_mark,
-                    set_dscp: rule.set_dscp,
-                });
+                linux_ext_mut(vendor_ext)
+                    .linux_mangle_rules
+                    .push(LinuxMangleRule {
+                        interface: rule.in_iface,
+                        matcher: rule.matcher,
+                        set_mark: rule.set_mark,
+                        set_dscp: rule.set_dscp,
+                    });
             }
         }
         "nat" => apply_iptables_nat(chain, rule, nat_seq, model),
@@ -1536,7 +1603,10 @@ fn apply_iptables_rule(
             };
             if let Some(act) = action {
                 if let Some(ref sog) = rule.extra.service_object_group
-                    && !model.service_object_groups.contains_key(sog)
+                    && !model
+                        .security
+                        .as_deref()
+                        .is_some_and(|s| s.service_object_groups.contains_key(sog))
                 {
                     rule.extra.service_object_group = None;
                 }
@@ -1629,8 +1699,9 @@ fn conntrack_acl_semantics(
     let only_invalid = states.iter().all(|s| *s == ConntrackState::Invalid);
 
     if has_est_rel {
-        model.firewall_sessions.enabled = true;
-        model.firewall_sessions.match_return_flows = true;
+        let sess = &mut model.security_mut().firewall_sessions;
+        sess.enabled = true;
+        sess.match_return_flows = true;
     }
 
     let (tcp_flags, tracked) = if only_invalid {
@@ -1796,9 +1867,10 @@ fn add_port_spec_to_service_group(model: &mut NeutralConfig, name: &str, spec: &
         return;
     };
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::ServiceObjectGroup, name));
     let arc = model
+        .security_mut()
         .service_object_groups
         .entry(name.to_string())
         .or_insert_with(|| Arc::new(ServiceObjectGroup::new(name)));
@@ -1817,9 +1889,10 @@ fn add_port_spec_to_service_group(model: &mut NeutralConfig, name: &str, spec: &
 
 fn ensure_network_object_group(model: &mut NeutralConfig, name: &str) {
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::NetworkObjectGroup, name));
     model
+        .security_mut()
         .network_object_groups
         .entry(name.to_string())
         .or_insert_with(|| Arc::new(NetworkObjectGroup::new(name)));
@@ -1827,7 +1900,7 @@ fn ensure_network_object_group(model: &mut NeutralConfig, name: &str) {
 
 fn add_prefix_to_object_group(model: &mut NeutralConfig, name: &str, prefix: IpPrefix) {
     ensure_network_object_group(model, name);
-    if let Some(arc) = model.network_object_groups.get_mut(name) {
+    if let Some(arc) = model.security_mut().network_object_groups.get_mut(name) {
         let group = Arc::make_mut(arc);
         match prefix {
             IpPrefix::V4(v4) if !group.prefixes.contains(&v4) => group.prefixes.push(v4),
@@ -1839,7 +1912,7 @@ fn add_prefix_to_object_group(model: &mut NeutralConfig, name: &str, prefix: IpP
 
 fn add_nested_group_to_object_group(model: &mut NeutralConfig, name: &str, nested: &str) {
     ensure_network_object_group(model, name);
-    if let Some(arc) = model.network_object_groups.get_mut(name) {
+    if let Some(arc) = model.security_mut().network_object_groups.get_mut(name) {
         let group = Arc::make_mut(arc);
         if !group.nested_groups.iter().any(|g| g == nested) {
             group.nested_groups.push(nested.to_string());
@@ -1856,6 +1929,7 @@ fn parse_nft_add_rule(
     line_no: usize,
     nat_seq: &mut usize,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<(), LinuxParseError> {
     let parts: Vec<&str> = rest.split_whitespace().collect();
     if parts.len() < 4 {
@@ -1863,7 +1937,15 @@ fn parse_nft_add_rule(
     }
     let family = parts[0];
     let body = parts[3..].join(" ");
-    parse_nft_rule_body(&body, parts[2], Some(family), line_no, nat_seq, model)
+    parse_nft_rule_body(
+        &body,
+        parts[2],
+        Some(family),
+        line_no,
+        nat_seq,
+        model,
+        vendor_ext,
+    )
 }
 
 fn parse_nft_rule_body(
@@ -1873,10 +1955,11 @@ fn parse_nft_rule_body(
     line_no: usize,
     nat_seq: &mut usize,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<(), LinuxParseError> {
     let tokens: Vec<&str> = body.split_whitespace().collect();
     let rule = parse_nft_tokens(&tokens, line_no)?;
-    apply_nft_rule(chain, table_family, rule, nat_seq, model);
+    apply_nft_rule(chain, table_family, rule, nat_seq, model, vendor_ext);
     Ok(())
 }
 
@@ -2128,14 +2211,17 @@ fn apply_nft_rule(
     rule: ParsedFirewallRule,
     nat_seq: &mut usize,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) {
     if rule.set_mark.is_some() || rule.set_dscp.is_some() {
-        model.linux_mangle_rules.push(LinuxMangleRule {
-            interface: rule.in_iface,
-            matcher: rule.matcher,
-            set_mark: rule.set_mark,
-            set_dscp: rule.set_dscp,
-        });
+        linux_ext_mut(vendor_ext)
+            .linux_mangle_rules
+            .push(LinuxMangleRule {
+                interface: rule.in_iface,
+                matcher: rule.matcher,
+                set_mark: rule.set_mark,
+                set_dscp: rule.set_dscp,
+            });
     } else if let Some(ip) = rule.to_dest {
         *nat_seq += 1;
         push_static_nat_with_ports(
@@ -2220,11 +2306,15 @@ fn apply_nft_rule(
     }
 }
 
-fn parse_nftables_json_into(root: &serde_json::Value, model: &mut NeutralConfig) {
+fn parse_nftables_json_into(
+    root: &serde_json::Value,
+    model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
+) {
     let Some(entries) = root.get("nftables").and_then(serde_json::Value::as_array) else {
         return;
     };
-    let mut nat_seq: usize = model.nat_rules.len();
+    let mut nat_seq: usize = model.nat_rules().len();
     let mut drop_policy_chains: Vec<(String, String)> = Vec::new();
 
     for entry in entries {
@@ -2243,7 +2333,7 @@ fn parse_nftables_json_into(root: &serde_json::Value, model: &mut NeutralConfig)
                 drop_policy_chains.push((cname.to_string(), family.to_string()));
             }
         } else if let Some(rule_obj) = entry.get("rule").and_then(serde_json::Value::as_object) {
-            parse_nft_json_rule(rule_obj, &mut nat_seq, model);
+            parse_nft_json_rule(rule_obj, &mut nat_seq, model, vendor_ext);
         }
     }
 
@@ -2290,6 +2380,7 @@ fn parse_nft_json_rule(
     rule_obj: &serde_json::Map<String, serde_json::Value>,
     nat_seq: &mut usize,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) {
     let Some(chain) = rule_obj.get("chain").and_then(serde_json::Value::as_str) else {
         return;
@@ -2334,7 +2425,7 @@ fn parse_nft_json_rule(
         }
     }
 
-    apply_nft_rule(chain, family, rule, nat_seq, model);
+    apply_nft_rule(chain, family, rule, nat_seq, model, vendor_ext);
 }
 
 fn apply_nft_json_match(
@@ -2488,16 +2579,16 @@ fn apply_nft_json_ct_state(right: &serde_json::Value, rule: &mut ParsedFirewallR
 fn parse_tc_command(
     tokens: &[&str],
     line_no: usize,
-    model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<(), LinuxParseError> {
     let Some(&subcmd) = tokens.first() else {
         return Ok(());
     };
     let rest = &tokens[1..];
     match subcmd {
-        "qdisc" => parse_tc_qdisc(rest, line_no, model),
-        "class" => parse_tc_class(rest, line_no, model),
-        "filter" => parse_tc_filter(rest, line_no, model),
+        "qdisc" => parse_tc_qdisc(rest, line_no, vendor_ext),
+        "class" => parse_tc_class(rest, line_no, vendor_ext),
+        "filter" => parse_tc_filter(rest, line_no, vendor_ext),
         _ => Ok(()),
     }
 }
@@ -2519,7 +2610,7 @@ fn parse_qdisc_kind(tok: &str) -> Option<TcQdiscKind> {
 fn parse_tc_qdisc(
     tokens: &[&str],
     line_no: usize,
-    model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<(), LinuxParseError> {
     let args = match tokens.first().copied() {
         Some("add" | "replace" | "change") => &tokens[1..],
@@ -2585,7 +2676,7 @@ fn parse_tc_qdisc(
     let kind =
         kind.ok_or_else(|| LinuxParseError::new(line_no, "tc qdisc missing recognized kind"))?;
 
-    model.linux_tc.qdiscs.push(TcQdisc {
+    linux_ext_mut(vendor_ext).linux_tc.qdiscs.push(TcQdisc {
         interface,
         handle,
         parent,
@@ -2600,7 +2691,7 @@ fn parse_tc_qdisc(
 fn parse_tc_class(
     tokens: &[&str],
     line_no: usize,
-    model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<(), LinuxParseError> {
     let args = match tokens.first().copied() {
         Some("add" | "replace" | "change") => &tokens[1..],
@@ -2664,7 +2755,7 @@ fn parse_tc_class(
     let rate_bps =
         rate_bps.ok_or_else(|| LinuxParseError::new(line_no, "tc class missing 'rate <r>'"))?;
 
-    model.linux_tc.classes.push(TcClass {
+    linux_ext_mut(vendor_ext).linux_tc.classes.push(TcClass {
         interface,
         handle,
         parent,
@@ -2678,7 +2769,7 @@ fn parse_tc_class(
 fn parse_tc_filter(
     tokens: &[&str],
     line_no: usize,
-    model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> Result<(), LinuxParseError> {
     let args = match tokens.first().copied() {
         Some("add" | "replace" | "change") => &tokens[1..],
@@ -2748,7 +2839,7 @@ fn parse_tc_filter(
     let interface = interface
         .ok_or_else(|| LinuxParseError::new(line_no, "tc filter missing 'dev <iface>'"))?;
 
-    model.linux_tc.filters.push(TcFilter {
+    linux_ext_mut(vendor_ext).linux_tc.filters.push(TcFilter {
         interface,
         direction,
         priority,
@@ -3018,6 +3109,7 @@ fn ensure_vrf(model: &mut NeutralConfig, name: &str) {
                 import_route_targets: BTreeSet::new(),
                 export_route_targets: BTreeSet::new(),
                 max_ecmp_paths: None,
+                leak_policy: None,
             });
     }
 }
@@ -3053,7 +3145,7 @@ fn push_static_nat_with_ports(
         IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).ok().map(IpPrefix::V4),
         IpAddr::V6(v6) => Ipv6Prefix::new(v6, 128).ok().map(IpPrefix::V6),
     };
-    model.nat_rules.push(NatRule {
+    model.security_mut().nat_rules.push(NatRule {
         name,
         direction,
         kind: NatKind::Static,
@@ -3078,7 +3170,7 @@ fn push_masquerade_nat(
     match_prefix: Option<IpPrefix>,
     interface: Option<String>,
 ) {
-    model.nat_rules.push(NatRule {
+    model.security_mut().nat_rules.push(NatRule {
         name,
         direction: NatDirection::Source,
         kind: NatKind::DynamicPool,
@@ -3123,7 +3215,7 @@ fn push_firewall_acl_line(
 
     if let Some(ref og) = extra.src_object_group {
         let base_og = og.trim_start_matches('!');
-        model.structure_references.push(StructureRef {
+        model.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
             context: format!("acl {acl_name} src_object_group"),
             line_text: None,
@@ -3131,14 +3223,14 @@ fn push_firewall_acl_line(
     }
     if let Some(ref og) = extra.dst_object_group {
         let base_og = og.trim_start_matches('!');
-        model.structure_references.push(StructureRef {
+        model.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
             context: format!("acl {acl_name} dst_object_group"),
             line_text: None,
         });
     }
     if let Some(ref sog) = extra.service_object_group {
-        model.structure_references.push(StructureRef {
+        model.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::ServiceObjectGroup, sog),
             context: format!("acl {acl_name} service_object_group"),
             line_text: None,
@@ -3146,6 +3238,7 @@ fn push_firewall_acl_line(
     }
 
     let acl = model
+        .security_mut()
         .ipv4_acls
         .entry(acl_name.to_string())
         .or_insert_with(|| IpAccessList {
@@ -3179,8 +3272,8 @@ fn push_firewall_acl_line(
             .interfaces
             .entry(iface_name.clone())
             .or_insert_with(|| NeutralInterface::new(iface_name));
-        if iface.ingress_ipv4_acl.is_none() {
-            iface.ingress_ipv4_acl = Some(acl_name.to_string());
+        if iface.ingress_ipv4_acl().is_none() {
+            iface.security_mut().ingress_ipv4_acl = Some(acl_name.to_string());
         }
     }
 }
@@ -3204,7 +3297,7 @@ fn push_firewall_ipv6_acl_line(
 
     if let Some(ref og) = extra.src_object_group {
         let base_og = og.trim_start_matches('!');
-        model.structure_references.push(StructureRef {
+        model.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
             context: format!("acl6 {acl_name} src_object_group"),
             line_text: None,
@@ -3212,14 +3305,14 @@ fn push_firewall_ipv6_acl_line(
     }
     if let Some(ref og) = extra.dst_object_group {
         let base_og = og.trim_start_matches('!');
-        model.structure_references.push(StructureRef {
+        model.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
             context: format!("acl6 {acl_name} dst_object_group"),
             line_text: None,
         });
     }
     if let Some(ref sog) = extra.service_object_group {
-        model.structure_references.push(StructureRef {
+        model.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::ServiceObjectGroup, sog),
             context: format!("acl6 {acl_name} service_object_group"),
             line_text: None,
@@ -3227,6 +3320,7 @@ fn push_firewall_ipv6_acl_line(
     }
 
     let acl = model
+        .security_mut()
         .ipv6_acls
         .entry(acl_name.to_string())
         .or_insert_with(|| Ipv6AccessList {
@@ -3260,8 +3354,8 @@ fn push_firewall_ipv6_acl_line(
             .interfaces
             .entry(iface_name.clone())
             .or_insert_with(|| NeutralInterface::new(iface_name));
-        if iface.ingress_ipv6_acl.is_none() {
-            iface.ingress_ipv6_acl = Some(acl_name.to_string());
+        if iface.ingress_ipv6_acl().is_none() {
+            iface.security_mut().ingress_ipv6_acl = Some(acl_name.to_string());
         }
     }
 }
@@ -3280,14 +3374,18 @@ pub fn emit_nftables_ruleset(model: &NeutralConfig) -> String {
 fn emit_nft_inet_filter(model: &NeutralConfig, out: &mut String) {
     use std::fmt::Write as _;
 
-    let has_nft_v4 = model.ipv4_acls.keys().any(|k| k.starts_with("nft_"));
-    let has_nft_v6 = model.ipv6_acls.keys().any(|k| k.starts_with("nft_"));
+    let empty_v4 = BTreeMap::new();
+    let empty_v6 = BTreeMap::new();
+    let ipv4_acls = model.ipv4_acls().unwrap_or(&empty_v4);
+    let ipv6_acls = model.ipv6_acls().unwrap_or(&empty_v6);
+    let has_nft_v4 = ipv4_acls.keys().any(|k| k.starts_with("nft_"));
+    let has_nft_v6 = ipv6_acls.keys().any(|k| k.starts_with("nft_"));
     if !has_nft_v4 && !has_nft_v6 {
         return;
     }
     out.push_str("table inet filter {\n");
     let mut chains: BTreeSet<&str> = BTreeSet::new();
-    for name in model.ipv4_acls.keys().chain(model.ipv6_acls.keys()) {
+    for name in ipv4_acls.keys().chain(ipv6_acls.keys()) {
         if let Some(c) = name.strip_prefix("nft_") {
             chains.insert(c);
         }
@@ -3295,7 +3393,7 @@ fn emit_nft_inet_filter(model: &NeutralConfig, out: &mut String) {
     for chain in chains {
         let acl_key = format!("nft_{chain}");
         let _ = writeln!(out, "  chain {chain} {{");
-        if let Some(acl) = model.ipv4_acls.get(&acl_key) {
+        if let Some(acl) = ipv4_acls.get(&acl_key) {
             for line in &acl.lines {
                 if line.name.as_deref() == Some("nft_policy:drop") {
                     out.push_str("    type filter hook input priority 0; policy drop;\n");
@@ -3321,7 +3419,7 @@ fn emit_nft_inet_filter(model: &NeutralConfig, out: &mut String) {
                 let _ = writeln!(out, "    {}", parts.join(" "));
             }
         }
-        if let Some(acl6) = model.ipv6_acls.get(&acl_key) {
+        if let Some(acl6) = ipv6_acls.get(&acl_key) {
             for line in &acl6.lines {
                 if line.name.as_deref() == Some("nft_policy:drop") {
                     continue;
@@ -3329,7 +3427,7 @@ fn emit_nft_inet_filter(model: &NeutralConfig, out: &mut String) {
                 if line.src_prefix.is_none()
                     && line.dst_prefix.is_none()
                     && line.protocol != IpProtocol::Icmpv6
-                    && model.ipv4_acls.contains_key(&acl_key)
+                    && ipv4_acls.contains_key(&acl_key)
                 {
                     continue;
                 }
@@ -3363,7 +3461,7 @@ fn emit_nft_inet_nat(model: &NeutralConfig, out: &mut String) {
     use std::fmt::Write as _;
 
     let nft_nats: Vec<&NatRule> = model
-        .nat_rules
+        .nat_rules()
         .iter()
         .filter(|r| r.name.starts_with("nft_"))
         .collect();

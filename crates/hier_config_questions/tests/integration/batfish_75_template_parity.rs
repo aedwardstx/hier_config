@@ -52,9 +52,12 @@ use hier_config_topology::NetworkSnapshot;
 
 fn routed_iface(name: &str, ipv4: &str, vrf: Option<&str>) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Routed);
-    iface.vrf = vrf.map(str::to_string);
-    iface.ipv4_addresses.push(ipv4.parse().expect("valid ipv4"));
+    iface.l2_mut().mode = Some(SwitchportMode::Routed);
+    iface.l3_mut().vrf = vrf.map(str::to_string);
+    iface
+        .l3_mut()
+        .ipv4_addresses
+        .push(ipv4.parse().expect("valid ipv4"));
     iface
 }
 
@@ -67,44 +70,56 @@ fn device_with_platform(model: NeutralConfig, platform: Platform) -> NeutralDevi
 fn build_vrrp_snapshot() -> NetworkSnapshot {
     let mut r1 = NeutralConfig::new();
     let mut r1_vlan10 = routed_iface("Vlan10", "10.10.0.2/24", None);
-    r1_vlan10.fhrp_groups.push(FirstHopRedundancyGroup {
-        protocol: FhrpProtocol::Vrrp,
-        group_id: 10,
-        virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-        priority: 150,
-        preempt: true,
-    });
+    r1_vlan10
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Vrrp,
+            group_id: 10,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
+            priority: 150,
+            preempt: true,
+        });
     // Add an HSRP group on the same interface to prove VrrpPropertiesQuestion filters it out.
-    r1_vlan10.fhrp_groups.push(FirstHopRedundancyGroup {
-        protocol: FhrpProtocol::Hsrp,
-        group_id: 99,
-        virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 254)),
-        priority: 200,
-        preempt: true,
-    });
+    r1_vlan10
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Hsrp,
+            group_id: 99,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 254)),
+            priority: 200,
+            preempt: true,
+        });
     r1.interfaces.insert("Vlan10".to_string(), r1_vlan10);
 
     // Shutdown VRRP interface to verify `active == false` and `exclude_shut_interfaces`.
     let mut r1_vlan20 = routed_iface("Vlan20", "10.20.0.2/24", None);
     r1_vlan20.enabled = false;
-    r1_vlan20.fhrp_groups.push(FirstHopRedundancyGroup {
-        protocol: FhrpProtocol::Vrrp,
-        group_id: 20,
-        virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
-        priority: 120,
-        preempt: false,
-    });
+    r1_vlan20
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Vrrp,
+            group_id: 20,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
+            priority: 120,
+            preempt: false,
+        });
     r1.interfaces.insert("Vlan20".to_string(), r1_vlan20);
 
     let mut r2 = NeutralConfig::new();
     let mut r2_vlan10 = routed_iface("Vlan10", "10.10.0.3/24", None);
-    r2_vlan10.fhrp_groups.push(FirstHopRedundancyGroup {
-        protocol: FhrpProtocol::Vrrp,
-        group_id: 10,
-        virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-        priority: 100,
-        preempt: false,
-    });
+    r2_vlan10
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Vrrp,
+            group_id: 10,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
+            priority: 100,
+            preempt: false,
+        });
     r2.interfaces.insert("Vlan10".to_string(), r2_vlan10);
 
     NetworkSnapshot::new()
@@ -115,7 +130,7 @@ fn build_vrrp_snapshot() -> NetworkSnapshot {
 #[allow(clippy::too_many_lines)]
 fn build_multi_protocol_snapshot() -> NetworkSnapshot {
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("r1".to_string());
+    r1.system.hostname = Some("r1".to_string());
     r1.vrfs.insert(
         "CORP".to_string(),
         NeutralVrf {
@@ -136,7 +151,7 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
         routed_iface("Ethernet2", "10.0.13.1/30", None),
     );
 
-    r1.ipv4_acls.insert(
+    r1.security_mut().ipv4_acls.insert(
         "EDGE_IN".to_string(),
         IpAccessList {
             name: "EDGE_IN".to_string(),
@@ -144,7 +159,7 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
         },
     );
 
-    r1.prefix_lists.insert(
+    r1.policy_mut().prefix_lists.insert(
         "CUSTOMER_NETS".to_string(),
         PrefixList {
             name: "CUSTOMER_NETS".to_string(),
@@ -165,7 +180,7 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
     stmt10.set_communities.push("65001:100".to_string());
     let mut stmt20 = RoutePolicyStatement::new(RoutePolicyAction::Deny);
     stmt20.sequence = Some(20);
-    r1.route_policies.insert(
+    r1.policy_mut().route_policies.insert(
         "CUSTOMER_IN".to_string(),
         RoutePolicy {
             name: "CUSTOMER_IN".to_string(),
@@ -182,7 +197,7 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
         prefix: "10.0.13.0/30".parse::<Ipv4Prefix>().expect("prefix"),
         area: 1,
     });
-    r1.ospf_processes.push(r1_ospf);
+    r1.routing.ospf_processes.push(r1_ospf);
 
     let mut r1_bgp = BgpProcess::new(65001);
     let mut nbr12 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)));
@@ -195,9 +210,9 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
     nbr_shut.remote_as = Some(65003);
     nbr_shut.enabled = false;
     r1_bgp.neighbors.insert(nbr_shut.peer_ip, nbr_shut);
-    r1.bgp_processes.push(r1_bgp);
+    r1.routing.bgp_processes.push(r1_bgp);
 
-    r1.static_routes.push(StaticRoute {
+    r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: "198.51.100.0/24".parse().expect("prefix"),
         next_hop: StaticRouteNextHop::Ip {
@@ -213,7 +228,7 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
     });
 
     let mut r2 = NeutralConfig::new();
-    r2.hostname = Some("r2".to_string());
+    r2.system.hostname = Some("r2".to_string());
     r2.interfaces.insert(
         "Loopback0".to_string(),
         routed_iface("Loopback0", "192.0.2.2/32", None),
@@ -227,16 +242,16 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
         prefix: "10.0.12.0/30".parse::<Ipv4Prefix>().expect("prefix"),
         area: 0,
     });
-    r2.ospf_processes.push(r2_ospf);
+    r2.routing.ospf_processes.push(r2_ospf);
     let mut r2_bgp = BgpProcess::new(65002);
     let mut nbr21 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)));
     nbr21.remote_as = Some(65001);
     r2_bgp.neighbors.insert(nbr21.peer_ip, nbr21);
-    r2.bgp_processes.push(r2_bgp);
+    r2.routing.bgp_processes.push(r2_bgp);
 
     // r3 has an OSPF area mismatch with r1 (area 2 vs area 1) so OspfEdgesQuestion excludes it.
     let mut r3 = NeutralConfig::new();
-    r3.hostname = Some("r3".to_string());
+    r3.system.hostname = Some("r3".to_string());
     r3.interfaces.insert(
         "Ethernet1".to_string(),
         routed_iface("Ethernet1", "10.0.13.2/30", None),
@@ -246,12 +261,12 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
         prefix: "10.0.13.0/30".parse::<Ipv4Prefix>().expect("prefix"),
         area: 2,
     });
-    r3.ospf_processes.push(r3_ospf);
+    r3.routing.ospf_processes.push(r3_ospf);
     let mut r3_bgp = BgpProcess::new(65003);
     let mut nbr31 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 1)));
     nbr31.remote_as = Some(65001);
     r3_bgp.neighbors.insert(nbr31.peer_ip, nbr31);
-    r3.bgp_processes.push(r3_bgp);
+    r3.routing.bgp_processes.push(r3_bgp);
 
     NetworkSnapshot::new()
         .with_device("r1", device_with_platform(r1, Platform::CiscoIos))
@@ -393,9 +408,9 @@ fn vi_model_summarizes_nodes_and_serializes_valid_model_json() {
         .and_then(AnswerValue::as_str)
         .expect("model_json string");
     let decoded: NeutralConfig = serde_json::from_str(json).expect("valid NeutralConfig JSON");
-    assert_eq!(decoded.hostname.as_deref(), Some("r1"));
+    assert_eq!(decoded.system.hostname.as_deref(), Some("r1"));
     assert_eq!(decoded.interfaces.len(), 3);
-    assert_eq!(decoded.route_policies.len(), 1);
+    assert_eq!(decoded.policy.route_policies.len(), 1);
 
     let all_nodes = ViModelQuestion::new().execute(&snapshot);
     assert_eq!(all_nodes.len(), 3);

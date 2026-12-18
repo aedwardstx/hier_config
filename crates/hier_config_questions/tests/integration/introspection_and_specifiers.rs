@@ -55,7 +55,7 @@ fn residual_from_lines(platform: Platform, lines: &[&str]) -> ResidualConfig {
     }
     ResidualConfig {
         source_platform: Some(platform),
-        tree,
+        tree: Box::new(tree),
         dormant_roots: std::collections::BTreeSet::new(),
     }
 }
@@ -64,10 +64,10 @@ fn residual_from_lines(platform: Platform, lines: &[&str]) -> ResidualConfig {
 fn build_rich_snapshot() -> NetworkSnapshot {
     // Device 1: edge-r1 (router, Cisco IOS, has BGP, OSPF, ACLs, VLANs, L3 VNI, VIP, residual AAA/SNMP)
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("edge-r1".to_string());
-    r1.device_role = Some(DeviceRole::Router);
-    r1.ip_forwarding = Some(true);
-    r1.stp = Some(StpConfig::new(StpMode::RapidPvst));
+    r1.system.hostname = Some("edge-r1".to_string());
+    r1.system.device_role = Some(DeviceRole::Router);
+    r1.system.ip_forwarding = Some(true);
+    r1.switching_mut().stp = Some(StpConfig::new(StpMode::RapidPvst));
     r1.vrfs.insert(
         "BLUE".to_string(),
         NeutralVrf {
@@ -78,44 +78,47 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     );
     let mut vlan10 = NeutralVlan::new(10);
     vlan10.name = Some("USERS".to_string());
-    r1.vlans.insert(10, vlan10);
+    r1.switching_mut().vlans.insert(10, vlan10);
 
     let mut gi0 = NeutralInterface::new("GigabitEthernet0/0");
     gi0.mtu = Some(1500);
-    gi0.ipv4_addresses.push(v4(192, 0, 2, 1, 30));
-    gi0.ipv6_addresses.push(v6("2001:db8:1::1/64"));
-    gi0.ingress_ipv4_acl = Some("EDGE_IN".to_string());
-    gi0.egress_ipv4_acl = Some("EDGE_OUT".to_string());
-    gi0.ingress_ipv6_acl = Some("EDGE_V6_IN".to_string());
+    gi0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 30));
+    gi0.l3_mut().ipv6_addresses.push(v6("2001:db8:1::1/64"));
+    gi0.security_mut().ingress_ipv4_acl = Some("EDGE_IN".to_string());
+    gi0.security_mut().egress_ipv4_acl = Some("EDGE_OUT".to_string());
+    gi0.security_mut().ingress_ipv6_acl = Some("EDGE_V6_IN".to_string());
     r1.interfaces.insert("GigabitEthernet0/0".to_string(), gi0);
 
     let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
-    gi1.vrf = Some("BLUE".to_string());
+    gi1.l3_mut().vrf = Some("BLUE".to_string());
     gi1.mtu = Some(9000);
-    gi1.ipv4_addresses.push(v4(198, 51, 100, 1, 24));
-    gi1.switchport_mode = Some(SwitchportMode::Access);
-    gi1.access_vlan = Some(10);
+    gi1.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 24));
+    gi1.l2_mut().mode = Some(SwitchportMode::Access);
+    gi1.l2_mut().access_vlan = Some(10);
     r1.interfaces.insert("GigabitEthernet0/1".to_string(), gi1);
 
     let mut lo0 = NeutralInterface::new("Loopback0");
-    lo0.ipv4_addresses.push(v4(203, 0, 113, 1, 32));
+    lo0.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 1, 32));
     r1.interfaces.insert("Loopback0".to_string(), lo0);
 
     let mut svi10 = NeutralInterface::new("Vlan10");
-    svi10.ipv4_addresses.push(v4(198, 51, 100, 254, 24));
+    svi10
+        .l3_mut()
+        .ipv4_addresses
+        .push(v4(198, 51, 100, 254, 24));
     r1.interfaces.insert("Vlan10".to_string(), svi10);
 
     // L2 VNI for VLAN 10 and L3 VNI for VRF BLUE
     let mut l2_vni = VxlanVniConfig::l2(10010, 10);
     l2_vni.source_interface = Some("Loopback0".to_string());
-    r1.vxlan_vnis.insert(10010, l2_vni);
+    r1.overlays_mut().vxlan_vnis.insert(10010, l2_vni);
 
     let mut l3_vni = VxlanVniConfig::l3(50100, "BLUE");
     l3_vni.source_interface = Some("Loopback0".to_string());
     l3_vni.route_distinguisher = Some("65001:50100".to_string());
     l3_vni.import_rts.insert("65001:50100".to_string());
     l3_vni.export_rts.insert("65001:50100".to_string());
-    r1.vxlan_vnis.insert(50100, l3_vni);
+    r1.overlays_mut().vxlan_vnis.insert(50100, l3_vni);
 
     // ACLs, prefix-list, route-policy
     let acl_in = IpAccessList {
@@ -142,15 +145,17 @@ fn build_rich_snapshot() -> NetworkSnapshot {
             interface_match: None,
         }],
     };
-    r1.ipv4_acls.insert("EDGE_IN".to_string(), acl_in);
-    r1.ipv4_acls.insert(
+    r1.security_mut()
+        .ipv4_acls
+        .insert("EDGE_IN".to_string(), acl_in);
+    r1.security_mut().ipv4_acls.insert(
         "EDGE_OUT".to_string(),
         IpAccessList {
             name: "EDGE_OUT".to_string(),
             lines: Vec::new(),
         },
     );
-    r1.ipv6_acls.insert(
+    r1.security_mut().ipv6_acls.insert(
         "EDGE_V6_IN".to_string(),
         Ipv6AccessList {
             name: "EDGE_V6_IN".to_string(),
@@ -177,7 +182,7 @@ fn build_rich_snapshot() -> NetworkSnapshot {
             }],
         },
     );
-    r1.prefix_lists.insert(
+    r1.policy_mut().prefix_lists.insert(
         "PL_CORP".to_string(),
         PrefixList {
             name: "PL_CORP".to_string(),
@@ -190,21 +195,21 @@ fn build_rich_snapshot() -> NetworkSnapshot {
             }],
         },
     );
-    r1.route_policies.insert(
+    r1.policy_mut().route_policies.insert(
         "RM_EXPORT".to_string(),
         RoutePolicy {
             name: "RM_EXPORT".to_string(),
             statements: vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
         },
     );
-    r1.defined_structures
+    r1.defined_structures_mut()
         .insert(StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"));
-    r1.structure_references.push(StructureRef {
+    r1.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"),
         context: "interface GigabitEthernet0/0 ingress_ipv4_acl".to_string(),
         line_text: Some("ip access-group EDGE_IN in".to_string()),
     });
-    r1.structure_references.push(StructureRef {
+    r1.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::Ipv4Acl, "MISSING_ACL"),
         context: "interface GigabitEthernet0/1 ingress_ipv4_acl".to_string(),
         line_text: Some("ip access-group MISSING_ACL in".to_string()),
@@ -229,7 +234,7 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     nbr1.send_community = true;
     nbr1.password = Some(SecretValue::new("bgp-secret-key"));
     bgp1.neighbors.insert(nbr1.peer_ip, nbr1);
-    r1.bgp_processes.push(bgp1);
+    r1.routing.bgp_processes.push(bgp1);
 
     // OSPF on r1
     let mut ospf1 = OspfProcess::new("1");
@@ -260,7 +265,7 @@ fn build_rich_snapshot() -> NetworkSnapshot {
         .interface_costs
         .insert("GigabitEthernet0/0".to_string(), 20);
     ospf1.redistribute_connected = true;
-    r1.ospf_processes.push(ospf1);
+    r1.routing.ospf_processes.push(ospf1);
 
     // Load balancer VIP + pool on r1
     let mut pool = LoadBalancerPool::new("web-pool");
@@ -270,7 +275,9 @@ fn build_rich_snapshot() -> NetworkSnapshot {
         IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
         8443,
     ));
-    r1.lb_pools.insert("web-pool".to_string(), pool);
+    r1.services_mut()
+        .lb_pools
+        .insert("web-pool".to_string(), pool);
 
     let mut vs = VirtualServer::new(
         "web-vip",
@@ -280,32 +287,48 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     vs.vip_port = Some(443);
     vs.protocol = Some(6);
     vs.snat = SnatMode::Automap;
-    r1.virtual_servers.insert("web-vip".to_string(), vs);
+    r1.services_mut()
+        .virtual_servers
+        .insert("web-vip".to_string(), vs);
 
-    r1.aaa_login_lists.push(AaaLoginMethodList {
-        list_name: "default".to_string(),
-        methods: vec![
-            "group".to_string(),
-            "tacacs+".to_string(),
-            "local".to_string(),
-        ],
-        source_line: Some("aaa authentication login default group tacacs+ local".to_string()),
-    });
-    r1.aaa_login_lists.push(AaaLoginMethodList {
-        list_name: "CONSOLE".to_string(),
-        methods: vec!["none".to_string()],
-        source_line: Some("aaa authentication login CONSOLE none".to_string()),
-    });
-    r1.snmp_communities.push(SnmpCommunity {
-        community: SecretValue::new("public"),
-        access_mode: "ro".to_string(),
-        client_filter: Some("10".to_string()),
-    });
-    r1.snmp_communities.push(SnmpCommunity {
-        community: SecretValue::new("private"),
-        access_mode: "rw".to_string(),
-        client_filter: None,
-    });
+    r1.management_mut()
+        .aaa
+        .login_lists
+        .push(AaaLoginMethodList {
+            list_name: "default".to_string(),
+            methods: vec![
+                "group".to_string(),
+                "tacacs+".to_string(),
+                "local".to_string(),
+            ],
+            source_line: Some("aaa authentication login default group tacacs+ local".to_string()),
+        });
+    r1.management_mut()
+        .aaa
+        .login_lists
+        .push(AaaLoginMethodList {
+            list_name: "CONSOLE".to_string(),
+            methods: vec!["none".to_string()],
+            source_line: Some("aaa authentication login CONSOLE none".to_string()),
+        });
+    r1.management_mut()
+        .observability
+        .snmp
+        .communities
+        .push(SnmpCommunity {
+            community: SecretValue::new("public"),
+            access_mode: "ro".to_string(),
+            client_filter: Some("10".to_string()),
+        });
+    r1.management_mut()
+        .observability
+        .snmp
+        .communities
+        .push(SnmpCommunity {
+            community: SecretValue::new("private"),
+            access_mode: "rw".to_string(),
+            client_filter: None,
+        });
     let r1_residual = residual_from_lines(
         Platform::CiscoIos,
         &[
@@ -318,32 +341,32 @@ fn build_rich_snapshot() -> NetworkSnapshot {
 
     // Device 2: edge-r2 (router, Arista EOS, peer of edge-r1)
     let mut r2 = NeutralConfig::new();
-    r2.hostname = Some("edge-r2".to_string());
-    r2.device_role = Some(DeviceRole::Router);
-    r2.ip_forwarding = Some(true);
-    r2.stp = Some(StpConfig::new(StpMode::RapidPvst));
+    r2.system.hostname = Some("edge-r2".to_string());
+    r2.system.device_role = Some(DeviceRole::Router);
+    r2.system.ip_forwarding = Some(true);
+    r2.switching_mut().stp = Some(StpConfig::new(StpMode::RapidPvst));
 
     let mut r2_gi0 = NeutralInterface::new("GigabitEthernet0/0");
     r2_gi0.mtu = Some(1500);
-    r2_gi0.ipv4_addresses.push(v4(192, 0, 2, 2, 30));
+    r2_gi0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 2, 30));
     r2.interfaces
         .insert("GigabitEthernet0/0".to_string(), r2_gi0);
 
     let mut r2_eth1 = NeutralInterface::new("Ethernet1");
     r2_eth1.mtu = Some(1400);
     r2_eth1.enabled = false;
-    r2_eth1.ipv4_addresses.push(v4(203, 0, 113, 2, 30));
+    r2_eth1.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 2, 30));
     r2.interfaces.insert("Ethernet1".to_string(), r2_eth1);
 
     // Same-name ACL (DIFFERENT from r1) and same-name PrefixList (IDENTICAL to r1)
-    r2.ipv4_acls.insert(
+    r2.security_mut().ipv4_acls.insert(
         "EDGE_IN".to_string(),
         IpAccessList {
             name: "EDGE_IN".to_string(),
             lines: Vec::new(),
         },
     );
-    r2.prefix_lists.insert(
+    r2.policy_mut().prefix_lists.insert(
         "PL_CORP".to_string(),
         PrefixList {
             name: "PL_CORP".to_string(),
@@ -368,29 +391,39 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     // Second neighbor with missing remote-as (NOT_COMPATIBLE)
     let nbr_bad = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)));
     bgp2.neighbors.insert(nbr_bad.peer_ip, nbr_bad);
-    r2.bgp_processes.push(bgp2);
+    r2.routing.bgp_processes.push(bgp2);
 
     // Device 3: core-fw1 (firewall, Junos, outlier on ip_forwarding & stp_mode)
     let mut fw1 = NeutralConfig::new();
-    fw1.hostname = Some("core-fw1".to_string());
-    fw1.device_role = Some(DeviceRole::Firewall);
-    fw1.ip_forwarding = Some(false);
-    fw1.stp = Some(StpConfig::new(StpMode::Mstp));
+    fw1.system.hostname = Some("core-fw1".to_string());
+    fw1.system.device_role = Some(DeviceRole::Firewall);
+    fw1.system.ip_forwarding = Some(false);
+    fw1.switching_mut().stp = Some(StpConfig::new(StpMode::Mstp));
     let mut fw_eth0 = NeutralInterface::new("ge-0/0/0");
     fw_eth0.mtu = Some(1500);
-    fw_eth0.ipv4_addresses.push(v4(203, 0, 113, 10, 24));
+    fw_eth0
+        .l3_mut()
+        .ipv4_addresses
+        .push(v4(203, 0, 113, 10, 24));
     fw1.interfaces.insert("ge-0/0/0".to_string(), fw_eth0);
 
-    fw1.aaa_login_lists.push(AaaLoginMethodList {
-        list_name: "default".to_string(),
-        methods: vec!["tacplus".to_string(), "password".to_string()],
-        source_line: Some("system authentication-order [ tacplus password ]".to_string()),
-    });
-    fw1.snmp_communities.push(SnmpCommunity {
-        community: SecretValue::new("corp-ro"),
-        access_mode: "ro".to_string(),
-        client_filter: Some("192.0.2.0/24".to_string()),
-    });
+    fw1.management_mut()
+        .aaa
+        .login_lists
+        .push(AaaLoginMethodList {
+            list_name: "default".to_string(),
+            methods: vec!["tacplus".to_string(), "password".to_string()],
+            source_line: Some("system authentication-order [ tacplus password ]".to_string()),
+        });
+    fw1.management_mut()
+        .observability
+        .snmp
+        .communities
+        .push(SnmpCommunity {
+            community: SecretValue::new("corp-ro"),
+            access_mode: "ro".to_string(),
+            client_filter: Some("192.0.2.0/24".to_string()),
+        });
     let fw1_residual = residual_from_lines(
         Platform::JuniperJunos,
         &[
@@ -401,13 +434,16 @@ fn build_rich_snapshot() -> NetworkSnapshot {
 
     // Device 4: edge-r3 (router, identical cohort props to r1/r2)
     let mut r3 = NeutralConfig::new();
-    r3.hostname = Some("edge-r3".to_string());
-    r3.device_role = Some(DeviceRole::Router);
-    r3.ip_forwarding = Some(true);
-    r3.stp = Some(StpConfig::new(StpMode::RapidPvst));
+    r3.system.hostname = Some("edge-r3".to_string());
+    r3.system.device_role = Some(DeviceRole::Router);
+    r3.system.ip_forwarding = Some(true);
+    r3.switching_mut().stp = Some(StpConfig::new(StpMode::RapidPvst));
     let mut r3_eth0 = NeutralInterface::new("GigabitEthernet0/0");
     r3_eth0.mtu = Some(1500);
-    r3_eth0.ipv4_addresses.push(v4(203, 0, 113, 30, 30));
+    r3_eth0
+        .l3_mut()
+        .ipv4_addresses
+        .push(v4(203, 0, 113, 30, 30));
     r3.interfaces
         .insert("GigabitEthernet0/0".to_string(), r3_eth0);
 
@@ -1007,65 +1043,65 @@ fn appliance_aaa_and_snmp_questions() {
 fn ipsec_session_status_established_mismatch_and_missing() {
     let mut a = NeutralConfig::new();
     let mut a_wan = NeutralInterface::new("GigabitEthernet0/0");
-    a_wan.ipv4_addresses.push(v4(192, 0, 2, 1, 30));
+    a_wan.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 30));
     a.interfaces.insert("GigabitEthernet0/0".to_string(), a_wan);
 
     let mut a_tun0 = NeutralInterface::new("Tunnel0");
-    a_tun0.ipv4_addresses.push(v4(198, 51, 100, 1, 30));
-    a_tun0.tunnel = Some(TunnelConfig {
+    a_tun0.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 30));
+    a_tun0.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
         tunnel_key: None,
         ipsec_profile: Some("PROF1".to_string()),
         pre_shared_key: Some(SecretValue::new("shared-psk")),
-    });
+    }));
     a.interfaces.insert("Tunnel0".to_string(), a_tun0);
 
     let mut a_tun1 = NeutralInterface::new("Tunnel1");
-    a_tun1.tunnel = Some(TunnelConfig {
+    a_tun1.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99))),
         tunnel_key: None,
         ipsec_profile: Some("PROF1".to_string()),
         pre_shared_key: Some(SecretValue::new("orphan-psk")),
-    });
+    }));
     a.interfaces.insert("Tunnel1".to_string(), a_tun1);
 
     let mut a_tun2 = NeutralInterface::new("Tunnel2");
-    a_tun2.tunnel = Some(TunnelConfig {
+    a_tun2.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6))),
         tunnel_key: None,
         ipsec_profile: Some("PROF1".to_string()),
         pre_shared_key: Some(SecretValue::new("psk-alpha")),
-    });
+    }));
     a.interfaces.insert("Tunnel2".to_string(), a_tun2);
 
     let mut b = NeutralConfig::new();
     let mut b_wan = NeutralInterface::new("GigabitEthernet0/0");
-    b_wan.ipv4_addresses.push(v4(192, 0, 2, 2, 30));
+    b_wan.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 2, 30));
     b.interfaces.insert("GigabitEthernet0/0".to_string(), b_wan);
 
     let mut b_tun0 = NeutralInterface::new("Tunnel0");
-    b_tun0.ipv4_addresses.push(v4(198, 51, 100, 2, 30));
-    b_tun0.tunnel = Some(TunnelConfig {
+    b_tun0.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 2, 30));
+    b_tun0.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
         tunnel_key: None,
         ipsec_profile: Some("PROF1".to_string()),
         pre_shared_key: Some(SecretValue::new("shared-psk")),
-    });
+    }));
     b.interfaces.insert("Tunnel0".to_string(), b_tun0);
 
     let mut c = NeutralConfig::new();
     let mut c_tun2 = NeutralInterface::new("Tunnel2");
-    c_tun2.tunnel = Some(TunnelConfig {
+    c_tun2.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
         tunnel_key: None,
         ipsec_profile: Some("PROF1".to_string()),
         pre_shared_key: Some(SecretValue::new("psk-beta")),
-    });
+    }));
     c.interfaces.insert("Tunnel2".to_string(), c_tun2);
 
     let snap = NetworkSnapshot::new()
@@ -1259,16 +1295,16 @@ fn introspection_builder_filters_and_edge_branches() {
     // Add a device with trunk VLAN, NSSA OSPF area, undefined VRF, undefined LB pool,
     // UDP/ICMP/None VIPs, and Pool SNAT.
     let mut extra = NeutralConfig::new();
-    extra.hostname = Some("extra-sw1".to_string());
+    extra.system.hostname = Some("extra-sw1".to_string());
     let mut v20 = NeutralVlan::new(20);
     v20.name = Some("TRUNK_VLAN".to_string());
-    extra.vlans.insert(20, v20);
+    extra.switching_mut().vlans.insert(20, v20);
 
     let mut trunk = NeutralInterface::new("Ethernet1");
-    trunk.vrf = Some("UNDEF_VRF".to_string());
-    trunk.switchport_mode = Some(SwitchportMode::Trunk);
-    trunk.native_vlan = Some(20);
-    trunk.allowed_vlans.insert(20);
+    trunk.l3_mut().vrf = Some("UNDEF_VRF".to_string());
+    trunk.l2_mut().mode = Some(SwitchportMode::Trunk);
+    trunk.l2_mut().native_vlan = Some(20);
+    trunk.l2_mut().allowed_vlans.insert(20);
     extra.interfaces.insert("Ethernet1".to_string(), trunk);
 
     let mut ospf = OspfProcess::new("2");
@@ -1281,7 +1317,7 @@ fn introspection_builder_filters_and_edge_branches() {
             nssa: true,
         },
     );
-    extra.ospf_processes.push(ospf);
+    extra.routing.ospf_processes.push(ospf);
 
     let mut vs_udp = VirtualServer::new(
         "dns-vip",
@@ -1290,7 +1326,10 @@ fn introspection_builder_filters_and_edge_branches() {
     );
     vs_udp.protocol = Some(17);
     vs_udp.snat = SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 61)));
-    extra.virtual_servers.insert("dns-vip".to_string(), vs_udp);
+    extra
+        .services_mut()
+        .virtual_servers
+        .insert("dns-vip".to_string(), vs_udp);
 
     let mut vs_icmp = VirtualServer::new(
         "icmp-vip",
@@ -1299,6 +1338,7 @@ fn introspection_builder_filters_and_edge_branches() {
     );
     vs_icmp.protocol = Some(1);
     extra
+        .services_mut()
         .virtual_servers
         .insert("icmp-vip".to_string(), vs_icmp);
 
@@ -1308,13 +1348,21 @@ fn introspection_builder_filters_and_edge_branches() {
         "missing-pool",
     );
     vs_any.protocol = None;
-    extra.virtual_servers.insert("any-vip".to_string(), vs_any);
+    extra
+        .services_mut()
+        .virtual_servers
+        .insert("any-vip".to_string(), vs_any);
 
-    extra.snmp_communities.push(SnmpCommunity {
-        community: SecretValue::new("rw-comm"),
-        access_mode: "rw".to_string(),
-        client_filter: Some("198.51.100.0/24".to_string()),
-    });
+    extra
+        .management_mut()
+        .observability
+        .snmp
+        .communities
+        .push(SnmpCommunity {
+            community: SecretValue::new("rw-comm"),
+            access_mode: "rw".to_string(),
+            client_filter: Some("198.51.100.0/24".to_string()),
+        });
     let extra_res = residual_from_lines(
         Platform::JuniperJunos,
         &["snmp community rw-comm authorization read-write clients 198.51.100.0/24"],
@@ -1421,66 +1469,66 @@ fn introspection_builder_filters_and_edge_branches() {
 fn ipsec_session_status_shutdown_and_non_ipsec_remote() {
     let mut a = NeutralConfig::new();
     let mut t_missing = NeutralInterface::new("Tunnel0");
-    t_missing.tunnel = Some(TunnelConfig {
+    t_missing.tunnel = Some(Box::new(TunnelConfig {
         source_ip: None,
         destination_ip: None,
         tunnel_key: None,
         ipsec_profile: Some("P1".to_string()),
         pre_shared_key: None,
-    });
+    }));
     a.interfaces.insert("Tunnel0".to_string(), t_missing);
 
     let mut t_down = NeutralInterface::new("Tunnel1");
     t_down.enabled = false;
-    t_down.tunnel = Some(TunnelConfig {
+    t_down.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))),
         tunnel_key: None,
         ipsec_profile: Some("P1".to_string()),
         pre_shared_key: None,
-    });
+    }));
     a.interfaces.insert("Tunnel1".to_string(), t_down);
 
     let mut t_rem_down = NeutralInterface::new("Tunnel2");
-    t_rem_down.tunnel = Some(TunnelConfig {
+    t_rem_down.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 13))),
         tunnel_key: None,
         ipsec_profile: Some("P1".to_string()),
         pre_shared_key: None,
-    });
+    }));
     a.interfaces.insert("Tunnel2".to_string(), t_rem_down);
 
     let mut t_rem_gre = NeutralInterface::new("Tunnel3");
-    t_rem_gre.tunnel = Some(TunnelConfig {
+    t_rem_gre.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 14))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 15))),
         tunnel_key: None,
         ipsec_profile: Some("P1".to_string()),
         pre_shared_key: None,
-    });
+    }));
     a.interfaces.insert("Tunnel3".to_string(), t_rem_gre);
 
     let mut b = NeutralConfig::new();
     let mut b_down = NeutralInterface::new("Tunnel2");
     b_down.enabled = false;
-    b_down.tunnel = Some(TunnelConfig {
+    b_down.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 13))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12))),
         tunnel_key: None,
         ipsec_profile: Some("P1".to_string()),
         pre_shared_key: None,
-    });
+    }));
     b.interfaces.insert("Tunnel2".to_string(), b_down);
 
     let mut b_gre = NeutralInterface::new("Tunnel3");
-    b_gre.tunnel = Some(TunnelConfig {
+    b_gre.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 15))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 14))),
         tunnel_key: Some(42),
         ipsec_profile: None,
         pre_shared_key: None,
-    });
+    }));
     b.interfaces.insert("Tunnel3".to_string(), b_gre);
 
     let snap = NetworkSnapshot::new()

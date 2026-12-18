@@ -1859,6 +1859,7 @@ impl LazySnapshot {
             })?;
             let opts = LoweringOptions {
                 mode: required_mode,
+                retain_provenance: false,
             };
             let dev = lower_tree_with_opts(&tree, opts).map_err(|err| {
                 QuestionError::InvalidParameter(format!("failed to lower {name}: {err}"))

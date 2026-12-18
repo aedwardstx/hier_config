@@ -127,10 +127,10 @@ fn collect_device_warnings(device: &NeutralDeviceConfig) -> Vec<(String, String)
             format!("unrecognized configuration line: {}", redacted.join(" -> ")),
         ));
     }
-    for iface in device.model.interfaces.values() {
-        if let Some(vrf) = &iface.vrf
+    for iface in device.neutral.interfaces.values() {
+        if let Some(vrf) = iface.vrf()
             && vrf != DEFAULT_VRF
-            && !device.model.vrfs.contains_key(vrf)
+            && !device.neutral.vrfs.contains_key(vrf)
         {
             warnings.push((
                 "undefined_vrf".to_string(),
@@ -138,7 +138,7 @@ fn collect_device_warnings(device: &NeutralDeviceConfig) -> Vec<(String, String)
             ));
         }
     }
-    for bgp in &device.model.bgp_processes {
+    for bgp in &device.neutral.routing.bgp_processes {
         for nbr in bgp.neighbors.values() {
             if nbr.remote_as.is_none() {
                 warnings.push((
@@ -148,8 +148,17 @@ fn collect_device_warnings(device: &NeutralDeviceConfig) -> Vec<(String, String)
             }
         }
     }
-    for vs in device.model.virtual_servers.values() {
-        if !device.model.lb_pools.contains_key(&vs.pool_name) {
+    for vs in device
+        .neutral
+        .virtual_servers()
+        .into_iter()
+        .flat_map(BTreeMap::values)
+    {
+        if !device
+            .neutral
+            .lb_pools()
+            .is_some_and(|m| m.contains_key(&vs.pool_name))
+        {
             warnings.push((
                 "undefined_lb_pool".to_string(),
                 format!(
@@ -462,7 +471,7 @@ impl InitIssuesQuestion {
                     }
                     let exists = snapshot
                         .device(&endpoint.node)
-                        .is_some_and(|d| d.model.interfaces.contains_key(&endpoint.interface))
+                        .is_some_and(|d| d.neutral.interfaces.contains_key(&endpoint.interface))
                         || snapshot
                             .host(&endpoint.node)
                             .is_some_and(|h| h.interface == endpoint.interface);
@@ -692,41 +701,39 @@ fn insert_catalog_key_names<V>(
 
 fn collect_all_defined_structures(model: &NeutralConfig) -> BTreeSet<(String, String)> {
     let mut set = BTreeSet::new();
-    for sid in &model.defined_structures {
+    for sid in model.defined_structures.as_deref().into_iter().flatten() {
         set.insert((structure_kind_str(sid.kind).to_string(), sid.name.clone()));
     }
-    for sid in &model.dormant_structures {
+    for sid in model.dormant_structures.as_deref().into_iter().flatten() {
         set.insert((structure_kind_str(sid.kind).to_string(), sid.name.clone()));
     }
-    for id in model.vlans.keys() {
+    for id in model.vlans().into_iter().flat_map(BTreeMap::keys) {
         set.insert(("vlan".to_string(), id.to_string()));
     }
-    insert_key_names(&mut set, "ipv4_acl", &model.ipv4_acls);
-    insert_key_names(&mut set, "ipv6_acl", &model.ipv6_acls);
-    insert_key_names(&mut set, "prefix_list", &model.prefix_lists);
-    insert_key_names(&mut set, "route_policy", &model.route_policies);
-    insert_key_names(&mut set, "community_list", &model.community_lists);
-    insert_key_names(&mut set, "as_path_access_list", &model.as_path_lists);
+    insert_key_names(&mut set, "ipv4_acl", model.ipv4_acls_or_empty());
+    insert_key_names(&mut set, "ipv6_acl", model.ipv6_acls_or_empty());
+    insert_key_names(&mut set, "prefix_list", &model.policy.prefix_lists);
+    insert_key_names(&mut set, "route_policy", &model.policy.route_policies);
+    insert_key_names(&mut set, "community_list", &model.policy.community_lists);
+    insert_key_names(&mut set, "as_path_access_list", &model.policy.as_path_lists);
     insert_key_names(&mut set, "vrf", &model.vrfs);
     insert_key_names(&mut set, "interface", &model.interfaces);
-    insert_catalog_key_names(
-        &mut set,
-        "network_object_group",
-        &model.network_object_groups,
-    );
-    insert_catalog_key_names(
-        &mut set,
-        "service_object_group",
-        &model.service_object_groups,
-    );
-    insert_key_names(&mut set, "nat_pool", &model.nat_pools);
-    insert_key_names(&mut set, "pbr_policy", &model.pbr_policies);
-    insert_key_names(&mut set, "lb_pool", &model.lb_pools);
-    insert_key_names(&mut set, "virtual_server", &model.virtual_servers);
-    insert_key_names(&mut set, "security_zone", &model.security_zones);
-    insert_key_names(&mut set, "nac_user_role", &model.nac_user_roles);
-    for rule in &model.zone_policies {
-        set.insert(("firewall_policy".to_string(), rule.name.clone()));
+    if let Some(pbr) = model.pbr_policies() {
+        insert_key_names(&mut set, "pbr_policy", pbr);
+    }
+    if let Some(sec) = model.security.as_deref() {
+        insert_catalog_key_names(&mut set, "network_object_group", &sec.network_object_groups);
+        insert_catalog_key_names(&mut set, "service_object_group", &sec.service_object_groups);
+        insert_key_names(&mut set, "nat_pool", &sec.nat_pools);
+        insert_key_names(&mut set, "security_zone", &sec.security_zones);
+        for rule in &sec.zone_policies {
+            set.insert(("firewall_policy".to_string(), rule.name.clone()));
+        }
+    }
+    if let Some(svc) = model.services.as_deref() {
+        insert_key_names(&mut set, "lb_pool", &svc.lb_pools);
+        insert_key_names(&mut set, "virtual_server", &svc.virtual_servers);
+        insert_key_names(&mut set, "nac_user_role", &svc.nac_user_roles);
     }
     set
 }
@@ -786,7 +793,7 @@ impl DefinedStructuresQuestion {
                 continue;
             }
             let (f5_trunks, _) = crate::questions::effective_structure_analysis(device);
-            let mut defined = collect_all_defined_structures(&device.model);
+            let mut defined = collect_all_defined_structures(&device.neutral);
             for trunk in &f5_trunks {
                 defined.insert((
                     structure_kind_str(trunk.kind).to_string(),
@@ -925,26 +932,24 @@ fn push_serialized_catalog<V: Serialize>(
 
 fn collect_named_structure_defs(model: &NeutralConfig) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
-    push_serialized(&mut out, "ipv4_acl", &model.ipv4_acls);
-    push_serialized(&mut out, "ipv6_acl", &model.ipv6_acls);
-    push_serialized(&mut out, "prefix_list", &model.prefix_lists);
-    push_serialized(&mut out, "route_policy", &model.route_policies);
-    push_serialized(&mut out, "community_list", &model.community_lists);
-    push_serialized(&mut out, "as_path_list", &model.as_path_lists);
-    push_serialized_catalog(
-        &mut out,
-        "network_object_group",
-        &model.network_object_groups,
-    );
-    push_serialized_catalog(
-        &mut out,
-        "service_object_group",
-        &model.service_object_groups,
-    );
+    push_serialized(&mut out, "ipv4_acl", model.ipv4_acls_or_empty());
+    push_serialized(&mut out, "ipv6_acl", model.ipv6_acls_or_empty());
+    push_serialized(&mut out, "prefix_list", &model.policy.prefix_lists);
+    push_serialized(&mut out, "route_policy", &model.policy.route_policies);
+    push_serialized(&mut out, "community_list", &model.policy.community_lists);
+    push_serialized(&mut out, "as_path_list", &model.policy.as_path_lists);
+    if let Some(pbr) = model.pbr_policies() {
+        push_serialized(&mut out, "pbr_policy", pbr);
+    }
+    if let Some(sec) = model.security.as_deref() {
+        push_serialized_catalog(&mut out, "network_object_group", &sec.network_object_groups);
+        push_serialized_catalog(&mut out, "service_object_group", &sec.service_object_groups);
+        push_serialized(&mut out, "security_zone", &sec.security_zones);
+    }
     push_serialized(&mut out, "vrf", &model.vrfs);
-    push_serialized(&mut out, "pbr_policy", &model.pbr_policies);
-    push_serialized(&mut out, "lb_pool", &model.lb_pools);
-    push_serialized(&mut out, "security_zone", &model.security_zones);
+    if let Some(svc) = model.services.as_deref() {
+        push_serialized(&mut out, "lb_pool", &svc.lb_pools);
+    }
     out
 }
 
@@ -1003,7 +1008,7 @@ impl NamedStructuresQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for (stype, sname, def_json) in collect_named_structure_defs(&device.model) {
+            for (stype, sname, def_json) in collect_named_structure_defs(&device.neutral) {
                 if !matches_filter(&self.structure_types, &stype)
                     || !matches_filter(&self.names, &sname)
                 {
@@ -1070,12 +1075,12 @@ impl NodePropertiesQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            let mut vrf_names: BTreeSet<String> = device.model.vrfs.keys().cloned().collect();
+            let mut vrf_names: BTreeSet<String> = device.neutral.vrfs.keys().cloned().collect();
             vrf_names.insert(DEFAULT_VRF.to_string());
             let vrfs = AnswerValue::List(vrf_names.into_iter().map(AnswerValue::String).collect());
             let interfaces = AnswerValue::List(
                 device
-                    .model
+                    .neutral
                     .interfaces
                     .keys()
                     .cloned()
@@ -1084,25 +1089,26 @@ impl NodePropertiesQuestion {
             );
             let vlans = AnswerValue::List(
                 device
-                    .model
-                    .vlans
-                    .keys()
+                    .neutral
+                    .vlans()
+                    .into_iter()
+                    .flat_map(BTreeMap::keys)
                     .copied()
                     .map(AnswerValue::from)
                     .collect(),
             );
-            let ip_forwarding = device.model.ip_forwarding.unwrap_or(true);
-            let role = device.model.device_role.map(|r| r.as_str().to_string());
-            let stp_mode = device
-                .model
-                .stp
-                .as_ref()
-                .map(|s| s.mode.as_str().to_string());
+            let ip_forwarding = device.neutral.system.ip_forwarding.unwrap_or(true);
+            let role = device
+                .neutral
+                .system
+                .device_role
+                .map(|r| r.as_str().to_string());
+            let stp_mode = device.neutral.stp().map(|s| s.mode.as_str().to_string());
 
             rows.push(
                 AnswerRow::new()
                     .with_value("node", node.as_str())
-                    .with_value("hostname", device.model.hostname.clone())
+                    .with_value("hostname", device.neutral.system.hostname.clone())
                     .with_value(
                         "configuration_format",
                         format_platform(device.residual.source_platform),
@@ -1112,11 +1118,23 @@ impl NodePropertiesQuestion {
                     .with_value("vrfs", vrfs)
                     .with_value("interfaces", interfaces)
                     .with_value("vlans", vlans)
-                    .with_value("bgp_process_count", device.model.bgp_processes.len())
-                    .with_value("ospf_process_count", device.model.ospf_processes.len())
-                    .with_value("isis_process_count", device.model.isis_processes.len())
-                    .with_value("static_route_count", device.model.static_routes.len())
-                    .with_value("has_mlag", device.model.mlag.is_some())
+                    .with_value(
+                        "bgp_process_count",
+                        device.neutral.routing.bgp_processes.len(),
+                    )
+                    .with_value(
+                        "ospf_process_count",
+                        device.neutral.routing.ospf_processes.len(),
+                    )
+                    .with_value(
+                        "isis_process_count",
+                        device.neutral.routing.isis_processes.len(),
+                    )
+                    .with_value(
+                        "static_route_count",
+                        device.neutral.routing.static_routes.len(),
+                    )
+                    .with_value("has_mlag", device.neutral.mlag().is_some())
                     .with_value("stp_mode", stp_mode),
             );
         }
@@ -1251,12 +1269,12 @@ impl InterfaceMtuQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for (iface_name, iface) in &device.model.interfaces {
+            for (iface_name, iface) in &device.neutral.interfaces {
                 let effective_mtu = iface.mtu.unwrap_or(self.default_mtu);
                 if !self.comparator.matches(effective_mtu, self.mtu_bytes) {
                     continue;
                 }
-                let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+                let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
                 rows.push(
                     AnswerRow::new()
                         .with_value("interface", format!("{node}[{iface_name}]"))
@@ -1321,17 +1339,17 @@ impl SwitchedVlanPropertiesQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for (&vlan_id, vlan) in &device.model.vlans {
+            for (&vlan_id, vlan) in device.neutral.vlans().into_iter().flatten() {
                 if !self.vlans.is_empty() && !self.vlans.contains(&vlan_id) {
                     continue;
                 }
                 let mut members = BTreeSet::new();
-                for (iface_name, iface) in &device.model.interfaces {
-                    let is_member = match iface.switchport_mode {
-                        Some(SwitchportMode::Access) => iface.access_vlan == Some(vlan_id),
+                for (iface_name, iface) in &device.neutral.interfaces {
+                    let is_member = match iface.switchport_mode() {
+                        Some(SwitchportMode::Access) => iface.access_vlan() == Some(vlan_id),
                         Some(SwitchportMode::Trunk) => {
-                            iface.allowed_vlans.contains(&vlan_id)
-                                || iface.native_vlan == Some(vlan_id)
+                            iface.allowed_vlans().is_some_and(|s| s.contains(&vlan_id))
+                                || iface.native_vlan() == Some(vlan_id)
                         }
                         _ => false,
                     };
@@ -1346,12 +1364,13 @@ impl SwitchedVlanPropertiesQuestion {
                 ];
                 let svi = svi_candidates
                     .iter()
-                    .find(|cand| device.model.interfaces.contains_key(*cand))
+                    .find(|cand| device.neutral.interfaces.contains_key(*cand))
                     .cloned();
                 let vxlan_vni = device
-                    .model
-                    .vxlan_vnis
-                    .values()
+                    .neutral
+                    .vxlan_vnis()
+                    .into_iter()
+                    .flat_map(BTreeMap::values)
                     .find(|v| !v.is_l3 && v.vlan == Some(vlan_id))
                     .map(|v| v.vni);
 
@@ -1428,14 +1447,19 @@ impl EvpnL3VniPropertiesQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for vni_cfg in device.model.vxlan_vnis.values() {
+            for vni_cfg in device
+                .neutral
+                .vxlan_vnis()
+                .into_iter()
+                .flat_map(BTreeMap::values)
+            {
                 if !vni_cfg.is_l3 {
                     continue;
                 }
                 if !self.vnis.is_empty() && !self.vnis.contains(&vni_cfg.vni) {
                     continue;
                 }
-                let vtep = resolve_vtep_ip(&device.model, vni_cfg).map(|ip| ip.to_string());
+                let vtep = resolve_vtep_ip(&device.neutral, vni_cfg).map(|ip| ip.to_string());
                 let import_rts = AnswerValue::List(
                     vni_cfg
                         .import_rts
@@ -1578,7 +1602,7 @@ impl BgpProcessConfigurationQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for bgp in &device.model.bgp_processes {
+            for bgp in &device.neutral.routing.bgp_processes {
                 let confed_peers = AnswerValue::List(
                     bgp.confederation_peers
                         .iter()
@@ -1670,9 +1694,9 @@ impl BgpPeerConfigurationQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for bgp in &device.model.bgp_processes {
+            for bgp in &device.neutral.routing.bgp_processes {
                 for nbr in bgp.neighbors.values() {
-                    rows.push(build_bgp_peer_row(node, &device.model, bgp, nbr));
+                    rows.push(build_bgp_peer_row(node, &device.neutral, bgp, nbr));
                 }
             }
         }
@@ -1753,14 +1777,21 @@ fn bgp_peer_address_families(
         afs.push(AnswerValue::String("IPv6".to_string()));
     }
     let evpn_enabled = bgp.vrf == DEFAULT_VRF
-        && (!model.vxlan_vnis.is_empty() || !model.local_evpn_type2_routes.is_empty());
+        && model
+            .overlays
+            .as_deref()
+            .is_some_and(|o| !o.vxlan_vnis.is_empty() || !o.local_evpn_type2_routes.is_empty());
     if evpn_enabled {
         afs.push(AnswerValue::String("EVPN".to_string()));
     }
     let vpnv4_enabled = bgp.vrf == DEFAULT_VRF
-        && model.vrf_leak_configs.values().any(|cfg| {
-            !cfg.import_route_targets.is_empty() || !cfg.export_route_targets.is_empty()
-        });
+        && model
+            .vrfs
+            .values()
+            .filter_map(|v| v.leak_policy.as_deref())
+            .any(|cfg| {
+                !cfg.import_route_targets.is_empty() || !cfg.export_route_targets.is_empty()
+            });
     if vpnv4_enabled {
         afs.push(AnswerValue::String("VPNv4".to_string()));
     }
@@ -1910,7 +1941,7 @@ impl OspfProcessConfigurationQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for ospf in &device.model.ospf_processes {
+            for ospf in &device.neutral.routing.ospf_processes {
                 let mut area_ids: BTreeSet<u32> = ospf.areas.keys().copied().collect();
                 for net in &ospf.networks {
                     area_ids.insert(net.area);
@@ -1931,7 +1962,7 @@ impl OspfProcessConfigurationQuestion {
                         .with_value("process_id", ospf.process_id.as_str())
                         .with_value(
                             "router_id",
-                            hier_config_ir::infer_ospf_router_id(&device.model, ospf)
+                            hier_config_ir::infer_ospf_router_id(&device.neutral, ospf)
                                 .map(|ip| ip.to_string()),
                         )
                         .with_value("areas", areas)
@@ -1985,7 +2016,7 @@ impl OspfAreaConfigurationQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for ospf in &device.model.ospf_processes {
+            for ospf in &device.neutral.routing.ospf_processes {
                 let mut area_ids: BTreeSet<u32> = ospf.areas.keys().copied().collect();
                 for net in &ospf.networks {
                     area_ids.insert(net.area);
@@ -2006,11 +2037,11 @@ impl OspfAreaConfigurationQuestion {
                     });
                     let mut active_ifaces = Vec::new();
                     let mut passive_ifaces = Vec::new();
-                    for (iface_name, iface) in &device.model.interfaces {
-                        if iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != ospf.vrf {
+                    for (iface_name, iface) in &device.neutral.interfaces {
+                        if iface.vrf().unwrap_or(DEFAULT_VRF) != ospf.vrf {
                             continue;
                         }
-                        if ospf.area_for_interface(iface_name, &iface.ipv4_addresses)
+                        if ospf.area_for_interface(iface_name, iface.ipv4_addresses())
                             == Some(area_id)
                         {
                             if ospf.is_interface_passive(iface_name) {
@@ -2078,12 +2109,12 @@ impl OspfInterfaceConfigurationQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for ospf in &device.model.ospf_processes {
-                for (iface_name, iface) in &device.model.interfaces {
-                    if iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != ospf.vrf {
+            for ospf in &device.neutral.routing.ospf_processes {
+                for (iface_name, iface) in &device.neutral.interfaces {
+                    if iface.vrf().unwrap_or(DEFAULT_VRF) != ospf.vrf {
                         continue;
                     }
-                    let Some(area_id) = ospf.area_for_interface(iface_name, &iface.ipv4_addresses)
+                    let Some(area_id) = ospf.area_for_interface(iface_name, iface.ipv4_addresses())
                     else {
                         continue;
                     };
@@ -2159,7 +2190,7 @@ impl IpsecSessionStatusQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for (iface_name, iface) in &device.model.interfaces {
+            for (iface_name, iface) in &device.neutral.interfaces {
                 let Some(tunnel) = iface.tunnel.as_ref().filter(|t| t.is_ipsec()) else {
                     continue;
                 };
@@ -2231,7 +2262,7 @@ fn evaluate_ipsec_tunnel(
         if rnode == node {
             continue;
         }
-        for (riface_name, riface) in &rdev.model.interfaces {
+        for (riface_name, riface) in &rdev.neutral.interfaces {
             let Some(rtunnel) = riface.tunnel.as_ref() else {
                 continue;
             };
@@ -2332,13 +2363,18 @@ impl F5BigipVipConfigurationQuestion {
                 continue;
             }
             let device_ribs = dataplane.device_ribs(node).unwrap_or(&empty_ribs);
-            for vs in device.model.virtual_servers.values() {
+            for vs in device
+                .neutral
+                .virtual_servers()
+                .into_iter()
+                .flat_map(BTreeMap::values)
+            {
                 if !self.vips.is_empty() && !self.vips.contains(&vs.vip) {
                     continue;
                 }
-                let pool = device.model.lb_pools.get(&vs.pool_name);
+                let pool = device.neutral.lb_pools().and_then(|m| m.get(&vs.pool_name));
                 let healthy = healthy_pool_members(
-                    &device.model,
+                    &device.neutral,
                     device_ribs,
                     dataplane.tracks(),
                     &vs.pool_name,
@@ -2427,12 +2463,17 @@ impl A10VirtualServerConfigurationQuestion {
                 continue;
             }
             let device_ribs = dataplane.device_ribs(node).unwrap_or(&empty_ribs);
-            for vs in device.model.virtual_servers.values() {
+            for vs in device
+                .neutral
+                .virtual_servers()
+                .into_iter()
+                .flat_map(BTreeMap::values)
+            {
                 if !self.vips.is_empty() && !self.vips.contains(&vs.vip) {
                     continue;
                 }
                 let healthy = healthy_pool_members(
-                    &device.model,
+                    &device.neutral,
                     device_ribs,
                     dataplane.tracks(),
                     &vs.pool_name,
@@ -2509,7 +2550,12 @@ impl AaaAuthenticationLoginQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for entry in &device.model.aaa_login_lists {
+            for entry in device
+                .neutral
+                .management
+                .as_deref()
+                .map_or(&[][..], |m| m.aaa.login_lists.as_slice())
+            {
                 let allows_none = entry.methods.iter().any(|m| m.eq_ignore_ascii_case("none"));
                 let method_vals = AnswerValue::List(
                     entry
@@ -2585,7 +2631,12 @@ impl SnmpCommunityClientsQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for entry in &device.model.snmp_communities {
+            for entry in device
+                .neutral
+                .management
+                .as_deref()
+                .map_or(&[][..], |m| m.observability.snmp.communities.as_slice())
+            {
                 let community = entry.community.reveal();
                 if !matches_filter(&self.communities, community) {
                     continue;
@@ -2787,7 +2838,7 @@ impl OutliersQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for (stype, sname, def_json) in collect_named_structure_defs(&device.model) {
+            for (stype, sname, def_json) in collect_named_structure_defs(&device.neutral) {
                 if !matches_filter(&self.structure_types, &stype) {
                     continue;
                 }
@@ -2841,7 +2892,7 @@ impl OutliersQuestion {
                 continue;
             }
             all_nodes.insert(node.clone());
-            for iface_name in device.model.interfaces.keys() {
+            for iface_name in device.neutral.interfaces.keys() {
                 if matches_filter(&self.structure_types, "interface") {
                     presence
                         .entry(("interface".to_string(), iface_name.clone()))
@@ -2849,7 +2900,7 @@ impl OutliersQuestion {
                         .insert(node.clone());
                 }
             }
-            for (stype, sname, _) in collect_named_structure_defs(&device.model) {
+            for (stype, sname, _) in collect_named_structure_defs(&device.neutral) {
                 if matches_filter(&self.structure_types, &stype) {
                     presence
                         .entry((stype, sname))
@@ -2919,25 +2970,25 @@ fn strict_majority_value<'a>(node_vals: &'a BTreeMap<String, String>) -> Option<
 }
 
 fn extract_outlier_properties(device: &NeutralDeviceConfig) -> Vec<(String, String)> {
-    let model = &device.model;
+    let model = &device.neutral;
     let mut props = Vec::new();
     props.push((
         "ip_forwarding".to_string(),
-        model.ip_forwarding.unwrap_or(true).to_string(),
+        model.system.ip_forwarding.unwrap_or(true).to_string(),
     ));
-    if let Some(role) = model.device_role {
+    if let Some(role) = model.system.device_role {
         props.push(("device_role".to_string(), role.as_str().to_string()));
     }
-    if let Some(stp) = &model.stp {
+    if let Some(stp) = model.stp() {
         props.push(("stp_mode".to_string(), stp.mode.as_str().to_string()));
     }
-    if let Some(bgp) = model.bgp_processes.first() {
+    if let Some(bgp) = model.routing.bgp_processes.first() {
         props.push((
             "bgp_multipath_relax".to_string(),
             bgp.multipath_relax.to_string(),
         ));
     }
-    if let Some(ospf) = model.ospf_processes.first() {
+    if let Some(ospf) = model.routing.ospf_processes.first() {
         props.push((
             "ospf_passive_interface_default".to_string(),
             ospf.passive_interface_default.to_string(),
@@ -2948,9 +2999,15 @@ fn extract_outlier_properties(device: &NeutralDeviceConfig) -> Vec<(String, Stri
         let joined: Vec<String> = mtus.into_iter().map(|m| m.to_string()).collect();
         props.push(("configured_mtus".to_string(), joined.join(",")));
     }
-    let has_aaa = !model.aaa_login_lists.is_empty();
+    let has_aaa = model
+        .management
+        .as_deref()
+        .is_some_and(|m| !m.aaa.login_lists.is_empty());
     props.push(("has_aaa_login".to_string(), has_aaa.to_string()));
-    let has_snmp = !model.snmp_communities.is_empty();
+    let has_snmp = model
+        .management
+        .as_deref()
+        .is_some_and(|m| !m.observability.snmp.communities.is_empty());
     props.push(("has_snmp".to_string(), has_snmp.to_string()));
     props
 }
@@ -3024,7 +3081,7 @@ impl CompareSameNameQuestion {
             if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for (stype, sname, def_json) in collect_named_structure_defs(&device.model) {
+            for (stype, sname, def_json) in collect_named_structure_defs(&device.neutral) {
                 if !matches_filter(&self.structure_types, &stype)
                     || !matches_filter(&self.names, &sname)
                 {
@@ -3124,7 +3181,7 @@ mod tests {
         let mut snap = NetworkSnapshot::new();
         for name in ["r1", "r2"] {
             let mut model = NeutralConfig::default();
-            model.hostname = Some(name.to_string());
+            model.system.hostname = Some(name.to_string());
             snap = snap.with_device(name.to_string(), NeutralDeviceConfig::from_model(model));
         }
 
@@ -3163,11 +3220,11 @@ mod tests {
         let mut snap = NetworkSnapshot::new();
         for name in ["as1border1", "as2border1", "as2border2", "as3border1"] {
             let mut model = NeutralConfig::default();
-            model.hostname = Some(name.to_string());
+            model.system.hostname = Some(name.to_string());
             model
                 .interfaces
                 .insert("Loopback0".to_string(), NeutralInterface::new("Loopback0"));
-            model.ipv4_acls.insert(
+            model.security_mut().ipv4_acls.insert(
                 "103".to_string(),
                 make_acl("103", &["3.0.1.0/24", "3.0.2.0/24"]),
             );
@@ -3175,11 +3232,12 @@ mod tests {
         }
         // Outlier router: ACL 103 missing 3.0.2.0/24
         let mut outlier_model = NeutralConfig::default();
-        outlier_model.hostname = Some("as1border2".to_string());
+        outlier_model.system.hostname = Some("as1border2".to_string());
         outlier_model
             .interfaces
             .insert("Loopback0".to_string(), NeutralInterface::new("Loopback0"));
         outlier_model
+            .security_mut()
             .ipv4_acls
             .insert("103".to_string(), make_acl("103", &["3.0.1.0/24"]));
         snap = snap.with_device(

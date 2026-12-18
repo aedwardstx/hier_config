@@ -71,7 +71,7 @@ fn bdd_dst_port(arena: &mut BddArena, port: u16) -> BddId {
 fn make_iface(name: &str, v4_addrs: &[&str]) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
     for addr in v4_addrs {
-        iface.ipv4_addresses.push(ir_v4(addr));
+        iface.l3_mut().ipv4_addresses.push(ir_v4(addr));
     }
     iface
 }
@@ -162,7 +162,7 @@ fn verify_symbolic_witness_matches_traceroute(
 
 fn build_multi_hop_ecmp_dp() -> Dataplane {
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("r1".to_string());
+    r1.system.hostname = Some("r1".to_string());
     r1.vrfs.insert(
         "tenant".to_string(),
         NeutralVrf {
@@ -175,11 +175,11 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
     r1.interfaces
         .insert("Gi0/1".to_string(), make_iface("Gi0/1", &["10.0.13.1/30"]));
     let mut tenant_if = make_iface("Gi0/2", &["192.0.2.1/24"]);
-    tenant_if.vrf = Some("tenant".to_string());
+    tenant_if.l3_mut().vrf = Some("tenant".to_string());
     r1.interfaces.insert("Gi0/2".to_string(), tenant_if);
 
     // Tenant VRF leaks 198.51.100.10/32 to default VRF, which has ECMP via r2 and r3.
-    r1.static_routes.extend([
+    r1.routing.static_routes.extend([
         static_route(
             "tenant",
             "198.51.100.10/32",
@@ -194,13 +194,13 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
 
     // r2: blocks TCP/23 on ingress, forwards rest to r4
     let mut r2 = NeutralConfig::new();
-    r2.hostname = Some("r2".to_string());
+    r2.system.hostname = Some("r2".to_string());
     let mut r2_in = make_iface("Gi0/0", &["10.0.12.2/30"]);
-    r2_in.ingress_ipv4_acl = Some("DENY_TELNET".to_string());
+    r2_in.security_mut().ingress_ipv4_acl = Some("DENY_TELNET".to_string());
     r2.interfaces.insert("Gi0/0".to_string(), r2_in);
     r2.interfaces
         .insert("Gi0/1".to_string(), make_iface("Gi0/1", &["10.0.24.1/30"]));
-    r2.static_routes.push(static_ip(
+    r2.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "198.51.100.10/32",
         Ipv4Addr::new(10, 0, 24, 2),
@@ -208,7 +208,7 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
     let mut deny_telnet = empty_acl_line(AclAction::Deny);
     deny_telnet.protocol = IpProtocol::Tcp;
     deny_telnet.dst_ports = vec![IrPortRange::single(23)];
-    r2.ipv4_acls.insert(
+    r2.security_mut().ipv4_acls.insert(
         "DENY_TELNET".to_string(),
         IpAccessList {
             name: "DENY_TELNET".to_string(),
@@ -218,13 +218,13 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
 
     // r3: blocks TCP/23 on egress, forwards rest to r4
     let mut r3 = NeutralConfig::new();
-    r3.hostname = Some("r3".to_string());
+    r3.system.hostname = Some("r3".to_string());
     r3.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.13.2/30"]));
     let mut r3_out = make_iface("Gi0/1", &["10.0.34.1/30"]);
-    r3_out.egress_ipv4_acl = Some("DENY_TELNET_OUT".to_string());
+    r3_out.security_mut().egress_ipv4_acl = Some("DENY_TELNET_OUT".to_string());
     r3.interfaces.insert("Gi0/1".to_string(), r3_out);
-    r3.static_routes.push(static_ip(
+    r3.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "198.51.100.10/32",
         Ipv4Addr::new(10, 0, 34, 2),
@@ -232,7 +232,7 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
     let mut deny_telnet_out = empty_acl_line(AclAction::Deny);
     deny_telnet_out.protocol = IpProtocol::Tcp;
     deny_telnet_out.dst_ports = vec![IrPortRange::single(23)];
-    r3.ipv4_acls.insert(
+    r3.security_mut().ipv4_acls.insert(
         "DENY_TELNET_OUT".to_string(),
         IpAccessList {
             name: "DENY_TELNET_OUT".to_string(),
@@ -242,7 +242,7 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
 
     // r4: owns loopback 198.51.100.10/32
     let mut r4 = NeutralConfig::new();
-    r4.hostname = Some("r4".to_string());
+    r4.system.hostname = Some("r4".to_string());
     r4.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.24.2/30"]));
     r4.interfaces
@@ -340,7 +340,7 @@ fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
     // 1. dstInSubnet_dstUnowned -> DeliveredToSubnet
     {
         let mut n1 = NeutralConfig::new();
-        n1.hostname = Some("node1".to_string());
+        n1.system.hostname = Some("node1".to_string());
         n1.interfaces.insert(
             "iface1".to_string(),
             make_iface("iface1", &["192.0.2.1/30"]),
@@ -359,12 +359,12 @@ fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
     // 2. noNHIp_subnetNotFull_externalDstIp -> ExitsNetwork
     {
         let mut n1 = NeutralConfig::new();
-        n1.hostname = Some("node1".to_string());
+        n1.system.hostname = Some("node1".to_string());
         n1.interfaces.insert(
             "iface1".to_string(),
             make_iface("iface1", &["192.0.2.1/30"]),
         );
-        n1.static_routes.push(static_route(
+        n1.routing.static_routes.push(static_route(
             DEFAULT_VRF,
             "198.51.100.3/32",
             StaticRouteNextHop::Interface {
@@ -385,12 +385,12 @@ fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
     // 3. Explicit next-hop IP on connected interface with no L3 neighbor owning that IP -> NeighborUnreachable
     {
         let mut n1 = NeutralConfig::new();
-        n1.hostname = Some("node1".to_string());
+        n1.system.hostname = Some("node1".to_string());
         n1.interfaces.insert(
             "iface1".to_string(),
             make_iface("iface1", &["192.0.2.1/30"]),
         );
-        n1.static_routes.push(static_route(
+        n1.routing.static_routes.push(static_route(
             DEFAULT_VRF,
             "203.0.113.5/32",
             StaticRouteNextHop::InterfaceAndIp {
@@ -417,14 +417,14 @@ fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
 #[test]
 fn bdd_reachability_arp_failure_dst_in_subnet_owned_elsewhere_is_neighbor_unreachable() {
     let mut n1 = NeutralConfig::new();
-    n1.hostname = Some("node1".to_string());
+    n1.system.hostname = Some("node1".to_string());
     n1.interfaces.insert(
         "iface1".to_string(),
         make_iface("iface1", &["192.0.2.1/30"]),
     );
 
     let mut n2 = NeutralConfig::new();
-    n2.hostname = Some("node2".to_string());
+    n2.system.hostname = Some("node2".to_string());
     n2.interfaces.insert(
         "Loopback0".to_string(),
         make_iface("Loopback0", &["192.0.2.2/32"]),
@@ -451,7 +451,7 @@ fn bdd_reachability_arp_failure_dst_in_subnet_owned_elsewhere_is_neighbor_unreac
 #[test]
 fn bdd_reachability_stateful_firewall_session_return_traffic() {
     let mut fw = NeutralConfig::new();
-    fw.hostname = Some("fw".to_string());
+    fw.system.hostname = Some("fw".to_string());
     fw.interfaces.insert(
         "trust0".to_string(),
         make_iface("trust0", &["192.0.2.1/24"]),
@@ -460,15 +460,15 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
         "untrust0".to_string(),
         make_iface("untrust0", &["198.51.100.1/24"]),
     );
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "trust".to_string(),
         SecurityZone::new("trust").with_interface("trust0"),
     );
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "untrust".to_string(),
         SecurityZone::new("untrust").with_interface("untrust0"),
     );
-    fw.zone_policies.push(Arc::new(
+    fw.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow-https", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
@@ -560,7 +560,7 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
 
 fn build_asymmetric_return_dp() -> Dataplane {
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("r1".to_string());
+    r1.system.hostname = Some("r1".to_string());
     r1.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.12.1/30"]));
     r1.interfaces
@@ -569,19 +569,19 @@ fn build_asymmetric_return_dp() -> Dataplane {
         "Loopback0".to_string(),
         make_iface("Loopback0", &["192.0.2.1/32"]),
     );
-    r1.static_routes.push(static_ip(
+    r1.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "198.51.100.4/32",
         Ipv4Addr::new(10, 0, 12, 2),
     ));
 
     let mut r2 = NeutralConfig::new();
-    r2.hostname = Some("r2".to_string());
+    r2.system.hostname = Some("r2".to_string());
     r2.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.12.2/30"]));
     r2.interfaces
         .insert("Gi0/1".to_string(), make_iface("Gi0/1", &["10.0.24.1/30"]));
-    r2.static_routes.push(static_ip(
+    r2.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "198.51.100.4/32",
         Ipv4Addr::new(10, 0, 24, 2),
@@ -589,13 +589,13 @@ fn build_asymmetric_return_dp() -> Dataplane {
 
     // r3 is on the return path only and denies return traffic with src_port=8080
     let mut r3 = NeutralConfig::new();
-    r3.hostname = Some("r3".to_string());
+    r3.system.hostname = Some("r3".to_string());
     r3.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.13.2/30"]));
     let mut r3_in = make_iface("Gi0/1", &["10.0.34.1/30"]);
-    r3_in.ingress_ipv4_acl = Some("RETURN_FILTER".to_string());
+    r3_in.security_mut().ingress_ipv4_acl = Some("RETURN_FILTER".to_string());
     r3.interfaces.insert("Gi0/1".to_string(), r3_in);
-    r3.static_routes.push(static_ip(
+    r3.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "192.0.2.1/32",
         Ipv4Addr::new(10, 0, 13, 1),
@@ -603,7 +603,7 @@ fn build_asymmetric_return_dp() -> Dataplane {
     let mut deny_8080_src = empty_acl_line(AclAction::Deny);
     deny_8080_src.protocol = IpProtocol::Tcp;
     deny_8080_src.src_ports = vec![IrPortRange::single(8080)];
-    r3.ipv4_acls.insert(
+    r3.security_mut().ipv4_acls.insert(
         "RETURN_FILTER".to_string(),
         IpAccessList {
             name: "RETURN_FILTER".to_string(),
@@ -612,7 +612,7 @@ fn build_asymmetric_return_dp() -> Dataplane {
     );
 
     let mut r4 = NeutralConfig::new();
-    r4.hostname = Some("r4".to_string());
+    r4.system.hostname = Some("r4".to_string());
     r4.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.24.2/30"]));
     r4.interfaces
@@ -622,7 +622,7 @@ fn build_asymmetric_return_dp() -> Dataplane {
         make_iface("Loopback0", &["198.51.100.4/32"]),
     );
     // Asymmetric return via r3!
-    r4.static_routes.push(static_ip(
+    r4.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "192.0.2.1/32",
         Ipv4Addr::new(10, 0, 34, 1),
@@ -698,7 +698,7 @@ fn bdd_bidirectional_reachability_asymmetric_return_path() {
 
 fn build_snat_acl_models() -> (NeutralConfig, NeutralConfig) {
     let mut nat_gw = NeutralConfig::new();
-    nat_gw.hostname = Some("nat_gw".to_string());
+    nat_gw.system.hostname = Some("nat_gw".to_string());
     nat_gw.interfaces.insert(
         "inside".to_string(),
         make_iface("inside", &["192.0.2.1/24"]),
@@ -707,12 +707,12 @@ fn build_snat_acl_models() -> (NeutralConfig, NeutralConfig) {
         "outside".to_string(),
         make_iface("outside", &["10.0.12.1/30"]),
     );
-    nat_gw.static_routes.push(static_ip(
+    nat_gw.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "198.51.100.10/32",
         Ipv4Addr::new(10, 0, 12, 2),
     ));
-    nat_gw.nat_rules.push(NatRule {
+    nat_gw.security_mut().nat_rules.push(NatRule {
         name: "snat-corp".to_string(),
         direction: NatDirection::Source,
         kind: NatKind::Static,
@@ -732,9 +732,9 @@ fn build_snat_acl_models() -> (NeutralConfig, NeutralConfig) {
 
     // Downstream router permits ONLY post-SNAT IP 203.0.113.10/32
     let mut dst = NeutralConfig::new();
-    dst.hostname = Some("dst".to_string());
+    dst.system.hostname = Some("dst".to_string());
     let mut dst_in = make_iface("Gi0/0", &["10.0.12.2/30"]);
-    dst_in.ingress_ipv4_acl = Some("ALLOW_NATTED_ONLY".to_string());
+    dst_in.security_mut().ingress_ipv4_acl = Some("ALLOW_NATTED_ONLY".to_string());
     dst.interfaces.insert("Gi0/0".to_string(), dst_in);
     dst.interfaces.insert(
         "Loopback0".to_string(),
@@ -742,7 +742,7 @@ fn build_snat_acl_models() -> (NeutralConfig, NeutralConfig) {
     );
     let mut permit_natted = empty_acl_line(AclAction::Permit);
     permit_natted.src_prefix = Some(ir_v4("203.0.113.10/32"));
-    dst.ipv4_acls.insert(
+    dst.security_mut().ipv4_acls.insert(
         "ALLOW_NATTED_ONLY".to_string(),
         IpAccessList {
             name: "ALLOW_NATTED_ONLY".to_string(),
@@ -862,7 +862,7 @@ fn permit_proto_port_acl(name: &str, proto: IpProtocol, dst_port: Option<u16>) -
 
 fn build_pbr_steering_dp() -> Dataplane {
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("r1".to_string());
+    r1.system.hostname = Some("r1".to_string());
     r1.vrfs.insert(
         "vrf_web".to_string(),
         NeutralVrf {
@@ -871,29 +871,29 @@ fn build_pbr_steering_dp() -> Dataplane {
         },
     );
     let mut ing = make_iface("Gi0/0", &["192.0.2.1/24"]);
-    ing.pbr_policy = Some("STEER_POLICY".to_string());
+    ing.security_mut().pbr_policy = Some("STEER_POLICY".to_string());
     r1.interfaces.insert("Gi0/0".to_string(), ing);
 
     let mut web_out = make_iface("Gi0/1", &["10.0.12.1/30"]);
-    web_out.vrf = Some("vrf_web".to_string());
+    web_out.l3_mut().vrf = Some("vrf_web".to_string());
     r1.interfaces.insert("Gi0/1".to_string(), web_out);
     r1.interfaces
         .insert("Gi0/2".to_string(), make_iface("Gi0/2", &["10.0.13.1/30"]));
 
-    r1.ipv4_acls.insert(
+    r1.security_mut().ipv4_acls.insert(
         "ACL_HTTP".to_string(),
         permit_proto_port_acl("ACL_HTTP", IpProtocol::Tcp, Some(80)),
     );
-    r1.ipv4_acls.insert(
+    r1.security_mut().ipv4_acls.insert(
         "ACL_HTTPS".to_string(),
         permit_proto_port_acl("ACL_HTTPS", IpProtocol::Tcp, Some(443)),
     );
-    r1.ipv4_acls.insert(
+    r1.security_mut().ipv4_acls.insert(
         "ACL_UDP".to_string(),
         permit_proto_port_acl("ACL_UDP", IpProtocol::Udp, None),
     );
 
-    r1.pbr_policies.insert(
+    r1.overlays_mut().pbr_policies.insert(
         "STEER_POLICY".to_string(),
         PbrPolicy {
             name: "STEER_POLICY".to_string(),
@@ -923,14 +923,14 @@ fn build_pbr_steering_dp() -> Dataplane {
         },
     );
 
-    r1.static_routes.push(static_ip(
+    r1.routing.static_routes.push(static_ip(
         "vrf_web",
         "198.51.100.10/32",
         Ipv4Addr::new(10, 0, 12, 2),
     ));
 
     let mut r_web = NeutralConfig::new();
-    r_web.hostname = Some("r_web".to_string());
+    r_web.system.hostname = Some("r_web".to_string());
     r_web.vrfs.insert(
         "vrf_web".to_string(),
         NeutralVrf {
@@ -939,14 +939,14 @@ fn build_pbr_steering_dp() -> Dataplane {
         },
     );
     let mut r_web_gi0 = make_iface("Gi0/0", &["10.0.12.2/30"]);
-    r_web_gi0.vrf = Some("vrf_web".to_string());
+    r_web_gi0.l3_mut().vrf = Some("vrf_web".to_string());
     r_web.interfaces.insert("Gi0/0".to_string(), r_web_gi0);
     let mut r_web_lo = make_iface("Loopback0", &["198.51.100.10/32"]);
-    r_web_lo.vrf = Some("vrf_web".to_string());
+    r_web_lo.l3_mut().vrf = Some("vrf_web".to_string());
     r_web.interfaces.insert("Loopback0".to_string(), r_web_lo);
 
     let mut r_tls = NeutralConfig::new();
-    r_tls.hostname = Some("r_tls".to_string());
+    r_tls.system.hostname = Some("r_tls".to_string());
     r_tls
         .interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.13.2/30"]));
@@ -1034,12 +1034,12 @@ fn bdd_packet_policy_symbolic_pbr_steering_and_fallthrough() {
 #[test]
 fn bdd_loop_detection_end_to_end_two_link_cycle() {
     let mut src = NeutralConfig::new();
-    src.hostname = Some("src".to_string());
+    src.system.hostname = Some("src".to_string());
     src.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.1.1/30"]));
     src.interfaces
         .insert("Gi0/1".to_string(), make_iface("Gi0/1", &["10.0.2.1/30"]));
-    src.static_routes.extend([
+    src.routing.static_routes.extend([
         static_ip(DEFAULT_VRF, "192.0.2.1/32", Ipv4Addr::new(10, 0, 1, 2)),
         static_ip(DEFAULT_VRF, "198.51.100.1/32", Ipv4Addr::new(10, 0, 2, 2)),
         // Non-looping route from src to dest's loopback
@@ -1047,7 +1047,7 @@ fn bdd_loop_detection_end_to_end_two_link_cycle() {
     ]);
 
     let mut dest = NeutralConfig::new();
-    dest.hostname = Some("dest".to_string());
+    dest.system.hostname = Some("dest".to_string());
     dest.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.1.2/30"]));
     dest.interfaces
@@ -1056,7 +1056,7 @@ fn bdd_loop_detection_end_to_end_two_link_cycle() {
         "Loopback0".to_string(),
         make_iface("Loopback0", &["203.0.113.1/32"]),
     );
-    dest.static_routes.extend([
+    dest.routing.static_routes.extend([
         static_ip(DEFAULT_VRF, "192.0.2.1/32", Ipv4Addr::new(10, 0, 2, 1)),
         static_ip(DEFAULT_VRF, "198.51.100.1/32", Ipv4Addr::new(10, 0, 1, 1)),
     ]);
@@ -1100,29 +1100,29 @@ fn bdd_loop_detection_end_to_end_two_link_cycle() {
 #[test]
 fn bdd_loop_detection_no_false_positives_disjoint_acl_cycle() {
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("r1".to_string());
+    r1.system.hostname = Some("r1".to_string());
     r1.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.12.1/30"]));
-    r1.static_routes.push(static_ip(
+    r1.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "192.0.2.0/24",
         Ipv4Addr::new(10, 0, 12, 2),
     ));
 
     let mut r2 = NeutralConfig::new();
-    r2.hostname = Some("r2".to_string());
+    r2.system.hostname = Some("r2".to_string());
     let mut r2_in = make_iface("Gi0/0", &["10.0.12.2/30"]);
-    r2_in.ingress_ipv4_acl = Some("BLOCK_CYCLE".to_string());
+    r2_in.security_mut().ingress_ipv4_acl = Some("BLOCK_CYCLE".to_string());
     r2.interfaces.insert("Gi0/0".to_string(), r2_in);
     // Topological cycle back to r1!
-    r2.static_routes.push(static_ip(
+    r2.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "192.0.2.0/24",
         Ipv4Addr::new(10, 0, 12, 1),
     ));
     let mut deny_cycle = empty_acl_line(AclAction::Deny);
     deny_cycle.dst_prefix = Some(ir_v4("192.0.2.0/24"));
-    r2.ipv4_acls.insert(
+    r2.security_mut().ipv4_acls.insert(
         "BLOCK_CYCLE".to_string(),
         IpAccessList {
             name: "BLOCK_CYCLE".to_string(),
@@ -1157,36 +1157,36 @@ fn bdd_loop_detection_no_false_positives_disjoint_acl_cycle() {
 #[test]
 fn bdd_multipath_inconsistency_ecmp_permit_vs_deny() {
     let mut src = NeutralConfig::new();
-    src.hostname = Some("src".to_string());
+    src.system.hostname = Some("src".to_string());
     src.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.1.1/30"]));
     src.interfaces
         .insert("Gi0/1".to_string(), make_iface("Gi0/1", &["10.0.2.1/30"]));
-    src.static_routes.extend([
+    src.routing.static_routes.extend([
         static_ip(DEFAULT_VRF, "198.51.100.10/32", Ipv4Addr::new(10, 0, 1, 2)),
         static_ip(DEFAULT_VRF, "198.51.100.10/32", Ipv4Addr::new(10, 0, 2, 2)),
     ]);
 
     let mut mid1 = NeutralConfig::new();
-    mid1.hostname = Some("mid1".to_string());
+    mid1.system.hostname = Some("mid1".to_string());
     mid1.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.1.2/30"]));
     mid1.interfaces
         .insert("Gi0/1".to_string(), make_iface("Gi0/1", &["10.0.3.1/30"]));
-    mid1.static_routes.push(static_ip(
+    mid1.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "198.51.100.10/32",
         Ipv4Addr::new(10, 0, 3, 2),
     ));
 
     let mut mid2 = NeutralConfig::new();
-    mid2.hostname = Some("mid2".to_string());
+    mid2.system.hostname = Some("mid2".to_string());
     let mut mid2_in = make_iface("Gi0/0", &["10.0.2.2/30"]);
-    mid2_in.ingress_ipv4_acl = Some("DENY_HTTPS".to_string());
+    mid2_in.security_mut().ingress_ipv4_acl = Some("DENY_HTTPS".to_string());
     mid2.interfaces.insert("Gi0/0".to_string(), mid2_in);
     mid2.interfaces
         .insert("Gi0/1".to_string(), make_iface("Gi0/1", &["10.0.4.1/30"]));
-    mid2.static_routes.push(static_ip(
+    mid2.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "198.51.100.10/32",
         Ipv4Addr::new(10, 0, 4, 2),
@@ -1194,7 +1194,7 @@ fn bdd_multipath_inconsistency_ecmp_permit_vs_deny() {
     let mut deny_443 = empty_acl_line(AclAction::Deny);
     deny_443.protocol = IpProtocol::Tcp;
     deny_443.dst_ports = vec![IrPortRange::single(443)];
-    mid2.ipv4_acls.insert(
+    mid2.security_mut().ipv4_acls.insert(
         "DENY_HTTPS".to_string(),
         IpAccessList {
             name: "DENY_HTTPS".to_string(),
@@ -1203,7 +1203,7 @@ fn bdd_multipath_inconsistency_ecmp_permit_vs_deny() {
     );
 
     let mut dst = NeutralConfig::new();
-    dst.hostname = Some("dst".to_string());
+    dst.system.hostname = Some("dst".to_string());
     dst.interfaces
         .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.3.2/30"]));
     dst.interfaces
@@ -1252,19 +1252,19 @@ fn bdd_multipath_inconsistency_ecmp_permit_vs_deny() {
 fn bdd_differential_reachability_acl_regression_and_fix() {
     let build_dp = |allow_port: u16| {
         let mut r1 = NeutralConfig::new();
-        r1.hostname = Some("r1".to_string());
+        r1.system.hostname = Some("r1".to_string());
         r1.interfaces
             .insert("Gi0/0".to_string(), make_iface("Gi0/0", &["10.0.12.1/30"]));
-        r1.static_routes.push(static_ip(
+        r1.routing.static_routes.push(static_ip(
             DEFAULT_VRF,
             "198.51.100.10/32",
             Ipv4Addr::new(10, 0, 12, 2),
         ));
 
         let mut r2 = NeutralConfig::new();
-        r2.hostname = Some("r2".to_string());
+        r2.system.hostname = Some("r2".to_string());
         let mut r2_in = make_iface("Gi0/0", &["10.0.12.2/30"]);
-        r2_in.ingress_ipv4_acl = Some("WEB_ACL".to_string());
+        r2_in.security_mut().ingress_ipv4_acl = Some("WEB_ACL".to_string());
         r2.interfaces.insert("Gi0/0".to_string(), r2_in);
         r2.interfaces.insert(
             "Loopback0".to_string(),
@@ -1273,7 +1273,7 @@ fn bdd_differential_reachability_acl_regression_and_fix() {
         let mut permit_port = empty_acl_line(AclAction::Permit);
         permit_port.protocol = IpProtocol::Tcp;
         permit_port.dst_ports = vec![IrPortRange::single(allow_port)];
-        r2.ipv4_acls.insert(
+        r2.security_mut().ipv4_acls.insert(
             "WEB_ACL".to_string(),
             IpAccessList {
                 name: "WEB_ACL".to_string(),
@@ -1342,7 +1342,7 @@ fn bdd_differential_reachability_acl_regression_and_fix() {
 #[test]
 fn minesweeper_search_permit_all_and_deny_none() {
     let mut cfg = NeutralConfig::default();
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "PERMIT_ALL".to_string(),
         RoutePolicy {
             name: "PERMIT_ALL".to_string(),
@@ -1403,7 +1403,7 @@ fn minesweeper_search_permit_all_and_deny_none() {
 #[test]
 fn minesweeper_search_prefix_range_and_mutation_clauses() {
     let mut cfg = NeutralConfig::default();
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "CUST_RANGE".to_string(),
         PrefixList {
             name: "CUST_RANGE".to_string(),
@@ -1424,7 +1424,7 @@ fn minesweeper_search_prefix_range_and_mutation_clauses() {
     stmt.set_metric = Some(50);
     stmt.set_tag = Some(4200);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "CUST_IN".to_string(),
         RoutePolicy {
             name: "CUST_IN".to_string(),
@@ -1453,13 +1453,13 @@ fn minesweeper_search_prefix_range_and_mutation_clauses() {
     // Independent concrete verification
     let mut ctx = permit_w.input_route.to_policy_context();
     assert!(evaluate_route_policy_full(
-        &cfg.route_policies["CUST_IN"],
+        &cfg.policy.route_policies["CUST_IN"],
         &mut ctx,
-        &cfg.prefix_lists,
-        &cfg.community_lists,
-        &cfg.as_path_lists,
-        &cfg.ipv4_acls,
-        &cfg.route_policies,
+        &cfg.policy.prefix_lists,
+        &cfg.policy.community_lists,
+        &cfg.policy.as_path_lists,
+        cfg.ipv4_acls_or_empty(),
+        &cfg.policy.route_policies,
     ));
     assert_eq!(ctx.local_preference, 250);
     assert_eq!(ctx.metric, 50);
@@ -1505,7 +1505,7 @@ fn minesweeper_search_as_path_regex_patterns() {
         ("MATCH_ORIGIN_65001", "65001$"),
     ] {
         let acl_name = format!("AS_{policy_name}");
-        cfg.as_path_lists.insert(
+        cfg.policy_mut().as_path_lists.insert(
             acl_name.clone(),
             AsPathAccessList {
                 name: acl_name.clone(),
@@ -1517,7 +1517,7 @@ fn minesweeper_search_as_path_regex_patterns() {
         );
         let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
         stmt.match_as_path_lists = vec![acl_name];
-        cfg.route_policies.insert(
+        cfg.policy_mut().route_policies.insert(
             policy_name.to_string(),
             RoutePolicy {
                 name: policy_name.to_string(),
@@ -1541,13 +1541,13 @@ fn minesweeper_search_as_path_regex_patterns() {
         );
         let mut ctx = w.input_route.to_policy_context();
         assert!(evaluate_route_policy_full(
-            &cfg.route_policies[policy_name],
+            &cfg.policy.route_policies[policy_name],
             &mut ctx,
-            &cfg.prefix_lists,
-            &cfg.community_lists,
-            &cfg.as_path_lists,
-            &cfg.ipv4_acls,
-            &cfg.route_policies,
+            &cfg.policy.prefix_lists,
+            &cfg.policy.community_lists,
+            &cfg.policy.as_path_lists,
+            cfg.ipv4_acls_or_empty(),
+            &cfg.policy.route_policies,
         ));
     }
 
@@ -1573,7 +1573,7 @@ fn minesweeper_search_as_path_prepend_and_length_bounds() {
     let mut cfg = NeutralConfig::default();
     let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     stmt.set_as_path_prepend = vec![65000, 65000];
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "PREPEND_TWICE".to_string(),
         RoutePolicy {
             name: "PREPEND_TWICE".to_string(),
@@ -1616,7 +1616,7 @@ fn minesweeper_search_as_path_prepend_and_length_bounds() {
 #[test]
 fn minesweeper_community_add_delete_overwrite_and_match() {
     let mut cfg = NeutralConfig::default();
-    cfg.community_lists.insert(
+    cfg.policy_mut().community_lists.insert(
         "INTERNAL".to_string(),
         CommunityList {
             name: "INTERNAL".to_string(),
@@ -1632,7 +1632,7 @@ fn minesweeper_community_add_delete_overwrite_and_match() {
     let mut s1 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     s1.add_communities = vec!["65000:200".to_string()];
     s1.delete_communities = vec!["INTERNAL".to_string()];
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "ADD_AND_STRIP".to_string(),
         RoutePolicy {
             name: "ADD_AND_STRIP".to_string(),
@@ -1673,7 +1673,7 @@ fn minesweeper_community_add_delete_overwrite_and_match() {
     // Policy 2: overwrite (set_communities) replaces existing community 65000:999 with 65000:1
     let mut s2 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     s2.set_communities = vec!["65000:1".to_string()];
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "OVERWRITE_COMM".to_string(),
         RoutePolicy {
             name: "OVERWRITE_COMM".to_string(),
@@ -1713,7 +1713,7 @@ fn minesweeper_community_add_delete_overwrite_and_match() {
 #[test]
 fn minesweeper_compare_equivalent_policies_and_action_diff() {
     let mut cfg = NeutralConfig::default();
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "TWO_HOSTS".to_string(),
         PrefixList {
             name: "TWO_HOSTS".to_string(),
@@ -1735,7 +1735,7 @@ fn minesweeper_compare_equivalent_policies_and_action_diff() {
             ],
         },
     );
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "SLASH31_HOSTS".to_string(),
         PrefixList {
             name: "SLASH31_HOSTS".to_string(),
@@ -1754,21 +1754,21 @@ fn minesweeper_compare_equivalent_policies_and_action_diff() {
     let mut p_b = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     p_b.match_prefix_lists = vec!["SLASH31_HOSTS".to_string()];
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "REF_EQUIV_A".to_string(),
         RoutePolicy {
             name: "REF_EQUIV_A".to_string(),
             statements: vec![p_a],
         },
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "REF_EQUIV_B".to_string(),
         RoutePolicy {
             name: "REF_EQUIV_B".to_string(),
             statements: vec![p_b],
         },
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "ALWAYS_PERMIT".to_string(),
         RoutePolicy {
             name: "ALWAYS_PERMIT".to_string(),
@@ -1776,7 +1776,7 @@ fn minesweeper_compare_equivalent_policies_and_action_diff() {
         },
     );
     // Dead code after unconditional deny (matches Batfish `testPermitDenyDeadCode`)
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "DENY_THEN_DEAD_PERMIT".to_string(),
         RoutePolicy {
             name: "DENY_THEN_DEAD_PERMIT".to_string(),
@@ -1813,14 +1813,14 @@ fn minesweeper_compare_attribute_mutation_differences() {
     let mut lp_100 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     lp_100.set_local_preference = Some(100);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "LP_200".to_string(),
         RoutePolicy {
             name: "LP_200".to_string(),
             statements: vec![lp_200],
         },
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "LP_100".to_string(),
         RoutePolicy {
             name: "LP_100".to_string(),
@@ -1848,14 +1848,14 @@ fn minesweeper_compare_attribute_mutation_differences() {
     tag_0.set_tag = Some(0);
     let mut tag_1 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     tag_1.set_tag = Some(1);
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "TAG_0".to_string(),
         RoutePolicy {
             name: "TAG_0".to_string(),
             statements: vec![tag_0],
         },
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "TAG_1".to_string(),
         RoutePolicy {
             name: "TAG_1".to_string(),
@@ -1881,7 +1881,7 @@ fn minesweeper_compare_attribute_mutation_differences() {
 #[test]
 fn minesweeper_transfer_bdd_chained_call_and_continue_semantics() {
     let mut cfg = NeutralConfig::default();
-    cfg.community_lists.insert(
+    cfg.policy_mut().community_lists.insert(
         "BLACKHOLE".to_string(),
         CommunityList {
             name: "BLACKHOLE".to_string(),
@@ -1899,7 +1899,7 @@ fn minesweeper_transfer_bdd_chained_call_and_continue_semantics() {
     sub_stmt.set_tag = Some(999);
     sub_stmt.set_metric = Some(25);
     sub_stmt.set_origin = Some(BgpOrigin::Incomplete);
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "SUB_ENRICH".to_string(),
         RoutePolicy {
             name: "SUB_ENRICH".to_string(),
@@ -1930,7 +1930,7 @@ fn minesweeper_transfer_bdd_chained_call_and_continue_semantics() {
     let mut s40 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     s40.sequence = Some(40);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "CHAINED_IN".to_string(),
         RoutePolicy {
             name: "CHAINED_IN".to_string(),
@@ -1978,7 +1978,7 @@ fn minesweeper_transfer_bdd_chained_call_and_continue_semantics() {
 #[test]
 fn minesweeper_transfer_bdd_default_deny_and_negated_match() {
     let mut cfg = NeutralConfig::default();
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "PRIVATE".to_string(),
         PrefixList {
             name: "PRIVATE".to_string(),
@@ -1991,7 +1991,7 @@ fn minesweeper_transfer_bdd_default_deny_and_negated_match() {
             }],
         },
     );
-    cfg.community_lists.insert(
+    cfg.policy_mut().community_lists.insert(
         "NO_EXPORT".to_string(),
         CommunityList {
             name: "NO_EXPORT".to_string(),
@@ -2008,7 +2008,7 @@ fn minesweeper_transfer_bdd_default_deny_and_negated_match() {
     stmt.match_not_prefix_lists = vec!["PRIVATE".to_string()];
     stmt.match_not_communities = vec!["NO_EXPORT".to_string()];
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "SAFE_EXPORT".to_string(),
         RoutePolicy {
             name: "SAFE_EXPORT".to_string(),
@@ -2069,7 +2069,7 @@ fn minesweeper_transfer_bdd_default_deny_and_negated_match() {
 #[test]
 fn minesweeper_compare_peer_group_policies_in_and_out() {
     let mut cfg = NeutralConfig::default();
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "IN_COMMON".to_string(),
         RoutePolicy {
             name: "IN_COMMON".to_string(),
@@ -2082,14 +2082,14 @@ fn minesweeper_compare_peer_group_policies_in_and_out() {
     let mut out_b = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     out_b.set_metric = Some(20);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "OUT_PRIMARY".to_string(),
         RoutePolicy {
             name: "OUT_PRIMARY".to_string(),
             statements: vec![out_a],
         },
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "OUT_BACKUP".to_string(),
         RoutePolicy {
             name: "OUT_BACKUP".to_string(),
@@ -2106,7 +2106,7 @@ fn minesweeper_compare_peer_group_policies_in_and_out() {
     pg_b.export_policy = Some("OUT_BACKUP".to_string());
     bgp.peer_groups.insert("TRANSIT_A".to_string(), pg_a);
     bgp.peer_groups.insert("TRANSIT_B".to_string(), pg_b);
-    cfg.bgp_processes.push(bgp);
+    cfg.routing.bgp_processes.push(bgp);
 
     // Inbound policies are identical -> None
     assert!(

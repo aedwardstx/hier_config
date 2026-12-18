@@ -48,8 +48,8 @@ pub fn synthesize_srv6_dataplane(
 
     // 1. Install static SIDs, locator `uN`/`End` SIDs, `uA`/`End.X` adjacency SIDs, and BGP VRF `uDT46` SIDs.
     for (hostname, dev_cfg) in snapshot.devices() {
-        let dev = &dev_cfg.model;
-        let Some(srv6) = dev.srv6.as_deref() else {
+        let dev = &dev_cfg.neutral;
+        let Some(srv6) = dev.srv6() else {
             continue;
         };
         if !srv6.enabled && srv6.locators.is_empty() && srv6.static_sids.is_empty() {
@@ -136,7 +136,7 @@ pub fn synthesize_srv6_dataplane(
 
         // RFC 9252 BGP VRF `uDT46` / `End.DT46` service SIDs (`alloc-mode per-vrf`)
         let mut next_vrf_func = VRF_FUNC_BASE;
-        for bgp in &dev.bgp_processes {
+        for bgp in &dev.routing.bgp_processes {
             let Some(ref loc_name) = bgp.srv6_locator else {
                 continue;
             };
@@ -195,16 +195,12 @@ pub fn synthesize_srv6_dataplane(
 
     // 3. Synthesize RFC 9252 L3VPN Headend `H.Encaps.Red` entries for matching remote BGP VRFs.
     for (src, dev_cfg) in snapshot.devices() {
-        let dev = &dev_cfg.model;
-        let outer_src = dev
-            .srv6
-            .as_deref()
-            .and_then(|s| s.encap_source_address)
-            .or_else(|| {
-                node_locators
-                    .get(&(src.clone(), 0))
-                    .map(|l| l.prefix.addr())
-            });
+        let dev = &dev_cfg.neutral;
+        let outer_src = dev.srv6().and_then(|s| s.encap_source_address).or_else(|| {
+            node_locators
+                .get(&(src.clone(), 0))
+                .map(|l| l.prefix.addr())
+        });
         let Some(outer_src) = outer_src else {
             continue;
         };
@@ -216,7 +212,7 @@ pub fn synthesize_srv6_dataplane(
             // Only steer if `src` also participates in `vrf` (or default).
             let src_has_vrf = vrf == "default"
                 || dev.vrfs.contains_key(vrf)
-                || dev.bgp_processes.iter().any(|p| p.vrf == *vrf);
+                || dev.routing.bgp_processes.iter().any(|p| p.vrf == *vrf);
             if !src_has_vrf {
                 continue;
             }
@@ -228,18 +224,18 @@ pub fn synthesize_srv6_dataplane(
             };
             // Collect customer prefixes on `remote_pe` in `vrf` (BGP networks + connected VRF interfaces).
             let mut customer_pfxs = Vec::new();
-            if let Some(rdev) = snapshot.device(remote_pe).map(|d| &d.model) {
-                for bgp in &rdev.bgp_processes {
+            if let Some(rdev) = snapshot.device(remote_pe).map(|d| &d.neutral) {
+                for bgp in &rdev.routing.bgp_processes {
                     if bgp.vrf == *vrf {
                         customer_pfxs.extend(bgp.networks.iter().copied());
                     }
                 }
                 for iface in rdev.interfaces.values() {
-                    if iface.vrf.as_deref().unwrap_or("default") == vrf {
-                        for p4 in &iface.ipv4_addresses {
+                    if iface.vrf().unwrap_or("default") == vrf {
+                        for p4 in iface.ipv4_addresses() {
                             customer_pfxs.push(IpPrefix::V4(*p4));
                         }
-                        for p6 in &iface.ipv6_addresses {
+                        for p6 in iface.ipv6_addresses() {
                             customer_pfxs.push(IpPrefix::V6(*p6));
                         }
                     }
@@ -297,7 +293,7 @@ fn resolve_srv6_policies(
 ) -> Vec<Srv6ResolvedPolicy> {
     let mut out = Vec::new();
     for (headend, dev_cfg) in snapshot.devices() {
-        let Some(srv6) = dev_cfg.model.srv6.as_deref() else {
+        let Some(srv6) = dev_cfg.neutral.srv6() else {
             continue;
         };
         let outer_src = srv6
@@ -487,14 +483,17 @@ fn compute_srv6_tilfa_backups(
     let mut backups = Vec::new();
 
     for (plr, dev_cfg) in snapshot.devices() {
-        let dev = &dev_cfg.model;
-        let msd = dev.srv6.as_deref().and_then(|s| s.max_srh_sids);
-        let proc_tl = dev.isis_processes.iter().find_map(|p| p.ti_lfa.clone());
+        let dev = &dev_cfg.neutral;
+        let msd = dev.srv6().and_then(|s| s.max_srh_sids);
+        let proc_tl = dev
+            .routing
+            .isis_processes
+            .iter()
+            .find_map(|p| p.ti_lfa.clone());
 
         for (ifname, iface) in &dev.interfaces {
             let tl_cfg = iface
-                .isis
-                .as_ref()
+                .isis()
                 .and_then(|ic| {
                     ic.ti_lfa.clone().or_else(|| {
                         if ic.frr_ti_lfa {

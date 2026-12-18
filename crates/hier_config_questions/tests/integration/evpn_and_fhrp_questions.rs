@@ -16,16 +16,19 @@ use std::net::{IpAddr, Ipv4Addr};
 
 fn routed_iface(name: &str, ipv4: &str, vrf: Option<&str>) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Routed);
-    iface.vrf = vrf.map(str::to_string);
-    iface.ipv4_addresses.push(ipv4.parse().expect("valid ipv4"));
+    iface.l2_mut().mode = Some(SwitchportMode::Routed);
+    iface.l3_mut().vrf = vrf.map(str::to_string);
+    iface
+        .l3_mut()
+        .ipv4_addresses
+        .push(ipv4.parse().expect("valid ipv4"));
     iface
 }
 
 #[allow(clippy::too_many_lines)]
 fn build_fabric_snapshot() -> NetworkSnapshot {
     let mut leaf1 = NeutralConfig::new();
-    leaf1.vlans.insert(10, NeutralVlan::new(10));
+    leaf1.switching_mut().vlans.insert(10, NeutralVlan::new(10));
     leaf1.interfaces.insert(
         "Loopback1".to_string(),
         routed_iface("Loopback1", "192.0.2.11/32", None),
@@ -35,24 +38,27 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
         routed_iface("Ethernet1", "198.51.100.1/30", None),
     );
     let mut l1_svi = routed_iface("Vlan10", "203.0.113.2/25", Some("TENANT_A"));
-    l1_svi.fhrp_groups.push(FirstHopRedundancyGroup {
-        protocol: FhrpProtocol::Vrrp,
-        group_id: 10,
-        virtual_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
-        priority: 150,
-        preempt: true,
-    });
+    l1_svi
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Vrrp,
+            group_id: 10,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+            priority: 150,
+            preempt: true,
+        });
     leaf1.interfaces.insert("Vlan10".to_string(), l1_svi);
     let mut l1_tun = routed_iface("Tunnel0", "198.51.100.101/30", None);
-    l1_tun.tunnel = Some(TunnelConfig {
+    l1_tun.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12))),
         tunnel_key: Some(7),
         ipsec_profile: Some("FABRIC-IPSEC".to_string()),
         pre_shared_key: Some(SecretValue::new("top-secret-psk")),
-    });
+    }));
     leaf1.interfaces.insert("Tunnel0".to_string(), l1_tun);
-    leaf1.static_routes.push(StaticRoute {
+    leaf1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: "192.0.2.12/32".parse().expect("prefix"),
         next_hop: StaticRouteNextHop::Ip {
@@ -71,24 +77,27 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
     l1_vni_l2.source_interface = Some("Loopback1".to_string());
     l1_vni_l2.import_rts.insert("65001:10010".to_string());
     l1_vni_l2.export_rts.insert("65001:10010".to_string());
-    leaf1.vxlan_vnis.insert(10010, l1_vni_l2);
+    leaf1.overlays_mut().vxlan_vnis.insert(10010, l1_vni_l2);
 
     let mut l1_vni_l3 = VxlanVniConfig::l3(50001, "TENANT_A");
     l1_vni_l3.source_interface = Some("Loopback1".to_string());
     l1_vni_l3.import_rts.insert("65001:50001".to_string());
     l1_vni_l3.export_rts.insert("65001:50001".to_string());
-    leaf1.vxlan_vnis.insert(50001, l1_vni_l3);
+    leaf1.overlays_mut().vxlan_vnis.insert(50001, l1_vni_l3);
 
-    leaf1.local_evpn_type2_routes.push(EvpnType2Route {
-        vni: 10010,
-        mac: "00:50:56:00:10:01".to_string(),
-        ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
-        vtep_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
-        route_distinguisher: "192.0.2.11:10010".to_string(),
-        route_targets: BTreeSet::from(["65001:10010".to_string()]),
-        origin_node: "leaf1".to_string(),
-    });
-    leaf1.mlag = Some(MlagDomain {
+    leaf1
+        .overlays_mut()
+        .local_evpn_type2_routes
+        .push(EvpnType2Route {
+            vni: 10010,
+            mac: "00:50:56:00:10:01".to_string(),
+            ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
+            vtep_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
+            route_distinguisher: "192.0.2.11:10010".to_string(),
+            route_targets: BTreeSet::from(["65001:10010".to_string()]),
+            origin_node: "leaf1".to_string(),
+        });
+    leaf1.switching_mut().mlag = Some(MlagDomain {
         domain_id: "MLAG-1".to_string(),
         local_interface: Some("Vlan4094".to_string()),
         peer_address: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2))),
@@ -98,7 +107,7 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
     });
 
     let mut leaf2 = NeutralConfig::new();
-    leaf2.vlans.insert(10, NeutralVlan::new(10));
+    leaf2.switching_mut().vlans.insert(10, NeutralVlan::new(10));
     leaf2.interfaces.insert(
         "Loopback1".to_string(),
         routed_iface("Loopback1", "192.0.2.12/32", None),
@@ -108,28 +117,31 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
         routed_iface("Ethernet1", "198.51.100.2/30", None),
     );
     let mut l2_svi = routed_iface("Vlan10", "203.0.113.3/25", Some("TENANT_A"));
-    l2_svi.fhrp_groups.push(FirstHopRedundancyGroup {
-        protocol: FhrpProtocol::Vrrp,
-        group_id: 10,
-        virtual_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
-        priority: 100,
-        preempt: false,
-    });
+    l2_svi
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Vrrp,
+            group_id: 10,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+            priority: 100,
+            preempt: false,
+        });
     leaf2.interfaces.insert("Vlan10".to_string(), l2_svi);
     leaf2.interfaces.insert(
         "Vlan20".to_string(),
         routed_iface("Vlan20", "203.0.113.129/25", Some("TENANT_A")),
     );
     let mut l2_tun = routed_iface("Tunnel0", "198.51.100.102/30", None);
-    l2_tun.tunnel = Some(TunnelConfig {
+    l2_tun.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))),
         tunnel_key: Some(7),
         ipsec_profile: Some("FABRIC-IPSEC".to_string()),
         pre_shared_key: Some(SecretValue::new("top-secret-psk")),
-    });
+    }));
     leaf2.interfaces.insert("Tunnel0".to_string(), l2_tun);
-    leaf2.static_routes.push(StaticRoute {
+    leaf2.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: "192.0.2.11/32".parse().expect("prefix"),
         next_hop: StaticRouteNextHop::Ip {
@@ -148,15 +160,15 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
     l2_vni_l2.source_interface = Some("Loopback1".to_string());
     l2_vni_l2.import_rts.insert("65001:10010".to_string());
     l2_vni_l2.export_rts.insert("65001:10010".to_string());
-    leaf2.vxlan_vnis.insert(10010, l2_vni_l2);
+    leaf2.overlays_mut().vxlan_vnis.insert(10010, l2_vni_l2);
 
     let mut l2_vni_l3 = VxlanVniConfig::l3(50001, "TENANT_A");
     l2_vni_l3.source_interface = Some("Loopback1".to_string());
     l2_vni_l3.import_rts.insert("65001:50001".to_string());
     l2_vni_l3.export_rts.insert("65001:50001".to_string());
-    leaf2.vxlan_vnis.insert(50001, l2_vni_l3);
+    leaf2.overlays_mut().vxlan_vnis.insert(50001, l2_vni_l3);
 
-    leaf2.mlag = Some(MlagDomain {
+    leaf2.switching_mut().mlag = Some(MlagDomain {
         domain_id: "MLAG-1".to_string(),
         local_interface: Some("Vlan4094".to_string()),
         peer_address: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),

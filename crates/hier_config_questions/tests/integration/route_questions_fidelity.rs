@@ -55,7 +55,7 @@ fn ip_pfx(s: &str) -> IpPrefix {
 
 fn make_iface(name: &str, addr: &str) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.ipv4_addresses.push(v4(addr));
+    iface.l3_mut().ipv4_addresses.push(v4(addr));
     iface
 }
 
@@ -110,7 +110,7 @@ fn permit_pl(name: &str, prefix: &str) -> PrefixList {
 fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     // --- r1 (AS 65001) ---
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("r1".to_string());
+    r1.system.hostname = Some("r1".to_string());
     r1.vrfs.insert(
         BLUE_VRF.to_string(),
         NeutralVrf {
@@ -131,16 +131,16 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
         make_iface("Ethernet2", "10.0.13.1/30"),
     );
     let mut r1_blue = make_iface("Ethernet3", "10.50.0.1/24");
-    r1_blue.vrf = Some(BLUE_VRF.to_string());
+    r1_blue.l3_mut().vrf = Some(BLUE_VRF.to_string());
     r1.interfaces.insert("Ethernet3".to_string(), r1_blue);
 
-    r1.static_routes.push(make_static(
+    r1.routing.static_routes.push(make_static(
         DEFAULT_VRF,
         "198.51.100.0/25",
         StaticRouteNextHop::Discard,
         Some(666),
     ));
-    r1.static_routes.push(make_static(
+    r1.routing.static_routes.push(make_static(
         BLUE_VRF,
         "203.0.113.0/24",
         StaticRouteNextHop::NextVrf {
@@ -159,13 +159,13 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
         prefix: v4("10.0.13.0/30"),
         area: 0,
     });
-    r1.ospf_processes.push(ospf1);
+    r1.routing.ospf_processes.push(ospf1);
 
-    r1.prefix_lists.insert(
+    r1.policy_mut().prefix_lists.insert(
         "PL_R1_LO".to_string(),
         permit_pl("PL_R1_LO", "192.0.2.1/32"),
     );
-    r1.route_policies.insert(
+    r1.policy_mut().route_policies.insert(
         "EXP_TO_R2".to_string(),
         RoutePolicy {
             name: "EXP_TO_R2".to_string(),
@@ -176,7 +176,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
             }],
         },
     );
-    r1.route_policies.insert(
+    r1.policy_mut().route_policies.insert(
         "EXP_TO_R3".to_string(),
         RoutePolicy {
             name: "EXP_TO_R3".to_string(),
@@ -204,11 +204,11 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     n13.send_community = true;
     n13.export_policy = Some("EXP_TO_R3".to_string());
     bgp1.neighbors.insert(n13.peer_ip, n13);
-    r1.bgp_processes.push(bgp1);
+    r1.routing.bgp_processes.push(bgp1);
 
     // --- r2 (AS 65002) ---
     let mut r2 = NeutralConfig::new();
-    r2.hostname = Some("r2".to_string());
+    r2.system.hostname = Some("r2".to_string());
     r2.interfaces.insert(
         "Loopback0".to_string(),
         make_iface("Loopback0", "192.0.2.2/32"),
@@ -232,7 +232,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
         prefix: v4("10.0.12.0/30"),
         area: 0,
     });
-    r2.ospf_processes.push(ospf2);
+    r2.routing.ospf_processes.push(ospf2);
 
     let mut bgp2 = BgpProcess::new(65_002);
     bgp2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
@@ -244,19 +244,19 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     n24.remote_as = Some(65_004);
     n24.send_community = true;
     bgp2.neighbors.insert(n24.peer_ip, n24);
-    r2.bgp_processes.push(bgp2);
+    r2.routing.bgp_processes.push(bgp2);
 
     // --- r3 (AS 65002) ---
     let mut r3 = NeutralConfig::new();
-    r3.hostname = Some("r3".to_string());
+    r3.system.hostname = Some("r3".to_string());
     r3.interfaces.insert(
         "Loopback0".to_string(),
         make_iface("Loopback0", "192.0.2.3/32"),
     );
     let mut r3_e1 = make_iface("Ethernet1", "10.0.13.2/30");
     if block_on_r3 {
-        r3_e1.ingress_ipv4_acl = Some("BLOCK_203".to_string());
-        r3.ipv4_acls.insert(
+        r3_e1.security_mut().ingress_ipv4_acl = Some("BLOCK_203".to_string());
+        r3.security_mut().ipv4_acls.insert(
             "BLOCK_203".to_string(),
             IpAccessList {
                 name: "BLOCK_203".to_string(),
@@ -323,7 +323,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
         prefix: v4("10.0.13.0/30"),
         area: 0,
     });
-    r3.ospf_processes.push(ospf3);
+    r3.routing.ospf_processes.push(ospf3);
 
     let mut bgp3 = BgpProcess::new(65_002);
     bgp3.router_id = Some(Ipv4Addr::new(192, 0, 2, 3));
@@ -335,11 +335,11 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     n34.remote_as = Some(65_004);
     n34.send_community = true;
     bgp3.neighbors.insert(n34.peer_ip, n34);
-    r3.bgp_processes.push(bgp3);
+    r3.routing.bgp_processes.push(bgp3);
 
     // --- r4 (AS 65004) ---
     let mut r4 = NeutralConfig::new();
-    r4.hostname = Some("r4".to_string());
+    r4.system.hostname = Some("r4".to_string());
     r4.interfaces.insert(
         "Ethernet1".to_string(),
         make_iface("Ethernet1", "10.0.24.2/30"),
@@ -357,11 +357,11 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
         make_iface("Loopback1", "198.51.100.129/25"),
     );
 
-    r4.prefix_lists.insert(
+    r4.policy_mut().prefix_lists.insert(
         "PL_BACKUP".to_string(),
         permit_pl("PL_BACKUP", "198.51.100.128/25"),
     );
-    r4.route_policies.insert(
+    r4.policy_mut().route_policies.insert(
         "TO_R2".to_string(),
         RoutePolicy {
             name: "TO_R2".to_string(),
@@ -381,7 +381,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
             ],
         },
     );
-    r4.route_policies.insert(
+    r4.policy_mut().route_policies.insert(
         "TO_R3".to_string(),
         RoutePolicy {
             name: "TO_R3".to_string(),
@@ -419,7 +419,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     n43.send_community = true;
     n43.export_policy = Some("TO_R3".to_string());
     bgp4.neighbors.insert(n43.peer_ip, n43);
-    r4.bgp_processes.push(bgp4);
+    r4.routing.bgp_processes.push(bgp4);
 
     NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(r1))
@@ -799,7 +799,7 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
     // r1 (AS 65001) --[direct eBGP]-- r2 (AS 65002) --[OSPF + multihop iBGP]-- r3 (AS 65002)
     // Plus r1 <-> r3 multihop eBGP where r1 has only a Discard route to r3's Loopback0 (INCOMPATIBLE).
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("r1".to_string());
+    r1.system.hostname = Some("r1".to_string());
     r1.interfaces.insert(
         "Loopback0".to_string(),
         make_iface("Loopback0", "192.0.2.1/32"),
@@ -808,7 +808,7 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
         "Ethernet1".to_string(),
         make_iface("Ethernet1", "10.10.12.1/30"),
     );
-    r1.static_routes.push(make_static(
+    r1.routing.static_routes.push(make_static(
         DEFAULT_VRF,
         "192.0.2.3/32",
         StaticRouteNextHop::Discard,
@@ -824,10 +824,10 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
     n13.update_source = Some("Loopback0".to_string());
     n13.ebgp_multihop = Some(2);
     bgp1.neighbors.insert(n13.peer_ip, n13);
-    r1.bgp_processes.push(bgp1);
+    r1.routing.bgp_processes.push(bgp1);
 
     let mut r2 = NeutralConfig::new();
-    r2.hostname = Some("r2".to_string());
+    r2.system.hostname = Some("r2".to_string());
     r2.interfaces.insert(
         "Loopback0".to_string(),
         make_iface("Loopback0", "192.0.2.2/32"),
@@ -850,7 +850,7 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
         prefix: v4("10.10.23.0/30"),
         area: 0,
     });
-    r2.ospf_processes.push(ospf2);
+    r2.routing.ospf_processes.push(ospf2);
     let mut bgp2 = BgpProcess::new(65_002);
     bgp2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
     let mut n21 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 10, 12, 1)));
@@ -860,10 +860,10 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
     n23.remote_as = Some(65_002);
     n23.update_source = Some("Loopback0".to_string());
     bgp2.neighbors.insert(n23.peer_ip, n23);
-    r2.bgp_processes.push(bgp2);
+    r2.routing.bgp_processes.push(bgp2);
 
     let mut r3 = NeutralConfig::new();
-    r3.hostname = Some("r3".to_string());
+    r3.system.hostname = Some("r3".to_string());
     r3.interfaces.insert(
         "Loopback0".to_string(),
         make_iface("Loopback0", "192.0.2.3/32"),
@@ -882,7 +882,7 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
         prefix: v4("10.10.23.0/30"),
         area: 0,
     });
-    r3.ospf_processes.push(ospf3);
+    r3.routing.ospf_processes.push(ospf3);
     let mut bgp3 = BgpProcess::new(65_002);
     bgp3.router_id = Some(Ipv4Addr::new(192, 0, 2, 3));
     let mut n32 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
@@ -894,7 +894,7 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
     n31.update_source = Some("Loopback0".to_string());
     n31.ebgp_multihop = Some(2);
     bgp3.neighbors.insert(n31.peer_ip, n31);
-    r3.bgp_processes.push(bgp3);
+    r3.routing.bgp_processes.push(bgp3);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(r1))

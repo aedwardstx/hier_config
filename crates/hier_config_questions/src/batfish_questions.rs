@@ -81,12 +81,12 @@ fn lookup_interface_mask(snapshot: &NetworkSnapshot, ep: &NodeInterface, ip: IpA
     if let Some(iface) = snapshot.interface(ep) {
         match ip {
             IpAddr::V4(v4) => {
-                if let Some(p) = iface.ipv4_addresses.iter().find(|p| p.addr() == v4) {
+                if let Some(p) = iface.ipv4_addresses().iter().find(|p| p.addr() == v4) {
                     return p.prefix_len();
                 }
             }
             IpAddr::V6(v6) => {
-                if let Some(p) = iface.ipv6_addresses.iter().find(|p| p.addr() == v6) {
+                if let Some(p) = iface.ipv6_addresses().iter().find(|p| p.addr() == v6) {
                     return p.prefix_len();
                 }
             }
@@ -854,8 +854,8 @@ impl TestRoutePoliciesQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            let model = &device.model;
-            for (policy_name, policy) in &model.route_policies {
+            let model = &device.neutral;
+            for (policy_name, policy) in &model.policy.route_policies {
                 if !self.policies.is_empty() && !self.policies.iter().any(|p| p == policy_name) {
                     continue;
                 }
@@ -863,11 +863,11 @@ impl TestRoutePoliciesQuestion {
                 let permitted = evaluate_route_policy_full(
                     policy,
                     &mut ctx,
-                    &model.prefix_lists,
-                    &model.community_lists,
-                    &model.as_path_lists,
-                    &model.ipv4_acls,
-                    &model.route_policies,
+                    &model.policy.prefix_lists,
+                    &model.policy.community_lists,
+                    &model.policy.as_path_lists,
+                    model.ipv4_acls_or_empty(),
+                    &model.policy.route_policies,
                 );
                 let action = if permitted { "PERMIT" } else { "DENY" };
                 let as_path_vals: Vec<AnswerValue> = ctx
@@ -1592,7 +1592,7 @@ mod tests {
 
     fn make_model(hostname: &str) -> NeutralConfig {
         let mut cfg = NeutralConfig::new();
-        cfg.hostname = Some(hostname.to_string());
+        cfg.system.hostname = Some(hostname.to_string());
         cfg
     }
 
@@ -1602,7 +1602,10 @@ mod tests {
 
     fn make_interface(name: &str, ip: &str) -> NeutralInterface {
         let mut iface = NeutralInterface::new(name);
-        iface.ipv4_addresses.push(ip.parse().expect("ipv4 prefix"));
+        iface
+            .l3_mut()
+            .ipv4_addresses
+            .push(ip.parse().expect("ipv4 prefix"));
         iface
     }
 
@@ -1610,13 +1613,16 @@ mod tests {
     fn ip_owners_and_unique_ip_assignments_include_vrrp_and_detect_duplicates() {
         let mut r1 = make_model("r1");
         let mut r1_eth0 = make_interface("Ethernet1", "192.0.2.2/24");
-        r1_eth0.fhrp_groups.push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Vrrp,
-            group_id: 10,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            priority: 120,
-            preempt: true,
-        });
+        r1_eth0
+            .protocols_mut()
+            .fhrp_groups
+            .push(FirstHopRedundancyGroup {
+                protocol: FhrpProtocol::Vrrp,
+                group_id: 10,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                priority: 120,
+                preempt: true,
+            });
         r1.interfaces.insert("Ethernet1".to_string(), r1_eth0);
         r1.interfaces.insert(
             "Loopback0".to_string(),
@@ -1625,13 +1631,16 @@ mod tests {
 
         let mut r2 = make_model("r2");
         let mut r2_eth0 = make_interface("Ethernet1", "192.0.2.3/24");
-        r2_eth0.fhrp_groups.push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Vrrp,
-            group_id: 10,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            priority: 100,
-            preempt: true,
-        });
+        r2_eth0
+            .protocols_mut()
+            .fhrp_groups
+            .push(FirstHopRedundancyGroup {
+                protocol: FhrpProtocol::Vrrp,
+                group_id: 10,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                priority: 100,
+                preempt: true,
+            });
         r2.interfaces.insert("Ethernet1".to_string(), r2_eth0);
         // Intentional duplicate loopback IP on r2
         r2.interfaces.insert(
@@ -1689,7 +1698,7 @@ mod tests {
             "Ethernet1".to_string(),
             make_interface("Ethernet1", "192.0.2.1/30"),
         );
-        r1_base.static_routes.push(StaticRoute {
+        r1_base.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: "203.0.113.0/24".parse().expect("p"),
             next_hop: StaticRouteNextHop::Ip {
@@ -1705,7 +1714,7 @@ mod tests {
         });
 
         let mut r1_cand = r1_base.clone();
-        r1_cand.static_routes.push(StaticRoute {
+        r1_cand.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: "203.0.113.128/25".parse().expect("p25"),
             next_hop: StaticRouteNextHop::Discard,
@@ -1786,7 +1795,9 @@ mod tests {
             name: "LP_HIGH".to_string(),
             statements: vec![stmt_lp],
         };
-        r1.route_policies.insert("LP_HIGH".to_string(), lp_high);
+        r1.policy_mut()
+            .route_policies
+            .insert("LP_HIGH".to_string(), lp_high);
         let mut bgp1 = BgpProcess::new(65001);
         bgp1.router_id = Some(Ipv4Addr::new(198, 51, 100, 1));
         let mut n2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
@@ -1796,7 +1807,7 @@ mod tests {
         n3.remote_as = Some(65003);
         bgp1.neighbors.insert(n2.peer_ip, n2);
         bgp1.neighbors.insert(n3.peer_ip, n3);
-        r1.bgp_processes.push(bgp1);
+        r1.routing.bgp_processes.push(bgp1);
 
         let mut r2 = make_model("r2");
         r2.interfaces.insert(
@@ -1813,7 +1824,7 @@ mod tests {
         let mut n1_from_2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         n1_from_2.remote_as = Some(65001);
         bgp2.neighbors.insert(n1_from_2.peer_ip, n1_from_2);
-        r2.bgp_processes.push(bgp2);
+        r2.routing.bgp_processes.push(bgp2);
 
         let mut r3 = make_model("r3");
         r3.interfaces.insert(
@@ -1830,7 +1841,7 @@ mod tests {
         let mut n1_from_3 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5)));
         n1_from_3.remote_as = Some(65001);
         bgp3.neighbors.insert(n1_from_3.peer_ip, n1_from_3);
-        r3.bgp_processes.push(bgp3);
+        r3.routing.bgp_processes.push(bgp3);
 
         let snap = NetworkSnapshot::new()
             .with_device("r1", make_device(r1))
@@ -1876,7 +1887,9 @@ mod tests {
                 max_prefix_len: Some(28),
             }],
         };
-        r1.prefix_lists.insert("ALLOWED".to_string(), pl);
+        r1.policy_mut()
+            .prefix_lists
+            .insert("ALLOWED".to_string(), pl);
 
         let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
         stmt.sequence = Some(10);
@@ -1888,7 +1901,9 @@ mod tests {
             name: "INBOUND".to_string(),
             statements: vec![stmt],
         };
-        r1.route_policies.insert("INBOUND".to_string(), pol);
+        r1.policy_mut()
+            .route_policies
+            .insert("INBOUND".to_string(), pol);
 
         let snap = NetworkSnapshot::new().with_device("r1", make_device(r1));
 
