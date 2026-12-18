@@ -591,6 +591,74 @@ impl PyAnswerTable {
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    /// Returns a column-oriented dict mapping each column name to a list of cell values
+    /// (compatible with ``polars.DataFrame(tbl.to_columns())`` and ``pandas.DataFrame(tbl.to_columns())``).
+    #[gen_stub(override_return_type(type_repr="dict[str, list[builtins.object]]", imports=("builtins")))]
+    fn to_columns(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let out = PyDict::new(py);
+        let col_names: Vec<String> = self
+            .inner
+            .columns()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let rows = self.inner.rows();
+        for col in &col_names {
+            let mut values = Vec::with_capacity(rows.len());
+            for row in rows {
+                let cell = row
+                    .get(col)
+                    .map_or_else(|| Ok(py.None()), |v| answer_value_to_py(py, v))?;
+                values.push(cell);
+            }
+            out.set_item(col, values)?;
+        }
+        Ok(out.unbind())
+    }
+
+    /// Raises `AssertionError` if this table contains any rows; otherwise returns `None`.
+    #[pyo3(signature = (message = None))]
+    #[gen_stub(override_return_type(type_repr="None", imports=()))]
+    fn assert_empty(&self, message: Option<&str>) -> PyResult<()> {
+        if !self.inner.is_empty() {
+            let detail = message.map_or_else(
+                || {
+                    format!(
+                        "expected 0 rows in '{}' table, found {}",
+                        self.inner.question(),
+                        self.inner.len()
+                    )
+                },
+                str::to_owned,
+            );
+            return Err(PyAssertionError::new_err(detail));
+        }
+        Ok(())
+    }
+
+    #[gen_stub(override_return_type(type_repr="dict[str, builtins.object]", imports=("builtins")))]
+    fn __getitem__(&self, py: Python<'_>, index: isize) -> PyResult<Py<PyDict>> {
+        let len = self.inner.len();
+        let resolved = if index < 0 {
+            let abs = index.unsigned_abs();
+            if abs > len {
+                return Err(pyo3::exceptions::PyIndexError::new_err(
+                    "AnswerTable index out of range",
+                ));
+            }
+            len - abs
+        } else {
+            let pos = index.cast_unsigned();
+            if pos >= len {
+                return Err(pyo3::exceptions::PyIndexError::new_err(
+                    "AnswerTable index out of range",
+                ));
+            }
+            pos
+        };
+        answer_row_to_py(py, &self.inner.rows()[resolved])
+    }
+
     #[gen_stub(override_return_type(type_repr="int", imports=()))]
     const fn __len__(&self) -> usize {
         self.inner.len()

@@ -9,16 +9,17 @@
 //! via [`Network::stage`] / [`Network::stage_cli`] → [`StagedNetwork`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
-use std::ops::RangeFull;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::{Deref, RangeFull};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use hier_config_codecs::render_tree;
 use hier_config_core::{Platform, Tree, WorkflowRemediation};
 use hier_config_dataplane::{
     Flow, IpPrefix, Ipv4Prefix, Ipv6Prefix, PortRange, StartLocation, TcpFlags,
 };
-use hier_config_ir::{AclAction, DEFAULT_VRF, LoweringMode, NeutralDeviceConfig};
+use hier_config_ir::{AclAction, DEFAULT_VRF, LoweringMode, NeutralDeviceConfig, RenderMode};
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, OperationalFactBundle};
 
 use crate::answer::{AnswerTable, AnswerValue};
@@ -30,6 +31,49 @@ use crate::resiliency_security::{ControlPlaneSecurityFinding, ResiliencyIssue};
 use crate::site_symmetry::SiteSymmetryReport;
 use crate::unknowns::EpistemicVerdict;
 
+/// Conversion trait allowing [`Packet`] constructors to accept both typed
+/// IP addresses (`IpAddr`, `Ipv4Addr`, `Ipv6Addr`) and string literals (`"10.1.1.1"`).
+pub trait TryIntoIp {
+    /// Converts `self` into an [`IpAddr`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if a string cannot be parsed.
+    fn try_into_ip(self) -> Result<IpAddr, QuestionError>;
+}
+
+impl TryIntoIp for IpAddr {
+    fn try_into_ip(self) -> Result<IpAddr, QuestionError> {
+        Ok(self)
+    }
+}
+
+impl TryIntoIp for Ipv4Addr {
+    fn try_into_ip(self) -> Result<IpAddr, QuestionError> {
+        Ok(IpAddr::V4(self))
+    }
+}
+
+impl TryIntoIp for Ipv6Addr {
+    fn try_into_ip(self) -> Result<IpAddr, QuestionError> {
+        Ok(IpAddr::V6(self))
+    }
+}
+
+impl TryIntoIp for &str {
+    fn try_into_ip(self) -> Result<IpAddr, QuestionError> {
+        self.parse::<IpAddr>().map_err(|err| {
+            QuestionError::InvalidParameter(format!("invalid IP address '{self}': {err}"))
+        })
+    }
+}
+
+impl TryIntoIp for &String {
+    fn try_into_ip(self) -> Result<IpAddr, QuestionError> {
+        self.as_str().try_into_ip()
+    }
+}
+
 /// Human-friendly concrete packet builder converting cleanly into a dataplane [`Flow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packet {
@@ -38,12 +82,21 @@ pub struct Packet {
 
 impl Packet {
     /// Creates a TCP packet (`SYN` set by default, ephemeral source port `49152`).
-    #[must_use]
-    pub const fn tcp(src_ip: IpAddr, dst_ip: IpAddr, dst_port: u16) -> Self {
-        Self {
+    ///
+    /// Accepts both typed IP addresses and string literals (e.g. `"10.10.1.1"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if an IP string is invalid.
+    pub fn tcp(
+        src_ip: impl TryIntoIp,
+        dst_ip: impl TryIntoIp,
+        dst_port: u16,
+    ) -> Result<Self, QuestionError> {
+        Ok(Self {
             flow: Flow {
-                src_ip,
-                dst_ip,
+                src_ip: src_ip.try_into_ip()?,
+                dst_ip: dst_ip.try_into_ip()?,
                 ip_protocol: 6,
                 src_port: 49_152,
                 dst_port,
@@ -51,16 +104,23 @@ impl Packet {
                 icmp_code: 0,
                 tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
             },
-        }
+        })
     }
 
     /// Creates a UDP packet (ephemeral source port `49152`).
-    #[must_use]
-    pub const fn udp(src_ip: IpAddr, dst_ip: IpAddr, dst_port: u16) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if an IP string is invalid.
+    pub fn udp(
+        src_ip: impl TryIntoIp,
+        dst_ip: impl TryIntoIp,
+        dst_port: u16,
+    ) -> Result<Self, QuestionError> {
+        Ok(Self {
             flow: Flow {
-                src_ip,
-                dst_ip,
+                src_ip: src_ip.try_into_ip()?,
+                dst_ip: dst_ip.try_into_ip()?,
                 ip_protocol: 17,
                 src_port: 49_152,
                 dst_port,
@@ -68,16 +128,19 @@ impl Packet {
                 icmp_code: 0,
                 tcp_flags: TcpFlags::NONE,
             },
-        }
+        })
     }
 
     /// Creates an ICMP echo-request packet (`type = 8, code = 0`).
-    #[must_use]
-    pub const fn icmp(src_ip: IpAddr, dst_ip: IpAddr) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if an IP string is invalid.
+    pub fn icmp(src_ip: impl TryIntoIp, dst_ip: impl TryIntoIp) -> Result<Self, QuestionError> {
+        Ok(Self {
             flow: Flow {
-                src_ip,
-                dst_ip,
+                src_ip: src_ip.try_into_ip()?,
+                dst_ip: dst_ip.try_into_ip()?,
                 ip_protocol: 1,
                 src_port: 0,
                 dst_port: 0,
@@ -85,7 +148,7 @@ impl Packet {
                 icmp_code: 0,
                 tcp_flags: TcpFlags::NONE,
             },
-        }
+        })
     }
 
     /// Overrides the L4 source port.
@@ -373,13 +436,27 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
 }
 
 /// Ergonomic starting location specifier accepting `"r1"`, `("r1", "PROD")`,
-/// or a full [`StartLocation`].
+/// [`NodeTarget::interface`], or a full [`StartLocation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeTarget {
     /// Device hostname.
     pub node: String,
     /// VRF name (defaults to `default`).
     pub vrf: String,
+    /// Optional ingress interface name.
+    pub interface: Option<String>,
+}
+
+impl NodeTarget {
+    /// Targets a specific ingress interface on `node`.
+    #[must_use]
+    pub fn interface(node: impl Into<String>, interface: impl Into<String>) -> Self {
+        Self {
+            node: node.into(),
+            vrf: DEFAULT_VRF.to_string(),
+            interface: Some(interface.into()),
+        }
+    }
 }
 
 impl From<&str> for NodeTarget {
@@ -387,6 +464,7 @@ impl From<&str> for NodeTarget {
         Self {
             node: node.to_string(),
             vrf: DEFAULT_VRF.to_string(),
+            interface: None,
         }
     }
 }
@@ -396,6 +474,7 @@ impl From<String> for NodeTarget {
         Self {
             node,
             vrf: DEFAULT_VRF.to_string(),
+            interface: None,
         }
     }
 }
@@ -405,17 +484,38 @@ impl From<(&str, &str)> for NodeTarget {
         Self {
             node: node.to_string(),
             vrf: vrf.to_string(),
+            interface: None,
         }
     }
 }
 
 impl From<NodeTarget> for StartLocation {
     fn from(target: NodeTarget) -> Self {
-        Self::NodeVrf {
-            node: target.node,
-            vrf: target.vrf,
+        if let Some(interface) = target.interface {
+            Self::Interface {
+                node: target.node,
+                interface,
+            }
+        } else {
+            Self::NodeVrf {
+                node: target.node,
+                vrf: target.vrf,
+            }
         }
     }
+}
+
+/// Concrete flow class that changed disposition between baseline and staged networks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowChangeRecord {
+    /// Originating device / location.
+    pub start_location: String,
+    /// Example concrete flow description.
+    pub flow: String,
+    /// Disposition in the baseline network.
+    pub reference_disposition: String,
+    /// Disposition in the staged candidate network.
+    pub candidate_disposition: String,
 }
 
 /// Differential reachability summary returned by [`StagedNetwork::diff_reachability`].
@@ -427,6 +527,10 @@ pub struct ReachabilityDiff {
     pub dropped_count: usize,
     /// Number of flow classes that became newly accepted.
     pub added_count: usize,
+    /// Concrete flow classes that regressed from accepted to dropped.
+    pub regressions: Vec<FlowChangeRecord>,
+    /// Concrete flow classes that became newly permitted / exposed.
+    pub exposures: Vec<FlowChangeRecord>,
     table: AnswerTable,
 }
 
@@ -437,17 +541,64 @@ impl ReachabilityDiff {
         self.dropped_count > 0
     }
 
-    /// Returns `Err(QuestionError::InvalidParameter)` when any flow regressed
-    /// from accepted to dropped.
+    /// Returns `true` when any previously dropped flow class is now accepted.
+    #[must_use]
+    pub const fn has_new_exposures(&self) -> bool {
+        self.added_count > 0
+    }
+
+    /// Returns `Err(QuestionError::InvalidParameter)` with concrete broken flow
+    /// details when any flow regressed from accepted to dropped.
     ///
     /// # Errors
     ///
     /// Returns [`QuestionError::InvalidParameter`] if `self.has_regressions()`.
     pub fn ensure_no_regressions(&self) -> Result<(), QuestionError> {
         if self.has_regressions() {
+            let preview: Vec<String> = self
+                .regressions
+                .iter()
+                .take(3)
+                .map(|r| {
+                    format!(
+                        "{} [{}]: {} -> {}",
+                        r.start_location, r.flow, r.reference_disposition, r.candidate_disposition
+                    )
+                })
+                .collect();
             return Err(QuestionError::InvalidParameter(format!(
-                "staged network introduced {} reachability regression(s) ({} total changed flow classes)",
-                self.dropped_count, self.changed_flow_count
+                "staged network introduced {} reachability regression(s) ({} total changed flow classes): {}",
+                self.dropped_count,
+                self.changed_flow_count,
+                preview.join("; ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns `Err(QuestionError::InvalidParameter)` when any previously dropped
+    /// flow class became newly accepted / exposed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if `self.has_new_exposures()`.
+    pub fn ensure_no_new_exposures(&self) -> Result<(), QuestionError> {
+        if self.has_new_exposures() {
+            let preview: Vec<String> = self
+                .exposures
+                .iter()
+                .take(3)
+                .map(|r| {
+                    format!(
+                        "{} [{}]: {} -> {}",
+                        r.start_location, r.flow, r.reference_disposition, r.candidate_disposition
+                    )
+                })
+                .collect();
+            return Err(QuestionError::InvalidParameter(format!(
+                "staged network introduced {} newly exposed flow class(es): {}",
+                self.added_count,
+                preview.join("; ")
             )));
         }
         Ok(())
@@ -617,8 +768,9 @@ impl Network {
     }
 
     /// Traces a concrete [`Packet`] (or [`Flow`]) starting from `start` (Tier 2),
-    /// returning a strongly-typed [`TraceReport`] with ECMP traces, epistemic
-    /// verdict, and path-scoped Unknowns Ledger.
+    /// honoring VRF and ingress interface in [`NodeTarget`] and returning a
+    /// strongly-typed [`TraceReport`] with ECMP traces, epistemic verdict, and
+    /// path-scoped Unknowns Ledger.
     ///
     /// # Errors
     ///
@@ -628,9 +780,9 @@ impl Network {
         start: impl Into<NodeTarget>,
         packet: impl Into<Flow>,
     ) -> Result<TraceReport, QuestionError> {
-        let target = start.into();
+        let start_loc: StartLocation = start.into().into();
         let mut guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.traceroute_detailed(&target.node, packet.into())
+        guard.traceroute_detailed_at(start_loc, packet.into())
     }
 
     /// Evaluates a declarative [`NetworkAuditSuite`] lazily by unioning the
@@ -644,7 +796,8 @@ impl Network {
         guard.evaluate_audit(suite)
     }
 
-    /// Computes firewall policy-path awareness for a [`Packet`] (Tier 2).
+    /// Computes firewall policy-path awareness for a [`Packet`] (Tier 2),
+    /// honoring VRF and ingress interface in [`NodeTarget`].
     ///
     /// # Errors
     ///
@@ -654,9 +807,9 @@ impl Network {
         start: impl Into<NodeTarget>,
         packet: impl Into<Flow>,
     ) -> Result<PolicyPathReport, QuestionError> {
-        let target = start.into();
+        let start_loc: StartLocation = start.into().into();
         let mut guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.policy_path(&target.node, packet.into())
+        guard.policy_path_at(start_loc, packet.into())
     }
 
     /// Evaluates symbolic BDD reachability (Tier 2 when `start` is `Some`, Tier 3 otherwise).
@@ -673,6 +826,19 @@ impl Network {
     ) -> Result<AnswerTable, QuestionError> {
         let mut guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
         guard.reachability(start, headers.into())
+    }
+
+    /// Evaluates symbolic BDD reachability scoped to `start` without `Some(...)` noise (Tier 2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration or BDD evaluation fails.
+    pub fn reachability_from(
+        &self,
+        start: &str,
+        headers: impl Into<HeaderConstraint>,
+    ) -> Result<AnswerTable, QuestionError> {
+        self.reachability(Some(start), headers)
     }
 
     /// Stages one or more candidate device configuration overrides using a
@@ -788,10 +954,22 @@ impl Network {
     {
         let guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
         let mut neutral_map = BTreeMap::new();
+        let mut baseline_texts = BTreeMap::new();
+        let mut staged_overrides = BTreeMap::new();
         let mut scope_nodes = Vec::new();
         for (k, dev) in overrides {
             let name = k.into();
             scope_nodes.push(name.clone());
+            if let Ok((base_plat, base_text)) = guard.read_device_source(&name) {
+                baseline_texts.insert(name.clone(), (base_plat, base_text));
+                if let Ok(rendered) = render_tree(&dev, base_plat, RenderMode::AuditDropResidual) {
+                    let mut text = rendered.tree.dump_simple(false).join("\n");
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    staged_overrides.insert(name.clone(), (base_plat, text));
+                }
+            }
             neutral_map.insert(name, dev);
         }
         let base_fork = guard.fork_with_overrides(BTreeMap::new());
@@ -802,8 +980,8 @@ impl Network {
             base: Self {
                 lazy: Mutex::new(base_fork),
             },
-            baseline_texts: BTreeMap::new(),
-            staged_overrides: BTreeMap::new(),
+            baseline_texts,
+            staged_overrides,
             scope_nodes,
             candidate: Self {
                 lazy: Mutex::new(candidate_fork),
@@ -1178,6 +1356,18 @@ impl TopologyApi<'_> {
         guard.layer3_edges(&resolved)
     }
 
+    /// Alias for [`TopologyApi::layer3_edges`] matching Python's `net.topology.layer3_links()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn layer3_links(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        self.layer3_edges(nodes)
+    }
+
     /// Returns interface properties (Tier 0 when `nodes` is non-empty).
     ///
     /// # Errors
@@ -1415,11 +1605,38 @@ pub struct StagedNetwork {
     candidate: Network,
 }
 
+impl Deref for StagedNetwork {
+    type Target = Network;
+
+    fn deref(&self) -> &Self::Target {
+        &self.candidate
+    }
+}
+
 impl StagedNetwork {
+    /// Returns shared access to the baseline [`Network`] before staging.
+    #[must_use]
+    pub const fn baseline(&self) -> &Network {
+        &self.base
+    }
+
     /// Returns shared access to the staged candidate [`Network`] for arbitrary queries.
     #[must_use]
     pub const fn candidate(&self) -> &Network {
         &self.candidate
+    }
+
+    /// Evaluates a [`NetworkAuditSuite`] differentially against baseline and candidate
+    /// (including `assert_no_connectivity_regression`), hydrated lazily around the
+    /// staged Cone of Influence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn audit(&self, suite: &NetworkAuditSuite) -> Result<AuditReport, QuestionError> {
+        let mut base_guard = self.base.lazy.lock().map_err(|e| lock_err(&e))?;
+        let mut cand_guard = self.candidate.lazy.lock().map_err(|e| lock_err(&e))?;
+        base_guard.evaluate_differential_audit(&mut cand_guard, &self.scope_nodes, suite)
     }
 
     /// Computes scoped Copy-on-Write symbolic differential reachability between
@@ -1443,34 +1660,40 @@ impl StagedNetwork {
         drop(cand_guard);
         drop(base_guard);
 
-        let mut dropped_count = 0usize;
-        let mut added_count = 0usize;
+        let mut regressions = Vec::new();
+        let mut exposures = Vec::new();
+        let cell_str = |row: &crate::answer::AnswerRow, key: &str| -> String {
+            row.get(key).map_or_default(|v| match v {
+                AnswerValue::String(s) => s.clone(),
+                other => format!("{other:?}"),
+            })
+        };
         for row in table.rows() {
-            let ref_ok = row
-                .get("reference_disposition")
-                .and_then(|v| match v {
-                    AnswerValue::String(s) => Some(s.to_ascii_lowercase()),
-                    _ => None,
-                })
-                .is_some_and(|s| s == "accepted" || s == "deliveredtosubnet");
-            let cand_ok = row
-                .get("candidate_disposition")
-                .and_then(|v| match v {
-                    AnswerValue::String(s) => Some(s.to_ascii_lowercase()),
-                    _ => None,
-                })
-                .is_some_and(|s| s == "accepted" || s == "deliveredtosubnet");
+            let ref_disp = cell_str(row, "reference_disposition");
+            let cand_disp = cell_str(row, "candidate_disposition");
+            let ref_lower = ref_disp.to_ascii_lowercase();
+            let cand_lower = cand_disp.to_ascii_lowercase();
+            let ref_ok = ref_lower == "accepted" || ref_lower == "deliveredtosubnet";
+            let cand_ok = cand_lower == "accepted" || cand_lower == "deliveredtosubnet";
+            let rec = FlowChangeRecord {
+                start_location: cell_str(row, "start_location"),
+                flow: cell_str(row, "flow"),
+                reference_disposition: ref_disp,
+                candidate_disposition: cand_disp,
+            };
             if ref_ok && !cand_ok {
-                dropped_count += 1;
+                regressions.push(rec);
             } else if !ref_ok && cand_ok {
-                added_count += 1;
+                exposures.push(rec);
             }
         }
 
         Ok(ReachabilityDiff {
             changed_flow_count: table.rows().len(),
-            dropped_count,
-            added_count,
+            dropped_count: regressions.len(),
+            added_count: exposures.len(),
+            regressions,
+            exposures,
             table,
         })
     }

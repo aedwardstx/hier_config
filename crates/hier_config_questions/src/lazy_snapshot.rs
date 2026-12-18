@@ -24,14 +24,16 @@ use std::path::{Path, PathBuf};
 use hier_config_codecs::lower_tree_with_opts;
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
-    Dataplane, Flow, FlowDisposition, IpPrefix as HsIpPrefix, SlaEvaluator, StartLocation, Trace,
-    TracerouteEngine,
+    Dataplane, Flow, FlowDisposition, IpPrefix as HsIpPrefix, RouteProtocol, SlaEvaluator,
+    StartLocation, Trace, TracerouteEngine,
 };
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, LoweringMode, LoweringOptions,
     NeutralDeviceConfig,
 };
-use hier_config_topology::{Layer1Topology, NetworkSnapshot, OperationalFactBundle};
+use hier_config_topology::{
+    Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, OperationalFactBundle,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis_questions::{
@@ -163,6 +165,45 @@ pub struct TraceReport {
     pub unknowns: AnswerTable,
     /// Tabular traceroute representation suitable for assertions/reporting.
     pub table: AnswerTable,
+}
+
+impl TraceReport {
+    /// Returns `Ok(())` when at least one trace was accepted; otherwise returns
+    /// an error describing the actual disposition(s).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] when `!self.accepted`.
+    pub fn ensure_accepted(&self) -> Result<(), QuestionError> {
+        if !self.accepted {
+            let disps: Vec<String> = self
+                .traces
+                .iter()
+                .map(|t| format!("{:?}", t.disposition))
+                .collect();
+            return Err(QuestionError::InvalidParameter(format!(
+                "expected packet to be accepted, got disposition(s): [{}] (verdict: {})",
+                disps.join(", "),
+                self.verdict.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns `Ok(())` when zero traces were accepted; otherwise returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] when `self.accepted`.
+    pub fn ensure_denied(&self) -> Result<(), QuestionError> {
+        if self.accepted {
+            return Err(QuestionError::InvalidParameter(format!(
+                "expected packet to be denied, but at least one path was accepted (verdict: {})",
+                self.verdict.as_str()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Demand-driven snapshot that reads and parses device configs only when
@@ -322,6 +363,32 @@ impl LazySnapshot {
     pub fn with_facts(mut self, facts: OperationalFactBundle) -> Self {
         self.facts = Some(facts);
         self
+    }
+
+    /// Adds an explicit Layer 1 physical edge in-place for Tier 1/2/3 queries.
+    pub fn add_layer1_edge(
+        &mut self,
+        node1: &str,
+        interface1: &str,
+        node2: &str,
+        interface2: &str,
+        bidirectional: bool,
+    ) {
+        let topo = self
+            .layer1_topology
+            .get_or_insert_with(Layer1Topology::default);
+        let a = NodeInterface::new(node1, interface1);
+        let b = NodeInterface::new(node2, interface2);
+        if bidirectional {
+            topo.add_bidirectional_edge(a, b);
+        } else {
+            topo.add_edge(Layer1Edge::new(a, b));
+        }
+    }
+
+    /// Applies an [`OperationalFactBundle`] in-place for Tier 1/2/3 queries.
+    pub fn set_facts(&mut self, facts: OperationalFactBundle) {
+        self.facts = Some(facts);
     }
 
     /// Sets the default [`LoweringMode`] used when hydrating devices.
@@ -691,13 +758,28 @@ impl LazySnapshot {
         start_node: &str,
         flow: Flow,
     ) -> Result<TraceReport, QuestionError> {
-        let scoped =
-            self.prepare_flow_cone(Some(start_node), Some(flow.src_ip), Some(flow.dst_ip))?;
-        let dp = self.build_dataplane(&scoped);
         let start = StartLocation::NodeVrf {
             node: start_node.to_string(),
             vrf: DEFAULT_VRF.to_string(),
         };
+        self.traceroute_detailed_at(start, flow)
+    }
+
+    /// Executes concrete `traceroute` from an explicit [`StartLocation`] (node,
+    /// VRF, or ingress interface) and returns a strongly-typed [`TraceReport`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn traceroute_detailed_at(
+        &mut self,
+        start: StartLocation,
+        flow: Flow,
+    ) -> Result<TraceReport, QuestionError> {
+        let start_node = start_location_node(&start).to_string();
+        let scoped =
+            self.prepare_flow_cone(Some(&start_node), Some(flow.src_ip), Some(flow.dst_ip))?;
+        let dp = self.build_dataplane(&scoped);
         let traces = TracerouteEngine::new(&dp).trace(&start, flow);
         let accepted = traces.iter().any(|t| {
             matches!(
@@ -714,7 +796,7 @@ impl LazySnapshot {
         }
         let unknowns = if traversed.is_empty() {
             UnknownsLedgerQuestion::new()
-                .with_nodes([start_node.to_string()])
+                .with_nodes([start_node])
                 .execute(&scoped)
         } else {
             UnknownsLedgerQuestion::new()
@@ -864,6 +946,98 @@ impl LazySnapshot {
         Ok(suite.evaluate(&scoped, &dp))
     }
 
+    /// Evaluates a [`NetworkAuditSuite`] differentially between `self` (baseline)
+    /// and `candidate`, hydrating only the connected Cone of Influence around
+    /// `scope_nodes` when all assertions are scoped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn evaluate_differential_audit(
+        &mut self,
+        candidate: &mut Self,
+        scope_nodes: &[String],
+        suite: &NetworkAuditSuite,
+    ) -> Result<AuditReport, QuestionError> {
+        let mut seed_nodes: Vec<String> = scope_nodes.to_vec();
+        let mut seed_ips: Vec<IpAddr> = Vec::new();
+        let mut needs_fleet = false;
+
+        let push_endpoint =
+            |ep: &EndpointSelector, nodes: &mut Vec<String>, ips: &mut Vec<IpAddr>| match ep {
+                EndpointSelector::Device(n)
+                | EndpointSelector::DeviceVrf(n, _)
+                | EndpointSelector::Interface(n, _) => nodes.push(n.clone()),
+                EndpointSelector::Network(IpPrefix::V4(v4)) => ips.push(IpAddr::V4(v4.network())),
+                EndpointSelector::Network(IpPrefix::V6(v6)) => ips.push(IpAddr::V6(v6.network())),
+            };
+
+        for assertion in suite.assertion_refs() {
+            match assertion {
+                NetworkAssertion::BgpAdjacency {
+                    device_a, device_b, ..
+                }
+                | NetworkAssertion::OspfAdjacency {
+                    device_a, device_b, ..
+                }
+                | NetworkAssertion::IsisAdjacency {
+                    device_a, device_b, ..
+                }
+                | NetworkAssertion::L3Adjacency { device_a, device_b }
+                | NetworkAssertion::NoProtocolAdjacency {
+                    device_a, device_b, ..
+                } => {
+                    seed_nodes.push(device_a.clone());
+                    seed_nodes.push(device_b.clone());
+                }
+                NetworkAssertion::NetworkCanReach { src, dst, .. }
+                | NetworkAssertion::NetworkCannotReach { src, dst, .. }
+                | NetworkAssertion::MultipathConsistency { src, dst, .. } => {
+                    push_endpoint(src, &mut seed_nodes, &mut seed_ips);
+                    push_endpoint(dst, &mut seed_nodes, &mut seed_ips);
+                }
+                NetworkAssertion::NoConnectivityRegression { protected_flows } => {
+                    for (src, dst, _) in protected_flows {
+                        push_endpoint(src, &mut seed_nodes, &mut seed_ips);
+                        push_endpoint(dst, &mut seed_nodes, &mut seed_ips);
+                    }
+                }
+                _ => {
+                    needs_fleet = true;
+                }
+            }
+        }
+
+        let (base_snap, cand_snap) =
+            if needs_fleet || (seed_nodes.is_empty() && seed_ips.is_empty()) {
+                self.stats.tier3_queries += 1;
+                candidate.stats.tier3_queries += 1;
+                (self.materialize()?, candidate.materialize()?)
+            } else {
+                self.stats.tier2_queries += 1;
+                candidate.stats.tier2_queries += 1;
+                let mut union = self.expand_cone(&seed_nodes, &seed_ips)?;
+                union.extend(candidate.expand_cone(&seed_nodes, &seed_ips)?);
+                if union.is_empty() {
+                    (self.materialize()?, candidate.materialize()?)
+                } else {
+                    let ordered: Vec<String> = union.into_iter().collect();
+                    let base_present = self.filter_existing_nodes(&ordered);
+                    let cand_present = candidate.filter_existing_nodes(&ordered);
+                    self.hydrate_devices(&base_present, self.default_lowering_mode)?;
+                    candidate.hydrate_devices(&cand_present, candidate.default_lowering_mode)?;
+                    (
+                        self.build_scoped_snapshot(&base_present),
+                        candidate.build_scoped_snapshot(&cand_present),
+                    )
+                }
+            };
+
+        let base_dp = self.build_dataplane(&base_snap);
+        let cand_dp = candidate.build_dataplane(&cand_snap);
+        Ok(suite.evaluate_differential(&base_dp, &cand_dp))
+    }
+
     /// Executes `policy_path` over the scoped Cone of Influence.
     ///
     /// # Errors
@@ -874,13 +1048,27 @@ impl LazySnapshot {
         start_node: &str,
         flow: Flow,
     ) -> Result<PolicyPathReport, QuestionError> {
-        let scoped =
-            self.prepare_flow_cone(Some(start_node), Some(flow.src_ip), Some(flow.dst_ip))?;
-        let dp = self.build_dataplane(&scoped);
         let start = StartLocation::NodeVrf {
             node: start_node.to_string(),
             vrf: DEFAULT_VRF.to_string(),
         };
+        self.policy_path_at(start, flow)
+    }
+
+    /// Executes `policy_path` from an explicit [`StartLocation`] (node, VRF, or ingress interface).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn policy_path_at(
+        &mut self,
+        start: StartLocation,
+        flow: Flow,
+    ) -> Result<PolicyPathReport, QuestionError> {
+        let start_node = start_location_node(&start).to_string();
+        let scoped =
+            self.prepare_flow_cone(Some(&start_node), Some(flow.src_ip), Some(flow.dst_ip))?;
+        let dp = self.build_dataplane(&scoped);
         let q = PolicyPathQuestion::new(start, flow);
         Ok(q.execute(&dp))
     }
@@ -923,12 +1111,43 @@ impl LazySnapshot {
     ///
     /// Returns [`QuestionError`] if hydration fails.
     pub fn routes(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        self.routes_filtered(nodes, &[], None, &[])
+    }
+
+    /// Executes `routes` with optional `vrfs`, `prefix`, and `protocols` filters (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if `prefix` is invalid or hydration fails.
+    pub fn routes_filtered(
+        &mut self,
+        nodes: &[String],
+        vrfs: &[String],
+        prefix: Option<&str>,
+        protocols: &[String],
+    ) -> Result<AnswerTable, QuestionError> {
         self.stats.tier3_queries += 1;
         let full = self.materialize()?;
         let dp = self.build_dataplane(&full);
         let mut q = RoutesQuestion::new();
         if !nodes.is_empty() {
             q = q.with_nodes(nodes.to_vec());
+        }
+        if !vrfs.is_empty() {
+            q = q.with_vrfs(vrfs.to_vec());
+        }
+        if let Some(raw_prefix) = prefix {
+            let parsed: IpPrefix = raw_prefix.parse().map_err(|err| {
+                QuestionError::InvalidParameter(format!("invalid prefix '{raw_prefix}': {err}"))
+            })?;
+            q = q.with_prefix(parsed);
+        }
+        if !protocols.is_empty() {
+            let mut parsed_protos = Vec::with_capacity(protocols.len());
+            for raw in protocols {
+                expand_route_protocols(raw, &mut parsed_protos)?;
+            }
+            q = q.with_protocols(parsed_protos);
         }
         Ok(q.execute(&dp))
     }
@@ -1626,6 +1845,40 @@ impl LazyIpIndex {
         }
         out
     }
+}
+
+const fn start_location_node(start: &StartLocation) -> &str {
+    match start {
+        StartLocation::NodeVrf { node, .. } | StartLocation::Interface { node, .. } => {
+            node.as_str()
+        }
+    }
+}
+
+fn expand_route_protocols(raw: &str, out: &mut Vec<RouteProtocol>) -> Result<(), QuestionError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "connected" => out.push(RouteProtocol::Connected),
+        "static" => out.push(RouteProtocol::Static),
+        "ospf" => out.extend([
+            RouteProtocol::Ospf,
+            RouteProtocol::OspfInterArea,
+            RouteProtocol::OspfE1,
+            RouteProtocol::OspfE2,
+        ]),
+        "isis" | "is-is" => out.extend([RouteProtocol::IsisL1, RouteProtocol::IsisL2]),
+        "eigrp" => out.extend([RouteProtocol::EigrpInternal, RouteProtocol::EigrpExternal]),
+        "rip" => out.push(RouteProtocol::Rip),
+        "bgp" => out.extend([RouteProtocol::Ebgp, RouteProtocol::Ibgp]),
+        "ebgp" => out.push(RouteProtocol::Ebgp),
+        "ibgp" => out.push(RouteProtocol::Ibgp),
+        "evpn" | "evpn_type5" => out.push(RouteProtocol::EvpnType5),
+        other => {
+            return Err(QuestionError::InvalidParameter(format!(
+                "unknown route protocol '{other}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn l1_neighbors_of(topology: &Layer1Topology, device: &str) -> Vec<String> {

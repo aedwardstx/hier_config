@@ -80,6 +80,16 @@ class AnswerTable:
         r"""
         Serializes this answer table to pretty-printed JSON.
         """
+    def to_columns(self) -> dict[str, list[builtins.object]]:
+        r"""
+        Returns a column-oriented dict mapping each column name to a list of cell values
+        (compatible with ``polars.DataFrame(tbl.to_columns())`` and ``pandas.DataFrame(tbl.to_columns())``).
+        """
+    def assert_empty(self, message: builtins.str | None = None) -> None:
+        r"""
+        Raises `AssertionError` if this table contains any rows; otherwise returns `None`.
+        """
+    def __getitem__(self, index: builtins.int, /) -> dict[str, builtins.object]: ...
     def __len__(self) -> int: ...
     def __bool__(self) -> bool: ...
 
@@ -888,8 +898,29 @@ class LazySnapshot:
         Creates a lazy Copy-on-Write fork overlaying pre-lowered ``NeutralConfig``
         objects directly into the hydrated cache without reading unchanged devices.
         """
+    def add_layer1_edge(
+        self,
+        node1: builtins.str,
+        interface1: builtins.str,
+        node2: builtins.str,
+        interface2: builtins.str,
+        *,
+        bidirectional: builtins.bool = True,
+    ) -> None:
+        r"""
+        Adds an explicit Layer 1 physical edge in-place for Tier 1/2/3 queries.
+        """
+    def apply_fact_bundle_json(self, json_str: builtins.str) -> None:
+        r"""
+        Applies an ``OperationalFactBundle`` JSON document in-place for Tier 1/2/3 queries.
+        """
     def traceroute_detailed(
-        self, start_node: builtins.str, flow: Flow
+        self,
+        start_node: builtins.str,
+        flow: Flow,
+        *,
+        start_vrf: builtins.str = "default",
+        start_interface: builtins.str | None = None,
     ) -> tuple[list[Trace], bool, str, AnswerTable, AnswerTable]:
         r"""
         Executes concrete ``traceroute`` over the scoped Cone of Influence (Tier 2)
@@ -914,6 +945,17 @@ class LazySnapshot:
         r"""
         Evaluates a declarative ``NetworkAuditSuite`` lazily by unioning the
         minimal demand scopes of all assertions in the suite.
+        """
+    def evaluate_differential_audit(
+        self,
+        candidate: LazySnapshot,
+        suite: NetworkAuditSuite,
+        *,
+        scope_nodes: list[str] | None = None,
+    ) -> AuditReport:
+        r"""
+        Evaluates a declarative ``NetworkAuditSuite`` differentially between ``self``
+        (baseline) and ``candidate`` lazily around ``scope_nodes``.
         """
     def materialize(self) -> NetworkSnapshot:
         r"""
@@ -967,7 +1009,14 @@ class LazySnapshot:
         r"""
         Executes concrete ``traceroute`` over the scoped Cone of Influence (Tier 2).
         """
-    def policy_path_json(self, start_node: builtins.str, flow: Flow) -> builtins.str:
+    def policy_path_json(
+        self,
+        start_node: builtins.str,
+        flow: Flow,
+        *,
+        start_vrf: builtins.str = "default",
+        start_interface: builtins.str | None = None,
+    ) -> builtins.str:
         r"""
         Executes ``policy_path`` over the scoped Cone of Influence (Tier 2) and
         returns the serialized JSON report.
@@ -984,7 +1033,14 @@ class LazySnapshot:
         r"""
         Executes symbolic ``reachability`` (Tier 2 when ``start_node`` is given).
         """
-    def routes(self, *, nodes: list[str] | None = None) -> AnswerTable:
+    def routes(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        vrfs: list[str] | None = None,
+        prefix: builtins.str | None = None,
+        protocols: list[str] | None = None,
+    ) -> AnswerTable:
         r"""
         Evaluates converged RIB routes (Tier 3; reuses already-hydrated devices).
         """

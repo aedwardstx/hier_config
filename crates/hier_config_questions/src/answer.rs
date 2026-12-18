@@ -2309,6 +2309,23 @@ impl AnswerTable {
         self.len() == 0
     }
 
+    /// Returns `Ok(())` when this table contains zero rows, or an error
+    /// summarizing the row count otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::questions::QuestionError::InvalidParameter`] when non-empty.
+    pub fn assert_empty(&self) -> Result<(), crate::questions::QuestionError> {
+        if !self.is_empty() {
+            return Err(crate::questions::QuestionError::InvalidParameter(format!(
+                "expected 0 rows in '{}' table, found {}",
+                self.question,
+                self.len()
+            )));
+        }
+        Ok(())
+    }
+
     /// Serializes this [`AnswerTable`] to pretty-printed JSON.
     ///
     /// # Errors

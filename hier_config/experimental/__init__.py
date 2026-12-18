@@ -39,6 +39,7 @@ from hier_config.experimental.network import (
 )
 from hier_config.experimental.network_models import (
     BgpSessionRecord,
+    FlowChangeRecord,
     HydrationStats,
     Layer3LinkRecord,
     Packet,
@@ -50,6 +51,7 @@ from hier_config.experimental.network_models import (
     StructureRecord,
     TraceResult,
     Traffic,
+    Verdict,
 )
 
 __all__ = (
@@ -60,6 +62,7 @@ __all__ = (
     "BgpSessionRecord",
     "DeviceHandle",
     "Flow",
+    "FlowChangeRecord",
     "HierConfigExperimentalWarning",
     "HydrationStats",
     "Layer3LinkRecord",
@@ -80,6 +83,7 @@ __all__ = (
     "TraceResult",
     "Traffic",
     "UnmodeledResidualError",
+    "Verdict",
     "assert_all_flows_accepted",
     "assert_no_flows_accepted",
     "assert_no_shadowed_filter_lines",

@@ -19,6 +19,7 @@
 # fixed the entry must be deleted. Do not add an entry to silence a genuine
 # signature mismatch - fix the Rust binding or the stub instead.
 hier_config.experimental.network_models.BgpSessionRecord.__init__
+hier_config.experimental.network_models.FlowChangeRecord.__init__
 hier_config.experimental.network_models.HydrationStats.__init__
 hier_config.experimental.network_models.Layer3LinkRecord.__init__
 hier_config.experimental.network_models.Packet.__init__

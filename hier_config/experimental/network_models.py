@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from enum import StrEnum
 from typing import TYPE_CHECKING, Generic, TypeVar, cast, overload
 
 from hier_config._hier_config_rust import AnswerTable, Flow, Trace
@@ -36,6 +37,24 @@ def _norm_int_tuple(value: _IntOrSeq) -> tuple[int, ...]:
     if isinstance(value, int):
         return (value,)
     return tuple(value)
+
+
+class Verdict(StrEnum):
+    """Epistemic verification verdict based on unmodeled residual config lines."""
+
+    PROVEN = "proven"
+    CONDITIONAL = "conditional"
+    UNVERIFIABLE = "unverifiable"
+
+    @classmethod
+    def parse(cls, value: str) -> Verdict:
+        """Normalize a verdict string into a :class:`Verdict` member."""
+        lower = value.strip().lower()
+        if lower == "conditional":
+            return cls.CONDITIONAL
+        if lower == "unverifiable":
+            return cls.UNVERIFIABLE
+        return cls.PROVEN
 
 
 class QueryResult(Generic[_T]):
@@ -108,6 +127,14 @@ class QueryResult(Generic[_T]):
     def to_dicts(self) -> list[dict[str, object]]:
         """Serialize every record to a plain dictionary."""
         return [item.model_dump() for item in self._items]
+
+    def to_columns(self) -> dict[str, list[object]]:
+        """Return a column-oriented dict for zero-dependency Polars/Pandas handoff."""
+        dicts = self.to_dicts()
+        if not dicts:
+            return {}
+        keys = list(dicts[0].keys())
+        return {key: [row.get(key) for row in dicts] for key in keys}
 
     def to_json(self) -> str:
         """Serialize all records to a JSON array string."""
@@ -365,24 +392,62 @@ class StructureRecord(BaseModel):
     structure_name: str
 
 
+class FlowChangeRecord(BaseModel):
+    """Concrete flow equivalence class that changed disposition across a staged change."""
+
+    start_location: str
+    flow: str
+    reference_disposition: str
+    candidate_disposition: str
+
+
 class ReachabilityDiff(BaseModel):
     """Differential reachability summary between baseline and staged networks."""
 
     changed_flow_count: int
     dropped_count: int
     added_count: int
+    regressions: tuple[FlowChangeRecord, ...] = ()
+    exposures: tuple[FlowChangeRecord, ...] = ()
 
     @property
     def has_regressions(self) -> bool:
         """Whether any previously accepted flow is now dropped."""
         return self.dropped_count > 0
 
+    @property
+    def has_new_exposures(self) -> bool:
+        """Whether any previously dropped flow became newly accepted."""
+        return self.added_count > 0
+
     def raise_if_regressed(self) -> None:
-        """Raise :class:`AssertionError` if any flow regressed from accepted to dropped."""
+        """Raise :class:`AssertionError` with concrete broken flows if any regressed."""
         if self.has_regressions:
+            preview = "; ".join(
+                f"{r.start_location} [{r.flow}]: "
+                f"{r.reference_disposition} -> {r.candidate_disposition}"
+                for r in self.regressions[:3]
+            )
+            suffix = f": {preview}" if preview else ""
             msg = (
                 f"staged network introduced {self.dropped_count} reachability "
-                f"regression(s) ({self.changed_flow_count} total changed flow classes)"
+                f"regression(s) ({self.changed_flow_count} total changed flow "
+                f"classes){suffix}"
+            )
+            raise AssertionError(msg)
+
+    def assert_no_new_exposures(self) -> None:
+        """Raise :class:`AssertionError` if any previously dropped flow is now accepted."""
+        if self.has_new_exposures:
+            preview = "; ".join(
+                f"{r.start_location} [{r.flow}]: "
+                f"{r.reference_disposition} -> {r.candidate_disposition}"
+                for r in self.exposures[:3]
+            )
+            suffix = f": {preview}" if preview else ""
+            msg = (
+                f"staged network introduced {self.added_count} newly exposed "
+                f"flow class(es){suffix}"
             )
             raise AssertionError(msg)
 
@@ -401,7 +466,7 @@ class TraceResult:
     ) -> None:
         self._traces = traces
         self._accepted = accepted
-        self._verdict = verdict
+        self._verdict = Verdict.parse(verdict)
         self._unknowns = unknowns
         self._table = table
 
@@ -416,14 +481,37 @@ class TraceResult:
         return self._accepted
 
     @property
-    def verdict(self) -> str:
-        """Path-scoped epistemic verdict (``proven``/``conditional``/``unverifiable``)."""
+    def dispositions(self) -> tuple[str, ...]:
+        """Final disposition string of each ECMP trace path."""
+        return tuple(trace.disposition for trace in self._traces)
+
+    @property
+    def verdict(self) -> Verdict:
+        """Path-scoped epistemic :class:`Verdict`."""
         return self._verdict
 
     @property
     def unknowns(self) -> AnswerTable:
         """Path-scoped Unknowns Ledger covering only traversed devices."""
         return self._unknowns
+
+    def assert_accepted(self) -> None:
+        """Raise :class:`AssertionError` when no trace path was accepted."""
+        if not self._accepted:
+            msg = (
+                f"expected packet to be accepted, got dispositions "
+                f"{self.dispositions!r} (verdict={self._verdict.value!r})"
+            )
+            raise AssertionError(msg)
+
+    def assert_denied(self) -> None:
+        """Raise :class:`AssertionError` when any trace path was accepted."""
+        if self._accepted:
+            msg = (
+                f"expected packet to be denied, got dispositions "
+                f"{self.dispositions!r} (verdict={self._verdict.value!r})"
+            )
+            raise AssertionError(msg)
 
     def to_table(self) -> AnswerTable:
         """Return the tabular :class:`AnswerTable` representation of this trace."""
@@ -432,8 +520,17 @@ class TraceResult:
     def __len__(self) -> int:
         return len(self._traces)
 
-    def __bool__(self) -> bool:
-        return bool(self._traces)
+    def __iter__(self) -> Iterator[Trace]:
+        return iter(self._traces)
+
+    def __getitem__(self, index: int) -> Trace:
+        return self._traces[index]
+
+    def __repr__(self) -> str:
+        return (
+            f"TraceResult(accepted={self._accepted!r}, "
+            f"dispositions={self.dispositions!r}, verdict={self._verdict.value!r})"
+        )
 
 
 class PolicyPathResult(BaseModel):
@@ -443,7 +540,7 @@ class PolicyPathResult(BaseModel):
     reverse_path_count: int
     asymmetric_return_risk: bool
     minimal_cut_set: tuple[str, ...]
-    verdict: str
+    verdict: Verdict
     raw_json: str
 
     def to_dict(self) -> dict[str, object]:

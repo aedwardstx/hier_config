@@ -72,25 +72,27 @@ for row in edges_table.rows():
 For the cleanest day-to-day developer experience, use `Network` + `Packet` (concrete packets) + `Traffic` (symbolic flow spaces). It opens directories lazily by default, supports per-device indexing (`net["fw-01"]`), groups queries into four discoverable namespaces (`routing`, `security`, `topology`, `hygiene`), returns strongly-typed `QueryResult[T]` collections, and pairs true Copy-on-Write lazy staging (`stage()` / `stage_cli()`) with `WorkflowRemediation`:
 
 ```python
-from hier_config.experimental import Network, NetworkAuditSuite, Packet, Traffic
+from hier_config.experimental import Network, NetworkAuditSuite, Packet, Traffic, Verdict
 
-net = Network.open("./snapshot_dir")  # Lazy by default; call net.preload() for eager
+net = Network.open("./snapshot_dir")  # Lazy by default; supports len(net), "fw-01" in net, iter(net)
 
-# Human-friendly packets, typed TraceResult/PolicyPathResult with epistemic verdict
+# Positional glob selectors, safe TraceResult/PolicyPathResult with Verdict enum & VRF support
 pkt = Packet.tcp("10.10.1.1", "10.10.2.10", dport=443, flags="S")
-trace = net.trace("r1", pkt)
-print(trace.accepted, trace.verdict)  # "proven" | "conditional" | "unverifiable"
-path = net.policy_path("r1", pkt)
+trace = net.trace("r1", pkt, vrf="default")
+trace.assert_accepted()
+assert trace.verdict == Verdict.PROVEN
+path = net.policy_path("r1", pkt, vrf="default")
 print(path.forward_path_count, path.asymmetric_return_risk, path.minimal_cut_set)
 
 # Strongly-typed QueryResult[T] collections & lazy NetworkAuditSuite
-net.routing.bgp_sessions(nodes="r*").assert_all(lambda s: s.is_established)
-net.security.shadowed_rules(nodes="fw-*").assert_empty()
+net.routing.bgp_sessions("r*").assert_all(lambda s: s.is_established)
+net.security.shadowed_rules("fw-*").assert_empty()
 audit = net.audit(NetworkAuditSuite().assert_bgp_adjacency("r1-r2", "r1", "r2"))
 assert audit.all_passed
 
-# True Copy-on-Write lazy staging + scoped differential reachability (unrelated sites stay unread!)
+# First-class StagedNetwork: query directly on staged, scoped diff_reachability + concrete broken flows
 staged = net.stage_cli({"fw-01": "no ip access-list extended UNUSED_ACL\n"})
+staged.security.shadowed_rules("fw-01").assert_empty()
 staged.diff_reachability(Traffic.tcp(dst="10.10.2.0/24", dport=443)).raise_if_regressed()
 for host, workflow in staged.remediations().items():
     print(host, workflow.remediation_text())

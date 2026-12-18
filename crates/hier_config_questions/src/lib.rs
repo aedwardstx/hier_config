@@ -80,8 +80,8 @@ pub use minesweeper::{
 };
 pub use nat::NatRulesQuestion;
 pub use network::{
-    DeviceHandle, HygieneApi, Network, NodeSelector, NodeTarget, Packet, ReachabilityDiff,
-    RoutingApi, SecurityApi, StagedNetwork, TopologyApi, Traffic,
+    DeviceHandle, FlowChangeRecord, HygieneApi, Network, NodeSelector, NodeTarget, Packet,
+    ReachabilityDiff, RoutingApi, SecurityApi, StagedNetwork, TopologyApi, Traffic, TryIntoIp,
 };
 pub use nfv_sdwan::{NfvChainsQuestion, SdWanPathsQuestion, assert_traffic_traverses_nfv};
 pub use policy_path::{

@@ -5,8 +5,10 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use hier_config_ir::AclAction;
+use hier_config_dataplane::StartLocation;
+use hier_config_ir::{AclAction, DEFAULT_VRF};
 use hier_config_questions::{LazySnapshot, QuestionError};
+use hier_config_topology::OperationalFactBundle;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
@@ -143,17 +145,59 @@ impl PyLazySnapshot {
         })
     }
 
+    /// Adds an explicit Layer 1 physical edge in-place for Tier 1/2/3 queries.
+    #[pyo3(signature = (node1, interface1, node2, interface2, *, bidirectional = true))]
+    fn add_layer1_edge(
+        &self,
+        node1: &str,
+        interface1: &str,
+        node2: &str,
+        interface2: &str,
+        bidirectional: bool,
+    ) -> PyResult<()> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        guard.add_layer1_edge(node1, interface1, node2, interface2, bidirectional);
+        Ok(())
+    }
+
+    /// Applies an ``OperationalFactBundle`` JSON document in-place for Tier 1/2/3 queries.
+    fn apply_fact_bundle_json(&self, json_str: &str) -> PyResult<()> {
+        let bundle: OperationalFactBundle = serde_json::from_str(json_str)
+            .map_err(|err| PyValueError::new_err(format!("invalid fact bundle JSON: {err}")))?;
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        guard.set_facts(bundle);
+        Ok(())
+    }
+
     /// Executes concrete ``traceroute`` over the scoped Cone of Influence (Tier 2)
     /// and returns ``(traces, accepted, verdict, unknowns_table, trace_table)``.
+    #[pyo3(signature = (start_node, flow, *, start_vrf = "default", start_interface = None))]
     #[gen_stub(override_return_type(type_repr="tuple[list[Trace], bool, str, AnswerTable, AnswerTable]", imports=()))]
     fn traceroute_detailed(
         &self,
         start_node: &str,
         #[gen_stub(override_type(type_repr="Flow", imports=()))] flow: &PyFlow,
+        start_vrf: &str,
+        start_interface: Option<String>,
     ) -> PyResult<(Vec<PyTrace>, bool, String, PyAnswerTable, PyAnswerTable)> {
+        let start = if let Some(interface) = start_interface {
+            StartLocation::Interface {
+                node: start_node.to_string(),
+                interface,
+            }
+        } else {
+            StartLocation::NodeVrf {
+                node: start_node.to_string(),
+                vrf: if start_vrf.is_empty() {
+                    DEFAULT_VRF.to_string()
+                } else {
+                    start_vrf.to_string()
+                },
+            }
+        };
         let mut guard = self.inner.lock().map_err(lock_err)?;
         let report = guard
-            .traceroute_detailed(start_node, flow.inner)
+            .traceroute_detailed_at(start, flow.inner)
             .map_err(map_q_err)?;
         let traces = report.traces.into_iter().map(PyTrace::from_trace).collect();
         Ok((
@@ -212,6 +256,29 @@ impl PyLazySnapshot {
         let suite_inner = suite.clone_inner()?;
         let mut guard = self.inner.lock().map_err(lock_err)?;
         let report = guard.evaluate_audit(&suite_inner).map_err(map_q_err)?;
+        Ok(PyAuditReport::from_report(report))
+    }
+
+    /// Evaluates a declarative ``NetworkAuditSuite`` differentially between ``self``
+    /// (baseline) and ``candidate`` lazily around ``scope_nodes``.
+    #[pyo3(signature = (candidate, suite, *, scope_nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AuditReport", imports=()))]
+    fn evaluate_differential_audit(
+        &self,
+        #[gen_stub(override_type(type_repr="LazySnapshot", imports=()))] candidate: &Self,
+        #[gen_stub(override_type(type_repr="NetworkAuditSuite", imports=()))]
+        suite: &PyNetworkAuditSuite,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] scope_nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAuditReport> {
+        let suite_inner = suite.clone_inner()?;
+        let mut base_guard = self.inner.lock().map_err(lock_err)?;
+        let mut cand_guard = candidate.inner.lock().map_err(lock_err)?;
+        let scope = scope_nodes.unwrap_or_default();
+        let report = base_guard
+            .evaluate_differential_audit(&mut cand_guard, &scope, &suite_inner)
+            .map_err(map_q_err)?;
         Ok(PyAuditReport::from_report(report))
     }
 
@@ -367,15 +434,31 @@ impl PyLazySnapshot {
 
     /// Executes ``policy_path`` over the scoped Cone of Influence (Tier 2) and
     /// returns the serialized JSON report.
+    #[pyo3(signature = (start_node, flow, *, start_vrf = "default", start_interface = None))]
     fn policy_path_json(
         &self,
         start_node: &str,
         #[gen_stub(override_type(type_repr="Flow", imports=()))] flow: &PyFlow,
+        start_vrf: &str,
+        start_interface: Option<String>,
     ) -> PyResult<String> {
+        let start = if let Some(interface) = start_interface {
+            StartLocation::Interface {
+                node: start_node.to_string(),
+                interface,
+            }
+        } else {
+            StartLocation::NodeVrf {
+                node: start_node.to_string(),
+                vrf: if start_vrf.is_empty() {
+                    DEFAULT_VRF.to_string()
+                } else {
+                    start_vrf.to_string()
+                },
+            }
+        };
         let mut guard = self.inner.lock().map_err(lock_err)?;
-        let report = guard
-            .policy_path(start_node, flow.inner)
-            .map_err(map_q_err)?;
+        let report = guard.policy_path_at(start, flow.inner).map_err(map_q_err)?;
         serde_json::to_string(&report)
             .map_err(|err| PyValueError::new_err(format!("failed to serialize policy_path: {err}")))
     }
@@ -409,17 +492,28 @@ impl PyLazySnapshot {
     }
 
     /// Evaluates converged RIB routes (Tier 3; reuses already-hydrated devices).
-    #[pyo3(signature = (*, nodes = None))]
+    #[pyo3(signature = (*, nodes = None, vrfs = None, prefix = None, protocols = None))]
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
     fn routes(
         &self,
         #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
             Vec<String>,
         >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] vrfs: Option<
+            Vec<String>,
+        >,
+        prefix: Option<String>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] protocols: Option<
+            Vec<String>,
+        >,
     ) -> PyResult<PyAnswerTable> {
         let mut guard = self.inner.lock().map_err(lock_err)?;
         let target = nodes.unwrap_or_default();
-        let table = guard.routes(&target).map_err(map_q_err)?;
+        let vrf_list = vrfs.unwrap_or_default();
+        let proto_list = protocols.unwrap_or_default();
+        let table = guard
+            .routes_filtered(&target, &vrf_list, prefix.as_deref(), &proto_list)
+            .map_err(map_q_err)?;
         Ok(PyAnswerTable::from_table(table))
     }
 

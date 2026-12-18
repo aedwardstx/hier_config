@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use hier_config_questions::{
@@ -98,15 +97,13 @@ fn network_shared_ref_globs_device_handle_and_lazy_hydration() {
     assert!(net.is_hydrated("r2"));
     assert!(!net.is_hydrated("isolated-b"));
 
-    let l3 = net.topology().layer3_edges(["r1", "r2"]).expect("l3");
+    let l3 = net.topology().layer3_links(["r1", "r2"]).expect("l3");
     assert!(!l3.rows().is_empty());
     assert!(!net.is_hydrated("isolated-b"));
 
-    // Tier 2 trace (typed TraceReport with epistemic verdict) & symbolic Traffic builder
-    let src: IpAddr = "10.10.1.1".parse().expect("src ip");
-    let dst: IpAddr = "10.10.2.10".parse().expect("dst ip");
-    let pkt = Packet::tcp(src, dst, 443);
-    let trace = net.trace("r1", pkt).expect("trace");
+    // Tier 2 trace: string-friendly Packet::tcp, VRF NodeTarget, and TraceReport::ensure_accepted
+    let pkt = Packet::tcp("10.10.1.1", "10.10.2.10", 443).expect("pkt");
+    let trace = net.trace(("r1", "default"), pkt).expect("trace");
     assert!(!trace.traces.is_empty());
     assert!(!trace.table.rows().is_empty());
     assert!(!net.is_hydrated("isolated-b"));
@@ -118,7 +115,7 @@ fn network_shared_ref_globs_device_handle_and_lazy_hydration() {
     assert!(!net.is_hydrated("isolated-b"));
 
     let https = Traffic::tcp().dst("10.10.2.0/24").expect("cidr").dport(443);
-    let reach = net.reachability(Some("r1"), https).expect("reach");
+    let reach = net.reachability_from("r1", https).expect("reach");
     assert!(!reach.rows().is_empty());
     assert!(!net.is_hydrated("isolated-b"));
 
@@ -199,27 +196,41 @@ interface GigabitEthernet0/0
  ip access-group EDGE_IN in
  no shutdown
 ";
+    // Direct Deref<Target = Network> on StagedNetwork + AnswerTable::assert_empty()
     let staged = net.stage([("fw-01", intended_fw)]).expect("stage");
-    let shadows = staged
-        .candidate()
+    staged
         .security()
         .shadowed_rules("fw-01")
-        .expect("shadows");
-    assert!(shadows.rows().is_empty());
+        .expect("shadows")
+        .assert_empty()
+        .expect("no shadowed rules");
+
+    // Differential audit on StagedNetwork leaves isolated-b unhydrated
+    let suite = NetworkAuditSuite::new().assert_bgp_adjacency("r1-r2", "r1", "r2", None);
+    assert!(staged.audit(&suite).expect("diff audit").all_passed());
+    assert!(!staged.is_hydrated("isolated-b"));
 
     let https = Traffic::tcp().dst("10.10.2.0/24").expect("cidr").dport(443);
     let diff_https = staged.diff_reachability(https).expect("diff");
     diff_https
         .ensure_no_regressions()
         .expect("tcp/443 should remain reachable");
+    diff_https
+        .ensure_no_new_exposures()
+        .expect("no new exposures");
     // Scoped CoW diff_reachability leaves unrelated decoy device isolated-b unhydrated!
-    assert!(!staged.candidate().is_hydrated("isolated-b"));
+    assert!(!staged.is_hydrated("isolated-b"));
 
     let all_to_dmz = Traffic::any().dst("10.10.2.0/24").expect("cidr");
     let diff_all = staged.diff_reachability(all_to_dmz).expect("diff all");
     assert!(diff_all.has_regressions());
-    assert!(diff_all.ensure_no_regressions().is_err());
-    assert!(!staged.candidate().is_hydrated("isolated-b"));
+    assert!(!diff_all.regressions.is_empty());
+    let err_msg = diff_all
+        .ensure_no_regressions()
+        .expect_err("should fail")
+        .to_string();
+    assert!(err_msg.contains("->"));
+    assert!(!staged.is_hydrated("isolated-b"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
