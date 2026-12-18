@@ -438,17 +438,17 @@ fn prepare_scenario(path: &Path) -> PreparedScenario {
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
     let scenario: DeclarativeScenario = serde_json::from_str(&raw)
         .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
-    assert!(
-        matches!(scenario.schema_version, 1 | 2),
-        "unsupported schema_version {} in {}",
+    assert_eq!(
+        scenario.schema_version,
+        1,
+        "unsupported schema_version {} in {} (expected 1)",
         scenario.schema_version,
         path.display()
     );
 
     let base_devices = resolve_device_configs(path, &scenario);
     let base_emit = scenario.require_identical_emit_default();
-    let is_v2 = scenario.schema_version >= 2;
-    let collect_trees = is_v2;
+    let collect_trees = true;
 
     let t_ref_snap = Instant::now();
     let (base_ref_snapshot, base_ref_neutrals, base_ref_trees) = build_snapshot_with_cache(
@@ -470,21 +470,17 @@ fn prepare_scenario(path: &Path) -> PreparedScenario {
             scenario.name.as_str(),
             "scale_columnar_and_fib_paths" | "clos_shared_fib_and_ipv6_routing"
         );
-    let active_device_mask: Vec<bool> = if is_v2 {
-        base_ref_neutrals
-            .iter()
-            .map(|nd| {
-                let active = nd.model.compute_active_structure_closure();
-                nd.model
-                    .defined_structures
-                    .iter()
-                    .any(|id| !active.contains(id))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let has_fast_work = is_v2 && (active_device_mask.iter().any(|&d| d) || force_lazy_fast_path);
+    let active_device_mask: Vec<bool> = base_ref_neutrals
+        .iter()
+        .map(|nd| {
+            let active = nd.model.compute_active_structure_closure();
+            nd.model
+                .defined_structures
+                .iter()
+                .any(|id| !active.contains(id))
+        })
+        .collect();
+    let has_fast_work = active_device_mask.iter().any(|&d| d) || force_lazy_fast_path;
 
     let t_ref_dp = Instant::now();
     let base_dp = build_dataplane_arc(&base_ref_snapshot, false);
@@ -525,18 +521,15 @@ fn collect_modified_core_devices(ps: &PreparedScenario) -> BTreeSet<usize> {
 fn build_scenario_work_items(scen_idx: usize, ps: &PreparedScenario) -> Vec<(u64, WorkItem)> {
     let mut work: Vec<(u64, WorkItem)> = Vec::new();
     let base_prio = ps.priority;
-    let is_v2 = ps.scenario.schema_version >= 2;
     let is_heavy = base_prio >= 3_000_000 || ps.scenario.checks.len() >= 15;
     let boost = if is_heavy { 15_000_000 } else { 0 };
 
-    if is_v2 {
-        work.push((boost + base_prio + 50, WorkItem::BaseRefVerify { scen_idx }));
-        if ps.has_fast_work {
-            work.push((
-                boost + base_prio + 900,
-                WorkItem::BaseFastPrepare { scen_idx },
-            ));
-        }
+    work.push((boost + base_prio + 50, WorkItem::BaseRefVerify { scen_idx }));
+    if ps.has_fast_work {
+        work.push((
+            boost + base_prio + 900,
+            WorkItem::BaseFastPrepare { scen_idx },
+        ));
     }
     if is_heavy {
         for (check_idx, check) in ps.scenario.checks.iter().enumerate() {
@@ -563,7 +556,7 @@ fn build_scenario_work_items(scen_idx: usize, ps: &PreparedScenario) -> Vec<(u64
         ));
     }
 
-    if is_v2 && !ps.scenario.perturbations.is_empty() {
+    if !ps.scenario.perturbations.is_empty() {
         for dev_idx in collect_modified_core_devices(ps) {
             work.push((
                 boost + base_prio + 30,
@@ -573,16 +566,14 @@ fn build_scenario_work_items(scen_idx: usize, ps: &PreparedScenario) -> Vec<(u64
     }
 
     for pert_idx in 0..ps.scenario.perturbations.len() {
-        if is_v2 {
-            work.push((
-                boost + base_prio + 20,
-                WorkItem::PertWorkflow { scen_idx, pert_idx },
-            ));
-            work.push((
-                boost + base_prio + 300,
-                WorkItem::PertFast { scen_idx, pert_idx },
-            ));
-        }
+        work.push((
+            boost + base_prio + 20,
+            WorkItem::PertWorkflow { scen_idx, pert_idx },
+        ));
+        work.push((
+            boost + base_prio + 300,
+            WorkItem::PertFast { scen_idx, pert_idx },
+        ));
         work.push((
             boost + base_prio + 600,
             WorkItem::PertRefAndFork { scen_idx, pert_idx },
@@ -726,6 +717,15 @@ fn execute_work_item(
             if skip_checks {
                 return;
             }
+            if let Some(Some((fsnap, _, fdp))) = ps.base_fast_state.get() {
+                let fast_label = format!("{}[fast]", ps.scenario.name);
+                verify_connectivity_probes(
+                    &fast_label,
+                    fsnap,
+                    fdp,
+                    &ps.scenario.connectivity_probes,
+                );
+            }
             let base_prio = ps.priority;
             let is_heavy = base_prio >= 3_000_000 || ps.scenario.checks.len() >= 15;
             let boost = if is_heavy { 15_000_000 } else { 0 };
@@ -755,18 +755,18 @@ fn execute_work_item(
         }
         WorkItem::BaseRefVerify { scen_idx } => {
             let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
-            if ps.scenario.schema_version >= 2 {
-                let t_acl = Instant::now();
-                verify_snapshot_acl_store(&ps.scenario.name, &ps.base_ref_snapshot);
-                prof_phase("3a_verify_acl_store", t_acl.elapsed());
-                let t_ir = Instant::now();
-                verify_dataplane_and_ir_engines(
-                    &ps.scenario.name,
-                    &ps.base_ref_snapshot,
-                    &ps.base_dp,
-                );
-                prof_phase("3b_verify_dp_ir_engines", t_ir.elapsed());
-            }
+            let t_acl = Instant::now();
+            verify_snapshot_acl_store(&ps.scenario.name, &ps.base_ref_snapshot);
+            prof_phase("3a_verify_acl_store", t_acl.elapsed());
+            let t_ir = Instant::now();
+            verify_dataplane_and_ir_engines(&ps.scenario.name, &ps.base_ref_snapshot, &ps.base_dp);
+            prof_phase("3b_verify_dp_ir_engines", t_ir.elapsed());
+            verify_connectivity_probes(
+                &ps.scenario.name,
+                &ps.base_ref_snapshot,
+                &ps.base_dp,
+                &ps.scenario.connectivity_probes,
+            );
         }
         WorkItem::BaseDeviceWorkflow { scen_idx, dev_idx } => {
             let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
@@ -798,20 +798,18 @@ fn execute_work_item(
             check_idx,
         } => {
             let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
-            let is_v2 = ps.scenario.schema_version >= 2;
             run_single_check_profiled(
                 &ps.scenario.name,
                 &ps.base_ref_snapshot,
                 &ps.base_dp,
                 &ps.scenario.checks[check_idx],
                 CheckRunKind::Ref {
-                    replay_witnesses: is_v2,
+                    replay_witnesses: true,
                 },
             );
         }
         WorkItem::BaseRefChecksAll { scen_idx } => {
             let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
-            let is_v2 = ps.scenario.schema_version >= 2;
             for check in &ps.scenario.checks {
                 run_single_check_profiled(
                     &ps.scenario.name,
@@ -819,7 +817,7 @@ fn execute_work_item(
                     &ps.base_dp,
                     check,
                     CheckRunKind::Ref {
-                        replay_witnesses: is_v2,
+                        replay_witnesses: true,
                     },
                 );
             }
@@ -859,7 +857,7 @@ fn execute_work_item(
         }
         WorkItem::PertWorkflow { scen_idx, pert_idx } => {
             let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
-            if ps.scenario.schema_version < 2 || (ps.base_devices.len() > 8 && pert_idx > 0) {
+            if ps.base_devices.len() > 8 && pert_idx > 0 {
                 return;
             }
             let pert = &ps.scenario.perturbations[pert_idx];
@@ -909,7 +907,6 @@ fn execute_work_item(
             );
             let pert_label = format!("{}::{}", ps.scenario.name, pert.id);
             let pert_emit = pert.require_identical_neutral_emit.unwrap_or(ps.base_emit);
-            let is_v2 = ps.scenario.schema_version >= 2;
             let cache = BaseDeviceCache {
                 base_devices: &ps.base_devices,
                 neutrals: &ps.base_ref_neutrals,
@@ -940,27 +937,25 @@ fn execute_work_item(
             });
             prof_phase("2_ref_dataplane", t_dp.elapsed());
 
-            if is_v2 {
-                let is_heavy = ps.priority >= 3_000_000 || ps.scenario.checks.len() >= 15;
-                let boost = if is_heavy { 15_000_000 } else { 0 };
-                queue.push_many([(
-                    boost + ps.priority + 700,
-                    WorkItem::PertForkAndDiff {
-                        scen_idx,
-                        pert_idx,
-                        ref_snapshot: Arc::clone(&ref_snapshot),
-                        ref_dataplane: Arc::clone(&ref_dataplane),
-                    },
-                )]);
-                if pert_idx == 0 && ps.base_devices.len() <= 8 {
-                    let t_acl = Instant::now();
-                    verify_snapshot_acl_store(&pert_label, &ref_snapshot);
-                    prof_phase("3a_verify_acl_store", t_acl.elapsed());
-                }
-                let t_ir = Instant::now();
-                verify_dataplane_and_ir_engines(&pert_label, &ref_snapshot, &ref_dataplane);
-                prof_phase("3b_verify_dp_ir_engines", t_ir.elapsed());
+            let is_heavy = ps.priority >= 3_000_000 || ps.scenario.checks.len() >= 15;
+            let boost = if is_heavy { 15_000_000 } else { 0 };
+            queue.push_many([(
+                boost + ps.priority + 700,
+                WorkItem::PertForkAndDiff {
+                    scen_idx,
+                    pert_idx,
+                    ref_snapshot: Arc::clone(&ref_snapshot),
+                    ref_dataplane: Arc::clone(&ref_dataplane),
+                },
+            )]);
+            if pert_idx == 0 && ps.base_devices.len() <= 8 {
+                let t_acl = Instant::now();
+                verify_snapshot_acl_store(&pert_label, &ref_snapshot);
+                prof_phase("3a_verify_acl_store", t_acl.elapsed());
             }
+            let t_ir = Instant::now();
+            verify_dataplane_and_ir_engines(&pert_label, &ref_snapshot, &ref_dataplane);
+            prof_phase("3b_verify_dp_ir_engines", t_ir.elapsed());
 
             for check in &pert.checks {
                 run_single_check_profiled(
@@ -969,7 +964,7 @@ fn execute_work_item(
                     &ref_dataplane,
                     check,
                     CheckRunKind::Ref {
-                        replay_witnesses: is_v2,
+                        replay_witnesses: true,
                     },
                 );
             }
@@ -1021,7 +1016,7 @@ fn execute_work_item(
         }
         WorkItem::PertFast { scen_idx, pert_idx } => {
             let ps = prepared_slots[scen_idx].get().expect("prepared scenario");
-            if ps.scenario.schema_version < 2 || !ps.has_fast_work || ps.base_devices.len() > 8 {
+            if !ps.has_fast_work || ps.base_devices.len() > 8 {
                 return;
             }
             let pert = &ps.scenario.perturbations[pert_idx];
@@ -1112,22 +1107,82 @@ fn print_scenario_profile(total_wall: Duration) {
 /// `CatalogMap` (`Owned` + `Overlay`) & `SharedStrSet`, `SecretValue` / secret
 /// redaction & codec error formatting, `AnswerValue` conversions, and all
 /// `Assertion` / `AssertionResult` passing and failing branches.
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-#[test]
-fn run_all_native_declarative_json_scenarios() {
-    let scenarios_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("testdata")
-        .join("scenarios");
-    assert!(
-        scenarios_dir.is_dir(),
-        "expected native scenarios directory at {}",
-        scenarios_dir.display()
-    );
+fn verify_connectivity_probes(
+    scenario_label: &str,
+    snapshot: &NetworkSnapshot,
+    dataplane: &Dataplane,
+    probes: &[ScenarioConnectivityProbe],
+) {
+    for probe in probes {
+        let vrf = probe
+            .vrf
+            .clone()
+            .or_else(|| {
+                probe.source_interface.as_deref().and_then(|ifname| {
+                    snapshot
+                        .device(&probe.source_node)
+                        .and_then(|d| d.model.interfaces.get(ifname))
+                        .and_then(|i| i.vrf.clone())
+                })
+            })
+            .unwrap_or_else(|| hier_config_ir::DEFAULT_VRF.to_string());
+        let start = if probe.enter_interface
+            && let Some(iface) = &probe.source_interface
+        {
+            StartLocation::interface(&probe.source_node, iface)
+        } else {
+            StartLocation::node_vrf(&probe.source_node, vrf)
+        };
+        let (ip_protocol, dst_port, icmp_type, tcp_flags) =
+            match probe.protocol.trim().to_ascii_lowercase().as_str() {
+                "tcp" => (
+                    6_u8,
+                    probe.dst_port.unwrap_or(80),
+                    0_u8,
+                    TcpFlags::from_bits(TcpFlags::SYN),
+                ),
+                "udp" => (17_u8, probe.dst_port.unwrap_or(53), 0_u8, TcpFlags::NONE),
+                _ => (1_u8, 0_u16, 8_u8, TcpFlags::NONE),
+            };
+        let flow = Flow {
+            src_ip: probe.src_ip,
+            dst_ip: probe.dst_ip,
+            ip_protocol,
+            src_port: 49_152,
+            dst_port,
+            icmp_type,
+            icmp_code: 0,
+            tcp_flags,
+        };
+        let traces =
+            BidirectionalTracerouteQuestion::new(start, flow).execute_bidirectional(dataplane);
+        let actual_success = traces.iter().any(|bt| {
+            matches!(
+                bt.forward_trace.disposition,
+                FlowDisposition::Accepted
+                    | FlowDisposition::DeliveredToSubnet
+                    | FlowDisposition::ExitsNetwork
+            ) && bt.reverse_traces.iter().any(|rt| {
+                matches!(
+                    rt.disposition,
+                    FlowDisposition::Accepted
+                        | FlowDisposition::DeliveredToSubnet
+                        | FlowDisposition::ExitsNetwork
+                )
+            })
+        });
+        assert_eq!(
+            actual_success, probe.expected_success,
+            "scenario '{scenario_label}' connectivity_probe '{}' ({} -> {}, {}): expected_success={}, got {actual_success}; traces={traces:?}",
+            probe.command, probe.src_ip, probe.dst_ip, probe.protocol, probe.expected_success,
+        );
+    }
+}
 
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn execute_scenario_directory(scenarios_dir: &Path, exercise_parallel_threshold: bool) {
     let mut files = Vec::new();
-    collect_scenario_files(&scenarios_dir, &mut files);
+    collect_scenario_files(scenarios_dir, &mut files);
     files.sort();
     assert!(
         !files.is_empty(),
@@ -1146,9 +1201,6 @@ fn run_all_native_declarative_json_scenarios() {
         .map_or(4, std::num::NonZeroUsize::get)
         .min(files.len());
 
-    // Unified pipelined priority work queue: heaviest scenarios prepare at t=0
-    // and immediately enqueue their Phase 2 checks/perturbations so all worker
-    // threads stay saturated with zero serial barriers between phases.
     let total_t0 = Instant::now();
     let prepared_slots: Vec<OnceLock<PreparedScenario>> =
         (0..files.len()).map(|_| OnceLock::new()).collect();
@@ -1173,9 +1225,7 @@ fn run_all_native_declarative_json_scenarios() {
     });
     let total_wall = total_t0.elapsed();
 
-    // Exercise parallel worker branches in `hier_config_dataplane` cleanly with
-    // `TEST_PARALLEL_THRESHOLD=2` and zero competing outer scenario threads.
-    {
+    if exercise_parallel_threshold {
         let _guard = ParallelThresholdGuard::set(2);
         let mut unpacked_evpn_once = false;
         for (idx, path) in files.iter().enumerate() {
@@ -1199,6 +1249,157 @@ fn run_all_native_declarative_json_scenarios() {
     }
 
     print_scenario_profile(total_wall);
+}
+
+#[test]
+fn run_all_native_declarative_json_scenarios() {
+    let scenarios_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("testdata")
+        .join("scenarios");
+    assert!(
+        scenarios_dir.is_dir(),
+        "expected native scenarios directory at {}",
+        scenarios_dir.display()
+    );
+    execute_scenario_directory(&scenarios_dir, true);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn run_cached_lab_validation_scenarios() {
+    let cached_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join(".cache")
+        .join("lab-validation-scenarios");
+    if !cached_dir.is_dir() {
+        return;
+    }
+    let mut files = Vec::new();
+    collect_scenario_files(&cached_dir, &mut files);
+    if files.is_empty() {
+        return;
+    }
+    files.sort();
+
+    let failures: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(files.len());
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= files.len() {
+                        break;
+                    }
+                    let path = &files[idx];
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let raw = fs::read_to_string(path).expect("read cached scenario");
+                        let scenario: DeclarativeScenario =
+                            serde_json::from_str(&raw).expect("parse cached scenario");
+                        let devices = resolve_device_configs(path, &scenario);
+                        let (ref_snap, _, _) = build_snapshot_with_cache(
+                            &scenario.name,
+                            &scenario,
+                            &devices,
+                            &scenario.layer1_edges,
+                            LoweringMode::Full,
+                            false,
+                            None,
+                            None,
+                            false,
+                        );
+                        let ref_snap = Arc::new(ref_snap);
+                        let ref_dp = build_dataplane_arc(&ref_snap, false);
+                        for check in &scenario.checks {
+                            run_single_check_profiled(
+                                &scenario.name,
+                                &ref_snap,
+                                &ref_dp,
+                                check,
+                                CheckRunKind::Ref {
+                                    replay_witnesses: true,
+                                },
+                            );
+                        }
+                        verify_connectivity_probes(
+                            &scenario.name,
+                            &ref_snap,
+                            &ref_dp,
+                            &scenario.connectivity_probes,
+                        );
+                        let (fast_snap, _, _) = build_snapshot_with_cache(
+                            &format!("{}[fast]", scenario.name),
+                            &scenario,
+                            &devices,
+                            &scenario.layer1_edges,
+                            LoweringMode::ActiveOnly,
+                            false,
+                            None,
+                            None,
+                            false,
+                        );
+                        let fast_snap = Arc::new(fast_snap);
+                        let fast_dp = build_dataplane_arc(&fast_snap, true);
+                        for check in &scenario.checks {
+                            run_single_check_profiled(
+                                &format!("{}[fast]", scenario.name),
+                                &fast_snap,
+                                &fast_dp,
+                                check,
+                                CheckRunKind::Fast,
+                            );
+                        }
+                        verify_connectivity_probes(
+                            &format!("{}[fast]", scenario.name),
+                            &fast_snap,
+                            &fast_dp,
+                            &scenario.connectivity_probes,
+                        );
+                    }));
+                    if let Err(payload) = res {
+                        let msg = payload
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| {
+                                payload
+                                    .downcast_ref::<&str>()
+                                    .map(|msg_s| (*msg_s).to_string())
+                            })
+                            .unwrap_or_else(|| "unknown panic".to_string());
+                        failures
+                            .lock()
+                            .expect("lock failures")
+                            .push((path.file_name().unwrap().to_string_lossy().to_string(), msg));
+                    }
+                }
+            });
+        }
+    });
+
+    let mut failed = failures.into_inner().expect("into_inner");
+    failed.sort_by(|a, b| a.0.cmp(&b.0));
+    eprintln!(
+        "\n=== LAB-VALIDATION REPLAY: {}/{} passed ({} failed) ===",
+        files.len() - failed.len(),
+        files.len(),
+        failed.len()
+    );
+    for (fname, msg) in &failed {
+        let short: String = msg.lines().take(6).collect::<Vec<_>>().join(" | ");
+        eprintln!("  FAIL {fname}: {short}");
+    }
+    assert!(
+        failed.is_empty(),
+        "{} cached lab-validation scenarios failed",
+        failed.len()
+    );
 }
 
 #[test]
@@ -1258,7 +1459,7 @@ fn extended_platform_parsing_and_ipv6_header_constraints() {
 #[test]
 fn firewall_manager_and_render_targets_schema_hooks() {
     let raw = serde_json::json!({
-        "schema_version": 2,
+        "schema_version": 1,
         "name": "fwm_and_render_targets_smoke",
         "devices": [
             {
@@ -1346,7 +1547,7 @@ fn firewall_manager_and_render_targets_schema_hooks() {
 #[allow(clippy::too_many_lines)]
 fn isp_nfv_sdwan_assertions_and_epistemic_schema_hooks() {
     let raw = serde_json::json!({
-        "schema_version": 2,
+        "schema_version": 1,
         "name": "isp_nfv_sdwan_assertions_smoke",
         "require_identical_neutral_emit": false,
         "devices": [

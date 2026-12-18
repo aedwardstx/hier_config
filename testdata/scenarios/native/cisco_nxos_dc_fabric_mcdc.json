@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "cisco_nxos_dc_fabric_mcdc",
   "description": "2-leaf + 1-spine Cisco NX-OS DC VXLAN/EVPN fabric with VLAN vn-segment, VRF context RD/RT/VNI, NVE1, SVI with HSRP, vPC domain, prefix-list, route-map, OSPF underlay, BGP EVPN + VRF overlay, IPv4 ACL, and MC/DC perturbations.",
   "provenance": {

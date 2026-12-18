@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "arista_eos_exhaustive_mcdc",
   "description": "Exhaustive 2-device Arista EOS scenario (eos-spine1, eos-leaf2) exercising canonicalization, lowering, and self-emission across interfaces, VLANs, switchport ranges, static routes v4/v6 with track/tag/AD/split-iface, track objects, ACLs v4/v6 with port aliases/host/wildcard/TCP flags/ICMP/TTL, PBR, prefix-lists (block & inline), community-lists (standard & regexp), route-maps, OSPF (default & VRF, passive/active, stub/nssa, wildcard network, interface cost), BGP (listen range, multipath-relax, ibgp/eibgp max-paths, aggregates, redistribution with/without route-map, peer-groups & neighbors with all flags, EVPN asymmetric RTs, ipv4/ipv6 AFs), and IS-IS (default & VRF, circuit-type, metrics, broadcast, auth key, passive/active, AF redistribute) plus 2 MC/DC perturbations.",
   "provenance": {

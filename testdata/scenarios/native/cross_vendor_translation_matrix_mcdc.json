@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "cross_vendor_translation_matrix_mcdc",
   "description": "6-vendor full-mesh cross-vendor translation matrix (CISCO_IOS, ARISTA_EOS, CISCO_NXOS, CISCO_XR, JUNIPER_JUNOS, FORTINET_FORTIOS) with each device configured with dual-stack interfaces (MTU, description, VRF, VLANs, LAG), static routes, OSPF, BGP (neighbors, peer-groups, prefix-lists, community-lists, as-path-lists, route-maps/RPL), ACLs, NAT, and security zones, rendering to all 5 other platforms (30 ordered pairs) plus 1 MC/DC perturbation.",
   "provenance": {

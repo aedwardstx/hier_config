@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "bgp_advanced_rr_addpath_confed_v6_mcdc",
   "description": "6-router dual-stack SP core (Cisco IOS + Arista EOS) exercising dual BGP Route Reflectors (cluster-id, RR split-horizon & cluster-list loop prevention), BGP Confederation (intra-confed eBGP 65100<->65200), MP-BGP IPv6 unicast, OSPFv3, OSPF multi-area (Area 0 backbone + Area 1 Stub with ABR Type-3 area range summary/not-advertise + Area 2 NSSA with redistribution + Area 3 transit virtual-link + default-information originate always + summary-address), external_bgp_announcements, dual-stack hosts, and MC/DC perturbations.",
   "provenance": {

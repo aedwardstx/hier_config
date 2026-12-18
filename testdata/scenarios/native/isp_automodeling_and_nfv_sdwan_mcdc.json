@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "isp_automodeling_and_nfv_sdwan_mcdc",
   "description": "End-to-end enterprise WAN/campus/DC scenario exercising Batfish ISP auto-modeling (borderInterfaces, bgpPeers, ispNodeInfo, ispPeerings, internet transit + private backbone), transparent L2 bump-in-the-wire NFV chaining (inline ACL + DSCP rewrite), SD-WAN HubAndSpoke overlay with SLA failover, 3-switch STP ring with L1/L2 edges, FortiOS stateful firewall, F5 BIG-IP load balancer, Linux tc QoS, all 10 declarative assertion kinds, epistemic traceroute/reachability, and 2 MC/DC perturbations.",
   "provenance": {

@@ -51,13 +51,13 @@ Every scenario executed by `crates/hier_config_questions/tests/declarative_scena
 
 ---
 
-## 4. Declarative Scenario Schema v2 (Base + Single-Flip Perturbations)
+## 4. Declarative Scenario Schema (Base + Single-Flip Perturbations)
 
-`crates/hier_config_questions/tests/declarative_scenarios/` supports `perturbations`, `layer1_edges`, `cloud`, `external_bgp_announcements`, `operational_facts`, `generated_static_routes`, 27 vendor/schema platforms (including `OPENCONFIG`), 70+ native question types, and strict emission verification (default `require_identical_neutral_emit: true`):
+`crates/hier_config_questions/tests/declarative_scenarios/` supports `perturbations`, `layer1_edges`, `cloud`, `external_bgp_announcements`, `operational_facts`, `generated_static_routes`, `cli_outputs`, `connectivity_probes`, 27 vendor/schema platforms (including `OPENCONFIG`), 70+ native question types, and strict emission verification (`require_identical_neutral_emit`):
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "ospf_wan_edge_mcdc_matrix",
   "description": "Two IOS-XE WAN edge routers over a /30 transit link verifying OSPF adjacency MC/DC independence pairs.",
   "require_identical_neutral_emit": true,

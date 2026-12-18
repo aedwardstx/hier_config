@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "c92_w2_runner_deep_surface_mcdc",
   "description": "Schema v2 deep surface verification scenario exercising dataplane FIB/RouteArena/BDD/HeaderSpace/Firewall invariants, topology L2/Snapshot/Advanced invariants, and core/IR/AnswerTable/Questions deep invariants with MC/DC perturbation.",
   "require_identical_neutral_emit": false,

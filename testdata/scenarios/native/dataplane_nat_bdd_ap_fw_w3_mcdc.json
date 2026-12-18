@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "dataplane_nat_bdd_ap_fw_w3_mcdc",
   "description": "Wave 3 deep dataplane coverage scenario targeting FactoredReachability (IPv4/IPv6/dual-stack, VRF NextVrf, egress ACLs, loops, max_hops, NeighborUnreachable, DeliveredToSubnet, HybridBitSet promotions), NAT66/NAT46/NAT64/static-prefix-NAT, static PAT, IPv6 PBR (forward/vrf/drop/unroutable), large >64-line IPv4/IPv6 ACL fast paths, nested & cyclic object-groups in traceroute, Linux ip rule (blackhole/unreachable/lookup table), and FortiOS/ASA zone policies with ISDB all-protocol coverage.",
   "provenance": {

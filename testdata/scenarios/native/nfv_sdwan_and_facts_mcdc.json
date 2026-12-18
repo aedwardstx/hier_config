@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "nfv_sdwan_and_facts_mcdc",
   "description": "Enterprise WAN topology combining OperationalFactBundle (LLDP/CDP L1 synthesis, live interface oper_up/admin_up status overrides, ARP + MAC endpoint correlation across Cisco/IEEE MAC formats), external_bgp_announcements, hosts, layer1_edges, and checks for routes, layer3_edges, nfv_chains, sdwan_paths, ip_owners, lpm_routes, traceroute, reachability, modeling_coverage, plus a single-flip MC/DC perturbation.",
   "provenance": {

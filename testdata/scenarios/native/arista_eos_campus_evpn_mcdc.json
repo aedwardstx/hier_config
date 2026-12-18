@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "arista_eos_campus_evpn_mcdc",
   "description": "Three-switch Arista EOS campus EVPN/VXLAN fabric (spine-1, leaf-1, leaf-2) exercising VLANs, VRFs, Ethernet/Port-Channel/Vlan/Loopback/Vxlan1 interfaces, MLAG, STP, prefix/community/as-path lists, route-maps (including as-path replacement), IPv4/IPv6 ACLs with ttl/tracked, fully-specified and VRF static routes, OSPF (stub/NSSA/area-range/redistribute), IS-IS, BGP (peer-groups, EVPN, VRF RD/RT, distance bgp, maximum-paths, med missing-as-worst, IPv6 unicast), and VRRP with MC/DC perturbations.",
   "provenance": {

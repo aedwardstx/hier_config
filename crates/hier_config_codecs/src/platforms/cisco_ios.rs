@@ -312,6 +312,10 @@ impl PlatformCodec for CiscoIosCodec {
         lower_ios_crypto_keyring_and_isakmp(canonical_tree, &mut model);
         crate::aaa_snmp_codecs::lower_cisco_aaa_snmp(canonical_tree, &mut model, consumed);
 
+        if !model.route_policies.is_empty() {
+            model.policy_vendor_semantics =
+                Some(hier_config_ir::PolicyVendorSemantics::cisco_ios());
+        }
         model.structure_references.sort_by(|a, b| {
             a.context
                 .cmp(&b.context)
@@ -3001,11 +3005,24 @@ fn lower_route_map_child(
     {
         stmt.set_weight = Some(w);
         return true;
-    } else if let Some(lp_s) = child.strip_prefix("set local-preference ")
-        && let Ok(lp) = lp_s.trim().parse::<u32>()
-    {
-        stmt.set_local_preference = Some(lp);
-        return true;
+    } else if let Some(lp_s) = child.strip_prefix("set local-preference ") {
+        let trimmed_lp = lp_s.trim();
+        if let Some(plus) = trimmed_lp.strip_prefix('+')
+            && let Ok(delta) = plus.parse::<u32>()
+        {
+            stmt.set_local_preference_op = Some(MetricOp::Add(delta));
+            return true;
+        }
+        if let Some(minus) = trimmed_lp.strip_prefix('-')
+            && let Ok(delta) = minus.parse::<u32>()
+        {
+            stmt.set_local_preference_op = Some(MetricOp::Subtract(delta));
+            return true;
+        }
+        if let Ok(lp) = trimmed_lp.parse::<u32>() {
+            stmt.set_local_preference = Some(lp);
+            return true;
+        }
     } else if let Some(med_s) = child.strip_prefix("set metric ") {
         let trimmed_med = med_s.trim();
         if let Some(plus) = trimmed_med.strip_prefix('+')
@@ -3439,13 +3456,23 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
         return true;
     }
     if let Some(peers_s) = child.strip_prefix("bgp confederation peers ") {
-        let parsed: Option<Vec<u32>> = peers_s
-            .split_whitespace()
-            .map(|tok| tok.parse::<u32>().ok())
-            .collect();
-        if let Some(asns) = parsed
-            && !asns.is_empty()
-        {
+        let mut asns = Vec::new();
+        let mut ok = true;
+        for tok in peers_s.split_whitespace() {
+            if let Some((a_s, b_s)) = tok.split_once('-')
+                && let (Ok(a), Ok(b)) = (a_s.parse::<u32>(), b_s.parse::<u32>())
+                && a <= b
+                && b.saturating_sub(a) <= 4096
+            {
+                asns.extend(a..=b);
+            } else if let Ok(asn) = tok.parse::<u32>() {
+                asns.push(asn);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && !asns.is_empty() {
             for asn in asns {
                 if !proc.confederation_peers.contains(&asn) {
                     proc.confederation_peers.push(asn);
@@ -4952,7 +4979,14 @@ fn emit_route_policies(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
             if let Some(w) = stmt.set_weight {
                 tree.add_child(rm_id, &format!("set weight {w}"), true, true)?;
             }
-            if let Some(lp) = stmt.set_local_preference {
+            if let Some(op) = stmt.set_local_preference_op {
+                let line = match op {
+                    MetricOp::Set(n) => format!("set local-preference {n}"),
+                    MetricOp::Add(n) => format!("set local-preference +{n}"),
+                    MetricOp::Subtract(n) => format!("set local-preference -{n}"),
+                };
+                tree.add_child(rm_id, &line, true, true)?;
+            } else if let Some(lp) = stmt.set_local_preference {
                 tree.add_child(rm_id, &format!("set local-preference {lp}"), true, true)?;
             }
             if let Some(op) = stmt.set_metric_op {
@@ -6836,12 +6870,24 @@ fn lower_ios_policy_list(
     pol.statements.push(stmt);
 }
 
-/// Resolves VRF-scoped `crypto keyring <name> [vrf <vrf>]` definitions and
-/// `crypto isakmp profile <prof>` keyring/VRF references (#8104).
+/// Resolves VRF-scoped `crypto keyring <name> [vrf <vrf>]` definitions,
+/// `crypto isakmp profile <prof>` keyring/VRF references, and `crypto ipsec profile`
+/// PSK auto-binding onto tunnel interfaces (#8104).
 fn lower_ios_crypto_keyring_and_isakmp(tree: &Tree, model: &mut NeutralConfig) {
-    // Map keyring_name -> set of VRFs where it is defined (empty string = global).
     let mut keyrings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut keyring_psks: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    collect_ios_crypto_keyrings(tree, model, &mut keyrings, &mut keyring_psks);
+    let isakmp_resolved = resolve_ios_isakmp_profiles(tree, model, &keyrings);
+    let ipsec_to_isakmp = collect_ios_ipsec_profile_map(tree);
+    bind_ios_tunnel_keyring_psks(model, &ipsec_to_isakmp, &isakmp_resolved, &keyring_psks);
+}
 
+fn collect_ios_crypto_keyrings(
+    tree: &Tree,
+    model: &mut NeutralConfig,
+    keyrings: &mut BTreeMap<String, BTreeSet<String>>,
+    keyring_psks: &mut BTreeMap<(String, String), Vec<(String, String)>>,
+) {
     for top_id in tree.arena[tree.root].children.iter() {
         let text = tree.arena[top_id].text.trim();
         let Some(rest) = text.strip_prefix("crypto keyring ") else {
@@ -6873,6 +6919,16 @@ fn lower_ios_crypto_keyring_and_isakmp(tree: &Tree, model: &mut NeutralConfig) {
                 && let Some(kpos) = ctoks.iter().position(|t| *t == "key")
                 && let Some(&secret) = ctoks.get(kpos + 1)
             {
+                let peer_key = ctoks
+                    .iter()
+                    .position(|t| *t == "address")
+                    .and_then(|apos| ctoks.get(apos + 1).copied())
+                    .unwrap_or("0.0.0.0")
+                    .to_string();
+                keyring_psks
+                    .entry((kr_name.to_string(), vrf_key.clone()))
+                    .or_default()
+                    .push((peer_key, secret.to_string()));
                 model.secrets.insert(
                     format!("crypto-keyring:{kr_name}:{vrf_key}:psk"),
                     SecretValue::new(secret),
@@ -6880,7 +6936,14 @@ fn lower_ios_crypto_keyring_and_isakmp(tree: &Tree, model: &mut NeutralConfig) {
             }
         }
     }
+}
 
+fn resolve_ios_isakmp_profiles(
+    tree: &Tree,
+    model: &mut NeutralConfig,
+    keyrings: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<String, (String, String)> {
+    let mut isakmp_resolved: BTreeMap<String, (String, String)> = BTreeMap::new();
     for top_id in tree.arena[tree.root].children.iter() {
         let text = tree.arena[top_id].text.trim();
         let Some(prof_name) = text.strip_prefix("crypto isakmp profile ").map(str::trim) else {
@@ -6915,15 +6978,82 @@ fn lower_ios_crypto_keyring_and_isakmp(tree: &Tree, model: &mut NeutralConfig) {
                 .as_deref()
                 .filter(|v| kr_vrfs.contains(*v))
                 .or_else(|| kr_vrfs.iter().next().map(String::as_str));
-            if let Some(vrf) = resolved_vrf
-                && vrf != DEFAULT_VRF
-            {
-                model.structure_references.push(StructureRef {
-                    target: StructureId::new(StructureKind::Vrf, vrf),
-                    context: format!("crypto isakmp profile {prof_name} keyring {kr_name}"),
-                    line_text: Some(format!("keyring {kr_name}")),
-                });
+            if let Some(vrf) = resolved_vrf {
+                if vrf != DEFAULT_VRF {
+                    model.structure_references.push(StructureRef {
+                        target: StructureId::new(StructureKind::Vrf, vrf),
+                        context: format!("crypto isakmp profile {prof_name} keyring {kr_name}"),
+                        line_text: Some(format!("keyring {kr_name}")),
+                    });
+                }
+                isakmp_resolved.insert(prof_name.to_string(), (kr_name, vrf.to_string()));
             }
+        }
+    }
+    isakmp_resolved
+}
+
+fn collect_ios_ipsec_profile_map(tree: &Tree) -> BTreeMap<String, String> {
+    let mut ipsec_to_isakmp: BTreeMap<String, String> = BTreeMap::new();
+    for top_id in tree.arena[tree.root].children.iter() {
+        let text = tree.arena[top_id].text.trim();
+        let Some(ipsec_name) = text.strip_prefix("crypto ipsec profile ").map(str::trim) else {
+            continue;
+        };
+        if ipsec_name.is_empty() {
+            continue;
+        }
+        for cid in tree.arena[top_id].children.iter() {
+            let line = tree.arena[cid].text.trim();
+            if let Some(isakmp_name) = line
+                .strip_prefix("set isakmp-profile ")
+                .or_else(|| line.strip_prefix("set ikev2-profile "))
+                .map(str::trim)
+                && !isakmp_name.is_empty()
+            {
+                ipsec_to_isakmp.insert(ipsec_name.to_string(), isakmp_name.to_string());
+            }
+        }
+    }
+    ipsec_to_isakmp
+}
+
+fn bind_ios_tunnel_keyring_psks(
+    model: &mut NeutralConfig,
+    ipsec_to_isakmp: &BTreeMap<String, String>,
+    isakmp_resolved: &BTreeMap<String, (String, String)>,
+    keyring_psks: &BTreeMap<(String, String), Vec<(String, String)>>,
+) {
+    for iface in model.interfaces.values_mut() {
+        let Some(tun) = iface.tunnel.as_mut() else {
+            continue;
+        };
+        if tun.pre_shared_key.is_some() {
+            continue;
+        }
+        let Some(ipsec_prof) = tun.ipsec_profile.as_deref() else {
+            continue;
+        };
+        let isakmp_prof = ipsec_to_isakmp
+            .get(ipsec_prof)
+            .map_or(ipsec_prof, String::as_str);
+        let Some((kr_name, kr_vrf)) = isakmp_resolved.get(isakmp_prof) else {
+            continue;
+        };
+        let Some(psks) = keyring_psks.get(&(kr_name.clone(), kr_vrf.clone())) else {
+            continue;
+        };
+        let dst_str = tun.destination_ip.map(|ip| ip.to_string());
+        let matched = dst_str
+            .as_deref()
+            .and_then(|d| psks.iter().find(|(peer, _)| peer == d))
+            .or_else(|| {
+                psks.iter()
+                    .find(|(peer, _)| peer == "0.0.0.0" || peer == "::")
+            })
+            .or_else(|| psks.first());
+        if let Some((_, secret)) = matched {
+            tun.pre_shared_key = Some(SecretValue::new(secret.clone()));
         }
     }
 }

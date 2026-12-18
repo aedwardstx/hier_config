@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "parallel_fleet_convergence_mcdc",
   "description": "66-device dual-homed hub-and-spoke eBGP scenario exercising parallel initial RIB streaming, parallel BGP AtomicUsize work-stealing, prefix-independent export policy memoization, and SharedRibCache interning.",
   "provenance": {

@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "nat44_nat66_twice_nat_mcdc",
   "description": "Perimeter Cisco IOS NAT gateway paired with a FortiOS WAN firewall verifying static SNAT, dynamic pool SNAT, twice-NAT (SNAT+DNAT), and ACL/NAT interaction under single-condition MC/DC flips.",
   "provenance": {

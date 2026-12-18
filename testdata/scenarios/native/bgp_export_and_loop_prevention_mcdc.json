@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "bgp_export_and_loop_prevention_mcdc",
   "description": "3-router multi-AS transit (Cisco IOS) verifying single-flip MC/DC perturbations for RFC 1997 no-export and no-advertise community suppression, AS-path filter-list enforcement, and bgp maxas-limit.",
   "provenance": {

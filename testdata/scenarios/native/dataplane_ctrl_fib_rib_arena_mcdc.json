@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "dataplane_ctrl_fib_rib_arena_mcdc",
   "description": "34-device scale fabric exercising stub remote template RIB/BGP sharing (>=64 BGP entries per stub), MergedRibIter/MergedBgpIter, RIB LPM local BGP IP resolution, default-originate set-only route-map, external BGP announcements with inbound policy, maxas-limit/allowas-in/remove-private-as, static VRF leak, ECMP multi-route bucket packing, and RIP-to-BGP redistribution.",
   "require_identical_neutral_emit": false,

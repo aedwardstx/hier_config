@@ -96,7 +96,7 @@ impl PlatformCodec for AristaEosCodec {
         attach_eos_iface_ospf(&mut model, consumed, pending_ospf_costs, pending_ospf_areas);
         reconcile_eos_evpn_vxlan(&mut model);
         materialize_eos_import_localpref_policies(&mut model);
-        lower_eos_tacacs_vrf_refs(canonical_tree, &mut model);
+        lower_eos_tacacs_vrf_refs(canonical_tree, &mut model, consumed);
         validate_eos_source_nat_acls(&mut model);
         crate::ospf_vrf_codecs::lower_ios_eos_ospf_interface_network_types(
             canonical_tree,
@@ -162,6 +162,10 @@ impl PlatformCodec for AristaEosCodec {
             consumed.mark(node_id);
         }
 
+        if !model.route_policies.is_empty() {
+            model.policy_vendor_semantics =
+                Some(hier_config_ir::PolicyVendorSemantics::arista_eos());
+        }
         model.structure_references.sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
         });
@@ -175,8 +179,17 @@ impl PlatformCodec for AristaEosCodec {
         if let Some(hostname) = &model.hostname {
             tree.add_child(tree.root, &format!("hostname {hostname}"), false, false)?;
         }
+        if let Some(varp_mac) = &model.varp_virtual_router_mac {
+            tree.add_child(
+                tree.root,
+                &format!("ip virtual-router mac-address {varp_mac}"),
+                false,
+                false,
+            )?;
+        }
 
         crate::aaa_snmp_codecs::emit_cisco_aaa_snmp(&mut tree, model)?;
+        emit_eos_tacacs_groups(&mut tree, model)?;
 
         emit_vlans(&mut tree, &model.vlans)?;
         emit_stp_global(&mut tree, model, true)?;
@@ -762,6 +775,12 @@ fn lower_eos_root_node(
             pending_ospf_costs,
             pending_ospf_areas,
         );
+    } else if let Some(rest) = text.strip_prefix("ip virtual-router mac-address ") {
+        let mac = rest.trim();
+        if !mac.is_empty() && node.is_leaf() {
+            model.varp_virtual_router_mac = Some(mac.to_string());
+            consumed.mark(child_id);
+        }
     } else if text == "mlag configuration" {
         lower_eos_mlag_stanza(tree, child_id, model, consumed);
     } else if let Some(rest) = text.strip_prefix("ip route ") {
@@ -1071,6 +1090,7 @@ fn lower_interface_leaf(
     lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs)
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_interface_l3_leaf(
     text: &str,
     iface_name: &str,
@@ -1124,6 +1144,12 @@ fn lower_interface_l3_leaf(
         return false;
     }
     if let Some(rest) = text.strip_prefix("ip address ") {
+        if let Some(donor) = rest.strip_prefix("unnumbered ").map(str::trim)
+            && !donor.is_empty()
+        {
+            iface.unnumbered_donor = Some(canonicalize_eos_interface_name(donor));
+            return false;
+        }
         let effective = rest.strip_prefix("virtual ").unwrap_or(rest).trim();
         let tokens: Vec<&str> = effective.split_whitespace().collect();
         if let Some(first) = tokens.first()
@@ -1143,6 +1169,16 @@ fn lower_interface_l3_leaf(
             iface.ipv4_addresses.push(prefix);
             return true;
         }
+        return false;
+    }
+    if let Some(donor) = text.strip_prefix("ip unnumbered ").map(str::trim)
+        && !donor.is_empty()
+    {
+        iface.unnumbered_donor = Some(canonicalize_eos_interface_name(donor));
+        return false;
+    }
+    if text == "ipv6 enable" {
+        iface.ipv4_forwarding_enabled = true;
         return false;
     }
     if let Some(rest) = text.strip_prefix("ip virtual-router address ") {
@@ -3260,6 +3296,8 @@ fn lower_bgp_stanza(
     // and Incomplete origin (`?`) to `aggregate-address` routes by default.
     default_proc.default_local_weight = Some(0);
     default_proc.default_aggregate_origin = Some(BgpOrigin::Incomplete);
+    default_proc.undefined_route_map_permits = true;
+    default_proc.aggregate_from_main_rib = true;
     let mut vrf_procs: BTreeMap<String, BgpProcess> = BTreeMap::new();
 
     for cid in tree.arena[node_id].children.iter() {
@@ -3366,6 +3404,8 @@ fn lower_eos_bgp_vrf_stanza(
         p.vrf = vrf_name.to_string();
         p.default_local_weight = Some(0);
         p.default_aggregate_origin = Some(BgpOrigin::Incomplete);
+        p.undefined_route_map_permits = true;
+        p.aggregate_from_main_rib = true;
         p
     });
     consumed.mark(cid);
@@ -3537,13 +3577,23 @@ fn lower_eos_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<Struct
         return true;
     }
     if let Some(peers_s) = child.strip_prefix("bgp confederation peers ") {
-        let parsed: Option<Vec<u32>> = peers_s
-            .split_whitespace()
-            .map(|tok| tok.parse::<u32>().ok())
-            .collect();
-        if let Some(asns) = parsed
-            && !asns.is_empty()
-        {
+        let mut asns = Vec::new();
+        let mut all_valid = true;
+        for tok in peers_s.split_whitespace() {
+            if let Some((a_s, b_s)) = tok.split_once('-')
+                && let (Ok(a), Ok(b)) = (a_s.parse::<u32>(), b_s.parse::<u32>())
+                && a <= b
+                && b.saturating_sub(a) <= 4096
+            {
+                asns.extend(a..=b);
+            } else if let Ok(asn) = tok.parse::<u32>() {
+                asns.push(asn);
+            } else {
+                all_valid = false;
+                break;
+            }
+        }
+        if all_valid && !asns.is_empty() {
             for asn in asns {
                 if !proc.confederation_peers.contains(&asn) {
                     proc.confederation_peers.push(asn);
@@ -3677,6 +3727,26 @@ fn lower_eos_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<Struct
                     return true;
                 }
             }
+            [cidr, tail @ ..] if tail.contains(&"advertise-only") => {
+                if let Ok(prefix) = cidr.parse::<IpPrefix>() {
+                    let canon = prefix.canonical();
+                    let summary_only = tail.contains(&"summary-only");
+                    if let Some(existing) = proc.aggregates.iter_mut().find(|a| a.prefix == canon) {
+                        existing.summary_only |= summary_only;
+                    } else {
+                        proc.aggregates.push(BgpAggregate {
+                            prefix: canon,
+                            summary_only,
+                            aggregator: None,
+                            attribute_policy: None,
+                        });
+                    }
+                    proc.advertise_only_aggregates.insert(canon);
+                    return tail
+                        .iter()
+                        .all(|t| matches!(*t, "advertise-only" | "summary-only"));
+                }
+            }
             _ => {}
         }
     }
@@ -3793,6 +3863,41 @@ fn lower_eos_bgp_neighbor(
     proc: &mut BgpProcess,
     refs: &mut Vec<StructureRef>,
 ) -> bool {
+    if let Some(if_rest) = rest.strip_prefix("interface ") {
+        let toks: Vec<&str> = if_rest.split_whitespace().collect();
+        if let Some(&raw_if) = toks.first() {
+            let cname = canonicalize_eos_interface_name(raw_if);
+            let entry = proc
+                .interface_neighbors
+                .entry(cname.clone())
+                .or_insert_with(|| hier_config_ir::BgpInterfaceNeighbor {
+                    interface: cname,
+                    peer_group: None,
+                    remote_as: None,
+                    remote_as_external: false,
+                    extended_nexthop: true,
+                });
+            for w in toks[1..].windows(2) {
+                match w[0] {
+                    "peer-group" => {
+                        entry.peer_group = Some(w[1].to_string());
+                        proc.peer_groups
+                            .entry(w[1].to_string())
+                            .or_insert_with(|| BgpPeerGroup::new(w[1]));
+                    }
+                    "remote-as" => {
+                        if w[1].eq_ignore_ascii_case("external") {
+                            entry.remote_as_external = true;
+                        } else if let Ok(asn) = w[1].parse::<u32>() {
+                            entry.remote_as = Some(asn);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return false;
+        }
+    }
     let Some((peer_s, tail)) = rest.split_once(char::is_whitespace) else {
         return false;
     };
@@ -4675,17 +4780,14 @@ fn emit_bgp_processes(
                 )?;
             }
             for agg in &proc.aggregates {
-                let suffix = if agg.summary_only {
-                    " summary-only"
-                } else {
-                    ""
-                };
-                tree.add_child(
-                    parent_id,
-                    &format!("aggregate-address {}{suffix}", agg.prefix),
-                    false,
-                    false,
-                )?;
+                let mut line = format!("aggregate-address {}", agg.prefix);
+                if agg.summary_only {
+                    line.push_str(" summary-only");
+                }
+                if proc.advertise_only_aggregates.contains(&agg.prefix) {
+                    line.push_str(" advertise-only");
+                }
+                tree.add_child(parent_id, &line, false, false)?;
             }
             for pg in proc.peer_groups.values() {
                 emit_eos_bgp_peer_group(tree, parent_id, pg)?;
@@ -5607,10 +5709,12 @@ fn parse_import_localpref_policy(name: Option<&str>) -> Option<u32> {
         .ok()
 }
 
-/// Records VRF structure references from EOS `aaa group server tacacs+ <group>`
-/// (`server <ip> vrf <vrf>`) and `tacacs-server host <ip> vrf <vrf>` directives
-/// while preserving the statements losslessly in residual config.
-fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig) {
+/// Populates `model.aaa_servers` and VRF structure references from EOS
+/// `aaa group server tacacs+ <group>` (`server <ip> [vrf <vrf>]`) and
+/// `tacacs-server host <ip> [vrf <vrf>]` directives (#8156).
+fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
+    use hier_config_ir::schema::{AaaServer, AaaServerProtocol};
+
     for top_id in tree.arena[tree.root].children.iter() {
         let text = tree.arena[top_id].text.trim();
         if let Some(group_name) = text
@@ -5618,30 +5722,110 @@ fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig) {
             .map(str::trim)
             && !group_name.is_empty()
         {
+            let mut all_children_clean = true;
             for cid in tree.arena[top_id].children.iter() {
+                if !tree.arena[cid].is_leaf() {
+                    all_children_clean = false;
+                    continue;
+                }
                 let line = tree.arena[cid].text.trim();
                 let tokens: Vec<&str> = line.split_whitespace().collect();
-                if let ["server", _, "vrf", vrf_name, ..] = tokens.as_slice() {
-                    model.structure_references.push(StructureRef {
-                        target: StructureId::new(StructureKind::Vrf, *vrf_name),
-                        context: format!("aaa group server tacacs+ {group_name} server"),
-                        line_text: Some(line.to_string()),
-                    });
+                match tokens.as_slice() {
+                    ["server", addr] => {
+                        let mut srv = AaaServer::new(*addr, AaaServerProtocol::TacacsPlus);
+                        srv.group = Some(group_name.to_string());
+                        if !model.aaa_servers.contains(&srv) {
+                            model.aaa_servers.push(srv);
+                        }
+                        consumed.mark(cid);
+                    }
+                    ["server", addr, "vrf", vrf_name] => {
+                        model.structure_references.push(StructureRef {
+                            target: StructureId::new(StructureKind::Vrf, *vrf_name),
+                            context: format!("aaa group server tacacs+ {group_name} server"),
+                            line_text: Some(line.to_string()),
+                        });
+                        let mut srv = AaaServer::new(*addr, AaaServerProtocol::TacacsPlus);
+                        srv.group = Some(group_name.to_string());
+                        srv.vrf = Some((*vrf_name).to_string());
+                        if !model.aaa_servers.contains(&srv) {
+                            model.aaa_servers.push(srv);
+                        }
+                        consumed.mark(cid);
+                    }
+                    ["server", addr, "vrf", vrf_name, ..] => {
+                        model.structure_references.push(StructureRef {
+                            target: StructureId::new(StructureKind::Vrf, *vrf_name),
+                            context: format!("aaa group server tacacs+ {group_name} server"),
+                            line_text: Some(line.to_string()),
+                        });
+                        let mut srv = AaaServer::new(*addr, AaaServerProtocol::TacacsPlus);
+                        srv.group = Some(group_name.to_string());
+                        srv.vrf = Some((*vrf_name).to_string());
+                        if !model.aaa_servers.contains(&srv) {
+                            model.aaa_servers.push(srv);
+                        }
+                        all_children_clean = false;
+                    }
+                    _ => {
+                        all_children_clean = false;
+                    }
                 }
+            }
+            if all_children_clean {
+                consumed.mark(top_id);
             }
         } else if text.starts_with("tacacs-server host ") {
             let tokens: Vec<&str> = text.split_whitespace().collect();
-            if let Some(pos) = tokens.iter().position(|&t| t == "vrf")
-                && let Some(&vrf_name) = tokens.get(pos + 1)
-            {
-                model.structure_references.push(StructureRef {
-                    target: StructureId::new(StructureKind::Vrf, vrf_name),
-                    context: "tacacs-server host vrf".to_string(),
-                    line_text: Some(text.to_string()),
-                });
+            if let Some(&addr) = tokens.get(2) {
+                let vrf_opt = tokens
+                    .iter()
+                    .position(|&t| t == "vrf")
+                    .and_then(|pos| tokens.get(pos + 1).copied());
+                if let Some(vrf_name) = vrf_opt {
+                    model.structure_references.push(StructureRef {
+                        target: StructureId::new(StructureKind::Vrf, vrf_name),
+                        context: "tacacs-server host vrf".to_string(),
+                        line_text: Some(text.to_string()),
+                    });
+                }
+                let mut srv = AaaServer::new(addr, AaaServerProtocol::TacacsPlus);
+                srv.vrf = vrf_opt.map(ToString::to_string);
+                if !model.aaa_servers.contains(&srv) {
+                    model.aaa_servers.push(srv);
+                }
             }
         }
     }
+}
+
+fn emit_eos_tacacs_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    use hier_config_ir::schema::AaaServerProtocol;
+
+    let mut groups: Vec<String> = Vec::new();
+    for srv in &model.aaa_servers {
+        if srv.protocol == AaaServerProtocol::TacacsPlus
+            && let Some(group) = &srv.group
+            && !groups.contains(group)
+        {
+            groups.push(group.clone());
+        }
+    }
+    for group in groups {
+        let header = format!("aaa group server tacacs+ {group}");
+        let group_id = tree.add_child(tree.root, &header, false, false)?;
+        for srv in &model.aaa_servers {
+            if srv.protocol == AaaServerProtocol::TacacsPlus && srv.group.as_deref() == Some(&group)
+            {
+                let line = match &srv.vrf {
+                    Some(vrf) => format!("server {} vrf {vrf}", srv.address),
+                    None => format!("server {}", srv.address),
+                };
+                tree.add_child(group_id, &line, false, false)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Lowers EOS stanza-style `ip nat pool <name> prefix-length <len>` with child `range <start> <end>`.

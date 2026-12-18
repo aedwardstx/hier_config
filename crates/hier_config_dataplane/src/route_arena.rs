@@ -1253,7 +1253,7 @@ impl SharedRibCache {
 
     /// Deduplicates `rib`'s `shared_remote` entry slice against previously interned remote
     /// RIB slices, replacing it with a shared [`Arc`] handle when structurally identical or
-    /// within [`MAX_MASKED_DIFF`] shadowed/extra prefixes of an existing canonical base.
+    /// within `MAX_MASKED_DIFF` shadowed/extra prefixes of an existing canonical base.
     pub fn intern_rib(&mut self, rib: &mut PackedVrfRib) {
         let (hash, samples) = hash_and_sample_rib_entries(&rib.shared_remote);
         self.intern_rib_with_fingerprint(rib, hash, samples);
@@ -1321,7 +1321,7 @@ impl SharedRibCache {
 
     /// Deduplicates `table`'s [`PackedBgpEntry`] slice against previously interned BGP
     /// tables, replacing it with a shared [`Arc`] handle when structurally identical or
-    /// within [`MAX_MASKED_DIFF`] shadowed/overridden prefixes of an existing canonical base.
+    /// within `MAX_MASKED_DIFF` shadowed/overridden prefixes of an existing canonical base.
     pub fn intern_bgp(&mut self, table: &mut PackedBgpTable) {
         let (hash, samples) = hash_and_sample_bgp_entries(&table.entries);
         if let Some(exact) = find_exact_cached_slice(&mut self.bgp_buckets, hash, &table.entries) {

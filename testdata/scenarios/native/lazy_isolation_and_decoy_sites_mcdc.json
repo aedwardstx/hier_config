@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "lazy_isolation_and_decoy_sites_mcdc",
   "description": "Multi-site Schema v2 scenario with active site-alpha and two isolated decoy sites (site-beta IPv4, site-gamma IPv6) to verify LazySnapshot never hydrates unrelated devices during Tier 0/1/2 queries while preserving exact Eager == Lazy parity.",
   "provenance": {

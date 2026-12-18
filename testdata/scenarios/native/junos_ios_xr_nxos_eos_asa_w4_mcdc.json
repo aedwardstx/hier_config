@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "junos_ios_xr_nxos_eos_asa_w4_mcdc",
   "description": "Wave 4 codec coverage scenario exercising Junos, Cisco IOS/IOS-XE, Cisco IOS-XR, Arista EOS, Cisco NX-OS, and Cisco ASA Wave 1-4 features with cross-vendor render_targets and MC/DC perturbations.",
   "provenance": {

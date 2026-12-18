@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "igp_bgp_minesweeper_deep_scenarios",
   "description": "Mixed-vendor BGP/OSPF/EIGRP/RIP + Minesweeper symbolic route-policy scenario exercising confederations, route-reflectors, deterministic-med, NSSA Type-7/Type-5, EIGRP K1-K6 & wide metrics, RIP default-metric, search_route_policies, compare_route_policies, and compare_peer_group_policies.",
   "provenance": {

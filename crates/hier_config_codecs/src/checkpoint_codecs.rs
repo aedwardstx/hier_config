@@ -39,6 +39,8 @@ struct GaiaParseState {
     ibgp_peers: Vec<IpAddr>,
     remote_as_import_policy: BTreeMap<u32, String>,
     remote_as_export_policy: BTreeMap<u32, String>,
+    internal_import_policy: Option<String>,
+    internal_export_policy: Option<String>,
 }
 
 impl GaiaParseState {
@@ -99,19 +101,24 @@ impl GaiaParseState {
         &mut pol.statements[last]
     }
 
-    fn finalize(mut self) -> NeutralConfig {
-        if let Some(rid) = self.global_router_id {
-            for proc in &mut self.model.bgp_processes {
-                if proc.router_id.is_none() {
-                    proc.router_id = Some(rid);
-                }
-            }
-            for proc in &mut self.model.ospf_processes {
-                if proc.router_id.is_none() {
-                    proc.router_id = Some(rid);
-                }
+    fn apply_global_router_id(&mut self) {
+        let Some(rid) = self.global_router_id else {
+            return;
+        };
+        for proc in &mut self.model.bgp_processes {
+            if proc.router_id.is_none() {
+                proc.router_id = Some(rid);
             }
         }
+        for proc in &mut self.model.ospf_processes {
+            if proc.router_id.is_none() {
+                proc.router_id = Some(rid);
+            }
+        }
+    }
+
+    fn finalize(mut self) -> NeutralConfig {
+        self.apply_global_router_id();
         if let Some(proc) = self.model.bgp_processes.first_mut() {
             let local_as = proc.local_as;
             for peer_ip in &self.ibgp_peers {
@@ -124,17 +131,29 @@ impl GaiaParseState {
             }
             for nbr in proc.neighbors.values_mut() {
                 if let Some(ras) = nbr.remote_as {
-                    if nbr.import_policy.is_none()
-                        && let Some(pol) = self.remote_as_import_policy.get(&ras)
-                    {
-                        nbr.import_policy = Some(pol.clone());
-                    }
-                    if nbr.export_policy.is_none()
-                        && let Some(pol) = self.remote_as_export_policy.get(&ras)
-                    {
-                        nbr.export_policy = Some(pol.clone());
+                    if ras == local_as {
+                        if nbr.import_policy.is_none() {
+                            nbr.import_policy.clone_from(&self.internal_import_policy);
+                        }
+                        if nbr.export_policy.is_none() {
+                            nbr.export_policy.clone_from(&self.internal_export_policy);
+                        }
+                    } else {
+                        if nbr.import_policy.is_none()
+                            && let Some(pol) = self.remote_as_import_policy.get(&ras)
+                        {
+                            nbr.import_policy = Some(pol.clone());
+                        }
+                        if nbr.export_policy.is_none()
+                            && let Some(pol) = self.remote_as_export_policy.get(&ras)
+                        {
+                            nbr.export_policy = Some(pol.clone());
+                        }
                     }
                 }
+            }
+            if proc.neighbors.values().any(|n| n.export_policy.is_some()) {
+                proc.export_active_rib_routes = true;
             }
         }
         for pol in self.model.route_policies.values_mut() {
@@ -286,6 +305,14 @@ fn parse_gaia_bgp(state: &mut GaiaParseState, toks: &[&str]) {
                 apply_gaia_bgp_peer_attrs(state, peer_ip, None, &toks[4..]);
             }
         }
+        "internal" if toks.len() >= 4 && toks[2] == "import-routemap" => {
+            let name = unquote_gaia(toks[3]);
+            state.internal_import_policy = Some(name);
+        }
+        "internal" if toks.len() >= 4 && toks[2] == "export-routemap" => {
+            let name = unquote_gaia(toks[3]);
+            state.internal_export_policy = Some(name);
+        }
         _ => {}
     }
 }
@@ -401,7 +428,12 @@ fn parse_gaia_ospf(state: &mut GaiaParseState, toks: &[&str]) {
             }
         }
         ["area", area_s, tail @ ..] => {
-            let Some(area_id) = parse_ospf_area(area_s) else {
+            let area_id = if area_s.eq_ignore_ascii_case("backbone") {
+                Some(0)
+            } else {
+                parse_ospf_area(area_s)
+            };
+            let Some(area_id) = area_id else {
                 return;
             };
             {
@@ -413,6 +445,23 @@ fn parse_gaia_ospf(state: &mut GaiaParseState, toks: &[&str]) {
                 });
             }
             parse_gaia_ospf_area_tail(state, instance_id, area_id, tail);
+        }
+        ["interface", ifname, "area", area_s, ..] => {
+            let area_id = if area_s.eq_ignore_ascii_case("backbone") {
+                Some(0)
+            } else {
+                parse_ospf_area(area_s)
+            };
+            if let Some(area_id) = area_id {
+                state.ensure_interface(ifname);
+                let proc = state.ensure_ospf(instance_id);
+                proc.areas.entry(area_id).or_insert(OspfArea {
+                    id: area_id,
+                    stub: false,
+                    nssa: false,
+                });
+                proc.interface_areas.insert((*ifname).to_string(), area_id);
+            }
         }
         _ => {}
     }
@@ -524,13 +573,8 @@ fn parse_gaia_route_redistribution(state: &mut GaiaParseState, toks: &[&str]) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_gaia_routemap(state: &mut GaiaParseState, toks: &[&str]) {
-    // Forms:
-    //   set routemap <name> id <seq> on|allow|restrict
-    //   set routemap <name> id <seq> match network <pfx> [exact|all|between <ge> and <le>] on
-    //   set routemap <name> id <seq> match community <comm> ...
-    //   set routemap <name> id <seq> match aspath-regex <regex> ...
-    //   set routemap <name> id <seq> action localpref|metric|nexthop|community ...
     if toks.len() < 5 || toks[2] != "id" {
         return;
     }
@@ -586,6 +630,26 @@ fn parse_gaia_routemap(state: &mut GaiaParseState, toks: &[&str]) {
         ["match", "aspath-regex", regex, ..] => {
             let stmt = state.ensure_route_policy_stmt(&name, seq);
             stmt.match_as_path_regex = Some(unquote_gaia(regex));
+        }
+        ["match", "interface", ifname, ..] => {
+            let stmt = state.ensure_route_policy_stmt(&name, seq);
+            stmt.match_interfaces.push(unquote_gaia(ifname));
+        }
+        ["match", "protocol", proto, ..] => {
+            let sp = match unquote_gaia(proto).to_ascii_lowercase().as_str() {
+                "direct" | "connected" | "interface" | "local" => Some("connected"),
+                "static" | "static-route" => Some("static"),
+                "ospf2" | "ospf2ase" | "ospf" => Some("ospf"),
+                "bgp" => Some("bgp"),
+                "rip" => Some("rip"),
+                _ => None,
+            };
+            if let Some(p) = sp {
+                let stmt = state.ensure_route_policy_stmt(&name, seq);
+                if !stmt.match_protocols.iter().any(|x| x == p) {
+                    stmt.match_protocols.push(p.to_string());
+                }
+            }
         }
         ["action", "localpref", val, ..] => {
             if let Ok(lp) = val.parse::<u32>() {

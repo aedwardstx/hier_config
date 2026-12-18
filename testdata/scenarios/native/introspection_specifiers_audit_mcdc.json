@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "introspection_specifiers_audit_mcdc",
   "description": "Multi-vendor 4-device enterprise campus/WAN (Cisco IOS + Arista EOS + Cisco NX-OS + Juniper Junos) exercising every introspection, specifier, routing-session, unknowns, and audit question with deliberate outliers, same-name structure diffs, and 2 MC/DC perturbations.",
   "provenance": {

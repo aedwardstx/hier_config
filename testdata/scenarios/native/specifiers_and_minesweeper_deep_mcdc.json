@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "specifiers_and_minesweeper_deep_mcdc",
   "description": "4-router IOS diamond topology exercising deep Batfish specifier grammar, Minesweeper symbolic/concrete route-policy verification, all 12 newly wired questions, and 2 MC/DC perturbations.",
   "provenance": {

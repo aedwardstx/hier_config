@@ -176,6 +176,10 @@ pub fn resolve_network_object_group_v4_with_resolutions(
     name: &str,
     resolutions: Option<&RuntimeResolutions>,
 ) -> Vec<IrIpv4Prefix> {
+    if let Some(base) = name.strip_prefix('!') {
+        let pos = resolve_network_object_group_v4_with_resolutions(config, base, resolutions);
+        return complement_ipv4_prefixes(&pos);
+    }
     resolve_network_object_group_with_resolutions(config, name, resolutions)
         .into_iter()
         .filter_map(|p| match p {
@@ -183,6 +187,52 @@ pub fn resolve_network_object_group_v4_with_resolutions(
             IrIpPrefix::V6(_) => None,
         })
         .collect()
+}
+
+fn complement_ipv4_prefixes(excluded: &[IrIpv4Prefix]) -> Vec<IrIpv4Prefix> {
+    fn subtract_v4(cur_net: u32, cur_len: u8, excl: &[IrIpv4Prefix], out: &mut Vec<IrIpv4Prefix>) {
+        let cur_mask = if cur_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - cur_len)
+        };
+        let cur_hi = cur_net | !cur_mask;
+        let mut covered = false;
+        let mut overlaps = false;
+        for p in excl {
+            let cp = p.canonical();
+            let pm = if cp.prefix_len() == 0 {
+                0
+            } else {
+                u32::MAX << (32 - cp.prefix_len())
+            };
+            let p_lo = cp.addr().to_bits();
+            let p_hi = p_lo | !pm;
+            if p_lo <= cur_net && cur_hi <= p_hi {
+                covered = true;
+                break;
+            }
+            if p_lo <= cur_hi && cur_net <= p_hi {
+                overlaps = true;
+            }
+        }
+        if covered {
+            return;
+        }
+        if !overlaps || cur_len == 32 {
+            if let Ok(pfx) = IrIpv4Prefix::new(Ipv4Addr::from_bits(cur_net), cur_len) {
+                out.push(pfx);
+            }
+            return;
+        }
+        let next_len = cur_len + 1;
+        let bit = 1u32 << (32 - next_len);
+        subtract_v4(cur_net, next_len, excl, out);
+        subtract_v4(cur_net | bit, next_len, excl, out);
+    }
+    let mut out = Vec::new();
+    subtract_v4(0, 0, excluded, &mut out);
+    out
 }
 
 /// Cycle-safely expands all `src_object_group`, `dst_object_group`, and
@@ -300,6 +350,10 @@ pub fn resolve_network_object_group_v6_with_resolutions(
     name: &str,
     resolutions: Option<&RuntimeResolutions>,
 ) -> Vec<IrIpv6Prefix> {
+    if let Some(base) = name.strip_prefix('!') {
+        let pos = resolve_network_object_group_v6_with_resolutions(config, base, resolutions);
+        return complement_ipv6_prefixes(&pos);
+    }
     resolve_network_object_group_with_resolutions(config, name, resolutions)
         .into_iter()
         .filter_map(|p| match p {
@@ -307,6 +361,52 @@ pub fn resolve_network_object_group_v6_with_resolutions(
             IrIpPrefix::V4(_) => None,
         })
         .collect()
+}
+
+fn complement_ipv6_prefixes(excluded: &[IrIpv6Prefix]) -> Vec<IrIpv6Prefix> {
+    fn subtract_v6(cur_net: u128, cur_len: u8, excl: &[IrIpv6Prefix], out: &mut Vec<IrIpv6Prefix>) {
+        let cur_mask = if cur_len == 0 {
+            0
+        } else {
+            u128::MAX << (128 - cur_len)
+        };
+        let cur_hi = cur_net | !cur_mask;
+        let mut covered = false;
+        let mut overlaps = false;
+        for p in excl {
+            let cp = p.canonical();
+            let pm = if cp.prefix_len() == 0 {
+                0
+            } else {
+                u128::MAX << (128 - cp.prefix_len())
+            };
+            let p_lo = cp.addr().to_bits();
+            let p_hi = p_lo | !pm;
+            if p_lo <= cur_net && cur_hi <= p_hi {
+                covered = true;
+                break;
+            }
+            if p_lo <= cur_hi && cur_net <= p_hi {
+                overlaps = true;
+            }
+        }
+        if covered {
+            return;
+        }
+        if !overlaps || cur_len == 128 {
+            if let Ok(pfx) = IrIpv6Prefix::new(Ipv6Addr::from_bits(cur_net), cur_len) {
+                out.push(pfx);
+            }
+            return;
+        }
+        let next_len = cur_len + 1;
+        let bit = 1u128 << (128 - next_len);
+        subtract_v6(cur_net, next_len, excl, out);
+        subtract_v6(cur_net | bit, next_len, excl, out);
+    }
+    let mut out = Vec::new();
+    subtract_v6(0, 0, excluded, &mut out);
+    out
 }
 
 fn collect_network_group_ip<'a>(
@@ -415,12 +515,12 @@ pub fn apply_concrete_nat(
         if direction == NatDirection::Destination
             && rule.direction == NatDirection::Source
             && rule.reversible
-            && reversible_rule_in_scope(rule, vrf, iface)
+            && reversible_rule_in_scope(config, rule, vrf, iface)
             && let Some(rev) = apply_reversible_inbound_dnat_concrete(config, rule, iface, flow)
         {
             return Some(rev);
         }
-        if !rule_in_scope(rule, vrf, iface, direction) {
+        if !rule_in_scope(config, rule, vrf, iface, direction) {
             continue;
         }
         if !nat_rule_matches_concrete(config, rule, iface, flow) {
@@ -509,7 +609,7 @@ pub fn partition_symbolic_nat(
         if direction == NatDirection::Destination
             && rule.direction == NatDirection::Source
             && rule.reversible
-            && reversible_rule_in_scope(rule, vrf, iface)
+            && reversible_rule_in_scope(config, rule, vrf, iface)
         {
             for (rev_match_bdd, inside_target, rewrite_prefix_len) in
                 compile_reversible_inbound_dnat_partitions(arena, config, rule, iface)?
@@ -539,7 +639,7 @@ pub fn partition_symbolic_nat(
             }
             continue;
         }
-        if !rule_in_scope(rule, vrf, iface, direction) {
+        if !rule_in_scope(config, rule, vrf, iface, direction) {
             continue;
         }
         let Some(target_prefix) = resolve_nat_target_prefix(config, rule) else {
@@ -738,7 +838,7 @@ pub(crate) fn partition_symbolic_nat_all_cached(
         if direction == NatDirection::Destination
             && rule.direction == NatDirection::Source
             && rule.reversible
-            && reversible_rule_in_scope(rule, vrf, iface)
+            && reversible_rule_in_scope(config, rule, vrf, iface)
             && may_have_v4
         {
             apply_reversible_inbound_dnat_partitions(
@@ -751,7 +851,7 @@ pub(crate) fn partition_symbolic_nat_all_cached(
             )?;
             continue;
         }
-        if !rule_in_scope(rule, vrf, iface, direction) {
+        if !rule_in_scope(config, rule, vrf, iface, direction) {
             continue;
         }
         let Some(target_prefix) = resolve_nat_target_ip_prefix(config, rule) else {
@@ -1272,7 +1372,30 @@ fn compile_pbr_entry_match_cached(
     Ok(acc)
 }
 
-fn rule_in_scope(rule: &NatRule, vrf: &str, iface: Option<&str>, direction: NatDirection) -> bool {
+fn nat_iface_or_zone_matches(
+    config: &NeutralConfig,
+    rule_iface: &str,
+    iface: Option<&str>,
+) -> bool {
+    let Some(ifn) = iface else {
+        return false;
+    };
+    if ifn == rule_iface {
+        return true;
+    }
+    config
+        .security_zones
+        .get(rule_iface)
+        .is_some_and(|z| z.interfaces.contains(ifn))
+}
+
+fn rule_in_scope(
+    config: &NeutralConfig,
+    rule: &NatRule,
+    vrf: &str,
+    iface: Option<&str>,
+    direction: NatDirection,
+) -> bool {
     if rule.direction != direction {
         return false;
     }
@@ -1282,21 +1405,26 @@ fn rule_in_scope(rule: &NatRule, vrf: &str, iface: Option<&str>, direction: NatD
     if rule
         .interface
         .as_deref()
-        .is_some_and(|ri| iface != Some(ri))
+        .is_some_and(|ri| !nat_iface_or_zone_matches(config, ri, iface))
     {
         return false;
     }
     true
 }
 
-fn reversible_rule_in_scope(rule: &NatRule, vrf: &str, iface: Option<&str>) -> bool {
+fn reversible_rule_in_scope(
+    config: &NeutralConfig,
+    rule: &NatRule,
+    vrf: &str,
+    iface: Option<&str>,
+) -> bool {
     if rule.vrf.as_deref().is_some_and(|rv| rv != vrf) {
         return false;
     }
     if rule
         .interface
         .as_deref()
-        .is_some_and(|ri| iface != Some(ri))
+        .is_some_and(|ri| !nat_iface_or_zone_matches(config, ri, iface))
     {
         return false;
     }

@@ -833,6 +833,25 @@ impl BgpNeighbor {
     }
 }
 
+/// Unnumbered / RFC 5549 interface-scoped BGP neighbor (`neighbor interface <if> peer-group <pg>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BgpInterfaceNeighbor {
+    /// Local routed interface name on which BGP unnumbered peering runs.
+    pub interface: String,
+    /// Optional peer-group template inherited by this interface neighbor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_group: Option<String>,
+    /// Optional explicit remote ASN (`None` when inherited or `remote_as_external == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_as: Option<u32>,
+    /// Whether `remote-as external` is configured (matches any peer ASN != `local_as`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_as_external: bool,
+    /// Whether RFC 5549 IPv4-over-IPv6 extended next-hop is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extended_nexthop: bool,
+}
+
 /// Vendor-neutral BGP routing process configuration.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -968,6 +987,21 @@ pub struct BgpProcess {
     /// Optional per-`network <prefix> route-map <name>` policies keyed by canonical prefix.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub network_policies: BTreeMap<IpPrefix, String>,
+    /// Aggregate prefixes configured with `advertise-only` (advertised to peers without installing a local Null0 discard route).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub advertise_only_aggregates: BTreeSet<IpPrefix>,
+    /// Whether `aggregate-address` matches contributors in the active main RIB in addition to BGP Loc-RIB (Arista EOS semantics).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aggregate_from_main_rib: bool,
+    /// Whether referencing an undefined `route-map` on a neighbor permits routes rather than denying them (Arista EOS semantics, LV#2/LV#3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undefined_route_map_permits: bool,
+    /// Whether `no bgp network import-check` is configured (originates `network` statements without requiring a RIB match).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_import_check_disabled: bool,
+    /// Interface-scoped BGP unnumbered neighbors keyed by canonical interface name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_neighbors: BTreeMap<String, BgpInterfaceNeighbor>,
 }
 
 impl BgpProcess {
@@ -1018,6 +1052,11 @@ impl BgpProcess {
             default_local_weight: None,
             default_aggregate_origin: None,
             network_policies: BTreeMap::new(),
+            advertise_only_aggregates: BTreeSet::new(),
+            aggregate_from_main_rib: false,
+            undefined_route_map_permits: false,
+            network_import_check_disabled: false,
+            interface_neighbors: BTreeMap::new(),
         }
     }
 
@@ -1102,6 +1141,12 @@ impl CommunityList {
                     formatted_owned.as_str()
                 }
             };
+            let numeric_owned: String = route_communities
+                .iter()
+                .map(|c| well_known_community_numeric(c).unwrap_or(c.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let has_numeric_alias = numeric_owned != formatted;
             for entry in &self.entries {
                 if entry.communities.is_empty() {
                     continue;
@@ -1112,7 +1157,10 @@ impl CommunityList {
                         && ((single.starts_with('^') && single.ends_with('$'))
                             || !single.bytes().any(|b| b.is_ascii_whitespace()))
                     {
-                        if matches_as_path_regex_formatted(single, formatted) {
+                        if matches_as_path_regex_formatted(single, formatted)
+                            || (has_numeric_alias
+                                && matches_as_path_regex_formatted(single, &numeric_owned))
+                        {
                             return entry.action == AclAction::Permit;
                         }
                         continue;
@@ -1120,9 +1168,11 @@ impl CommunityList {
                 }
                 let terms = split_expanded_community_terms(&entry.communities);
                 if !terms.is_empty()
-                    && terms
-                        .iter()
-                        .all(|term| matches_as_path_regex_formatted(term, formatted))
+                    && terms.iter().all(|term| {
+                        matches_as_path_regex_formatted(term, formatted)
+                            || (has_numeric_alias
+                                && matches_as_path_regex_formatted(term, &numeric_owned))
+                    })
                 {
                     return entry.action == AclAction::Permit;
                 }
@@ -1134,13 +1184,43 @@ impl CommunityList {
                 && entry
                     .communities
                     .iter()
-                    .all(|c| route_communities.contains(c))
+                    .all(|c| route_communities_contain_equiv(route_communities, c))
             {
                 return entry.action == AclAction::Permit;
             }
         }
         false
     }
+}
+
+const fn well_known_community_numeric(comm: &str) -> Option<&'static str> {
+    if comm.eq_ignore_ascii_case("no-export") || comm.eq_ignore_ascii_case("no_export") {
+        Some("65535:65281")
+    } else if comm.eq_ignore_ascii_case("no-advertise") || comm.eq_ignore_ascii_case("no_advertise")
+    {
+        Some("65535:65282")
+    } else if comm.eq_ignore_ascii_case("no-export-subconfed")
+        || comm.eq_ignore_ascii_case("no_export_subconfed")
+        || comm.eq_ignore_ascii_case("local-as")
+    {
+        Some("65535:65283")
+    } else if comm.eq_ignore_ascii_case("no-peer") {
+        Some("65535:65284")
+    } else if comm.eq_ignore_ascii_case("graceful-shutdown") || comm.eq_ignore_ascii_case("gshut") {
+        Some("65535:0")
+    } else {
+        None
+    }
+}
+
+fn route_communities_contain_equiv(route_communities: &BTreeSet<String>, target: &str) -> bool {
+    if route_communities.contains(target) {
+        return true;
+    }
+    let target_num = well_known_community_numeric(target).unwrap_or(target);
+    route_communities
+        .iter()
+        .any(|c| well_known_community_numeric(c).unwrap_or(c.as_str()) == target_num)
 }
 
 fn matches_expanded_extcommunity_entries(
@@ -1844,6 +1924,78 @@ fn parse_negated_policy_ref(raw: &str) -> (&str, bool) {
     }
 }
 
+/// Evaluates an ordered policy chain with an explicit initial chain-level
+/// default action (e.g. Junos BGP protocol default `Some(Permit)` for BGP routes).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_policy_chain_with_default(
+    policy_names: &[String],
+    ctx: &mut RoutePolicyContext,
+    prefix_lists: &BTreeMap<String, PrefixList>,
+    community_lists: &BTreeMap<String, CommunityList>,
+    as_path_lists: &BTreeMap<String, AsPathAccessList>,
+    ipv4_acls: &BTreeMap<String, IpAccessList>,
+    all_policies: &BTreeMap<String, RoutePolicy>,
+    next_hop_interface: Option<&str>,
+    initial_default: Option<RoutePolicyAction>,
+) -> bool {
+    let empty_v6 = BTreeMap::new();
+    let mut chain_default_action = initial_default;
+    evaluate_policy_chain_inner(
+        policy_names,
+        ctx,
+        prefix_lists,
+        community_lists,
+        as_path_lists,
+        ipv4_acls,
+        &empty_v6,
+        all_policies,
+        next_hop_interface,
+        false,
+        &mut chain_default_action,
+        0,
+    )
+}
+
+/// Evaluates `policy` with an explicit initial chain-level default action.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_route_policy_full_with_default(
+    policy: &RoutePolicy,
+    ctx: &mut RoutePolicyContext,
+    prefix_lists: &BTreeMap<String, PrefixList>,
+    community_lists: &BTreeMap<String, CommunityList>,
+    as_path_lists: &BTreeMap<String, AsPathAccessList>,
+    ipv4_acls: &BTreeMap<String, IpAccessList>,
+    all_policies: &BTreeMap<String, RoutePolicy>,
+    next_hop_interface: Option<&str>,
+    initial_default: Option<RoutePolicyAction>,
+) -> bool {
+    let empty_v6 = BTreeMap::new();
+    let mut chain_default_action = initial_default;
+    let outcome = evaluate_route_policy_outcome_inner(
+        policy,
+        ctx,
+        prefix_lists,
+        community_lists,
+        as_path_lists,
+        ipv4_acls,
+        &empty_v6,
+        all_policies,
+        next_hop_interface,
+        false,
+        &mut chain_default_action,
+        0,
+    );
+    match outcome {
+        PolicyOutcome::Permit => true,
+        PolicyOutcome::Deny => false,
+        PolicyOutcome::Fallthrough => {
+            matches!(chain_default_action, Some(RoutePolicyAction::Permit))
+        }
+    }
+}
+
 /// Evaluates an ordered policy chain (e.g. Junos `export [ p1 p2 ]`) with
 /// optional route `next_hop_interface` context for `match interface`.
 #[must_use]
@@ -1858,21 +2010,16 @@ pub fn evaluate_policy_chain_with_interface(
     all_policies: &BTreeMap<String, RoutePolicy>,
     next_hop_interface: Option<&str>,
 ) -> bool {
-    let empty_v6 = BTreeMap::new();
-    let mut chain_default_action = None;
-    evaluate_policy_chain_inner(
+    evaluate_policy_chain_with_default(
         policy_names,
         ctx,
         prefix_lists,
         community_lists,
         as_path_lists,
         ipv4_acls,
-        &empty_v6,
         all_policies,
         next_hop_interface,
-        false,
-        &mut chain_default_action,
-        0,
+        None,
     )
 }
 
@@ -2121,19 +2268,6 @@ fn evaluate_route_policy_outcome_inner(
             idx += 1;
             continue;
         }
-        if !statement_matches_context(
-            stmt,
-            ctx,
-            prefix_lists,
-            community_lists,
-            as_path_lists,
-            ipv4_acls,
-            ipv6_acls,
-            next_hop_interface,
-        ) {
-            idx += 1;
-            continue;
-        }
         if !stmt.match_policies.is_empty()
             && !evaluate_statement_match_policies(
                 &stmt.match_policies,
@@ -2153,6 +2287,19 @@ fn evaluate_route_policy_outcome_inner(
             idx += 1;
             continue;
         }
+        if !statement_matches_context(
+            stmt,
+            ctx,
+            prefix_lists,
+            community_lists,
+            as_path_lists,
+            ipv4_acls,
+            ipv6_acls,
+            next_hop_interface,
+        ) {
+            idx += 1;
+            continue;
+        }
         if !stmt.fallthrough && stmt.action == RoutePolicyAction::Deny {
             return PolicyOutcome::Deny;
         }
@@ -2161,6 +2308,9 @@ fn evaluate_route_policy_outcome_inner(
             *chain_default_action = Some(def_act);
         }
         if stmt.fallthrough {
+            if stmt.continue_seq == Some(u32::MAX) {
+                return PolicyOutcome::Fallthrough;
+            }
             idx += 1;
             continue;
         }
@@ -2211,6 +2361,172 @@ fn statement_rejected_for_non_bgp(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn evaluate_single_subroutine(
+    raw_callee: &str,
+    ctx: &mut RoutePolicyContext,
+    prefix_lists: &BTreeMap<String, PrefixList>,
+    community_lists: &BTreeMap<String, CommunityList>,
+    as_path_lists: &BTreeMap<String, AsPathAccessList>,
+    ipv4_acls: &BTreeMap<String, IpAccessList>,
+    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
+    all_policies: &BTreeMap<String, RoutePolicy>,
+    next_hop_interface: Option<&str>,
+    reject_bgp_only_matches: bool,
+    chain_default_action: &mut Option<RoutePolicyAction>,
+    depth: usize,
+) -> bool {
+    let (name, negated) = parse_negated_policy_ref(raw_callee);
+    let Some(pol) = all_policies.get(name) else {
+        return false;
+    };
+    let mut sub_default: Option<RoutePolicyAction> = None;
+    let outcome = evaluate_route_policy_outcome_inner(
+        pol,
+        ctx,
+        prefix_lists,
+        community_lists,
+        as_path_lists,
+        ipv4_acls,
+        ipv6_acls,
+        all_policies,
+        next_hop_interface,
+        reject_bgp_only_matches,
+        &mut sub_default,
+        depth + 1,
+    );
+    if let Some(def_act) = sub_default {
+        *chain_default_action = Some(def_act);
+    }
+    let res = match outcome {
+        PolicyOutcome::Permit => true,
+        PolicyOutcome::Deny => false,
+        PolicyOutcome::Fallthrough => matches!(sub_default, Some(RoutePolicyAction::Permit)),
+    };
+    if negated { !res } else { res }
+}
+
+fn tokenize_policy_expr(expr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = expr.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            i += 1;
+        } else if c == '(' || c == ')' || c == '!' {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            out.push(c.to_string());
+            i += 1;
+        } else if (c == '&' || c == '|') && i + 1 < chars.len() && chars[i + 1] == c {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            out.push(format!("{c}{c}"));
+            i += 2;
+        } else {
+            cur.push(c);
+            i += 1;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn eval_policy_or_expr<F: FnMut(&str) -> bool>(
+    toks: &[String],
+    pos: &mut usize,
+    eval_atom: &mut F,
+) -> bool {
+    let mut lhs = eval_policy_and_expr(toks, pos, eval_atom);
+    while toks.get(*pos).map(String::as_str) == Some("||") {
+        *pos += 1;
+        if lhs {
+            skip_policy_and_expr(toks, pos);
+        } else {
+            lhs = eval_policy_and_expr(toks, pos, eval_atom);
+        }
+    }
+    lhs
+}
+
+fn eval_policy_and_expr<F: FnMut(&str) -> bool>(
+    toks: &[String],
+    pos: &mut usize,
+    eval_atom: &mut F,
+) -> bool {
+    let mut lhs = eval_policy_unary_expr(toks, pos, eval_atom);
+    while toks.get(*pos).map(String::as_str) == Some("&&") {
+        *pos += 1;
+        if lhs {
+            lhs = eval_policy_unary_expr(toks, pos, eval_atom);
+        } else {
+            skip_policy_unary_expr(toks, pos);
+        }
+    }
+    lhs
+}
+
+fn eval_policy_unary_expr<F: FnMut(&str) -> bool>(
+    toks: &[String],
+    pos: &mut usize,
+    eval_atom: &mut F,
+) -> bool {
+    let Some(tok) = toks.get(*pos) else {
+        return false;
+    };
+    if tok == "!" {
+        *pos += 1;
+        return !eval_policy_unary_expr(toks, pos, eval_atom);
+    }
+    if tok == "(" {
+        *pos += 1;
+        let v = eval_policy_or_expr(toks, pos, eval_atom);
+        if toks.get(*pos).map(String::as_str) == Some(")") {
+            *pos += 1;
+        }
+        return v;
+    }
+    *pos += 1;
+    eval_atom(tok)
+}
+
+fn skip_policy_and_expr(toks: &[String], pos: &mut usize) {
+    skip_policy_unary_expr(toks, pos);
+    while toks.get(*pos).map(String::as_str) == Some("&&") {
+        *pos += 1;
+        skip_policy_unary_expr(toks, pos);
+    }
+}
+
+fn skip_policy_unary_expr(toks: &[String], pos: &mut usize) {
+    while toks.get(*pos).map(String::as_str) == Some("!") {
+        *pos += 1;
+    }
+    if toks.get(*pos).map(String::as_str) == Some("(") {
+        *pos += 1;
+        let mut depth = 1usize;
+        while *pos < toks.len() && depth > 0 {
+            if toks[*pos] == "(" {
+                depth += 1;
+            } else if toks[*pos] == ")" {
+                depth -= 1;
+            }
+            *pos += 1;
+        }
+    } else if *pos < toks.len() {
+        *pos += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn evaluate_statement_match_policies(
     match_policies: &[String],
     ctx: &mut RoutePolicyContext,
@@ -2225,28 +2541,49 @@ fn evaluate_statement_match_policies(
     chain_default_action: &mut Option<RoutePolicyAction>,
     depth: usize,
 ) -> bool {
-    let mut sub_ctx = ctx.clone();
-    let mut sub_default_action = None;
-    let sub_ok = evaluate_policy_chain_inner(
-        match_policies,
-        &mut sub_ctx,
-        prefix_lists,
-        community_lists,
-        as_path_lists,
-        ipv4_acls,
-        ipv6_acls,
-        all_policies,
-        next_hop_interface,
-        reject_bgp_only_matches,
-        &mut sub_default_action,
-        depth + 1,
-    );
-    if !sub_ok {
+    if depth >= MAX_POLICY_CALL_DEPTH {
         return false;
     }
-    *ctx = sub_ctx;
-    if let Some(def_act) = sub_default_action {
-        *chain_default_action = Some(def_act);
+    for item in match_policies {
+        let ok = if let Some(expr) = item.strip_prefix("expr:") {
+            let toks = tokenize_policy_expr(expr);
+            let mut pos = 0;
+            let mut eval_atom = |name: &str| {
+                evaluate_single_subroutine(
+                    name,
+                    ctx,
+                    prefix_lists,
+                    community_lists,
+                    as_path_lists,
+                    ipv4_acls,
+                    ipv6_acls,
+                    all_policies,
+                    next_hop_interface,
+                    reject_bgp_only_matches,
+                    chain_default_action,
+                    depth,
+                )
+            };
+            eval_policy_or_expr(&toks, &mut pos, &mut eval_atom)
+        } else {
+            evaluate_single_subroutine(
+                item,
+                ctx,
+                prefix_lists,
+                community_lists,
+                as_path_lists,
+                ipv4_acls,
+                ipv6_acls,
+                all_policies,
+                next_hop_interface,
+                reject_bgp_only_matches,
+                chain_default_action,
+                depth,
+            )
+        };
+        if !ok {
+            return false;
+        }
     }
     true
 }
@@ -2508,7 +2845,13 @@ fn apply_scalar_mutations(
     if let Some(w) = stmt.set_weight {
         ctx.weight = Some(w);
     }
-    if let Some(lp) = stmt.set_local_preference {
+    if let Some(op) = stmt.set_local_preference_op {
+        ctx.local_preference = match op {
+            MetricOp::Set(v) => v,
+            MetricOp::Add(v) => ctx.local_preference.saturating_add(v),
+            MetricOp::Subtract(v) => ctx.local_preference.saturating_sub(v),
+        };
+    } else if let Some(lp) = stmt.set_local_preference {
         ctx.local_preference = lp;
     }
     if let Some(op) = stmt.set_metric_op {

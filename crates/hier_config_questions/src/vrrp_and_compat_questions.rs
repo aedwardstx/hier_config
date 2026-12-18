@@ -758,7 +758,7 @@ impl OspfEdgesQuestion {
 // ---------------------------------------------------------------------------
 
 /// Batfish-analogous `layer3Edges` question delegating to
-/// [`EdgesQuestion::new(EdgeType::Layer3)`] with separate `nodes` (`node1`)
+/// [`EdgesQuestion::new`] (`EdgeType::Layer3`) with separate `nodes` (`node1`)
 /// and `remote_nodes` (`node2`) endpoint filters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layer3EdgesQuestion {

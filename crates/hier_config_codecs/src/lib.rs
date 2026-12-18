@@ -45,7 +45,8 @@ pub use firewall_manager::{
     PanoramaDeviceGroup, PanoramaExport, PanoramaManagedDevice, PanoramaSecurityRule,
     PanoramaServiceObject, flatten_fortimanager_all, flatten_fortimanager_device,
     flatten_fortimanager_device_with_base, flatten_panorama_all, flatten_panorama_device,
-    flatten_panorama_device_with_base, parse_fortimanager_adom_json, parse_panorama_export_json,
+    flatten_panorama_device_vsys, flatten_panorama_device_with_base, flatten_panorama_ha_xml_pair,
+    parse_fortimanager_adom_json, parse_panorama_export_json, parse_panorama_export_xml,
 };
 pub use frr_cumulus_codecs::parse_frr_cumulus_sonic_config;
 pub use lb_codecs::{
@@ -53,8 +54,9 @@ pub use lb_codecs::{
     parse_f5_bigip_lb, parse_haproxy_lb, parse_lb_config,
 };
 pub use linux_codecs::{
-    LinuxParseError, emit_linux_network_config, format_tc_rate, parse_dscp_value,
-    parse_linux_network_config, parse_linux_network_config_into, parse_tc_rate_bps,
+    LinuxParseError, emit_linux_network_config, emit_nftables_ruleset, format_tc_rate,
+    parse_dscp_value, parse_linux_network_config, parse_linux_network_config_into,
+    parse_tc_rate_bps,
 };
 pub use openconfig_codecs::{
     OpenConfigError, emit_openconfig_json, parse_openconfig_json, parse_openconfig_json_into,

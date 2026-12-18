@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "cisco_ios_nxos_xr_exhaustive_mcdc",
   "description": "Exhaustive 5-device Cisco IOS, NX-OS, IOS-XR + Arista EOS & Juniper Junos peer scenario with cross-vendor render_targets exercising BGP peer-groups/neighbor flags/confed/listen-range/redistribute/VRF AFs, OSPF advanced areas/ranges/virtual-links/distance/redistribute, IS-IS process & interface knobs, EIGRP seed metrics & redistribution, static route options & IPv4/IPv6 VRF routes, numbered & named ACLs (all L4 ports, TCP flags, ICMP types), route-maps & RPL conditions/actions, track objects, secrets, VLAN rewrites, tunnels, NVE/VXLAN/MLAG/vPC, HSRP/VRRP, rib-groups & VRF leaking, plus 2 MC/DC perturbations.",
   "provenance": {

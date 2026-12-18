@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "cisco_ios_igp_vrf_pbr_mcdc",
   "description": "4-router Cisco IOS enterprise core exercising IS-IS, RIP, EIGRP (with default-metric and BGP redistribution), OSPF (stub, NSSA, virtual-link, area range, default-information originate, summary-address), OSPFv3, BGPv4/v6 with confederation and dynamic listen-range, VRF with route-targets, PBR, track objects, HSRP/VRRP, AAA/SNMP, and MC/DC perturbations.",
   "provenance": {

@@ -146,6 +146,7 @@ fn mlag_peer_link_merges_member_lag_broadcast_domains() {
         peer_address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
         peer_link: Some("Port-Channel1000".to_string()),
         member_lags: BTreeMap::from([(10, "Port-Channel10".to_string())]),
+        ..MlagDomain::default()
     });
 
     let mut leaf2 = NeutralConfig::new();
@@ -167,6 +168,7 @@ fn mlag_peer_link_merges_member_lag_broadcast_domains() {
         peer_address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
         peer_link: Some("Port-Channel1000".to_string()),
         member_lags: BTreeMap::from([(10, "Port-Channel10".to_string())]),
+        ..MlagDomain::default()
     });
 
     let mut l1 = Layer1Topology::new();

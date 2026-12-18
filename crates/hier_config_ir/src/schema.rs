@@ -246,6 +246,9 @@ pub struct NeutralInterface {
     /// Optional per-interface BFD liveness detection settings (#9736).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bfd: Option<InterfaceBfdConfig>,
+    /// Optional donor interface name for IPv4 unnumbered interfaces (`ip unnumbered` / `ip address unnumbered`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unnumbered_donor: Option<String>,
 }
 
 /// EVPN Ethernet Segment Identifier (ESI) configuration on an aggregated interface.
@@ -314,6 +317,7 @@ impl NeutralInterface {
             bandwidth_kbps: None,
             snmp_trap_link_status: None,
             bfd: None,
+            unnumbered_donor: None,
         }
     }
 }
@@ -700,6 +704,9 @@ pub struct RoutePolicyStatement {
     /// Source routing protocols matched by this statement (`match source-protocol ...`, #2070).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_source_protocols: Vec<RouteSourceProtocol>,
+    /// Optional relative or absolute `local-preference` operation (`add` / `subtract` / `set`, #8172).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_local_preference_op: Option<MetricOp>,
 }
 
 impl RoutePolicyStatement {
@@ -751,6 +758,7 @@ impl RoutePolicyStatement {
             clear_communities: false,
             match_metric: None,
             match_source_protocols: Vec::new(),
+            set_local_preference_op: None,
         }
     }
 }
@@ -1135,6 +1143,79 @@ pub struct NeutralConfig {
     /// Named vendor-independent BFD profiles (`bfd-template` / `bfd profile`) keyed by profile name (#9736).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bfd_profiles: BTreeMap<String, BfdProfile>,
+    /// Arista EOS Virtual ARP (VARP) global virtual-router MAC address (`ip virtual-router mac-address`, #7863).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varp_virtual_router_mac: Option<String>,
+    /// Per-vendor read-modify-write route-policy semantics populated by platform codecs (#8853).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_vendor_semantics: Option<PolicyVendorSemantics>,
+}
+
+/// Per-vendor read-modify-write semantics for multi-term BGP route policies
+/// (`continue`, `next term`, `call_policy`, and policy chains, #8853).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum PolicyVendorSemantics {
+    /// Mutate-in-place / read-intermediate semantics (Junos `next term`, Cisco
+    /// IOS-XR RPL, FRR): subsequent `match` clauses and read-modify-write actions
+    /// observe mutations performed by earlier terms.
+    #[default]
+    ReadIntermediate,
+    /// Cisco IOS / Arista EOS / NX-OS `route-map ... continue` semantics:
+    /// subsequent `match` clauses evaluate against the **original** input route,
+    /// while write actions accumulate into the output route.
+    ReadOriginalMatches,
+    /// Full read-original semantics: both subsequent `match` clauses and
+    /// read-modify-write actions (additive/delete communities, relative LP/MED
+    /// updates, AS-path prepends) read from the original input route.
+    ReadOriginalAll,
+}
+
+impl PolicyVendorSemantics {
+    /// Junos `policy-statement` semantics (`ReadIntermediate`).
+    #[must_use]
+    pub const fn junos() -> Self {
+        Self::ReadIntermediate
+    }
+
+    /// Cisco IOS-XR RPL semantics (`ReadIntermediate`).
+    #[must_use]
+    pub const fn cisco_xr() -> Self {
+        Self::ReadIntermediate
+    }
+
+    /// Cisco IOS `route-map ... continue` semantics (`ReadOriginalMatches`).
+    #[must_use]
+    pub const fn cisco_ios() -> Self {
+        Self::ReadOriginalMatches
+    }
+
+    /// Arista EOS `route-map ... continue` semantics (`ReadOriginalMatches`).
+    #[must_use]
+    pub const fn arista_eos() -> Self {
+        Self::ReadOriginalMatches
+    }
+
+    /// Cisco NX-OS `route-map ... continue` semantics (`ReadOriginalMatches`).
+    #[must_use]
+    pub const fn cisco_nxos() -> Self {
+        Self::ReadOriginalMatches
+    }
+
+    /// Returns `true` if `match` clauses read the original input route rather than
+    /// intermediate mutations.
+    #[must_use]
+    pub const fn matches_read_original(self) -> bool {
+        matches!(self, Self::ReadOriginalMatches | Self::ReadOriginalAll)
+    }
+
+    /// Returns `true` if read-modify-write actions read the original input route
+    /// rather than intermediate mutations.
+    #[must_use]
+    pub const fn writes_read_original(self) -> bool {
+        matches!(self, Self::ReadOriginalAll)
+    }
 }
 
 /// VLAN Trunking Protocol (VTP) operating mode on Cisco/compatible switches.
@@ -1339,6 +1420,9 @@ impl NeutralConfig {
             proc.networks.shrink_to_fit();
         }
         self.ospfv3_processes.shrink_to_fit();
+        for proc in &mut self.ospfv3_processes {
+            proc.summary_addresses.shrink_to_fit();
+        }
         for rg in self.rib_groups.values_mut() {
             rg.target_vrfs.shrink_to_fit();
         }
@@ -1389,6 +1473,9 @@ impl NeutralConfig {
         }
         for pool in self.lb_pools.values_mut() {
             pool.members.shrink_to_fit();
+        }
+        for vs in self.virtual_servers.values_mut() {
+            vs.snat_pool_ips.shrink_to_fit();
         }
         for group in self.application_groups.values_mut() {
             group.members.shrink_to_fit();

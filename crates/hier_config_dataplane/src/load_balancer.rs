@@ -69,6 +69,8 @@ pub struct SymbolicLbBranch {
     pub rewrite_dst_port: Option<u16>,
     /// Translated source IP if SNAT was applied.
     pub snat_ip: Option<IpAddr>,
+    /// Full set of SNAT pool candidate IPs when a multi-IP SNAT pool is attached (#3243).
+    pub snat_pool_ips: Vec<IpAddr>,
     /// Resolved FIB action toward `member_ip`, or `None` if unroutable.
     pub fib_action: Option<FibAction>,
 }
@@ -372,6 +374,7 @@ pub fn partition_symbolic_lb(
                     member_ip: member.address,
                     rewrite_dst_port,
                     snat_ip: None,
+                    snat_pool_ips: Vec::new(),
                     fib_action: None,
                 });
                 continue;
@@ -379,12 +382,21 @@ pub fn partition_symbolic_lb(
 
             for action in actions {
                 let snat_ip = resolve_snat_ip(&device.model, vs.snat, action, member.address);
+                let snat_pool_ips: Vec<IpAddr> = if vs.snat_pool_ips.is_empty() {
+                    snat_ip.into_iter().collect()
+                } else {
+                    vs.snat_pool_ips
+                        .iter()
+                        .copied()
+                        .filter(|ip| ip.is_ipv6() == member.address.is_ipv6())
+                        .collect()
+                };
                 let transformed = symbolic_lb_rewrite(
                     arena,
                     branch_matched,
                     member.address,
                     rewrite_dst_port,
-                    snat_ip,
+                    &snat_pool_ips,
                 )?;
                 out.branches.push(SymbolicLbBranch {
                     matched: branch_matched,
@@ -392,6 +404,7 @@ pub fn partition_symbolic_lb(
                     member_ip: member.address,
                     rewrite_dst_port,
                     snat_ip,
+                    snat_pool_ips,
                     fib_action: Some(action.clone()),
                 });
             }
@@ -419,12 +432,21 @@ pub fn symbolic_lb_pullback(
     if branch.matched.is_false() || post_bdd.is_false() {
         return Ok(BddId::FALSE);
     }
-    let vars = lb_rewrite_vars(branch.member_ip, branch.rewrite_dst_port, branch.snat_ip);
+    let effective_snat_ips: Vec<IpAddr> = if branch.snat_pool_ips.is_empty() {
+        branch.snat_ip.into_iter().collect()
+    } else {
+        branch.snat_pool_ips.clone()
+    };
+    let vars = lb_rewrite_vars(
+        branch.member_ip,
+        branch.rewrite_dst_port,
+        &effective_snat_ips,
+    );
     let target_bdd = encode_lb_target(
         arena,
         branch.member_ip,
         branch.rewrite_dst_port,
-        branch.snat_ip,
+        &effective_snat_ips,
     )?;
     let restricted = arena.and(post_bdd, target_bdd)?;
     let lifted = arena.exists(restricted, &vars)?;
@@ -466,18 +488,18 @@ fn symbolic_lb_rewrite(
     flows: BddId,
     member_ip: IpAddr,
     rewrite_dst_port: Option<u16>,
-    snat_ip: Option<IpAddr>,
+    snat_ips: &[IpAddr],
 ) -> Result<BddId, BddLimitError> {
-    let vars = lb_rewrite_vars(member_ip, rewrite_dst_port, snat_ip);
+    let vars = lb_rewrite_vars(member_ip, rewrite_dst_port, snat_ips);
     let quantified = arena.exists(flows, &vars)?;
-    let target = encode_lb_target(arena, member_ip, rewrite_dst_port, snat_ip)?;
+    let target = encode_lb_target(arena, member_ip, rewrite_dst_port, snat_ips)?;
     arena.and(quantified, target)
 }
 
 fn lb_rewrite_vars(
     member_ip: IpAddr,
     rewrite_dst_port: Option<u16>,
-    snat_ip: Option<IpAddr>,
+    snat_ips: &[IpAddr],
 ) -> Vec<BddVar> {
     let ip_bits: u16 = if member_ip.is_ipv6() { 128 } else { 32 };
     let mut vars = Vec::with_capacity(usize::from(ip_bits) * 2 + 16);
@@ -487,7 +509,7 @@ fn lb_rewrite_vars(
     if rewrite_dst_port.is_some() {
         vars.extend(HeaderSpace::dst_port_vars());
     }
-    if let Some(sip) = snat_ip {
+    if let Some(&sip) = snat_ips.first() {
         let src_bits: u16 = if sip.is_ipv6() { 128 } else { 32 };
         for bit_idx in 0..src_bits {
             vars.push(HeaderSpace::src_ip_var(bit_idx));
@@ -500,16 +522,20 @@ fn encode_lb_target(
     arena: &mut BddArena,
     member_ip: IpAddr,
     rewrite_dst_port: Option<u16>,
-    snat_ip: Option<IpAddr>,
+    snat_ips: &[IpAddr],
 ) -> Result<BddId, BddLimitError> {
     let mut acc = encode_host_ip(arena, member_ip, false)?;
     if let Some(port) = rewrite_dst_port {
         let port_bdd = HeaderSpace::encode_dst_port_range(arena, PortRange::single(port))?;
         acc = arena.and(acc, port_bdd)?;
     }
-    if let Some(sip) = snat_ip {
-        let src_bdd = encode_host_ip(arena, sip, true)?;
-        acc = arena.and(acc, src_bdd)?;
+    if !snat_ips.is_empty() {
+        let mut snat_union = BddId::FALSE;
+        for &sip in snat_ips {
+            let src_bdd = encode_host_ip(arena, sip, true)?;
+            snat_union = arena.or(snat_union, src_bdd)?;
+        }
+        acc = arena.and(acc, snat_union)?;
     }
     Ok(acc)
 }

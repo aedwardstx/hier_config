@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "campus_legacy_codecs_exhaustive_mcdc",
   "description": "Exhaustive campus and legacy-carrier multi-vendor topology exercising lowering and emission branches across ARUBA_AOSCX, HP_PROCURVE, VYOS, HUAWEI_VRP, NOKIA_SRL, HP_COMWARE5, RUCKUS_FASTIRON, and NAC codecs (802.1X/AAA user roles, policy user, port-access authenticator, VSX/MC-LAG, STP MSTP/PVST/disabled, BGP neighbor policies, dotted-mask/tag/interface static routes, ProCurve named ACL ports/protocols/lt/gt/src_ports, VyOS bond/bridge/dummy/wg and egress firewalls) with 2 MC/DC perturbations.",
   "provenance": {

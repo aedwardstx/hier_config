@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "ospf_wan_edge_mcdc_matrix",
   "description": "Two Cisco IOS WAN edge routers over a /30 transit link verifying OSPF adjacency MC/DC single-condition flips under the 5x invariant multiplier.",
   "provenance": {

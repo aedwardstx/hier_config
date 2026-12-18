@@ -125,6 +125,9 @@ impl PlatformCodec for JuniperJunosCodec {
         }
 
         finalize_junos_state(state, &mut model, consumed);
+        if !model.route_policies.is_empty() {
+            model.policy_vendor_semantics = Some(hier_config_ir::PolicyVendorSemantics::junos());
+        }
         model.structure_references.sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
         });
@@ -220,6 +223,12 @@ struct JunosLowerState {
     isis: Option<JunosIsisBuilder>,
     /// BGP group builders keyed by group name.
     bgp_groups: BTreeMap<String, JunosBgpGroup>,
+    /// Per-VRF BGP group builders (`routing-instances <vrf> protocols bgp ...`).
+    vrf_bgp_groups: BTreeMap<String, BTreeMap<String, JunosBgpGroup>>,
+    /// Per-VRF router-id (`routing-instances <vrf> routing-options router-id <ip>`).
+    vrf_router_id: BTreeMap<String, Ipv4Addr>,
+    /// Per-VRF autonomous-system (`routing-instances <vrf> routing-options autonomous-system <asn>`).
+    vrf_autonomous_system: BTreeMap<String, u32>,
     /// Dynamic BGP peer ranges (`set protocols bgp group <g> allow <prefix>`).
     bgp_dynamic_ranges: Vec<BgpDynamicPeerRange>,
     /// Whether BGP multipath multiple-as (`multipath_relax`) is enabled.
@@ -383,6 +392,7 @@ struct PolicyTermBuilder {
     route_filters: Vec<JunosRouteFilterEntry>,
     prefix_list_filters: Vec<JunosPrefixListFilterEntry>,
     set_local_preference: Option<u32>,
+    set_local_preference_op: Option<MetricOp>,
     set_metric: Option<u32>,
     set_metric_op: Option<MetricOp>,
     set_metric_multiplier: Option<u32>,
@@ -399,6 +409,7 @@ struct PolicyTermBuilder {
     set_color2: Option<u32>,
     set_default_action: Option<RoutePolicyAction>,
     next_term: bool,
+    next_policy: bool,
     has_then_mutation: bool,
     has_unrecognized_line: bool,
     call_policy: Option<String>,
@@ -1798,7 +1809,7 @@ fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut Neutr
         })
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_routing_instance_tokens(
     raw_vrf_name: &str,
     rest: &[&str],
@@ -1851,6 +1862,25 @@ fn lower_routing_instance_tokens(
                         state
                             .static_defaults_resolve
                             .insert(vrf_name.to_string(), false);
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            if vrf_name != DEFAULT_VRF {
+                match rest {
+                    ["router-id", ip_s] => {
+                        if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
+                            state.vrf_router_id.insert(vrf_name.to_string(), ip);
+                        }
+                        return false;
+                    }
+                    ["autonomous-system", asn_s, ..] => {
+                        if let Ok(asn) = asn_s.parse::<u32>() {
+                            state
+                                .vrf_autonomous_system
+                                .insert(vrf_name.to_string(), asn);
+                        }
                         return false;
                     }
                     _ => {}
@@ -1923,6 +1953,15 @@ fn lower_routing_instance_tokens(
                 ensure_vrf(model, vrf_name);
             }
             lower_vrf_ospf_tokens(vrf_name, ospf_rest, model, state)
+        }
+        ["protocols", "bgp", bgp_rest @ ..] => {
+            if vrf_name == DEFAULT_VRF {
+                lower_bgp_tokens(bgp_rest, line_text, model, state)
+            } else {
+                ensure_vrf(model, vrf_name);
+                let _ = lower_vrf_bgp_tokens(vrf_name, bgp_rest, line_text, model, state);
+                false
+            }
         }
         ["vrf-target", ..] => {
             crate::ospf_vrf_codecs::lower_junos_vrf_target_tokens(vrf_name, rest, model)
@@ -2044,6 +2083,25 @@ fn lower_routing_options_tokens(
                 state
                     .static_defaults_resolve
                     .insert(vrf_name.to_string(), false);
+                return false;
+            }
+            _ => {}
+        }
+    }
+    if vrf_name != DEFAULT_VRF {
+        match rest {
+            ["router-id", ip_s] => {
+                if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
+                    state.vrf_router_id.insert(vrf_name.to_string(), ip);
+                }
+                return false;
+            }
+            ["autonomous-system", asn_s, ..] => {
+                if let Ok(asn) = asn_s.parse::<u32>() {
+                    state
+                        .vrf_autonomous_system
+                        .insert(vrf_name.to_string(), asn);
+                }
                 return false;
             }
             _ => {}
@@ -2471,6 +2529,9 @@ fn finalize_junos_state(
         state.vrf_ospf,
         &state.ospf_disabled_interfaces,
         state.bgp_groups,
+        state.vrf_bgp_groups,
+        &state.vrf_router_id,
+        &state.vrf_autonomous_system,
         model,
         consumed,
     );
@@ -4749,6 +4810,24 @@ fn lower_policy_statement_term(
             term.has_then_mutation = true;
             true
         }
+        ["then", "local-preference", "add", delta_s] => {
+            if let Ok(delta) = delta_s.parse::<u32>() {
+                term.set_local_preference_op = Some(MetricOp::Add(delta));
+                term.has_then_mutation = true;
+                true
+            } else {
+                false
+            }
+        }
+        ["then", "local-preference", "subtract", delta_s] => {
+            if let Ok(delta) = delta_s.parse::<u32>() {
+                term.set_local_preference_op = Some(MetricOp::Subtract(delta));
+                term.has_then_mutation = true;
+                true
+            } else {
+                false
+            }
+        }
         ["then", "local-preference", lp_s] => {
             if let Ok(lp) = lp_s.parse::<u32>() {
                 term.set_local_preference = Some(lp);
@@ -4870,6 +4949,10 @@ fn lower_policy_statement_term(
             term.next_term = true;
             true
         }
+        ["then", "next", "policy"] => {
+            term.next_policy = true;
+            true
+        }
         ["from", "policy", "(", "!", callee, ")"] | ["from", "policy", "!", callee] => {
             term.match_policies.push(format!("! {callee}"));
             model.structure_references.push(StructureRef {
@@ -4880,20 +4963,49 @@ fn lower_policy_statement_term(
             true
         }
         ["from", "policy", pol_toks @ ..] if !pol_toks.is_empty() => {
-            let mut any = false;
-            for &raw in pol_toks {
-                let cleaned = raw.trim_matches(|c| c == '[' || c == ']');
-                if !cleaned.is_empty() {
-                    term.match_policies.push(cleaned.to_string());
+            let joined = pol_toks.join(" ");
+            let is_expr = joined.contains("||") || joined.contains("&&") || joined.contains('(');
+            if is_expr {
+                term.match_policies.push(format!("expr:{joined}"));
+                let mut cur = String::new();
+                for ch in joined.chars() {
+                    if ch.is_whitespace() || matches!(ch, '(' | ')' | '!' | '&' | '|' | '[' | ']') {
+                        if !cur.is_empty() {
+                            model.structure_references.push(StructureRef {
+                                target: StructureId::new(StructureKind::RoutePolicy, &cur),
+                                context: format!("policy-statement {pol_name} term {term_name}"),
+                                line_text: Some(line_text.to_string()),
+                            });
+                            cur.clear();
+                        }
+                    } else {
+                        cur.push(ch);
+                    }
+                }
+                if !cur.is_empty() {
                     model.structure_references.push(StructureRef {
-                        target: StructureId::new(StructureKind::RoutePolicy, cleaned),
+                        target: StructureId::new(StructureKind::RoutePolicy, &cur),
                         context: format!("policy-statement {pol_name} term {term_name}"),
                         line_text: Some(line_text.to_string()),
                     });
-                    any = true;
                 }
+                true
+            } else {
+                let mut any = false;
+                for &raw in pol_toks {
+                    let cleaned = raw.trim_matches(|c| c == '[' || c == ']');
+                    if !cleaned.is_empty() {
+                        term.match_policies.push(cleaned.to_string());
+                        model.structure_references.push(StructureRef {
+                            target: StructureId::new(StructureKind::RoutePolicy, cleaned),
+                            context: format!("policy-statement {pol_name} term {term_name}"),
+                            line_text: Some(line_text.to_string()),
+                        });
+                        any = true;
+                    }
+                }
+                any
             }
-            any
         }
         ["from", "instance", inst] => {
             // Treat Junos `master` routing-instance name as an alias for DEFAULT_VRF (#6398).
@@ -5057,6 +5169,25 @@ fn lower_vrf_ospf_tokens(
             _ => {}
         }
     }
+    if vrf_name != DEFAULT_VRF {
+        match rest {
+            ["router-id", ip_s] => {
+                if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
+                    state.vrf_router_id.insert(vrf_name.to_string(), ip);
+                }
+                return false;
+            }
+            ["autonomous-system", asn_s, ..] => {
+                if let Ok(asn) = asn_s.parse::<u32>() {
+                    state
+                        .vrf_autonomous_system
+                        .insert(vrf_name.to_string(), asn);
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
     if vrf_name == DEFAULT_VRF {
         return lower_ospf_tokens(rest, model, state);
     }
@@ -5166,6 +5297,35 @@ fn lower_ospf_tokens_for_process(
     }
 }
 
+fn lower_vrf_bgp_tokens(
+    vrf_name: &str,
+    rest: &[&str],
+    line_text: &str,
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) -> bool {
+    let ["group", group_name, tail @ ..] = rest else {
+        return false;
+    };
+    let mut dummy_ranges = Vec::new();
+    let mut dummy_relax = false;
+    let group = state
+        .vrf_bgp_groups
+        .entry(vrf_name.to_string())
+        .or_default()
+        .entry((*group_name).to_string())
+        .or_default();
+    apply_junos_bgp_group_tail(
+        group_name,
+        tail,
+        line_text,
+        group,
+        model,
+        &mut dummy_ranges,
+        &mut dummy_relax,
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 fn lower_bgp_tokens(
     rest: &[&str],
@@ -5191,7 +5351,27 @@ fn lower_bgp_tokens(
         .bgp_groups
         .entry((*group_name).to_string())
         .or_default();
+    apply_junos_bgp_group_tail(
+        group_name,
+        tail,
+        line_text,
+        group,
+        model,
+        &mut state.bgp_dynamic_ranges,
+        &mut state.bgp_multipath_relax,
+    )
+}
 
+#[allow(clippy::too_many_lines)]
+fn apply_junos_bgp_group_tail(
+    group_name: &str,
+    tail: &[&str],
+    line_text: &str,
+    group: &mut JunosBgpGroup,
+    model: &mut NeutralConfig,
+    bgp_dynamic_ranges: &mut Vec<BgpDynamicPeerRange>,
+    bgp_multipath_relax: &mut bool,
+) -> bool {
     match tail {
         ["type", "external" | "internal"] => true,
         ["peer-as", asn_s] => {
@@ -5277,7 +5457,7 @@ fn lower_bgp_tokens(
         }
         ["allow", cidr] => {
             if let Ok(listen_range) = cidr.parse::<IpPrefix>() {
-                state.bgp_dynamic_ranges.push(BgpDynamicPeerRange {
+                bgp_dynamic_ranges.push(BgpDynamicPeerRange {
                     listen_range,
                     peer_group: (*group_name).to_string(),
                 });
@@ -5287,7 +5467,7 @@ fn lower_bgp_tokens(
             }
         }
         ["multipath", "multiple-as"] => {
-            state.bgp_multipath_relax = true;
+            *bgp_multipath_relax = true;
             true
         }
         ["family", "inet", "unicast", "add-path", "receive"] => {
@@ -5567,6 +5747,12 @@ fn resolve_junos_term_control(
     if term.action == Some(RoutePolicyAction::Deny) {
         return Some((RoutePolicyAction::Deny, None, false));
     }
+    if term.next_policy {
+        if let Some(act) = term.action {
+            return Some((act, None, false));
+        }
+        return Some((RoutePolicyAction::Permit, Some(u32::MAX), true));
+    }
     if term.next_term {
         // LV#184 & LV#185: `accept` + `next term` collapses to non-terminating `next term`.
         return Some((RoutePolicyAction::Permit, Some(0), true));
@@ -5574,9 +5760,11 @@ fn resolve_junos_term_control(
     if let Some(act) = term.action {
         return Some((act, None, false));
     }
-    if term.set_default_action.is_some() || (term.has_then_mutation && !term.has_unrecognized_line)
+    if term.set_default_action.is_some()
+        || (!term.has_unrecognized_line
+            && (term.has_then_mutation || !term.match_policies.is_empty()))
     {
-        // Attribute-only or `default-action`-only Junos term falls through to next term/policy.
+        // Attribute-only, subroutine-only, or `default-action`-only Junos term falls through to next term/policy.
         return Some((RoutePolicyAction::Permit, None, true));
     }
     None
@@ -5607,6 +5795,7 @@ fn build_junos_policy_statement(
         match_color: term.match_color,
         match_color2: term.match_color2,
         set_local_preference: term.set_local_preference,
+        set_local_preference_op: term.set_local_preference_op,
         set_metric: term.set_metric,
         set_metric_op: term.set_metric_op,
         set_metric_multiplier: term.set_metric_multiplier,
@@ -5795,7 +5984,7 @@ fn finalize_policies(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
 fn finalize_routing_protocols(
     router_id: Option<(Ipv4Addr, NodeId)>,
     autonomous_system: Option<(u32, NodeId)>,
@@ -5810,6 +5999,9 @@ fn finalize_routing_protocols(
     vrf_ospf: BTreeMap<String, OspfProcess>,
     ospf_disabled: &BTreeMap<String, BTreeSet<String>>,
     bgp_groups: BTreeMap<String, JunosBgpGroup>,
+    vrf_bgp_groups: BTreeMap<String, BTreeMap<String, JunosBgpGroup>>,
+    vrf_router_id: &BTreeMap<String, Ipv4Addr>,
+    vrf_autonomous_system: &BTreeMap<String, u32>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -5826,22 +6018,25 @@ fn finalize_routing_protocols(
     }
 
     for (vrf_name, mut ospf) in vrf_ospf {
+        if ospf.router_id.is_none() {
+            ospf.router_id = vrf_router_id.get(&vrf_name).copied().or(rid_val);
+        }
         expand_ospf_interface_all(&mut ospf, ospf_disabled.get(&vrf_name), model);
         model.ospf_processes.push(ospf);
     }
 
+    let global_local_as = autonomous_system.map_or(0, |(asn, _)| asn);
+    let global_loops = bgp_loops.or_else(|| as_loops.map(|(l, _)| l));
     let has_explicit_bgp =
         !bgp_groups.is_empty() || autonomous_system.is_some() || confederation_id.is_some();
     if has_explicit_bgp || resolution_import_policy.is_some() {
-        let local_as = autonomous_system.map_or(0, |(asn, _)| asn);
         if let Some((_, nid)) = autonomous_system {
             consumed.mark(nid);
         }
         if let Some((_, nid)) = as_loops {
             consumed.mark(nid);
         }
-        let global_loops = bgp_loops.or_else(|| as_loops.map(|(l, _)| l));
-        let mut bgp = BgpProcess::new(local_as);
+        let mut bgp = BgpProcess::new(global_local_as);
         // Junos always applies deterministic-med and active main-RIB export semantics by default (#10535, #7611).
         bgp.deterministic_med = true;
         bgp.export_active_rib_routes = true;
@@ -5872,6 +6067,29 @@ fn finalize_routing_protocols(
             merge_bgp_group_into_process(&group_name, group, &mut bgp);
         }
         model.bgp_processes.push(bgp);
+    }
+
+    for (vrf_name, groups) in vrf_bgp_groups {
+        if groups.is_empty() {
+            continue;
+        }
+        let vrf_asn = vrf_autonomous_system
+            .get(&vrf_name)
+            .copied()
+            .unwrap_or(global_local_as);
+        let mut vbgp = BgpProcess::new(vrf_asn);
+        vbgp.vrf.clone_from(&vrf_name);
+        vbgp.deterministic_med = true;
+        vbgp.export_active_rib_routes = true;
+        vbgp.router_id = vrf_router_id.get(&vrf_name).copied().or(rid_val);
+        vbgp.multipath_relax = bgp_multipath_relax;
+        for (group_name, mut group) in groups {
+            if group.loops.is_none() {
+                group.loops = global_loops;
+            }
+            merge_bgp_group_into_process(&group_name, group, &mut vbgp);
+        }
+        model.bgp_processes.push(vbgp);
     }
 
     if rid_used && let Some((_, nid)) = router_id {
@@ -6203,7 +6421,14 @@ fn emit_policy_statement_term(
     if let Some(c2) = stmt.match_color2 {
         tree.add_child(tree.root, &format!("{base} from color2 {c2}"), false, false)?;
     }
-    if let Some(lp) = stmt.set_local_preference {
+    if let Some(op) = stmt.set_local_preference_op {
+        let line = match op {
+            MetricOp::Set(n) => format!("{base} then local-preference {n}"),
+            MetricOp::Add(n) => format!("{base} then local-preference add {n}"),
+            MetricOp::Subtract(n) => format!("{base} then local-preference subtract {n}"),
+        };
+        tree.add_child(tree.root, &line, false, false)?;
+    } else if let Some(lp) = stmt.set_local_preference {
         tree.add_child(
             tree.root,
             &format!("{base} then local-preference {lp}"),
@@ -6361,7 +6586,9 @@ fn emit_policy_statement_term_tail(
             false,
         )?;
     }
-    if stmt.continue_seq.is_some() {
+    if stmt.continue_seq == Some(u32::MAX) {
+        tree.add_child(tree.root, &format!("{base} then next policy"), false, false)?;
+    } else if stmt.continue_seq.is_some() {
         tree.add_child(tree.root, &format!("{base} then next term"), false, false)?;
     } else if !stmt.fallthrough {
         let act = match stmt.action {

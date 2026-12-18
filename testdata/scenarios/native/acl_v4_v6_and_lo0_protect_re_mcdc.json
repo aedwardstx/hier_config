@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "acl_v4_v6_and_lo0_protect_re_mcdc",
   "description": "Dual-stack Cisco IOS and Juniper Junos edge routers with a backend transit router verifying IPv4 ACL permit/deny and shadowing (filter_line_reachability) plus Junos lo0.0 protect-RE host-bound filtering (#2764) with transit traffic unaffected.",
   "provenance": {

@@ -94,6 +94,7 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
         peer_address: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2))),
         peer_link: Some("Port-Channel1000".to_string()),
         member_lags: BTreeMap::from([(10, "Port-Channel10".to_string())]),
+        ..MlagDomain::default()
     });
 
     let mut leaf2 = NeutralConfig::new();
@@ -161,6 +162,7 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
         peer_address: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
         peer_link: Some("Port-Channel1000".to_string()),
         member_lags: BTreeMap::from([(10, "Port-Channel10".to_string())]),
+        ..MlagDomain::default()
     });
 
     NetworkSnapshot::new()

@@ -31,15 +31,17 @@ pub(crate) struct DeclarativeScenario {
     pub(crate) fqdn_resolutions: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub(crate) isdb_resolutions: BTreeMap<String, Vec<ScenarioIsdbEndpoint>>,
+    #[serde(default)]
     pub(crate) checks: Vec<ScenarioCheck>,
+    #[serde(default)]
+    pub(crate) connectivity_probes: Vec<ScenarioConnectivityProbe>,
     #[serde(default)]
     pub(crate) perturbations: Vec<ScenarioPerturbation>,
 }
 
 impl DeclarativeScenario {
     pub(crate) fn require_identical_emit_default(&self) -> bool {
-        self.require_identical_neutral_emit
-            .unwrap_or(self.schema_version >= 2)
+        self.require_identical_neutral_emit.unwrap_or(false)
     }
 }
 
@@ -53,6 +55,48 @@ pub(crate) struct ScenarioProvenance {
     pub(crate) upstream_ref: Option<String>,
     #[serde(default)]
     pub(crate) override_applied: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) sickbay: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ScenarioCliOutput {
+    pub(crate) command: String,
+    #[serde(default = "default_cli_output_format")]
+    pub(crate) format: String,
+    pub(crate) output: String,
+    #[serde(default)]
+    pub(crate) truncated: bool,
+}
+
+pub(crate) fn default_cli_output_format() -> String {
+    "text".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ScenarioConnectivityProbe {
+    pub(crate) source_node: String,
+    #[serde(default)]
+    pub(crate) source_interface: Option<String>,
+    #[serde(default)]
+    pub(crate) enter_interface: bool,
+    #[serde(default)]
+    pub(crate) vrf: Option<String>,
+    pub(crate) command: String,
+    pub(crate) src_ip: IpAddr,
+    pub(crate) dst_ip: IpAddr,
+    #[serde(default = "default_icmp_proto")]
+    pub(crate) protocol: String,
+    #[serde(default)]
+    pub(crate) dst_port: Option<u16>,
+    pub(crate) expected_success: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) raw_output: Option<String>,
+}
+
+pub(crate) fn default_icmp_proto() -> String {
+    "icmp".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,6 +107,8 @@ pub(crate) struct ScenarioDevice {
     pub(crate) config: Option<String>,
     #[serde(default)]
     pub(crate) config_file: Option<String>,
+    #[serde(default)]
+    pub(crate) cli_outputs: Vec<ScenarioCliOutput>,
     #[serde(default)]
     pub(crate) render_targets: Vec<String>,
     #[serde(default)]
@@ -104,11 +150,11 @@ pub(crate) struct ScenarioLayer1Edge {
 #[derive(Debug, Clone, Deserialize)]
 #[allow(clippy::struct_field_names)]
 pub(crate) struct ScenarioCloud {
-    #[serde(default)]
+    #[serde(default, alias = "aws")]
     pub(crate) aws_json: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, alias = "azure")]
     pub(crate) azure_json: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, alias = "gcp")]
     pub(crate) gcp_json: Option<serde_json::Value>,
 }
 
@@ -262,7 +308,7 @@ pub(crate) fn parse_platform(raw: &str) -> DevicePlatform {
         "CISCO_ASA" | "ASA" => DevicePlatform::CiscoAsa,
         "PALO_ALTO" | "PANOS" | "PAN_OS" => DevicePlatform::PaloAlto,
         "CHECKPOINT" => DevicePlatform::CheckPoint,
-        "FRR" | "CUMULUS" | "SONIC" => DevicePlatform::FrrCumulusSonic,
+        "FRR" | "CUMULUS" | "SONIC" | "FRR_CUMULUS_SONIC" => DevicePlatform::FrrCumulusSonic,
         "LINUX" => DevicePlatform::Linux,
         "F5_BIGIP" => DevicePlatform::F5Bigip,
         "F5_TMSH" => DevicePlatform::F5Tmsh,

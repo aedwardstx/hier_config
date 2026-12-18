@@ -548,6 +548,9 @@ pub fn lower_eos_mlag_stanza(
         } else if let Some(link) = text.strip_prefix("peer-link ") {
             mlag.peer_link = Some(link.trim().to_string());
             consumed.mark(child_id);
+        } else if text == "reload-delay mode lacp standby" {
+            mlag.reload_delay_lacp_standby = true;
+            consumed.mark(child_id);
         }
     }
     if tree.arena[node_id].children.is_empty() {
@@ -581,6 +584,9 @@ pub fn emit_eos_mlag(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
     }
     if let Some(peer_link) = &mlag.peer_link {
         tree.add_child(parent, &format!("peer-link {peer_link}"), false, false)?;
+    }
+    if mlag.reload_delay_lacp_standby {
+        tree.add_child(parent, "reload-delay mode lacp standby", false, false)?;
     }
     Ok(())
 }

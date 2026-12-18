@@ -110,6 +110,7 @@ fn mlag_orphan_port_detected_and_cleared_when_remediated() {
         peer_address: Some(IpAddr::V4(Ipv4Addr::new(10, 255, 255, 2))),
         peer_link: Some("Port-Channel1000".to_string()),
         member_lags: std::collections::BTreeMap::new(),
+        ..MlagDomain::default()
     };
     mlag.member_lags.insert(20, "Port-Channel20".to_string());
     leaf.model.mlag = Some(mlag);

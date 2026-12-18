@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "codecs_linux_v6_fw_policy_tail_mcdc",
   "description": "Deep codec tail scenario exercising Linux netstack (iptables GRE/ESP/AH/OSPF/ICMPv6, SNAT with UDP --sport, ip6tables, tc, ip route/rule), FRR/Cumulus NCLU/SONiC config_db, IPv6 routing codecs (IOS OSPFv3 default + VRF AF, NX-OS BGP IPv6 AF redistribute static + neighbor route-maps/next-hop-self, Junos OSPF3 stub/nssa), EIGRP/RIP (non-default K-values, classful B/C networks, passive-interface, non-default AD, interface metrics), policy forwarding (route-map NAT with VRF/interface, service object-group gt/lt/range/icmp-echo/type-code, host network object-group), AAA/SNMP (Cisco IOS ipv4/ipv6/RW + Junos multi-line auth-order and community authorization/clients), preprocessor (banner ^C and quote delimiters, XR prefix-set dedup, redaction disambiguation), FortiOS/Palo Alto cross-vendor render_targets service/port formatting, and FortiManager/Panorama array-form JSON + protocol/bool/interface-route parsing, with MC/DC perturbations.",
   "provenance": {

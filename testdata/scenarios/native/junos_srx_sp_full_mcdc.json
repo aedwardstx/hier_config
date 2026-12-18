@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "junos_srx_sp_full_mcdc",
   "description": "Two-router Juniper Junos + SRX service-provider and security topology exercising interfaces (v4/v6, vlan-tagging, irb, ae0/ESI, GRE, lo0), routing-instances (VRF/EVPN), OSPF (stub/NSSA/area-range/external-preference), IS-IS, BGP (groups/import/export/local-as/multipath), policy-options, inet/inet6 firewall filters, SRX security zones/address-book/policies (including global + source-address-excluded), NAT pools/rulesets, and IKE/IPsec with MC/DC perturbations.",
   "provenance": {

@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "negative_and_malformed_inputs_mcdc",
   "description": "Intentional fault and negative verification suite validating undefined ACL/route-map references, unused structures, and epistemic verdict downgrades from unmodeled security/routing residuals (conditional -> proven on removal, and proven -> unverifiable on critical unmodeled MPLS/LDP).",
   "provenance": {

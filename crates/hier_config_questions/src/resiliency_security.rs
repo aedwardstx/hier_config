@@ -2419,6 +2419,7 @@ mod tests {
             peer_address: Some(IpAddr::V4(Ipv4Addr::new(10, 255, 0, 2))),
             peer_link: Some("Port-Channel1000".to_string()),
             member_lags: BTreeMap::new(),
+            ..MlagDomain::default()
         };
         mlag.member_lags.insert(10, "Port-Channel10".to_string());
         leaf.model.mlag = Some(mlag);

@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "dual_stack_urpf_nat66_ipv6_og_and_differential",
   "description": "Dual-stack uRPF, NAT, IPv6 object-group ACL, and single-flip ACL perturbation scenario exercising compile_urpf_permit_bdd, partition_symbolic_nat, expand_ipv6_object_groups_with_resolutions, CompareFiltersQuestion::execute_differential, and DifferentialReachabilityQuestion.",
   "provenance": {

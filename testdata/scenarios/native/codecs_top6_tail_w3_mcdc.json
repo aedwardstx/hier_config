@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "codecs_top6_tail_w3_mcdc",
   "description": "Targeted Wave 3 codec coverage scenario exercising remaining uncovered parser, canonicalizer, preprocessor, and emitter branches across Cisco IOS, Arista EOS, Cisco NX-OS, Cisco IOS-XR, Fortinet FortiOS, Juniper Junos, Aruba AOS-CX, HP ProCurve, Huawei VRP, VyOS, FRR, firewall_codecs, firewall_manager, ospf_vrf_codecs, ipv6_routing_codecs, nac_codecs, stp_codecs, and Linux netstack, with cross-vendor render_targets and MC/DC perturbations.",
   "provenance": {

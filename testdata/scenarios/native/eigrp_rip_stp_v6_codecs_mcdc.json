@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "eigrp_rip_stp_v6_codecs_mcdc",
   "description": "Multi-vendor (Cisco IOS, Cisco NX-OS, Arista EOS, Cisco IOS-XR, Juniper Junos, Aruba AOS-CX, HP ProCurve) scenario exercising eigrp_rip_codecs, stp_codecs, ipv6_routing_codecs, and ospf_vrf_codecs with EIGRP/RIP/OSPF/OSPFv3/MP-BGP IPv6/STP/VRF-leaking and 2 single-flip MC/DC perturbations.",
   "provenance": {

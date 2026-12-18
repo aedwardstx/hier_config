@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "cloud_deep_aws_azure_gcp_mcdc",
   "description": "Deep multi-cloud hybrid topology exercising AWS (VPCs, Subnets, IGW, NATGW, TGW multi-attachment route tables + blackhole, VPC Peering, PrivateLink/Gateway VPC Endpoints, AWS Network Firewall, DXGW unidirectional AllowedPrefixes, Client VPN, ENI route targets, SG, NACL, ALB/NLB, EC2), Azure (VNets, Peering, UDRs, NSGs, Azure Firewall, Application Gateway, ExpressRoute eBGP, VMs), and GCP (Networks, Subnetworks + secondary ranges, Priority/Tag Firewalls, Custom Routes, VPC Peering, Cloud Router eBGP + Cloud NAT, Cloud VPN, Forwarding Rules, Instances), with 2 single-flip MC/DC perturbations.",
   "provenance": {

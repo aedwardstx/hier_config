@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "evpn_vxlan_and_ipsec_mcdc",
   "description": "Two-leaf Arista EOS VXLAN/EVPN fabric with OSPF underlay, BGP EVPN overlay, L2/L3 VNI mapping, IPsec-protected GRE tunnel, and single-flip MC/DC perturbations for VRF route-target import mismatch, VXLAN VRF VNI mismatch, and underlay link shutdown.",
   "provenance": {

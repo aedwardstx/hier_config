@@ -202,6 +202,8 @@ fn is_empty_ospfv3_process(proc: &Ospfv3Process) -> bool {
         && proc.passive_interfaces.is_empty()
         && !proc.redistribute_connected
         && !proc.redistribute_static
+        && proc.summary_addresses.is_empty()
+        && proc.summary_not_advertise.is_empty()
 }
 
 fn lower_ospfv3_children<F>(
@@ -267,6 +269,20 @@ where
     if text == "redistribute static" || text.starts_with("redistribute static ") {
         proc.redistribute_static = true;
         return true;
+    }
+    if let Some(rest) = text.strip_prefix("summary-address ").map(str::trim) {
+        let sub_toks: Vec<&str> = rest.split_whitespace().collect();
+        if let Some(&pfx_tok) = sub_toks.first()
+            && let Ok(pfx) = pfx_tok.parse::<Ipv6Prefix>()
+        {
+            if !proc.summary_addresses.contains(&pfx) {
+                proc.summary_addresses.push(pfx);
+            }
+            if sub_toks[1..].contains(&"not-advertise") {
+                proc.summary_not_advertise.insert(pfx);
+            }
+            return sub_toks[1..].iter().all(|&t| t == "not-advertise");
+        }
     }
     let toks: Vec<&str> = text.split_whitespace().collect();
     match toks.as_slice() {
@@ -400,6 +416,14 @@ fn emit_ospfv3_body(
     }
     if proc.redistribute_static {
         tree.add_child(parent_id, "redistribute static", use_ordered, use_ordered)?;
+    }
+    for pfx in &proc.summary_addresses {
+        let line = if proc.summary_not_advertise.contains(pfx) {
+            format!("summary-address {pfx} not-advertise")
+        } else {
+            format!("summary-address {pfx}")
+        };
+        tree.add_child(parent_id, &line, use_ordered, use_ordered)?;
     }
     Ok(())
 }

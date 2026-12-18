@@ -30,6 +30,9 @@ pub struct PacketMeta {
     /// Whether the packet matches an established / tracked conntrack or firewall session (`#8232`).
     #[serde(default)]
     pub tracked: bool,
+    /// Original pre-DNAT flow at the current hop, used by `pre_nat_zone_policy` firewalls (e.g. PAN-OS).
+    #[serde(skip)]
+    pub(crate) pre_dnat_flow: Option<Flow>,
 }
 
 impl PacketMeta {
@@ -41,6 +44,7 @@ impl PacketMeta {
             dscp: dscp & 0x3f,
             ttl: None,
             tracked: false,
+            pre_dnat_flow: None,
         }
     }
 
@@ -430,6 +434,7 @@ pub fn classify_tc_qos(
             dscp: dscp & 0x3f,
             ttl: None,
             tracked: false,
+            pre_dnat_flow: None,
         },
     );
 

@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "openconfig_and_w3_w4_hooks_mcdc",
   "description": "End-to-end Schema v2 scenario exercising OpenConfig YANG/JSON codecs (prefixed + unprefixed, all 6 models, round-trip & cross-vendor rendering) and Wave 2-4 dataplane, Minesweeper, EVPN VXLAN underlay, IGP, and questions hooks.",
   "require_identical_neutral_emit": false,

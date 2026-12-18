@@ -64,6 +64,12 @@ pub struct Ospfv3Process {
     /// Per-process `OSPFv3` interface bindings (allowing an interface to participate in multiple realms, #8321).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub interfaces: BTreeMap<String, Ospfv3InterfaceConfig>,
+    /// Configured `OSPFv3` external summary-address prefixes (`summary-address <ipv6-prefix>`, #10089).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary_addresses: Vec<Ipv6Prefix>,
+    /// Subset of `summary_addresses` configured with `not-advertise` (#10089).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub summary_not_advertise: BTreeSet<Ipv6Prefix>,
 }
 
 impl Ospfv3Process {
@@ -79,6 +85,8 @@ impl Ospfv3Process {
             redistribute_static: false,
             address_family: Ospfv3AddressFamily::Ipv6Unicast,
             interfaces: BTreeMap::new(),
+            summary_addresses: Vec::new(),
+            summary_not_advertise: BTreeSet::new(),
         }
     }
 

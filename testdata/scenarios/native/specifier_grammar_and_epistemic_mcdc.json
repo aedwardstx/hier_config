@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "specifier_grammar_and_epistemic_mcdc",
   "description": "Multi-device IOS/EOS/Junos topology exercising all 6 Batfish specifier-resolution questions with rich grammar expressions (@enter, @vrf, @in, @out, regex, union, intersection, difference, brackets, IP prefixes/ranges, filter names) plus traceroute_question and reachability_epistemic on both Proven and Conditional paths under 2 MC/DC perturbations.",
   "provenance": {

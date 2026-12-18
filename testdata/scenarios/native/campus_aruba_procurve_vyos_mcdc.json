@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "campus_aruba_procurve_vyos_mcdc",
   "description": "Three-device campus-to-WAN topology combining Aruba AOS-CX (VLANs, SVIs, LAG, VSX, VRF, STP, static routes, BGP), HP ProCurve (VLANs, tagged/untagged port ranges, LAG trunk, SVIs, static routes, OSPF, RIP, IPv4/IPv6 ACLs with port ranges), and VyOS (set-style interfaces, VIF, VRF, static routes, IPv4/IPv6 firewall rules) with 2 single-flip MC/DC perturbations.",
   "provenance": {

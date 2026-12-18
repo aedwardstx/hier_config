@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "zone_firewall_negation_mcdc",
   "description": "FortiOS DMZ zone firewall paired with a DMZ server router verifying single-flip MC/DC perturbations for srcaddr-negate, dstaddr-negate, service-negate, and accept vs deny action with positive and negative traceroute and symbolic reachability checks.",
   "provenance": {

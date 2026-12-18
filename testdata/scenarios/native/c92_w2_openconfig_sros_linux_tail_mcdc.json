@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "c92_w2_openconfig_sros_linux_tail_mcdc",
   "description": "Tail MC/DC scenario closing uncovered parser/emitter/edge branches across openconfig_codecs, linux_codecs, firewall_manager, sros_and_legacy_codecs, and frr_cumulus_codecs.",
   "provenance": {

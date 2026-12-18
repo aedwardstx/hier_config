@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "cisco_asa_exhaustive_mcdc",
   "description": "Exhaustive Cisco ASA firewall scenario exercising untyped/udp/tcp-udp service object-groups, nested protocol/network/service object-groups, all named ASA ports, port operators (eq/range/gt/lt), egress and interface-name access-groups, standard/remark ACLs, Section 1/2/3 auto and manual NAT variants (dynamic pool, dynamic pat-pool, dynamic interface, fallback interface, any source interface), channel-group/shutdown interfaces, plus 2 MC/DC perturbations.",
   "provenance": {

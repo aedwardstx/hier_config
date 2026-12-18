@@ -77,7 +77,10 @@ pub use eigrp_rip::{
     EigrpAdjacency, EigrpRouteEntry, EigrpTables, RIP_INFINITY, RIP_MAX_HOPS, RipRouteEntry,
     RipTables, compute_eigrp_adjacencies, eigrp_composite_metric,
 };
-pub use evpn::{CompactEvpnRib, CompactEvpnTables, EvpnRib, EvpnTables};
+pub use evpn::{
+    CompactEvpnRib, CompactEvpnTables, EvpnEsiDesignatedForwarder, EvpnRib, EvpnTables,
+    elect_evpn_esi_designated_forwarders,
+};
 pub use fdd::{CompiledFddAcl, FddArena, FddField, FddId, IntervalEdge};
 pub use fib::{
     FibAction, FibDeviceBinding, RelativeFibAction, RelativeVrfFib, SharedFibCache, SharedFibTrie,
@@ -317,6 +320,184 @@ impl Dataplane {
         max_iterations: usize,
     ) -> Self {
         Self::from_snapshot_with_options(snapshot, max_iterations, &TrackEvaluator::new(), false)
+    }
+
+    /// Synthesizes topology, converged per-VRF RIBs, and LPM FIBs while deterministically
+    /// permuting BGP neighbor evaluation and candidate arrival order using `tie_break_seed` (#5586).
+    #[must_use]
+    pub fn from_snapshot_with_seed(snapshot: &NetworkSnapshot, tie_break_seed: u64) -> Self {
+        let topology = Arc::new(snapshot.synthesize());
+        let tracks = TrackEvaluator::new();
+        let cp = control_plane::converge_control_plane_with_tracks_and_opts_seeded(
+            snapshot,
+            &topology,
+            MAX_CONTROL_PLANE_ITERATIONS,
+            &tracks,
+            false,
+            Some(tie_break_seed),
+        );
+        let route_arena = Arc::new(cp.route_arena);
+        let packed_ribs = Arc::new(cp.packed_ribs);
+        let total_rib_routes = cp.total_rib_routes;
+        let compiled = compile_all_fibs_from_packed(snapshot, &packed_ribs, &route_arena);
+        Self {
+            inner: Arc::new(DataplaneInner {
+                snapshot: Arc::new(snapshot.clone()),
+                converged: Arc::new(ConvergedState {
+                    topology,
+                    route_arena,
+                    packed_ribs,
+                    total_rib_routes,
+                    packed_bgp_loc: cp.packed_bgp_loc,
+                    packed_bgp_multipath: cp.packed_bgp_multipath_overrides,
+                    packed_backup_bgp: cp.packed_backup_bgp_overrides,
+                    unpacked_ribs: OnceLock::new(),
+                    unpacked_vrf_ribs: OnceLock::new(),
+                    unpacked_bgp_loc: OnceLock::new(),
+                    unpacked_bgp_multipath: OnceLock::new(),
+                    unpacked_backup_bgp: OnceLock::new(),
+                    bgp_backup_index: OnceLock::new(),
+                    isis_adjacencies: cp.isis_adjacencies,
+                    eigrp_adjacencies: cp.eigrp_adjacencies,
+                    compact_evpn: cp.evpn_ribs,
+                    unpacked_evpn: OnceLock::new(),
+                    unpacked_evpn_devices: OnceLock::new(),
+                    vrf_leaks: cp.vrf_leaks,
+                    fibs: OnceLock::from(compiled),
+                    lazy_fib_slots: BTreeMap::new(),
+                    tracks,
+                    report: cp.report,
+                }),
+                owned_ips: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// Fast coarse-grained FIB-based reachability check (`accepted` vs not) from
+    /// `(src_node, vrf)` to `dst_ip` without ACL evaluation or trace-tree allocation (#3543).
+    #[must_use]
+    pub fn is_tunnel_endpoint_reachable_fib(
+        &self,
+        src_node: &str,
+        vrf: &str,
+        dst_ip: std::net::IpAddr,
+    ) -> bool {
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = std::collections::BTreeSet::new();
+        queue.push_back((src_node.to_string(), vrf.to_string(), 0usize));
+        visited.insert((src_node.to_string(), vrf.to_string()));
+
+        while let Some((cur_node, cur_vrf, depth)) = queue.pop_front() {
+            if depth > 32 {
+                continue;
+            }
+            let Some(fib) = self.vrf_fib(&cur_node, &cur_vrf) else {
+                continue;
+            };
+            let Some(actions) = fib.lookup(dst_ip) else {
+                continue;
+            };
+            for action in actions {
+                match action {
+                    FibAction::Accept => return true,
+                    FibAction::DeliverToSubnet { iface } => {
+                        for l3e in self.topology().layer3.edges() {
+                            let peer_vrf = self
+                                .snapshot()
+                                .device(&l3e.node2.node)
+                                .and_then(|d| d.model.interfaces.get(&l3e.node2.interface))
+                                .and_then(|i| i.vrf.as_deref())
+                                .unwrap_or(hier_config_ir::DEFAULT_VRF);
+                            if l3e.node1.node == cur_node
+                                && l3e.node1.interface == *iface
+                                && self
+                                    .topology()
+                                    .ip_owners
+                                    .owners_of(peer_vrf, dst_ip)
+                                    .is_some_and(|set| {
+                                        set.iter().any(|ni| ni.node == l3e.node2.node)
+                                    })
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    FibAction::Forward {
+                        egress_iface,
+                        arp_ip,
+                    } => {
+                        for l3e in self.topology().layer3.edges() {
+                            if l3e.node1.node == cur_node
+                                && l3e.node1.interface == *egress_iface
+                                && arp_ip.is_none_or(|ip| l3e.ip2 == ip)
+                            {
+                                let peer_vrf = self
+                                    .snapshot()
+                                    .device(&l3e.node2.node)
+                                    .and_then(|d| d.model.interfaces.get(&l3e.node2.interface))
+                                    .and_then(|i| i.vrf.as_deref())
+                                    .unwrap_or(hier_config_ir::DEFAULT_VRF)
+                                    .to_string();
+                                if visited.insert((l3e.node2.node.clone(), peer_vrf.clone())) {
+                                    queue.push_back((l3e.node2.node.clone(), peer_vrf, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                    FibAction::NextVrf(next_vrf) => {
+                        if visited.insert((cur_node.clone(), next_vrf.clone())) {
+                            queue.push_back((cur_node.clone(), next_vrf.clone(), depth + 1));
+                        }
+                    }
+                    FibAction::DropNullRoute => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Builds a [`Dataplane`] after filtering GRE/`IPsec` tunnel edges via fast
+    /// coarse-grained underlay FIB reachability (#3543) so tunnels with unreachable
+    /// underlay endpoints do not form overlay L3 adjacencies.
+    #[must_use]
+    pub fn from_snapshot_with_verified_tunnels(snapshot: &NetworkSnapshot) -> Self {
+        let raw_topo = snapshot.synthesize();
+        if raw_topo.tunnel_edges.is_empty() {
+            return Self::from_snapshot_with_topology(snapshot, Arc::new(raw_topo), false);
+        }
+        let mut underlay_topo = raw_topo.clone();
+        underlay_topo.tunnel_edges.clear();
+        underlay_topo.layer3 = hier_config_topology::Layer3Topology::synthesize_with_tunnels(
+            snapshot,
+            &underlay_topo.layer2,
+            &[],
+        );
+        let underlay_dp =
+            Self::from_snapshot_with_topology(snapshot, Arc::new(underlay_topo), true);
+        let verified_tunnels: Vec<_> = raw_topo
+            .tunnel_edges
+            .iter()
+            .filter(|te| {
+                underlay_dp.is_tunnel_endpoint_reachable_fib(
+                    &te.node1.node,
+                    hier_config_ir::DEFAULT_VRF,
+                    te.destination_ip,
+                ) && underlay_dp.is_tunnel_endpoint_reachable_fib(
+                    &te.node2.node,
+                    hier_config_ir::DEFAULT_VRF,
+                    te.source_ip,
+                )
+            })
+            .cloned()
+            .collect();
+        let mut verified_topo = raw_topo;
+        verified_topo.layer3 = hier_config_topology::Layer3Topology::synthesize_with_tunnels(
+            snapshot,
+            &verified_topo.layer2,
+            &verified_tunnels,
+        );
+        verified_topo.tunnel_edges = verified_tunnels;
+        Self::from_snapshot_with_topology(snapshot, Arc::new(verified_topo), false)
     }
 
     fn from_snapshot_with_options(

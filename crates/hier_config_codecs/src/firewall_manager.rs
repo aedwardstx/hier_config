@@ -318,6 +318,9 @@ pub struct FortiManagerDevice {
 /// Returns [`serde_json::Error`] if `input` is invalid JSON or does not match
 /// the expected Panorama export structure.
 pub fn parse_panorama_export_json(input: &str) -> Result<PanoramaExport, serde_json::Error> {
+    if input.trim_start().starts_with('<') {
+        return parse_panorama_export_xml(input).map_err(|msg| json_err(&msg));
+    }
     let root: Value = serde_json::from_str(input)?;
     let obj = require_object(&root, "PanoramaExport root")?;
 
@@ -1954,4 +1957,568 @@ fn parse_fmg_device(
         static_routes: parse_static_routes_json(obj.get("static_routes"))?,
         base_config: parse_optional_base_config(obj)?,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Raw Panorama XML parser (#8620, #7698, #5910)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+struct XmlElem {
+    tag: String,
+    attrs: BTreeMap<String, String>,
+    text: String,
+    children: Vec<Self>,
+}
+
+impl XmlElem {
+    fn child(&self, name: &str) -> Option<&Self> {
+        self.children.iter().find(|c| c.tag == name)
+    }
+
+    fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Self> {
+        self.children.iter().filter(move |c| c.tag == name)
+    }
+
+    fn child_text(&self, name: &str) -> Option<&str> {
+        self.child(name)
+            .map(|c| c.text.trim())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn entry_name(&self) -> Option<&str> {
+        self.attrs
+            .get("name")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn member_list(&self, container: &str) -> Vec<String> {
+        let Some(c) = self.child(container) else {
+            return Vec::new();
+        };
+        let members: Vec<String> = c
+            .children_named("member")
+            .map(|m| m.text.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !members.is_empty() {
+            return members;
+        }
+        let direct = c.text.trim();
+        if direct.is_empty() {
+            Vec::new()
+        } else {
+            vec![direct.to_string()]
+        }
+    }
+}
+
+fn unescape_xml(raw: &str) -> String {
+    raw.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn parse_xml_attrs(raw: &str) -> BTreeMap<String, String> {
+    let mut attrs = BTreeMap::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i == key_start {
+            break;
+        }
+        let key = &raw[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            attrs.insert(key.to_string(), unescape_xml(&raw[val_start..i]));
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            attrs.insert(key.to_string(), unescape_xml(&raw[val_start..i]));
+        }
+    }
+    attrs
+}
+
+fn parse_xml_root(input: &str) -> Result<XmlElem, String> {
+    let mut stack: Vec<XmlElem> = Vec::new();
+    let mut root: Option<XmlElem> = None;
+    let mut pos = 0;
+    let bytes = input.as_bytes();
+
+    while pos < bytes.len() {
+        if let Some(rel_lt) = input[pos..].find('<') {
+            let text_chunk = &input[pos..pos + rel_lt];
+            if !text_chunk.trim().is_empty()
+                && let Some(top) = stack.last_mut()
+            {
+                if !top.text.is_empty() {
+                    top.text.push(' ');
+                }
+                top.text.push_str(&unescape_xml(text_chunk.trim()));
+            }
+            pos += rel_lt;
+        } else {
+            break;
+        }
+
+        if input[pos..].starts_with("<!--") {
+            let end = input[pos + 4..]
+                .find("-->")
+                .ok_or_else(|| "unclosed XML comment in Panorama XML".to_string())?;
+            pos += 4 + end + 3;
+            continue;
+        }
+        if input[pos..].starts_with("<?") {
+            let end = input[pos + 2..]
+                .find("?>")
+                .ok_or_else(|| "unclosed XML processing instruction".to_string())?;
+            pos += 2 + end + 2;
+            continue;
+        }
+        let close_gt = input[pos + 1..]
+            .find('>')
+            .ok_or_else(|| "unclosed '<' tag in Panorama XML".to_string())?;
+        let tag_inner = input[pos + 1..pos + 1 + close_gt].trim();
+        pos += 1 + close_gt + 1;
+
+        if let Some(close_name) = tag_inner.strip_prefix('/') {
+            let close_tag = close_name.trim();
+            let elem = stack
+                .pop()
+                .ok_or_else(|| format!("unexpected closing XML tag </{close_tag}>"))?;
+            if elem.tag != close_tag {
+                return Err(format!(
+                    "mismatched XML closing tag: expected </{}>, found </{close_tag}>",
+                    elem.tag
+                ));
+            }
+            if let Some(parent) = stack.last_mut() {
+                parent.children.push(elem);
+            } else {
+                root = Some(elem);
+            }
+        } else {
+            let self_closing = tag_inner.ends_with('/');
+            let clean = if self_closing {
+                tag_inner[..tag_inner.len() - 1].trim()
+            } else {
+                tag_inner
+            };
+            let (tag_name, attr_part) = match clean.find(char::is_whitespace) {
+                Some(idx) => (&clean[..idx], &clean[idx..]),
+                None => (clean, ""),
+            };
+            if tag_name.is_empty() {
+                return Err("empty XML tag name in Panorama XML".to_string());
+            }
+            let elem = XmlElem {
+                tag: tag_name.to_string(),
+                attrs: parse_xml_attrs(attr_part),
+                text: String::new(),
+                children: Vec::new(),
+            };
+            if self_closing {
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(elem);
+                } else {
+                    root = Some(elem);
+                }
+            } else {
+                stack.push(elem);
+            }
+        }
+    }
+
+    if let Some(unclosed) = stack.last() {
+        return Err(format!(
+            "unclosed XML tag <{}> in Panorama XML",
+            unclosed.tag
+        ));
+    }
+    root.ok_or_else(|| "Panorama XML document contains no root element".to_string())
+}
+
+fn parse_xml_dg_services(elem: &XmlElem) -> Vec<PanoramaServiceObject> {
+    let mut services = Vec::new();
+    let Some(svc_node) = elem.child("service") else {
+        return services;
+    };
+    for entry in svc_node.children_named("entry") {
+        if let Some(ename) = entry.entry_name()
+            && let Some(proto_node) = entry.child("protocol")
+        {
+            for proto_elem in &proto_node.children {
+                let dst_ports = proto_elem.child_text("port").map_or_else(Vec::new, |s| {
+                    s.split(',').map(|p| p.trim().to_string()).collect()
+                });
+                let src_ports = proto_elem
+                    .child_text("source-port")
+                    .map_or_else(Vec::new, |s| {
+                        s.split(',').map(|p| p.trim().to_string()).collect()
+                    });
+                services.push(PanoramaServiceObject {
+                    name: ename.to_string(),
+                    protocol: proto_elem.tag.clone(),
+                    dst_ports,
+                    src_ports,
+                });
+            }
+        }
+    }
+    services
+}
+
+fn parse_xml_dg_addresses(
+    elem: &XmlElem,
+) -> (Vec<PanoramaAddressObject>, Vec<PanoramaAddressGroup>) {
+    let mut addresses = Vec::new();
+    if let Some(addr_node) = elem.child("address") {
+        for entry in addr_node.children_named("entry") {
+            if let (Some(ename), Some(netmask)) =
+                (entry.entry_name(), entry.child_text("ip-netmask"))
+            {
+                addresses.push(PanoramaAddressObject {
+                    name: ename.to_string(),
+                    ip_netmask: netmask.to_string(),
+                    description: entry.child_text("description").map(ToString::to_string),
+                });
+            }
+        }
+    }
+    let mut address_groups = Vec::new();
+    if let Some(ag_node) = elem.child("address-group") {
+        for entry in ag_node.children_named("entry") {
+            if let Some(ename) = entry.entry_name() {
+                let members = entry.member_list("static");
+                address_groups.push(PanoramaAddressGroup {
+                    name: ename.to_string(),
+                    members,
+                    description: entry.child_text("description").map(ToString::to_string),
+                });
+            }
+        }
+    }
+    (addresses, address_groups)
+}
+
+fn parse_xml_panorama_dg_node(
+    elem: &XmlElem,
+    name: String,
+    default_parent: Option<String>,
+) -> PanoramaDeviceGroup {
+    let parent = elem
+        .child_text("parent-dg")
+        .map(ToString::to_string)
+        .or(default_parent);
+    let (addresses, address_groups) = parse_xml_dg_addresses(elem);
+    let services = parse_xml_dg_services(elem);
+    let mut applications = Vec::new();
+    if let Some(app_node) = elem.child("application") {
+        for entry in app_node.children_named("entry") {
+            if let Some(ename) = entry.entry_name() {
+                applications.push(ename.to_string());
+            }
+        }
+    }
+    let mut application_groups = BTreeMap::new();
+    if let Some(ag_node) = elem.child("application-group") {
+        for entry in ag_node.children_named("entry") {
+            if let Some(ename) = entry.entry_name() {
+                let members = entry.member_list("members");
+                application_groups.insert(ename.to_string(), members);
+            }
+        }
+    }
+    let pre_rules = parse_xml_rulebase_rules(elem.child("pre-rulebase"));
+    let post_rules = parse_xml_rulebase_rules(elem.child("post-rulebase"));
+    let mut zones = Vec::new();
+    if let Some(znode) = elem.child("zone") {
+        for entry in znode.children_named("entry") {
+            if let Some(zname) = entry.entry_name() {
+                zones.push(zname.to_string());
+            }
+        }
+    }
+
+    PanoramaDeviceGroup {
+        name,
+        parent,
+        addresses,
+        address_groups,
+        services,
+        applications,
+        application_groups,
+        pre_rules,
+        post_rules,
+        zones,
+    }
+}
+
+fn parse_xml_rulebase_rules(rulebase: Option<&XmlElem>) -> Vec<PanoramaSecurityRule> {
+    let Some(rb) = rulebase else {
+        return Vec::new();
+    };
+    let Some(sec) = rb.child("security") else {
+        return Vec::new();
+    };
+    let Some(rules_node) = sec.child("rules") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rules_node.children_named("entry") {
+        let Some(name) = entry.entry_name() else {
+            continue;
+        };
+        let disabled = entry
+            .child_text("disabled")
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes") || v == "true");
+        let log = entry
+            .child_text("log-end")
+            .or_else(|| entry.child_text("log-start"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes") || v == "true");
+        out.push(PanoramaSecurityRule {
+            name: name.to_string(),
+            src_zones: entry.member_list("from"),
+            dst_zones: entry.member_list("to"),
+            src_addresses: entry.member_list("source"),
+            dst_addresses: entry.member_list("destination"),
+            services: entry.member_list("service"),
+            applications: entry.member_list("application"),
+            action: entry.child_text("action").unwrap_or("deny").to_string(),
+            disabled,
+            log,
+        });
+    }
+    out
+}
+
+fn extract_xml_ha_metadata(root: &XmlElem) -> (Option<String>, Option<String>) {
+    let mut ha_role = root
+        .attrs
+        .get("ha-role")
+        .or_else(|| root.attrs.get("ha_role"))
+        .cloned();
+    let mut ha_peer = root
+        .attrs
+        .get("ha-peer")
+        .or_else(|| root.attrs.get("ha_peer"))
+        .cloned();
+
+    let ha_elem = root.child("high-availability").or_else(|| {
+        root.child("devices")
+            .and_then(|d| d.children_named("entry").next())
+            .and_then(|e| e.child("deviceconfig"))
+            .and_then(|dc| dc.child("high-availability"))
+    });
+    if let Some(ha) = ha_elem {
+        if ha_role.is_none() {
+            ha_role = ha
+                .child_text("state")
+                .or_else(|| ha.child_text("ha-role"))
+                .or_else(|| {
+                    ha.child("group")
+                        .and_then(|g| g.child_text("state").or_else(|| g.child_text("mode")))
+                })
+                .map(ToString::to_string);
+        }
+        if ha_peer.is_none() {
+            ha_peer = ha
+                .child_text("peer-ip")
+                .or_else(|| ha.child("group").and_then(|g| g.child_text("peer-ip")))
+                .map(ToString::to_string);
+        }
+    }
+    (ha_role, ha_peer)
+}
+
+fn apply_xml_managed_devices(
+    root: &XmlElem,
+    devices: &mut BTreeMap<String, PanoramaManagedDevice>,
+) {
+    let Some(mdevs) = root.child("managed-devices") else {
+        return;
+    };
+    for entry in mdevs.children_named("entry") {
+        let Some(dev_name) = entry.entry_name() else {
+            continue;
+        };
+        let dev = devices
+            .entry(dev_name.to_string())
+            .or_insert_with(|| PanoramaManagedDevice {
+                name: dev_name.to_string(),
+                ..PanoramaManagedDevice::default()
+            });
+        if let Some(dg) = entry.child_text("device-group") {
+            dev.device_group = dg.to_string();
+        }
+        let local_dg = parse_xml_panorama_dg_node(entry, dev_name.to_string(), None);
+        dev.local_addresses.extend(local_dg.addresses);
+        dev.local_address_groups.extend(local_dg.address_groups);
+        dev.local_services.extend(local_dg.services);
+        dev.local_applications.extend(local_dg.applications);
+        dev.local_application_groups
+            .extend(local_dg.application_groups);
+        dev.local_rules
+            .extend(parse_xml_rulebase_rules(entry.child("rulebase")));
+        if let Some(zones_node) = entry.child("zones") {
+            for zentry in zones_node.children_named("entry") {
+                if let Some(zname) = zentry.entry_name() {
+                    dev.zones
+                        .insert(zname.to_string(), zentry.member_list("interfaces"));
+                }
+            }
+        }
+        if let Some(ifaces_node) = entry.child("interfaces") {
+            for ientry in ifaces_node.children_named("entry") {
+                if let Some(iname) = ientry.entry_name() {
+                    dev.interfaces
+                        .insert(iname.to_string(), ientry.member_list("ip"));
+                }
+            }
+        }
+    }
+}
+
+/// Parses a raw Palo Alto Panorama XML configuration export (`<config>...</config>`)
+/// into a [`PanoramaExport`], supporting HA active/passive metadata (`#8620`),
+/// `<shared>` + `<device-group>` `application` / `application-group` namespaces (`#7698`),
+/// and per-vsys `<devices><entry name="..."><vsys><entry name="..."/>` bindings (`#5910`).
+///
+/// # Errors
+///
+/// Returns `Err(String)` if `input` is malformed XML.
+pub fn parse_panorama_export_xml(input: &str) -> Result<PanoramaExport, String> {
+    let root = parse_xml_root(input)?;
+    let (ha_role, ha_peer) = extract_xml_ha_metadata(&root);
+
+    let mut device_groups = BTreeMap::new();
+    let mut devices: BTreeMap<String, PanoramaManagedDevice> = BTreeMap::new();
+
+    let has_shared = if let Some(shared) = root.child("shared") {
+        let dg = parse_xml_panorama_dg_node(shared, "Shared".to_string(), None);
+        device_groups.insert("Shared".to_string(), dg);
+        true
+    } else {
+        false
+    };
+
+    let mut dg_containers = Vec::new();
+    if let Some(top_dg) = root.child("device-group") {
+        dg_containers.push(top_dg);
+    }
+    if let Some(devs) = root.child("devices") {
+        for host_entry in devs.children_named("entry") {
+            if let Some(dg_node) = host_entry.child("device-group") {
+                dg_containers.push(dg_node);
+            }
+        }
+    }
+
+    let default_parent = has_shared.then(|| "Shared".to_string());
+    for dg_container in dg_containers {
+        for dg_entry in dg_container.children_named("entry") {
+            let Some(dg_name) = dg_entry.entry_name() else {
+                continue;
+            };
+            let dg =
+                parse_xml_panorama_dg_node(dg_entry, dg_name.to_string(), default_parent.clone());
+            bind_xml_dg_devices(dg_entry, dg_name, &mut devices);
+            device_groups.insert(dg_name.to_string(), dg);
+        }
+    }
+
+    apply_xml_managed_devices(&root, &mut devices);
+
+    Ok(PanoramaExport {
+        ha_role,
+        ha_peer,
+        device_groups,
+        devices,
+    })
+}
+
+fn bind_xml_dg_devices(
+    dg_entry: &XmlElem,
+    dg_name: &str,
+    devices: &mut BTreeMap<String, PanoramaManagedDevice>,
+) {
+    let Some(dg_devs) = dg_entry.child("devices") else {
+        return;
+    };
+    for dev_entry in dg_devs.children_named("entry") {
+        let Some(dev_name) = dev_entry.entry_name() else {
+            continue;
+        };
+        let dev = devices
+            .entry(dev_name.to_string())
+            .or_insert_with(|| PanoramaManagedDevice {
+                name: dev_name.to_string(),
+                ..PanoramaManagedDevice::default()
+            });
+        if let Some(vsys_node) = dev_entry.child("vsys") {
+            let vsys_names: Vec<String> = vsys_node
+                .children_named("entry")
+                .filter_map(|ve| ve.entry_name().map(ToString::to_string))
+                .collect();
+            if vsys_names.is_empty() {
+                dev.device_group = dg_name.to_string();
+            } else {
+                for vname in vsys_names {
+                    dev.vsys_device_groups.insert(vname, dg_name.to_string());
+                }
+            }
+        } else {
+            dev.device_group = dg_name.to_string();
+        }
+    }
+}
+
+/// Parses and merges an active/passive HA pair of raw Panorama XML exports and
+/// flattens all managed firewalls into `device_name -> NeutralDeviceConfig` (`#8620`).
+///
+/// # Errors
+///
+/// Returns `Err(String)` if any XML export is malformed or inheritance resolution fails.
+pub fn flatten_panorama_ha_xml_pair(
+    xml_exports: &[&str],
+) -> Result<BTreeMap<String, NeutralDeviceConfig>, String> {
+    let mut parsed = Vec::with_capacity(xml_exports.len());
+    for raw in xml_exports {
+        parsed.push(parse_panorama_export_xml(raw)?);
+    }
+    flatten_panorama_ha_pair(&parsed)
 }

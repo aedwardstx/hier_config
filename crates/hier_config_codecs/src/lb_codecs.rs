@@ -491,6 +491,8 @@ pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
             model.nat_pools.insert(nat_pool.name.clone(), nat_pool);
         } else if let Some(rest) = trimmed.strip_prefix("ip as-path access-list ") {
             parse_a10_as_path_acl(rest, model);
+        } else if let Some(rest) = trimmed.strip_prefix("ip route ") {
+            parse_a10_static_route(rest, model);
         }
     }
 
@@ -571,6 +573,43 @@ pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
             }
         }
     }
+}
+
+fn parse_a10_static_route(rest: &str, model: &mut NeutralConfig) {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.len() < 2 {
+        return;
+    }
+    let (pfx, nh_idx) = if let Ok(cidr) = toks[0].parse::<Ipv4Prefix>() {
+        (cidr, 1usize)
+    } else if toks.len() >= 3
+        && let Some(p) = parse_a10_ipv4_address(&format!("{} {}", toks[0], toks[1]))
+    {
+        (p, 2usize)
+    } else {
+        return;
+    };
+    let Some(&nh_tok) = toks.get(nh_idx) else {
+        return;
+    };
+    let Ok(nh_ip) = nh_tok.parse::<Ipv4Addr>() else {
+        return;
+    };
+    let ad = toks.get(nh_idx + 1).and_then(|t| t.parse::<u8>().ok());
+    model.static_routes.push(hier_config_ir::StaticRoute {
+        vrf: DEFAULT_VRF.to_string(),
+        prefix: IpPrefix::V4(pfx),
+        next_hop: hier_config_ir::StaticRouteNextHop::Ip {
+            address: IpAddr::V4(nh_ip),
+        },
+        admin_distance: ad,
+        tag: None,
+        track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
+        no_resolve: false,
+    });
 }
 
 fn parse_a10_ipv4_address(rest: &str) -> Option<Ipv4Prefix> {
@@ -879,6 +918,9 @@ pub fn parse_haproxy_lb(text: &str, model: &mut NeutralConfig) {
                 && let Some(&snat) = backend_snat.get(&vs.pool_name)
             {
                 vs.snat = snat;
+                if let SnatMode::Pool(ip) = snat {
+                    vs.snat_pool_ips = vec![ip];
+                }
             }
             model.virtual_servers.insert(vs.name.clone(), vs);
         }
@@ -1013,6 +1055,10 @@ impl HaProxyFrontendDraft {
             enabled: self.enabled,
             source_filter_acl: self.source_filter_acl,
             deny_self_hairpin: false,
+            snat_pool_ips: match self.snat {
+                SnatMode::Pool(ip) => vec![ip],
+                SnatMode::None | SnatMode::Automap => Vec::new(),
+            },
         })
     }
 }
@@ -1411,6 +1457,7 @@ fn parse_f5_virtual_block(
     let mut attached_rules: Vec<String> = Vec::new();
     let mut snat = SnatMode::None;
     let mut snat_pool_name: Option<String> = None;
+    let mut snat_pool_ips: Vec<IpAddr> = Vec::new();
     let mut enabled = true;
     let mut source_filter_acl: Option<String> = None;
 
@@ -1450,14 +1497,17 @@ fn parse_f5_virtual_block(
                     && let Some(&first_ip) = members.first()
                 {
                     snat = SnatMode::Pool(first_ip);
+                    snat_pool_ips.clone_from(members);
                 }
             }
             idx += 1;
         } else if trimmed.starts_with("source-address-translation") && trimmed.ends_with('{') {
             let (snat_block, next_idx) = collect_brace_block(block, idx);
-            let (parsed_snat, parsed_pool_name) = parse_f5_snat_block(&snat_block, snatpools);
+            let (parsed_snat, parsed_pool_name, parsed_pool_ips) =
+                parse_f5_snat_block(&snat_block, snatpools);
             snat = parsed_snat;
             snat_pool_name = parsed_pool_name;
+            snat_pool_ips = parsed_pool_ips;
             idx = next_idx;
         } else if (trimmed.starts_with("profiles") || trimmed.starts_with("persist"))
             && trimmed.contains('{')
@@ -1533,6 +1583,7 @@ fn parse_f5_virtual_block(
             enabled,
             source_filter_acl,
             deny_self_hairpin: false,
+            snat_pool_ips,
         },
         nat_rules,
     ))
@@ -1541,10 +1592,11 @@ fn parse_f5_virtual_block(
 fn parse_f5_snat_block(
     block: &[&str],
     snatpools: &BTreeMap<String, Vec<IpAddr>>,
-) -> (SnatMode, Option<String>) {
+) -> (SnatMode, Option<String>, Vec<IpAddr>) {
     let mut is_automap = false;
     let mut pool_ip: Option<IpAddr> = None;
     let mut pool_name: Option<String> = None;
+    let mut pool_ips: Vec<IpAddr> = Vec::new();
 
     for line in block {
         let trimmed = line.trim();
@@ -1554,23 +1606,25 @@ fn parse_f5_snat_block(
             let ref_str = strip_f5_partition(rest.trim());
             if let Ok(ip) = ref_str.parse::<IpAddr>() {
                 pool_ip = Some(ip);
+                pool_ips = vec![ip];
             } else if !ref_str.is_empty() {
                 pool_name = Some(ref_str.to_string());
                 if let Some(members) = snatpools.get(ref_str)
                     && let Some(&first_ip) = members.first()
                 {
                     pool_ip = Some(first_ip);
+                    pool_ips.clone_from(members);
                 }
             }
         }
     }
 
     if is_automap {
-        (SnatMode::Automap, None)
+        (SnatMode::Automap, None, Vec::new())
     } else if let Some(ip) = pool_ip {
-        (SnatMode::Pool(ip), pool_name)
+        (SnatMode::Pool(ip), pool_name, pool_ips)
     } else {
-        (SnatMode::None, pool_name)
+        (SnatMode::None, pool_name, Vec::new())
     }
 }
 
@@ -1696,7 +1750,7 @@ fn parse_a10_service_group(
     pool
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn parse_a10_virtual_server(
     name: &str,
     vip: IpAddr,
@@ -1773,6 +1827,23 @@ fn parse_a10_virtual_server(
             } else {
                 name.to_string()
             };
+            let snat_pool_ips = if let Some(ref np_name) = snat_pool_ref
+                && let Some(np) = nat_pools.get(np_name)
+            {
+                let start = np.start_ip.to_bits();
+                let end = np.end_ip.to_bits();
+                if end >= start && (end - start) <= 64 {
+                    (start..=end)
+                        .map(|b| IpAddr::V4(Ipv4Addr::from_bits(b)))
+                        .collect()
+                } else {
+                    vec![IpAddr::V4(np.start_ip)]
+                }
+            } else if let SnatMode::Pool(ip) = snat {
+                vec![ip]
+            } else {
+                Vec::new()
+            };
             if let Some(np_name) = snat_pool_ref {
                 nat_rules.push(build_lb_snat_nat_rule(
                     "a10",
@@ -1794,6 +1865,7 @@ fn parse_a10_virtual_server(
                 enabled,
                 source_filter_acl,
                 deny_self_hairpin: false,
+                snat_pool_ips,
             });
         }
     }

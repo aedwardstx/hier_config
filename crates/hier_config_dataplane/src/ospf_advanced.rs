@@ -1458,7 +1458,19 @@ fn populate_ospf_node_process(
         if iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != ospf.vrf {
             continue;
         }
-        if let Some(area) = ospf.area_for_interface(&iface.name, &iface.ipv4_addresses) {
+        let ospf_match_addrs = if iface.ipv4_addresses.is_empty() {
+            iface
+                .unnumbered_donor
+                .as_deref()
+                .and_then(|d| model.interfaces.get(d))
+                .filter(|di| di.enabled)
+                .map_or(iface.ipv4_addresses.as_slice(), |di| {
+                    di.ipv4_addresses.as_slice()
+                })
+        } else {
+            iface.ipv4_addresses.as_slice()
+        };
+        if let Some(area) = ospf.area_for_interface(&iface.name, ospf_match_addrs) {
             active_areas.insert(area);
             let base_cost = effective_ospf_interface_cost(model, ospf, adv, &iface.name);
             let cost = if adv.is_some_and(|a| a.max_metric_router_lsa && a.max_metric_include_stub)
@@ -3944,11 +3956,23 @@ fn find_active_ospf_iface<'a>(
     if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
         return None;
     }
+    let ospf_match_addrs = if iface.ipv4_addresses.is_empty() {
+        iface
+            .unnumbered_donor
+            .as_deref()
+            .and_then(|d| config.interfaces.get(d))
+            .filter(|di| di.enabled)
+            .map_or(iface.ipv4_addresses.as_slice(), |di| {
+                di.ipv4_addresses.as_slice()
+            })
+    } else {
+        iface.ipv4_addresses.as_slice()
+    };
     for ospf in &config.ospf_processes {
         if ospf.vrf != vrf {
             continue;
         }
-        if let Some(area) = ospf.area_for_interface(iface_name, &iface.ipv4_addresses) {
+        if let Some(area) = ospf.area_for_interface(iface_name, ospf_match_addrs) {
             if ospf.is_interface_passive(iface_name) {
                 return None;
             }

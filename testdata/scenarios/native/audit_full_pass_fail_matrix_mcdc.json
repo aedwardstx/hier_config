@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "audit_full_pass_fail_matrix_mcdc",
   "description": "Multi-device IOS/EOS/NX-OS diamond topology exercising every audit_suite check and assertion type in both passing (base) and failing (2 MC/DC perturbations) states.",
   "provenance": {

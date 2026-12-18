@@ -231,7 +231,7 @@ impl LazySnapshot {
     ///
     /// # Errors
     ///
-    /// Returns [`QuestionError::InvalidInput`] if `dir` cannot be read.
+    /// Returns [`QuestionError::InvalidParameter`] if `dir` cannot be read.
     pub fn from_dir(dir: &Path) -> Result<Self, QuestionError> {
         let configs_dir = if dir.join("configs").is_dir() {
             dir.join("configs")
@@ -291,7 +291,7 @@ impl LazySnapshot {
     ///
     /// # Errors
     ///
-    /// Returns [`QuestionError::InvalidInput`] if any path lacks a valid file stem.
+    /// Returns [`QuestionError::InvalidParameter`] if any path lacks a valid file stem.
     pub fn from_files(paths: &[PathBuf]) -> Result<Self, QuestionError> {
         let mut sources = BTreeMap::new();
         for path in paths {
@@ -511,7 +511,7 @@ impl LazySnapshot {
     ///
     /// # Errors
     ///
-    /// Returns [`QuestionError::InvalidInput`] if any config fails to read or parse.
+    /// Returns [`QuestionError::InvalidParameter`] if any config fails to read or parse.
     pub fn materialize(&mut self) -> Result<NetworkSnapshot, QuestionError> {
         let all_names: Vec<String> = self.sources.keys().cloned().collect();
         self.hydrate_devices(&all_names, self.default_lowering_mode)?;

@@ -508,6 +508,10 @@ pub struct FirewallSessionConfig {
     /// Whether established sessions automatically permit matching return flows.
     #[serde(default = "default_true")]
     pub match_return_flows: bool,
+    /// Whether zone security rules match pre-NAT source/destination IP addresses
+    /// while using post-NAT egress zones (e.g. Palo Alto PAN-OS packet walk).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_nat_zone_policy: bool,
 }
 
 impl Default for FirewallSessionConfig {
@@ -515,6 +519,7 @@ impl Default for FirewallSessionConfig {
         Self {
             enabled: true,
             match_return_flows: true,
+            pre_nat_zone_policy: false,
         }
     }
 }
@@ -522,7 +527,7 @@ impl Default for FirewallSessionConfig {
 impl FirewallSessionConfig {
     /// Returns `true` when this configuration matches [`Self::default`].
     pub const fn is_default(&self) -> bool {
-        self.enabled && self.match_return_flows
+        self.enabled && self.match_return_flows && !self.pre_nat_zone_policy
     }
 }
 

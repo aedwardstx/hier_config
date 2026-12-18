@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "cloud_hybrid_routing_mcdc",
   "description": "Hybrid multi-cloud WAN topology linking an on-prem Cisco IOS hub router via eBGP to AWS Direct Connect (10.100.0.0/16), Azure ExpressRoute (10.200.0.0/16), and GCP Cloud Interconnect (10.210.0.0/16), verifying routes, allowed/blocked cloud SG/NSG/firewall reachability, loop-freedom, and single-flip MC/DC perturbations.",
   "provenance": {
@@ -70,18 +70,18 @@
             {
               "RuleNumber": 100,
               "RuleAction": "allow",
-              "Egress": true,
+              "Egress": false,
               "Protocol": "tcp",
-              "CidrBlock": "10.100.0.0/16",
+              "CidrBlock": "10.10.0.0/24",
               "FromPort": 443,
               "ToPort": 443
             },
             {
               "RuleNumber": 200,
               "RuleAction": "deny",
-              "Egress": true,
+              "Egress": false,
               "Protocol": "tcp",
-              "CidrBlock": "10.100.0.0/16",
+              "CidrBlock": "10.10.0.0/24",
               "FromPort": 22,
               "ToPort": 22
             }

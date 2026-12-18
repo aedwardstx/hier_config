@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "questions_analysis_introspection_deep_mcdc",
   "description": "Multi-vendor dual-stack (IPv4+IPv6) 5-device + 2-host enterprise/WAN/firewall topology exercising deep branches across routes, bgp_rib, lpm_routes, ip_owners, unique_ip_assignments, compare_filters, find_matching_filter_lines, filter_line_reachability (v4+v6+zone), search_filters (v4+v6 permit/deny/implicit-deny/no-match), detect_loops (v4+v6), multipath/loopback/subnet consistency, prefix_tracer, bidirectional reachability/traceroute, outliers, compare_same_name, interface_mtu, parse/vi status & warnings, named/defined/referenced/unused/undefined structures, unknowns, and audit_suite with 3 MC/DC perturbations.",
   "provenance": {

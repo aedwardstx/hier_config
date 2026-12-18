@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "redistribution_and_ad_mcdc",
   "description": "Four-router Cisco IOS enterprise core bridging OSPF, EIGRP, Static, and iBGP with single-flip MC/DC perturbations for custom BGP AD, custom OSPF AD, bgp redistribute-internal, and redistribute static.",
   "provenance": {

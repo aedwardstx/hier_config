@@ -1039,20 +1039,27 @@ fn resolve_logical_interface(
     snapshot: &NetworkSnapshot,
     physical: &NodeInterface,
 ) -> Option<NodeInterface> {
-    if let Some((iface_name, iface)) = snapshot.resolve_interface(physical) {
-        if !iface.enabled {
+    if let Some((mut cur_name, mut cur_iface)) = snapshot.resolve_interface(physical) {
+        if !cur_iface.enabled {
             return None;
         }
-        if let Some(bundle_name) = &iface.bundle_id {
+        let mut depth = 0_u8;
+        while let Some(bundle_name) = &cur_iface.bundle_id {
+            if depth >= 4 {
+                break;
+            }
+            depth += 1;
             let bundle_ep = NodeInterface::new(physical.node.clone(), bundle_name.clone());
             let (resolved_bundle_name, bundle_iface) = snapshot.resolve_interface(&bundle_ep)?;
-            return bundle_iface.enabled.then(|| {
-                NodeInterface::new(physical.node.clone(), resolved_bundle_name.to_string())
-            });
+            if !bundle_iface.enabled {
+                return None;
+            }
+            cur_name = resolved_bundle_name;
+            cur_iface = bundle_iface;
         }
         return Some(NodeInterface::new(
             physical.node.clone(),
-            iface_name.to_string(),
+            cur_name.to_string(),
         ));
     }
     snapshot.resolve_enabled_endpoint(physical)

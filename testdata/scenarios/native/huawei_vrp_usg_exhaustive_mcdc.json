@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "huawei_vrp_usg_exhaustive_mcdc",
   "description": "Four-device Huawei VRP and USG firewall topology exhaustively covering VRP canonicalization, VLAN batch/named stanzas, VPN instances (RD + import/export/both RTs), all STP modes (MSTP/RSTP/STP/disabled) and interface STP, L2 access/trunk/hybrid/Eth-Trunk LAGs, dual-stack interfaces, static routes (IP/interface/interface+IP/NULL0/VRF/preference), OSPF (stub/NSSA/silent-interface/import-route/VRF), BGP (peers/connect-interface/route-policy/import-route), numbered/named ACLs + traffic-filter, and USG firewall zones, security-policy (address-sets/CIDR/mask/services/enable/disable), nat address-group, nat-policy (easy-ip/pool/no-pat/destination-nat), and nat server (named/unnamed/ports/protocols/VRF) with strict bidirectional NeutralConfig emission and 2 MC/DC perturbations.",
   "provenance": {

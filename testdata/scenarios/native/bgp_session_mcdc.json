@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "bgp_session_mcdc",
   "description": "Dual-homed WAN edge (Cisco IOS + Arista EOS) verifying single-flip MC/DC perturbations for BGP session compatibility: ASN mismatch, peer IP mismatch, neighbor shutdown, and MD5 password mismatch.",
   "provenance": {

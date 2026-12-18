@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "linux_lb_security_exhaustive_mcdc",
   "description": "Exhaustive Linux netstack, load-balancer/ADC, and multi-vendor security/fabric topology exercising uncovered lowering and emission branches across LINUX (ip netns, route via-only/dev-only/metric, dual-stack iptables/ip6tables conntrack UNTRACKED/SNAT/DNAT, state module, sport/dscp/mark, udp SNAT, nftables oifname/masquerade/dscp/sport/mark, tc rate units/all DSCPs/egress/ip_tos/u32/gact/nat-egress/police/netem), F5_TMSH, F5_BIGIP, A10_ACOS, HAPROXY, PALO_ALTO, CHECKPOINT, FRR, CUMULUS, SONIC, NOKIA_SROS, FASTPATH, and MRV with 2 MC/DC perturbations.",
   "provenance": {

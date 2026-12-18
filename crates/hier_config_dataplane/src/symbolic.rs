@@ -35,6 +35,7 @@ use crate::nat_pbr::{
     NatRuleCacheKey, PbrEntryCacheKey, ResolvedPbrAction, SymbolicAnyNatMatch,
     expand_ipv6_object_groups_cow, expand_object_groups_cow, partition_symbolic_nat_all_cached,
     partition_symbolic_pbr_cached, symbolic_preimage_ipv4, symbolic_preimage_ipv6,
+    symbolic_rewrite_ipv4, symbolic_rewrite_ipv6,
 };
 use crate::nfv_sdwan::apply_symbolic_inline_nfv_chain;
 use crate::traceroute::{
@@ -128,6 +129,7 @@ struct SymbolicCaches {
     exact_vrf_summaries: FxHashMap<(VrfKey, BddId), Arc<VrfSummary>>,
     tracker: Option<SummaryTracker>,
     only_loops: bool,
+    active_hop_dnat: Option<SymbolicAnyNatMatch>,
 }
 
 impl SymbolicCaches {
@@ -160,6 +162,7 @@ impl SymbolicCaches {
             exact_vrf_summaries: FxHashMap::default(),
             tracker: None,
             only_loops: false,
+            active_hop_dnat: None,
         })
     }
 
@@ -255,6 +258,18 @@ impl SymbolicCaches {
         roots.extend(self.owned_dst_by_iface.values().copied());
         roots.extend(self.all_owned_dst_v4);
         roots.extend(self.all_owned_dst_v6);
+        if let Some(dnat) = self.active_hop_dnat {
+            match dnat {
+                SymbolicAnyNatMatch::V4(m) => {
+                    roots.push(m.matched);
+                    roots.push(m.transformed);
+                }
+                SymbolicAnyNatMatch::V6(m) => {
+                    roots.push(m.matched);
+                    roots.push(m.transformed);
+                }
+            }
+        }
         self.collect_fib_and_summary_roots(roots);
     }
 
@@ -1147,7 +1162,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         Ok((permitted, denied))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn propagate(
         &self,
         arena: &mut BddArena,
@@ -1216,9 +1231,11 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 after_ingress,
                 &mut caches.nat_rule_matches,
             )?;
+            let prev_dnat = caches.active_hop_dnat;
             for m in dnat_matches {
                 let mut sub_result = ReachabilityResult::with_only_loops(result.only_loops);
                 caches.enter_nat();
+                caches.active_hop_dnat = Some(m);
                 let step_res = self.route_after_dnat(
                     arena,
                     node,
@@ -1230,11 +1247,13 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     caches,
                     &mut sub_result,
                 );
+                caches.active_hop_dnat = prev_dnat;
                 caches.exit_nat();
                 step_res?;
                 pullback_nat_result(arena, &m, &sub_result, result)?;
             }
-            return self.route_after_dnat(
+            caches.active_hop_dnat = None;
+            let unmatched_res = self.route_after_dnat(
                 arena,
                 node,
                 vrf,
@@ -1245,9 +1264,12 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 caches,
                 result,
             );
+            caches.active_hop_dnat = prev_dnat;
+            return unmatched_res;
         }
 
-        self.route_after_dnat(
+        let prev_dnat = caches.active_hop_dnat.take();
+        let plain_res = self.route_after_dnat(
             arena,
             node,
             vrf,
@@ -1257,7 +1279,9 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             visited,
             caches,
             result,
-        )
+        );
+        caches.active_hop_dnat = prev_dnat;
+        plain_res
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -2882,12 +2906,15 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         let Some(dst_zone) = first_dz.as_deref().filter(|&dz| dz != src_zone) else {
             return Ok((flows, BddId::FALSE));
         };
+        let pre_nat_dnat = device
+            .model
+            .firewall_sessions
+            .pre_nat_zone_policy
+            .then_some(caches.active_hop_dnat)
+            .flatten();
         let compiled =
             self.compile_cached_zone_pair(arena, node, &device.model, &src_zone, dst_zone, caches)?;
-        Ok((
-            arena.and(flows, compiled.permit_bdd)?,
-            arena.and(flows, compiled.deny_bdd)?,
-        ))
+        intersect_compiled_zone_policy(arena, flows, &compiled, pre_nat_dnat)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2901,6 +2928,11 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         flows: BddId,
         caches: &mut SymbolicCaches,
     ) -> Result<(BddId, BddId), BddLimitError> {
+        let pre_nat_dnat = config
+            .firewall_sessions
+            .pre_nat_zone_policy
+            .then_some(caches.active_hop_dnat)
+            .flatten();
         let mut remaining = flows;
         let mut permitted = BddId::FALSE;
         let mut denied = BddId::FALSE;
@@ -2917,8 +2949,8 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             };
             let compiled =
                 self.compile_cached_zone_pair(arena, node, config, src_zone, dst_zone, caches)?;
-            let ip_perm = arena.and(ip_flows, compiled.permit_bdd)?;
-            let ip_deny = arena.and(ip_flows, compiled.deny_bdd)?;
+            let (ip_perm, ip_deny) =
+                intersect_compiled_zone_policy(arena, ip_flows, &compiled, pre_nat_dnat)?;
             permitted = arena.or(permitted, ip_perm)?;
             denied = arena.or(denied, ip_deny)?;
         }
@@ -2966,10 +2998,13 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             Some(self.dataplane.snapshot().resolutions()),
             zone_cache,
         )?;
-
-        let permitted = arena.and(flows, compiled.permit_bdd)?;
-        let denied = arena.and(flows, compiled.deny_bdd)?;
-        Ok((permitted, denied))
+        let pre_nat_dnat = device
+            .model
+            .firewall_sessions
+            .pre_nat_zone_policy
+            .then_some(caches.active_hop_dnat)
+            .flatten();
+        intersect_compiled_zone_policy(arena, flows, &compiled, pre_nat_dnat)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3674,6 +3709,80 @@ fn compile_urpf_permit_bdd(
     }
 
     Ok(permit)
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn intersect_compiled_zone_policy(
+    arena: &mut BddArena,
+    flows: BddId,
+    compiled: &crate::firewall::CompiledZonePolicy,
+    pre_nat_dnat: Option<SymbolicAnyNatMatch>,
+) -> Result<(BddId, BddId), BddLimitError> {
+    let Some(dnat) = pre_nat_dnat else {
+        return Ok((
+            arena.and(flows, compiled.permit_bdd)?,
+            arena.and(flows, compiled.deny_bdd)?,
+        ));
+    };
+    if flows.is_false() {
+        return Ok((BddId::FALSE, BddId::FALSE));
+    }
+    match dnat {
+        SymbolicAnyNatMatch::V4(m) => {
+            let pre_flows = symbolic_preimage_ipv4(
+                arena,
+                m.matched,
+                flows,
+                m.direction,
+                m.target_prefix,
+                m.rewrite_prefix_len,
+            )?;
+            let pre_perm = arena.and(pre_flows, compiled.permit_bdd)?;
+            let pre_deny = arena.and(pre_flows, compiled.deny_bdd)?;
+            let post_perm = symbolic_rewrite_ipv4(
+                arena,
+                pre_perm,
+                m.direction,
+                m.target_prefix,
+                m.rewrite_prefix_len,
+            )?;
+            let post_deny = symbolic_rewrite_ipv4(
+                arena,
+                pre_deny,
+                m.direction,
+                m.target_prefix,
+                m.rewrite_prefix_len,
+            )?;
+            Ok((arena.and(flows, post_perm)?, arena.and(flows, post_deny)?))
+        }
+        SymbolicAnyNatMatch::V6(m) => {
+            let pre_flows = symbolic_preimage_ipv6(
+                arena,
+                m.matched,
+                flows,
+                m.direction,
+                m.target_prefix,
+                m.rewrite_prefix_len,
+            )?;
+            let pre_perm = arena.and(pre_flows, compiled.permit_bdd)?;
+            let pre_deny = arena.and(pre_flows, compiled.deny_bdd)?;
+            let post_perm = symbolic_rewrite_ipv6(
+                arena,
+                pre_perm,
+                m.direction,
+                m.target_prefix,
+                m.rewrite_prefix_len,
+            )?;
+            let post_deny = symbolic_rewrite_ipv6(
+                arena,
+                pre_deny,
+                m.direction,
+                m.target_prefix,
+                m.rewrite_prefix_len,
+            )?;
+            Ok((arena.and(flows, post_perm)?, arena.and(flows, post_deny)?))
+        }
+    }
 }
 
 fn pullback_nat_result(

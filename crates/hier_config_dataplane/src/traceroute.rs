@@ -1141,6 +1141,7 @@ impl<'a> TracerouteEngine<'a> {
             sessions.as_deref_mut(),
             &mut steps,
         );
+        meta.pre_dnat_flow = (flow != pre_dnat_flow).then_some(pre_dnat_flow);
         if let Some(iface) = ingress_iface
             && flow != pre_dnat_flow
         {
@@ -1500,6 +1501,7 @@ impl<'a> TracerouteEngine<'a> {
                     vrf,
                     ingress_iface,
                     flow,
+                    meta,
                     sessions.as_deref_mut(),
                     &mut steps,
                 ) {
@@ -1625,6 +1627,7 @@ impl<'a> TracerouteEngine<'a> {
             ingress_iface,
             iface,
             flow,
+            meta,
             sessions.as_deref_mut(),
             &mut steps,
         ) {
@@ -1915,6 +1918,7 @@ impl<'a> TracerouteEngine<'a> {
             ingress_iface,
             egress_iface,
             flow,
+            meta,
             sessions.as_deref_mut(),
             &mut steps,
         ) {
@@ -2408,6 +2412,12 @@ impl<'a> TracerouteEngine<'a> {
         let Some(device) = self.dataplane.snapshot().device(node) else {
             return;
         };
+        if device.model.firewall_sessions.enabled
+            && device.model.firewall_sessions.match_return_flows
+            && device.model.security_zones.is_empty()
+        {
+            table.insert_forward_session(node, flow, "conntrack", "conntrack", "conntrack");
+        }
         let Some(iface_cfg) = device.model.interfaces.get(iface) else {
             return;
         };
@@ -2468,13 +2478,15 @@ impl<'a> TracerouteEngine<'a> {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_accept_zone_policy(
         &self,
         node: &str,
         vrf: &str,
         ingress_iface: Option<&str>,
         flow: Flow,
-        sessions: Option<&mut FirewallSessionTable>,
+        meta: PacketMeta,
+        mut sessions: Option<&mut FirewallSessionTable>,
         steps: &mut Vec<TraceHopStep>,
     ) -> bool {
         let Some(ingress) = ingress_iface else {
@@ -2499,23 +2511,56 @@ impl<'a> TracerouteEngine<'a> {
             });
             return true;
         }
+        let policy_flow = if device.model.firewall_sessions.pre_nat_zone_policy {
+            meta.pre_dnat_flow.unwrap_or(flow)
+        } else {
+            flow
+        };
         let decision = evaluate_zone_pair_with_context(
             node,
             &device.model,
             &src_zone.name,
             dst_zone,
-            flow,
-            sessions,
+            policy_flow,
+            sessions.as_deref_mut(),
             Some(self.dataplane.snapshot().resolutions()),
             self.l7_context,
         );
         if decision.action == AclAction::Deny {
+            if policy_flow != flow
+                && device.model.firewall_sessions.enabled
+                && device.model.firewall_sessions.match_return_flows
+                && let Some(ret) = sessions.as_deref().and_then(|s| {
+                    s.find_return_session(node, flow, &decision.src_zone, &decision.dst_zone)
+                })
+            {
+                steps.push(TraceHopStep::PermittedByZonePolicy {
+                    src_zone: decision.src_zone,
+                    dst_zone: decision.dst_zone,
+                    rule_name: Some(ret.rule_name.clone()),
+                    matched_session: true,
+                });
+                return true;
+            }
             steps.push(TraceHopStep::DeniedByZonePolicy {
                 src_zone: decision.src_zone,
                 dst_zone: decision.dst_zone,
                 rule_name: decision.rule_name,
             });
             return false;
+        }
+        if policy_flow != flow
+            && !decision.matched_session
+            && device.model.firewall_sessions.enabled
+            && let Some(table) = sessions
+        {
+            table.insert_forward_session(
+                node,
+                flow,
+                &decision.src_zone,
+                &decision.dst_zone,
+                decision.rule_name.as_deref().unwrap_or(""),
+            );
         }
         steps.push(TraceHopStep::PermittedByZonePolicy {
             src_zone: decision.src_zone,
@@ -2526,13 +2571,15 @@ impl<'a> TracerouteEngine<'a> {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_zone_policy(
         &self,
         node: &str,
         ingress_iface: Option<&str>,
         egress_iface: &str,
         flow: Flow,
-        sessions: Option<&mut FirewallSessionTable>,
+        meta: PacketMeta,
+        mut sessions: Option<&mut FirewallSessionTable>,
         steps: &mut Vec<TraceHopStep>,
     ) -> bool {
         let Some(device) = self.dataplane.snapshot().device(node) else {
@@ -2554,25 +2601,58 @@ impl<'a> TracerouteEngine<'a> {
             }
             return true;
         }
+        let policy_flow = if device.model.firewall_sessions.pre_nat_zone_policy {
+            meta.pre_dnat_flow.unwrap_or(flow)
+        } else {
+            flow
+        };
         let Some(decision) = evaluate_zone_transition_with_context(
             node,
             &device.model,
             ingress_iface,
             egress_iface,
-            flow,
-            sessions,
+            policy_flow,
+            sessions.as_deref_mut(),
             Some(self.dataplane.snapshot().resolutions()),
             self.l7_context,
         ) else {
             return true;
         };
         if decision.action == AclAction::Deny {
+            if policy_flow != flow
+                && device.model.firewall_sessions.enabled
+                && device.model.firewall_sessions.match_return_flows
+                && let Some(ret) = sessions.as_deref().and_then(|s| {
+                    s.find_return_session(node, flow, &decision.src_zone, &decision.dst_zone)
+                })
+            {
+                steps.push(TraceHopStep::PermittedByZonePolicy {
+                    src_zone: decision.src_zone,
+                    dst_zone: decision.dst_zone,
+                    rule_name: Some(ret.rule_name.clone()),
+                    matched_session: true,
+                });
+                return true;
+            }
             steps.push(TraceHopStep::DeniedByZonePolicy {
                 src_zone: decision.src_zone,
                 dst_zone: decision.dst_zone,
                 rule_name: decision.rule_name,
             });
             return false;
+        }
+        if policy_flow != flow
+            && !decision.matched_session
+            && device.model.firewall_sessions.enabled
+            && let Some(table) = sessions
+        {
+            table.insert_forward_session(
+                node,
+                flow,
+                &decision.src_zone,
+                &decision.dst_zone,
+                decision.rule_name.as_deref().unwrap_or(""),
+            );
         }
         steps.push(TraceHopStep::PermittedByZonePolicy {
             src_zone: decision.src_zone,

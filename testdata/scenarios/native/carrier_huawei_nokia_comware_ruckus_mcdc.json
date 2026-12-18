@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "carrier_huawei_nokia_comware_ruckus_mcdc",
   "description": "Four-device multi-vendor carrier and campus lab combining Huawei VRP, Nokia SR Linux, HP Comware 5, and Ruckus FastIron with strict bidirectional NeutralConfig emission, L3 adjacencies, connected routes, defined structures, traceroute, and an admin-state shutdown MC/DC perturbation.",
   "provenance": {

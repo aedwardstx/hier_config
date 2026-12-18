@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "multi_vendor_panos_cp_frr_sros_mcdc",
   "description": "Heterogeneous perimeter, data-center, and carrier lab combining standalone codecs: Palo Alto PAN-OS (flat set zones, interfaces, address objects, application-group, security rules, source/destination NAT, static routes), Check Point (Gaia CLI and Management JSON), FRR (frr.conf interfaces, OSPF, BGP, static routes), Cumulus NCLU (interfaces, bond, VLAN, VRF, VXLAN/EVPN, BGP), SONiC (config_db.json), Nokia SR OS (interfaces, static routes, BGP, ip-filter), Broadcom FASTPATH, and MRV OptiSwitch, with a PAN-OS zone-policy MC/DC perturbation.",
   "provenance": {

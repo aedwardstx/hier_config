@@ -1,7 +1,8 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "c92_w3_final_headroom_mcdc",
   "description": "Schema v2 MC/DC scenario exercising Wave 2 IR-only BGP/VRF control-plane paths (export_active_rib_routes, conditional_injections, conditional_advertisements, advertise_external, auto_summary, resolution_import_policy, converge_bgp_with_seed, StaticRouteNextHop::NextVrf), concrete/symbolic NAT44/NAT66/NAT64/NAT46 & PBR in nat_pbr.rs, and interface-scoped IPv4/IPv6 ACL evaluation & BDD compilation in acl.rs.",
+  "require_identical_neutral_emit": true,
   "devices": [
     {
       "name": "edge-a",

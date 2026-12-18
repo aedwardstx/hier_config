@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "topology_ir_cloud_deep_mcdc",
   "description": "Deep L2 switching (LACP port-channels, MLAG, STP root/priorities, native/allowed/all-active VLAN trunks, access ports, routed perimeter, operational_facts), IR routing policy fast-paths (8-chunk SIMD prefix-list and IPv4 ACL matching, IPv6 ACL route-map matching, bracketed expanded community regex, match interface), and multi-cloud AWS (VpcPeeringConnections, TGW+DXGW association, ENI targets with implicit main route table, Client VPN 0.0.0.0/0, UDP/ICMP SGs), Azure (embedded VNet peerings, gateway transit, Azure Firewall ICMP/any/port-ranges/empty-addrs, UDP/ICMP NSGs and LBs), and GCP (default firewall priority, INACTIVE peering, implicit VPC subnetwork, NIC-less instance, Cloud Router, Forwarding Rules), with MC/DC perturbations.",
   "provenance": {

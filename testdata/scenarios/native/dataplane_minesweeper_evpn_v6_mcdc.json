@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "dataplane_minesweeper_evpn_v6_mcdc",
   "description": "Minesweeper symbolic route-policy analysis (violated_output_constraints across LP/MED/tag/origins/communities/AS-path/prefixes, IPv6 ACL + prefix-list, Junos multi-policy chains), EVPN Type-3/Type-5 with BGP recursive underlay, same-device cross-VRF NextVrf leak and RT-fallback remote VTEP VRF resolution, OSPFv3 IPv6 ECMP + VRF + BGPv6 outbound policy, and EIGRP redistribution.",
   "require_identical_neutral_emit": false,

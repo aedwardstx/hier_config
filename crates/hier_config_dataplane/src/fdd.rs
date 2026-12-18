@@ -114,7 +114,7 @@ impl FddId {
     }
 }
 
-/// Single inclusive interval edge `[lo..=hi] -> child` inside an [`FddNode`].
+/// Single inclusive interval edge `[lo..=hi] -> child` inside an `FddNode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IntervalEdge {
     /// Inclusive lower bound.

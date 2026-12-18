@@ -35,6 +35,33 @@ pub struct FortinetFortiosCodec;
 /// Shared static [`FortinetFortiosCodec`] instance registered for [`Platform::FortinetFortios`].
 pub static FORTINET_FORTIOS_CODEC: FortinetFortiosCodec = FortinetFortiosCodec;
 
+fn promote_single_root_vdom(model: &mut NeutralConfig, has_vdom_stanza: bool) {
+    if has_vdom_stanza
+        || model.interfaces.is_empty()
+        || !model
+            .interfaces
+            .values()
+            .all(|i| i.vrf.as_deref() == Some("root"))
+    {
+        return;
+    }
+    for bgp in &mut model.bgp_processes {
+        if bgp.vrf == DEFAULT_VRF {
+            bgp.vrf = "root".to_string();
+        }
+    }
+    for ospf in &mut model.ospf_processes {
+        if ospf.vrf == DEFAULT_VRF {
+            ospf.vrf = "root".to_string();
+        }
+    }
+    for route in &mut model.static_routes {
+        if route.vrf == DEFAULT_VRF {
+            route.vrf = "root".to_string();
+        }
+    }
+}
+
 impl PlatformCodec for FortinetFortiosCodec {
     fn platform(&self) -> Platform {
         Platform::FortinetFortios
@@ -79,6 +106,11 @@ impl PlatformCodec for FortinetFortiosCodec {
             .iter()
             .collect();
 
+        let has_vdom_stanza = root_children.iter().any(|&cid| {
+            canonical_tree
+                .get(cid)
+                .is_some_and(|n| n.text.trim() == "config vdom")
+        });
         let mut current_flat_vdom: Option<String> = None;
         for child_id in root_children {
             let Some(node) = canonical_tree.get(child_id) else {
@@ -137,6 +169,8 @@ impl PlatformCodec for FortinetFortiosCodec {
                 consumed,
             );
         }
+
+        promote_single_root_vdom(&mut model, has_vdom_stanza);
 
         crate::firewall_codecs::lower_fortios_firewall(canonical_tree, &mut model, consumed);
         bind_fortios_policy_application_lists(canonical_tree, &mut model, consumed);
@@ -1323,6 +1357,20 @@ fn lower_interface_leaf(
             return true;
         }
     }
+    if let Some(rest) = text.strip_prefix("set vrf ")
+        && let Ok(vrf_id) = rest.trim().parse::<u32>()
+    {
+        if vrf_id > 0 {
+            let vrf_s = vrf_id.to_string();
+            iface.vrf = Some(vrf_s.clone());
+            refs.push(StructureRef {
+                target: StructureId::new(StructureKind::Vrf, &vrf_s),
+                context: format!("interface {iface_name} vrf"),
+                line_text: Some(text.to_string()),
+            });
+        }
+        return false;
+    }
     if text == "set type aggregate" {
         return true;
     }
@@ -1434,9 +1482,24 @@ fn lower_router_static(
             }
         }
 
-        let Some(prefix) = draft.prefix else {
+        let prefix = if let Some(p) = draft.prefix {
+            p
+        } else if draft.blackhole || draft.gateway.is_some() || draft.device.is_some() {
+            if is_v6 {
+                let Ok(v6_def) = "::/0".parse::<Ipv6Prefix>() else {
+                    continue;
+                };
+                IpPrefix::V6(v6_def)
+            } else {
+                let Ok(v4_def) = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0) else {
+                    continue;
+                };
+                IpPrefix::V4(v4_def)
+            }
+        } else {
             continue;
         };
+        let route_vrf = vdom.unwrap_or(DEFAULT_VRF).to_string();
         let next_hop = if draft.blackhole {
             StaticRouteNextHop::Discard
         } else {
@@ -1466,7 +1529,7 @@ fn lower_router_static(
             consumed.mark(id);
         }
         model.static_routes.push(StaticRoute {
-            vrf: vdom.unwrap_or(DEFAULT_VRF).to_string(),
+            vrf: route_vrf,
             prefix,
             next_hop,
             admin_distance: draft.distance,
@@ -2969,12 +3032,23 @@ fn lower_ospf_networks(
             }
         }
 
-        if let (Some(prefix), Some(area)) = (prefix, area) {
-            ospf.networks.push(OspfNetwork { prefix, area });
-            for id in matched_ids {
-                consumed.mark(id);
+        if let Some(prefix) = prefix {
+            let eff_area = area.unwrap_or(0);
+            ospf.areas.entry(eff_area).or_insert(OspfArea {
+                id: eff_area,
+                stub: false,
+                nssa: false,
+            });
+            ospf.networks.push(OspfNetwork {
+                prefix,
+                area: eff_area,
+            });
+            if area.is_some() {
+                for id in matched_ids {
+                    consumed.mark(id);
+                }
+                matched_any = true;
             }
-            matched_any = true;
         }
     }
     matched_any

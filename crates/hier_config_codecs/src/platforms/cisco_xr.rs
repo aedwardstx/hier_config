@@ -134,6 +134,9 @@ impl PlatformCodec for CiscoXrCodec {
             consumed,
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
+        if !model.route_policies.is_empty() {
+            model.policy_vendor_semantics = Some(hier_config_ir::PolicyVendorSemantics::cisco_xr());
+        }
 
         model.structure_references.sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))

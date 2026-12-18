@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "questions_introspection_unknowns_evpn_mcdc",
   "description": "Multi-vendor 5-device EVPN-VXLAN, MLAG, IPsec, zone-firewall, and campus fabric (2 Arista EOS leaves + Cisco NX-OS spine + Juniper Junos border + FortiOS firewall + host) exercising all introspection question filters, all 6 specifier grammars (IPv4+IPv6 intervals, regex classes/escapes/quantifiers, @enter/@vrf/@role/@in/@out), EVPN/VXLAN/MLAG/IPsec filters, and unknowns_ledger Proven -> Conditional -> Unverifiable epistemic downgrades across 2 MC/DC perturbations.",
   "provenance": {

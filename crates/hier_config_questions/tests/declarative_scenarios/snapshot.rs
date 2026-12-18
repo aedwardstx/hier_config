@@ -59,6 +59,31 @@ pub(crate) fn resolve_device_configs(
                     )
                 })
             });
+            for cli in &dev.cli_outputs {
+                assert!(
+                    !cli.command.trim().is_empty(),
+                    "scenario '{}': device '{}' has cli_outputs entry with empty command",
+                    scenario.name,
+                    dev.name
+                );
+                assert!(
+                    matches!(cli.format.as_str(), "text" | "json"),
+                    "scenario '{}': device '{}' cli_outputs '{}' has unsupported format '{}'",
+                    scenario.name,
+                    dev.name,
+                    cli.command,
+                    cli.format
+                );
+                if cli.format == "json" && !cli.truncated {
+                    let _: serde_json::Value =
+                        serde_json::from_str(&cli.output).unwrap_or_else(|err| {
+                            panic!(
+                                "scenario '{}': device '{}' cli_outputs '{}' invalid JSON: {err}",
+                                scenario.name, dev.name, cli.command
+                            )
+                        });
+                }
+            }
             ResolvedDevice {
                 name: dev.name.clone(),
                 platform,
@@ -811,16 +836,15 @@ pub(crate) fn build_snapshot_with_cache(
                                 &tree,
                                 &lowered,
                             );
-                        } else if scenario.schema_version >= 2
-                            && (devices.len() <= 16
-                                || !matches!(
-                                    dev_name.split('-').next(),
-                                    Some("stub" | "leaf" | "spine" | "branch")
-                                )
-                                || *view_counts
-                                    .get(&(effective_platform as usize))
-                                    .unwrap_or(&0)
-                                    <= 2)
+                        } else if devices.len() <= 16
+                            || !matches!(
+                                dev_name.split('-').next(),
+                                Some("stub" | "leaf" | "spine" | "branch")
+                            )
+                            || *view_counts
+                                .get(&(effective_platform as usize))
+                                .unwrap_or(&0)
+                                <= 2
                         {
                             let rendered_strict =
                                 render_tree(&lowered, effective_platform, RenderMode::Strict)
@@ -874,7 +898,7 @@ pub(crate) fn build_snapshot_with_cache(
             }
             standalone => {
                 let neutral = parse_standalone_device(label, dev_name, standalone, text);
-                if lowering_mode == LoweringMode::Full && scenario.schema_version >= 2 {
+                if lowering_mode == LoweringMode::Full {
                     match standalone {
                         DevicePlatform::PaloAlto => {
                             let _ = emit_palo_alto_set(&neutral.model);
@@ -953,8 +977,9 @@ pub(crate) fn build_snapshot_with_cache(
                 let prefix = match spec.base_ip {
                     IpAddr::V4(base) => {
                         let step = 1u32 << (32u32.saturating_sub(u32::from(spec.prefix_len)));
+                        let idx_u32 = u32::try_from(i).expect("route index fits u32");
                         let addr = Ipv4Addr::from(
-                            u32::from(base).wrapping_add((i as u32).wrapping_mul(step)),
+                            u32::from(base).wrapping_add(idx_u32.wrapping_mul(step)),
                         );
                         IpPrefix::V4(
                             Ipv4Prefix::new(addr, spec.prefix_len).expect("valid v4 prefix"),

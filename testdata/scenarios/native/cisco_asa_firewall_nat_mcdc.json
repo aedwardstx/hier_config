@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "cisco_asa_firewall_nat_mcdc",
   "description": "Perimeter Cisco ASA firewall paired with a WAN router exercising nameif/security-level zones, object network/service, object-group network/service/protocol, ACLs + access-group, Section 1/2/3 Twice-NAT and Object Auto-NAT, static routes, filter analysis, traceroute, reachability, and MC/DC perturbations.",
   "provenance": {

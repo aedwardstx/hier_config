@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "topology_ir_core_w3_mcdc",
   "description": "Wave 3 MC/DC scenario targeting uncovered branches in hier_config_topology (cohort interning, L1 canonicalization, L2/L3 parent subinterface resolution, open trunks, NFV vlan_filter, ISP multihop, LLDP fact resolution), hier_config_ir (RPL negated matches, IPv6 ACL route matching, expanded communities, firewall app resolution, webfilter regex), and hier_config_core (all platforms remediation/views, XML well-known namespaces, JSON non-ASCII/astral escaping, HP ProCurve Trk/module ranges, parser unicode/whitespace, ACL difference).",
   "require_identical_neutral_emit": false,

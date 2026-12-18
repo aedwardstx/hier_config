@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "openconfig_l2_overlay_deep_scenarios",
   "description": "Comprehensive declarative OpenConfig JSON + L2/LAG/SVI/FHRP/Linux scenario exercising openconfig_codecs, layer2 switchport inheritance, extended-VLAN SVI status, VTP transparent, FHRP L2-domain scoping, and Linux iptables/ip-rule/tc parsing.",
   "provenance": {

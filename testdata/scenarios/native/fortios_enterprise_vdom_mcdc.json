@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "fortios_enterprise_vdom_mcdc",
   "description": "Enterprise FortiOS multi-VDOM firewall topology (fgt-hq and fgt-branch) exercising system interfaces (IPv4 + nested IPv6, VLANs, tunnel, zones), firewall address/addrgrp/address6/service custom/service group, VIP + IPPool NAT, firewall policies with negate flags, FQDN, ISDB, and L7 webfilter profiles, static/OSPF/BGP/prefix-list/route-map routing, and IPsec phase1/phase2 VPN with MC/DC perturbations.",
   "provenance": {

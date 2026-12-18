@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "clos_shared_fib_and_ipv6_routing",
   "description": "Six-router dual-stack spine-leaf Clos topology (2 spines + 4 identical leaves) exercising SharedFibCache relative FIB equivalence-class sharing, IPv4+IPv6 trie compilation, BGPv6, and OSPFv3 convergence.",
   "provenance": {

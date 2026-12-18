@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "bgp_bestpath_and_multipath_mcdc",
   "description": "Dual-ISP WAN edge with dual iBGP core peers (Cisco IOS) verifying single-flip MC/DC perturbations for LocalPref preference, AS-path length preference, MED missing-as-worst, and independent eBGP vs iBGP maximum-paths.",
   "provenance": {

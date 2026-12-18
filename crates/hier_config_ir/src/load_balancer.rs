@@ -175,6 +175,9 @@ pub struct VirtualServer {
     /// matching AWS Network Load Balancer client-IP preservation semantics.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deny_self_hairpin: bool,
+    /// Full list of SNAT pool member IPs when a multi-IP SNAT pool is attached (#3243).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snat_pool_ips: Vec<IpAddr>,
 }
 
 impl VirtualServer {
@@ -192,6 +195,7 @@ impl VirtualServer {
             enabled: true,
             source_filter_acl: None,
             deny_self_hairpin: false,
+            snat_pool_ips: Vec::new(),
         }
     }
 }

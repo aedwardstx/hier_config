@@ -1533,6 +1533,107 @@ fn collect_trace_mtu_violations(
     }
 }
 
+/// RFC 7432 EVPN Type-4 Ethernet-Segment Designated Forwarder (DF) election result (#6303).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EvpnEsiDesignatedForwarder {
+    /// 10-octet colon-separated Ethernet Segment Identifier (`00:xx:...`).
+    pub esi: String,
+    /// Broadcast domain identifier (VNI or VLAN ID) modulo-elected on this ES.
+    pub service_id: u32,
+    /// Ordered list of active PE device names attached to this Ethernet Segment.
+    pub candidate_nodes: Vec<String>,
+    /// Elected Designated Forwarder device name (`candidate_nodes[service_id % len]`).
+    pub designated_forwarder: String,
+    ///Whether all-active multihoming (`all_active == true`) is enabled on the ES.
+    pub all_active: bool,
+}
+
+#[derive(Default)]
+struct EsiAccumulator {
+    peers: Vec<(IpAddr, String)>,
+    services: BTreeSet<u32>,
+    all_active: bool,
+}
+
+/// Synthesizes EVPN Type-4 Ethernet-Segment memberships from `NeutralInterface::evpn_esi`
+/// and runs deterministic RFC 7432 modulo (`V % N`) Designated Forwarder election (#6303).
+#[must_use]
+pub fn elect_evpn_esi_designated_forwarders(
+    snapshot: &NetworkSnapshot,
+) -> Vec<EvpnEsiDesignatedForwarder> {
+    let mut es_members: BTreeMap<String, EsiAccumulator> = BTreeMap::new();
+
+    for (node, dev) in snapshot.devices() {
+        let model = &dev.model;
+        let orig_ip = model
+            .interfaces
+            .get("lo0.0")
+            .or_else(|| model.interfaces.get("Loopback0"))
+            .and_then(|i| i.ipv4_addresses.first())
+            .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |p| {
+                IpAddr::V4(p.addr())
+            });
+        for iface in model.interfaces.values() {
+            if !iface.enabled {
+                continue;
+            }
+            let Some(esi_cfg) = &iface.evpn_esi else {
+                continue;
+            };
+            let Some(esi_str) = esi_cfg.esi.as_deref() else {
+                continue;
+            };
+            if esi_str.is_empty()
+                || esi_str
+                    .split(':')
+                    .all(|oct| oct.trim().trim_start_matches('0').is_empty())
+            {
+                continue;
+            }
+            let entry = es_members.entry(esi_str.to_string()).or_default();
+            if !entry.peers.iter().any(|(_, n)| n == node) {
+                entry.peers.push((orig_ip, node.clone()));
+            }
+            if esi_cfg.all_active.unwrap_or(false) {
+                entry.all_active = true;
+            }
+            if let Some(vid) = iface.access_vlan.or(iface.native_vlan) {
+                entry.services.insert(u32::from(vid));
+            }
+            for vid in &iface.allowed_vlans {
+                entry.services.insert(u32::from(vid));
+            }
+            for &vni in model.vxlan_vnis.keys() {
+                entry.services.insert(vni);
+            }
+        }
+    }
+
+    let mut results = Vec::new();
+    for (esi, mut acc) in es_members {
+        if acc.peers.is_empty() {
+            continue;
+        }
+        acc.peers.sort();
+        let candidate_nodes: Vec<String> = acc.peers.into_iter().map(|(_, n)| n).collect();
+        if acc.services.is_empty() {
+            acc.services.insert(0);
+        }
+        let n = candidate_nodes.len();
+        for service_id in acc.services {
+            let df_idx = (service_id as usize) % n;
+            results.push(EvpnEsiDesignatedForwarder {
+                esi: esi.clone(),
+                service_id,
+                designated_forwarder: candidate_nodes[df_idx].clone(),
+                candidate_nodes: candidate_nodes.clone(),
+                all_active: acc.all_active,
+            });
+        }
+    }
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

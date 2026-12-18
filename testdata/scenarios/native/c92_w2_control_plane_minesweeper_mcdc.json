@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "c92_w2_control_plane_minesweeper_mcdc",
   "description": "Multi-vendor control-plane, Minesweeper symbolic route-policy, IPv6 interface ACL, and nftables IPv6 object-group scenario exercising BGP default-originate mutations, AS-path loop controls, IPv6 BGP, ECMP multipath, OSPF stub projection, Junos policy chains, XR RPL sub-policy calls, and MC/DC perturbations.",
   "provenance": {

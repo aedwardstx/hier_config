@@ -202,6 +202,7 @@ fn stateless_rule_and_disabled_session_config_block_return_flows() {
     fw_no_ret.firewall_sessions = FirewallSessionConfig {
         enabled: true,
         match_return_flows: false,
+        ..Default::default()
     };
     let snap_b = build_firewall_snapshot(fw_no_ret);
     let dp_b = Dataplane::from_snapshot(&snap_b);

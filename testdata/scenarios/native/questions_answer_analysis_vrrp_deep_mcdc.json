@@ -1,7 +1,8 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "questions_answer_analysis_vrrp_deep_mcdc",
   "description": "Deep Schema v2 MC/DC scenario exercising hier_config_questions answer storage, parallel detectLoops sweep, symmetric/asymmetric ECMP multipath, differential compareFilters & NetworkAuditSuite, SearchFilters IPv4/IPv6 BDD fallback, VRRP/compat edge questions, introspection, unknowns, and specifiers.",
+  "require_identical_neutral_emit": true,
   "devices": [
     {
       "name": "edge1",

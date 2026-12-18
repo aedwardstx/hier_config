@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "security_nat_urpf_l7_deep_scenarios",
   "description": "Multi-vendor security/NAT/PBR/L7/firewall-manager scenario exercising Cisco ASA Twice-NAT, FortiOS webfilter L7 URL evaluation, PAN-OS virtual-wire transparent bridge zone enforcement, Panorama + FortiManager inheritance, IPv4+IPv6 ACL/filter reachability, and path-constrained symbolic reachability.",
   "provenance": {

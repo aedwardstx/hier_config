@@ -242,6 +242,9 @@ pub struct MlagDomain {
     /// Map of MLAG/vPC ID -> local member LAG interface name (e.g. `10 -> "Port-Channel10"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_lags: BTreeMap<u32, String>,
+    /// Whether Arista EOS `reload-delay mode lacp standby` is enabled under MLAG (#10089).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reload_delay_lacp_standby: bool,
 }
 
 /// First-Hop Redundancy Protocol type.

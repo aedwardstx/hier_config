@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "eos_junos_forti_deep_features_mcdc",
   "description": "6-device multi-vendor deep feature-coverage scenario (eos-leaf1, eos-leaf2, junos-hier1 in curly-brace format, junos-set2 in set format, fgt-dc1 multi-VDOM FortiOS, linux-edge1) exercising deep codec paths across arista_eos, juniper_junos, fortinet_fortios, and linux_codecs with MC/DC perturbations.",
   "provenance": {

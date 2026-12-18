@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "panos_fortios_checkpoint_w4_mcdc",
   "description": "Wave 4 multi-vendor firewall and routing coverage scenario exercising PAN-OS 11+ ARE logical-router (flat set + curly-brace with UUIDs, BGP/OSPF/redistribution, NAT, IPsec, virtual-wire, aggregate-ethernet LAG, hybrid shared/vsys address-groups, pre/local/post rulebases), FortiOS 7.4+ multi-VDOM (prefix-list/prefix-list6, route-map, BGP neighbor-groups, IPsec phase1/2, SD-WAN, PBR router policy, central-SNAT, custom services), Check Point GAiA Clish (BGP/OSPF/redistribution/routemap/inbound-route-filter), and Panorama multi-vsys + application-groups + FortiManager ADOM flattening.",
   "provenance": {

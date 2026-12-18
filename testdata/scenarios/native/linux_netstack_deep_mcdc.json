@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "linux_netstack_deep_mcdc",
   "description": "Deep Linux netstack scenario exercising ip addr/link/netns/route/rule, dual-stack iptables-save (*mangle, *nat, *filter with custom chains, multiport, state/conntrack) + ip6tables-save, nftables (table inet, chain, saddr/daddr/tcp dport, snat/dnat/mangle), and tc (htb/prio/fq_codel/tbf/netem/sfq/clsact/ingress, class, u32/flower/fw filters with flowid/drop/mirred/nat/skbedit/set_dscp/police), with MC/DC perturbation.",
   "provenance": {

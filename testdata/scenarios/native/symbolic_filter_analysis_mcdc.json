@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "symbolic_filter_analysis_mcdc",
   "description": "Dual-stack IPv4 + IPv6 ECMP diamond topology with object-groups, port ranges, TCP flags, shadowed ACL lines, differing filter/route-policy versions, and 2 MC/DC perturbations introducing multipath inconsistency and a forwarding loop.",
   "provenance": {

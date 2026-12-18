@@ -123,6 +123,7 @@ pub struct SearchRoutePoliciesQuestion {
     /// Extended Minesweeper evaluation options (vendor read-modify-write semantics,
     /// BGP session AS context, and relative arithmetic / symbolic AS-path extensions).
     pub eval_options: PolicyEvalOptions,
+    semantics_overridden: bool,
 }
 
 impl SearchRoutePoliciesQuestion {
@@ -137,6 +138,7 @@ impl SearchRoutePoliciesQuestion {
             output_constraints: None,
             invert_output: false,
             eval_options: PolicyEvalOptions::new(),
+            semantics_overridden: false,
         }
     }
 
@@ -144,6 +146,7 @@ impl SearchRoutePoliciesQuestion {
     #[must_use]
     pub fn with_eval_options(mut self, options: PolicyEvalOptions) -> Self {
         self.eval_options = options;
+        self.semantics_overridden = true;
         self
     }
 
@@ -151,6 +154,7 @@ impl SearchRoutePoliciesQuestion {
     #[must_use]
     pub const fn with_vendor_semantics(mut self, semantics: PolicyVendorSemantics) -> Self {
         self.eval_options.vendor_semantics = semantics;
+        self.semantics_overridden = true;
         self
     }
 
@@ -205,12 +209,18 @@ impl SearchRoutePoliciesQuestion {
                 if !self.policies.is_empty() && !self.policies.iter().any(|p| p == policy_name) {
                     continue;
                 }
+                let mut eff_opts = self.eval_options.clone();
+                if !self.semantics_overridden
+                    && let Some(sem) = model.policy_vendor_semantics
+                {
+                    eff_opts.vendor_semantics = sem;
+                }
                 let mut query = SearchRoutePolicyQuery::new(
                     policy_name.clone(),
                     self.input_constraints.clone(),
                     self.action,
                 )
-                .with_eval_options(self.eval_options.clone());
+                .with_eval_options(eff_opts);
                 if let Some(out) = &self.output_constraints {
                     if self.invert_output {
                         query = query.with_violated_output(out.clone());
@@ -271,6 +281,7 @@ pub struct CompareRoutePoliciesQuestion {
     pub options_a: PolicyEvalOptions,
     /// Evaluation options for `policy_b`.
     pub options_b: PolicyEvalOptions,
+    semantics_overridden: bool,
 }
 
 impl CompareRoutePoliciesQuestion {
@@ -284,6 +295,7 @@ impl CompareRoutePoliciesQuestion {
             input_constraints: BgpRouteConstraints::default(),
             options_a: PolicyEvalOptions::new(),
             options_b: PolicyEvalOptions::new(),
+            semantics_overridden: false,
         }
     }
 
@@ -296,6 +308,7 @@ impl CompareRoutePoliciesQuestion {
     ) -> Self {
         self.options_a = options_a;
         self.options_b = options_b;
+        self.semantics_overridden = true;
         self
     }
 
@@ -304,6 +317,7 @@ impl CompareRoutePoliciesQuestion {
     pub const fn with_vendor_semantics(mut self, semantics: PolicyVendorSemantics) -> Self {
         self.options_a.vendor_semantics = semantics;
         self.options_b.vendor_semantics = semantics;
+        self.semantics_overridden = true;
         self
     }
 
@@ -341,13 +355,21 @@ impl CompareRoutePoliciesQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
+            let mut opts_a = self.options_a.clone();
+            let mut opts_b = self.options_b.clone();
+            if !self.semantics_overridden
+                && let Some(sem) = device.model.policy_vendor_semantics
+            {
+                opts_a.vendor_semantics = sem;
+                opts_b.vendor_semantics = sem;
+            }
             if let Some(diff) = compare_route_policies_with_options(
                 &device.model,
                 &self.policy_a,
                 &self.policy_b,
                 &self.input_constraints,
-                &self.options_a,
-                &self.options_b,
+                &opts_a,
+                &opts_b,
             ) {
                 rows.push(
                     AnswerRow::new()

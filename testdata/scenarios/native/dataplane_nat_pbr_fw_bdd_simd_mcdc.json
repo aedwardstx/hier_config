@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "dataplane_nat_pbr_fw_bdd_simd_mcdc",
   "description": "Comprehensive dataplane coverage scenario for NAT44/NAT66, IPv4+IPv6 PBR (next-hop, NextVrf, Null0, unreachable NH), 27-line SIMD+remainder ACL, 11-entry SIMD prefix-list and route-ACL, IPv6 object-group ACLs, 10-rule SIMD-eligible FortiOS zone policy batching + negated/multi-protocol service-group zone policies, egress ACL DeniedOut, ExitsNetwork, and differential reachability MC/DC perturbations.",
   "provenance": {

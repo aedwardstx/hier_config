@@ -97,12 +97,13 @@ pub use qos::{QosClassMap, QosClassMatchClause, QosClassMatchMode, QosMatchCrite
 pub use residual::{ConsumedNodes, DefinitionProvenance, ResidualConfig};
 pub use routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpAggregator, BgpDynamicPeerRange,
-    BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, MetricOp,
-    OspfArea, OspfNetwork, OspfProcess, RouteExistenceCondition, RouteMetricMatch,
-    RoutePolicyContext, RouteSourceProtocol, RouterIdSelectionOrder, TrackKind, TrackObject,
-    acl_matches_route_prefix, empty_satisfied_conditions, evaluate_policy_chain,
-    evaluate_policy_chain_with_interface, evaluate_route_policy, evaluate_route_policy_full,
-    evaluate_route_policy_full_with_all_acls, evaluate_route_policy_full_with_interface,
+    BgpInterfaceNeighbor, BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList,
+    CommunityListEntry, MetricOp, OspfArea, OspfNetwork, OspfProcess, RouteExistenceCondition,
+    RouteMetricMatch, RoutePolicyContext, RouteSourceProtocol, RouterIdSelectionOrder, TrackKind,
+    TrackObject, acl_matches_route_prefix, empty_satisfied_conditions, evaluate_policy_chain,
+    evaluate_policy_chain_with_default, evaluate_policy_chain_with_interface,
+    evaluate_route_policy, evaluate_route_policy_full, evaluate_route_policy_full_with_all_acls,
+    evaluate_route_policy_full_with_default, evaluate_route_policy_full_with_interface,
     evaluate_route_policy_with_acls, evaluate_route_policy_with_all_acls,
     expand_community_list_literals, format_as_path, format_ospf_area_dotted,
     ipv6_acl_matches_route_prefix, is_private_as, matches_as_path_regex, parse_ospf_area,
@@ -111,10 +112,10 @@ pub use routing::{
 pub use schema::{
     AaaLoginMethodList, AclAction, AclLine, DEFAULT_VRF, EvpnEsiConfig, FabricRedundancyMode,
     IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, NeutralVlan, NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy,
-    RoutePolicyAction, RoutePolicyStatement, SnmpCommunity, StaticArpEntry, StaticRoute,
-    StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode, UrpfMode,
-    effective_interface_bandwidth_kbps,
+    NeutralInterface, NeutralVlan, NeutralVrf, PolicyVendorSemantics, PrefixList, PrefixListEntry,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SnmpCommunity, StaticArpEntry,
+    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode,
+    UrpfMode, effective_interface_bandwidth_kbps,
 };
 pub use secret::{
     REDACTION_PLACEHOLDER, SecretValue, redact_lineage, redact_secret_line, serialize_with_secrets,

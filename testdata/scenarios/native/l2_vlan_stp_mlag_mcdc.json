@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "l2_vlan_stp_mlag_mcdc",
   "description": "Three-switch Arista EOS + Cisco IOS campus distribution ring with MLAG peer-link, STP priorities, SVIs (Vlan10 10.10.10.1/24 & 10.10.10.2/24), and single-flip MC/DC perturbations for trunk shutdown, allowed-VLAN mismatch, access-vs-trunk mode mismatch, and native-VLAN mismatch.",
   "provenance": {

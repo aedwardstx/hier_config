@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "batfish_audit_fixes_regression",
   "description": "End-to-end mixed-vendor regression scenario covering the 39 Batfish audit fixes across Cisco IOS, Cisco NX-OS, and Juniper Junos (BGP GRACEFUL_SHUTDOWN, deterministic-med, inject/advertise-map, OSPF max-metric/priority/default-metric, EIGRP K6/rib-scale/auto-summary, RIP default-metric, NX-OS STP/BGP/EIGRP, Junos lt-* peer-unit cross-VRF L3 edges, ESI, static ARP, and negated policy expressions).",
   "provenance": {

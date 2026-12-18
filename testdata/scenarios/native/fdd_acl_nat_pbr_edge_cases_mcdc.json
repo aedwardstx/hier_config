@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "fdd_acl_nat_pbr_edge_cases_mcdc",
   "description": "Dual-stack IOS + EOS + FortiOS topology exercising FDD, ACL, firewall, NAT, PBR, and BDD edge cases: IPv4/IPv6 ACLs with port ranges (range/neq/gt/lt), TCP flags (established/syn/ack), ICMP/ICMPv6, UDP, protocol numbers (gre/esp/ospf), object-groups, shadowed lines, static SNAT/DNAT, dynamic NAT pool overload, L4 port-forwarding, PBR (next-hop, VRF, drop, FIB fallback), and FortiOS stateful zone policies with forward/return flows, negate flags, and shadowed rules under 2 MC/DC perturbations.",
   "provenance": {

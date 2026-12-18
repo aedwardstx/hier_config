@@ -256,8 +256,6 @@ pub(crate) fn run_routing_check(
     true
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-
 fn parse_witness_flow_from_answer_value(val: &AnswerValue) -> Option<Flow> {
     let map = val.as_map()?;
     let src_ip: IpAddr = map.get("src_ip")?.as_str()?.parse().ok()?;
@@ -313,6 +311,7 @@ fn replay_reachability_witnesses_from_table(
     replayed_any
 }
 
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub(crate) fn run_check(
     scenario_name: &str,
     snapshot: &NetworkSnapshot,

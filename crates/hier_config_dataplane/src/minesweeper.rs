@@ -576,63 +576,7 @@ impl BgpSessionContext {
     }
 }
 
-/// Per-vendor read-modify-write semantics for multi-term BGP route policies
-/// (`continue`, `next term`, `call_policy`, and policy chains).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PolicyVendorSemantics {
-    /// Mutate-in-place / read-intermediate semantics (Junos `next term`, Cisco
-    /// IOS-XR RPL, FRR): subsequent `match` clauses and read-modify-write actions
-    /// observe mutations performed by earlier terms.
-    #[default]
-    ReadIntermediate,
-    /// Cisco IOS / Arista EOS / NX-OS `route-map ... continue` semantics:
-    /// subsequent `match` clauses evaluate against the **original** input route,
-    /// while write actions accumulate into the output route.
-    ReadOriginalMatches,
-    /// Full read-original semantics: both subsequent `match` clauses and
-    /// read-modify-write actions (additive/delete communities, relative LP/MED
-    /// updates, AS-path prepends) read from the original input route.
-    ReadOriginalAll,
-}
-
-impl PolicyVendorSemantics {
-    /// Junos `policy-statement` semantics (`ReadIntermediate`).
-    pub const fn junos() -> Self {
-        Self::ReadIntermediate
-    }
-
-    /// Cisco IOS-XR RPL semantics (`ReadIntermediate`).
-    pub const fn cisco_xr() -> Self {
-        Self::ReadIntermediate
-    }
-
-    /// Cisco IOS `route-map ... continue` semantics (`ReadOriginalMatches`).
-    pub const fn cisco_ios() -> Self {
-        Self::ReadOriginalMatches
-    }
-
-    /// Arista EOS `route-map ... continue` semantics (`ReadOriginalMatches`).
-    pub const fn arista_eos() -> Self {
-        Self::ReadOriginalMatches
-    }
-
-    /// Cisco NX-OS `route-map ... continue` semantics (`ReadOriginalMatches`).
-    pub const fn cisco_nxos() -> Self {
-        Self::ReadOriginalMatches
-    }
-
-    /// Returns `true` if `match` clauses read the original input route rather than
-    /// intermediate mutations.
-    pub const fn matches_read_original(self) -> bool {
-        matches!(self, Self::ReadOriginalMatches | Self::ReadOriginalAll)
-    }
-
-    /// Returns `true` if read-modify-write actions read the original input route
-    /// rather than intermediate mutations.
-    pub const fn writes_read_original(self) -> bool {
-        matches!(self, Self::ReadOriginalAll)
-    }
-}
+pub use hier_config_ir::PolicyVendorSemantics;
 
 /// Relative or absolute 32-bit unsigned integer attribute update for BGP
 /// `local-preference` and `MED` (saturating at `0` and `u32::MAX`).
@@ -738,6 +682,18 @@ impl PolicyEvalOptions {
     pub const fn new() -> Self {
         Self {
             vendor_semantics: PolicyVendorSemantics::ReadIntermediate,
+            session_context: None,
+            statement_extensions: BTreeMap::new(),
+        }
+    }
+
+    /// Creates [`PolicyEvalOptions`] inheriting `config.policy_vendor_semantics` when present (#8853).
+    #[must_use]
+    pub fn from_config(config: &NeutralConfig) -> Self {
+        Self {
+            vendor_semantics: config
+                .policy_vendor_semantics
+                .unwrap_or(PolicyVendorSemantics::ReadIntermediate),
             session_context: None,
             statement_extensions: BTreeMap::new(),
         }
@@ -896,7 +852,7 @@ pub fn search_route_policy(
         expected_action,
         output,
         false,
-        &PolicyEvalOptions::new(),
+        &PolicyEvalOptions::from_config(config),
     )
 }
 
@@ -934,7 +890,7 @@ pub fn compare_route_policies(
     policy_b: &str,
     input: &BgpRouteConstraints,
 ) -> Option<RoutePolicyDiffWitness> {
-    let default_opts = PolicyEvalOptions::new();
+    let default_opts = PolicyEvalOptions::from_config(config);
     compare_route_policies_with_options(
         config,
         policy_a,
@@ -1001,7 +957,7 @@ pub fn compare_peer_group_policies_with_input(
         peer_group_b,
         direction,
         input,
-        &PolicyEvalOptions::new(),
+        &PolicyEvalOptions::from_config(config),
     )
 }
 
@@ -1637,6 +1593,13 @@ fn effective_lp_op(
     ext: Option<&StatementExtension>,
 ) -> Option<Uint32Op> {
     ext.and_then(|e| e.local_preference_op)
+        .or_else(|| {
+            stmt.set_local_preference_op.map(|op| match op {
+                hier_config_ir::MetricOp::Set(v) => Uint32Op::Set(v),
+                hier_config_ir::MetricOp::Add(v) => Uint32Op::Add(v),
+                hier_config_ir::MetricOp::Subtract(v) => Uint32Op::Subtract(v),
+            })
+        })
         .or_else(|| stmt.set_local_preference.map(Uint32Op::Set))
 }
 

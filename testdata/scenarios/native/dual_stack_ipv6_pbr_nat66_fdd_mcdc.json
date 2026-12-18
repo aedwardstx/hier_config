@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "dual_stack_ipv6_pbr_nat66_fdd_mcdc",
   "description": "Dual-stack IPv4 + IPv6 multi-vendor topology (IOS + EOS + Junos + FortiOS) exercising IPv6 ACLs (prefixes, port ranges, TCP established/syn flags, ICMPv6, UDP, shadowed lines), object-groups, PBR, OSPFv3, BGPv6, IPv6 static routes, NAT, and dual-stack zone policies with negate flags and application-groups under MC/DC perturbations.",
   "provenance": {

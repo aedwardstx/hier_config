@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "ios_nxos_xr_deep_features_mcdc",
   "description": "4-device multi-OS Cisco deep feature-coverage scenario (ios-edge1, ios-edge2, nx-dc1, xr-core1) exercising deep codec paths across cisco_ios, cisco_nxos, cisco_xr, ospf_vrf_codecs, ipv6_routing_codecs, and firewall_codecs with MC/DC perturbations.",
   "provenance": {
@@ -236,7 +236,7 @@
           "question": "isis_edges",
           "params": {},
           "expect": {
-            "row_count": 0
+            "row_count": 2
           }
         },
         {

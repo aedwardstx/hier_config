@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "multi_vendor_nat_eigrp_rip_rib_groups",
   "description": "Multi-vendor NAT, EIGRP, RIP, and Junos rib-groups scenario exercising XR/NX-OS NAT lowering, EOS EIGRP lowering, NX-OS RIP lowering, and Junos rib-groups round-trip emission.",
   "provenance": {

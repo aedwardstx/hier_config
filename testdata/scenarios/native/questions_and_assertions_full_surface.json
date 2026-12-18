@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "questions_and_assertions_full_surface",
   "description": "Mixed-vendor scenario exercising all assertion helpers (passing and failing paths), NetworkAuditSuite, filter_table predicates, compare_filters, find_matching_filter_lines, destination_reachability, test_filters_checked, and bidirectional reachability/traceroute.",
   "provenance": {

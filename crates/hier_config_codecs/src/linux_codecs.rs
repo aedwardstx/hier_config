@@ -167,6 +167,7 @@ fn parse_linux_network_config_with_family_into(
     let mut nft_state = NftTextState::default();
     let mut nat_seq: usize = model.nat_rules.len();
     let mut ipset_types: BTreeMap<String, String> = BTreeMap::new();
+    let mut ipset_families: BTreeMap<String, IptablesFamily> = BTreeMap::new();
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_no = idx + 1;
@@ -197,6 +198,7 @@ fn parse_linux_network_config_with_family_into(
                 trimmed,
                 table,
                 current_iptables_family,
+                &ipset_families,
                 line_no,
                 &mut nat_seq,
                 model,
@@ -210,9 +212,21 @@ fn parse_linux_network_config_with_family_into(
         match tokens.first().copied() {
             Some("ip") => parse_ip_command(&tokens[1..], line_no, model)?,
             Some("tc") => parse_tc_command(&tokens[1..], line_no, model)?,
-            Some("ipset") => parse_ipset_command(&tokens[1..], &mut ipset_types, line_no, model)?,
+            Some("ipset") => parse_ipset_command(
+                &tokens[1..],
+                &mut ipset_types,
+                &mut ipset_families,
+                line_no,
+                model,
+            )?,
             Some("create" | "add") => {
-                parse_ipset_command(&tokens, &mut ipset_types, line_no, model)?;
+                parse_ipset_command(
+                    &tokens,
+                    &mut ipset_types,
+                    &mut ipset_families,
+                    line_no,
+                    model,
+                )?;
             }
             _ => {}
         }
@@ -348,24 +362,27 @@ fn extract_nft_set_elements(raw: &str, set_name: &str, model: &mut NeutralConfig
 fn append_nft_default_drop_policy(chain: &str, family: Option<&str>, model: &mut NeutralConfig) {
     let acl_name = format!("nft_{}", chain.to_ascii_lowercase());
     let matcher = TcMatch::default();
-    if family == Some("ip6") {
-        push_firewall_ipv6_acl_line(
-            &acl_name,
-            Some("nft_policy:drop".to_string()),
-            AclAction::Deny,
-            &matcher,
-            None,
-            None,
-            &AclExtraMatch::default(),
-            model,
-        );
-    } else {
+    if family != Some("ip6") {
         push_firewall_acl_line(
             &acl_name,
             Some("nft_policy:drop".to_string()),
             AclAction::Deny,
             &matcher,
             None,
+            false,
+            None,
+            &AclExtraMatch::default(),
+            model,
+        );
+    }
+    if matches!(family, Some("ip6" | "inet")) {
+        push_firewall_ipv6_acl_line(
+            &acl_name,
+            Some("nft_policy:drop".to_string()),
+            AclAction::Deny,
+            &matcher,
+            None,
+            false,
             None,
             &AclExtraMatch::default(),
             model,
@@ -1171,6 +1188,7 @@ fn parse_ip_rule(
 struct AclExtraMatch {
     src_object_group: Option<String>,
     dst_object_group: Option<String>,
+    service_object_group: Option<String>,
     extra_src_ports: Vec<PortRange>,
     extra_dst_ports: Vec<PortRange>,
 }
@@ -1184,20 +1202,22 @@ struct ParsedFirewallRule {
     target: Option<String>,
     set_mark: Option<u32>,
     set_dscp: Option<u8>,
-    to_dest: Option<Ipv4Addr>,
+    to_dest: Option<IpAddr>,
     to_dest_port: Option<u16>,
-    to_src: Option<Ipv4Addr>,
+    to_src: Option<IpAddr>,
     to_src_port: Option<u16>,
     masquerade: bool,
     verdict: Option<AclAction>,
     conntrack_states: Vec<ConntrackState>,
     conntrack_module: Option<&'static str>,
+    explicit_ip_family: Option<IptablesFamily>,
 }
 
 fn parse_iptables_append(
     line: &str,
     table: &str,
     family: IptablesFamily,
+    ipset_families: &BTreeMap<String, IptablesFamily>,
     line_no: usize,
     nat_seq: &mut usize,
     model: &mut NeutralConfig,
@@ -1208,7 +1228,7 @@ fn parse_iptables_append(
     }
     let chain = tokens[1];
     let parsed = parse_iptables_tokens(&tokens[2..], line_no)?;
-    apply_iptables_rule(table, chain, family, parsed, nat_seq, model);
+    apply_iptables_rule(table, chain, family, ipset_families, parsed, nat_seq, model);
     Ok(())
 }
 
@@ -1306,10 +1326,22 @@ fn parse_iptables_tokens(
                 parse_iptables_state_flag(tokens[i], val, line_no, &mut rule)?;
                 i += 2;
             }
+            "!" if tokens.get(i + 1).copied() == Some("--match-set") => {
+                parse_iptables_match_set(
+                    tokens.get(i + 2).copied(),
+                    tokens.get(i + 3).copied(),
+                    true,
+                    line_no,
+                    &mut rule,
+                )?;
+                i += 4;
+            }
             "--match-set" => {
+                let negated = i > 0 && tokens[i - 1] == "!";
                 parse_iptables_match_set(
                     tokens.get(i + 1).copied(),
                     tokens.get(i + 2).copied(),
+                    negated,
                     line_no,
                     &mut rule,
                 )?;
@@ -1367,6 +1399,7 @@ fn parse_iptables_state_flag(
 fn parse_iptables_match_set(
     set_name: Option<&str>,
     flags: Option<&str>,
+    negated: bool,
     line_no: usize,
     rule: &mut ParsedFirewallRule,
 ) -> Result<(), LinuxParseError> {
@@ -1378,12 +1411,25 @@ fn parse_iptables_match_set(
             "missing direction flags (src/dst) after --match-set",
         )
     })?;
-    for flag in dir_flags.split(',') {
-        match flag.trim().to_ascii_lowercase().as_str() {
-            "src" => rule.extra.src_object_group = Some(name.to_string()),
-            "dst" => rule.extra.dst_object_group = Some(name.to_string()),
+    let group_ref = if negated {
+        format!("!{name}")
+    } else {
+        name.to_string()
+    };
+    let flags_vec: Vec<String> = dir_flags
+        .split(',')
+        .map(|f| f.trim().to_ascii_lowercase())
+        .collect();
+    let has_port_dim = flags_vec.len() >= 2;
+    for (idx, flag) in flags_vec.iter().enumerate() {
+        match (idx, flag.as_str()) {
+            (0, "src") => rule.extra.src_object_group = Some(group_ref.clone()),
+            (0, "dst") => rule.extra.dst_object_group = Some(group_ref.clone()),
             _ => {}
         }
+    }
+    if has_port_dim && !negated {
+        rule.extra.service_object_group = Some(name.to_string());
     }
     Ok(())
 }
@@ -1412,19 +1458,19 @@ fn parse_iptables_target_option(
         }
         "--to-destination" => {
             if let Some(addr_s) = val {
-                let (ip_only, port_opt) = split_ipv4_and_port(addr_s);
-                rule.to_dest = Some(ip_only.parse::<Ipv4Addr>().map_err(|_| {
+                let (ip, port_opt) = split_ip_and_port(addr_s).ok_or_else(|| {
                     LinuxParseError::new(line_no, format!("invalid --to-destination '{addr_s}'"))
-                })?);
+                })?;
+                rule.to_dest = Some(ip);
                 rule.to_dest_port = port_opt;
             }
         }
         "--to-source" => {
             if let Some(addr_s) = val {
-                let (ip_only, port_opt) = split_ipv4_and_port(addr_s);
-                rule.to_src = Some(ip_only.parse::<Ipv4Addr>().map_err(|_| {
+                let (ip, port_opt) = split_ip_and_port(addr_s).ok_or_else(|| {
                     LinuxParseError::new(line_no, format!("invalid --to-source '{addr_s}'"))
-                })?);
+                })?;
+                rule.to_src = Some(ip);
                 rule.to_src_port = port_opt;
             }
         }
@@ -1433,23 +1479,38 @@ fn parse_iptables_target_option(
     Ok(())
 }
 
-fn split_ipv4_and_port(raw: &str) -> (&str, Option<u16>) {
-    if let Some((ip_part, port_part)) = raw.split_once(':') {
+fn split_ip_and_port(raw: &str) -> Option<(IpAddr, Option<u16>)> {
+    if let Some(rest) = raw.strip_prefix('[')
+        && let Some((v6_s, tail)) = rest.split_once(']')
+    {
+        let ip = v6_s.parse::<Ipv6Addr>().ok()?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.split('-').next())
+            .and_then(|p| p.parse::<u16>().ok());
+        return Some((IpAddr::V6(ip), port));
+    }
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Some((ip, None));
+    }
+    if let Some((ip_part, port_part)) = raw.split_once(':')
+        && let Ok(v4) = ip_part.parse::<Ipv4Addr>()
+    {
         let port = port_part
             .split('-')
             .next()
             .and_then(|p| p.parse::<u16>().ok());
-        (ip_part, port)
-    } else {
-        (raw, None)
+        return Some((IpAddr::V4(v4), port));
     }
+    None
 }
 
 fn apply_iptables_rule(
     table: &str,
     chain: &str,
     family: IptablesFamily,
-    rule: ParsedFirewallRule,
+    ipset_families: &BTreeMap<String, IptablesFamily>,
+    mut rule: ParsedFirewallRule,
     nat_seq: &mut usize,
     model: &mut NeutralConfig,
 ) {
@@ -1474,7 +1535,27 @@ fn apply_iptables_rule(
                 _ => None,
             };
             if let Some(act) = action {
-                let effective_family = if rule.matcher.src_prefix.is_some_and(IpPrefix::is_ipv6)
+                if let Some(ref sog) = rule.extra.service_object_group
+                    && !model.service_object_groups.contains_key(sog)
+                {
+                    rule.extra.service_object_group = None;
+                }
+                let set_is_v6 = rule
+                    .extra
+                    .src_object_group
+                    .as_deref()
+                    .map(|s| s.trim_start_matches('!'))
+                    .and_then(|n| ipset_families.get(n))
+                    == Some(&IptablesFamily::V6)
+                    || rule
+                        .extra
+                        .dst_object_group
+                        .as_deref()
+                        .map(|s| s.trim_start_matches('!'))
+                        .and_then(|n| ipset_families.get(n))
+                        == Some(&IptablesFamily::V6);
+                let effective_family = if set_is_v6
+                    || rule.matcher.src_prefix.is_some_and(IpPrefix::is_ipv6)
                     || rule.matcher.dst_prefix.is_some_and(IpPrefix::is_ipv6)
                     || matches!(rule.matcher.protocol, Some(IpProtocol::Icmpv6))
                 {
@@ -1487,7 +1568,7 @@ fn apply_iptables_rule(
                     IptablesFamily::V6 => "ip6tables",
                 };
                 let protocol = rule.matcher.protocol.unwrap_or(IpProtocol::Any);
-                let (line_name, tcp_flags) = conntrack_acl_semantics(
+                let (line_name, tcp_flags, tracked) = conntrack_acl_semantics(
                     &rule.conntrack_states,
                     rule.conntrack_module,
                     protocol,
@@ -1501,6 +1582,7 @@ fn apply_iptables_rule(
                         act,
                         &rule.matcher,
                         tcp_flags,
+                        tracked,
                         rule.in_iface,
                         &rule.extra,
                         model,
@@ -1511,6 +1593,7 @@ fn apply_iptables_rule(
                         act,
                         &rule.matcher,
                         tcp_flags,
+                        tracked,
                         rule.in_iface,
                         &rule.extra,
                         model,
@@ -1527,9 +1610,9 @@ fn conntrack_acl_semantics(
     module: Option<&str>,
     protocol: IpProtocol,
     model: &mut NeutralConfig,
-) -> (Option<String>, Option<TcpFlags>) {
+) -> (Option<String>, Option<TcpFlags>, bool) {
     if states.is_empty() {
-        return (None, None);
+        return (None, None, false);
     }
     let state_list = states
         .iter()
@@ -1550,17 +1633,27 @@ fn conntrack_acl_semantics(
         model.firewall_sessions.match_return_flows = true;
     }
 
-    let tcp_flags = if only_invalid {
-        Some(TcpFlags::require_all(TcpFlags::SYN | TcpFlags::FIN))
+    let (tcp_flags, tracked) = if only_invalid {
+        (
+            Some(TcpFlags::require_all(TcpFlags::SYN | TcpFlags::FIN)),
+            false,
+        )
     } else if has_est_rel && !has_new {
-        Some(TcpFlags::require_all(TcpFlags::ACK))
+        if matches!(protocol, IpProtocol::Any | IpProtocol::Tcp) {
+            (Some(TcpFlags::require_all(TcpFlags::ACK)), false)
+        } else {
+            (None, true)
+        }
     } else if has_new && !has_est_rel && protocol == IpProtocol::Tcp {
-        Some(TcpFlags::new(TcpFlags::SYN | TcpFlags::ACK, TcpFlags::SYN))
+        (
+            Some(TcpFlags::new(TcpFlags::SYN | TcpFlags::ACK, TcpFlags::SYN)),
+            false,
+        )
     } else {
-        None
+        (None, false)
     };
 
-    (name, tcp_flags)
+    (name, tcp_flags, tracked)
 }
 
 fn apply_iptables_nat(
@@ -1577,7 +1670,7 @@ fn apply_iptables_nat(
                     model,
                     format!("iptables_dnat_{nat_seq}"),
                     NatDirection::Destination,
-                    v4_only(rule.matcher.dst_prefix),
+                    rule.matcher.dst_prefix,
                     ip,
                     rule.matcher.protocol,
                     rule.matcher.dst_port.map(PortRange::start),
@@ -1593,7 +1686,7 @@ fn apply_iptables_nat(
                     model,
                     format!("iptables_snat_{nat_seq}"),
                     NatDirection::Source,
-                    v4_only(rule.matcher.src_prefix),
+                    rule.matcher.src_prefix,
                     ip,
                     rule.matcher.protocol,
                     rule.matcher.src_port.map(PortRange::start),
@@ -1607,7 +1700,7 @@ fn apply_iptables_nat(
             push_masquerade_nat(
                 model,
                 format!("iptables_masq_{nat_seq}"),
-                v4_only(rule.matcher.src_prefix),
+                rule.matcher.src_prefix,
                 rule.out_iface,
             );
         }
@@ -1622,6 +1715,7 @@ fn apply_iptables_nat(
 fn parse_ipset_command(
     tokens: &[&str],
     ipset_types: &mut BTreeMap<String, String>,
+    ipset_families: &mut BTreeMap<String, IptablesFamily>,
     line_no: usize,
     model: &mut NeutralConfig,
 ) -> Result<(), LinuxParseError> {
@@ -1646,6 +1740,17 @@ fn parse_ipset_command(
             {
                 return Ok(());
             }
+            let is_v6 = tokens
+                .windows(2)
+                .any(|w| w[0].eq_ignore_ascii_case("family") && w[1].eq_ignore_ascii_case("inet6"));
+            ipset_families.insert(
+                name.to_string(),
+                if is_v6 {
+                    IptablesFamily::V6
+                } else {
+                    IptablesFamily::V4
+                },
+            );
             ipset_types.insert(name.to_string(), kind_lower);
             ensure_network_object_group(model, name);
             Ok(())
@@ -1659,14 +1764,54 @@ fn parse_ipset_command(
                 add_nested_group_to_object_group(model, name, entry);
                 return Ok(());
             }
-            // Entry may be `<ip>`, `<ip>/<plen>`, or `<ip>,<proto>:<port>` (hash:ip,port).
-            let addr_part = entry.split(',').next().unwrap_or(entry);
+            // Entry may be `<ip>`, `<ip>/<plen>`, or `<ip>,<proto>:<port>` (`hash:ip,port`).
+            let mut parts = entry.split(',');
+            let addr_part = parts.next().unwrap_or(entry);
             if let Some(prefix) = parse_ip_or_prefix(addr_part) {
+                if prefix.is_ipv6() {
+                    ipset_families.insert(name.to_string(), IptablesFamily::V6);
+                }
                 add_prefix_to_object_group(model, name, prefix);
+            }
+            if let Some(port_spec) = parts.next() {
+                add_port_spec_to_service_group(model, name, port_spec);
             }
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+fn add_port_spec_to_service_group(model: &mut NeutralConfig, name: &str, spec: &str) {
+    use hier_config_ir::policy_fwd::{ServiceObjectEntry, ServiceObjectGroup};
+
+    let (proto, port_s) = match spec.split_once(':') {
+        Some((p_s, port_raw)) => (
+            parse_ip_protocol(p_s).unwrap_or(IpProtocol::Tcp),
+            port_raw.trim(),
+        ),
+        None => (IpProtocol::Tcp, spec.trim()),
+    };
+    let Some(pr) = parse_port_range(port_s) else {
+        return;
+    };
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::ServiceObjectGroup, name));
+    let arc = model
+        .service_object_groups
+        .entry(name.to_string())
+        .or_insert_with(|| Arc::new(ServiceObjectGroup::new(name)));
+    let grp = Arc::make_mut(arc);
+    let entry = ServiceObjectEntry {
+        protocol: proto,
+        src_ports: Vec::new(),
+        dst_ports: vec![pr],
+        icmp_type: None,
+        icmp_code: None,
+    };
+    if !grp.entries.contains(&entry) {
+        grp.entries.push(entry);
     }
 }
 
@@ -1751,13 +1896,22 @@ fn parse_nft_tokens(
                 rule.out_iface = tokens.get(i + 1).map(|v| v.trim_matches('"').to_string());
                 i += 2;
             }
-            "ip" | "ip6" => i = parse_nft_ip_expr(tokens, i + 1, &mut rule),
+            "ip" => {
+                rule.explicit_ip_family = Some(IptablesFamily::V4);
+                i = parse_nft_ip_expr(tokens, i + 1, &mut rule);
+            }
+            "ip6" => {
+                rule.explicit_ip_family = Some(IptablesFamily::V6);
+                i = parse_nft_ip_expr(tokens, i + 1, &mut rule);
+            }
             "tcp" | "udp" => i = parse_nft_l4_expr(tokens, i, &mut rule),
             "icmp" => {
+                rule.explicit_ip_family = Some(IptablesFamily::V4);
                 rule.matcher.protocol = Some(IpProtocol::Icmp);
                 i += 1;
             }
             "icmpv6" => {
+                rule.explicit_ip_family = Some(IptablesFamily::V6);
                 rule.matcher.protocol = Some(IpProtocol::Icmpv6);
                 i += 1;
             }
@@ -1767,20 +1921,20 @@ fn parse_nft_tokens(
             }
             "dnat" if tokens.get(i + 1).copied() == Some("to") => {
                 if let Some(&addr_s) = tokens.get(i + 2) {
-                    let (ip_only, port_opt) = split_ipv4_and_port(addr_s);
-                    rule.to_dest = Some(ip_only.parse::<Ipv4Addr>().map_err(|_| {
+                    let (ip, port_opt) = split_ip_and_port(addr_s).ok_or_else(|| {
                         LinuxParseError::new(line_no, format!("invalid nft dnat IP '{addr_s}'"))
-                    })?);
+                    })?;
+                    rule.to_dest = Some(ip);
                     rule.to_dest_port = port_opt;
                 }
                 i += 3;
             }
             "snat" if tokens.get(i + 1).copied() == Some("to") => {
                 if let Some(&addr_s) = tokens.get(i + 2) {
-                    let (ip_only, port_opt) = split_ipv4_and_port(addr_s);
-                    rule.to_src = Some(ip_only.parse::<Ipv4Addr>().map_err(|_| {
+                    let (ip, port_opt) = split_ip_and_port(addr_s).ok_or_else(|| {
                         LinuxParseError::new(line_no, format!("invalid nft snat IP '{addr_s}'"))
-                    })?);
+                    })?;
+                    rule.to_src = Some(ip);
                     rule.to_src_port = port_opt;
                 }
                 i += 3;
@@ -1988,7 +2142,7 @@ fn apply_nft_rule(
             model,
             format!("nft_dnat_{nat_seq}"),
             NatDirection::Destination,
-            v4_only(rule.matcher.dst_prefix),
+            rule.matcher.dst_prefix,
             ip,
             rule.matcher.protocol,
             rule.matcher.dst_port.map(PortRange::start),
@@ -2001,7 +2155,7 @@ fn apply_nft_rule(
             model,
             format!("nft_snat_{nat_seq}"),
             NatDirection::Source,
-            v4_only(rule.matcher.src_prefix),
+            rule.matcher.src_prefix,
             ip,
             rule.matcher.protocol,
             rule.matcher.src_port.map(PortRange::start),
@@ -2013,40 +2167,51 @@ fn apply_nft_rule(
         push_masquerade_nat(
             model,
             format!("nft_masq_{nat_seq}"),
-            v4_only(rule.matcher.src_prefix),
+            rule.matcher.src_prefix,
             rule.out_iface,
         );
     } else if let Some(action) = rule.verdict {
         let protocol = rule.matcher.protocol.unwrap_or(IpProtocol::Any);
-        let (line_name, tcp_flags) = conntrack_acl_semantics(
+        let (line_name, tcp_flags, tracked) = conntrack_acl_semantics(
             &rule.conntrack_states,
             rule.conntrack_module,
             protocol,
             model,
         );
         let acl_name = format!("nft_{}", chain.to_ascii_lowercase());
-        let is_v6 = table_family == Some("ip6")
+        let has_v6_selector = rule.explicit_ip_family == Some(IptablesFamily::V6)
             || rule.matcher.src_prefix.is_some_and(IpPrefix::is_ipv6)
             || rule.matcher.dst_prefix.is_some_and(IpPrefix::is_ipv6)
             || matches!(rule.matcher.protocol, Some(IpProtocol::Icmpv6));
-        if is_v6 {
+        let has_v4_selector = rule.explicit_ip_family == Some(IptablesFamily::V4)
+            || rule.matcher.src_prefix.is_some_and(IpPrefix::is_ipv4)
+            || rule.matcher.dst_prefix.is_some_and(IpPrefix::is_ipv4)
+            || matches!(rule.matcher.protocol, Some(IpProtocol::Icmp));
+        let emit_v6 = table_family == Some("ip6")
+            || has_v6_selector
+            || (table_family == Some("inet") && !has_v4_selector);
+        let emit_v4 = table_family != Some("ip6") && (!has_v6_selector || has_v4_selector);
+        if emit_v4 {
+            push_firewall_acl_line(
+                &acl_name,
+                line_name.clone(),
+                action,
+                &rule.matcher,
+                tcp_flags,
+                tracked,
+                rule.in_iface.clone(),
+                &rule.extra,
+                model,
+            );
+        }
+        if emit_v6 {
             push_firewall_ipv6_acl_line(
                 &acl_name,
                 line_name,
                 action,
                 &rule.matcher,
                 tcp_flags,
-                rule.in_iface,
-                &rule.extra,
-                model,
-            );
-        } else {
-            push_firewall_acl_line(
-                &acl_name,
-                line_name,
-                action,
-                &rule.matcher,
-                tcp_flags,
+                tracked,
                 rule.in_iface,
                 &rule.extra,
                 model,
@@ -2146,14 +2311,14 @@ fn parse_nft_json_rule(
             rule.masquerade = true;
         } else if let Some(dnat) = expr.get("dnat").and_then(serde_json::Value::as_object) {
             if let Some(addr_s) = dnat.get("addr").and_then(serde_json::Value::as_str) {
-                rule.to_dest = addr_s.parse::<Ipv4Addr>().ok();
+                rule.to_dest = addr_s.parse::<IpAddr>().ok();
             }
             if let Some(port) = dnat.get("port").and_then(serde_json::Value::as_u64) {
                 rule.to_dest_port = u16::try_from(port).ok();
             }
         } else if let Some(snat) = expr.get("snat").and_then(serde_json::Value::as_object) {
             if let Some(addr_s) = snat.get("addr").and_then(serde_json::Value::as_str) {
-                rule.to_src = addr_s.parse::<Ipv4Addr>().ok();
+                rule.to_src = addr_s.parse::<IpAddr>().ok();
             }
             if let Some(port) = snat.get("port").and_then(serde_json::Value::as_u64) {
                 rule.to_src_port = u16::try_from(port).ok();
@@ -2869,8 +3034,8 @@ fn push_static_nat_with_ports(
     model: &mut NeutralConfig,
     name: String,
     direction: NatDirection,
-    match_prefix: Option<Ipv4Prefix>,
-    translated_ip: Ipv4Addr,
+    match_prefix: Option<IpPrefix>,
+    translated_ip: IpAddr,
     protocol: Option<IpProtocol>,
     match_port: Option<u16>,
     translated_port: Option<u16>,
@@ -2880,16 +3045,21 @@ fn push_static_nat_with_ports(
         Some(IpProtocol::Tcp) => Some(6),
         Some(IpProtocol::Udp) => Some(17),
         Some(IpProtocol::Icmp) => Some(1),
+        Some(IpProtocol::Icmpv6) => Some(58),
         Some(IpProtocol::Number(n)) => Some(n),
         _ => None,
+    };
+    let translated_prefix = match translated_ip {
+        IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).ok().map(IpPrefix::V4),
+        IpAddr::V6(v6) => Ipv6Prefix::new(v6, 128).ok().map(IpPrefix::V6),
     };
     model.nat_rules.push(NatRule {
         name,
         direction,
         kind: NatKind::Static,
         match_acl: None,
-        match_prefix: match_prefix.map(IpPrefix::V4),
-        translated_prefix: Ipv4Prefix::new(translated_ip, 32).ok().map(IpPrefix::V4),
+        match_prefix,
+        translated_prefix,
         ip_protocol,
         match_port,
         translated_port,
@@ -2905,7 +3075,7 @@ fn push_static_nat_with_ports(
 fn push_masquerade_nat(
     model: &mut NeutralConfig,
     name: String,
-    match_prefix: Option<Ipv4Prefix>,
+    match_prefix: Option<IpPrefix>,
     interface: Option<String>,
 ) {
     model.nat_rules.push(NatRule {
@@ -2913,7 +3083,7 @@ fn push_masquerade_nat(
         direction: NatDirection::Source,
         kind: NatKind::DynamicPool,
         match_acl: None,
-        match_prefix: match_prefix.map(IpPrefix::V4),
+        match_prefix,
         translated_prefix: None,
         ip_protocol: None,
         match_port: None,
@@ -2941,6 +3111,7 @@ fn push_firewall_acl_line(
     action: AclAction,
     matcher: &TcMatch,
     tcp_flags: Option<TcpFlags>,
+    tracked: bool,
     in_iface: Option<String>,
     extra: &AclExtraMatch,
     model: &mut NeutralConfig,
@@ -2951,16 +3122,25 @@ fn push_firewall_acl_line(
     dst_ports.extend_from_slice(&extra.extra_dst_ports);
 
     if let Some(ref og) = extra.src_object_group {
+        let base_og = og.trim_start_matches('!');
         model.structure_references.push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, og),
+            target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
             context: format!("acl {acl_name} src_object_group"),
             line_text: None,
         });
     }
     if let Some(ref og) = extra.dst_object_group {
+        let base_og = og.trim_start_matches('!');
         model.structure_references.push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, og),
+            target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
             context: format!("acl {acl_name} dst_object_group"),
+            line_text: None,
+        });
+    }
+    if let Some(ref sog) = extra.service_object_group {
+        model.structure_references.push(StructureRef {
+            target: StructureId::new(StructureKind::ServiceObjectGroup, sog),
+            context: format!("acl {acl_name} service_object_group"),
             line_text: None,
         });
     }
@@ -2988,10 +3168,10 @@ fn push_firewall_acl_line(
         log: false,
         src_object_group: extra.src_object_group.clone(),
         dst_object_group: extra.dst_object_group.clone(),
-        service_object_group: None,
+        service_object_group: extra.service_object_group.clone(),
         dscps: Vec::new(),
         ttl: None,
-        tracked: false,
+        tracked,
         interface_match: None,
     });
     if let Some(iface_name) = in_iface {
@@ -3012,6 +3192,7 @@ fn push_firewall_ipv6_acl_line(
     action: AclAction,
     matcher: &TcMatch,
     tcp_flags: Option<TcpFlags>,
+    tracked: bool,
     in_iface: Option<String>,
     extra: &AclExtraMatch,
     model: &mut NeutralConfig,
@@ -3022,16 +3203,25 @@ fn push_firewall_ipv6_acl_line(
     dst_ports.extend_from_slice(&extra.extra_dst_ports);
 
     if let Some(ref og) = extra.src_object_group {
+        let base_og = og.trim_start_matches('!');
         model.structure_references.push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, og),
+            target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
             context: format!("acl6 {acl_name} src_object_group"),
             line_text: None,
         });
     }
     if let Some(ref og) = extra.dst_object_group {
+        let base_og = og.trim_start_matches('!');
         model.structure_references.push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, og),
+            target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
             context: format!("acl6 {acl_name} dst_object_group"),
+            line_text: None,
+        });
+    }
+    if let Some(ref sog) = extra.service_object_group {
+        model.structure_references.push(StructureRef {
+            target: StructureId::new(StructureKind::ServiceObjectGroup, sog),
+            context: format!("acl6 {acl_name} service_object_group"),
             line_text: None,
         });
     }
@@ -3059,10 +3249,10 @@ fn push_firewall_ipv6_acl_line(
         log: false,
         src_object_group: extra.src_object_group.clone(),
         dst_object_group: extra.dst_object_group.clone(),
-        service_object_group: None,
+        service_object_group: extra.service_object_group.clone(),
         dscps: Vec::new(),
         ttl: None,
-        tracked: false,
+        tracked,
         interface_match: None,
     });
     if let Some(iface_name) = in_iface {
@@ -3073,6 +3263,194 @@ fn push_firewall_ipv6_acl_line(
         if iface.ingress_ipv6_acl.is_none() {
             iface.ingress_ipv6_acl = Some(acl_name.to_string());
         }
+    }
+}
+
+/// Emits a canonical `nftables` ruleset (`table inet filter` and `table ip/ip6 nat`)
+/// from a lowered [`NeutralConfig`] (#8965).
+#[must_use]
+pub fn emit_nftables_ruleset(model: &NeutralConfig) -> String {
+    let mut out = String::new();
+    emit_nft_inet_filter(model, &mut out);
+    emit_nft_inet_nat(model, &mut out);
+    out
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn emit_nft_inet_filter(model: &NeutralConfig, out: &mut String) {
+    use std::fmt::Write as _;
+
+    let has_nft_v4 = model.ipv4_acls.keys().any(|k| k.starts_with("nft_"));
+    let has_nft_v6 = model.ipv6_acls.keys().any(|k| k.starts_with("nft_"));
+    if !has_nft_v4 && !has_nft_v6 {
+        return;
+    }
+    out.push_str("table inet filter {\n");
+    let mut chains: BTreeSet<&str> = BTreeSet::new();
+    for name in model.ipv4_acls.keys().chain(model.ipv6_acls.keys()) {
+        if let Some(c) = name.strip_prefix("nft_") {
+            chains.insert(c);
+        }
+    }
+    for chain in chains {
+        let acl_key = format!("nft_{chain}");
+        let _ = writeln!(out, "  chain {chain} {{");
+        if let Some(acl) = model.ipv4_acls.get(&acl_key) {
+            for line in &acl.lines {
+                if line.name.as_deref() == Some("nft_policy:drop") {
+                    out.push_str("    type filter hook input priority 0; policy drop;\n");
+                    continue;
+                }
+                let mut parts = Vec::new();
+                if let Some(src) = line.src_prefix {
+                    parts.push(format!("ip saddr {src}"));
+                }
+                if let Some(dst) = line.dst_prefix {
+                    parts.push(format!("ip daddr {dst}"));
+                }
+                emit_nft_l4_parts(
+                    line.protocol,
+                    &line.dst_ports,
+                    line.name.as_deref(),
+                    &mut parts,
+                );
+                parts.push(match line.action {
+                    AclAction::Permit => "accept".to_string(),
+                    AclAction::Deny => "drop".to_string(),
+                });
+                let _ = writeln!(out, "    {}", parts.join(" "));
+            }
+        }
+        if let Some(acl6) = model.ipv6_acls.get(&acl_key) {
+            for line in &acl6.lines {
+                if line.name.as_deref() == Some("nft_policy:drop") {
+                    continue;
+                }
+                if line.src_prefix.is_none()
+                    && line.dst_prefix.is_none()
+                    && line.protocol != IpProtocol::Icmpv6
+                    && model.ipv4_acls.contains_key(&acl_key)
+                {
+                    continue;
+                }
+                let mut parts = Vec::new();
+                if let Some(src) = line.src_prefix {
+                    parts.push(format!("ip6 saddr {src}"));
+                }
+                if let Some(dst) = line.dst_prefix {
+                    parts.push(format!("ip6 daddr {dst}"));
+                }
+                emit_nft_l4_parts(
+                    line.protocol,
+                    &line.dst_ports,
+                    line.name.as_deref(),
+                    &mut parts,
+                );
+                parts.push(match line.action {
+                    AclAction::Permit => "accept".to_string(),
+                    AclAction::Deny => "drop".to_string(),
+                });
+                let _ = writeln!(out, "    {}", parts.join(" "));
+            }
+        }
+        out.push_str("  }\n");
+    }
+    out.push_str("}\n");
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn emit_nft_inet_nat(model: &NeutralConfig, out: &mut String) {
+    use std::fmt::Write as _;
+
+    let nft_nats: Vec<&NatRule> = model
+        .nat_rules
+        .iter()
+        .filter(|r| r.name.starts_with("nft_"))
+        .collect();
+    if nft_nats.is_empty() {
+        return;
+    }
+    out.push_str("table inet nat {\n  chain prerouting {\n");
+    for r in &nft_nats {
+        if r.direction == NatDirection::Destination
+            && let Some(tp) = r.translated_prefix
+        {
+            let mut parts = Vec::new();
+            if let Some(mp) = r.match_prefix {
+                let kw = if mp.is_ipv6() { "ip6" } else { "ip" };
+                parts.push(format!("{kw} daddr {mp}"));
+            }
+            if let Some(mport) = r.match_port {
+                let pkw = if r.ip_protocol == Some(17) {
+                    "udp"
+                } else {
+                    "tcp"
+                };
+                parts.push(format!("{pkw} dport {mport}"));
+            }
+            let target = match (tp.addr(), r.translated_port) {
+                (IpAddr::V6(v6), Some(p)) => format!("[{v6}]:{p}"),
+                (ip, Some(p)) => format!("{ip}:{p}"),
+                (ip, None) => ip.to_string(),
+            };
+            parts.push(format!("dnat to {target}"));
+            let _ = writeln!(out, "    {}", parts.join(" "));
+        }
+    }
+    out.push_str("  }\n  chain postrouting {\n");
+    for r in &nft_nats {
+        if r.direction == NatDirection::Source {
+            let mut parts = Vec::new();
+            if let Some(iface) = &r.interface {
+                parts.push(format!("oifname \"{iface}\""));
+            }
+            if let Some(mp) = r.match_prefix {
+                let kw = if mp.is_ipv6() { "ip6" } else { "ip" };
+                parts.push(format!("{kw} saddr {mp}"));
+            }
+            if let Some(tp) = r.translated_prefix {
+                let target = match (tp.addr(), r.translated_port) {
+                    (IpAddr::V6(v6), Some(p)) => format!("[{v6}]:{p}"),
+                    (ip, Some(p)) => format!("{ip}:{p}"),
+                    (ip, None) => ip.to_string(),
+                };
+                parts.push(format!("snat to {target}"));
+            } else {
+                parts.push("masquerade".to_string());
+            }
+            let _ = writeln!(out, "    {}", parts.join(" "));
+        }
+    }
+    out.push_str("  }\n}\n");
+}
+
+fn emit_nft_l4_parts(
+    protocol: IpProtocol,
+    dst_ports: &[PortRange],
+    line_name: Option<&str>,
+    parts: &mut Vec<String>,
+) {
+    if line_name.is_some_and(|n| n.contains("ESTABLISHED")) {
+        parts.push("ct state established,related".to_string());
+    }
+    match protocol {
+        IpProtocol::Tcp => {
+            if let Some(pr) = dst_ports.first() {
+                parts.push(format!("tcp dport {}", pr.start()));
+            } else {
+                parts.push("meta l4proto tcp".to_string());
+            }
+        }
+        IpProtocol::Udp => {
+            if let Some(pr) = dst_ports.first() {
+                parts.push(format!("udp dport {}", pr.start()));
+            } else {
+                parts.push("meta l4proto udp".to_string());
+            }
+        }
+        IpProtocol::Icmp => parts.push("icmp".to_string()),
+        IpProtocol::Icmpv6 => parts.push("icmpv6".to_string()),
+        _ => {}
     }
 }
 

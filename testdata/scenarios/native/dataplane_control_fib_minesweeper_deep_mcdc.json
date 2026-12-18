@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "dataplane_control_fib_minesweeper_deep_mcdc",
   "description": "33-device enterprise/SP topology (9 core/edge/RR/NSSA/IS-IS/IPv6 routers + 24 symmetric OSPF+BGP stub branches + 270 external BGP prefixes) exercising BGP add-path, dynamic listen-range, aggregates (summary-only/as-set), default-originate route-map, redistribute route-map, local-as/remove-private-as/allowas-in, OSPF totally-stubby/NSSA/virtual-link/OSPFv3, IS-IS L2->L1 leaking, tracked/recursive/Null0/next-VRF static routes, >=32 stub-template & >=256 radix-sort FIB/arena fast paths, deep Minesweeper (v4+v6, regex communities, call_policy, continue, ACL match), and 3 differential MC/DC perturbations.",
   "provenance": {

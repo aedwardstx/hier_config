@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "campus_nac_8021x_aaa_mcdc",
   "description": "Multi-vendor 5-device campus access/distribution switch topology (Cisco IOS, Arista EOS, Cisco NX-OS, Aruba AOS-CX, HP ProCurve) exercising NAC 802.1X/MAB codecs (dot1x, mab, authentication port-control/priority/periodic/timer/event, ProCurve aaa port-access authenticator/mac-based/shared and user-roles), AAA login lists, RADIUS/TACACS servers, SNMP communities, switched VLANs/voice VLANs, STP topology, L3 routing, and 2 MC/DC perturbations.",
   "provenance": {

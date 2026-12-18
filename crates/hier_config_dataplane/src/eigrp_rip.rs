@@ -1140,6 +1140,7 @@ fn originate_eigrp_inter_as_redistribution(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn propagate_eigrp_routes(
     snapshot: &NetworkSnapshot,
     adjacencies: &[EigrpAdjacency],
@@ -1159,9 +1160,17 @@ fn propagate_eigrp_routes(
         else {
             continue;
         };
-        let remote_wide = proc_index
+        let remote_proc_opt = proc_index
             .get(&(adj.remote_node.as_str(), adj.vrf.as_str(), adj.asn))
-            .is_some_and(|p| p.wide_metrics);
+            .copied();
+        let remote_wide = remote_proc_opt.is_some_and(|p| p.wide_metrics);
+        let remote_auto_summary = remote_proc_opt.is_some_and(|p| p.auto_summary);
+        let link_major = match adj.remote_ip {
+            IpAddr::V4(v4) => hier_config_ir::Ipv4Prefix::new(v4, 32)
+                .ok()
+                .and_then(|p| classful_major_prefix(IpPrefix::V4(p))),
+            IpAddr::V6(_) => None,
+        };
         let Some(remote_table) = prev.get(&(adj.remote_node.clone(), adj.vrf.clone())) else {
             continue;
         };
@@ -1177,6 +1186,16 @@ fn propagate_eigrp_routes(
 
         for ((asn, prefix), remote_routes) in remote_table {
             if *asn != adj.asn {
+                continue;
+            }
+            if remote_auto_summary
+                && let Some(route_major) = classful_major_prefix(*prefix)
+                && *prefix != route_major
+                && link_major != Some(route_major)
+                && remote_table.contains_key(&(adj.asn, route_major))
+            {
+                // #8312: Suppress component subnets across major classful network boundaries
+                // when `auto-summary` originates the covering classful summary.
                 continue;
             }
             for remote_route in remote_routes {

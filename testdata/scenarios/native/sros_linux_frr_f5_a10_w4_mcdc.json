@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "sros_linux_frr_f5_a10_w4_mcdc",
   "description": "Multi-vendor Wave 4 codec coverage scenario spanning Nokia SR OS (classic & MD-CLI IES/VPLS/VPRN/LDP/OSPF/BGP), Cumulus NCLU & FRR (globs, CLAG, EVPN-MH, PIM/IGMP, peer-groups, graceful-shutdown), Linux (ipset, iptables/ip6tables, nftables text & JSON, ip rule, tc), F5 TMSH+IMISH & BIG-IP (SNAT/pools/BGP/redistribute kernel), and A10 ACOS (SLB + BGP + as-path ACLs).",
   "provenance": {

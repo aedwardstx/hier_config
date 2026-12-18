@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "scale_columnar_and_fib_paths",
   "description": "Declarative 5,000+ dual-stack IPv4/IPv6 static-route scale scenario exercising PackedRoutesSegmentProvider, LazySegmentedColumnar, parallel loop-free interval pruning, ECMP multipath consistency, and LPM/prefix tracer paths.",
   "provenance": {

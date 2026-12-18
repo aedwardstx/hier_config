@@ -2,6 +2,11 @@ use super::checks_routing::{parse_flow_from_params, parse_start_location};
 use super::schema::*;
 use super::*;
 
+#[allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::items_after_statements
+)]
 pub(crate) fn run_overlay_security_check(
     scenario_name: &str,
     snapshot: &NetworkSnapshot,

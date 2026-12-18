@@ -653,6 +653,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 enabled: true,
                 source_filter_acl: None,
                 deny_self_hairpin: false,
+                snat_pool_ips: Vec::new(),
             },
         );
     }
@@ -1238,8 +1239,8 @@ mod tests {
                     "VpcId": "vpc-db",
                     "SubnetIds": ["sub-db"],
                     "Entries": [
-                        { "RuleNumber": 100, "RuleAction": "allow", "Egress": true, "Protocol": "tcp", "CidrBlock": "198.51.100.0/25", "FromPort": 5432, "ToPort": 5432 },
-                        { "RuleNumber": 200, "RuleAction": "deny", "Egress": true, "Protocol": "-1", "CidrBlock": "0.0.0.0/0" }
+                        { "RuleNumber": 100, "RuleAction": "allow", "Egress": false, "Protocol": "tcp", "CidrBlock": "192.0.2.0/25", "FromPort": 5432, "ToPort": 5432 },
+                        { "RuleNumber": 200, "RuleAction": "deny", "Egress": false, "Protocol": "-1", "CidrBlock": "0.0.0.0/0" }
                     ]
                 }
             ],

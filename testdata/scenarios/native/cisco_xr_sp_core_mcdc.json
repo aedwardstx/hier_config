@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "cisco_xr_sp_core_mcdc",
   "description": "3-router Cisco IOS-XR SP core with dual-stack IPv4/IPv6 interfaces, Bundle-Ether, VRF, BGP confederation and route-reflector, prefix-set (v4+v6), as-path-set, community-set, extcommunity-set rt, RPL route-policy, router static, IPv4/IPv6 ACLs, track objects, and MC/DC perturbations.",
   "provenance": {

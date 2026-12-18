@@ -6278,6 +6278,7 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     fw_cfg.firewall_sessions = FirewallSessionConfig {
         enabled: true,
         match_return_flows: true,
+        ..Default::default()
     };
     fw_cfg.security_zones.insert(
         "trust".to_string(),

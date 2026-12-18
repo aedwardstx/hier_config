@@ -242,14 +242,17 @@ set routing-options static route 198.51.100.0/24 color 100
 set routing-options static route 198.51.100.0/24 color2 200
 set routing-options static route 203.0.113.0/24 next-hop 10.0.13.2
 set routing-options static route 203.0.113.0/24 color 999
-set policy-options policy-statement EXP_COLOR term T1 from protocol static
-set policy-options policy-statement EXP_COLOR term T1 from color 100
-set policy-options policy-statement EXP_COLOR term T1 from color2 200
-set policy-options policy-statement EXP_COLOR term T1 then color 300
-set policy-options policy-statement EXP_COLOR term T1 then color2 400
+set policy-options policy-statement MUTATE_COLOR term T1 from protocol static
+set policy-options policy-statement MUTATE_COLOR term T1 from color 100
+set policy-options policy-statement MUTATE_COLOR term T1 from color2 200
+set policy-options policy-statement MUTATE_COLOR term T1 then color 300
+set policy-options policy-statement MUTATE_COLOR term T1 then color2 400
+set policy-options policy-statement EXP_COLOR term T1 from color 300
+set policy-options policy-statement EXP_COLOR term T1 from color2 400
 set policy-options policy-statement EXP_COLOR term T1 then accept
 set policy-options policy-statement EXP_COLOR term T2 then reject
 set protocols bgp group EBGP type external
+set protocols bgp group EBGP export MUTATE_COLOR
 set protocols bgp group EBGP export EXP_COLOR
 set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
 ";
@@ -258,11 +261,12 @@ set system host-name r2
 set routing-options router-id 192.0.2.2
 set routing-options autonomous-system 65002
 set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30
-set policy-options policy-statement IMP_COLOR term T1 from color 300
-set policy-options policy-statement IMP_COLOR term T1 from color2 400
+set policy-options policy-statement IMP_COLOR term REJECT_WIRE_LEAK from color 300
+set policy-options policy-statement IMP_COLOR term REJECT_WIRE_LEAK then reject
+set policy-options policy-statement IMP_COLOR term T1 then color 500
+set policy-options policy-statement IMP_COLOR term T1 then color2 600
 set policy-options policy-statement IMP_COLOR term T1 then local-preference 250
 set policy-options policy-statement IMP_COLOR term T1 then accept
-set policy-options policy-statement IMP_COLOR term T2 then reject
 set protocols bgp group EBGP type external
 set protocols bgp group EBGP import IMP_COLOR
 set protocols bgp group EBGP neighbor 10.0.12.1 peer-as 65001
@@ -283,11 +287,11 @@ set protocols bgp group EBGP neighbor 10.0.12.1 peer-as 65001
     let dp = Dataplane::from_snapshot(&snap);
 
     let r2_bgp = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp");
-    let route = r2_bgp
-        .get(&pfx("198.51.100.0/24"))
-        .expect("198.51.100.0/24 matched color 100/200 and mutated to 300/400");
-    assert_eq!(route.color, Some(300));
-    assert_eq!(route.color2, Some(400));
+    let route = r2_bgp.get(&pfx("198.51.100.0/24")).expect(
+        "198.51.100.0/24 mutated to 300/400 across r1 export chain and stayed node-local on wire",
+    );
+    assert_eq!(route.color, Some(500));
+    assert_eq!(route.color2, Some(600));
     assert_eq!(route.local_preference, 250);
     assert!(!r2_bgp.contains_key(&pfx("203.0.113.0/24")));
 }

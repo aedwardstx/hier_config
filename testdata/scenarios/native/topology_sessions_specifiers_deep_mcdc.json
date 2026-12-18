@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "topology_sessions_specifiers_deep_mcdc",
   "description": "Multi-vendor L1/L2/L3/overlay topology exercising VLAN rewrite (swap/push/pop), LAG + MLAG peer-link, STP tie-breakers & failover, FHRP VRRP/HSRP priority & IP tie-break, GRE/IPsec p2p + PSK/shutdown/GRE-only/missing-peer + DMVPN multipoint overlay, VXLAN L2/L3 VNI, OperationalFactBundle (LLDP/ARP/MAC/oper-down), BGP & OSPF incompatibility matrix, and full specifiers.rs grammar with 3 MC/DC perturbations.",
   "provenance": {

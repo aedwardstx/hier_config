@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "dataplane_traceroute_ap_lb_tc_mcdc",
   "description": "Comprehensive dataplane coverage scenario for Linux TC ingress/egress actions (mirred redirect, police 0bit drop, nat ingress/egress, skbedit mark, set_dscp, all IP protocols + IPv6 flower), F5 TMSH & A10 Load Balancers (port rewrite, unrouted member, all-members-down pool, IPv6 VIP), IPv6 transparent NFV bridge (inline v6 ACL + fail_open missing ACL), SD-WAN SLA fallbacks (no-policy, backup-violating-SLA, no-configured-color, IPv6 prefix policy), and atomic-predicates IPv6 reachability.",
   "provenance": {

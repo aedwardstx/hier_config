@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "firewall_manager_panorama_fortimgr_mcdc",
   "description": "Central firewall manager inheritance flattening combining multi-level Palo Alto Panorama DeviceGroup chains (Shared -> Region-US -> Branch-East/Branch-West with pre_rules, local_rules, post_rules, disabled rule skipping, object shadowing, nested address groups, and custom/well-known services) and Fortinet FortiManager ADOM inheritance (header_policies, parent->child policy packages, footer_policies, per-device dynamic address and interface/zone mappings) paired with an on-prem Cisco IOS core router and 1 MC/DC perturbation.",
   "provenance": {

@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "clos_scale_fast_paths_mcdc",
   "description": "12-device enterprise spine-leaf-branch Clos topology (2 EOS spines + 4 symmetric EOS/NX-OS leaves + 6 symmetric IOS stub branches) with 68 external BGP prefixes, OSPF underlay, eBGP spine-leaf-branch overlay, ACLs, and ECMP/blackhole perturbations exercising SharedRibCache masked sharing, SharedFibCache pod sharing, CompactOspfEntry stub folding, BGP stub deferral, DetectLoops equivalence-class pruning, MultipathConsistency ECMP cut extraction, and FactoredReachabilityEngine.",
   "provenance": {

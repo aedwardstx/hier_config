@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "fortios_exhaustive_mcdc",
   "description": "Exhaustive 2-device FortiOS scenario (fgt-global-vdom1 using config global + config vdom + flat edit VDOM, and fgt-branch2) exercising interfaces (aggregate LAG, status down, ipv6 + ip6-extra-addr), zones (intrazone allow/deny), firewall addresses (iprange, wildcard-fqdn, service group, application list), VIP UDP, IP pool one-to-one, webfilter urlfilter (regex/wildcard/simple, exempt/monitor/block, enable/disable) & profiles (populated & empty), policies (application-list, logtraffic all/disable, negate enable/disable), static routes (blackhole+distance, device-only, gateway-only), OSPF (passive-interface list, stub/nssa/regular areas, ospf-interface cost+area, redistribute enable/disable), and BGP (all neighbor flags, network6, aggregate-address, redistribute connected/static/ospf with/without route-map) with self-emission and 2 MC/DC perturbations.",
   "provenance": {

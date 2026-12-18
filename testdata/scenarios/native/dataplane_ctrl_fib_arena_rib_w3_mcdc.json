@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "dataplane_ctrl_fib_arena_rib_w3_mcdc",
   "description": "37-device multi-vendor (Cisco IOS, NX-OS, IOS-XR, Juniper JunOS) scale fabric targeting uncovered control_plane, fib, route_arena, rib, minesweeper, and ospf_advanced branches: stub remote template BGP+OSPF sharing (>=70 BGP routes from iter 2 + OSPF fallback + eBGP masked-base overrides + multi-tag static buckets + extra VRF), parallel peer export cache (>=4 keys, RR reflection, summary-only, no-export, distribute-list), cross-VRF direct eBGP (ip_in_same_subnet v4/v6), NX-OS NextVrf & multi-hop recursive static routes, confederation/allowas-in/remove-private-as/local-as, external BGP announcement filters, OSPF NSSA dual-ABR + virtual-link + default-originate, dual-stack ECMP, and Minesweeper JunOS policy chains, call/continue, IPv6 prefix/ACL, not-prefix-list, and AS-path bounds.",
   "provenance": {

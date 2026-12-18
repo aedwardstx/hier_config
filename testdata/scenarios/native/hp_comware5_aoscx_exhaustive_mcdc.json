@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "hp_comware5_aoscx_exhaustive_mcdc",
   "description": "Five-device HP Comware 5/7 and Aruba AOS-CX/ArubaOS-Switch campus and aggregation topology exhaustively covering Comware canonicalization, VLAN ranges, VPN instances, all STP modes (MSTP/RSTP/PVST/disabled), L2 access/trunk/hybrid/Bridge-Aggregation LAGs, Comware v5/v7 packet-filter and basic/advanced ACLs, static routes, OSPF, and BGP, alongside Aruba AOS-CX IPv4 ACLs (host/CIDR/bare-IP/eq/range/protocol-number/log), prefix-lists (ge/le), OSPF (default/VRF/stub/NSSA/passive/cost/redistribute), and ArubaOS-Switch VLAN untagged/tagged/SVI/trunk syntax with strict bidirectional NeutralConfig emission and 2 MC/DC perturbations.",
   "provenance": {

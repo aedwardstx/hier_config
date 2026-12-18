@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "name": "lv_eos_ceos_bgp_unnumbered",
+  "description": "Hardware-validated lab scenario converted from batfish/lab-validation 'snapshots/eos_ceos_bgp_unnumbered' with captured CLI show outputs.",
+  "provenance": {
+    "source": "batfish/lab-validation",
+    "license": "Apache-2.0",
+    "upstream_ref": "snapshots/eos_ceos_bgp_unnumbered",
+    "sickbay": []
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "leaf",
+      "platform": "ARISTA_EOS",
+      "config": "! Command: show running-config\n! device: leaf (cEOSLab, EOS-4.36.0.1F-47401373.43601F (engineering build))\n!\nno aaa root\n!\nusername admin privilege 15 role network-admin secret sha512 $6$bhetwM7siK2ZyQgX$qJ/Gvv7.7gH9SjQ7K.NwWXzBDTmxsY5fjmW8T1dqESjleNIKftFnDM5TlEhqlPWV/w9ybMByqCwwFLmWp4S6o.\n!\nno service interface inactive port-id allocation disabled\n!\nservice routing protocols model multi-agent\n!\nhostname leaf\n!\nspanning-tree mode mstp\n!\nsystem l1\n   unsupported speed action error\n   unsupported error-correction action error\n!\naaa authorization exec default local\n!\ninterface Ethernet1\n   no switchport\n   ipv6 enable\n!\ninterface Ethernet2\n   no switchport\n   ipv6 enable\n!\ninterface Loopback0\n   ip address 10.0.0.2/32\n!\ninterface Management0\n   ip address 172.20.20.3/24\n   ipv6 address 3fff:172:20:20::3/64\n!\nip routing ipv6 interfaces \n!\nipv6 unicast-routing\n!\nrouter bgp 65001\n   router-id 10.0.0.2\n   no bgp default ipv4-unicast\n   maximum-paths 2 ecmp 2\n   bgp bestpath tie-break router-id\n   neighbor SPINES peer group\n   neighbor SPINES remote-as 65000\n   neighbor interface Ethernet1 peer-group SPINES\n   neighbor interface Ethernet2 peer-group SPINES\n   !\n   address-family ipv4\n      neighbor SPINES activate\n      neighbor SPINES next-hop address-family ipv6 originate\n      network 10.0.0.2/32\n!\nend",
+      "cli_outputs": [
+        {
+          "command": "show bgp evpn | json",
+          "format": "json",
+          "output": "{\"asn\":65001,\"evpnRoutes\":{},\"routerId\":\"10.0.0.2\",\"vrf\":\"default\"}"
+        },
+        {
+          "command": "show interfaces | json",
+          "format": "json",
+          "output": "{\"interfaces\":{\"Ethernet1\":{\"autoNegotiate\":\"unknown\",\"bandwidth\":1000000000,\"burnedInAddress\":\"aa:c1:ab:eb:03:dc\",\"description\":\"\",\"duplex\":\"duplexFull\",\"forwardingModel\":\"routed\",\"hardware\":\"ethernet\",\"interfaceAddress\":[{\"broadcastAddress\":\"255.255.255.255\",\"dhcp\":false,\"primaryIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"secondaryIps\":{},\"secondaryIpsOrderedList\":[],\"virtualIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"virtualSecondaryIps\":{},\"virtualSecondaryIpsOrderedList\":[]}],\"interfaceAddressIp6\":{\"addrSource\":\"manual\",\"globalAddressesAreVirtual\":false,\"globalUnicastIp6s\":[],\"linkLocalIp6\":{\"active\":true,\"address\":\"fe80::a8c1:abff:feeb:3dc\",\"dadfailed\":false,\"leastpref\":false,\"subnet\":\"fe80::/64\"}},\"interfaceCounters\":{\"counterRefreshTime\":1777295085.4850626,\"inBroadcastPkts\":0,\"inDiscards\":0,\"inMulticastPkts\":26,\"inOctets\":5049,\"inTotalPkts\":45,\"inUcastPkts\":19,\"inputErrorsDetail\":{\"alignmentErrors\":0,\"fcsErrors\":0,\"giantFrames\":0,\"runtFrames\":0,\"rxPause\":0,\"symbolErrors\":0},\"linkStatusChanges\":2,\"outBroadcastPkts\":0,\"outDiscards\":0,\"outMulticastPkts\":0,\"outOctets\":0,\"outTotalPkts\":0,\"outUcastPkts\":0,\"outputErrorsDetail\":{\"collisions\":0,\"deferredTransmissions\":0,\"lateCollisions\":0,\"txPause\":0},\"totalInErrors\":0,\"totalOutErrors\":0},\"interfaceStatistics\":{\"inBitsRate\":119.9822280853676,\"inPktsRate\":0.13398598465011055,\"outBitsRate\":0.0,\"outPktsRate\":0.0,\"updateInterval\":300.0},\"interfaceStatus\":\"connected\",\"l2Mru\":0,\"l3MtuConfigured\":false,\"lanes\":0,\"lastStatusChangeTimestamp\":1777295032.4236758,\"lineProtocolStatus\":\"up\",\"loopbackMode\":\"loopbackNone\",\"mtu\":1500,\"name\":\"Ethernet1\",\"physicalAddress\":\"aa:c1:ab:eb:03:dc\"},\"Ethernet2\":{\"autoNegotiate\":\"unknown\",\"bandwidth\":1000000000,\"burnedInAddress\":\"aa:c1:ab:aa:a2:5e\",\"description\":\"\",\"duplex\":\"duplexFull\",\"forwardingModel\":\"routed\",\"hardware\":\"ethernet\",\"interfaceAddress\":[{\"broadcastAddress\":\"255.255.255.255\",\"dhcp\":false,\"primaryIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"secondaryIps\":{},\"secondaryIpsOrderedList\":[],\"virtualIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"virtualSecondaryIps\":{},\"virtualSecondaryIpsOrderedList\":[]}],\"interfaceAddressIp6\":{\"addrSource\":\"manual\",\"globalAddressesAreVirtual\":false,\"globalUnicastIp6s\":[],\"linkLocalIp6\":{\"active\":true,\"address\":\"fe80::a8c1:abff:feaa:a25e\",\"dadfailed\":false,\"leastpref\":false,\"subnet\":\"fe80::/64\"}},\"interfaceCounters\":{\"counterRefreshTime\":1777295085.4842389,\"inBroadcastPkts\":0,\"inDiscards\":0,\"inMulticastPkts\":25,\"inOctets\":4783,\"inTotalPkts\":43,\"inUcastPkts\":18,\"inputErrorsDetail\":{\"alignmentErrors\":0,\"fcsErrors\":0,\"giantFrames\":0,\"runtFrames\":0,\"rxPause\":0,\"symbolErrors\":0},\"linkStatusChanges\":2,\"outBroadcastPkts\":0,\"outDiscards\":0,\"outMulticastPkts\":0,\"outOctets\":0,\"outTotalPkts\":0,\"outUcastPkts\":0,\"outputErrorsDetail\":{\"collisions\":0,\"deferredTransmissions\":0,\"lateCollisions\":0,\"txPause\":0},\"totalInErrors\":0,\"totalOutErrors\":0},\"interfaceStatistics\":{\"inBitsRate\":113.61447781926036,\"inPktsRate\":0.12804490536259608,\"outBitsRate\":0.0,\"outPktsRate\":0.0,\"updateInterval\":300.0},\"interfaceStatus\":\"connected\",\"l2Mru\":0,\"l3MtuConfigured\":false,\"lanes\":0,\"lastStatusChangeTimestamp\":1777295032.4233508,\"lineProtocolStatus\":\"up\",\"loopbackMode\":\"loopbackNone\",\"mtu\":1500,\"name\":\"Ethernet2\",\"physicalAddress\":\"aa:c1:ab:aa:a2:5e\"},\"Loopback0\":{\"bandwidth\":0,\"description\":\"\",\"forwardingModel\":\"routed\",\"hardware\":\"loopback\",\"interfaceAddress\":[{\"broadcastAddress\":\"255.255.255.255\",\"dhcp\":false,\"primaryIp\":{\"address\":\"10.0.0.2\",\"maskLen\":32},\"secondaryIps\":{},\"secondaryIpsOrderedList\":[],\"virtualIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"virtualSecondaryIps\":{},\"virtualSecondaryIpsOrderedList\":[]}],\"interfaceStatus\":\"connected\",\"l2Mru\":0,\"l3MtuConfigured\":false,\"lastStatusChangeTimestamp\":1777295031.439684,\"lineProtocolStatus\":\"up\",\"mtu\":65535,\"name\":\"Loopback0\"},\"Management0\":{\"autoNegotiate\":\"success\",\"bandwidth\":1000000000,\"burnedInAddress\":\"d2:2b:56:ef:22:13\",\"description\":\"\",\"duplex\":\"duplexFull\",\"forwardingModel\":\"routed\",\"hardware\":\"ethernet\",\"interfaceAddress\":[{\"broadcastAddress\":\"255.255.255.255\",\"dhcp\":false,\"primaryIp\":{\"address\":\"172.20.20.3\",\"maskLen\":24},\"secondaryIps\":{},\"secondaryIpsOrderedList\":[],\"virtualIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"virtualSecondaryIps\":{},\"virtualSecondaryIpsOrderedList\":[]}],\"interfaceAddressIp6\":{\"addrSource\":\"manual\",\"globalAddressesAreVirtual\":false,\"globalUnicastIp6s\":[{\"active\":true,\"address\":\"3fff:172:20:20::3\",\"dadfailed\":false,\"leastpref\":false,\"subnet\":\"3fff:172:20:20::/64\"}],\"linkLocalIp6\":{\"active\":true,\"address\":\"fe80::d02b:56ff:feef:2213\",\"dadfailed\":false,\"leastpref\":false,\"subnet\":\"fe80::/64\"}},\"interfaceCounters\":{\"counterRefreshTime\":1777295085.4858065,\"inBroadcastPkts\":0,\"inDiscards\":0,\"inMulticastPkts\":0,\"inOctets\":54347,\"inTotalPkts\":410,\"inUcastPkts\":410,\"inputErrorsDetail\":{\"alignmentErrors\":0,\"fcsErrors\":0,\"giantFrames\":0,\"runtFrames\":0,\"rxPause\":0,\"symbolErrors\":0},\"linkStatusChanges\":3,\"outBroadcastPkts\":0,\"outDiscards\":0,\"outMulticastPkts\":0,\"outOctets\":92666,\"outTotalPkts\":528,\"outUcastPkts\":528,\"outputErrorsDetail\":{\"collisions\":0,\"deferredTransmissions\":0,\"lateCollisions\":0,\"txPause\":0},\"totalInErrors\":0,\"totalOutErrors\":0},\"interfaceStatistics\":{\"inBitsRate\":1338.5600644067797,\"inPktsRate\":1.2562554097309184,\"outBitsRate\":2338.04720289226,\"outPktsRate\":1.6533449598138457,\"updateInterval\":300.0},\"interfaceStatus\":\"connected\",\"l2Mru\":0,\"l3MtuConfigured\":false,\"lanes\":0,\"lastStatusChangeTimestamp\":1777295031.2134829,\"lineProtocolStatus\":\"up\",\"loopbackMode\":\"loopbackNone\",\"mtu\":1500,\"name\":\"Management0\",\"physicalAddress\":\"d2:2b:56:ef:22:13\"}}}"
+        },
+        {
+          "command": "show ip bgp neighbors vrf all | json",
+          "format": "json",
+          "output": "{\"vrfs\":{\"default\":{\"peerList\":[]}}}"
+        },
+        {
+          "command": "show ip bgp vrf all | json",
+          "format": "json",
+          "output": "{\"vrfs\":{\"default\":{\"asn\":\"65001\",\"bgpRouteEntries\":{\"10.0.0.1/32\":{\"address\":\"10.0.0.1\",\"bgpRoutePaths\":[{\"asPathEntry\":{\"asPath\":\"65000 i\",\"asPathType\":\"External\"},\"localPreference\":100,\"med\":0,\"nextHop\":\"fe80::a8c1:abff:fe88:3132%Et1\",\"peerEntry\":{\"peerAddr\":\"fe80::a8c1:abff:fe88:3132%Et1\",\"peerRouterId\":\"10.0.0.1\"},\"reasonNotBestpath\":\"noReason\",\"routeType\":{\"active\":true,\"atomicAggregator\":false,\"backup\":false,\"ecmp\":true,\"ecmpContributor\":true,\"ecmpHead\":true,\"luRoute\":false,\"origin\":\"Igp\",\"queued\":false,\"sixPeRoute\":false,\"stale\":false,\"suppressed\":false,\"ucmp\":false,\"valid\":true},\"tag\":0,\"weight\":0},{\"asPathEntry\":{\"asPath\":\"65000 i\",\"asPathType\":\"External\"},\"localPreference\":100,\"med\":0,\"nextHop\":\"fe80::a8c1:abff:feac:f43c%Et2\",\"peerEntry\":{\"peerAddr\":\"fe80::a8c1:abff:feac:f43c%Et2\",\"peerRouterId\":\"10.0.0.1\"},\"reasonNotBestpath\":\"noReason\",\"routeType\":{\"active\":false,\"atomicAggregator\":false,\"backup\":false,\"ecmp\":true,\"ecmpContributor\":true,\"ecmpHead\":false,\"luRoute\":false,\"origin\":\"Igp\",\"queued\":false,\"sixPeRoute\":false,\"stale\":false,\"suppressed\":false,\"ucmp\":false,\"valid\":true},\"tag\":0,\"weight\":0}],\"maskLength\":32,\"totalPaths\":2},\"10.0.0.2/32\":{\"address\":\"10.0.0.2\",\"bgpRoutePaths\":[{\"asPathEntry\":{\"asPath\":\"i\",\"asPathType\":\"Local\"},\"nextHop\":\"\",\"peerEntry\":{\"peerAddr\":\"\",\"peerRouterId\":\"10.0.0.2\"},\"reasonNotBestpath\":\"noReason\",\"routeType\":{\"active\":true,\"atomicAggregator\":false,\"backup\":false,\"ecmp\":false,\"ecmpContributor\":false,\"ecmpHead\":false,\"luRoute\":false,\"origin\":\"Igp\",\"queued\":false,\"sixPeRoute\":false,\"stale\":false,\"suppressed\":false,\"ucmp\":false,\"valid\":true},\"tag\":0,\"weight\":0}],\"maskLength\":32,\"totalPaths\":1}},\"routerId\":\"10.0.0.2\",\"vrf\":\"default\"}}}"
+        },
+        {
+          "command": "show ip ospf neighbor | json",
+          "format": "json",
+          "output": "{\"vrfs\":{}}"
+        },
+        {
+          "command": "show ip route vrf all | json",
+          "format": "json",
+          "output": "{\"vrfs\":{\"default\":{\"allRoutesProgrammedHardware\":true,\"allRoutesProgrammedKernel\":true,\"defaultRouteState\":\"notSet\",\"routes\":{\"10.0.0.1/32\":{\"directlyConnected\":false,\"hardwareProgrammed\":true,\"kernelProgrammed\":true,\"metric\":0,\"preference\":200,\"routeAction\":\"forward\",\"routeLeaked\":false,\"routeType\":\"eBGP\",\"vias\":[{\"interface\":\"Ethernet1\",\"nexthopAddr\":\"fe80::a8c1:abff:fe88:3132\"},{\"interface\":\"Ethernet2\",\"nexthopAddr\":\"fe80::a8c1:abff:feac:f43c\"}]},\"10.0.0.2/32\":{\"directlyConnected\":true,\"hardwareProgrammed\":true,\"kernelProgrammed\":true,\"metric\":0,\"preference\":0,\"routeAction\":\"forward\",\"routeLeaked\":false,\"routeType\":\"connected\",\"vias\":[{\"interface\":\"Loopback0\"}]},\"172.20.20.0/24\":{\"directlyConnected\":true,\"hardwareProgrammed\":true,\"kernelProgrammed\":true,\"metric\":0,\"preference\":0,\"routeAction\":\"forward\",\"routeLeaked\":false,\"routeType\":\"connected\",\"vias\":[{\"interface\":\"Management0\"}]}},\"routingDisabled\":false}}}"
+        },
+        {
+          "command": "show isis neighbors | json",
+          "format": "json",
+          "output": "{\"vrfs\":{}}"
+        },
+        {
+          "command": "show vrf | json",
+          "format": "json",
+          "output": "{\"vrfs\":{\"default\":{\"interfaces\":[\"Ethernet2\",\"Ethernet1\",\"Management0\",\"Loopback0\"],\"interfacesV4\":[\"Ethernet2\",\"Ethernet1\",\"Management0\",\"Loopback0\"],\"interfacesV6\":[\"Ethernet2\",\"Ethernet1\",\"Management0\"],\"protocols\":{\"ipv4\":{\"protocolState\":\"up\",\"routingState\":\"up\",\"supported\":true},\"ipv6\":{\"protocolState\":\"up\",\"routingState\":\"up\",\"supported\":true}},\"routeDistinguisher\":\"\",\"vrfId\":0,\"vrfState\":\"up\"}}}"
+        }
+      ]
+    },
+    {
+      "name": "spine",
+      "platform": "ARISTA_EOS",
+      "config": "! Command: show running-config\n! device: spine (cEOSLab, EOS-4.36.0.1F-47401373.43601F (engineering build))\n!\nno aaa root\n!\nusername admin privilege 15 role network-admin secret sha512 $6$rMqGKuDn3RwKHZhv$iU7R1MVF1vcGePbMGusGde0aHwH65sUItsGFj.5kkCn.j5EzXFkGYnfSA9nP1wKm7ZBvHG2YaNKGvgoBlcxJx.\n!\nno service interface inactive port-id allocation disabled\n!\nservice routing protocols model multi-agent\n!\nhostname spine\n!\nspanning-tree mode mstp\n!\nsystem l1\n   unsupported speed action error\n   unsupported error-correction action error\n!\naaa authorization exec default local\n!\ninterface Ethernet1\n   no switchport\n   ipv6 enable\n!\ninterface Ethernet2\n   no switchport\n   ipv6 enable\n!\ninterface Loopback0\n   ip address 10.0.0.1/32\n!\ninterface Management0\n   ip address 172.20.20.2/24\n   ipv6 address 3fff:172:20:20::2/64\n!\nip routing ipv6 interfaces \n!\nipv6 unicast-routing\n!\nrouter bgp 65000\n   router-id 10.0.0.1\n   no bgp default ipv4-unicast\n   maximum-paths 2 ecmp 2\n   bgp bestpath tie-break router-id\n   neighbor LEAVES peer group\n   neighbor LEAVES remote-as 65001\n   neighbor interface Ethernet1 peer-group LEAVES\n   neighbor interface Ethernet2 peer-group LEAVES\n   !\n   address-family ipv4\n      neighbor LEAVES activate\n      neighbor LEAVES next-hop address-family ipv6 originate\n      network 10.0.0.1/32\n!\nend",
+      "cli_outputs": [
+        {
+          "command": "show bgp evpn | json",
+          "format": "json",
+          "output": "{\"asn\":65000,\"evpnRoutes\":{},\"routerId\":\"10.0.0.1\",\"vrf\":\"default\"}"
+        },
+        {
+          "command": "show interfaces | json",
+          "format": "json",
+          "output": "{\"interfaces\":{\"Ethernet1\":{\"autoNegotiate\":\"unknown\",\"bandwidth\":1000000000,\"burnedInAddress\":\"aa:c1:ab:88:31:32\",\"description\":\"\",\"duplex\":\"duplexFull\",\"forwardingModel\":\"routed\",\"hardware\":\"ethernet\",\"interfaceAddress\":[{\"broadcastAddress\":\"255.255.255.255\",\"dhcp\":false,\"primaryIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"secondaryIps\":{},\"secondaryIpsOrderedList\":[],\"virtualIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"virtualSecondaryIps\":{},\"virtualSecondaryIpsOrderedList\":[]}],\"interfaceAddressIp6\":{\"addrSource\":\"manual\",\"globalAddressesAreVirtual\":false,\"globalUnicastIp6s\":[],\"linkLocalIp6\":{\"active\":true,\"address\":\"fe80::a8c1:abff:fe88:3132\",\"dadfailed\":false,\"leastpref\":false,\"subnet\":\"fe80::/64\"}},\"interfaceCounters\":{\"counterRefreshTime\":1777295104.2666523,\"inBroadcastPkts\":0,\"inDiscards\":0,\"inMulticastPkts\":27,\"inOctets\":4514,\"inTotalPkts\":39,\"inUcastPkts\":12,\"inputErrorsDetail\":{\"alignmentErrors\":0,\"fcsErrors\":0,\"giantFrames\":0,\"runtFrames\":0,\"rxPause\":0,\"symbolErrors\":0},\"linkStatusChanges\":2,\"outBroadcastPkts\":0,\"outDiscards\":0,\"outMulticastPkts\":0,\"outOctets\":0,\"outTotalPkts\":0,\"outUcastPkts\":0,\"outputErrorsDetail\":{\"collisions\":0,\"deferredTransmissions\":0,\"lateCollisions\":0,\"txPause\":0},\"totalInErrors\":0,\"totalOutErrors\":0},\"interfaceStatistics\":{\"inBitsRate\":102.49531076210609,\"inPktsRate\":0.11057906063892306,\"outBitsRate\":0.0,\"outPktsRate\":0.0,\"updateInterval\":300.0},\"interfaceStatus\":\"connected\",\"l2Mru\":0,\"l3MtuConfigured\":false,\"lanes\":0,\"lastStatusChangeTimestamp\":1777295031.8040028,\"lineProtocolStatus\":\"up\",\"loopbackMode\":\"loopbackNone\",\"mtu\":1500,\"name\":\"Ethernet1\",\"physicalAddress\":\"aa:c1:ab:88:31:32\"},\"Ethernet2\":{\"autoNegotiate\":\"unknown\",\"bandwidth\":1000000000,\"burnedInAddress\":\"aa:c1:ab:ac:f4:3c\",\"description\":\"\",\"duplex\":\"duplexFull\",\"forwardingModel\":\"routed\",\"hardware\":\"ethernet\",\"interfaceAddress\":[{\"broadcastAddress\":\"255.255.255.255\",\"dhcp\":false,\"primaryIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"secondaryIps\":{},\"secondaryIpsOrderedList\":[],\"virtualIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"virtualSecondaryIps\":{},\"virtualSecondaryIpsOrderedList\":[]}],\"interfaceAddressIp6\":{\"addrSource\":\"manual\",\"globalAddressesAreVirtual\":false,\"globalUnicastIp6s\":[],\"linkLocalIp6\":{\"active\":true,\"address\":\"fe80::a8c1:abff:feac:f43c\",\"dadfailed\":false,\"leastpref\":false,\"subnet\":\"fe80::/64\"}},\"interfaceCounters\":{\"counterRefreshTime\":1777295104.265852,\"inBroadcastPkts\":0,\"inDiscards\":0,\"inMulticastPkts\":27,\"inOctets\":4595,\"inTotalPkts\":40,\"inUcastPkts\":13,\"inputErrorsDetail\":{\"alignmentErrors\":0,\"fcsErrors\":0,\"giantFrames\":0,\"runtFrames\":0,\"rxPause\":0,\"symbolErrors\":0},\"linkStatusChanges\":2,\"outBroadcastPkts\":0,\"outDiscards\":0,\"outMulticastPkts\":0,\"outOctets\":0,\"outTotalPkts\":0,\"outUcastPkts\":0,\"outputErrorsDetail\":{\"collisions\":0,\"deferredTransmissions\":0,\"lateCollisions\":0,\"txPause\":0},\"totalInErrors\":0,\"totalOutErrors\":0},\"interfaceStatistics\":{\"inBitsRate\":104.65428194974109,\"inPktsRate\":0.11378891552504465,\"outBitsRate\":0.0,\"outPktsRate\":0.0,\"updateInterval\":300.0},\"interfaceStatus\":\"connected\",\"l2Mru\":0,\"l3MtuConfigured\":false,\"lanes\":0,\"lastStatusChangeTimestamp\":1777295031.804141,\"lineProtocolStatus\":\"up\",\"loopbackMode\":\"loopbackNone\",\"mtu\":1500,\"name\":\"Ethernet2\",\"physicalAddress\":\"aa:c1:ab:ac:f4:3c\"},\"Loopback0\":{\"bandwidth\":0,\"description\":\"\",\"forwardingModel\":\"routed\",\"hardware\":\"loopback\",\"interfaceAddress\":[{\"broadcastAddress\":\"255.255.255.255\",\"dhcp\":false,\"primaryIp\":{\"address\":\"10.0.0.1\",\"maskLen\":32},\"secondaryIps\":{},\"secondaryIpsOrderedList\":[],\"virtualIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"virtualSecondaryIps\":{},\"virtualSecondaryIpsOrderedList\":[]}],\"interfaceStatus\":\"connected\",\"l2Mru\":0,\"l3MtuConfigured\":false,\"lastStatusChangeTimestamp\":1777295030.9365149,\"lineProtocolStatus\":\"up\",\"mtu\":65535,\"name\":\"Loopback0\"},\"Management0\":{\"autoNegotiate\":\"success\",\"bandwidth\":1000000000,\"burnedInAddress\":\"c6:78:d4:3e:ef:48\",\"description\":\"\",\"duplex\":\"duplexFull\",\"forwardingModel\":\"routed\",\"hardware\":\"ethernet\",\"interfaceAddress\":[{\"broadcastAddress\":\"255.255.255.255\",\"dhcp\":false,\"primaryIp\":{\"address\":\"172.20.20.2\",\"maskLen\":24},\"secondaryIps\":{},\"secondaryIpsOrderedList\":[],\"virtualIp\":{\"address\":\"0.0.0.0\",\"maskLen\":0},\"virtualSecondaryIps\":{},\"virtualSecondaryIpsOrderedList\":[]}],\"interfaceAddressIp6\":{\"addrSource\":\"manual\",\"globalAddressesAreVirtual\":false,\"globalUnicastIp6s\":[{\"active\":true,\"address\":\"3fff:172:20:20::2\",\"dadfailed\":false,\"leastpref\":false,\"subnet\":\"3fff:172:20:20::/64\"}],\"linkLocalIp6\":{\"active\":true,\"address\":\"fe80::c478:d4ff:fe3e:ef48\",\"dadfailed\":false,\"leastpref\":false,\"subnet\":\"fe80::/64\"}},\"interfaceCounters\":{\"counterRefreshTime\":1777295104.2674108,\"inBroadcastPkts\":0,\"inDiscards\":0,\"inMulticastPkts\":0,\"inOctets\":54020,\"inTotalPkts\":410,\"inUcastPkts\":410,\"inputErrorsDetail\":{\"alignmentErrors\":0,\"fcsErrors\":0,\"giantFrames\":0,\"runtFrames\":0,\"rxPause\":0,\"symbolErrors\":0},\"linkStatusChanges\":3,\"outBroadcastPkts\":0,\"outDiscards\":0,\"outMulticastPkts\":0,\"outOctets\":94178,\"outTotalPkts\":540,\"outUcastPkts\":540,\"outputErrorsDetail\":{\"collisions\":0,\"deferredTransmissions\":0,\"lateCollisions\":0,\"txPause\":0},\"totalInErrors\":0,\"totalOutErrors\":0},\"interfaceStatistics\":{\"inBitsRate\":1272.3729317610203,\"inPktsRate\":1.1994449094992794,\"outBitsRate\":2266.9982539210173,\"outPktsRate\":1.6153807147410584,\"updateInterval\":300.0},\"interfaceStatus\":\"connected\",\"l2Mru\":0,\"l3MtuConfigured\":false,\"lanes\":0,\"lastStatusChangeTimestamp\":1777295030.4382937,\"lineProtocolStatus\":\"up\",\"loopbackMode\":\"loopbackNone\",\"mtu\":1500,\"name\":\"Management0\",\"physicalAddress\":\"c6:78:d4:3e:ef:48\"}}}"
+        },
+        {
+          "command": "show ip bgp neighbors vrf all | json",
+          "format": "json",
+          "output": "{\"vrfs\":{\"default\":{\"peerList\":[]}}}"
+        },
+        {
+          "command": "show ip bgp vrf all | json",
+          "format": "json",
+          "output": "{\"vrfs\":{\"default\":{\"asn\":\"65000\",\"bgpRouteEntries\":{\"10.0.0.1/32\":{\"address\":\"10.0.0.1\",\"bgpRoutePaths\":[{\"asPathEntry\":{\"asPath\":\"i\",\"asPathType\":\"Local\"},\"nextHop\":\"\",\"peerEntry\":{\"peerAddr\":\"\",\"peerRouterId\":\"10.0.0.1\"},\"reasonNotBestpath\":\"noReason\",\"routeType\":{\"active\":true,\"atomicAggregator\":false,\"backup\":false,\"ecmp\":false,\"ecmpContributor\":false,\"ecmpHead\":false,\"luRoute\":false,\"origin\":\"Igp\",\"queued\":false,\"sixPeRoute\":false,\"stale\":false,\"suppressed\":false,\"ucmp\":false,\"valid\":true},\"tag\":0,\"weight\":0}],\"maskLength\":32,\"totalPaths\":1},\"10.0.0.2/32\":{\"address\":\"10.0.0.2\",\"bgpRoutePaths\":[{\"asPathEntry\":{\"asPath\":\"65001 i\",\"asPathType\":\"External\"},\"localPreference\":100,\"med\":0,\"nextHop\":\"fe80::a8c1:abff:feaa:a25e%Et2\",\"peerEntry\":{\"peerAddr\":\"fe80::a8c1:abff:feaa:a25e%Et2\",\"peerRouterId\":\"10.0.0.2\"},\"reasonNotBestpath\":\"noReason\",\"routeType\":{\"active\":true,\"atomicAggregator\":false,\"backup\":false,\"ecmp\":true,\"ecmpContributor\":true,\"ecmpHead\":true,\"luRoute\":false,\"origin\":\"Igp\",\"queued\":false,\"sixPeRoute\":false,\"stale\":false,\"suppressed\":false,\"ucmp\":false,\"valid\":true},\"tag\":0,\"weight\":0},{\"asPathEntry\":{\"asPath\":\"65001 i\",\"asPathType\":\"External\"},\"localPreference\":100,\"med\":0,\"nextHop\":\"fe80::a8c1:abff:feeb:3dc%Et1\",\"peerEntry\":{\"peerAddr\":\"fe80::a8c1:abff:feeb:3dc%Et1\",\"peerRouterId\":\"10.0.0.2\"},\"reasonNotBestpath\":\"noReason\",\"routeType\":{\"active\":false,\"atomicAggregator\":false,\"backup\":false,\"ecmp\":true,\"ecmpContributor\":true,\"ecmpHead\":false,\"luRoute\":false,\"origin\":\"Igp\",\"queued\":false,\"sixPeRoute\":false,\"stale\":false,\"suppressed\":false,\"ucmp\":false,\"valid\":true},\"tag\":0,\"weight\":0}],\"maskLength\":32,\"totalPaths\":2}},\"routerId\":\"10.0.0.1\",\"vrf\":\"default\"}}}"
+        },
+        {
+          "command": "show ip ospf neighbor | json",
+          "format": "json",
+          "output": "{\"vrfs\":{}}"
+        },
+        {
+          "command": "show ip route vrf all | json",
+          "format": "json",
+          "output": "{\"vrfs\":{\"default\":{\"allRoutesProgrammedHardware\":true,\"allRoutesProgrammedKernel\":true,\"defaultRouteState\":\"notSet\",\"routes\":{\"10.0.0.1/32\":{\"directlyConnected\":true,\"hardwareProgrammed\":true,\"kernelProgrammed\":true,\"metric\":0,\"preference\":0,\"routeAction\":\"forward\",\"routeLeaked\":false,\"routeType\":\"connected\",\"vias\":[{\"interface\":\"Loopback0\"}]},\"10.0.0.2/32\":{\"directlyConnected\":false,\"hardwareProgrammed\":true,\"kernelProgrammed\":true,\"metric\":0,\"preference\":200,\"routeAction\":\"forward\",\"routeLeaked\":false,\"routeType\":\"eBGP\",\"vias\":[{\"interface\":\"Ethernet1\",\"nexthopAddr\":\"fe80::a8c1:abff:feeb:3dc\"},{\"interface\":\"Ethernet2\",\"nexthopAddr\":\"fe80::a8c1:abff:feaa:a25e\"}]},\"172.20.20.0/24\":{\"directlyConnected\":true,\"hardwareProgrammed\":true,\"kernelProgrammed\":true,\"metric\":0,\"preference\":0,\"routeAction\":\"forward\",\"routeLeaked\":false,\"routeType\":\"connected\",\"vias\":[{\"interface\":\"Management0\"}]}},\"routingDisabled\":false}}}"
+        },
+        {
+          "command": "show isis neighbors | json",
+          "format": "json",
+          "output": "{\"vrfs\":{}}"
+        },
+        {
+          "command": "show vrf | json",
+          "format": "json",
+          "output": "{\"vrfs\":{\"default\":{\"interfaces\":[\"Ethernet2\",\"Loopback0\",\"Ethernet1\",\"Management0\"],\"interfacesV4\":[\"Ethernet2\",\"Loopback0\",\"Ethernet1\",\"Management0\"],\"interfacesV6\":[\"Ethernet2\",\"Ethernet1\",\"Management0\"],\"protocols\":{\"ipv4\":{\"protocolState\":\"up\",\"routingState\":\"up\",\"supported\":true},\"ipv6\":{\"protocolState\":\"up\",\"routingState\":\"up\",\"supported\":true}},\"routeDistinguisher\":\"\",\"vrfId\":0,\"vrfState\":\"up\"}}}"
+        }
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {},
+      "expect": {
+        "mode": "subset",
+        "rows": [
+          {
+            "node": "leaf",
+            "vrf": "default",
+            "network": "10.0.0.1/32",
+            "protocol": "ebgp"
+          },
+          {
+            "node": "spine",
+            "vrf": "default",
+            "network": "10.0.0.1/32",
+            "protocol": "connected"
+          },
+          {
+            "node": "leaf",
+            "vrf": "default",
+            "network": "10.0.0.2/32",
+            "protocol": "connected"
+          },
+          {
+            "node": "spine",
+            "vrf": "default",
+            "network": "10.0.0.2/32",
+            "protocol": "ebgp"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "best_only": true
+      },
+      "expect": {
+        "mode": "subset",
+        "rows": [
+          {
+            "node": "leaf",
+            "vrf": "default",
+            "network": "10.0.0.1/32",
+            "best_path": true
+          },
+          {
+            "node": "spine",
+            "vrf": "default",
+            "network": "10.0.0.1/32",
+            "best_path": true
+          },
+          {
+            "node": "leaf",
+            "vrf": "default",
+            "network": "10.0.0.2/32",
+            "best_path": true
+          },
+          {
+            "node": "spine",
+            "vrf": "default",
+            "network": "10.0.0.2/32",
+            "best_path": true
+          }
+        ]
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "spine",
+      "iface1": "Ethernet1",
+      "node2": "leaf",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "spine",
+      "iface1": "Ethernet2",
+      "node2": "leaf",
+      "iface2": "Ethernet2"
+    }
+  ]
+}

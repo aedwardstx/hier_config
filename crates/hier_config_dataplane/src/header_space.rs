@@ -1073,6 +1073,7 @@ fn decode_assignment_with_meta(assignment: &[(BddVar, bool)]) -> (Flow, PacketMe
             dscp,
             ttl: ttl_constrained.then_some(ttl_bits),
             tracked,
+            pre_dnat_flow: None,
         },
     )
 }

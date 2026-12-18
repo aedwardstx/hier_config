@@ -1444,11 +1444,25 @@ fn ipv4_line_matches(line: &AclLine, flow: Flow, meta: PacketMeta) -> bool {
     if !extended_meta_matches(&line.dscps, line.ttl, line.tracked, meta) {
         return false;
     }
+    let effective_tcp_flags = if flow.ip_protocol != 6
+        && line.protocol == IpProtocol::Any
+        && line
+            .name
+            .as_deref()
+            .is_some_and(|n| n.contains("ESTABLISHED") || n.contains("RELATED"))
+    {
+        if !meta.tracked {
+            return false;
+        }
+        None
+    } else {
+        line.tcp_flags
+    };
     common_l4_matches(
         line.protocol,
         &line.src_ports,
         &line.dst_ports,
-        line.tcp_flags,
+        effective_tcp_flags,
         line.icmp_type,
         line.icmp_code,
         flow,
@@ -1480,11 +1494,25 @@ fn ipv6_line_matches(line: &Ipv6AclLine, flow: Flow, meta: PacketMeta) -> bool {
     if !extended_meta_matches(&line.dscps, line.ttl, line.tracked, meta) {
         return false;
     }
+    let effective_tcp_flags = if flow.ip_protocol != 6
+        && line.protocol == IpProtocol::Any
+        && line
+            .name
+            .as_deref()
+            .is_some_and(|n| n.contains("ESTABLISHED") || n.contains("RELATED"))
+    {
+        if !meta.tracked {
+            return false;
+        }
+        None
+    } else {
+        line.tcp_flags
+    };
     common_l4_matches(
         line.protocol,
         &line.src_ports,
         &line.dst_ports,
-        line.tcp_flags,
+        effective_tcp_flags,
         line.icmp_type,
         line.icmp_code,
         flow,
@@ -1704,7 +1732,12 @@ fn ipv4_line_matches_with_config(
     }
     if let Some(ref group_name) = line.src_object_group {
         let mut visited = FxHashSet::default();
-        if !network_og_contains(config, group_name, src_ip, &mut visited) {
+        let matched = if let Some(base) = group_name.strip_prefix('!') {
+            !network_og_contains(config, base, src_ip, &mut visited)
+        } else {
+            network_og_contains(config, group_name, src_ip, &mut visited)
+        };
+        if !matched {
             return false;
         }
     } else if let Some(src_prefix) = line.src_prefix
@@ -1715,7 +1748,12 @@ fn ipv4_line_matches_with_config(
 
     if let Some(ref group_name) = line.dst_object_group {
         let mut visited = FxHashSet::default();
-        if !network_og_contains(config, group_name, dst_ip, &mut visited) {
+        let matched = if let Some(base) = group_name.strip_prefix('!') {
+            !network_og_contains(config, base, dst_ip, &mut visited)
+        } else {
+            network_og_contains(config, group_name, dst_ip, &mut visited)
+        };
+        if !matched {
             return false;
         }
     } else if let Some(dst_prefix) = line.dst_prefix
@@ -1724,10 +1762,20 @@ fn ipv4_line_matches_with_config(
         return false;
     }
 
-    if let Some(flags) = line.tcp_flags
-        && !flags.matches(flow.tcp_flags.bits())
-    {
-        return false;
+    if let Some(flags) = line.tcp_flags {
+        let stateful_non_tcp = flow.ip_protocol != 6
+            && line.protocol == IpProtocol::Any
+            && line
+                .name
+                .as_deref()
+                .is_some_and(|n| n.contains("ESTABLISHED") || n.contains("RELATED"));
+        if stateful_non_tcp {
+            if !meta.tracked {
+                return false;
+            }
+        } else if !flags.matches(flow.tcp_flags.bits()) {
+            return false;
+        }
     }
 
     if let Some(ref group_name) = line.service_object_group {
@@ -1876,6 +1924,12 @@ fn compile_network_og_bdd<'a>(
 ) -> Result<BddId, BddLimitError> {
     if let Some(&cached) = cache.get(&(name, is_src)) {
         return Ok(cached);
+    }
+    if let Some(base) = name.strip_prefix('!') {
+        let pos = compile_network_og_bdd(arena, config, base, is_src, cache)?;
+        let neg = arena.not(pos)?;
+        cache.insert((name, is_src), neg);
+        return Ok(neg);
     }
     let mut visited = FxHashSet::default();
     let mut prefixes = Vec::new();

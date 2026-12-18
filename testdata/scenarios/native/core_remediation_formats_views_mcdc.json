@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "core_remediation_formats_views_mcdc",
   "description": "Schema v2 MC/DC scenario covering hier_config_core remediation/workflow, structured formats (XML/JSON/NETCONF/gNMI/set), device views, tree/driver/regex/parser paths, AnswerTable storage invariants, and Questions FDD/ACL/epistemic option builders.",
   "require_identical_neutral_emit": false,

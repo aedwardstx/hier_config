@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "linux_stack_and_lb_adc_mcdc",
   "description": "Web-tier data center combining Linux (ip addr/route/rule/link, dual-stack iptables-save + ip6tables-save with conntrack, nftables, tc HTB/fq_codel/tbf/netem/flower/u32), F5 BIG-IP, F5 TMSH (net self/vlan/route/bgp + ltm virtual/pool/snatpool/monitor/rule), A10 ACOS (SLB, NAT pool, VRRP-A, BGP), and HAProxy, with single-flip MC/DC perturbation.",
   "provenance": {

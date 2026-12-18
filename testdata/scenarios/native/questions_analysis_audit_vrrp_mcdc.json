@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "questions_analysis_audit_vrrp_mcdc",
   "description": "Multi-vendor dual-stack 5-device enterprise WAN/campus core (Cisco IOS + Arista EOS + Cisco NX-OS + FRR + host) exercising analysis questions, symmetric/asymmetric ECMP multipath consistency, VRRP/HSRP edge cases, BGP/OSPF/IS-IS session compatibility, Minesweeper & transferBDDValidation, filter comparison, filter_table, and audit_suite pass/fail matrix with 2 MC/DC perturbations.",
   "provenance": {

@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "c92_w2_big6_codecs_tail_mcdc",
   "description": "Tail parser and emitter coverage scenario targeting remaining uncovered branches in Cisco IOS, Arista EOS, Juniper Junos, Cisco NX-OS, Cisco IOS-XR, Huawei VRP, Fortinet FortiOS, and shared OSPF/VRF codecs.",
   "provenance": {

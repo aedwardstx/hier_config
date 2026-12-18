@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "name": "juniper_junos_exhaustive_mcdc",
   "description": "Exhaustive 2-device Juniper Junos scenario (junos-set-core1 in set format and junos-hier-srx2 in curly-brace format) exercising canonicalization (quoted & unquoted port-mode, port ranges, reject->discard), interface-range expansion, VLANs/VXLAN/EVPN L2+L3 VNIs, asymmetric VRF RTs, VRF OSPF & static routes, confederation, static preference/tag/as-path/interface-nh, rib-groups, firewall filters v4/v6 (src/dst addr, port ranges, tcp-flags, icmp-type/code, log, input-list/output-list, egress v6), policy-statements (next-hop, as-path-prepend, community set/delete, origin, tag, next term, from policy/instance), OSPF/IS-IS advanced, BGP advanced group+neighbor flags & policy chains, and SRX security policies (global, destination-address-excluded, permit/deny modifiers, count, NAT range/dest-port/interface-overload) with self-emission and 2 MC/DC perturbations.",
   "provenance": {

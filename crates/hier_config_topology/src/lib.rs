@@ -50,7 +50,7 @@ pub use layer2::{
     BroadcastDomainBoundary, EffectiveSwitchportSettings, Layer2Edge, Layer2Node, Layer2Topology,
     effective_switchport_settings, is_l3_boundary_interface, is_svi_operationally_up,
 };
-pub use layer3::{Layer3Edge, Layer3Topology};
+pub use layer3::{Layer3Edge, Layer3Topology, deterministic_link_local_ipv6};
 pub use nfv_sdwan::{
     InlineNfvHop, MAX_INLINE_NFV_CHAIN_DEPTH, SdWanOverlayEdge, synthesize_sdwan_overlay_edges,
     synthesize_transparent_nfv_l3_edges,
