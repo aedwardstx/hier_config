@@ -1008,3 +1008,24 @@ fn dual_stack_clos_100_fib_sharing_loop_pruning_and_v6_reachability_invariants()
         "expected symbolic IPv6 reachability ds-leaf-001 -> ds-leaf-096 LAN"
     );
 }
+
+#[test]
+fn compact_ir_and_dataplane_struct_size_budgets() {
+    let vlan_set_bytes = size_of::<hier_config_ir::VlanSet>();
+    assert!(
+        vlan_set_bytes <= 16,
+        "VlanSet regressed to {vlan_set_bytes} B (budget <= 16 B)"
+    );
+
+    let rib_entry_bytes = size_of::<hier_config_dataplane::PackedRibEntry>();
+    assert!(
+        rib_entry_bytes <= 16,
+        "PackedRibEntry regressed to {rib_entry_bytes} B (budget <= 16 B)"
+    );
+
+    let bgp_entry_bytes = size_of::<hier_config_dataplane::PackedBgpEntry>();
+    assert!(
+        bgp_entry_bytes <= 24,
+        "PackedBgpEntry regressed to {bgp_entry_bytes} B (budget <= 24 B)"
+    );
+}

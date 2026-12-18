@@ -375,6 +375,12 @@ jobs:
         maturin develop --release --locked
     - name: Run performance regression gate
       run: pytest -m benchmark tests/benchmarks/test_perf_regression.py -v -s
+    - name: Build release scale benchmark binary
+      run: >-
+        cargo build --release --locked -p hier_config_batfish_compat
+        --example bench_diverse_scale
+    - name: Run scale RSS and convergence regression gate
+      run: pytest -m benchmark tests/benchmarks/test_scale_regression.py -v -s
 
   docs:
     runs-on: ubuntu-latest
