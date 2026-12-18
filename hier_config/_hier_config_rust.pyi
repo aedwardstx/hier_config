@@ -1164,6 +1164,34 @@ class LazySnapshot:
         r"""
         Returns pre-computed RFC 9855 `SRv6` TI-LFA backups and loop-freedom verification.
         """
+    def multicast_tree(
+        self,
+        start_node: builtins.str,
+        source: builtins.str,
+        group: builtins.str,
+        *,
+        vrf: str | None = None,
+        phase: str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Traces a 1-to-N multicast replication tree (`ReplicationDag`) for (source, group).
+        """
+    def multicast_rpf_audit(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Audits multicast RPF failures, unicast-vs-PIM blackholes, and BIER anomalies.
+        """
+    def multicast_rp_status(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Audits elected RP mappings, BSR/Auto-RP/Static conflicts, and MSDP SA counts.
+        """
+    def mvpn_pmsi_status(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Audits BGP NG-MVPN (SAFI 5) PMSI tunnel bindings (I-PMSI / S-PMSI) and leaf PEs.
+        """
+    def evpn_multicast_smet(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Compares EVPN Type-3 IMET flood VTEPs against Type-6 SMET selective VTEPs.
+        """
     def ip_owners(self, *, nodes: list[str] | None = None) -> AnswerTable:
         r"""
         Returns active IP-to-interface ownership (Tier 1 when ``nodes`` is given).

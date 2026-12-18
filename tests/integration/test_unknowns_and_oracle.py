@@ -72,10 +72,9 @@ def test_unknowns_ledger_proven_conditional_and_unverifiable() -> None:
         "r1",
         (
             "hostname r1\n"
-            "ip multicast-routing\n"
+            "router lisp\n"
             "interface GigabitEthernet0/0\n"
             " ip address 192.0.2.1 255.255.255.252\n"
-            " ip pim sparse-mode\n"
             " no shutdown\n"
         ),
     )

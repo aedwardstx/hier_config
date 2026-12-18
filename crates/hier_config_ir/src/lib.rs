@@ -22,6 +22,7 @@ pub mod linux_tc;
 pub mod load_balancer;
 pub mod management;
 pub mod mpls;
+pub mod multicast;
 pub mod nac;
 pub mod nfv_sdwan;
 pub mod policy_fwd;
@@ -100,6 +101,19 @@ pub use mpls::{
     RsvpPathOption, RsvpTeTunnel, SrAdjSid, SrCandidatePath, SrCandidatePathKind,
     SrExplicitSegment, SrOdnTemplate, SrTePolicy, StaticMplsLsp, TeMetricType, TiLfaConfig,
     TiLfaTiebreaker, TiLfaTiebreakerKind,
+};
+pub use multicast::{
+    BierEncap, BierSubDomainConfig, BierUnderlay, BitStringLength, BsrCandidate,
+    DEFAULT_BSR_HASH_MASK_LEN_V4, DEFAULT_BSR_PRIORITY, DEFAULT_IPV4_SSM_RANGE,
+    DEFAULT_IPV6_SSM_RANGE, DEFAULT_MULTICAST_TTL_THRESHOLD, DEFAULT_PIM_DR_PRIORITY,
+    DEFAULT_PIM_HELLO_INTERVAL_SECS, DEFAULT_RP_CANDIDATE_PRIORITY, EvpnMulticastConfig,
+    IgmpSnoopingVlanConfig, IgmpSsmMap, InterfaceMulticastConfig, IrLabelMode, MbgpConfig,
+    MbgpNeighbor, MplsMulticastConfig, MsdpPeer, MsdpVrfConfig, MulticastActiveSource,
+    MulticastConfig, MulticastEcmpMode, MulticastGroupJoin, MvpnBgpConfig, MvpnBgpNeighbor,
+    MvpnSignalingMode, MvpnVrfConfig, PimMode, PmsiTunnelSpec, RpCandidate, RpDiscoveryConfig,
+    RpfLookupMode, RsvpP2mpTunnel, SPmsiPolicySpec, SptThreshold, SrReplicationBranch,
+    SrReplicationNode, SrTreePolicy, StaticMroute, StaticRpEntry, UmhSelection, VrfMulticastConfig,
+    extract_ipv6_embedded_rp, is_multicast_ip,
 };
 pub use nac::{NacPortControl, NacUserRole, SwitchportNacPolicy};
 pub use nfv_sdwan::{

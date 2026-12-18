@@ -29,6 +29,7 @@ mod isis_codecs;
 mod linux_codecs;
 mod management_roundtrip;
 mod mpls_roundtrip;
+mod multicast_roundtrip;
 mod nac_roundtrip;
 mod ngfw_nat_and_app_groups;
 mod parser_fuzz_invariants;

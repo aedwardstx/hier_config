@@ -2,9 +2,11 @@ use super::checks_security::*;
 use super::schema::*;
 use super::*;
 use hier_config_questions::{
-    IsisProcessConfigQuestion, ManagementPostureQuestion, MplsLfibQuestion, MplsTeTunnelsQuestion,
-    Srv6LocatorsQuestion, Srv6SidTableQuestion, Srv6TePoliciesQuestion, Srv6TiLfaBackupsQuestion,
-    TelemetryAndFlowQuestion, TiLfaBackupsQuestion, VendorExtensionsQuestion,
+    EvpnMulticastSmetQuestion, IsisProcessConfigQuestion, ManagementPostureQuestion,
+    MplsLfibQuestion, MplsTeTunnelsQuestion, MulticastRpStatusQuestion, MulticastRpfAuditQuestion,
+    MulticastTreeQuestion, MvpnPmsiStatusQuestion, Srv6LocatorsQuestion, Srv6SidTableQuestion,
+    Srv6TePoliciesQuestion, Srv6TiLfaBackupsQuestion, TelemetryAndFlowQuestion,
+    TiLfaBackupsQuestion, VendorExtensionsQuestion,
 };
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -149,6 +151,65 @@ pub(crate) fn run_routing_check(
         }
         "srv6_ti_lfa_backups" => {
             let mut q = Srv6TiLfaBackupsQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
+        }
+        "multicast_tree" => {
+            let start_node = p
+                .get("start_node")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let source: IpAddr = p
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("0.0.0.0")
+                .parse()
+                .expect("valid multicast source IP");
+            let group: IpAddr = p
+                .get("group")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("239.0.0.1")
+                .parse()
+                .expect("valid multicast group IP");
+            let mut q = MulticastTreeQuestion::new(start_node, source, group);
+            if let Some(vrf) = p.get("vrf").and_then(serde_json::Value::as_str) {
+                q = q.with_vrf(vrf);
+            }
+            if let Some(phase_s) = p.get("phase").and_then(serde_json::Value::as_str) {
+                let phase = match phase_s {
+                    "rpt" | "shared" => hier_config_dataplane::MulticastPhase::SharedTree,
+                    "both" => hier_config_dataplane::MulticastPhase::Both,
+                    _ => hier_config_dataplane::MulticastPhase::ShortestPathTree,
+                };
+                q = q.with_phase(phase);
+            }
+            q.execute(dataplane)
+        }
+        "multicast_rpf_audit" => {
+            let mut q = MulticastRpfAuditQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
+        }
+        "multicast_rp_status" => {
+            let mut q = MulticastRpStatusQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
+        }
+        "mvpn_pmsi_status" => {
+            let mut q = MvpnPmsiStatusQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
+        }
+        "evpn_multicast_smet" => {
+            let mut q = EvpnMulticastSmetQuestion::new();
             if !nodes.is_empty() {
                 q = q.with_nodes(nodes);
             }

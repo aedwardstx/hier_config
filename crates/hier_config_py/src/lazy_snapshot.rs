@@ -910,6 +910,84 @@ impl PyLazySnapshot {
         Ok(PyAnswerTable::from_table(table))
     }
 
+    /// Traces a 1-to-N multicast replication tree (`ReplicationDag`) for (source, group).
+    #[pyo3(signature = (start_node, source, group, *, vrf = None, phase = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn multicast_tree(
+        &self,
+        start_node: &str,
+        source: &str,
+        group: &str,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] vrf: Option<&str>,
+        #[gen_stub(override_type(type_repr="str | None", imports=()))] phase: Option<&str>,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let table = guard
+            .multicast_tree(start_node, source, group, vrf, phase)
+            .map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Audits multicast RPF failures, unicast-vs-PIM blackholes, and BIER anomalies.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn multicast_rpf_audit(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.multicast_rpf_audit(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Audits elected RP mappings, BSR/Auto-RP/Static conflicts, and MSDP SA counts.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn multicast_rp_status(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.multicast_rp_status(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Audits BGP NG-MVPN (SAFI 5) PMSI tunnel bindings (I-PMSI / S-PMSI) and leaf PEs.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn mvpn_pmsi_status(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.mvpn_pmsi_status(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Compares EVPN Type-3 IMET flood VTEPs against Type-6 SMET selective VTEPs.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn evpn_multicast_smet(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.evpn_multicast_smet(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
     /// Returns active IP-to-interface ownership (Tier 1 when ``nodes`` is given).
     #[pyo3(signature = (*, nodes = None))]
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
