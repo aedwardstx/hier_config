@@ -186,3 +186,49 @@ Every `Platform` enum variant in `hier_config` has a registered codec in `hier_c
 
 Query management posture, telemetry/flow inventory, and Ring 2 vendor extensions via `Network.hygiene.management_posture()`, `Network.hygiene.telemetry_and_flow()`, and `Network.hygiene.vendor_extensions()`.
 
+
+## v1 Architecture: 10-Domain `NeutralConfig` & 3-Ring `DeviceConfig`
+
+`NeutralConfig` organizes Ring 1 vendor-neutral intent into 10 cohesive domains (`system`, `vrfs`, `interfaces`, `routing`, `policy`, `switching`, `security`, `overlays`, `services`, `management`, plus the open `custom` extension map) with cold-boxed sub-structs (`InterfaceConfig <= 128 B`, `NeutralConfig <= 256 B`, `DeviceConfig <= 336 B`) and `Arc`-interned `PolicyCatalog` and `ManagementConfig` for fleet-wide deduplication.
+
+`DeviceConfig` wraps the full 3-Ring device box state:
+
+- **Ring 1 (`device.neutral`)**: pure vendor-neutral `NeutralConfig` intent.
+- **Ring 2 (`device.vendor_ext`)**: typed vendor-specific directives (e.g. VTP mode, VARP virtual router MAC, CBAC, RIB groups).
+- **Ring 3 (`device.residual_config`)**: lossless unmodeled vendor CLI lines.
+
+### Zero-Pydantic Construction, Hierarchical `merge()`, & `semantic_diff()`
+
+Construct `NeutralConfig` directly from keyword arguments or plain Python dicts (validated natively in Rust via `serde` with zero Pydantic runtime dependency, with IDE autocomplete via stdlib `TypedDict`s in `hier_config.experimental.neutral`):
+
+```python
+from hier_config import Platform
+from hier_config.experimental import DeviceConfig, NeutralConfig
+
+fabric = NeutralConfig(
+    hostname="fabric-template",
+    vrfs={"CORP": {"name": "CORP", "route_distinguisher": "65000:10"}},
+    custom={"avd": {"fabric": "dc1"}},
+)
+leaf = NeutralConfig(
+    hostname="leaf-01",
+    interfaces={
+        "Ethernet1": {
+            "name": "Ethernet1",
+            "mtu": 9214,
+            "l3": {"vrf": "CORP", "ipv4_addresses": ["10.0.12.1/30"]},
+        },
+    },
+)
+
+composed = fabric.merge(leaf)
+eos_text = composed.to_text(Platform.ARISTA_EOS)
+reingested = DeviceConfig.from_text(Platform.ARISTA_EOS, eos_text)
+diff = composed.semantic_diff(reingested.neutral)
+```
+
+### Derived `StructureGraph`, Open `CodecRegistry`, & JSON Schema v1
+
+- **Structure hygiene without dual maintenance:** `composed.undefined_references()` and `composed.unused_structures()` derive definitions and references directly from `NeutralConfig` via `StructureGraph`.
+- **Open `CodecRegistry`:** `DeviceConfig.from_text(platform, text)` and `NeutralConfig.registered_codecs()` dispatch uniformly across all 14 built-in `Platform`s, 12 extended codecs (`palo_alto`, `cisco_asa`, `linux`, `frr`, `sonic`, `cumulus`, `checkpoint`, `nokia_sros`, `fastpath`, `mrv`, `f5_tmsh`, `openconfig`), and custom registered codecs.
+- **Draft 2020-12 JSON Schema:** `NeutralConfig.json_schema()` exports the canonical v1 schema checked in at `schemas/neutral_config.v1.schema.json`.

@@ -34,6 +34,7 @@ def _load_demo_main(relative_path: str) -> Callable[[], None]:
         "03_linux_qos_nfv_and_sdwan/run.py",
         "04_lazy_scale_acl_audit_and_policy_path/run.py",
         "05_site_symmetry_resiliency_and_bgp_security/run.py",
+        "06_multi_vendor_intent_fabric/run.py",
     ),
 )
 def test_example_demo_runs_cleanly(

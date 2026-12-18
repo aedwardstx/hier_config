@@ -55,10 +55,19 @@ MAX_COST_UNITS = {
     "dump": 0.53,
     "iteration": 0.067,
     "remediation": 0.22,
+    "neutral_lower": 3.0,
+    "neutral_merge": 0.06,
+    "neutral_render": 0.50,
+    "neutral_from_dict": 0.05,
 }
 """Maximum acceptable cost of each operation, in calibration units."""
 
-CALLS_PER_SAMPLE = {"deepcopy": 25, "iteration": 15}
+CALLS_PER_SAMPLE = {
+    "deepcopy": 25,
+    "iteration": 15,
+    "neutral_merge": 25,
+    "neutral_from_dict": 15,
+}
 """Calls timed together in one sample for an operation too fast to time alone.
 
 An operation that is not listed here takes one call for each sample.
@@ -76,6 +85,7 @@ import copy, json, sys, time
 sys.path.insert(0, %(root)r)
 
 from hier_config import get_hconfig, get_hconfig_fast_load
+from hier_config.experimental import NeutralConfig
 from hier_config.models import Platform
 from tests.benchmarks.test_benchmarks import _generate_large_ios_config
 
@@ -108,6 +118,29 @@ if op == "remediation":
     target = get_hconfig(
         Platform.CISCO_IOS, _generate_large_ios_config(num_interfaces=420)
     )
+elif op in {"neutral_merge", "neutral_render", "neutral_from_dict"}:
+    neutral_base = NeutralConfig.from_hconfig(config, retain_residual=False)
+    neutral_overlay = NeutralConfig(
+        hostname="leaf-overlay",
+        interfaces={
+            "Loopback99": {
+                "name": "Loopback99",
+                "l3": {"ipv4_addresses": ["10.255.99.1/32"]},
+            },
+        },
+    )
+    neutral_dict = {
+        "system": {"hostname": "leaf-dict"},
+        "vrfs": {"CORP": {"name": "CORP", "route_distinguisher": "65001:10"}},
+        "interfaces": {
+            f"Ethernet{i}": {
+                "name": f"Ethernet{i}",
+                "mtu": 9214,
+                "l3": {"vrf": "CORP", "ipv4_addresses": [f"10.1.{i}.1/31"]},
+            }
+            for i in range(1, 33)
+        },
+    }
 
 
 def run():
@@ -123,6 +156,14 @@ def run():
         list(config.all_children_sorted())
     elif op == "remediation":
         config.config_to_get_to(target)
+    elif op == "neutral_lower":
+        NeutralConfig.from_hconfig(config, retain_residual=False)
+    elif op == "neutral_merge":
+        neutral_base.merge(neutral_overlay)
+    elif op == "neutral_render":
+        neutral_base.to_hconfig(Platform.CISCO_IOS, strict=False)
+    elif op == "neutral_from_dict":
+        NeutralConfig.from_dict(neutral_dict)
     else:
         raise SystemExit("unknown op " + op)
 
