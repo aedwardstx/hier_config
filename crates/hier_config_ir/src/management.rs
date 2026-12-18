@@ -86,6 +86,9 @@ pub struct TimeAndNamingConfig {
     /// Configured DNS servers in priority order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_servers: Vec<DnsServerEntry>,
+    /// Whether NTP servers were configured inside a hierarchical `ntp` stanza (XR / FastIron).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ntp_block_syntax: bool,
 }
 
 /// AAA transport protocol.
@@ -113,7 +116,7 @@ impl AaaGroupProtocol {
 }
 
 /// Single AAA server host inside an [`AaaServerGroup`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AaaGroupMember {
     /// Server IP address or hostname.
     pub host: String,
@@ -123,9 +126,24 @@ pub struct AaaGroupMember {
     /// Optional shared secret (redacted via [`SecretValue`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<SecretValue>,
+    /// Optional key encoding kind (e.g., `"encrypted-key"`, `"ciphertext"`, `"7"`, `"0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_type: Option<String>,
     /// Optional timeout in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u32>,
+    /// Optional retransmit count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retransmit: Option<u32>,
+    /// Optional RADIUS time-window settings (e.g., `"plus-or-minus-time-window"`, `"30"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_windows: Vec<String>,
+    /// Whether RADIUS dynamic authorization (CoA) is enabled for this host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dyn_authorization: bool,
+    /// Optional server priority (e.g., AOS-CX `server <ip> priority <N>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u32>,
 }
 
 /// Named AAA server group (`aaa group server tacacs+|radius <NAME>`).
@@ -159,7 +177,7 @@ pub struct AaaMethodList {
 }
 
 /// Local break-glass or administrative user account.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LocalUser {
     /// Username.
     pub username: String,
@@ -172,6 +190,10 @@ pub struct LocalUser {
     /// Password / secret hash (always wrapped in [`SecretValue`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<SecretValue>,
+    /// Optional credential syntax kind (e.g., `"password 5"`, `"password 7"`, `"password ciphertext"`).
+    /// `None` defaults to `"secret"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_kind: Option<String>,
     /// Authorized SSH public keys.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_keys: Vec<String>,
@@ -186,6 +208,9 @@ pub struct AaaManagementConfig {
     /// Login authentication method lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub login_lists: Vec<AaaLoginMethodList>,
+    /// Enable authentication method lists (`aaa authentication enable ...`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enable_lists: Vec<AaaLoginMethodList>,
     /// Authorization method lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorization_lists: Vec<AaaMethodList>,
@@ -195,6 +220,27 @@ pub struct AaaManagementConfig {
     /// Local user accounts keyed by username.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub local_users: BTreeMap<String, LocalUser>,
+    /// Global TACACS+ timeout in seconds (`tacacs-server timeout <N>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tacacs_timeout_secs: Option<u32>,
+    /// Global TACACS+ deadtime in minutes (`tacacs-server deadtime <N>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tacacs_deadtime_mins: Option<u32>,
+    /// Global TACACS+ shared key (`tacacs-server key [0|7] <key>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tacacs_global_key: Option<SecretValue>,
+    /// Optional encoding type for `tacacs_global_key` (e.g., `"7"`, `"0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tacacs_global_key_type: Option<String>,
+    /// Global RADIUS timeout in seconds (`radius-server timeout <N>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_timeout_secs: Option<u32>,
+    /// Global RADIUS deadtime in minutes (`radius-server deadtime <N>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_deadtime_mins: Option<u32>,
+    /// Password storage policy (e.g., ProCurve `password non-plaintext-sha256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_policy: Option<String>,
 }
 
 /// SSH server daemon configuration.
@@ -230,6 +276,18 @@ pub struct SshServiceConfig {
     /// Idle session timeout in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u32>,
+    /// SSH authentication retry limit (`ip ssh authentication-retries <N>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_retries: Option<u8>,
+    /// Listen scope (e.g., ProCurve `ip ssh listen data|oobm|both`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_mode: Option<String>,
+    /// Whether SSH file transfer (SFTP/SCP) is enabled (`ip ssh filetransfer`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filetransfer: bool,
+    /// Per-VRF SSH daemon enable/disable overrides (e.g., EOS `management ssh / vrf <V> / [no] shutdown`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vrf_overrides: Vec<(String, bool)>,
 }
 
 const fn default_true() -> bool {
@@ -244,6 +302,9 @@ pub struct LineAccessConfig {
     /// Allowed inbound transport protocols (e.g., `["ssh"]`, `["telnet", "ssh"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transport_input: Vec<String>,
+    /// Allowed outbound transport protocols (e.g., `["ssh"]`, `["none"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transport_output: Vec<String>,
     /// Inbound IPv4 ACL (`access-class <ACL> in`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acl_in_v4: Option<String>,
@@ -259,6 +320,12 @@ pub struct LineAccessConfig {
     /// Exec idle timeout in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_timeout_secs: Option<u32>,
+    /// Whether `logging synchronous` is enabled on this terminal line.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logging_synchronous: bool,
+    /// Serial stopbits setting (`stopbits 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopbits: Option<u8>,
 }
 
 /// Programmatic management API protocol kind.
@@ -328,6 +395,15 @@ pub struct AccessServicesConfig {
     /// Programmatic management APIs (`gNMI`, `NETCONF`, `RESTCONF`, `HTTP`/`HTTPS`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apis: Vec<ManagementApiConfig>,
+    /// Telnet daemon listen scope (e.g., ProCurve `telnet-server listen data`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet_listen_mode: Option<String>,
+    /// Web management listen scope (e.g., ProCurve `web-management listen data`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_listen_mode: Option<String>,
+    /// Whether web-management SSL/TLS is enabled (ProCurve `web-management ssl`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web_ssl: bool,
 }
 
 /// Remote syslog collector target.
@@ -410,7 +486,7 @@ pub struct SnmpV3Group {
 }
 
 /// SNMPv3 USM user (`snmp-server user <USER> <GROUP> v3 auth sha <KEY> priv aes 128 <KEY>`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SnmpV3User {
     /// Username.
     pub username: String,
@@ -431,6 +507,9 @@ pub struct SnmpV3User {
     /// Optional ACL name restricting this user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acl: Option<String>,
+    /// Whether auth/priv keys are pre-localized (`localizedkey` on NX-OS).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub localized_key: bool,
 }
 
 /// SNMP trap / inform destination host.
@@ -475,6 +554,21 @@ pub struct SnmpConfig {
     /// System location string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// Whether SNMPv3 is explicitly enabled (`snmpv3 enable`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub v3_enabled: bool,
+    /// Whether SNMPv1/v2c is disabled in favor of SNMPv3-only (`snmpv3 only` / `snmp-server snmpv3-only`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub v3_only: bool,
+    /// Routing VRF for SNMP daemon (`snmp-server vrf <VRF>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
+    /// Listen scope (e.g., ProCurve `snmp-server listen data`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_mode: Option<String>,
+    /// Local SNMP engine ID (`snmp-server engineID local <id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_id: Option<String>,
 }
 
 /// Flow export protocol kind.
@@ -567,6 +661,107 @@ pub struct ObservabilityConfig {
     /// Streaming telemetry subscriptions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub telemetry_subscriptions: Vec<TelemetrySubscription>,
+    /// Named model-driven telemetry sensor groups (`sensor-group <NAME> / sensor-path <PATH>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub telemetry_sensor_groups: Vec<TelemetrySensorGroup>,
+    /// Named model-driven telemetry destination groups (`destination-group <NAME>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub telemetry_destination_groups: Vec<TelemetryDestinationGroup>,
+}
+
+/// Named model-driven telemetry sensor group (`telemetry model-driven / sensor-group <NAME>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TelemetrySensorGroup {
+    /// Sensor group name.
+    pub name: String,
+    /// YANG / OpenConfig sensor paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sensor_paths: Vec<String>,
+}
+
+/// Named model-driven telemetry destination group (`telemetry model-driven / destination-group <NAME>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TelemetryDestinationGroup {
+    /// Destination group name.
+    pub name: String,
+    /// Address family (`"ipv4"` or `"ipv6"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_family: Option<String>,
+    /// Collector IP address or hostname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Collector TCP/UDP port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Wire encoding (e.g., `"self-describing-gpb"`, `"gpb"`, `"json"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    /// Transport protocol (e.g., `"tcp"`, `"grpc"`, `"udp"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+}
+
+/// PKI trustpoint or Trust Anchor (TA) profile (`crypto pki trustpoint` / `crypto pki ta-profile`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PkiTrustpoint {
+    /// Trustpoint / TA-profile name.
+    pub name: String,
+    /// Stanza kind (`"trustpoint"`, `"ta-profile"`, `"certificate-chain"`).
+    pub kind: String,
+    /// Enrollment method (`"selfsigned"`, `"pkcs12"`, `"terminal"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<String>,
+    /// X.509 subject-name (`subject-name cn=...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_name: Option<String>,
+    /// Revocation check method (`"crl"`, `"none"`, `"ocsp"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_check: Option<String>,
+    /// Associated RSA keypair label (`rsakeypair <NAME>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsakeypair: Option<String>,
+    /// OCSP enforcement level (e.g., AOS-CX `ocsp enforcement-level optional`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocsp_enforcement: Option<String>,
+    /// OCSP VRF (e.g., AOS-CX `ocsp vrf default`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocsp_vrf: Option<String>,
+    /// Public CA / TA certificate lines (never private keys).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificate_lines: Vec<String>,
+}
+
+/// TLS / SSL profile (`management security / ssl profile <NAME>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TlsSslProfile {
+    /// Profile name.
+    pub name: String,
+    /// Allowed TLS protocol versions (e.g., `["1.2"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tls_versions: Vec<String>,
+    /// OpenSSL / vendor cipher-list string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cipher_list: Option<String>,
+    /// Certificate filename (`certificate <cert> key <key>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
+    /// Private key filename (`certificate <cert> key <key>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<String>,
+}
+
+/// PKI trust stores, CA certificates, and TLS/SSL profiles (`Option<Box<PkiConfig>>` on [`ManagementConfig`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PkiConfig {
+    /// Configured PKI trustpoints / TA profiles / certificate chains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trustpoints: Vec<PkiTrustpoint>,
+    /// Configured TLS / SSL profiles (`management security / ssl profile`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssl_profiles: Vec<TlsSslProfile>,
+    /// PKI application bindings (e.g., AOS-CX `crypto pki application https-server ta-profile ...`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applications: Vec<String>,
 }
 
 /// Control-Plane Policing (`CoPP`) and host-bound traffic protection.
@@ -607,6 +802,9 @@ pub struct ManagementConfig {
     /// Control-Plane Policing (`CoPP`) & host-protect ACLs.
     #[serde(default)]
     pub copp: ControlPlanePolicingConfig,
+    /// PKI trust stores, CA certificates, and TLS/SSL profiles (boxed to keep `ManagementConfig` compact).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pki: Option<Box<PkiConfig>>,
 }
 
 impl ManagementConfig {
@@ -645,6 +843,7 @@ mod tests {
             priv_protocol: Some("aes128".to_string()),
             priv_secret: Some(SecretValue::new("priv-pass-456")),
             acl: Some("SNMP_IN".to_string()),
+            localized_key: false,
         });
 
         let dbg = format!("{mgmt:?}");

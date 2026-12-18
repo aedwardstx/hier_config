@@ -332,6 +332,7 @@ fn lower_aoscx_vlan_stanza(
     }
 
     let mut all_consumed = true;
+    let mut igmp_snooping_enabled = false;
     for cid in children {
         let Some(child) = tree.get(cid) else {
             continue;
@@ -358,6 +359,9 @@ fn lower_aoscx_vlan_stanza(
             if mlag.domain_id.is_empty() || mlag.domain_id == "vsx" {
                 mlag.domain_id = "vsx-sync".to_string();
             }
+            consumed.mark(cid);
+        } else if text == "ip igmp snooping enable" {
+            igmp_snooping_enabled = true;
             consumed.mark(cid);
         } else if let Some(prefix) = parse_ipv4_cmd(text) {
             // ArubaOS-Switch SVI IP configured inside `vlan <id>`
@@ -393,6 +397,14 @@ fn lower_aoscx_vlan_stanza(
         } else {
             all_consumed = false;
         }
+    }
+    if igmp_snooping_enabled {
+        model
+            .multicast_mut()
+            .igmp_snooping_vlans
+            .entry(vlan_id)
+            .or_default()
+            .enabled = true;
     }
     if all_consumed {
         consumed.mark(node_id);
@@ -1423,6 +1435,14 @@ fn emit_aoscx_vlans(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Render
         }
         if !vlan.active {
             tree.add_child(node, "shutdown", false, false)?;
+        }
+        if model
+            .multicast
+            .as_deref()
+            .and_then(|m| m.igmp_snooping_vlans.get(&vlan.id))
+            .is_some_and(|s| s.enabled)
+        {
+            tree.add_child(node, "ip igmp snooping enable", false, false)?;
         }
     }
     Ok(())

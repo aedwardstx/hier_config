@@ -107,10 +107,14 @@ fn is_procurve_safe_os_cmd(line: &str) -> bool {
         || line.starts_with("tacacs-server timeout ")
         || line.starts_with("logging ")
         || line.starts_with("no dhcp ")
+        || line.starts_with("tftp server listen ")
+        || line.starts_with("ip client-tracker ")
+        || line.starts_with("dhcp-snooping vlan ")
         || matches!(
             line,
             "no autorun"
                 | "no tftp server"
+                | "no tftp client"
                 | "no telnet-server"
                 | "no web-management"
                 | "encrypt-credentials"
@@ -119,6 +123,12 @@ fn is_procurve_safe_os_cmd(line: &str) -> bool {
                 | "timesync ntp"
                 | "ntp enable"
                 | "ntp unicast"
+                | "hpe-anw-central disable"
+                | "aruba-central disable"
+                | "ip client-tracker"
+                | "aaa authorization user-role enable"
+                | "aaa port-access authenticator eap-id-compliance"
+                | "dhcp-snooping"
         )
 }
 
@@ -136,9 +146,17 @@ fn is_eos_safe_os_cmd(line: &str) -> bool {
         || line.starts_with("logging format ")
         || line.starts_with("logging synchronous ")
         || line.starts_with("logging trap ")
+        || line.starts_with("service unsupported-transceiver ")
+        || line.starts_with("sflow extension ")
+        || line.starts_with("ip domain lookup vrf ")
+        || line.starts_with("aaa authentication policy ")
         || matches!(
             line,
-            "no aaa root" | "no logging console" | "no logging monitor"
+            "no aaa root"
+                | "no logging console"
+                | "no logging monitor"
+                | "sflow run"
+                | "no service interface inactive"
         )
 }
 
@@ -151,7 +169,17 @@ fn is_nxos_safe_os_cmd(line: &str) -> bool {
         || line.starts_with("no snmp-server ")
         || line.starts_with("cli alias ")
         || line.starts_with("spanning-tree port type edge ")
-        || line == "aaa authentication login error-enable"
+        || line.starts_with("clock summer-time ")
+        || line.starts_with("copp profile ")
+        || line.starts_with("logging level ")
+        || matches!(
+            line,
+            "aaa authentication login error-enable"
+                | "cfs eth distribute"
+                | "cfs ipv4 distribute"
+                | "ip domain-lookup"
+                | "no feature telnet"
+        )
 }
 
 fn is_xr_safe_os_cmd(line: &str) -> bool {
@@ -177,12 +205,24 @@ fn is_ios_safe_os_cmd(line: &str) -> bool {
         || line.starts_with("clock summer-time ")
         || line.starts_with("tacacs-server timeout ")
         || line.starts_with("aaa accounting ")
+        || line.starts_with("diagnostic bootup level ")
+        || line.starts_with("vtp mode ")
+        || line.starts_with("ip default-gateway ")
         || matches!(
             line,
             "aaa new-model"
                 | "aaa session-id common"
                 | "tacacs-server directed-request"
                 | "no ip gratuitous-arps"
+                | "no service pad"
+                | "no ip source-route"
+                | "lldp run"
+                | "ip forward-protocol nd"
+                | "no ip http server"
+                | "no ip http secure-server"
+                | "no ip subnet-zero"
+                | "no ip domain lookup"
+                | "login on-success log"
         )
 }
 
@@ -191,6 +231,7 @@ fn is_procurve_safe_stanza(line: &str) -> bool {
         || line.starts_with("class ipv6 ")
         || line == "stacking"
         || line.starts_with("device-profile name ")
+        || line.starts_with("device-profile type ")
         || line == "oobm"
 }
 
@@ -258,7 +299,7 @@ pub fn lower_platform_vendor_ext(
                         }
                         consumed.mark(top_id);
                     }
-                } else if node.is_branch() && line == "traffic-policies" {
+                } else if node.is_branch() && (line == "traffic-policies" || line == "system l1") {
                     let body = lower_stanza_tree(tree, top_id, consumed);
                     model
                         .vendor_ext_mut(platform)

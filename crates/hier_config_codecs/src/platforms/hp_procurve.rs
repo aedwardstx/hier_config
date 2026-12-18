@@ -406,6 +406,11 @@ fn lower_vlan_section_line(
             v.name = Some(unquote(rest));
         }
         true
+    } else if line.eq_ignore_ascii_case("voice") {
+        if let Some(v) = model.vlans.get_mut(&vlan_id) {
+            v.extensions_mut().voice = true;
+        }
+        true
     } else if lower_vlan_ip_address(line, svi_name, has_static_ipv6, model) {
         true
     } else if let Some(rest) = line.strip_prefix("untagged ") {
@@ -453,7 +458,8 @@ fn lower_vlan_ip_address(
         return true;
     }
     if let Some(rest) = line.strip_prefix("ipv6 address ") {
-        if let Ok(pfx) = rest.trim().parse::<Ipv6Prefix>() {
+        let trimmed = rest.trim();
+        if let Ok(pfx) = trimmed.parse::<Ipv6Prefix>() {
             let svi = model
                 .interfaces
                 .entry(svi_name.to_string())
@@ -463,9 +469,33 @@ fn lower_vlan_ip_address(
             }
             return true;
         }
+        if let Some(dhcp_rest) = trimmed.strip_prefix("dhcp") {
+            let mode = dhcp_rest.trim();
+            if mode.is_empty()
+                || mode.eq_ignore_ascii_case("full")
+                || mode.eq_ignore_ascii_case("rapid-commit")
+            {
+                let svi = model
+                    .interfaces
+                    .entry(svi_name.to_string())
+                    .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
+                svi.services_mut().ipv6_dhcp_mode = Some(mode.to_ascii_lowercase());
+                return true;
+            }
+        }
         return false;
     }
-    line.eq_ignore_ascii_case("ipv6 enable") && has_static_ipv6
+    if line.eq_ignore_ascii_case("ipv6 enable") {
+        if !has_static_ipv6 {
+            let svi = model
+                .interfaces
+                .entry(svi_name.to_string())
+                .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
+            svi.services_mut().ipv6_enabled = true;
+        }
+        return true;
+    }
+    false
 }
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
@@ -1708,17 +1738,33 @@ fn emit_vlans(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<()
         if let Some(name) = &vlan.name {
             tree.add_child(vh, &format!("name \"{name}\""), false, false)?;
         }
+        if vlan.extensions.as_deref().is_some_and(|e| e.voice) {
+            tree.add_child(vh, "voice", false, false)?;
+        }
         let svi_name = format!("Vlan{vid}");
         if let Some(svi) = model.interfaces.get(&svi_name) {
             for pfx in &svi.ipv4_addresses {
                 let (ip, mask) = format_ipv4_mask(*pfx);
                 tree.add_child(vh, &format!("ip address {ip} {mask}"), false, false)?;
             }
-            if !svi.ipv6_addresses.is_empty() {
+            let svc_v6_en = svi.services.as_deref().is_some_and(|s| s.ipv6_enabled);
+            if !svi.ipv6_addresses.is_empty() || svc_v6_en {
                 tree.add_child(vh, "ipv6 enable", false, false)?;
                 for pfx in &svi.ipv6_addresses {
                     tree.add_child(vh, &format!("ipv6 address {pfx}"), false, false)?;
                 }
+            }
+            if let Some(mode) = svi
+                .services
+                .as_deref()
+                .and_then(|s| s.ipv6_dhcp_mode.as_deref())
+            {
+                let cmd = if mode.is_empty() {
+                    "ipv6 address dhcp".to_string()
+                } else {
+                    format!("ipv6 address dhcp {mode}")
+                };
+                tree.add_child(vh, &cmd, false, false)?;
             }
             if let Some(acl) = &svi.ingress_ipv4_acl {
                 tree.add_child(vh, &format!("ip access-group \"{acl}\" in"), false, false)?;

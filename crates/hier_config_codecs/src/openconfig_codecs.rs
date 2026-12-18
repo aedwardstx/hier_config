@@ -378,7 +378,15 @@ fn parse_vlans(
         let name = get_cfg_str(obj, "name").map(str::to_string);
         let active = get_cfg_str(obj, "status")
             .is_none_or(|status| !strip_module_prefix(status).eq_ignore_ascii_case("SUSPENDED"));
-        model.vlans.insert(id, NeutralVlan { id, name, active });
+        model.vlans.insert(
+            id,
+            NeutralVlan {
+                id,
+                name,
+                active,
+                extensions: None,
+            },
+        );
         model
             .defined_structures
             .insert(StructureId::new(StructureKind::Vlan, id.to_string()));

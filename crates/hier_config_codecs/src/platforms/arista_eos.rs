@@ -975,6 +975,15 @@ fn lower_vlan_stanza(
         } else if text == "state active" {
             vlan.active = true;
             consumed.mark(child_id);
+        } else if let Some(tg) = text.strip_prefix("trunk group ") {
+            let tg_name = tg.trim().to_string();
+            if !tg_name.is_empty() {
+                let groups = &mut vlan.extensions_mut().trunk_groups;
+                if !groups.contains(&tg_name) {
+                    groups.push(tg_name);
+                }
+                consumed.mark(child_id);
+            }
         }
     }
 }
@@ -2068,6 +2077,11 @@ fn emit_vlans(tree: &mut Tree, vlans: &BTreeMap<u16, NeutralVlan>) -> Result<(),
         }
         if !vlan.active {
             tree.add_child(parent, "state suspend", false, false)?;
+        }
+        if let Some(ext) = &vlan.extensions {
+            for tg in &ext.trunk_groups {
+                tree.add_child(parent, &format!("trunk group {tg}"), false, false)?;
+            }
         }
     }
     Ok(())
