@@ -1324,6 +1324,79 @@ impl RoutingApi<'_> {
         guard.srv6_ti_lfa_backups(&resolved)
     }
 
+    /// Traces a `1-to-N` multicast replication tree (`ReplicationDag`) for `(source, group)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails or parameters are invalid.
+    pub fn multicast_tree(
+        &self,
+        start_node: &str,
+        source: &str,
+        group: &str,
+        vrf: Option<&str>,
+        phase: Option<&str>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.multicast_tree(start_node, source, group, vrf, phase)
+    }
+
+    /// Audits multicast RPF failures, unicast-vs-PIM blackholes, and BIER anomalies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn multicast_rpf_audit(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.multicast_rpf_audit(&resolved)
+    }
+
+    /// Audits elected RP mappings, BSR/Auto-RP/Static conflicts, and MSDP SA counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn multicast_rp_status(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.multicast_rp_status(&resolved)
+    }
+
+    /// Audits BGP NG-MVPN (`SAFI 5`) PMSI tunnel bindings (`I-PMSI` / `S-PMSI`) and leaf PEs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn mvpn_pmsi_status(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.mvpn_pmsi_status(&resolved)
+    }
+
+    /// Compares EVPN Type-3 `IMET` flood VTEPs against Type-6 `SMET` selective VTEPs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn evpn_multicast_smet(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.evpn_multicast_smet(&resolved)
+    }
+
     /// Returns converged EVPN RIB routes (Tier 3).
     ///
     /// # Errors

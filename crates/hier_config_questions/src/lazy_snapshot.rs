@@ -1514,6 +1514,127 @@ impl LazySnapshot {
         Ok(q.execute(&dp))
     }
 
+    /// Pre-scans raw device configs for multicast/MVPN/mLDP/BIER tokens so
+    /// multicast queries hydrate only multicast-participating devices when possible.
+    fn multicast_scoped_snapshot(&mut self) -> Result<NetworkSnapshot, QuestionError> {
+        let mut mc_nodes = Vec::new();
+        for (name, source) in &self.sources {
+            let matches = match source {
+                LazyDeviceSource::Inline { text, .. } => text_has_multicast_tokens(text),
+                LazyDeviceSource::File { path, .. } => {
+                    fs::read_to_string(path).is_ok_and(|t| text_has_multicast_tokens(&t))
+                }
+            };
+            if matches {
+                mc_nodes.push(name.clone());
+            }
+        }
+        if mc_nodes.is_empty() || mc_nodes.len() == self.sources.len() {
+            self.materialize()
+        } else {
+            self.prepare_neighborhood(&mc_nodes)
+        }
+    }
+
+    /// Traces a `1-to-N` multicast replication tree (`ReplicationDag`) for `(source, group)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails or `source`/`group` cannot be parsed.
+    pub fn multicast_tree(
+        &mut self,
+        start_node: &str,
+        source: &str,
+        group: &str,
+        vrf: Option<&str>,
+        phase: Option<&str>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let src_ip: IpAddr = source.parse().map_err(|_| {
+            QuestionError::InvalidParameter(format!("invalid multicast source IP '{source}'"))
+        })?;
+        let grp_ip: IpAddr = group.parse().map_err(|_| {
+            QuestionError::InvalidParameter(format!("invalid multicast group IP '{group}'"))
+        })?;
+        let mphase = match phase.unwrap_or("spt").to_ascii_lowercase().as_str() {
+            "rpt" | "shared" | "shared_tree" => hier_config_dataplane::MulticastPhase::SharedTree,
+            "both" => hier_config_dataplane::MulticastPhase::Both,
+            _ => hier_config_dataplane::MulticastPhase::ShortestPathTree,
+        };
+        self.stats.tier3_queries += 1;
+        let scoped = self.multicast_scoped_snapshot()?;
+        let dp = self.build_dataplane(&scoped);
+        let mut q =
+            crate::MulticastTreeQuestion::new(start_node, src_ip, grp_ip).with_phase(mphase);
+        if let Some(v) = vrf {
+            q = q.with_vrf(v);
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Audits multicast RPF failures, unicast-vs-PIM blackholes, and BIER anomalies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn multicast_rpf_audit(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let scoped = self.multicast_scoped_snapshot()?;
+        let dp = self.build_dataplane(&scoped);
+        let mut q = crate::MulticastRpfAuditQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Audits elected RP mappings, BSR/Auto-RP/Static conflicts, and MSDP SA counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn multicast_rp_status(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let scoped = self.multicast_scoped_snapshot()?;
+        let dp = self.build_dataplane(&scoped);
+        let mut q = crate::MulticastRpStatusQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Audits BGP NG-MVPN (`SAFI 5`) PMSI tunnel bindings (`I-PMSI` / `S-PMSI`) and leaf PEs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn mvpn_pmsi_status(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let scoped = self.multicast_scoped_snapshot()?;
+        let dp = self.build_dataplane(&scoped);
+        let mut q = crate::MvpnPmsiStatusQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Compares EVPN Type-3 `IMET` flood VTEPs against Type-6 `SMET` selective VTEPs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn evpn_multicast_smet(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let scoped = self.multicast_scoped_snapshot()?;
+        let dp = self.build_dataplane(&scoped);
+        let mut q = crate::EvpnMulticastSmetQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
     /// Returns active IP-to-interface ownership (Tier 1 when `nodes` is non-empty).
     ///
     /// # Errors
@@ -2208,4 +2329,17 @@ fn netmask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
     } else {
         None
     }
+}
+
+fn text_has_multicast_tokens(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("pim")
+        || lower.contains("mvpn")
+        || lower.contains("mldp")
+        || lower.contains("bier")
+        || lower.contains("msdp")
+        || lower.contains("multicast-routing")
+        || lower.contains("igmp")
+        || lower.contains("mld")
+        || lower.contains("smet")
 }

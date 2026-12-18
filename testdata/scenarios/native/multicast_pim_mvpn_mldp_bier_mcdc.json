@@ -1,0 +1,165 @@
+{
+  "schema_version": 1,
+  "name": "multicast_pim_mvpn_mldp_bier_mcdc",
+  "description": "Multi-vendor IP PIM-SM/SSM, RPF audit, RP discovery, BGP NG-MVPN, mLDP, and BIER MC/DC verification",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "devices": [
+    {
+      "name": "R1",
+      "platform": "CISCO_IOS",
+      "config": "hostname R1\nip multicast-routing\nip pim rp-address 10.255.0.1\nip pim ssm default\ninterface GigabitEthernet0/0\n ip address 192.168.1.1 255.255.255.0\n ip pim sparse-mode\ninterface GigabitEthernet0/1\n ip address 10.0.12.1 255.255.255.252\n ip pim sparse-mode\nip route 10.255.0.1 255.255.255.255 10.0.12.2\n"
+    },
+    {
+      "name": "RP",
+      "platform": "CISCO_IOS",
+      "config": "hostname RP\nip multicast-routing\nip pim rp-address 10.255.0.1\nip pim ssm default\ninterface Loopback0\n ip address 10.255.0.1 255.255.255.255\n ip pim sparse-mode\ninterface GigabitEthernet0/1\n ip address 10.0.12.2 255.255.255.252\n ip pim sparse-mode\ninterface GigabitEthernet0/2\n ip address 10.0.23.1 255.255.255.252\n ip pim sparse-mode\ninterface GigabitEthernet0/3\n ip address 10.0.24.1 255.255.255.252\n ip pim sparse-mode\nip route 192.168.1.0 255.255.255.0 10.0.12.1\n"
+    },
+    {
+      "name": "R3",
+      "platform": "CISCO_IOS",
+      "config": "hostname R3\nip multicast-routing\nip pim rp-address 10.255.0.1\nip pim ssm default\ninterface GigabitEthernet0/1\n ip address 10.0.23.2 255.255.255.252\n ip pim sparse-mode\ninterface GigabitEthernet0/0\n ip address 192.168.30.1 255.255.255.0\n ip pim sparse-mode\n ip igmp version 3\n ip igmp static-group 232.1.1.1 source 192.168.1.10\n ip igmp static-group 239.1.1.1\nip route 10.255.0.1 255.255.255.255 10.0.23.1\nip route 192.168.1.0 255.255.255.0 10.0.23.1\n"
+    },
+    {
+      "name": "R4",
+      "platform": "CISCO_IOS",
+      "config": "hostname R4\nip multicast-routing\nip pim rp-address 10.255.0.1\nip pim ssm default\ninterface GigabitEthernet0/1\n ip address 10.0.24.2 255.255.255.252\n ip pim sparse-mode\ninterface GigabitEthernet0/0\n ip address 192.168.40.1 255.255.255.0\n ip pim sparse-mode\n ip igmp version 3\n ip igmp static-group 232.1.1.1 source 192.168.1.10\n ip igmp static-group 239.1.1.1\nip route 10.255.0.1 255.255.255.255 10.0.24.1\nip route 192.168.1.0 255.255.255.0 10.0.24.1\n"
+    },
+    {
+      "name": "PE1",
+      "platform": "CISCO_XR",
+      "config": "hostname PE1\ninterface Loopback0\n ipv4 address 10.200.0.1 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.200.12.1 255.255.255.252\nmulticast-routing\n address-family ipv4\n vrf CUST_MVPN\n  address-family ipv4\n   mdt default mpls mldp\n   mdt overlay use-bgp\nmpls ldp\n mldp\n  mofrr\nbier\n sub-domain 0\n  bfr-id 1\n  bfr-prefix 10.200.0.1/32\n  bit-string-length 256\n  encapsulation mpls 16000 16015\n"
+    },
+    {
+      "name": "PE2",
+      "platform": "CISCO_XR",
+      "config": "hostname PE2\ninterface Loopback0\n ipv4 address 10.200.0.2 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.200.12.2 255.255.255.252\nmulticast-routing\n address-family ipv4\n vrf CUST_MVPN\n  address-family ipv4\n   mdt default mpls mldp\n   mdt overlay use-bgp\nmpls ldp\n mldp\n  mofrr\nbier\n sub-domain 0\n  bfr-id 2\n  bfr-prefix 10.200.0.2/32\n  bit-string-length 256\n  encapsulation mpls 16016 16031\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "R1",
+        "source": "192.168.1.10",
+        "group": "232.1.1.1",
+        "vrf": "default",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 4,
+        "contains_rows": [
+          {
+            "node": "R3",
+            "rpf_status": "ok",
+            "leaf_disposition": "delivered_to_receiver"
+          },
+          {
+            "node": "R4",
+            "rpf_status": "ok",
+            "leaf_disposition": "delivered_to_receiver"
+          }
+        ]
+      }
+    },
+    {
+      "question": "multicast_rp_status",
+      "params": {
+        "nodes": ["RP"]
+      },
+      "expect": {
+        "row_count": 1,
+        "contains_rows": [
+          {
+            "node": "RP",
+            "vrf": "default",
+            "rp_addr": "10.255.0.1",
+            "origin": "static_fallback",
+            "has_conflict": false
+          }
+        ]
+      }
+    },
+    {
+      "question": "multicast_rpf_audit",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "mvpn_pmsi_status",
+      "params": {
+        "nodes": ["PE1"]
+      },
+      "expect": {
+        "row_count": 1,
+        "contains_rows": [
+          {
+            "ingress_pe": "PE1",
+            "vrf": "CUST_MVPN",
+            "binding_kind": "i_pmsi",
+            "tunnel_kind": "mldp_p2mp",
+            "leaf_pes": "PE2"
+          }
+        ]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_pim_off_on_r3_rpf_interface",
+      "condition": "MC/DC: disabling PIM on R3 GigabitEthernet0/1 triggers no_pim_on_rpf_interface audit finding",
+      "replace_cli": {
+        "device": "R3",
+        "target": "interface GigabitEthernet0/1\n ip address 10.0.23.2 255.255.255.252\n ip pim sparse-mode",
+        "replacement": "interface GigabitEthernet0/1\n ip address 10.0.23.2 255.255.255.252"
+      },
+      "checks": [
+        {
+          "question": "multicast_rpf_audit",
+          "params": {
+            "nodes": ["R3"]
+          },
+          "expect": {
+            "min_rows": 1,
+            "contains_rows": [
+              {
+                "node": "R3",
+                "issue_kind": "no_pim_on_rpf_interface"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_bier_bfr_id_collision",
+      "condition": "MC/DC: setting PE2 BIER bfr-id to 1 triggers bier_bfr_id_collision audit finding",
+      "replace_cli": {
+        "device": "PE2",
+        "target": "  bfr-id 2",
+        "replacement": "  bfr-id 1"
+      },
+      "checks": [
+        {
+          "question": "multicast_rpf_audit",
+          "params": {
+            "nodes": ["PE2"]
+          },
+          "expect": {
+            "min_rows": 1,
+            "contains_rows": [
+              {
+                "node": "PE2",
+                "issue_kind": "bier_bfr_id_collision"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1557,7 +1557,7 @@ fn neutral_config_routing_equal(
             return false;
         }
     }
-    routing_referenced_acls_equal(a, b)
+    a.multicast == b.multicast && routing_referenced_acls_equal(a, b)
 }
 
 fn neutral_config_topology_equal(
