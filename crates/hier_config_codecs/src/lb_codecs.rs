@@ -1008,6 +1008,7 @@ impl HaProxyFrontendDraft {
             snat: self.snat,
             enabled: self.enabled,
             source_filter_acl: self.source_filter_acl,
+            deny_self_hairpin: false,
         })
     }
 }
@@ -1523,6 +1524,7 @@ fn parse_f5_virtual_block(
             snat,
             enabled,
             source_filter_acl,
+            deny_self_hairpin: false,
         },
         nat_rules,
     ))
@@ -1783,6 +1785,7 @@ fn parse_a10_virtual_server(
                 snat,
                 enabled,
                 source_filter_acl,
+                deny_self_hairpin: false,
             });
         }
     }

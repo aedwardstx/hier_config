@@ -640,6 +640,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 snat: SnatMode::Automap,
                 enabled: true,
                 source_filter_acl: None,
+                deny_self_hairpin: false,
             },
         );
     }

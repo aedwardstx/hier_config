@@ -623,6 +623,7 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
                 snat: SnatMode::Automap,
                 enabled: true,
                 source_filter_acl: None,
+                deny_self_hairpin: false,
             },
         );
     }

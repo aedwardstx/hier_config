@@ -171,6 +171,10 @@ pub struct VirtualServer {
     /// Optional IPv4 ACL name restricting permitted client source traffic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_filter_acl: Option<String>,
+    /// When `true`, blocks self-hairpinning (`flow.src_ip == member.address`),
+    /// matching AWS Network Load Balancer client-IP preservation semantics.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deny_self_hairpin: bool,
 }
 
 impl VirtualServer {
@@ -187,6 +191,7 @@ impl VirtualServer {
             snat: SnatMode::None,
             enabled: true,
             source_filter_acl: None,
+            deny_self_hairpin: false,
         }
     }
 }

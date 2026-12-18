@@ -208,9 +208,25 @@ pub fn eval_concrete_lb(
         return Some(ConcreteLbDecision::NoHealthyMembers);
     }
 
+    let eligible_members: Vec<&PoolMember> = if vs.deny_self_hairpin {
+        family_members
+            .into_iter()
+            .filter(|m| m.address != flow.src_ip)
+            .collect()
+    } else {
+        family_members
+    };
+
+    if eligible_members.is_empty() {
+        return Some(ConcreteLbDecision::DeniedBySourceAcl {
+            acl_name: format!("self_hairpin:{}", vs.name),
+            matched_line: None,
+        });
+    }
+
     let fib = dataplane.vrf_fib(node, vrf);
     let mut branches = Vec::new();
-    for member in family_members {
+    for member in eligible_members {
         let actions = fib.and_then(|f| f.lookup(member.address));
         let Some(actions) = actions else {
             let mut rewritten = flow;
@@ -261,6 +277,7 @@ pub fn eval_concrete_lb(
 ///
 /// # Errors
 /// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+#[allow(clippy::too_many_lines)]
 pub fn partition_symbolic_lb(
     arena: &mut BddArena,
     dataplane: &Dataplane,
@@ -333,13 +350,25 @@ pub fn partition_symbolic_lb(
             continue;
         }
 
+        let mut any_member_matched = BddId::FALSE;
         for member in healthy {
+            let branch_matched = if vs.deny_self_hairpin {
+                let self_src_bdd = encode_host_ip(arena, member.address, true)?;
+                arena.diff(matched, self_src_bdd)?
+            } else {
+                matched
+            };
+            if branch_matched.is_false() {
+                continue;
+            }
+            any_member_matched = arena.or(any_member_matched, branch_matched)?;
+
             let rewrite_dst_port = (member.port != 0).then_some(member.port);
             let actions = fib.and_then(|f| f.lookup(member.address));
             let Some(actions) = actions else {
                 out.branches.push(SymbolicLbBranch {
-                    matched,
-                    transformed: matched,
+                    matched: branch_matched,
+                    transformed: branch_matched,
                     member_ip: member.address,
                     rewrite_dst_port,
                     snat_ip: None,
@@ -350,10 +379,15 @@ pub fn partition_symbolic_lb(
 
             for action in actions {
                 let snat_ip = resolve_snat_ip(&device.model, vs.snat, action, member.address);
-                let transformed =
-                    symbolic_lb_rewrite(arena, matched, member.address, rewrite_dst_port, snat_ip)?;
+                let transformed = symbolic_lb_rewrite(
+                    arena,
+                    branch_matched,
+                    member.address,
+                    rewrite_dst_port,
+                    snat_ip,
+                )?;
                 out.branches.push(SymbolicLbBranch {
-                    matched,
+                    matched: branch_matched,
                     transformed,
                     member_ip: member.address,
                     rewrite_dst_port,
@@ -361,6 +395,11 @@ pub fn partition_symbolic_lb(
                     fib_action: Some(action.clone()),
                 });
             }
+        }
+
+        if vs.deny_self_hairpin {
+            let hairpin_denied = arena.diff(matched, any_member_matched)?;
+            out.denied_in = arena.or(out.denied_in, hairpin_denied)?;
         }
     }
 
