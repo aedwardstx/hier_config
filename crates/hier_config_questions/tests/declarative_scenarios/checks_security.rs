@@ -1560,6 +1560,7 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                         as_path: Vec::new(),
                         color: None,
                         color2: None,
+                        no_resolve: false,
                     });
                 }
                 let mut vni1 = VxlanVniConfig::l2(10_010, 10);
@@ -1595,6 +1596,7 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                     as_path: Vec::new(),
                     color: None,
                     color2: None,
+                    no_resolve: false,
                 });
                 spine.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.into(),
@@ -1608,6 +1610,7 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                     as_path: Vec::new(),
                     color: None,
                     color2: None,
+                    no_resolve: false,
                 });
 
                 let mut leaf2 = NeutralConfig::new();
@@ -1635,6 +1638,7 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                         as_path: Vec::new(),
                         color: None,
                         color2: None,
+                        no_resolve: false,
                     });
                 }
                 let mut vni2 = VxlanVniConfig::l2(10_010, 10);
@@ -1755,6 +1759,7 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         let mut v6_vni1 = VxlanVniConfig::l2(20_020, 20);
         v6_vni1.source_interface = Some("Loopback0".into());
@@ -1784,6 +1789,7 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         let mut v6_vni2 = VxlanVniConfig::l2(20_020, 20);
         v6_vni2.source_interface = Some("Loopback0".into());

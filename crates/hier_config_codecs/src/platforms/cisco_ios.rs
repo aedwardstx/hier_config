@@ -287,6 +287,12 @@ impl PlatformCodec for CiscoIosCodec {
             consumed,
             canonicalize_interface_name,
         );
+        crate::ospf_vrf_codecs::lower_ios_eos_bfd_templates_and_interfaces(
+            canonical_tree,
+            &mut model,
+            consumed,
+            canonicalize_interface_name,
+        );
         crate::eigrp_rip_codecs::lower_eigrp_rip_and_interface_metrics(
             canonical_tree,
             &mut model,
@@ -343,6 +349,7 @@ impl PlatformCodec for CiscoIosCodec {
         emit_community_lists(&mut tree, model)?;
         emit_as_path_lists(&mut tree, model)?;
         emit_route_policies(&mut tree, model)?;
+        crate::ospf_vrf_codecs::emit_ios_eos_bfd_templates(&mut tree, model, true)?;
         emit_interfaces(&mut tree, model)?;
         emit_ospf_processes(&mut tree, model)?;
         crate::ipv6_routing_codecs::emit_ios_eos_ospfv3_processes(&mut tree, model, true)?;
@@ -1391,6 +1398,7 @@ fn parse_ipv4_static_route(text: &str) -> Option<StaticRoute> {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     })
 }
 
@@ -1447,6 +1455,7 @@ fn parse_ipv6_static_route(text: &str) -> Option<StaticRoute> {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     })
 }
 
@@ -2334,6 +2343,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         )?;
 
         emit_interface_isis(tree, iface_id, iface)?;
+        crate::ospf_vrf_codecs::emit_ios_eos_interface_bfd(tree, iface_id, iface, true)?;
         crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, iface_id, iface, true)?;
         crate::ipv6_routing_codecs::emit_ios_eos_interface_ospfv3(tree, iface_id, iface, true)?;
         emit_vlan_rewrite_line(tree, iface_id, iface, true)?;
@@ -3101,6 +3111,8 @@ fn lower_route_map_child(
             });
             return true;
         }
+    } else if crate::eigrp_rip_codecs::lower_route_map_metric_and_source_protocol(child, stmt) {
+        return true;
     }
     false
 }
@@ -3317,7 +3329,10 @@ fn lower_bgp_process(
         }
         if matches!(
             child_text,
-            "address-family ipv4" | "address-family ipv4 unicast"
+            "address-family ipv4"
+                | "address-family ipv4 unicast"
+                | "address-family vpnv4"
+                | "address-family vpnv4 unicast"
         ) {
             let mut all_consumed = true;
             let mut exit_node: Option<NodeId> = None;
@@ -4012,23 +4027,38 @@ fn lower_ios_eigrp_extra_line(
 
 fn emit_ios_eigrp_extras(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for proc in &model.eigrp_processes {
-        if proc.default_metric.is_none()
-            && !proc.redistribute_bgp
-            && proc.redistribute_eigrp.is_empty()
-        {
+        if proc.default_metric.is_none() && proc.redistribute_eigrp.is_empty() {
             continue;
         }
-        let router_id =
-            tree.add_child(tree.root, &format!("router eigrp {}", proc.asn), true, true)?;
-        let parent_id = if proc.vrf == DEFAULT_VRF {
-            router_id
+        let parent_id = if proc.wide_metrics {
+            let router_id = tree.add_child(
+                tree.root,
+                &format!("router eigrp WIDE_{}", proc.asn),
+                true,
+                true,
+            )?;
+            let af_header = if proc.vrf == DEFAULT_VRF {
+                format!("address-family ipv4 unicast autonomous-system {}", proc.asn)
+            } else {
+                format!(
+                    "address-family ipv4 unicast vrf {} autonomous-system {}",
+                    proc.vrf, proc.asn
+                )
+            };
+            tree.add_child(router_id, &af_header, true, true)?
         } else {
-            tree.add_child(
-                router_id,
-                &format!("address-family ipv4 vrf {}", proc.vrf),
-                true,
-                true,
-            )?
+            let router_id =
+                tree.add_child(tree.root, &format!("router eigrp {}", proc.asn), true, true)?;
+            if proc.vrf == DEFAULT_VRF {
+                router_id
+            } else {
+                tree.add_child(
+                    router_id,
+                    &format!("address-family ipv4 vrf {}", proc.vrf),
+                    true,
+                    true,
+                )?
+            }
         };
         if let Some(m) = proc.default_metric {
             tree.add_child(
@@ -4037,20 +4067,6 @@ fn emit_ios_eigrp_extras(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
                     "default-metric {} {} {} {} {}",
                     m.bandwidth_kbps, m.delay_tens_usec, m.reliability, m.load, m.mtu
                 ),
-                true,
-                true,
-            )?;
-        }
-        if proc.redistribute_bgp {
-            let bgp_asn = model
-                .bgp_processes
-                .iter()
-                .find(|b| b.vrf == proc.vrf)
-                .or_else(|| model.bgp_processes.first())
-                .map_or(proc.asn, |b| b.local_as);
-            tree.add_child(
-                parent_id,
-                &format!("redistribute bgp {bgp_asn}"),
                 true,
                 true,
             )?;
@@ -4930,6 +4946,9 @@ fn emit_route_policies(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
             for ap in &stmt.match_as_path_lists {
                 tree.add_child(rm_id, &format!("match as-path {ap}"), true, true)?;
             }
+            crate::eigrp_rip_codecs::emit_route_map_metric_and_source_protocol(
+                tree, rm_id, stmt, true,
+            )?;
             if let Some(w) = stmt.set_weight {
                 tree.add_child(rm_id, &format!("set weight {w}"), true, true)?;
             }

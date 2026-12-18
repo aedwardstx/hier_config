@@ -6,7 +6,8 @@ use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{Dataplane, RouteProtocol};
 use hier_config_ir::NeutralDeviceConfig;
 use hier_config_questions::{
-    IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus, RoutesQuestion,
+    AnswerValue, IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus,
+    OspfSessionCompatibilityQuestion, RoutesQuestion,
 };
 use hier_config_topology::NetworkSnapshot;
 
@@ -308,4 +309,137 @@ set protocols isis interface ge-0/0/0.0 level 2 metric 10
         r.get("network").and_then(|v| v.as_str()) == Some("192.0.2.1/32")
             && r.get("protocol").and_then(|v| v.as_str()) == Some("isis_l2")
     }));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn isis_and_ospf_session_compatibility_expose_bfd_hold_time_dis_mtu_and_xr_router_id() {
+    // #1607, #9736, #1606: Junos IS-IS BFD + DIS election & 9s/27s hold-times in IsisSessionCompatibilityQuestion.
+    let j1 = "\
+set system host-name j1
+set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24
+set interfaces ge-0/0/0 unit 0 family iso
+set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0001.00
+set protocols isis interface ge-0/0/0.0 level 2 priority 100
+set protocols isis interface ge-0/0/0.0 bfd-liveness-detection minimum-interval 100
+";
+    let j2 = "\
+set system host-name j2
+set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.2/24
+set interfaces ge-0/0/0 unit 0 family iso
+set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0002.00
+set protocols isis interface ge-0/0/0.0 level 2 priority 64
+set protocols isis interface ge-0/0/0.0 bfd-liveness-detection minimum-interval 100
+";
+    let dp_isis = Dataplane::from_snapshot(
+        &NetworkSnapshot::new()
+            .with_device("j1", parse_device(Platform::JuniperJunos, j1))
+            .with_device("j2", parse_device(Platform::JuniperJunos, j2)),
+    );
+    let table = IsisSessionCompatibilityQuestion::new().execute(&dp_isis);
+    let row_j1 = table
+        .rows()
+        .iter()
+        .find(|r| {
+            r.get("node").and_then(AnswerValue::as_str) == Some("j1")
+                && r.get("interface").and_then(AnswerValue::as_str) == Some("ge-0/0/0.0")
+        })
+        .expect("j1 row");
+    assert_eq!(
+        row_j1.get("status").and_then(AnswerValue::as_str),
+        Some("UNIQUE_MATCH")
+    );
+    assert_eq!(
+        row_j1.get("is_dis").and_then(AnswerValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        row_j1.get("hold_time").and_then(AnswerValue::as_u64),
+        Some(9)
+    );
+    assert_eq!(
+        row_j1.get("priority").and_then(AnswerValue::as_u64),
+        Some(100)
+    );
+    assert_eq!(
+        row_j1.get("bfd_enabled").and_then(AnswerValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        row_j1.get("bfd_compatible").and_then(AnswerValue::as_bool),
+        Some(true)
+    );
+
+    let row_j2 = table
+        .rows()
+        .iter()
+        .find(|r| {
+            r.get("node").and_then(AnswerValue::as_str) == Some("j2")
+                && r.get("interface").and_then(AnswerValue::as_str) == Some("ge-0/0/0.0")
+        })
+        .expect("j2 row");
+    assert_eq!(
+        row_j2.get("is_dis").and_then(AnswerValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        row_j2.get("hold_time").and_then(AnswerValue::as_u64),
+        Some(27)
+    );
+
+    // LV#39 & #7868: OspfSessionCompatibilityQuestion enforces asymmetric `ip ospf mtu-ignore`
+    // and IOS-XR LowestLoopbackIndex router-id collision check.
+    let xr1 = "\
+hostname xr1
+interface Loopback0
+ ipv4 address 10.0.0.1 255.255.255.255
+!
+interface Loopback10
+ ipv4 address 10.255.0.1 255.255.255.255
+!
+interface GigabitEthernet0/0/0/0
+ mtu 1500
+ ipv4 address 10.0.12.1 255.255.255.252
+!
+router ospf 1
+ area 0
+  interface GigabitEthernet0/0/0/0
+  !
+ !
+!
+";
+    let eos2 = "\
+hostname eos2
+interface Loopback0
+ ip address 10.0.0.2/32
+!
+interface Ethernet1
+ no switchport
+ mtu 9000
+ ip address 10.0.12.2/30
+ ip ospf mtu-ignore
+!
+router ospf 1
+ network 10.0.12.0/30 area 0
+!
+";
+    let dp_mtu = Dataplane::from_snapshot(
+        &NetworkSnapshot::new()
+            .with_device("xr1", parse_device(Platform::CiscoXr, xr1))
+            .with_device("eos2", parse_device(Platform::AristaEos, eos2)),
+    );
+    let ospf_tbl = OspfSessionCompatibilityQuestion::new().execute(&dp_mtu);
+    let xr1_row = ospf_tbl
+        .rows()
+        .iter()
+        .find(|r| r.get("node").and_then(AnswerValue::as_str) == Some("xr1"))
+        .expect("xr1 ospf row");
+    assert_eq!(
+        xr1_row.get("status").and_then(AnswerValue::as_str),
+        Some("INCOMPATIBLE")
+    );
+    assert_eq!(
+        xr1_row.get("reason").and_then(AnswerValue::as_str),
+        Some("OSPF IP MTU mismatch")
+    );
 }

@@ -418,6 +418,8 @@ impl SymbolicBgpRoute {
             next_hop_self: false,
             protocol: Some("bgp"),
             weight: None,
+            source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+            is_external_route: false,
         }
     }
 

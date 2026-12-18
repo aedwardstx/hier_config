@@ -50,6 +50,7 @@ fn static_route_v4(prefix: Ipv4Prefix, next_hop: Ipv4Addr) -> StaticRoute {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     }
 }
 

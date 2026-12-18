@@ -354,6 +354,8 @@ fn route_policy_evaluation_mutates_attributes_on_match() {
         next_hop_self: false,
         protocol: None,
         weight: None,
+        source_protocol: None,
+        is_external_route: false,
     };
     let ok = evaluate_route_policy(
         &policy,
@@ -515,6 +517,8 @@ route-map as1_to_as2 permit 1
         next_hop_self: false,
         protocol: None,
         weight: None,
+        source_protocol: None,
+        is_external_route: false,
     };
     assert!(evaluate_route_policy_with_acls(
         rm_out,
@@ -1153,6 +1157,8 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
         next_hop_self: false,
         protocol: None,
         weight: None,
+        source_protocol: None,
+        is_external_route: false,
     };
     assert!(evaluate_route_policy_full(
         &main_pol,

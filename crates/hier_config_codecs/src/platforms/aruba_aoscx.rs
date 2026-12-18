@@ -1830,6 +1830,7 @@ fn parse_aoscx_static_route(text: &str) -> Option<StaticRoute> {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     })
 }
 

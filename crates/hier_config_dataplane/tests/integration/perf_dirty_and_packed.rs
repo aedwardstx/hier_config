@@ -170,6 +170,7 @@ fn parallel_initial_ribs_match_serial_across_32_devices() {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         cfg.static_routes.push(StaticRoute {
             prefix: v4_prefix(198, 51, 100, i.wrapping_mul(4), 30),
@@ -181,6 +182,7 @@ fn parallel_initial_ribs_match_serial_across_32_devices() {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
 
         snap = snap.with_device(name, NeutralDeviceConfig::from_model(cfg));

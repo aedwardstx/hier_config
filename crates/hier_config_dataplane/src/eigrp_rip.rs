@@ -35,6 +35,7 @@ struct RedistSources {
     static_routes: bool,
     external_bgp: bool,
     internal_bgp: bool,
+    ospf: bool,
 }
 
 impl RedistSources {
@@ -44,6 +45,10 @@ impl RedistSources {
             RouteProtocol::Static => self.static_routes,
             RouteProtocol::Ebgp => self.external_bgp,
             RouteProtocol::Ibgp => self.internal_bgp,
+            RouteProtocol::Ospf
+            | RouteProtocol::OspfInterArea
+            | RouteProtocol::OspfE1
+            | RouteProtocol::OspfE2 => self.ospf,
             _ => false,
         }
     }
@@ -55,7 +60,7 @@ trait V4RedistRibSource {
         device_name: &str,
         vrf: &str,
         sources: RedistSources,
-        f: impl FnMut(IpPrefix),
+        f: impl FnMut(IpPrefix, RouteProtocol, u32),
     );
 }
 
@@ -65,7 +70,7 @@ impl V4RedistRibSource for BTreeMap<String, BTreeMap<String, VrfRib>> {
         device_name: &str,
         vrf: &str,
         sources: RedistSources,
-        mut f: impl FnMut(IpPrefix),
+        mut f: impl FnMut(IpPrefix, RouteProtocol, u32),
     ) {
         let Some(vrf_rib) = self.get(device_name).and_then(|vrfs| vrfs.get(vrf)) else {
             return;
@@ -75,7 +80,7 @@ impl V4RedistRibSource for BTreeMap<String, BTreeMap<String, VrfRib>> {
                 continue;
             }
             if sources.matches(route.protocol) {
-                f(route.prefix);
+                f(route.prefix, route.protocol, route.metric);
             }
         }
     }
@@ -92,7 +97,7 @@ impl V4RedistRibSource
         device_name: &str,
         vrf: &str,
         sources: RedistSources,
-        mut f: impl FnMut(IpPrefix),
+        mut f: impl FnMut(IpPrefix, RouteProtocol, u32),
     ) {
         let (packed_ribs, route_arena) = *self;
         let Some(packed_rib) = packed_ribs.get(device_name).and_then(|vrfs| vrfs.get(vrf)) else {
@@ -103,7 +108,8 @@ impl V4RedistRibSource
                 continue;
             }
             if let Some(prefix @ IpPrefix::V4(_)) = route_arena.prefixes.get(entry.prefix) {
-                f(prefix);
+                let (metric, _tag) = packed_rib.decode_metric_tag(*entry);
+                f(prefix, entry.protocol(), metric);
             }
         }
     }
@@ -121,70 +127,9 @@ pub const RIP_DEFAULT_REDISTRIBUTE_METRIC: u32 = 1;
 /// EIGRP wide-metric scaling constant (`65536` per RFC 7868 §5.6).
 pub const EIGRP_WIDE_SCALE: u64 = 65_536;
 
-/// Source protocol classification for EIGRP external route-map matching (`match source-protocol`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum EigrpSourceProtocol {
-    /// Directly connected interface route.
-    Connected,
-    /// Static route.
-    Static,
-    /// BGP route (eBGP or iBGP).
-    Bgp,
-    /// OSPF route.
-    Ospf,
-    /// RIP route.
-    Rip,
-    /// Internal EIGRP route (from another AS).
-    EigrpInternal,
-    /// External EIGRP route (from another AS).
-    EigrpExternal,
-    /// IS-IS route.
-    Isis,
-}
-
-/// EIGRP route-map `match metric [external] <target> [+- <deviation>]` predicate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct EigrpMetricMatch {
-    /// Target metric value (`<val>`).
-    pub target: u32,
-    /// Allowed symmetric deviation (`+- <dev>`; `0` for exact match).
-    pub deviation: u32,
-    /// When `true`, matches only external EIGRP routes (`match metric external ...`).
-    pub external_only: bool,
-}
-
-impl EigrpMetricMatch {
-    /// Creates an exact metric matcher (`match metric <target>`).
-    #[must_use]
-    pub const fn exact(target: u32, external_only: bool) -> Self {
-        Self {
-            target,
-            deviation: 0,
-            external_only,
-        }
-    }
-
-    /// Creates a metric range matcher (`match metric [external] <target> +- <deviation>`).
-    #[must_use]
-    pub const fn with_deviation(target: u32, deviation: u32, external_only: bool) -> Self {
-        Self {
-            target,
-            deviation,
-            external_only,
-        }
-    }
-
-    /// Returns `true` if `(route_metric, is_external)` satisfies this metric clause.
-    #[must_use]
-    pub const fn matches(self, route_metric: u32, is_external: bool) -> bool {
-        if self.external_only && !is_external {
-            return false;
-        }
-        let low = self.target.saturating_sub(self.deviation);
-        let high = self.target.saturating_add(self.deviation);
-        route_metric >= low && route_metric <= high
-    }
-}
+pub use hier_config_ir::{
+    RouteMetricMatch as EigrpMetricMatch, RouteSourceProtocol as EigrpSourceProtocol,
+};
 
 /// Combined EIGRP route-map match rule supporting `match metric [external] <val> [+- <dev>]`
 /// and `match source-protocol <proto>` for external EIGRP route filtering.
@@ -399,6 +344,50 @@ fn effective_interface_bw_delay(iface: &NeutralInterface) -> (u32, u32) {
     (bw, delay)
 }
 
+fn effective_interface_delay_psec(iface: &NeutralInterface, bw_kbps: u32) -> u64 {
+    if let Some(d) = iface.eigrp.as_ref().and_then(|e| e.delay_tens_usec) {
+        u64::from(d).saturating_mul(10_000_000)
+    } else if bw_kbps >= 1_000_000 {
+        10_000_000_000_000 / u64::from(bw_kbps)
+    } else {
+        u64::from(DEFAULT_EIGRP_DELAY_TENS_USEC).saturating_mul(10_000_000)
+    }
+}
+
+fn compute_eigrp_route_metric(
+    proc: &EigrpProcess,
+    min_bw_kbps: u32,
+    total_delay_tens_usec: u32,
+    total_delay_psec: u64,
+    load: u8,
+    reliability: u8,
+) -> u32 {
+    if proc.wide_metrics {
+        let wide = eigrp_wide_composite_metric(
+            min_bw_kbps,
+            total_delay_psec,
+            load,
+            reliability,
+            0,
+            proc.k_values,
+            proc.k_values.k6,
+        );
+        let scale = u64::from(proc.rib_scale.unwrap_or(128).max(1));
+        u32::try_from((wide / scale).max(1)).unwrap_or(u32::MAX)
+    } else {
+        apply_eigrp_rib_scale(
+            eigrp_composite_metric_full(
+                min_bw_kbps,
+                total_delay_tens_usec,
+                load,
+                reliability,
+                proc.k_values,
+            ),
+            proc.rib_scale,
+        )
+    }
+}
+
 pub(crate) const fn is_active_l3_interface(iface: &NeutralInterface) -> bool {
     iface.enabled
         && iface.bundle_id.is_none()
@@ -408,7 +397,10 @@ pub(crate) const fn is_active_l3_interface(iface: &NeutralInterface) -> bool {
         )
 }
 
-fn interface_matches_eigrp_process(iface: &NeutralInterface, proc: &EigrpProcess) -> bool {
+pub(crate) fn interface_matches_eigrp_process(
+    iface: &NeutralInterface,
+    proc: &EigrpProcess,
+) -> bool {
     if !is_active_l3_interface(iface) {
         return false;
     }
@@ -576,7 +568,14 @@ fn compute_next_eigrp_tables_with_source<S: V4RedistRibSource>(
 ) -> EigrpTables {
     let mut candidates: EigrpTables = BTreeMap::new();
     let proc_index = originate_eigrp_routes(snapshot, ribs, prev, None, &mut candidates);
-    propagate_eigrp_routes(adjacencies, &proc_index, prev, None, &mut candidates);
+    propagate_eigrp_routes(
+        snapshot,
+        adjacencies,
+        &proc_index,
+        prev,
+        None,
+        &mut candidates,
+    );
     select_best_eigrp_routes(candidates)
 }
 
@@ -631,6 +630,7 @@ pub(crate) fn step_eigrp_tables_dirty(
         &mut candidates,
     );
     propagate_eigrp_routes(
+        snapshot,
         adjacencies,
         &proc_index,
         eigrp_tables,
@@ -665,7 +665,10 @@ fn collect_dirty_eigrp_keys(
         if let Some(dev) = snapshot.devices().get(&key.0)
             && dev.model.eigrp_processes.iter().any(|p| {
                 p.vrf == key.1
-                    && (p.redistribute_connected || p.redistribute_static || p.redistribute_bgp)
+                    && (p.redistribute_connected
+                        || p.redistribute_static
+                        || p.redistribute_bgp
+                        || p.redistribute_ospf)
             })
         {
             dirty_keys.insert(key.clone());
@@ -769,9 +772,19 @@ fn originate_eigrp_internal(
             continue;
         }
         let (bw, delay) = effective_interface_bw_delay(iface);
-        let metric = apply_eigrp_rib_scale(
-            eigrp_composite_metric(bw, delay, proc.k_values),
-            proc.rib_scale,
+        let delay_psec = effective_interface_delay_psec(iface, bw);
+        let stored_delay = if proc.wide_metrics {
+            u32::try_from(delay_psec / 1_000).unwrap_or(u32::MAX)
+        } else {
+            delay
+        };
+        let metric = compute_eigrp_route_metric(
+            proc,
+            bw,
+            delay,
+            delay_psec,
+            DEFAULT_EIGRP_LOAD,
+            DEFAULT_EIGRP_RELIABILITY,
         );
         for addr in &iface.ipv4_addresses {
             let prefix = canonical_prefix(IpPrefix::V4(*addr));
@@ -784,7 +797,7 @@ fn originate_eigrp_internal(
                     is_external: false,
                     admin_distance: proc.internal_ad,
                     min_bw_kbps: bw,
-                    total_delay_tens_usec: delay,
+                    total_delay_tens_usec: stored_delay,
                     metric,
                     egress_iface: None,
                     next_hop_ip: None,
@@ -802,7 +815,7 @@ fn originate_eigrp_internal(
                         is_external: false,
                         admin_distance: proc.internal_ad,
                         min_bw_kbps: bw,
-                        total_delay_tens_usec: delay,
+                        total_delay_tens_usec: stored_delay,
                         metric,
                         egress_iface: None,
                         next_hop_ip: None,
@@ -823,44 +836,74 @@ fn originate_eigrp_external<S: V4RedistRibSource>(
     internal_prefixes: &BTreeSet<IpPrefix>,
     table: &mut BTreeMap<(u32, IpPrefix), Vec<EigrpRouteEntry>>,
 ) {
-    if proc.redistribute_connected || proc.redistribute_static || proc.redistribute_bgp {
+    if proc.redistribute_connected
+        || proc.redistribute_static
+        || proc.redistribute_bgp
+        || proc.redistribute_ospf
+    {
         let sources = RedistSources {
             connected: proc.redistribute_connected,
             static_routes: proc.redistribute_static,
             external_bgp: proc.redistribute_bgp,
             internal_bgp: proc.redistribute_bgp
                 && bgp_allows_redistribute_internal(model, &proc.vrf),
+            ospf: proc.redistribute_ospf,
         };
         let seed = proc.effective_seed_metric(None);
-        let seed_metric = apply_eigrp_rib_scale(
-            eigrp_composite_metric_full(
-                seed.bandwidth_kbps,
-                seed.delay_tens_usec,
-                seed.load,
-                seed.reliability,
-                proc.k_values,
-            ),
-            proc.rib_scale,
+        let seed_delay_psec = u64::from(seed.delay_tens_usec).saturating_mul(10_000_000);
+        let stored_seed_delay = if proc.wide_metrics {
+            u32::try_from(seed_delay_psec / 1_000).unwrap_or(u32::MAX)
+        } else {
+            seed.delay_tens_usec
+        };
+        let seed_metric = compute_eigrp_route_metric(
+            proc,
+            seed.bandwidth_kbps,
+            seed.delay_tens_usec,
+            seed_delay_psec,
+            seed.load,
+            seed.reliability,
         );
-        ribs.for_each_redist_v4(device_name, &proc.vrf, sources, |prefix| {
-            if internal_prefixes.contains(&prefix) {
-                return;
-            }
-            table
-                .entry((proc.asn, prefix))
-                .or_default()
-                .push(EigrpRouteEntry {
+        ribs.for_each_redist_v4(
+            device_name,
+            &proc.vrf,
+            sources,
+            |prefix, src_route_proto, src_metric| {
+                if internal_prefixes.contains(&prefix) {
+                    return;
+                }
+                let Some((src_proto, is_ext, pol_name)) =
+                    eigrp_redist_source_info(proc, src_route_proto)
+                else {
+                    return;
+                };
+                let Some(eff_metric) = eval_eigrp_redist_policy(
+                    model,
+                    pol_name,
                     prefix,
-                    is_external: true,
-                    admin_distance: proc.external_ad,
-                    min_bw_kbps: seed.bandwidth_kbps,
-                    total_delay_tens_usec: seed.delay_tens_usec,
-                    metric: seed_metric,
-                    egress_iface: None,
-                    next_hop_ip: None,
-                    advertiser_node: None,
-                });
-        });
+                    src_metric,
+                    src_proto,
+                    is_ext,
+                    seed_metric,
+                ) else {
+                    return;
+                };
+                table
+                    .entry((proc.asn, prefix))
+                    .or_default()
+                    .push(EigrpRouteEntry {
+                        prefix,
+                        is_external: true,
+                        admin_distance: proc.external_ad,
+                        min_bw_kbps: seed.bandwidth_kbps,
+                        total_delay_tens_usec: stored_seed_delay,
+                        metric: eff_metric,
+                        egress_iface: None,
+                        next_hop_ip: None,
+                        advertiser_node: None,
+                    });
+            },
+        );
     }
 
     if !proc.redistribute_eigrp.is_empty() {
@@ -875,13 +918,87 @@ fn originate_eigrp_external<S: V4RedistRibSource>(
     }
 }
 
+fn eigrp_redist_source_info(
+    proc: &EigrpProcess,
+    proto: RouteProtocol,
+) -> Option<(EigrpSourceProtocol, bool, Option<&str>)> {
+    match proto {
+        RouteProtocol::Connected => Some((
+            EigrpSourceProtocol::Connected,
+            false,
+            proc.redistribute_connected_policy.as_deref(),
+        )),
+        RouteProtocol::Static => Some((
+            EigrpSourceProtocol::Static,
+            false,
+            proc.redistribute_static_policy.as_deref(),
+        )),
+        RouteProtocol::Ebgp | RouteProtocol::Ibgp => Some((
+            EigrpSourceProtocol::Bgp,
+            true,
+            proc.redistribute_bgp_policy.as_deref(),
+        )),
+        RouteProtocol::Ospf | RouteProtocol::OspfInterArea => Some((
+            EigrpSourceProtocol::Ospf,
+            false,
+            proc.redistribute_ospf_policy.as_deref(),
+        )),
+        RouteProtocol::OspfE1 | RouteProtocol::OspfE2 => Some((
+            EigrpSourceProtocol::Ospf,
+            true,
+            proc.redistribute_ospf_policy.as_deref(),
+        )),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_eigrp_redist_policy(
+    model: &NeutralConfig,
+    pol_name: Option<&str>,
+    prefix: IpPrefix,
+    src_metric: u32,
+    src_proto: EigrpSourceProtocol,
+    is_ext: bool,
+    seed_metric: u32,
+) -> Option<u32> {
+    let Some(rm_name) = pol_name else {
+        return Some(seed_metric);
+    };
+    let policy = model.route_policies.get(rm_name)?;
+    let mut ctx = RoutePolicyContext::new(prefix);
+    ctx.metric = src_metric;
+    ctx.source_protocol = Some(src_proto);
+    ctx.is_external_route = is_ext;
+    if !evaluate_route_policy_with_acls(
+        policy,
+        &mut ctx,
+        &model.prefix_lists,
+        &model.community_lists,
+        &model.as_path_lists,
+        &model.ipv4_acls,
+    ) {
+        return None;
+    }
+    if ctx.metric != src_metric
+        || policy
+            .statements
+            .iter()
+            .any(|s| s.set_metric == Some(src_metric))
+    {
+        Some(ctx.metric)
+    } else {
+        Some(seed_metric)
+    }
+}
+
 fn collect_eigrp_source_as_prefixes(
     model: &NeutralConfig,
     vrf: &str,
     src_asn: u32,
     prev_node_table: Option<&BTreeMap<(u32, IpPrefix), Vec<EigrpRouteEntry>>>,
-) -> BTreeMap<IpPrefix, u32> {
-    let mut src_candidates: BTreeMap<IpPrefix, u32> = BTreeMap::new();
+) -> BTreeMap<IpPrefix, (u32, bool)> {
+    let mut src_candidates: BTreeMap<IpPrefix, (u32, bool)> = BTreeMap::new();
 
     // 1. Connected/network-statement prefixes owned by the source EIGRP AS process.
     for src_proc in &model.eigrp_processes {
@@ -893,13 +1010,25 @@ fn collect_eigrp_source_as_prefixes(
                 continue;
             }
             let (bw, delay) = effective_interface_bw_delay(iface);
-            let m = eigrp_composite_metric(bw, delay, src_proc.k_values);
+            let delay_psec = effective_interface_delay_psec(iface, bw);
+            let m = compute_eigrp_route_metric(
+                src_proc,
+                bw,
+                delay,
+                delay_psec,
+                DEFAULT_EIGRP_LOAD,
+                DEFAULT_EIGRP_RELIABILITY,
+            );
             for addr in &iface.ipv4_addresses {
                 let prefix = canonical_prefix(IpPrefix::V4(*addr));
                 src_candidates
                     .entry(prefix)
-                    .and_modify(|cur| *cur = (*cur).min(m))
-                    .or_insert(m);
+                    .and_modify(|cur| {
+                        if (false, m) < (cur.1, cur.0) {
+                            *cur = (m, false);
+                        }
+                    })
+                    .or_insert((m, false));
             }
         }
     }
@@ -910,11 +1039,15 @@ fn collect_eigrp_source_as_prefixes(
             if *asn != src_asn {
                 continue;
             }
-            if let Some(best_m) = routes.iter().map(|r| r.metric).min() {
+            if let Some(best_r) = routes.iter().min_by_key(|r| (r.is_external, r.metric)) {
                 src_candidates
                     .entry(*prefix)
-                    .and_modify(|cur| *cur = (*cur).min(best_m))
-                    .or_insert(best_m);
+                    .and_modify(|cur| {
+                        if (best_r.is_external, best_r.metric) < (cur.1, cur.0) {
+                            *cur = (best_r.metric, best_r.is_external);
+                        }
+                    })
+                    .or_insert((best_r.metric, best_r.is_external));
             }
         }
     }
@@ -938,27 +1071,38 @@ fn originate_eigrp_inter_as_redistribution(
         let src_candidates =
             collect_eigrp_source_as_prefixes(model, &proc.vrf, src_asn, prev_node_table);
         let seed = proc.effective_seed_metric(entry.metric);
-        let seed_metric = apply_eigrp_rib_scale(
-            eigrp_composite_metric_full(
-                seed.bandwidth_kbps,
-                seed.delay_tens_usec,
-                seed.load,
-                seed.reliability,
-                proc.k_values,
-            ),
-            proc.rib_scale,
+        let seed_delay_psec = u64::from(seed.delay_tens_usec).saturating_mul(10_000_000);
+        let stored_seed_delay = if proc.wide_metrics {
+            u32::try_from(seed_delay_psec / 1_000).unwrap_or(u32::MAX)
+        } else {
+            seed.delay_tens_usec
+        };
+        let seed_metric = compute_eigrp_route_metric(
+            proc,
+            seed.bandwidth_kbps,
+            seed.delay_tens_usec,
+            seed_delay_psec,
+            seed.load,
+            seed.reliability,
         );
 
-        for (prefix, src_metric) in src_candidates {
+        for (prefix, (src_metric, src_is_ext)) in src_candidates {
             if internal_prefixes.contains(&prefix) {
                 continue;
             }
+            let mut eff_metric = seed_metric;
             if let Some(rm_name) = entry.route_map.as_deref() {
                 let Some(policy) = model.route_policies.get(rm_name) else {
                     continue;
                 };
                 let mut ctx = RoutePolicyContext::new(prefix);
                 ctx.metric = src_metric;
+                ctx.source_protocol = Some(if src_is_ext {
+                    EigrpSourceProtocol::EigrpExternal
+                } else {
+                    EigrpSourceProtocol::EigrpInternal
+                });
+                ctx.is_external_route = src_is_ext;
                 if !evaluate_route_policy_with_acls(
                     policy,
                     &mut ctx,
@@ -969,6 +1113,14 @@ fn originate_eigrp_inter_as_redistribution(
                 ) {
                     continue;
                 }
+                if ctx.metric != src_metric
+                    || policy
+                        .statements
+                        .iter()
+                        .any(|s| s.set_metric == Some(src_metric))
+                {
+                    eff_metric = ctx.metric;
+                }
             }
             table
                 .entry((proc.asn, prefix))
@@ -978,8 +1130,8 @@ fn originate_eigrp_inter_as_redistribution(
                     is_external: true,
                     admin_distance: proc.external_ad,
                     min_bw_kbps: seed.bandwidth_kbps,
-                    total_delay_tens_usec: seed.delay_tens_usec,
-                    metric: seed_metric,
+                    total_delay_tens_usec: stored_seed_delay,
+                    metric: eff_metric,
                     egress_iface: None,
                     next_hop_ip: None,
                     advertiser_node: None,
@@ -989,6 +1141,7 @@ fn originate_eigrp_inter_as_redistribution(
 }
 
 fn propagate_eigrp_routes(
+    snapshot: &NetworkSnapshot,
     adjacencies: &[EigrpAdjacency],
     proc_index: &BTreeMap<(&str, &str, u32), &EigrpProcess>,
     prev: &EigrpTables,
@@ -1006,9 +1159,20 @@ fn propagate_eigrp_routes(
         else {
             continue;
         };
+        let remote_wide = proc_index
+            .get(&(adj.remote_node.as_str(), adj.vrf.as_str(), adj.asn))
+            .is_some_and(|p| p.wide_metrics);
         let Some(remote_table) = prev.get(&(adj.remote_node.clone(), adj.vrf.clone())) else {
             continue;
         };
+        let adj_delay_psec = snapshot
+            .devices()
+            .get(&adj.node)
+            .and_then(|d| d.model.interfaces.get(&adj.interface))
+            .map_or_else(
+                || u64::from(adj.delay_tens_usec).saturating_mul(10_000_000),
+                |iface| effective_interface_delay_psec(iface, adj.bandwidth_kbps),
+            );
         let local_table = candidates.entry(local_key).or_default();
 
         for ((asn, prefix), remote_routes) in remote_table {
@@ -1020,13 +1184,35 @@ fn propagate_eigrp_routes(
                     continue;
                 }
                 let new_min_bw = remote_route.min_bw_kbps.min(adj.bandwidth_kbps);
-                let new_total_delay = remote_route
-                    .total_delay_tens_usec
-                    .saturating_add(adj.delay_tens_usec);
-                let new_metric = apply_eigrp_rib_scale(
-                    eigrp_composite_metric(new_min_bw, new_total_delay, local_proc.k_values),
-                    local_proc.rib_scale,
-                );
+                let (stored_delay, new_metric) = if local_proc.wide_metrics {
+                    let remote_psec = if remote_wide {
+                        u64::from(remote_route.total_delay_tens_usec).saturating_mul(1_000)
+                    } else {
+                        u64::from(remote_route.total_delay_tens_usec).saturating_mul(10_000_000)
+                    };
+                    let total_psec = remote_psec.saturating_add(adj_delay_psec);
+                    let m = compute_eigrp_route_metric(
+                        local_proc,
+                        new_min_bw,
+                        0,
+                        total_psec,
+                        DEFAULT_EIGRP_LOAD,
+                        DEFAULT_EIGRP_RELIABILITY,
+                    );
+                    (u32::try_from(total_psec / 1_000).unwrap_or(u32::MAX), m)
+                } else {
+                    let remote_tens = if remote_wide {
+                        (remote_route.total_delay_tens_usec / 10_000).max(1)
+                    } else {
+                        remote_route.total_delay_tens_usec
+                    };
+                    let new_total_delay = remote_tens.saturating_add(adj.delay_tens_usec);
+                    let m = apply_eigrp_rib_scale(
+                        eigrp_composite_metric(new_min_bw, new_total_delay, local_proc.k_values),
+                        local_proc.rib_scale,
+                    );
+                    (new_total_delay, m)
+                };
                 let ad = if remote_route.is_external {
                     local_proc.external_ad
                 } else {
@@ -1040,7 +1226,7 @@ fn propagate_eigrp_routes(
                         is_external: remote_route.is_external,
                         admin_distance: ad,
                         min_bw_kbps: new_min_bw,
-                        total_delay_tens_usec: new_total_delay,
+                        total_delay_tens_usec: stored_delay,
                         metric: new_metric,
                         egress_iface: Some(adj.interface.clone()),
                         next_hop_ip: Some(adj.remote_ip),
@@ -1355,8 +1541,9 @@ fn originate_rip_routes<'a, S: V4RedistRibSource>(
                         static_routes: proc.redistribute_static,
                         external_bgp: false,
                         internal_bgp: false,
+                        ospf: false,
                     },
-                    |prefix| {
+                    |prefix, _proto, _metric| {
                         if internal_prefixes.contains(&prefix) {
                             return;
                         }

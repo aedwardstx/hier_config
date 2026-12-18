@@ -367,6 +367,7 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
 
         let mut vrf_bgp = BgpProcess::new(65000);

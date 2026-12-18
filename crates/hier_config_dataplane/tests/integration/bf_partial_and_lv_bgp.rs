@@ -1119,6 +1119,7 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
             import_route_targets: BTreeSet::from(["65001:50001".to_string()]),
             export_route_targets: BTreeSet::from(["65001:50001".to_string()]),
             description: None,
+            max_ecmp_paths: None,
         },
     );
     let mut r1_l3_vni = VxlanVniConfig::l3(50001, DEFAULT_VRF);
@@ -1138,6 +1139,7 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let mut r_vtep = NeutralConfig {
@@ -1166,6 +1168,7 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
             import_route_targets: BTreeSet::from(["65001:50001".to_string()]),
             export_route_targets: BTreeSet::from(["65001:50001".to_string()]),
             description: None,
+            max_ecmp_paths: None,
         },
     );
     let mut v_l3_vni = VxlanVniConfig::l3(50001, DEFAULT_VRF);
@@ -1185,6 +1188,7 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let r2 = lower_and_roundtrip(

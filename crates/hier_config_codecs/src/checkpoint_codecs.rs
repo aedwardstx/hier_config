@@ -238,6 +238,7 @@ fn parse_gaia_static_route(state: &mut GaiaParseState, toks: &[&str]) {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         return;
     }
@@ -260,6 +261,7 @@ fn parse_gaia_static_route(state: &mut GaiaParseState, toks: &[&str]) {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
     }
 }

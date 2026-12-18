@@ -104,6 +104,12 @@ impl PlatformCodec for AristaEosCodec {
             consumed,
             canonicalize_eos_interface_name,
         );
+        crate::ospf_vrf_codecs::lower_ios_eos_bfd_templates_and_interfaces(
+            canonical_tree,
+            &mut model,
+            consumed,
+            canonicalize_eos_interface_name,
+        );
         crate::eigrp_rip_codecs::lower_eigrp_rip_and_interface_metrics(
             canonical_tree,
             &mut model,
@@ -181,6 +187,7 @@ impl PlatformCodec for AristaEosCodec {
         emit_community_lists(&mut tree, &model.community_lists)?;
         emit_as_path_lists(&mut tree, &model.as_path_lists)?;
         emit_route_policies(&mut tree, &model.route_policies, &model.community_lists)?;
+        crate::ospf_vrf_codecs::emit_ios_eos_bfd_templates(&mut tree, model, false)?;
         emit_interfaces(&mut tree, model)?;
         emit_eos_vxlan(&mut tree, model)?;
         emit_eos_mlag(&mut tree, model)?;
@@ -1380,6 +1387,7 @@ fn lower_ipv4_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     true
 }
@@ -1453,6 +1461,7 @@ fn lower_ipv6_static_route(rest: &str, full_line: &str, model: &mut NeutralConfi
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     true
 }
@@ -2202,6 +2211,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
             false,
         )?;
         emit_interface_isis(tree, parent, iface)?;
+        crate::ospf_vrf_codecs::emit_ios_eos_interface_bfd(tree, parent, iface, false)?;
         crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, parent, iface, false)?;
         crate::ipv6_routing_codecs::emit_ios_eos_interface_ospfv3(tree, parent, iface, false)?;
         if let Some(mlag) = &model.mlag {
@@ -2915,6 +2925,9 @@ fn lower_eos_route_map_child(
     stmt: &mut RoutePolicyStatement,
     refs: &mut Vec<StructureRef>,
 ) -> bool {
+    if crate::eigrp_rip_codecs::lower_route_map_metric_and_source_protocol(child, stmt) {
+        return true;
+    }
     if let Some(pl) = child.strip_prefix("match ip address prefix-list ") {
         let pl_name = pl.trim();
         if !pl_name.is_empty() && !pl_name.contains(char::is_whitespace) {
@@ -4330,6 +4343,9 @@ fn emit_route_policies(
             for ap in &stmt.match_as_path_lists {
                 tree.add_child(rm_id, &format!("match as-path {ap}"), false, false)?;
             }
+            crate::eigrp_rip_codecs::emit_route_map_metric_and_source_protocol(
+                tree, rm_id, stmt, false,
+            )?;
             if let Some(w) = stmt.set_weight {
                 tree.add_child(rm_id, &format!("set weight {w}"), false, false)?;
             }

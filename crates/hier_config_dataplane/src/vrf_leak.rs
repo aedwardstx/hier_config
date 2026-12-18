@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use hier_config_ir::{
-    CrossVrfRouteProvenance, DEFAULT_VRF, NeutralConfig, RoutePolicyContext, VrfLeakMechanism,
-    evaluate_route_policy_full_with_all_acls,
+    CrossVrfRouteProvenance, DEFAULT_VRF, NeutralConfig, RoutePolicyContext, RouteSourceProtocol,
+    VrfLeakMechanism, evaluate_route_policy_full_with_all_acls,
 };
 
 use crate::rib::{
@@ -124,19 +124,39 @@ const fn rib_protocol_name(proto: RouteProtocol) -> &'static str {
     }
 }
 
-fn evaluate_optional_leak_policy(
+const fn source_proto_for_rib_route(proto: RouteProtocol) -> (Option<RouteSourceProtocol>, bool) {
+    match proto {
+        RouteProtocol::Connected => (Some(RouteSourceProtocol::Connected), false),
+        RouteProtocol::Static => (Some(RouteSourceProtocol::Static), false),
+        RouteProtocol::Ebgp => (Some(RouteSourceProtocol::Bgp), true),
+        RouteProtocol::Ibgp => (Some(RouteSourceProtocol::Bgp), false),
+        RouteProtocol::Ospf | RouteProtocol::OspfInterArea => {
+            (Some(RouteSourceProtocol::Ospf), false)
+        }
+        RouteProtocol::OspfE1 | RouteProtocol::OspfE2 => (Some(RouteSourceProtocol::Ospf), true),
+        RouteProtocol::IsisL1 | RouteProtocol::IsisL2 => (Some(RouteSourceProtocol::Isis), false),
+        RouteProtocol::EigrpInternal => (Some(RouteSourceProtocol::EigrpInternal), false),
+        RouteProtocol::EigrpExternal => (Some(RouteSourceProtocol::EigrpExternal), true),
+        RouteProtocol::Rip => (Some(RouteSourceProtocol::Rip), false),
+        RouteProtocol::EvpnType5 => (None, false),
+    }
+}
+
+fn make_leak_policy_ctx(
     config: &NeutralConfig,
-    policy_name: Option<&str>,
     src_vrf: &str,
     conditions: &Arc<BTreeSet<String>>,
     route: &RibRoute,
-) -> bool {
-    let Some(name) = policy_name else {
-        return true;
-    };
-    let Some(pol) = config.route_policies.get(name) else {
-        return false;
-    };
+    export_rts: &BTreeSet<String>,
+) -> RoutePolicyContext {
+    let (source_protocol, is_external_route) = source_proto_for_rib_route(route.protocol);
+    let mut communities = BTreeSet::new();
+    for rt in export_rts {
+        communities.insert(rt.clone());
+        if !rt.starts_with("target:") {
+            communities.insert(format!("target:{rt}"));
+        }
+    }
     let (as_path, color, color2) = if route.protocol == RouteProtocol::Static {
         config
             .static_routes
@@ -149,18 +169,12 @@ fn evaluate_optional_leak_policy(
     } else {
         (Vec::new(), None, None)
     };
-    let nh_iface = match &route.next_hop {
-        RibNextHop::Connected { interface }
-        | RibNextHop::Interface { interface }
-        | RibNextHop::InterfaceAndIp { interface, .. } => Some(interface.as_str()),
-        RibNextHop::Ip { .. } | RibNextHop::Discard | RibNextHop::NextVrf { .. } => None,
-    };
-    let mut ctx = RoutePolicyContext {
+    RoutePolicyContext {
         prefix: route.prefix,
         local_preference: 100,
         metric: route.metric,
         as_path,
-        communities: BTreeSet::new(),
+        communities,
         next_hop: None,
         origin: None,
         tag: route.tag,
@@ -171,10 +185,32 @@ fn evaluate_optional_leak_policy(
         next_hop_self: false,
         protocol: Some(rib_protocol_name(route.protocol)),
         weight: None,
+        source_protocol,
+        is_external_route,
+    }
+}
+
+fn evaluate_leak_policy_ctx(
+    config: &NeutralConfig,
+    policy_name: Option<&str>,
+    route: &RibRoute,
+    ctx: &mut RoutePolicyContext,
+) -> bool {
+    let Some(name) = policy_name else {
+        return true;
+    };
+    let Some(pol) = config.route_policies.get(name) else {
+        return false;
+    };
+    let nh_iface = match &route.next_hop {
+        RibNextHop::Connected { interface }
+        | RibNextHop::Interface { interface }
+        | RibNextHop::InterfaceAndIp { interface, .. } => Some(interface.as_str()),
+        RibNextHop::Ip { .. } | RibNextHop::Discard | RibNextHop::NextVrf { .. } => None,
     };
     evaluate_route_policy_full_with_all_acls(
         pol,
-        &mut ctx,
+        ctx,
         &config.prefix_lists,
         &config.community_lists,
         &config.as_path_lists,
@@ -183,6 +219,18 @@ fn evaluate_optional_leak_policy(
         &config.route_policies,
         nh_iface,
     )
+}
+
+fn leaked_admin_distance(route: &RibRoute) -> u8 {
+    if route.protocol == RouteProtocol::Connected {
+        0
+    } else {
+        route.admin_distance.max(EBGP_ADMIN_DISTANCE)
+    }
+}
+
+fn strip_target_prefix(c: &str) -> &str {
+    c.strip_prefix("target:").unwrap_or(c)
 }
 
 fn leak_via_bgp_route_targets(
@@ -201,28 +249,32 @@ fn leak_via_bgp_route_targets(
         .collect();
 
     for (&src_vrf, (_, src_exports)) in &rt_map {
-        if src_exports.is_empty() {
+        let export_map = config
+            .vrf_leak_configs
+            .get(src_vrf)
+            .and_then(|l| l.export_route_map.as_deref());
+        if src_exports.is_empty() && export_map.is_none() {
             continue;
         }
         let Some(src_rib) = device_ribs.get(src_vrf) else {
             continue;
         };
-        let export_map = config
-            .vrf_leak_configs
-            .get(src_vrf)
-            .and_then(|l| l.export_route_map.as_deref());
 
         for (&dst_vrf, (dst_imports, _)) in &rt_map {
-            if src_vrf == dst_vrf || dst_imports.is_empty() {
+            if src_vrf == dst_vrf {
                 continue;
             }
-            let Some(matching_rt) = src_exports.intersection(dst_imports).next() else {
-                continue;
-            };
             let import_map = config
                 .vrf_leak_configs
                 .get(dst_vrf)
                 .and_then(|l| l.import_route_map.as_deref());
+            if dst_imports.is_empty() && import_map.is_none() {
+                continue;
+            }
+            let static_rt_match = src_exports.intersection(dst_imports).next().cloned();
+            if static_rt_match.is_none() && export_map.is_none() {
+                continue;
+            }
 
             let dst_bucket = dynamic_by_vrf.entry(dst_vrf.to_string()).or_default();
             for route in src_rib.all_routes() {
@@ -230,28 +282,52 @@ fn leak_via_bgp_route_targets(
                 if matches!(route.next_hop, RibNextHop::NextVrf { .. }) {
                     continue;
                 }
-                if !evaluate_optional_leak_policy(config, export_map, src_vrf, conditions, route) {
+                let mut ctx = make_leak_policy_ctx(config, src_vrf, conditions, route, src_exports);
+                if !evaluate_leak_policy_ctx(config, export_map, route, &mut ctx) {
                     continue;
                 }
-                if !evaluate_optional_leak_policy(config, import_map, src_vrf, conditions, route) {
+                let matched_rt = if let Some(rt) = &static_rt_match {
+                    Some(rt.clone())
+                } else if !dst_imports.is_empty() {
+                    ctx.communities
+                        .iter()
+                        .map(|c| strip_target_prefix(c))
+                        .find(|rt| dst_imports.contains(*rt))
+                        .map(str::to_string)
+                } else if import_map.is_some() {
+                    // Policy-driven `vrf-export` -> `vrf-import` (`LV#117`): require import policy match.
+                    Some(
+                        ctx.communities
+                            .iter()
+                            .find_map(|c| c.strip_prefix("target:"))
+                            .unwrap_or("policy")
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                let Some(rt_label) = matched_rt else {
+                    continue;
+                };
+                if !evaluate_leak_policy_ctx(config, import_map, route, &mut ctx) {
                     continue;
                 }
                 dst_bucket.push(RibRoute {
                     prefix: route.prefix,
                     protocol: route.protocol,
-                    admin_distance: route.admin_distance.max(EBGP_ADMIN_DISTANCE),
-                    metric: route.metric,
+                    admin_distance: leaked_admin_distance(route),
+                    metric: ctx.metric,
                     next_hop: RibNextHop::NextVrf {
                         vrf: src_vrf.to_string(),
                     },
-                    tag: route.tag,
+                    tag: ctx.tag,
                 });
                 provenance.insert(CrossVrfRouteProvenance {
                     source_vrf: src_vrf.to_string(),
                     target_vrf: dst_vrf.to_string(),
                     prefix: route.prefix,
                     mechanism: VrfLeakMechanism::BgpRouteTarget {
-                        route_target: matching_rt.clone(),
+                        route_target: rt_label,
                     },
                 });
             }
@@ -266,6 +342,7 @@ fn leak_via_rib_groups(
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
     provenance: &mut BTreeSet<CrossVrfRouteProvenance>,
 ) {
+    let empty_rts = BTreeSet::new();
     for rg in config.rib_groups.values() {
         let Some(src_vrf) = rg.source_vrf() else {
             continue;
@@ -285,18 +362,19 @@ fn leak_via_rib_groups(
                 if matches!(route.next_hop, RibNextHop::NextVrf { .. }) {
                     continue;
                 }
-                if !evaluate_optional_leak_policy(config, import_pol, src_vrf, conditions, route) {
+                let mut ctx = make_leak_policy_ctx(config, src_vrf, conditions, route, &empty_rts);
+                if !evaluate_leak_policy_ctx(config, import_pol, route, &mut ctx) {
                     continue;
                 }
                 dst_bucket.push(RibRoute {
                     prefix: route.prefix,
                     protocol: route.protocol,
-                    admin_distance: route.admin_distance.max(EBGP_ADMIN_DISTANCE),
-                    metric: route.metric,
+                    admin_distance: leaked_admin_distance(route),
+                    metric: ctx.metric,
                     next_hop: RibNextHop::NextVrf {
                         vrf: src_vrf.to_string(),
                     },
-                    tag: route.tag,
+                    tag: ctx.tag,
                 });
                 provenance.insert(CrossVrfRouteProvenance {
                     source_vrf: src_vrf.to_string(),

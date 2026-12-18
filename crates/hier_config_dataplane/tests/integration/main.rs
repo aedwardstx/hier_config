@@ -8,6 +8,7 @@ mod batfish_bdd_and_minesweeper_parity;
 mod batfish_bgp_high_ease;
 mod bdd_and_header_space;
 mod bf_partial_and_lv_bgp;
+mod bf_partial_and_lv_igp;
 mod bf_partial_and_lv_sec;
 mod bf_w2_bgp_issues;
 mod bf_w2_igp_issues;

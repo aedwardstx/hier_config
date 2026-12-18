@@ -2017,6 +2017,7 @@ fn finalize_panos_static_routes(
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
     }
 }

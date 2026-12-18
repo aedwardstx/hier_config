@@ -209,6 +209,7 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let mut r2 = NeutralConfig::new();

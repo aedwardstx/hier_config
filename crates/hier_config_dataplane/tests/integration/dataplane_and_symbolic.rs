@@ -42,6 +42,7 @@ fn static_route(vrf: &str, prefix: &str, next_hop: StaticRouteNextHop) -> Static
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     }
 }
 

@@ -74,6 +74,7 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                                 as_path: Vec::new(),
                                 color: None,
                                 color2: None,
+                                no_resolve: false,
                             });
                         }
                     }

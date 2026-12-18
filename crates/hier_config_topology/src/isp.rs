@@ -270,6 +270,7 @@ pub fn apply_isp_configuration(
                         as_path: Vec::new(),
                         color: None,
                         color2: None,
+                        no_resolve: false,
                     });
                 }
             }
@@ -336,6 +337,7 @@ pub fn apply_isp_configuration(
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
         }
         inet.bgp_processes.push(inet_bgp);

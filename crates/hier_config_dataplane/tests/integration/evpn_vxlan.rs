@@ -38,6 +38,7 @@ fn build_leaf(
             route_distinguisher: Some(format!("{}:50001", loopback_ip.split('/').next().unwrap())),
             import_route_targets: BTreeSet::from([l3_rt.to_string()]),
             export_route_targets: BTreeSet::from([l3_rt.to_string()]),
+            max_ecmp_paths: None,
         },
     );
 
@@ -67,6 +68,7 @@ fn build_leaf(
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     // L2 VNI 10010 for VLAN 10.

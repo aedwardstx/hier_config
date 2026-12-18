@@ -776,13 +776,11 @@ mod tests {
 
     #[test]
     fn fleet_policy_store_deduplicates_1000_templated_firewalls_with_per_store_deltas() {
-        let shared_groups: Vec<NetworkObjectGroup> = (0..50)
+        let shared_groups: Vec<NetworkObjectGroup> = (0_u8..50)
             .map(|i| {
                 let mut g = NetworkObjectGroup::new(format!("SHARED_GRP_{i}"));
-                g.prefixes.push(
-                    Ipv4Prefix::new(Ipv4Addr::new(10, (i / 256) as u8, (i % 256) as u8, 0), 24)
-                        .expect("valid prefix"),
-                );
+                g.prefixes
+                    .push(Ipv4Prefix::new(Ipv4Addr::new(10, 0, i, 0), 24).expect("valid prefix"));
                 g
             })
             .collect();
@@ -852,32 +850,22 @@ mod tests {
         assert_eq!(store.memory_stats().unique_object_groups, 2);
     }
 
-    #[test]
-    fn fleet_policy_store_shares_catalog_map_cohort_base_and_isolates_mutations() {
-        let shared_groups: Vec<NetworkObjectGroup> = (0..100)
-            .map(|i| {
-                let mut g = NetworkObjectGroup::new(format!("SHARED_GRP_{i:03}"));
-                g.prefixes.push(
-                    Ipv4Prefix::new(Ipv4Addr::new(10, 10, (i % 256) as u8, 0), 24)
-                        .expect("valid prefix"),
-                );
-                g
-            })
-            .collect();
-
+    fn build_cohort_test_devices(
+        shared_groups: &[NetworkObjectGroup],
+    ) -> BTreeMap<String, NeutralDeviceConfig> {
         let mut devices = BTreeMap::new();
-        for idx in 0..100 {
+        for idx in 0_u8..100 {
             let mut model = NeutralConfig::default();
-            for g in &shared_groups {
+            for g in shared_groups {
                 model
                     .network_object_groups
                     .insert(g.name.clone(), Arc::new(g.clone()));
             }
-            for local_i in 0..2 {
+            for local_i in 0_u8..2 {
                 let name = format!("LOCAL_FW_{idx:03}_GRP_{local_i}");
                 let mut local = NetworkObjectGroup::new(name.clone());
                 local.prefixes.push(
-                    Ipv4Prefix::new(Ipv4Addr::new(172, 16, idx as u8, local_i as u8), 32)
+                    Ipv4Prefix::new(Ipv4Addr::new(172, 16, idx, local_i), 32)
                         .expect("valid prefix"),
                 );
                 model.network_object_groups.insert(name, Arc::new(local));
@@ -887,6 +875,21 @@ mod tests {
                 NeutralDeviceConfig::from_model(model),
             );
         }
+        devices
+    }
+
+    #[test]
+    fn fleet_policy_store_shares_catalog_map_cohort_base_and_isolates_mutations() {
+        let shared_groups: Vec<NetworkObjectGroup> = (0_u8..100)
+            .map(|i| {
+                let mut g = NetworkObjectGroup::new(format!("SHARED_GRP_{i:03}"));
+                g.prefixes
+                    .push(Ipv4Prefix::new(Ipv4Addr::new(10, 10, i, 0), 24).expect("valid prefix"));
+                g
+            })
+            .collect();
+
+        let mut devices = build_cohort_test_devices(&shared_groups);
 
         let mut store = FleetPolicyStore::new();
         store.intern_devices_in_place(&mut devices);

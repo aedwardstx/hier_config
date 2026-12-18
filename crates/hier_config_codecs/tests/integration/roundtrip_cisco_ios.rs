@@ -410,6 +410,7 @@ fn emit_rejects_unsupported_next_vrf_static_route() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let err = CISCO_IOS_CODEC.emit(&model).expect_err("must reject");
     assert_eq!(
@@ -749,6 +750,7 @@ fn build_arb_neutral_config(
             route_distinguisher: Some(format!("65000:{vlan_id}")),
             import_route_targets: BTreeSet::from([format!("65000:{vlan_id}")]),
             export_route_targets: BTreeSet::from([format!("65000:{vlan_id}")]),
+            max_ecmp_paths: None,
         },
     );
     model
@@ -787,6 +789,7 @@ fn build_arb_neutral_config(
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     model
         .secrets

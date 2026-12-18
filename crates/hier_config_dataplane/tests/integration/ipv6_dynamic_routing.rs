@@ -219,6 +219,7 @@ fn ospfv3_redistribute_static_installs_ospf_e2() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let r2 = build_ospfv3_router(

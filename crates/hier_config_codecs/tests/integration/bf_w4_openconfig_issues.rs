@@ -658,6 +658,8 @@ fn openconfig_acl_and_routing_policy_evaluation() {
         next_hop_self: false,
         protocol: None,
         weight: None,
+        source_protocol: None,
+        is_external_route: false,
     };
     assert!(evaluate_route_policy_full(
         policy,
@@ -690,6 +692,8 @@ fn openconfig_acl_and_routing_policy_evaluation() {
         next_hop_self: false,
         protocol: None,
         weight: None,
+        source_protocol: None,
+        is_external_route: false,
     };
     assert!(!evaluate_route_policy_full(
         policy,

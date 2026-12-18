@@ -15,7 +15,27 @@ fn default_vrf_name() -> String {
     DEFAULT_VRF.to_string()
 }
 
-/// Vendor-neutral `OSPFv3` (RFC 5340) routing process configuration.
+/// Address-family realm transported by an [`Ospfv3Process`] (RFC 5838 multi-AF `OSPFv3`, #8321).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Ospfv3AddressFamily {
+    /// Standard IPv6 unicast `OSPFv3` (`ipv6-unicast`, default).
+    #[default]
+    Ipv6Unicast,
+    /// Multi-AF `OSPFv3` transporting IPv4 unicast prefixes (`realm ipv4-unicast`).
+    Ipv4Unicast,
+    /// Multi-AF `OSPFv3` transporting IPv6 multicast prefixes (`realm ipv6-multicast`).
+    Ipv6Multicast,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_ospfv3_af(af: &Ospfv3AddressFamily) -> bool {
+    matches!(af, Ospfv3AddressFamily::Ipv6Unicast)
+}
+
+/// Vendor-neutral `OSPFv3` (RFC 5340 / RFC 5838) routing process configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ospfv3Process {
     /// Process identifier (e.g. `"1"` on IOS/EOS/NX-OS, `"default"` on Junos).
@@ -32,12 +52,18 @@ pub struct Ospfv3Process {
     /// Interfaces explicitly marked passive (advertise prefix, do not form adjacencies).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub passive_interfaces: BTreeSet<String>,
-    /// Whether directly connected IPv6 routes are redistributed into `OSPFv3`.
+    /// Whether directly connected routes are redistributed into `OSPFv3`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redistribute_connected: bool,
-    /// Whether static IPv6 routes are redistributed into `OSPFv3`.
+    /// Whether static routes are redistributed into `OSPFv3`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redistribute_static: bool,
+    /// Address-family realm transported by this `OSPFv3` process (`Ipv6Unicast` by default, #8321).
+    #[serde(default, skip_serializing_if = "is_default_ospfv3_af")]
+    pub address_family: Ospfv3AddressFamily,
+    /// Per-process `OSPFv3` interface bindings (allowing an interface to participate in multiple realms, #8321).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interfaces: BTreeMap<String, Ospfv3InterfaceConfig>,
 }
 
 impl Ospfv3Process {
@@ -51,6 +77,8 @@ impl Ospfv3Process {
             passive_interfaces: BTreeSet::new(),
             redistribute_connected: false,
             redistribute_static: false,
+            address_family: Ospfv3AddressFamily::Ipv6Unicast,
+            interfaces: BTreeMap::new(),
         }
     }
 

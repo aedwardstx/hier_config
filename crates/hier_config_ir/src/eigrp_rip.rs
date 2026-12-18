@@ -268,6 +268,24 @@ pub struct EigrpProcess {
     /// Whether EIGRP classful `auto-summary` aggregation is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_summary: bool,
+    /// Optional route-map filtering `redistribute connected` (#2070).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redistribute_connected_policy: Option<String>,
+    /// Optional route-map filtering `redistribute static` (#2070).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redistribute_static_policy: Option<String>,
+    /// Optional route-map filtering `redistribute bgp` (#2070).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redistribute_bgp_policy: Option<String>,
+    /// Whether OSPF routes are redistributed as EIGRP external routes (LV#24).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redistribute_ospf: bool,
+    /// Optional route-map filtering `redistribute ospf` (LV#24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redistribute_ospf_policy: Option<String>,
+    /// Whether RFC 7868 §5.6 64-bit wide metrics (named-mode `router eigrp <WORD>`) are enabled (LV#15).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wide_metrics: bool,
 }
 
 impl EigrpProcess {
@@ -292,6 +310,12 @@ impl EigrpProcess {
             external_ad: DEFAULT_EIGRP_EXTERNAL_AD,
             rib_scale: None,
             auto_summary: false,
+            redistribute_connected_policy: None,
+            redistribute_static_policy: None,
+            redistribute_bgp_policy: None,
+            redistribute_ospf: false,
+            redistribute_ospf_policy: None,
+            wide_metrics: false,
         }
     }
 

@@ -224,6 +224,7 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let mut bgp2 = BgpProcess::new(65_002);
     bgp2.vrf = "VRF_A".to_string();
@@ -1114,6 +1115,7 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let mut o_asbr = OspfProcess::new("1");
     o_asbr.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
@@ -1210,6 +1212,7 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let mut o_bgp = OspfProcess::new("1");
     o_bgp.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));

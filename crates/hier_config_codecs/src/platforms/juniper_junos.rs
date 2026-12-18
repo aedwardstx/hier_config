@@ -4,10 +4,11 @@ use crate::evpn_topo_codecs::{emit_junos_unit_evpn_topo, lower_junos_unit_evpn_t
 use crate::platforms::arista_eos::canonicalize_port_token_cow;
 use crate::stp_codecs::{emit_junos_stp, lower_junos_stp_tokens};
 use hier_config_core::{NodeId, Platform, Tree};
+use hier_config_ir::bfd::{BfdTimers, InterfaceBfdConfig};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
-use hier_config_ir::evpn::{VlanRewrite, VxlanVniConfig};
+use hier_config_ir::evpn::{FhrpProtocol, FirstHopRedundancyGroup, VlanRewrite, VxlanVniConfig};
 use hier_config_ir::firewall::{ApplicationGroup, FilterInterfaceMatch, ZonePolicyRule};
-use hier_config_ir::ipv6_routing::{Ospfv3InterfaceConfig, Ospfv3Process};
+use hier_config_ir::ipv6_routing::{Ospfv3AddressFamily, Ospfv3InterfaceConfig, Ospfv3Process};
 use hier_config_ir::isis::{
     IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess,
 };
@@ -33,7 +34,7 @@ use hier_config_ir::schema::{
 };
 use hier_config_ir::secret::SecretValue;
 use hier_config_ir::stp::{StpConfig, StpInterfaceConfig, StpMode};
-use hier_config_ir::vrf_leak::{OspfAreaRange, ospf_advanced_key};
+use hier_config_ir::vrf_leak::{OspfAreaRange, VrfLeakConfig, ospf_advanced_key};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -248,6 +249,10 @@ struct JunosLowerState {
     vrf_vtep_source_interfaces: BTreeMap<String, String>,
     /// Per-VNI EVPN route targets from `protocols evpn vni-options vni <n> vrf-target <rt>` (#5036).
     evpn_vni_rts: BTreeMap<u32, BTreeSet<String>>,
+    /// Per-VRF `routing-options static defaults resolve` / `no-resolve` (`LV#45`).
+    static_defaults_resolve: BTreeMap<String, bool>,
+    /// VRFs with `routing-options auto-export` configured (`LV#117`).
+    auto_export_vrfs: BTreeSet<String>,
     /// VLANs with `vxlan encapsulate-inner-vlan` configured (#5036).
     encapsulate_inner_vlan_vlans: BTreeSet<String>,
     /// Active (non-deactivated) `set` token paths collected during `lower()` for `apply-path` (#8577).
@@ -432,6 +437,8 @@ struct RouteAccumulator {
     /// Parsed `color <u32>` / `color2 <u32>` attributes on Junos static routes (#10488).
     color: Option<(u32, NodeId)>,
     color2: Option<(u32, NodeId)>,
+    /// Explicit per-route `resolve` (`true`) or `no-resolve` (`false`) (`LV#45`).
+    explicit_resolve: Option<(bool, NodeId)>,
 }
 
 struct FilterBuilder<P> {
@@ -1495,6 +1502,53 @@ fn lower_junos_static_arp(
     }
 }
 
+fn register_junos_vga(iface: &mut NeutralInterface, vip: IpAddr) {
+    if !iface
+        .fhrp_groups
+        .iter()
+        .any(|g| g.group_id == 0 && g.virtual_ip == vip)
+    {
+        iface.fhrp_groups.push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Vrrp,
+            group_id: 0,
+            virtual_ip: vip,
+            priority: 255,
+            preempt: true,
+        });
+    }
+}
+
+fn lower_unit_inet_vga(
+    logical_name: &str,
+    is_v6: bool,
+    cidr: &str,
+    vga_s: &str,
+    model: &mut NeutralConfig,
+) -> bool {
+    let Ok(vip) = vga_s.parse::<IpAddr>() else {
+        return false;
+    };
+    if is_v6 {
+        let Ok(prefix) = cidr.parse::<Ipv6Prefix>() else {
+            return false;
+        };
+        let iface = ensure_interface(model, logical_name);
+        if !iface.ipv6_addresses.contains(&prefix) {
+            iface.ipv6_addresses.push(prefix);
+        }
+    } else {
+        let Ok(prefix) = cidr.parse::<Ipv4Prefix>() else {
+            return false;
+        };
+        let iface = ensure_interface(model, logical_name);
+        if !iface.ipv4_addresses.contains(&prefix) {
+            iface.ipv4_addresses.push(prefix);
+        }
+    }
+    register_junos_vga(ensure_interface(model, logical_name), vip);
+    true
+}
+
 #[allow(clippy::too_many_lines)]
 fn lower_unit_family_tokens(
     logical_name: &str,
@@ -1508,13 +1562,17 @@ fn lower_unit_family_tokens(
     match (family, rest) {
         ("inet", ["address", cidr]) => {
             if let Ok(prefix) = cidr.parse::<Ipv4Prefix>() {
-                ensure_interface(model, logical_name)
-                    .ipv4_addresses
-                    .push(prefix);
+                let iface = ensure_interface(model, logical_name);
+                if !iface.ipv4_addresses.contains(&prefix) {
+                    iface.ipv4_addresses.push(prefix);
+                }
                 true
             } else {
                 false
             }
+        }
+        ("inet", ["address", cidr, "virtual-gateway-address", vga_s, ..]) => {
+            lower_unit_inet_vga(logical_name, false, cidr, vga_s, model)
         }
         ("inet", ["address", cidr, "arp", arp_ip, arp_rest @ ..]) => {
             lower_junos_static_arp(logical_name, cidr, arp_ip, arp_rest, line_text, model);
@@ -1522,13 +1580,17 @@ fn lower_unit_family_tokens(
         }
         ("inet6", ["address", cidr]) => {
             if let Ok(prefix) = cidr.parse::<Ipv6Prefix>() {
-                ensure_interface(model, logical_name)
-                    .ipv6_addresses
-                    .push(prefix);
+                let iface = ensure_interface(model, logical_name);
+                if !iface.ipv6_addresses.contains(&prefix) {
+                    iface.ipv6_addresses.push(prefix);
+                }
                 true
             } else {
                 false
             }
+        }
+        ("inet6", ["address", cidr, "virtual-gateway-address", vga_s, ..]) => {
+            lower_unit_inet_vga(logical_name, true, cidr, vga_s, model)
         }
         ("iso", []) => {
             ensure_interface(model, logical_name);
@@ -1769,6 +1831,31 @@ fn lower_routing_instance_tokens(
             true
         }
         ["interface", iface_name] => {
+            if matches!(rest, ["auto-export"] | ["auto-export", ..]) {
+                if vrf_name != DEFAULT_VRF {
+                    ensure_vrf(model, vrf_name);
+                    ensure_junos_vrf_leak(model, vrf_name);
+                }
+                state.auto_export_vrfs.insert(vrf_name.to_string());
+                return true;
+            }
+            if let ["static", "defaults", def_opt] = rest {
+                match *def_opt {
+                    "resolve" => {
+                        state
+                            .static_defaults_resolve
+                            .insert(vrf_name.to_string(), true);
+                        return false;
+                    }
+                    "no-resolve" => {
+                        state
+                            .static_defaults_resolve
+                            .insert(vrf_name.to_string(), false);
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
             if vrf_name == DEFAULT_VRF {
                 ensure_interface(model, iface_name);
             } else {
@@ -1840,6 +1927,27 @@ fn lower_routing_instance_tokens(
         ["vrf-target", ..] => {
             crate::ospf_vrf_codecs::lower_junos_vrf_target_tokens(vrf_name, rest, model)
         }
+        ["vrf-import", pol] => {
+            ensure_vrf(model, vrf_name);
+            ensure_junos_vrf_leak(model, vrf_name).import_route_map = Some((*pol).to_string());
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *pol),
+                context: format!("routing-instances {vrf_name} vrf-import"),
+                line_text: Some(line_text.to_string()),
+            });
+            true
+        }
+        ["vrf-export", pol] => {
+            ensure_vrf(model, vrf_name);
+            ensure_junos_vrf_leak(model, vrf_name).export_route_map = Some((*pol).to_string());
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::RoutePolicy, *pol),
+                context: format!("routing-instances {vrf_name} vrf-export"),
+                line_text: Some(line_text.to_string()),
+            });
+            true
+        }
+        ["vrf-table-label"] => true,
         ["vtep-source-interface", iface] => {
             ensure_vrf(model, vrf_name);
             state
@@ -1915,6 +2023,31 @@ fn lower_routing_options_tokens(
         }
         // Marked consumed in `finalize_aggregate_routes` when a matching BGP process exists (#1238).
         return false;
+    }
+    if matches!(rest, ["auto-export"] | ["auto-export", ..]) {
+        if vrf_name != DEFAULT_VRF {
+            ensure_vrf(model, vrf_name);
+            ensure_junos_vrf_leak(model, vrf_name);
+        }
+        state.auto_export_vrfs.insert(vrf_name.to_string());
+        return true;
+    }
+    if let ["static", "defaults", def_opt] = rest {
+        match *def_opt {
+            "resolve" => {
+                state
+                    .static_defaults_resolve
+                    .insert(vrf_name.to_string(), true);
+                return false;
+            }
+            "no-resolve" => {
+                state
+                    .static_defaults_resolve
+                    .insert(vrf_name.to_string(), false);
+                return false;
+            }
+            _ => {}
+        }
     }
     if vrf_name == DEFAULT_VRF {
         match rest {
@@ -2000,7 +2133,7 @@ fn lower_routing_options_tokens(
     let acc = state.routes.entry(key).or_default();
 
     match tail {
-        ["next-hop", nh] => {
+        ["next-hop", nh] | ["next-hop", nh, "resolve" | "no-resolve"] => {
             let next_hop = nh.parse::<IpAddr>().map_or_else(
                 |_| StaticRouteNextHop::Interface {
                     interface: (*nh).to_string(),
@@ -2009,6 +2142,9 @@ fn lower_routing_options_tokens(
             );
             acc.next_hops
                 .push((next_hop, node_id, line_text.to_string()));
+            if let [_, _, flag] = tail {
+                acc.explicit_resolve = Some((*flag == "resolve", node_id));
+            }
             // Consumed in finalize_junos_state once route is materialized.
             false
         }
@@ -2027,6 +2163,14 @@ fn lower_routing_options_tokens(
             if let Ok(tag) = tag_str.parse::<u32>() {
                 acc.tag = Some((tag, node_id));
             }
+            false
+        }
+        ["resolve"] => {
+            acc.explicit_resolve = Some((true, node_id));
+            false
+        }
+        ["no-resolve"] => {
+            acc.explicit_resolve = Some((false, node_id));
             false
         }
         ["color", color_s] => {
@@ -2301,11 +2445,18 @@ fn finalize_junos_state(
         &state.active_set_paths,
         model,
     );
-    finalize_static_routes(state.route_order, &state.routes, model, consumed);
+    finalize_static_routes(
+        state.route_order,
+        &state.routes,
+        &state.static_defaults_resolve,
+        model,
+        consumed,
+    );
     finalize_v4_filters(state.v4_filters, model, consumed);
     finalize_v6_filters(state.v6_filters, model, consumed);
     finalize_conditions(state.conditions, model, consumed);
     finalize_policies(state.policies, model, consumed);
+    finalize_junos_vrf_leak_policies(&state.auto_export_vrfs, model);
     finalize_routing_protocols(
         state.router_id,
         state.autonomous_system,
@@ -2953,9 +3104,120 @@ fn finalize_pending_iface_vlans(
     }
 }
 
+fn ensure_junos_vrf_leak<'a>(
+    model: &'a mut NeutralConfig,
+    vrf_name: &str,
+) -> &'a mut VrfLeakConfig {
+    model
+        .vrf_leak_configs
+        .entry(vrf_name.to_string())
+        .or_insert_with(|| VrfLeakConfig {
+            vrf: vrf_name.to_string(),
+            ..VrfLeakConfig::default()
+        })
+}
+
+fn collect_policy_route_targets(
+    pol_name: &str,
+    model: &NeutralConfig,
+    match_side: bool,
+) -> BTreeSet<String> {
+    let mut rts = BTreeSet::new();
+    let Some(pol) = model.route_policies.get(pol_name) else {
+        return rts;
+    };
+    for stmt in &pol.statements {
+        if stmt.action != RoutePolicyAction::Permit {
+            continue;
+        }
+        let comm_refs: Vec<&String> = if match_side {
+            stmt.match_communities.iter().collect()
+        } else {
+            stmt.add_communities
+                .iter()
+                .chain(stmt.set_communities.iter())
+                .collect()
+        };
+        for cref in comm_refs {
+            if let Some(cl) = model.community_lists.get(cref.as_str()) {
+                for entry in &cl.entries {
+                    if entry.action == AclAction::Permit {
+                        for c in &entry.communities {
+                            let clean = c.strip_prefix("target:").unwrap_or(c);
+                            if clean.contains(':') {
+                                rts.insert(clean.to_string());
+                            }
+                        }
+                    }
+                }
+            } else {
+                let clean = cref.strip_prefix("target:").unwrap_or(cref);
+                if clean.contains(':') {
+                    rts.insert(clean.to_string());
+                }
+            }
+        }
+    }
+    rts
+}
+
+fn finalize_junos_vrf_leak_policies(
+    auto_export_vrfs: &BTreeSet<String>,
+    model: &mut NeutralConfig,
+) {
+    let vrf_names: Vec<String> = model
+        .vrfs
+        .keys()
+        .chain(model.vrf_leak_configs.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let global_auto = auto_export_vrfs.contains(DEFAULT_VRF);
+    for vrf_name in vrf_names {
+        let (imp_map, exp_map) = model
+            .vrf_leak_configs
+            .get(&vrf_name)
+            .map_or((None, None), |l| {
+                (l.import_route_map.clone(), l.export_route_map.clone())
+            });
+        if let Some(imp_pol) = imp_map {
+            let derived = collect_policy_route_targets(&imp_pol, model, true);
+            if !derived.is_empty() {
+                if let Some(vrf) = model.vrfs.get_mut(&vrf_name) {
+                    vrf.import_route_targets.extend(derived.iter().cloned());
+                }
+                ensure_junos_vrf_leak(model, &vrf_name)
+                    .import_route_targets
+                    .extend(derived);
+            }
+        }
+        if let Some(exp_pol) = exp_map {
+            let derived = collect_policy_route_targets(&exp_pol, model, false);
+            if !derived.is_empty() {
+                if let Some(vrf) = model.vrfs.get_mut(&vrf_name) {
+                    vrf.export_route_targets.extend(derived.iter().cloned());
+                }
+                ensure_junos_vrf_leak(model, &vrf_name)
+                    .export_route_targets
+                    .extend(derived);
+            }
+        }
+        if (global_auto || auto_export_vrfs.contains(&vrf_name))
+            && vrf_name != DEFAULT_VRF
+            && let Some(vrf) = model.vrfs.get(&vrf_name).cloned()
+        {
+            let leak = ensure_junos_vrf_leak(model, &vrf_name);
+            leak.import_route_targets.extend(vrf.import_route_targets);
+            leak.export_route_targets.extend(vrf.export_route_targets);
+        }
+    }
+}
+
 fn finalize_static_routes(
     route_order: Vec<(String, IpPrefix)>,
     routes: &BTreeMap<(String, IpPrefix), RouteAccumulator>,
+    static_defaults_resolve: &BTreeMap<String, bool>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -2987,6 +3249,11 @@ fn finalize_static_routes(
         for &ap_id in &acc.as_path_nodes {
             consumed.mark(ap_id);
         }
+        if let Some((true, res_id)) = acc.explicit_resolve {
+            consumed.mark(res_id);
+        }
+        let vrf_default_resolve = static_defaults_resolve.get(&vrf).copied().unwrap_or(false);
+        let resolves = acc.explicit_resolve.map_or(vrf_default_resolve, |(r, _)| r);
 
         for (next_hop, node_id, line_text) in &acc.next_hops {
             if vrf != DEFAULT_VRF {
@@ -2996,6 +3263,7 @@ fn finalize_static_routes(
                     line_text: Some(line_text.clone()),
                 });
             }
+            let is_ip_nh = matches!(next_hop, StaticRouteNextHop::Ip { .. });
             model.static_routes.push(StaticRoute {
                 vrf: vrf.clone(),
                 prefix,
@@ -3006,6 +3274,7 @@ fn finalize_static_routes(
                 as_path: acc.as_path.clone(),
                 color,
                 color2,
+                no_resolve: is_ip_nh && !resolves,
             });
             consumed.mark(*node_id);
         }
@@ -3611,6 +3880,9 @@ fn emit_routing_instances(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
                 )?;
             }
         }
+        if let Some(leak) = model.vrf_leak_configs.get(name) {
+            emit_junos_vrf_leak_lines(tree, name, leak)?;
+        }
         for iface in model.interfaces.values() {
             if iface.vrf.as_deref() == Some(name.as_str()) {
                 let junos_if = if iface.name.contains('.') {
@@ -3634,6 +3906,42 @@ fn emit_routing_instances(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
                 &bgp.aggregates,
             )?;
         }
+    }
+    Ok(())
+}
+
+fn emit_junos_vrf_leak_lines(
+    tree: &mut Tree,
+    name: &str,
+    leak: &VrfLeakConfig,
+) -> Result<(), RenderError> {
+    if let Some(imp) = &leak.import_route_map {
+        tree.add_child(
+            tree.root,
+            &format!("set routing-instances {name} vrf-import {imp}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(exp) = &leak.export_route_map {
+        tree.add_child(
+            tree.root,
+            &format!("set routing-instances {name} vrf-export {exp}"),
+            false,
+            false,
+        )?;
+    }
+    if !leak.import_route_targets.is_empty()
+        || !leak.export_route_targets.is_empty()
+        || leak.import_route_map.is_some()
+        || leak.export_route_map.is_some()
+    {
+        tree.add_child(
+            tree.root,
+            &format!("set routing-instances {name} routing-options auto-export"),
+            false,
+            false,
+        )?;
     }
     Ok(())
 }
@@ -3745,6 +4053,9 @@ fn emit_single_static_route(
             false,
             false,
         )?;
+    }
+    if matches!(route.next_hop, StaticRouteNextHop::Ip { .. }) && !route.no_resolve {
+        tree.add_child(tree.root, &format!("{base} resolve"), false, false)?;
     }
     Ok(())
 }
@@ -4721,6 +5032,31 @@ fn lower_vrf_ospf_tokens(
     model: &mut NeutralConfig,
     state: &mut JunosLowerState,
 ) -> bool {
+    if matches!(rest, ["auto-export"] | ["auto-export", ..]) {
+        if vrf_name != DEFAULT_VRF {
+            ensure_vrf(model, vrf_name);
+            ensure_junos_vrf_leak(model, vrf_name);
+        }
+        state.auto_export_vrfs.insert(vrf_name.to_string());
+        return true;
+    }
+    if let ["static", "defaults", def_opt] = rest {
+        match *def_opt {
+            "resolve" => {
+                state
+                    .static_defaults_resolve
+                    .insert(vrf_name.to_string(), true);
+                return false;
+            }
+            "no-resolve" => {
+                state
+                    .static_defaults_resolve
+                    .insert(vrf_name.to_string(), false);
+                return false;
+            }
+            _ => {}
+        }
+    }
     if vrf_name == DEFAULT_VRF {
         return lower_ospf_tokens(rest, model, state);
     }
@@ -5494,7 +5830,9 @@ fn finalize_routing_protocols(
         model.ospf_processes.push(ospf);
     }
 
-    if !bgp_groups.is_empty() || autonomous_system.is_some() || confederation_id.is_some() {
+    let has_explicit_bgp =
+        !bgp_groups.is_empty() || autonomous_system.is_some() || confederation_id.is_some();
+    if has_explicit_bgp || resolution_import_policy.is_some() {
         let local_as = autonomous_system.map_or(0, |(asn, _)| asn);
         if let Some((_, nid)) = autonomous_system {
             consumed.mark(nid);
@@ -5511,7 +5849,7 @@ fn finalize_routing_protocols(
             bgp.resolution_import_policy = Some(pol);
             consumed.mark(nid);
         }
-        if let Some(rid) = rid_val {
+        if has_explicit_bgp && let Some(rid) = rid_val {
             bgp.router_id = Some(rid);
             rid_used = true;
         }
@@ -5651,14 +5989,19 @@ fn emit_routing_options_globals(tree: &mut Tree, model: &NeutralConfig) -> Resul
                 false,
             )?;
         }
-        if let Some(pol) = &bgp.resolution_import_policy {
-            tree.add_child(
-                tree.root,
-                &format!("set routing-options resolution rib inet.0 import {pol}"),
-                false,
-                false,
-            )?;
-        }
+    }
+    if let Some(pol) = model
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == DEFAULT_VRF)
+        .and_then(|p| p.resolution_import_policy.as_deref())
+    {
+        tree.add_child(
+            tree.root,
+            &format!("set routing-options resolution rib inet.0 import {pol}"),
+            false,
+            false,
+        )?;
     }
     for bgp in model.bgp_processes.iter().filter(|p| p.vrf == DEFAULT_VRF) {
         emit_junos_bgp_aggregates(tree, "set routing-options", &bgp.aggregates)?;
@@ -6264,6 +6607,7 @@ struct JunosIsisBuilder {
     interfaces: BTreeMap<String, JunosIsisIfaceBuilder>,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct JunosIsisIfaceBuilder {
     metric_l1: Option<u32>,
@@ -6273,16 +6617,26 @@ struct JunosIsisIfaceBuilder {
     passive: bool,
     network_type: Option<IsisNetworkType>,
     authentication_key: Option<SecretValue>,
-    /// BFD minimum-interval (ms) from `bfd-liveness-detection` (#1607).
-    bfd_min_interval: Option<u32>,
+    /// Whether `bfd-liveness-detection` was configured on this interface (#1607).
+    bfd_enabled: bool,
+    /// BFD desired minimum transmit interval (ms) (#1607).
+    bfd_min_tx_ms: Option<u32>,
+    /// BFD required minimum receive interval (ms) (#1607).
+    bfd_min_rx_ms: Option<u32>,
     /// BFD multiplier from `bfd-liveness-detection` (defaults to 3 when BFD enabled) (#1607).
     bfd_multiplier: Option<u8>,
-    /// IS-IS hold-time (seconds) (#1606).
-    hold_time: Option<u32>,
-    /// IS-IS hello-interval (seconds) (#1606).
-    hello_interval: Option<u32>,
-    /// IS-IS DIS priority (#1606).
-    priority: Option<u8>,
+    /// Explicit IS-IS Level 1 hold-time (seconds) (#1606).
+    hold_time_l1: Option<u32>,
+    /// Explicit IS-IS Level 2 hold-time (seconds) (#1606).
+    hold_time_l2: Option<u32>,
+    /// Explicit IS-IS Level 1 hello-interval (seconds) (#1606).
+    hello_interval_l1: Option<u32>,
+    /// Explicit IS-IS Level 2 hello-interval (seconds) (#1606).
+    hello_interval_l2: Option<u32>,
+    /// Explicit IS-IS Level 1 DIS priority (#1606).
+    priority_l1: Option<u8>,
+    /// Explicit IS-IS Level 2 DIS priority (#1606).
+    priority_l2: Option<u8>,
 }
 
 fn lower_isis_tokens(tokens: &[&str], state: &mut JunosLowerState) -> bool {
@@ -6347,27 +6701,67 @@ fn lower_isis_iface_tokens(tokens: &[&str], entry: &mut JunosIsisIfaceBuilder) -
             entry.authentication_key = Some(SecretValue::new(*key));
             true
         }
+        _ => {
+            lower_isis_iface_bfd_tokens(tokens, entry)
+                || lower_isis_iface_timer_tokens(tokens, entry)
+        }
+    }
+}
+
+fn lower_isis_iface_bfd_tokens(tokens: &[&str], entry: &mut JunosIsisIfaceBuilder) -> bool {
+    match tokens {
+        ["bfd-liveness-detection", "minimum-interval", ms_s]
+        | [
+            "level",
+            "1" | "2",
+            "bfd-liveness-detection",
+            "minimum-interval",
+            ms_s,
+        ] => ms_s.parse::<u32>().is_ok_and(|ms| {
+            entry.bfd_enabled = true;
+            entry.bfd_min_tx_ms = Some(ms);
+            entry.bfd_min_rx_ms = Some(ms);
+            entry
+                .bfd_multiplier
+                .get_or_insert(JUNOS_ISIS_DEFAULT_BFD_MULTIPLIER);
+            true
+        }),
+        ["bfd-liveness-detection", "minimum-receive-interval", ms_s]
+        | [
+            "level",
+            "1" | "2",
+            "bfd-liveness-detection",
+            "minimum-receive-interval",
+            ms_s,
+        ] => ms_s.parse::<u32>().is_ok_and(|ms| {
+            entry.bfd_enabled = true;
+            entry.bfd_min_rx_ms = Some(ms);
+            entry
+                .bfd_multiplier
+                .get_or_insert(JUNOS_ISIS_DEFAULT_BFD_MULTIPLIER);
+            true
+        }),
         [
             "bfd-liveness-detection",
-            "minimum-interval" | "minimum-receive-interval",
+            "transmit-interval",
+            "minimum-interval",
             ms_s,
         ]
         | [
             "level",
             "1" | "2",
             "bfd-liveness-detection",
-            "minimum-interval" | "minimum-receive-interval",
+            "transmit-interval",
+            "minimum-interval",
             ms_s,
-        ] => {
-            if let Ok(ms) = ms_s.parse::<u32>() {
-                entry.bfd_min_interval = Some(ms);
-                if entry.bfd_multiplier.is_none() {
-                    entry.bfd_multiplier = Some(JUNOS_ISIS_DEFAULT_BFD_MULTIPLIER);
-                }
-            }
-            // Keep BFD lines in residual until IsisInterfaceConfig gains BFD fields (#1607).
-            false
-        }
+        ] => ms_s.parse::<u32>().is_ok_and(|ms| {
+            entry.bfd_enabled = true;
+            entry.bfd_min_tx_ms = Some(ms);
+            entry
+                .bfd_multiplier
+                .get_or_insert(JUNOS_ISIS_DEFAULT_BFD_MULTIPLIER);
+            true
+        }),
         ["bfd-liveness-detection", "multiplier", mult_s]
         | [
             "level",
@@ -6375,31 +6769,56 @@ fn lower_isis_iface_tokens(tokens: &[&str], entry: &mut JunosIsisIfaceBuilder) -
             "bfd-liveness-detection",
             "multiplier",
             mult_s,
-        ] => {
-            if let Ok(m) = mult_s.parse::<u8>() {
-                entry.bfd_multiplier = Some(m);
-            }
-            false
-        }
-        ["hold-time", sec_s] | ["level", "1" | "2", "hold-time", sec_s] => {
-            if let Ok(s) = sec_s.parse::<u32>() {
-                entry.hold_time = Some(s);
-            }
-            // Keep hold-time/hello/priority in residual until IsisInterfaceConfig gains them (#1606).
-            false
-        }
-        ["hello-interval", sec_s] | ["level", "1" | "2", "hello-interval", sec_s] => {
-            if let Ok(s) = sec_s.parse::<u32>() {
-                entry.hello_interval = Some(s);
-            }
-            false
-        }
-        ["priority", prio_s] | ["level", "1" | "2", "priority", prio_s] => {
-            if let Ok(p) = prio_s.parse::<u8>() {
-                entry.priority = Some(p);
-            }
-            false
-        }
+        ] => mult_s.parse::<u8>().is_ok_and(|m| {
+            entry.bfd_enabled = true;
+            entry.bfd_multiplier = Some(m);
+            true
+        }),
+        _ => false,
+    }
+}
+
+fn lower_isis_iface_timer_tokens(tokens: &[&str], entry: &mut JunosIsisIfaceBuilder) -> bool {
+    match tokens {
+        ["hold-time", sec_s] => sec_s.parse::<u32>().is_ok_and(|s| {
+            entry.hold_time_l1 = Some(s);
+            entry.hold_time_l2 = Some(s);
+            true
+        }),
+        ["level", "1", "hold-time", sec_s] => sec_s.parse::<u32>().is_ok_and(|s| {
+            entry.hold_time_l1 = Some(s);
+            true
+        }),
+        ["level", "2", "hold-time", sec_s] => sec_s.parse::<u32>().is_ok_and(|s| {
+            entry.hold_time_l2 = Some(s);
+            true
+        }),
+        ["hello-interval", sec_s] => sec_s.parse::<u32>().is_ok_and(|s| {
+            entry.hello_interval_l1 = Some(s);
+            entry.hello_interval_l2 = Some(s);
+            true
+        }),
+        ["level", "1", "hello-interval", sec_s] => sec_s.parse::<u32>().is_ok_and(|s| {
+            entry.hello_interval_l1 = Some(s);
+            true
+        }),
+        ["level", "2", "hello-interval", sec_s] => sec_s.parse::<u32>().is_ok_and(|s| {
+            entry.hello_interval_l2 = Some(s);
+            true
+        }),
+        ["priority", prio_s] => prio_s.parse::<u8>().is_ok_and(|p| {
+            entry.priority_l1 = Some(p);
+            entry.priority_l2 = Some(p);
+            true
+        }),
+        ["level", "1", "priority", prio_s] => prio_s.parse::<u8>().is_ok_and(|p| {
+            entry.priority_l1 = Some(p);
+            true
+        }),
+        ["level", "2", "priority", prio_s] => prio_s.parse::<u8>().is_ok_and(|p| {
+            entry.priority_l2 = Some(p);
+            true
+        }),
         _ => false,
     }
 }
@@ -6423,6 +6842,18 @@ fn finalize_isis(builder_opt: Option<JunosIsisBuilder>, model: &mut NeutralConfi
             (false, true) => Some(IsisLevel::Level1),
             _ => None,
         };
+        let bfd = ib.bfd_enabled.then(|| {
+            let tx = ib.bfd_min_tx_ms.or(ib.bfd_min_rx_ms).unwrap_or(50);
+            let rx = ib.bfd_min_rx_ms.or(ib.bfd_min_tx_ms).unwrap_or(50);
+            let mult = ib
+                .bfd_multiplier
+                .unwrap_or(JUNOS_ISIS_DEFAULT_BFD_MULTIPLIER);
+            InterfaceBfdConfig {
+                enabled: true,
+                timers: Some(BfdTimers::new(tx, rx, mult, false)),
+                profile: None,
+            }
+        });
         iface.isis = Some(IsisInterfaceConfig {
             process_tag: Some(DEFAULT_VRF.to_string()),
             level,
@@ -6431,13 +6862,26 @@ fn finalize_isis(builder_opt: Option<JunosIsisBuilder>, model: &mut NeutralConfi
             passive: ib.passive,
             network_type: ib.network_type,
             authentication_key: ib.authentication_key,
+            bfd,
+            hello_interval_l1_secs: ib.hello_interval_l1,
+            hello_interval_l2_secs: ib.hello_interval_l2,
+            hold_time_l1_secs: ib.hold_time_l1,
+            hold_time_l2_secs: ib.hold_time_l2,
+            priority_l1: ib.priority_l1,
+            priority_l2: ib.priority_l2,
+            default_dis_hold_time_secs: Some(junos_isis_default_hold_time_secs(true)),
+            default_non_dis_hold_time_secs: Some(junos_isis_default_hold_time_secs(false)),
+            ..IsisInterfaceConfig::default()
         });
     }
 
     model.isis_processes.push(proc);
 }
 
-fn emit_protocols_isis(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+fn emit_protocols_isis_processes(
+    tree: &mut Tree,
+    model: &NeutralConfig,
+) -> Result<(), RenderError> {
     for proc in &model.isis_processes {
         if let Some(net) = &proc.net_address {
             tree.add_child(
@@ -6467,6 +6911,11 @@ fn emit_protocols_isis(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
             IsisLevel::Level1_2 => {}
         }
     }
+    Ok(())
+}
+
+fn emit_protocols_isis(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    emit_protocols_isis_processes(tree, model)?;
 
     for iface in model.interfaces.values() {
         let Some(cfg) = &iface.isis else {
@@ -6533,12 +6982,127 @@ fn emit_protocols_isis(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
             )?;
             emitted_attr = true;
         }
+        if emit_junos_isis_iface_bfd(tree, &base, cfg)? {
+            emitted_attr = true;
+        }
+        if emit_junos_isis_iface_timers(tree, &base, cfg)? {
+            emitted_attr = true;
+        }
         if !emitted_attr {
             tree.add_child(tree.root, &base, false, false)?;
         }
     }
 
     Ok(())
+}
+
+fn emit_junos_isis_iface_bfd(
+    tree: &mut Tree,
+    base: &str,
+    cfg: &IsisInterfaceConfig,
+) -> Result<bool, RenderError> {
+    let Some(bfd) = &cfg.bfd else {
+        return Ok(false);
+    };
+    if !bfd.enabled {
+        return Ok(false);
+    }
+    if let Some(t) = bfd.timers {
+        if t.desired_min_tx_ms == t.required_min_rx_ms {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "{base} bfd-liveness-detection minimum-interval {}",
+                    t.desired_min_tx_ms
+                ),
+                false,
+                false,
+            )?;
+        } else {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "{base} bfd-liveness-detection minimum-receive-interval {}",
+                    t.required_min_rx_ms
+                ),
+                false,
+                false,
+            )?;
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "{base} bfd-liveness-detection transmit-interval minimum-interval {}",
+                    t.desired_min_tx_ms
+                ),
+                false,
+                false,
+            )?;
+        }
+        if t.detect_multiplier != JUNOS_ISIS_DEFAULT_BFD_MULTIPLIER {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "{base} bfd-liveness-detection multiplier {}",
+                    t.detect_multiplier
+                ),
+                false,
+                false,
+            )?;
+        }
+    } else {
+        tree.add_child(
+            tree.root,
+            &format!("{base} bfd-liveness-detection minimum-interval 50"),
+            false,
+            false,
+        )?;
+    }
+    Ok(true)
+}
+
+fn emit_junos_isis_iface_timers(
+    tree: &mut Tree,
+    base: &str,
+    cfg: &IsisInterfaceConfig,
+) -> Result<bool, RenderError> {
+    let mut any = false;
+    for (lvl, val) in [
+        (1, cfg.hello_interval_l1_secs),
+        (2, cfg.hello_interval_l2_secs),
+    ] {
+        if let Some(h) = val {
+            tree.add_child(
+                tree.root,
+                &format!("{base} level {lvl} hello-interval {h}"),
+                false,
+                false,
+            )?;
+            any = true;
+        }
+    }
+    for (lvl, val) in [(1, cfg.hold_time_l1_secs), (2, cfg.hold_time_l2_secs)] {
+        if let Some(ht) = val {
+            tree.add_child(
+                tree.root,
+                &format!("{base} level {lvl} hold-time {ht}"),
+                false,
+                false,
+            )?;
+            any = true;
+        }
+    }
+    for (lvl, val) in [(1, cfg.priority_l1), (2, cfg.priority_l2)] {
+        if let Some(p) = val {
+            tree.add_child(
+                tree.root,
+                &format!("{base} level {lvl} priority {p}"),
+                false,
+                false,
+            )?;
+            any = true;
+        }
+    }
+    Ok(any)
 }
 
 // ---------------------------------------------------------------------------
@@ -7785,6 +8349,12 @@ fn lower_junos_ospf3_realm_tokens(
     if realm == "ipv6-unicast" {
         return crate::ipv6_routing_codecs::lower_junos_ospf3_tokens(realm_rest, model);
     }
+    let af = match realm {
+        "ipv4-unicast" => Ospfv3AddressFamily::Ipv4Unicast,
+        "ipv6-multicast" => Ospfv3AddressFamily::Ipv6Multicast,
+        _ => return false,
+    };
+    ensure_interface_for_ospf3_realm(realm_rest, model);
     let proc_id = format!("default:{realm}");
     let proc = if let Some(pos) = model
         .ospfv3_processes
@@ -7793,14 +8363,20 @@ fn lower_junos_ospf3_realm_tokens(
     {
         &mut model.ospfv3_processes[pos]
     } else {
-        model.ospfv3_processes.push(Ospfv3Process::new(&proc_id));
+        let mut p = Ospfv3Process::new(&proc_id);
+        p.address_family = af;
+        model.ospfv3_processes.push(p);
         let last = model.ospfv3_processes.len() - 1;
         &mut model.ospfv3_processes[last]
     };
+    proc.address_family = af;
     match realm_rest {
         ["router-id", rid_s] => {
             if let Ok(rid) = rid_s.parse::<Ipv4Addr>() {
                 proc.router_id = Some(rid);
+                true
+            } else {
+                false
             }
         }
         ["area", area_s, "stub"] => {
@@ -7813,6 +8389,9 @@ fn lower_junos_ospf3_realm_tokens(
                         nssa: false,
                     })
                     .stub = true;
+                true
+            } else {
+                false
             }
         }
         ["area", area_s, "nssa"] => {
@@ -7825,36 +8404,53 @@ fn lower_junos_ospf3_realm_tokens(
                         nssa: false,
                     })
                     .nssa = true;
+                true
+            } else {
+                false
             }
         }
         ["area", area_s, "interface", iface_name, tail @ ..] => {
-            if let Some(area_id) = parse_ospf_area(area_s) {
-                proc.areas.entry(area_id).or_insert(OspfArea {
-                    id: area_id,
-                    stub: false,
-                    nssa: false,
-                });
-                let is_passive = matches!(tail, ["passive"]);
-                if is_passive {
+            let Some(area_id) = parse_ospf_area(area_s) else {
+                return false;
+            };
+            proc.areas.entry(area_id).or_insert(OspfArea {
+                id: area_id,
+                stub: false,
+                nssa: false,
+            });
+            let cfg = proc
+                .interfaces
+                .entry((*iface_name).to_string())
+                .or_insert_with(|| Ospfv3InterfaceConfig::new(&proc_id, area_id));
+            cfg.area = area_id;
+            match tail {
+                [] => true,
+                ["passive"] => {
+                    cfg.passive = true;
                     proc.passive_interfaces.insert((*iface_name).to_string());
+                    true
                 }
-                let iface = ensure_interface(model, iface_name);
-                if iface.ospfv3.is_none() {
-                    let mut cfg = Ospfv3InterfaceConfig::new(&proc_id, area_id);
-                    cfg.passive = is_passive;
-                    if let ["metric", cost_s] = tail
-                        && let Ok(cost) = cost_s.parse::<u32>()
-                    {
+                ["metric", cost_s] => {
+                    if let Ok(cost) = cost_s.parse::<u32>() {
                         cfg.cost = Some(cost);
+                        true
+                    } else {
+                        false
                     }
-                    iface.ospfv3 = Some(cfg);
                 }
+                _ => false,
             }
         }
-        _ => {}
+        _ => false,
     }
-    // Keep `realm <realm>` lines in residual for lossless round-tripping (#8321).
-    false
+}
+
+fn ensure_interface_for_ospf3_realm(realm_rest: &[&str], model: &mut NeutralConfig) {
+    if let ["area", area_s, "interface", iface_name, ..] = realm_rest
+        && parse_ospf_area(area_s).is_some()
+    {
+        ensure_interface(model, iface_name);
+    }
 }
 
 fn finalize_aggregate_routes(

@@ -1087,9 +1087,12 @@ fn golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs() {
     eprintln!(
         "genDp.ref comparison => main_rib: golden={golden_main_rib_total} actual={actual_main_rib_total} | bgp_rib: golden={golden_bgp_best_total} actual={actual_bgp_rib_total}"
     );
+    // Note (LV#39): Batfish's pre-fix `genDp.ref` (315 routes) ignored OSPF MTU
+    // mismatches on `as2core2` (`mtu 1800/1600/1700` vs peer `1500` without
+    // `ip ospf mtu-ignore`). Matching real Cisco IOS hardware yields 238 main RIB routes.
     assert!(
-        actual_main_rib_total >= 250,
-        "expected >= 250 main RIB routes on example/live (golden={golden_main_rib_total}), got {actual_main_rib_total}"
+        actual_main_rib_total >= 230,
+        "expected >= 230 main RIB routes on example/live (golden={golden_main_rib_total}), got {actual_main_rib_total}"
     );
     assert!(
         actual_bgp_rib_total >= 60,

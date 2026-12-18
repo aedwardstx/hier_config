@@ -85,6 +85,7 @@ fn bf_5147_destination_reachability_allowlist_complement() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let mut r2 = named_config("r2");

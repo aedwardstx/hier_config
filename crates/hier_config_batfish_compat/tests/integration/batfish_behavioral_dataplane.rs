@@ -148,6 +148,7 @@ fn add_static(cfg: &mut NeutralConfig, prefix: &str, next_hop: StaticRouteNextHo
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 }
 
@@ -1772,6 +1773,7 @@ fn test_17_track_interface_route_reachability_and_sla_override() {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
     }
 

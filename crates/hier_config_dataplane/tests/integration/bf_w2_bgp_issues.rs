@@ -788,6 +788,7 @@ fn bf_6333_redistribution_bgp_only_match_clauses_fail_on_static() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     r1.model.prefix_lists.insert(
         "PL_STATIC".to_string(),

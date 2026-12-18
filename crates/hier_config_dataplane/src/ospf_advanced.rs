@@ -18,10 +18,11 @@ use std::sync::Arc;
 
 use hier_config_ir::vrf_leak::OspfAreaRange;
 use hier_config_ir::{
-    DEFAULT_OSPF_PRIORITY, DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralConfig, OspfAdvancedConfig,
-    OspfAreaType, OspfExternalMetricType, OspfNetworkType, OspfProcess, OspfRedistributePolicy,
-    OspfRedistributeSource, RoutePolicyContext, evaluate_route_policy_with_acls,
-    infer_ospf_router_id, is_loopback_interface_name, ospf_advanced_key,
+    DEFAULT_OSPF_PRIORITY, DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralConfig, NeutralInterface,
+    OspfAdvancedConfig, OspfAreaType, OspfExternalMetricType, OspfNetworkType, OspfProcess,
+    OspfRedistributePolicy, OspfRedistributeSource, RoutePolicyContext, RouteSourceProtocol,
+    evaluate_route_policy_with_acls, infer_ospf_router_id_for_process, is_loopback_interface_name,
+    ospf_advanced_key,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -81,180 +82,10 @@ pub const fn effective_ospf_max_metric_hop_cost(
     normal_cost
 }
 
-/// Control-plane protocol client bound to a BFD session (RFC 5880 / RFC 5882).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum BfdProtocolBinding {
-    /// OSPF / `OSPFv3` client.
-    Ospf,
-    /// IS-IS client.
-    Isis,
-    /// EIGRP client.
-    Eigrp,
-    /// BGP client.
-    Bgp,
-    /// Static route next-hop tracking client.
-    Static,
-}
-
-/// Vendor-independent BFD liveness detection timer parameters (RFC 5880).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct BfdTimers {
-    /// Desired minimum transmit interval in milliseconds (`> 0`).
-    pub desired_min_tx_ms: u32,
-    /// Required minimum receive interval in milliseconds (`> 0`).
-    pub required_min_rx_ms: u32,
-    /// Failure detection multiplier (`>= 1`; commonly `3`).
-    pub detect_multiplier: u8,
-    /// Whether BFD echo mode is enabled on this endpoint.
-    pub echo_mode: bool,
-}
-
-impl Default for BfdTimers {
-    fn default() -> Self {
-        Self {
-            desired_min_tx_ms: 50,
-            required_min_rx_ms: 50,
-            detect_multiplier: 3,
-            echo_mode: false,
-        }
-    }
-}
-
-impl BfdTimers {
-    /// Creates a [`BfdTimers`] configuration with explicit TX/RX intervals and multiplier.
-    #[must_use]
-    pub const fn new(
-        desired_min_tx_ms: u32,
-        required_min_rx_ms: u32,
-        detect_multiplier: u8,
-        echo_mode: bool,
-    ) -> Self {
-        Self {
-            desired_min_tx_ms,
-            required_min_rx_ms,
-            detect_multiplier,
-            echo_mode,
-        }
-    }
-
-    /// Creates a symmetric [`BfdTimers`] from a single `minimum_interval_ms` (e.g. Junos
-    /// `bfd-liveness-detection minimum-interval`) with default multiplier `3`.
-    #[must_use]
-    pub const fn from_minimum_interval(minimum_interval_ms: u32, multiplier: Option<u8>) -> Self {
-        Self {
-            desired_min_tx_ms: minimum_interval_ms,
-            required_min_rx_ms: minimum_interval_ms,
-            detect_multiplier: match multiplier {
-                Some(m) => m,
-                None => 3,
-            },
-            echo_mode: false,
-        }
-    }
-
-    /// Returns `true` if TX/RX intervals and detection multiplier are all non-zero.
-    #[must_use]
-    pub const fn is_valid(self) -> bool {
-        self.desired_min_tx_ms > 0 && self.required_min_rx_ms > 0 && self.detect_multiplier > 0
-    }
-}
-
-/// Named vendor-independent BFD timer/authentication profile (`bfd template` / `bfd profile`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct BfdProfile {
-    /// Profile or template name.
-    pub name: String,
-    /// Timer settings provided by this profile.
-    pub timers: BfdTimers,
-    /// Optional shared authentication key / keychain name.
-    pub authentication_key: Option<String>,
-}
-
-/// Negotiated bidirectional BFD session parameters per RFC 5880 §6.8.3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BfdNegotiatedSession {
-    /// Effective transmit interval from local to remote (`max(local.tx, remote.rx)`).
-    pub tx_local_to_remote_ms: u32,
-    /// Effective transmit interval from remote to local (`max(remote.tx, local.rx)`).
-    pub tx_remote_to_local_ms: u32,
-    /// Effective failure detection time on the local endpoint (`local.mult * tx_remote_to_local`).
-    pub local_detect_time_ms: u32,
-    /// Effective failure detection time on the remote endpoint (`remote.mult * tx_local_to_remote`).
-    pub remote_detect_time_ms: u32,
-    /// Whether both endpoints agree on echo mode.
-    pub echo_enabled: bool,
-}
-
-/// Reason two BFD endpoints cannot establish a compatible session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BfdCompatibilityError {
-    /// Local BFD timers have a zero interval or zero multiplier.
-    InvalidLocalTimers,
-    /// Remote BFD timers have a zero interval or zero multiplier.
-    InvalidRemoteTimers,
-    /// Endpoints are bound to different control-plane protocols.
-    ProtocolBindingMismatch,
-    /// Endpoints have mismatched BFD authentication keys.
-    AuthenticationMismatch,
-}
-
-/// Resolves effective [`BfdTimers`] with precedence: interface override -> named profile -> default.
-#[must_use]
-pub fn resolve_bfd_timers(
-    interface_override: Option<BfdTimers>,
-    profile: Option<&BfdProfile>,
-) -> BfdTimers {
-    interface_override
-        .or_else(|| profile.map(|p| p.timers))
-        .unwrap_or_default()
-}
-
-/// Validates compatibility and negotiates RFC 5880 §6.8.3 BFD session timers between two peers.
-///
-/// # Errors
-///
-/// Returns [`BfdCompatibilityError`] if either peer has invalid timers, mismatched protocol
-/// bindings, or mismatched authentication credentials.
-pub fn negotiate_bfd_session(
-    local_timers: BfdTimers,
-    local_protocol: BfdProtocolBinding,
-    local_auth: Option<&str>,
-    remote_timers: BfdTimers,
-    remote_protocol: BfdProtocolBinding,
-    remote_auth: Option<&str>,
-) -> Result<BfdNegotiatedSession, BfdCompatibilityError> {
-    if !local_timers.is_valid() {
-        return Err(BfdCompatibilityError::InvalidLocalTimers);
-    }
-    if !remote_timers.is_valid() {
-        return Err(BfdCompatibilityError::InvalidRemoteTimers);
-    }
-    if local_protocol != remote_protocol {
-        return Err(BfdCompatibilityError::ProtocolBindingMismatch);
-    }
-    if local_auth != remote_auth {
-        return Err(BfdCompatibilityError::AuthenticationMismatch);
-    }
-
-    let tx_local_to_remote_ms = local_timers
-        .desired_min_tx_ms
-        .max(remote_timers.required_min_rx_ms);
-    let tx_remote_to_local_ms = remote_timers
-        .desired_min_tx_ms
-        .max(local_timers.required_min_rx_ms);
-    let local_detect_time_ms =
-        tx_remote_to_local_ms.saturating_mul(u32::from(local_timers.detect_multiplier));
-    let remote_detect_time_ms =
-        tx_local_to_remote_ms.saturating_mul(u32::from(remote_timers.detect_multiplier));
-
-    Ok(BfdNegotiatedSession {
-        tx_local_to_remote_ms,
-        tx_remote_to_local_ms,
-        local_detect_time_ms,
-        remote_detect_time_ms,
-        echo_enabled: local_timers.echo_mode && remote_timers.echo_mode,
-    })
-}
+pub use hier_config_ir::bfd::{
+    BfdCompatibilityError, BfdNegotiatedSession, BfdProfile, BfdProtocolBinding, BfdTimers,
+    InterfaceBfdConfig, negotiate_bfd_session, resolve_bfd_timers,
+};
 
 /// Default external metric for `default-information originate` (Cisco IOS / Batfish).
 pub const OSPF_DEFAULT_ORIGINATE_METRIC: u32 = 1;
@@ -1385,6 +1216,7 @@ struct OspfIncomingAdjacency {
     effective_link_area_type: OspfAreaType,
     src_is_abr: bool,
     src_max_metric: bool,
+    src_max_metric_summary_lsa: Option<u32>,
     dst_cost: u32,
     egress_iface: Arc<str>,
     peer_ip: IpAddr,
@@ -1628,7 +1460,13 @@ fn populate_ospf_node_process(
         }
         if let Some(area) = ospf.area_for_interface(&iface.name, &iface.ipv4_addresses) {
             active_areas.insert(area);
-            let cost = ospf.cost_for_interface(&iface.name);
+            let base_cost = effective_ospf_interface_cost(model, ospf, adv, &iface.name);
+            let cost = if adv.is_some_and(|a| a.max_metric_router_lsa && a.max_metric_include_stub)
+            {
+                OSPF_MAX_METRIC_COST
+            } else {
+                base_cost
+            };
             let net_type = effective_network_type(adv, &iface.name);
             let conn_id = next_connected_id;
             next_connected_id = next_connected_id.saturating_add(1);
@@ -1660,6 +1498,21 @@ fn populate_ospf_node_process(
         seed_abr_default_routes(ospf, adv, &active_areas, &mut node.static_routes);
     }
 
+    apply_ospf_adv_node_flags(ospf, adv, node);
+
+    if let Some(rid) = effective_ospf_router_id(model, ospf) {
+        node.router_id = Some(node.router_id.map_or(rid, |cur| cur.max(rid)));
+    }
+    node.process_indices.push(proc_idx);
+    node.active_areas_per_proc.push(active_areas);
+    is_abr
+}
+
+fn apply_ospf_adv_node_flags(
+    ospf: &OspfProcess,
+    adv: Option<&OspfAdvancedConfig>,
+    node: &mut OspfNodeMeta,
+) {
     let has_redist = ospf.redistribute_connected
         || ospf.redistribute_static
         || adv.is_some_and(|a| {
@@ -1684,26 +1537,152 @@ fn populate_ospf_node_process(
         {
             node.suppresses_learned_default = true;
         }
+        if !a.area_ranges.is_empty() {
+            node.area_ranges.extend(a.area_ranges.iter().copied());
+            node.area_ranges
+                .sort_by_key(|x| Reverse(x.prefix.prefix_len()));
+        }
     }
-
-    if let Some(rid) = effective_ospf_router_id(model, ospf) {
-        node.router_id = Some(node.router_id.map_or(rid, |cur| cur.max(rid)));
-    }
-    if let Some(a) = adv
-        && !a.area_ranges.is_empty()
-    {
-        node.area_ranges.extend(a.area_ranges.iter().copied());
-        node.area_ranges
-            .sort_by_key(|x| Reverse(x.prefix.prefix_len()));
-    }
-
-    node.process_indices.push(proc_idx);
-    node.active_areas_per_proc.push(active_areas);
-    is_abr
 }
 
 fn effective_ospf_router_id(model: &NeutralConfig, ospf: &OspfProcess) -> Option<Ipv4Addr> {
-    infer_ospf_router_id(model, ospf)
+    infer_ospf_router_id_for_process(model, ospf)
+}
+
+const DEFAULT_IPV4_IP_MTU: u32 = 1500;
+const DEFAULT_BUNDLE_MEMBER_BW_KBPS: u64 = 1_000_000;
+
+fn effective_ospf_interface_cost(
+    model: &NeutralConfig,
+    ospf: &OspfProcess,
+    adv: Option<&OspfAdvancedConfig>,
+    iface_name: &str,
+) -> u32 {
+    let base_cost = ospf.cost_for_interface(iface_name);
+    let Some(&(fallback_cost, threshold_mbps_opt)) =
+        adv.and_then(|a| a.ospf_cost_fallback.get(iface_name))
+    else {
+        return base_cost;
+    };
+
+    let mut member_count = 0usize;
+    let mut any_member_down = false;
+    let mut active_kbps = 0u64;
+    for member in model.interfaces.values() {
+        if member.bundle_id.as_deref() == Some(iface_name) {
+            member_count += 1;
+            if member.enabled {
+                let bw = member
+                    .eigrp
+                    .as_ref()
+                    .and_then(|e| e.bandwidth_kbps)
+                    .map_or(DEFAULT_BUNDLE_MEMBER_BW_KBPS, u64::from);
+                active_kbps = active_kbps.saturating_add(bw);
+            } else {
+                any_member_down = true;
+            }
+        }
+    }
+
+    if member_count > 0 {
+        let bundle_bw_mbps = active_kbps / 1000;
+        let triggers = match threshold_mbps_opt {
+            Some(thresh) => bundle_bw_mbps <= thresh,
+            None => any_member_down || bundle_bw_mbps == 0,
+        };
+        if triggers {
+            return fallback_cost;
+        }
+        return base_cost;
+    }
+
+    if let Some(iface) = model.interfaces.get(iface_name) {
+        if !iface.enabled {
+            return fallback_cost;
+        }
+        if let Some(thresh) = threshold_mbps_opt
+            && let Some(bw_kbps) = iface
+                .eigrp
+                .as_ref()
+                .and_then(|e| e.bandwidth_kbps)
+                .map(u64::from)
+            && (bw_kbps / 1000) <= thresh
+        {
+            return fallback_cost;
+        }
+    }
+    base_cost
+}
+
+/// Resolves the active OSPF BFD timers and optional profile authentication key for `iface`
+/// when OSPF BFD is enabled (`#9736`).
+#[must_use]
+pub fn resolve_ospf_bfd_endpoint<'a>(
+    config: &'a NeutralConfig,
+    adv: Option<&'a OspfAdvancedConfig>,
+    iface: &'a NeutralInterface,
+) -> Option<(BfdTimers, Option<&'a str>)> {
+    let adv_cfg = adv?;
+    let ospf_if_bfd = adv_cfg.bfd_interfaces.get(&iface.name);
+    let enabled = ospf_if_bfd.map_or(adv_cfg.bfd_all_interfaces, |b| b.enabled);
+    if !enabled {
+        return None;
+    }
+    let iface_bfd = iface.bfd.as_ref().filter(|b| b.enabled);
+    let ospf_prof = ospf_if_bfd
+        .and_then(|ob| ob.profile.as_deref())
+        .and_then(|p| config.bfd_profiles.get(p));
+    let iface_prof = iface_bfd
+        .and_then(|ib| ib.profile.as_deref())
+        .and_then(|p| config.bfd_profiles.get(p));
+    let explicit_timers = ospf_if_bfd
+        .and_then(|ob| ob.timers)
+        .or_else(|| ospf_prof.map(|p| p.timers))
+        .or_else(|| iface_bfd.and_then(|ib| ib.timers));
+    let timers = resolve_bfd_timers(explicit_timers, iface_prof);
+    let auth_key = ospf_prof
+        .and_then(|pr| pr.authentication_key.as_deref())
+        .or_else(|| iface_prof.and_then(|pr| pr.authentication_key.as_deref()));
+    Some((timers, auth_key))
+}
+
+fn ospf_link_mtu_and_bfd_ok(
+    src_model: &NeutralConfig,
+    src_adv: Option<&OspfAdvancedConfig>,
+    src_if_name: &str,
+    dst_model: &NeutralConfig,
+    dst_adv: Option<&OspfAdvancedConfig>,
+    dst_if_name: &str,
+) -> bool {
+    let (Some(src_iface), Some(dst_iface)) = (
+        src_model.interfaces.get(src_if_name),
+        dst_model.interfaces.get(dst_if_name),
+    ) else {
+        return false;
+    };
+    let src_mtu = src_iface.mtu.unwrap_or(DEFAULT_IPV4_IP_MTU);
+    let dst_mtu = dst_iface.mtu.unwrap_or(DEFAULT_IPV4_IP_MTU);
+    let src_ignores_mtu = src_adv.is_some_and(|a| a.ospf_mtu_ignore.contains(src_if_name));
+    let dst_ignores_mtu = dst_adv.is_some_and(|a| a.ospf_mtu_ignore.contains(dst_if_name));
+    if (dst_mtu > src_mtu && !src_ignores_mtu) || (src_mtu > dst_mtu && !dst_ignores_mtu) {
+        return false;
+    }
+
+    let src_bfd = resolve_ospf_bfd_endpoint(src_model, src_adv, src_iface);
+    let dst_bfd = resolve_ospf_bfd_endpoint(dst_model, dst_adv, dst_iface);
+    match (src_bfd, dst_bfd) {
+        (None, None) => true,
+        (Some((t1, a1)), Some((t2, a2))) => negotiate_bfd_session(
+            t1,
+            BfdProtocolBinding::Ospf,
+            a1,
+            t2,
+            BfdProtocolBinding::Ospf,
+            a2,
+        )
+        .is_ok(),
+        (Some(_), None) | (None, Some(_)) => false,
+    }
 }
 
 fn populate_ospf_adjacencies(
@@ -1736,9 +1715,27 @@ fn populate_ospf_adjacencies(
         if src_area != dst_area {
             continue;
         }
+        if let (Some(src_rid), Some(dst_rid)) = (
+            infer_ospf_router_id_for_process(&src_dev.model, src_proc),
+            infer_ospf_router_id_for_process(&dst_dev.model, dst_proc),
+        ) && src_rid == dst_rid
+        {
+            continue;
+        }
 
         let src_adv = process_advanced(&src_dev.model, src_proc);
         let dst_adv = process_advanced(&dst_dev.model, dst_proc);
+
+        if !ospf_link_mtu_and_bfd_ok(
+            &src_dev.model,
+            src_adv,
+            &edge.node1.interface,
+            &dst_dev.model,
+            dst_adv,
+            &edge.node2.interface,
+        ) {
+            continue;
+        }
         let src_area_type = effective_area_type(src_proc, src_adv, src_area);
         let dst_area_type = effective_area_type(dst_proc, dst_adv, dst_area);
         // Stub / NSSA area flags must agree across the adjacency (RFC 2328 §10.5).
@@ -1786,6 +1783,7 @@ fn populate_ospf_adjacencies(
             effective_link_area_type,
             src_is_abr: is_abr_node[src_idx],
             src_max_metric: src_adv.is_some_and(|a| a.max_metric_router_lsa),
+            src_max_metric_summary_lsa: src_adv.and_then(|a| a.max_metric_summary_lsa),
             dst_cost,
             egress_iface: Arc::from(edge.node2.interface.as_str()),
             peer_ip: edge.ip1,
@@ -1821,6 +1819,14 @@ fn node_has_max_metric(snapshot: &NetworkSnapshot, node: &OspfNodeMeta) -> bool 
     node.process_indices.iter().any(|&proc_idx| {
         let ospf = &dev.model.ospf_processes[proc_idx];
         process_advanced(&dev.model, ospf).is_some_and(|a| a.max_metric_router_lsa)
+    })
+}
+
+fn node_max_metric_summary_lsa(snapshot: &NetworkSnapshot, node: &OspfNodeMeta) -> Option<u32> {
+    let dev = snapshot.devices().get(&node.device_name)?;
+    node.process_indices.iter().find_map(|&proc_idx| {
+        let ospf = &dev.model.ospf_processes[proc_idx];
+        process_advanced(&dev.model, ospf).and_then(|a| a.max_metric_summary_lsa)
     })
 }
 
@@ -1932,6 +1938,7 @@ fn collect_virtual_link_edges_for_node(
             backbone_by_vl[dst_idx] = true;
             backbone_by_vl[src_idx] = true;
             let src_max_metric = node_has_max_metric(snapshot, &nodes[src_idx]);
+            let src_max_metric_summary_lsa = node_max_metric_summary_lsa(snapshot, &nodes[src_idx]);
             for (egress_iface, peer_ip) in first_hops {
                 pending_edges.push((
                     dst_idx,
@@ -1941,6 +1948,7 @@ fn collect_virtual_link_edges_for_node(
                         effective_link_area_type: OspfAreaType::Normal,
                         src_is_abr: false,
                         src_max_metric,
+                        src_max_metric_summary_lsa,
                         dst_cost: vl_cost,
                         egress_iface,
                         peer_ip,
@@ -2119,7 +2127,11 @@ fn detect_ospf_stub_nodes(is_abr_node: &[bool], nodes: &mut [OspfNodeMeta]) {
         }
         let edge = &node.incoming_edges[0];
         let p = edge.src_idx;
-        if p == u || is_folded[p] || !nodes[p].area_ranges.is_empty() {
+        if p == u
+            || is_folded[p]
+            || !nodes[p].area_ranges.is_empty()
+            || edge.src_max_metric_summary_lsa.is_some()
+        {
             continue;
         }
         let non_transit = match outgoing_target[u] {
@@ -2684,11 +2696,25 @@ fn relax_ospf_node_chunk(
                         eff_route.cost = explicit_cost;
                     }
                 }
-                let hop_cost = if adj.src_max_metric && !r.locally_originated {
-                    OSPF_MAX_METRIC_COST
-                } else {
-                    adj.dst_cost
-                };
+                let is_abr_summary_crossing = adj.src_is_abr
+                    && r.area != adj.dst_area
+                    && (r.kind == OspfRouteKind::IntraArea
+                        || (r.kind == OspfRouteKind::InterArea
+                            && adj.dst_area != 0
+                            && r.area == 0));
+                if is_abr_summary_crossing
+                    && let Some(summary_cost) = adj.src_max_metric_summary_lsa
+                {
+                    eff_route.cost = summary_cost;
+                }
+                let hop_cost =
+                    if is_abr_summary_crossing && adj.src_max_metric_summary_lsa.is_some() {
+                        adj.dst_cost
+                    } else if adj.src_max_metric && !r.locally_originated {
+                        OSPF_MAX_METRIC_COST
+                    } else {
+                        adj.dst_cost
+                    };
                 let src_can_translate_nssa = r.nssa_type7 && src_nssa_areas.contains(&r.area);
                 let Some((new_kind, new_nssa_type7, new_cost, new_forwarder_cost)) =
                     evaluate_propagated_route(
@@ -3354,12 +3380,13 @@ fn seed_abr_default_routes(
         }
         let area_type = effective_area_type(ospf, adv, area_id);
         if area_type.auto_originates_abr_default() {
+            let summary_default_cost = adv.and_then(|a| a.max_metric_summary_lsa).unwrap_or(1);
             bucket.push((
                 default_prefix,
                 OspfRouteEntry {
                     area: area_id,
                     kind: OspfRouteKind::InterArea,
-                    cost: 1,
+                    cost: summary_default_cost,
                     forwarder_cost: 0,
                     nssa_type7: false,
                     next_hop: OspfNextHop::Discard,
@@ -3441,6 +3468,7 @@ fn seed_redistributed_routes(
         return;
     }
 
+    let mut seeded_prefixes: BTreeSet<IpPrefix> = BTreeSet::new();
     for route in vrf_rib.all_routes() {
         if route.prefix == default_prefix {
             continue;
@@ -3450,12 +3478,216 @@ fn seed_redistributed_routes(
             continue;
         };
 
-        let seed_metric = policy
-            .metric
-            .or_else(|| adv.and_then(|a| a.default_metric))
-            .unwrap_or(OSPF_DEFAULT_REDISTRIBUTE_METRIC);
+        let Some(final_metric) = eval_ospf_rib_route_redist_metric(config, adv, &policy, route)
+        else {
+            continue;
+        };
+
+        let kind = match policy.metric_type {
+            OspfExternalMetricType::E1 => OspfRouteKind::ExternalE1,
+            OspfExternalMetricType::E2 => OspfRouteKind::ExternalE2,
+        };
+        seeded_prefixes.insert(route.prefix);
+        push_ospf_seeded_external(
+            route.prefix,
+            kind,
+            final_metric,
+            &route.next_hop,
+            normal_area,
+            &nssa_areas,
+            bucket,
+        );
+    }
+
+    // LV#26: `redistribute eigrp <asn>` in OSPF also redistributes connected subnets on active
+    // interfaces participating in that EIGRP AS (even though they sit in the local RIB as Connected).
+    if let Some(adv_cfg) = adv {
+        seed_ospf_eigrp_connected_routes(
+            config,
+            ospf,
+            adv_cfg,
+            default_prefix,
+            normal_area,
+            &nssa_areas,
+            &mut seeded_prefixes,
+            bucket,
+        );
+    }
+}
+
+fn eval_ospf_rib_route_redist_metric(
+    config: &NeutralConfig,
+    adv: Option<&OspfAdvancedConfig>,
+    policy: &OspfRedistributePolicy,
+    route: &RibRoute,
+) -> Option<u32> {
+    let seed_metric = policy
+        .metric
+        .or_else(|| adv.and_then(|a| a.default_metric))
+        .unwrap_or(OSPF_DEFAULT_REDISTRIBUTE_METRIC);
+    let Some(rm_name) = &policy.route_map else {
+        return Some(seed_metric);
+    };
+    let pol = config.route_policies.get(rm_name)?;
+    let (src_proto, is_ext) = match route.protocol {
+        RouteProtocol::Connected => (Some(RouteSourceProtocol::Connected), false),
+        RouteProtocol::Static => (Some(RouteSourceProtocol::Static), false),
+        RouteProtocol::Ebgp | RouteProtocol::Ibgp => (Some(RouteSourceProtocol::Bgp), true),
+        RouteProtocol::EigrpInternal => (Some(RouteSourceProtocol::EigrpInternal), false),
+        RouteProtocol::EigrpExternal => (Some(RouteSourceProtocol::EigrpExternal), true),
+        _ => (None, false),
+    };
+    let mut ctx = RoutePolicyContext {
+        prefix: route.prefix,
+        local_preference: 100,
+        metric: route.metric,
+        as_path: Vec::new(),
+        communities: BTreeSet::new(),
+        next_hop: None,
+        origin: None,
+        tag: route.tag,
+        color: None,
+        color2: None,
+        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+        source_vrf: None,
+        next_hop_self: false,
+        protocol: None,
+        weight: None,
+        source_protocol: src_proto,
+        is_external_route: is_ext,
+    };
+    let before_metric = ctx.metric;
+    if !evaluate_route_policy_with_acls(
+        pol,
+        &mut ctx,
+        &config.prefix_lists,
+        &config.community_lists,
+        &config.as_path_lists,
+        &config.ipv4_acls,
+    ) {
+        return None;
+    }
+    if ctx.metric != before_metric
+        || pol
+            .statements
+            .iter()
+            .any(|s| s.set_metric == Some(before_metric))
+    {
+        Some(ctx.metric)
+    } else {
+        Some(seed_metric)
+    }
+}
+
+fn push_ospf_seeded_external(
+    prefix: IpPrefix,
+    kind: OspfRouteKind,
+    cost: u32,
+    nh: &RibNextHop,
+    normal_area: Option<u32>,
+    nssa_areas: &[u32],
+    bucket: &mut Vec<PrefixedOspfRoute>,
+) {
+    if let Some(area) = normal_area {
+        bucket.push((
+            prefix,
+            OspfRouteEntry {
+                area,
+                kind,
+                cost,
+                forwarder_cost: 0,
+                nssa_type7: false,
+                next_hop: OspfNextHop::Other(Box::new(nh.clone())),
+                locally_originated: true,
+            },
+        ));
+    }
+    for &nssa_area in nssa_areas {
+        bucket.push((
+            prefix,
+            OspfRouteEntry {
+                area: nssa_area,
+                kind,
+                cost,
+                forwarder_cost: 0,
+                nssa_type7: true,
+                next_hop: OspfNextHop::Other(Box::new(nh.clone())),
+                locally_originated: true,
+            },
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_ospf_eigrp_connected_routes(
+    config: &NeutralConfig,
+    ospf: &OspfProcess,
+    adv_cfg: &OspfAdvancedConfig,
+    default_prefix: IpPrefix,
+    normal_area: Option<u32>,
+    nssa_areas: &[u32],
+    seeded_prefixes: &mut BTreeSet<IpPrefix>,
+    bucket: &mut Vec<PrefixedOspfRoute>,
+) {
+    for (&src_asn, policy) in &adv_cfg.redistribute_eigrp {
+        if !policy.enabled {
+            continue;
+        }
+        for eigrp_proc in &config.eigrp_processes {
+            if eigrp_proc.vrf != ospf.vrf || eigrp_proc.asn != src_asn {
+                continue;
+            }
+            for iface in config.interfaces.values() {
+                if !crate::eigrp_rip::interface_matches_eigrp_process(iface, eigrp_proc)
+                    || ospf
+                        .area_for_interface(&iface.name, &iface.ipv4_addresses)
+                        .is_some()
+                {
+                    continue;
+                }
+                seed_ospf_eigrp_iface_prefixes(
+                    config,
+                    iface,
+                    policy,
+                    adv_cfg,
+                    default_prefix,
+                    normal_area,
+                    nssa_areas,
+                    seeded_prefixes,
+                    bucket,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_ospf_eigrp_iface_prefixes(
+    config: &NeutralConfig,
+    iface: &NeutralInterface,
+    policy: &OspfRedistributePolicy,
+    adv_cfg: &OspfAdvancedConfig,
+    default_prefix: IpPrefix,
+    normal_area: Option<u32>,
+    nssa_areas: &[u32],
+    seeded_prefixes: &mut BTreeSet<IpPrefix>,
+    bucket: &mut Vec<PrefixedOspfRoute>,
+) {
+    let seed_metric = policy
+        .metric
+        .or(adv_cfg.default_metric)
+        .unwrap_or(OSPF_DEFAULT_REDISTRIBUTE_METRIC);
+    let kind = match policy.metric_type {
+        OspfExternalMetricType::E1 => OspfRouteKind::ExternalE1,
+        OspfExternalMetricType::E2 => OspfRouteKind::ExternalE2,
+    };
+    for addr in &iface.ipv4_addresses {
+        let prefix = IpPrefix::V4(addr.canonical());
+        if prefix == default_prefix || !seeded_prefixes.insert(prefix) {
+            continue;
+        }
         let mut ctx = RoutePolicyContext {
-            prefix: route.prefix,
+            prefix,
             local_preference: 100,
             metric: seed_metric,
             as_path: Vec::new(),
@@ -3470,6 +3702,8 @@ fn seed_redistributed_routes(
             next_hop_self: false,
             protocol: None,
             weight: None,
+            source_protocol: Some(RouteSourceProtocol::EigrpInternal),
+            is_external_route: false,
         };
         if let Some(rm_name) = &policy.route_map {
             let Some(pol) = config.route_policies.get(rm_name) else {
@@ -3486,36 +3720,33 @@ fn seed_redistributed_routes(
                 continue;
             }
         }
-
-        let kind = match policy.metric_type {
-            OspfExternalMetricType::E1 => OspfRouteKind::ExternalE1,
-            OspfExternalMetricType::E2 => OspfRouteKind::ExternalE2,
+        let nh = RibNextHop::Connected {
+            interface: iface.name.clone(),
         };
-
         if let Some(area) = normal_area {
             bucket.push((
-                route.prefix,
+                prefix,
                 OspfRouteEntry {
                     area,
                     kind,
                     cost: ctx.metric,
                     forwarder_cost: 0,
                     nssa_type7: false,
-                    next_hop: OspfNextHop::Other(Box::new(route.next_hop.clone())),
+                    next_hop: OspfNextHop::Other(Box::new(nh.clone())),
                     locally_originated: true,
                 },
             ));
         }
-        for &nssa_area in &nssa_areas {
+        for &nssa_area in nssa_areas {
             bucket.push((
-                route.prefix,
+                prefix,
                 OspfRouteEntry {
                     area: nssa_area,
                     kind,
                     cost: ctx.metric,
                     forwarder_cost: 0,
                     nssa_type7: true,
-                    next_hop: OspfNextHop::Other(Box::new(route.next_hop.clone())),
+                    next_hop: OspfNextHop::Other(Box::new(nh.clone())),
                     locally_originated: true,
                 },
             ));
@@ -3589,6 +3820,8 @@ fn seed_default_information_originate(
         next_hop_self: false,
         protocol: None,
         weight: None,
+        source_protocol: None,
+        is_external_route: false,
     };
     if let Some(rm_name) = &def_cfg.route_map {
         let Some(pol) = config.route_policies.get(rm_name) else {
@@ -3720,7 +3953,9 @@ fn find_active_ospf_iface<'a>(
             if ospf.is_interface_passive(iface_name) {
                 return None;
             }
-            return Some((ospf, area, ospf.cost_for_interface(iface_name)));
+            let adv = process_advanced(config, ospf);
+            let cost = effective_ospf_interface_cost(config, ospf, adv, iface_name);
+            return Some((ospf, area, cost));
         }
     }
     None
@@ -3856,6 +4091,7 @@ mod tests {
                 effective_link_area_type: OspfAreaType::Normal,
                 src_is_abr: false,
                 src_max_metric: false,
+                src_max_metric_summary_lsa: None,
                 dst_cost: 10,
                 egress_iface: Arc::from(format!("Ethernet{i}")),
                 peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, i + 1)),
@@ -4140,6 +4376,7 @@ mod tests {
                 effective_link_area_type: OspfAreaType::Normal,
                 src_is_abr: false,
                 src_max_metric: false,
+                src_max_metric_summary_lsa: None,
                 dst_cost,
                 egress_iface: Arc::from(iface),
                 peer_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, peer_octet)),
@@ -4422,6 +4659,7 @@ mod tests {
             effective_link_area_type: OspfAreaType::Normal,
             src_is_abr,
             src_max_metric,
+            src_max_metric_summary_lsa: None,
             dst_cost,
             egress_iface: Arc::from(iface),
             peer_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, octet)),
@@ -4621,6 +4859,7 @@ mod tests {
             effective_link_area_type: OspfAreaType::Normal,
             src_is_abr: false,
             src_max_metric: false,
+            src_max_metric_summary_lsa: None,
             dst_cost: 10,
             egress_iface: Arc::from("eth0"),
             peer_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, octet)),

@@ -104,7 +104,9 @@ pub use ipv6_routing::{
     Ospfv3Tables, compute_ospfv3_adjacencies, is_ipv6_link_local,
 };
 pub use isis::{
-    IsisAdjacency, IsisInterfaceBinding, compute_isis_adjacencies, resolve_isis_interface_binding,
+    DEFAULT_ISIS_PRIORITY, IsisAdjacency, IsisInterfaceBinding, compute_isis_adjacencies,
+    compute_isis_hold_time_secs, effective_isis_priority, evaluate_isis_bfd_compatibility,
+    resolve_isis_bfd_endpoint, resolve_isis_interface_binding,
 };
 pub use linux_tc::{
     DEFAULT_PACKET_TTL, LinuxPolicyDecision, PacketMeta, TcFilterOutcome, TcQosClassification,
@@ -1099,6 +1101,7 @@ fn interface_routing_equal(
         && a.static_arp_entries == b.static_arp_entries
         && a.bandwidth_kbps == b.bandwidth_kbps
         && a.peer_interface == b.peer_interface
+        && a.bfd == b.bfd
 }
 
 fn routing_referenced_acls_equal(
@@ -1204,7 +1207,8 @@ fn neutral_config_igp_equal(
         && a.rib_groups == b.rib_groups;
     let other_igp_ok = a.isis_processes == b.isis_processes
         && a.eigrp_processes == b.eigrp_processes
-        && a.rip_processes == b.rip_processes;
+        && a.rip_processes == b.rip_processes
+        && a.bfd_profiles == b.bfd_profiles;
     ospf_ok && other_igp_ok
 }
 

@@ -57,6 +57,7 @@ fn build_ipv4_leaf_spine_vxlan_snapshot(
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
     }
     let mut l1_vni = VxlanVniConfig::l2(10_010, 10);
@@ -94,6 +95,7 @@ fn build_ipv4_leaf_spine_vxlan_snapshot(
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     spine.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.into(),
@@ -107,6 +109,7 @@ fn build_ipv4_leaf_spine_vxlan_snapshot(
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let mut leaf2 = NeutralConfig::new();
@@ -135,6 +138,7 @@ fn build_ipv4_leaf_spine_vxlan_snapshot(
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let mut l2_vni = VxlanVniConfig::l2(10_010, 10);
     l2_vni.source_interface = Some("Loopback0".into());
@@ -312,6 +316,7 @@ fn test_vxlan_9190_underlay_ipv6_70_byte_overhead_and_mtu_check() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let mut l1_vni = VxlanVniConfig::l2(20_020, 20);
     l1_vni.source_interface = Some("Loopback0".into());
@@ -347,6 +352,7 @@ fn test_vxlan_9190_underlay_ipv6_70_byte_overhead_and_mtu_check() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let mut l2_vni = VxlanVniConfig::l2(20_020, 20);
     l2_vni.source_interface = Some("Loopback0".into());

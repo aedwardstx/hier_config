@@ -488,6 +488,11 @@ router isis CORE
     assert_eq!(gi0.network_type, Some(IsisNetworkType::PointToPoint));
     assert_eq!(gi0.level, Some(IsisLevel::Level2));
     assert_eq!(gi0.metric_l2, Some(50));
+    assert!(
+        ir.residual.is_empty(),
+        "xr_10136 must lower with zero residual, got: {:?}",
+        ir.residual.leaf_lineages()
+    );
 
     assert_strict_roundtrip(Platform::CiscoXr, &ir);
 }

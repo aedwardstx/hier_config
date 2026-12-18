@@ -75,6 +75,7 @@ fn make_static(
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     }
 }
 

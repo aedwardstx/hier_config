@@ -1413,6 +1413,7 @@ mod tests {
                     as_path: Vec::new(),
                     color: None,
                     color2: None,
+                    no_resolve: false,
                 });
             }
             snap = snap.with_device(format!("leaf-{i}"), NeutralDeviceConfig::from_model(leaf));

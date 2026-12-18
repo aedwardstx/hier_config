@@ -308,6 +308,7 @@ mod tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
 
         let mut r_z = NeutralConfig::new();

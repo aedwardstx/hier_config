@@ -9,10 +9,11 @@ use std::net::Ipv4Addr;
 use hier_config_core::{NodeId, Tree};
 use hier_config_ir::vrf_leak::{OspfAreaRange, OspfVirtualLink};
 use hier_config_ir::{
-    ConsumedNodes, DEFAULT_VRF, Ipv4Prefix, NeutralConfig, NeutralVrf, OspfAdvancedConfig,
-    OspfArea, OspfAreaType, OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType,
-    OspfProcess, OspfRedistributePolicy, OspfRedistributeSource, RenderError, RibGroup,
-    StructureId, StructureKind, StructureRef, VrfLeakConfig, ospf_advanced_key, parse_ospf_area,
+    BfdProfile, BfdTimers, ConsumedNodes, DEFAULT_VRF, InterfaceBfdConfig, Ipv4Prefix,
+    NeutralConfig, NeutralInterface, NeutralVrf, OspfAdvancedConfig, OspfArea, OspfAreaType,
+    OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType, OspfProcess,
+    OspfRedistributePolicy, OspfRedistributeSource, RenderError, RibGroup, StructureId,
+    StructureKind, StructureRef, VrfLeakConfig, ospf_advanced_key, parse_ospf_area,
 };
 
 fn subnet_mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
@@ -272,11 +273,13 @@ pub fn lower_ios_eos_ospf_advanced_child(
                     idx += 1;
                 }
                 "summary-lsa" => {
-                    let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u32>().ok()) else {
-                        return false;
-                    };
-                    summary_lsa = Some(val);
-                    idx += 2;
+                    if let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u32>().ok()) {
+                        summary_lsa = Some(val);
+                        idx += 2;
+                    } else {
+                        summary_lsa = Some(16_711_680);
+                        idx += 1;
+                    }
                 }
                 _ => return false,
             }
@@ -285,6 +288,11 @@ pub fn lower_ios_eos_ospf_advanced_child(
         adv.max_metric_router_lsa = true;
         adv.max_metric_include_stub = include_stub;
         adv.max_metric_summary_lsa = summary_lsa;
+        return true;
+    }
+
+    if child == "bfd all-interfaces" {
+        ensure_ospf_advanced(model, proc).bfd_all_interfaces = true;
         return true;
     }
 
@@ -434,9 +442,9 @@ fn lower_ospf_redistribute(
     let Some(&src_tok) = tokens.first() else {
         return false;
     };
-    let (source, mut idx) = match src_tok {
-        "connected" => (OspfRedistributeSource::Connected, 1),
-        "static" => (OspfRedistributeSource::Static, 1),
+    let (source, eigrp_asn, mut idx) = match src_tok {
+        "connected" | "direct" => (Some(OspfRedistributeSource::Connected), None, 1),
+        "static" => (Some(OspfRedistributeSource::Static), None, 1),
         "bgp" => {
             // Optional ASN token after `redistribute bgp` (e.g. `redistribute bgp 65001 subnets`)
             let next_idx = if tokens.get(1).is_some_and(|t| t.parse::<u32>().is_ok()) {
@@ -444,7 +452,13 @@ fn lower_ospf_redistribute(
             } else {
                 1
             };
-            (OspfRedistributeSource::Bgp, next_idx)
+            (Some(OspfRedistributeSource::Bgp), None, next_idx)
+        }
+        "eigrp" => {
+            let Some(asn) = tokens.get(1).and_then(|t| t.parse::<u32>().ok()) else {
+                return false;
+            };
+            (None, Some(asn), 2)
         }
         _ => return false,
     };
@@ -493,6 +507,17 @@ fn lower_ospf_redistribute(
             _ => return false,
         }
     }
+
+    if let Some(asn) = eigrp_asn {
+        ensure_ospf_advanced(model, proc)
+            .redistribute_eigrp
+            .insert(asn, policy);
+        return true;
+    }
+
+    let Some(source) = source else {
+        return false;
+    };
 
     match source {
         OspfRedistributeSource::Connected => proc.redistribute_connected = true,
@@ -546,11 +571,19 @@ pub fn lower_ios_eos_ospf_interface_network_types(
             let dead_interval = child
                 .strip_prefix("ip ospf dead-interval ")
                 .and_then(|s| s.trim().parse::<u16>().ok());
+            let is_mtu_ignore = child == "ip ospf mtu-ignore";
+            let ospf_bfd = match child {
+                "ip ospf bfd" => Some(true),
+                "ip ospf bfd disable" => Some(false),
+                _ => None,
+            };
             if net_type.is_none()
                 && !is_non_broadcast
                 && priority.is_none()
                 && hello_interval.is_none()
                 && dead_interval.is_none()
+                && !is_mtu_ignore
+                && ospf_bfd.is_none()
             {
                 continue;
             }
@@ -585,6 +618,19 @@ pub fn lower_ios_eos_ospf_interface_network_types(
                 }
                 if let Some(dead) = dead_interval {
                     adv.ospf_dead_interval.insert(iface_name.clone(), dead);
+                }
+                if is_mtu_ignore {
+                    adv.ospf_mtu_ignore.insert(iface_name.clone());
+                }
+                if let Some(enabled) = ospf_bfd {
+                    adv.bfd_interfaces.insert(
+                        iface_name.clone(),
+                        InterfaceBfdConfig {
+                            enabled,
+                            timers: None,
+                            profile: None,
+                        },
+                    );
                 }
                 consumed.mark(child_id);
             }
@@ -645,8 +691,26 @@ pub fn emit_ios_eos_ospf_advanced_children(
             }
             tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
         }
+        if a.bfd_all_interfaces {
+            tree.add_child(
+                ospf_id,
+                "bfd all-interfaces",
+                check_idempotency,
+                check_idempotency,
+            )?;
+        }
     }
 
+    emit_ios_eos_ospf_redistribute_lines(tree, ospf_id, proc, adv, check_idempotency)
+}
+
+fn emit_ios_eos_ospf_redistribute_lines(
+    tree: &mut Tree,
+    ospf_id: NodeId,
+    proc: &OspfProcess,
+    adv: Option<&OspfAdvancedConfig>,
+    check_idempotency: bool,
+) -> Result<(), RenderError> {
     emit_redistribute_line(
         tree,
         ospf_id,
@@ -671,6 +735,20 @@ pub fn emit_ios_eos_ospf_advanced_children(
         && bgp_pol.enabled
     {
         emit_redistribute_line(tree, ospf_id, "bgp", true, Some(bgp_pol), check_idempotency)?;
+    }
+    if let Some(a) = adv {
+        for (&asn, eigrp_pol) in &a.redistribute_eigrp {
+            if eigrp_pol.enabled {
+                emit_redistribute_line(
+                    tree,
+                    ospf_id,
+                    &format!("eigrp {asn}"),
+                    true,
+                    Some(eigrp_pol),
+                    check_idempotency,
+                )?;
+            }
+        }
     }
 
     Ok(())
@@ -863,6 +941,24 @@ pub fn emit_ios_eos_interface_ospf_network_type(
                 check_idempotency,
                 check_idempotency,
             )?;
+            emitted_any = true;
+        }
+        if adv.ospf_mtu_ignore.contains(iface_name) {
+            tree.add_child(
+                iface_id,
+                "ip ospf mtu-ignore",
+                check_idempotency,
+                check_idempotency,
+            )?;
+            emitted_any = true;
+        }
+        if let Some(bfd_cfg) = adv.bfd_interfaces.get(iface_name) {
+            let line = if bfd_cfg.enabled {
+                "ip ospf bfd"
+            } else {
+                "ip ospf bfd disable"
+            };
+            tree.add_child(iface_id, line, check_idempotency, check_idempotency)?;
             emitted_any = true;
         }
         if emitted_any {
@@ -1515,6 +1611,358 @@ pub fn emit_junos_ospf_advanced(
     }
     if adv.max_metric_router_lsa {
         tree.add_child(tree.root, "set protocols ospf overload", false, false)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Vendor-independent BFD codecs (`bfd-template single-hop`, interface `bfd`) (#9736)
+// ---------------------------------------------------------------------------
+
+/// Lowers top-level `bfd-template single-hop <name>` (and EOS `bfd` -> `profile <name>`)
+/// plus per-interface `bfd interval ...` / `bfd template ...` / `isis bfd` statements.
+pub fn lower_ios_eos_bfd_templates_and_interfaces(
+    tree: &Tree,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+    canonicalize_iface: fn(&str) -> String,
+) {
+    for top_id in tree.arena[tree.root].children.iter() {
+        let top_text = tree.arena[top_id].text.trim();
+        if let Some(name_raw) = top_text.strip_prefix("bfd-template single-hop ") {
+            let name = name_raw.trim();
+            if !name.is_empty() && !name.contains(char::is_whitespace) {
+                lower_single_bfd_profile_node(tree, top_id, name, model, consumed);
+            }
+        } else if top_text == "bfd" {
+            let mut all_ok = false;
+            for cid in tree.arena[top_id].children.iter() {
+                let ctext = tree.arena[cid].text.trim();
+                if let Some(pname) = ctext.strip_prefix("profile ") {
+                    let pname = pname.trim();
+                    if !pname.is_empty() && !pname.contains(char::is_whitespace) {
+                        lower_single_bfd_profile_node(tree, cid, pname, model, consumed);
+                        all_ok = true;
+                    }
+                }
+            }
+            if all_ok
+                && tree.arena[top_id]
+                    .children
+                    .iter()
+                    .all(|cid| consumed.is_consumed(cid))
+            {
+                consumed.mark(top_id);
+            }
+        } else if let Some(raw_ifname) = top_text.strip_prefix("interface ") {
+            let iface_name = canonicalize_iface(raw_ifname.trim());
+            if !iface_name.is_empty() {
+                lower_interface_bfd_children(tree, top_id, &iface_name, model, consumed);
+            }
+        }
+    }
+}
+
+fn lower_single_bfd_profile_node(
+    tree: &Tree,
+    node_id: NodeId,
+    name: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let mut timers = BfdTimers::default();
+    let mut auth_key: Option<String> = None;
+    let mut all_ok = true;
+
+    for cid in tree.arena[node_id].children.iter() {
+        let line = tree.arena[cid].text.trim();
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        let ok = match toks.as_slice() {
+            [
+                "interval",
+                "min-tx",
+                tx_s,
+                "min-rx",
+                rx_s,
+                "multiplier",
+                m_s,
+            ]
+            | [
+                "interval",
+                tx_s,
+                "min-rx" | "min_rx",
+                rx_s,
+                "multiplier",
+                m_s,
+            ] => {
+                if let (Ok(tx), Ok(rx), Ok(m)) =
+                    (tx_s.parse::<u32>(), rx_s.parse::<u32>(), m_s.parse::<u8>())
+                {
+                    timers.desired_min_tx_ms = tx;
+                    timers.required_min_rx_ms = rx;
+                    timers.detect_multiplier = m;
+                    true
+                } else {
+                    false
+                }
+            }
+            [
+                "interval",
+                "microseconds",
+                "min-tx",
+                tx_us_s,
+                "min-rx",
+                rx_us_s,
+                "multiplier",
+                m_s,
+            ] => {
+                if let (Ok(tx_us), Ok(rx_us), Ok(m)) = (
+                    tx_us_s.parse::<u32>(),
+                    rx_us_s.parse::<u32>(),
+                    m_s.parse::<u8>(),
+                ) {
+                    timers.desired_min_tx_ms = (tx_us / 1000).max(1);
+                    timers.required_min_rx_ms = (rx_us / 1000).max(1);
+                    timers.detect_multiplier = m;
+                    true
+                } else {
+                    false
+                }
+            }
+            ["echo"] => {
+                timers.echo_mode = true;
+                true
+            }
+            ["no", "echo"] => {
+                timers.echo_mode = false;
+                true
+            }
+            ["authentication", _, "keychain", key_name]
+            | ["authentication", "keychain", key_name] => {
+                auth_key = Some((*key_name).to_string());
+                true
+            }
+            _ => false,
+        };
+        if ok {
+            consumed.mark(cid);
+        } else {
+            all_ok = false;
+        }
+    }
+
+    let sid = StructureId::new(StructureKind::BfdProfile, name);
+    model.defined_structures.insert(sid.clone());
+    consumed.record_definition(sid, node_id);
+    if all_ok {
+        consumed.mark(node_id);
+    }
+    model.bfd_profiles.insert(
+        name.to_string(),
+        BfdProfile {
+            name: name.to_string(),
+            timers,
+            authentication_key: auth_key,
+        },
+    );
+}
+
+fn lower_interface_bfd_children(
+    tree: &Tree,
+    iface_id: NodeId,
+    iface_name: &str,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    let mut bfd_cfg: Option<InterfaceBfdConfig> =
+        model.interfaces.get(iface_name).and_then(|i| i.bfd.clone());
+    let mut isis_bfd: Option<bool> = None;
+    let mut bfd_refs: Vec<StructureRef> = Vec::new();
+
+    for cid in tree.arena[iface_id].children.iter() {
+        let line = tree.arena[cid].text.trim();
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        let ok = match toks.as_slice() {
+            [
+                "bfd",
+                "interval",
+                tx_s,
+                "min_rx" | "min-rx",
+                rx_s,
+                "multiplier",
+                m_s,
+            ] => {
+                if let (Ok(tx), Ok(rx), Ok(m)) =
+                    (tx_s.parse::<u32>(), rx_s.parse::<u32>(), m_s.parse::<u8>())
+                {
+                    let cfg = bfd_cfg.get_or_insert(InterfaceBfdConfig {
+                        enabled: true,
+                        timers: None,
+                        profile: None,
+                    });
+                    let prev_echo = cfg.timers.is_some_and(|t| t.echo_mode);
+                    cfg.enabled = true;
+                    cfg.timers = Some(BfdTimers::new(tx, rx, m, prev_echo));
+                    true
+                } else {
+                    false
+                }
+            }
+            ["bfd", "template" | "profile", prof_name] => {
+                let cfg = bfd_cfg.get_or_insert(InterfaceBfdConfig {
+                    enabled: true,
+                    timers: None,
+                    profile: None,
+                });
+                cfg.enabled = true;
+                cfg.profile = Some((*prof_name).to_string());
+                bfd_refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::BfdProfile, *prof_name),
+                    context: format!("interface {iface_name} bfd template"),
+                    line_text: Some(line.to_string()),
+                });
+                true
+            }
+            ["bfd", "echo"] => {
+                let cfg = bfd_cfg.get_or_insert(InterfaceBfdConfig {
+                    enabled: true,
+                    timers: None,
+                    profile: None,
+                });
+                let mut t = cfg.timers.unwrap_or_default();
+                t.echo_mode = true;
+                cfg.timers = Some(t);
+                true
+            }
+            ["no", "bfd", "echo"] => {
+                if let Some(cfg) = &mut bfd_cfg
+                    && let Some(t) = &mut cfg.timers
+                {
+                    t.echo_mode = false;
+                }
+                true
+            }
+            ["isis", "bfd"] => {
+                isis_bfd = Some(true);
+                true
+            }
+            ["isis", "bfd", "disable"] | ["no", "isis", "bfd"] => {
+                isis_bfd = Some(false);
+                true
+            }
+            _ => false,
+        };
+        if ok {
+            consumed.mark(cid);
+        }
+    }
+
+    model.structure_references.extend(bfd_refs);
+    if (bfd_cfg.is_some() || isis_bfd.is_some())
+        && let Some(iface) = model.interfaces.get_mut(iface_name)
+    {
+        if let Some(cfg) = bfd_cfg {
+            iface.bfd = Some(cfg);
+        }
+        if let Some(enabled) = isis_bfd {
+            let isis_cfg = iface.isis.get_or_insert_default();
+            isis_cfg.bfd = Some(InterfaceBfdConfig {
+                enabled,
+                timers: None,
+                profile: None,
+            });
+        }
+    }
+}
+
+/// Emits top-level `bfd-template single-hop <name>` stanzas for IOS/EOS.
+///
+/// # Errors
+///
+/// Propagates [`RenderError`] if tree insertion fails.
+pub fn emit_ios_eos_bfd_templates(
+    tree: &mut Tree,
+    model: &NeutralConfig,
+    check_idempotency: bool,
+) -> Result<(), RenderError> {
+    for prof in model.bfd_profiles.values() {
+        let header_id = tree.add_child(
+            tree.root,
+            &format!("bfd-template single-hop {}", prof.name),
+            check_idempotency,
+            check_idempotency,
+        )?;
+        let t = prof.timers;
+        tree.add_child(
+            header_id,
+            &format!(
+                "interval min-tx {} min-rx {} multiplier {}",
+                t.desired_min_tx_ms, t.required_min_rx_ms, t.detect_multiplier
+            ),
+            check_idempotency,
+            check_idempotency,
+        )?;
+        if t.echo_mode {
+            tree.add_child(header_id, "echo", check_idempotency, check_idempotency)?;
+        }
+        if let Some(key) = &prof.authentication_key {
+            tree.add_child(
+                header_id,
+                &format!("authentication sha-1 keychain {key}"),
+                check_idempotency,
+                check_idempotency,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Emits interface `bfd interval ...` / `bfd template ...` / `isis bfd` lines for IOS/EOS.
+///
+/// # Errors
+///
+/// Propagates [`RenderError`] if tree insertion fails.
+pub fn emit_ios_eos_interface_bfd(
+    tree: &mut Tree,
+    iface_id: NodeId,
+    iface: &NeutralInterface,
+    check_idempotency: bool,
+) -> Result<(), RenderError> {
+    if let Some(bfd) = &iface.bfd
+        && bfd.enabled
+    {
+        if let Some(prof) = &bfd.profile {
+            tree.add_child(
+                iface_id,
+                &format!("bfd template {prof}"),
+                check_idempotency,
+                check_idempotency,
+            )?;
+        }
+        if let Some(t) = bfd.timers {
+            tree.add_child(
+                iface_id,
+                &format!(
+                    "bfd interval {} min_rx {} multiplier {}",
+                    t.desired_min_tx_ms, t.required_min_rx_ms, t.detect_multiplier
+                ),
+                check_idempotency,
+                check_idempotency,
+            )?;
+            if t.echo_mode {
+                tree.add_child(iface_id, "bfd echo", check_idempotency, check_idempotency)?;
+            }
+        }
+    }
+    if let Some(isis) = &iface.isis
+        && let Some(isis_bfd) = &isis.bfd
+    {
+        let line = if isis_bfd.enabled {
+            "isis bfd"
+        } else {
+            "isis bfd disable"
+        };
+        tree.add_child(iface_id, line, check_idempotency, check_idempotency)?;
     }
     Ok(())
 }

@@ -537,6 +537,7 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     fw1.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
@@ -550,6 +551,7 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let mut r_dst = NeutralConfig::new();
@@ -708,6 +710,7 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     gw.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
@@ -721,6 +724,7 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     // DNAT66 on ingress eth0: 2001:db8:100::/64 -> 2001:db8:200::/64

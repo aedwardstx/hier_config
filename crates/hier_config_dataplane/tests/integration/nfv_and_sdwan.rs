@@ -74,6 +74,7 @@ fn build_r_a_and_r_z() -> (NeutralDeviceConfig, NeutralDeviceConfig) {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let mut r_z = NeutralConfig::new();
@@ -100,6 +101,7 @@ fn build_r_a_and_r_z() -> (NeutralDeviceConfig, NeutralDeviceConfig) {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     (

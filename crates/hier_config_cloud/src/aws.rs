@@ -1129,6 +1129,20 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
     for vpc in &aws.vpcs {
         let mut m = NeutralConfig::new();
         m.hostname = Some(vpc.vpc_id.clone());
+        for v_pfx in vpc_def_prefixes(vpc) {
+            m.static_routes.push(StaticRoute {
+                vrf: DEFAULT_VRF.to_string(),
+                prefix: IpPrefix::V4(v_pfx),
+                next_hop: StaticRouteNextHop::Discard,
+                admin_distance: Some(250),
+                tag: None,
+                track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
+                no_resolve: false,
+            });
+        }
         vpc_models.insert(vpc.vpc_id.clone(), m);
     }
 
@@ -1290,6 +1304,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                     as_path: Vec::new(),
                     color: None,
                     color2: None,
+                    no_resolve: false,
                 });
             }
             lb_m.lb_pools.insert(pool_name, pool);
@@ -1327,6 +1342,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
         }
         for vpc_id in &igw.vpc_ids {
@@ -1348,6 +1364,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                         as_path: Vec::new(),
                         color: None,
                         color2: None,
+                        no_resolve: false,
                     });
                 }
                 extra_l1.push(Layer1Edge::new(
@@ -1413,6 +1430,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                             as_path: Vec::new(),
                             color: None,
                             color2: None,
+                            no_resolve: false,
                         });
                     }
                 }
@@ -1475,6 +1493,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                         as_path: Vec::new(),
                         color: None,
                         color2: None,
+                        no_resolve: false,
                     });
                 }
             }
@@ -1799,6 +1818,7 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
         }
 
@@ -2179,6 +2199,7 @@ fn lower_aws_nat_gateways(
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
         }
 
@@ -2205,6 +2226,7 @@ fn lower_aws_nat_gateways(
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
         }
 
@@ -2245,6 +2267,7 @@ fn lower_aws_nat_gateways(
                     as_path: Vec::new(),
                     color: None,
                     color2: None,
+                    no_resolve: false,
                 });
             }
 
@@ -2261,6 +2284,7 @@ fn lower_aws_nat_gateways(
                     as_path: Vec::new(),
                     color: None,
                     color2: None,
+                    no_resolve: false,
                 });
                 nat_m.nat_rules.push(NatRule {
                     name: nat.nat_gateway_id.clone(),
@@ -2529,6 +2553,7 @@ fn lower_aws_vpc_endpoints(
                             as_path: Vec::new(),
                             color: None,
                             color2: None,
+                            no_resolve: false,
                         });
                         let svc_ip = if svc_pfx.prefix_len() >= 31 {
                             svc_pfx.network()
@@ -2627,6 +2652,7 @@ fn lower_aws_vpc_endpoints(
                                 as_path: Vec::new(),
                                 color: None,
                                 color2: None,
+                                no_resolve: false,
                             });
                         }
                     }
@@ -2712,6 +2738,7 @@ fn lower_aws_network_firewalls(
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
         }
 
@@ -3109,6 +3136,7 @@ fn lower_aws_direct_connect_gateways(
                             as_path: Vec::new(),
                             color: None,
                             color2: None,
+                            no_resolve: false,
                         });
                         let pfx = IpPrefix::V4(v_pfx);
                         if !bgp.networks.contains(&pfx) {
@@ -3436,6 +3464,7 @@ fn lower_aws_vpn_gateways(
                             as_path: Vec::new(),
                             color: None,
                             color2: None,
+                            no_resolve: false,
                         });
                         let pfx = IpPrefix::V4(v_pfx);
                         if !bgp.networks.contains(&pfx) {
@@ -3801,6 +3830,7 @@ fn lower_aws_client_vpn_endpoints(
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
         }
 
@@ -3834,6 +3864,7 @@ fn lower_aws_client_vpn_endpoints(
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
         }
 
@@ -4357,6 +4388,7 @@ fn lower_multi_eni_instance(
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
         }
 
@@ -4383,6 +4415,7 @@ fn lower_multi_eni_instance(
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
             let prio_offset = u32::try_from(ordinal).unwrap_or(0);
             inst_m.linux_policy_rules.push(LinuxPolicyRule {

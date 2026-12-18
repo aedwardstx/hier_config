@@ -1,13 +1,14 @@
 //! EVPN Type-2 (MAC/IP), Type-3 (IMET flood-list), and Type-5 (IP prefix) RIB
 //! convergence and symmetric IRB L3 VNI route installation into tenant VRF RIBs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
 use std::net::IpAddr;
 
 use hier_config_ir::{
-    DEFAULT_VRF, EvpnType2Route, EvpnType3Route, EvpnType5Route, IpPrefix, NeutralConfig,
-    VxlanVniConfig,
+    BgpOrigin, DEFAULT_VRF, EvpnType2Route, EvpnType3Route, EvpnType5Route, IpPrefix,
+    NeutralConfig, VxlanVniConfig,
 };
 use hier_config_topology::{NetworkSnapshot, VxlanEdge, resolve_vtep_ip};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -15,14 +16,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::Dataplane;
 use crate::bdd::BddArena;
-use crate::control_plane::longest_prefix_match_packed;
+use crate::control_plane::{effective_bgp_router_id, longest_prefix_match_packed};
 use crate::fib::FibAction;
 use crate::header_space::{
     Flow, HeaderSpace, IpPrefix as HeaderIpPrefix, Ipv4Prefix as HeaderIpv4Prefix,
     Ipv6Prefix as HeaderIpv6Prefix, PortRange, TcpFlags,
 };
 use crate::rib::{EVPN_ADMIN_DISTANCE, MAX_RECURSION_DEPTH, RibNextHop, RibRoute, RouteProtocol};
-use crate::route_arena::{CompactNextHop, PackedRibEntry, PackedVrfRib, RouteArena};
+use crate::route_arena::{
+    CompactNextHop, PackedBgpTable, PackedRibEntry, PackedVrfRib, RouteArena,
+};
 use crate::symbolic::SymbolicReachabilityEngine;
 use crate::traceroute::{FlowDisposition, StartLocation, Trace, TraceHopStep, TracerouteEngine};
 
@@ -69,6 +72,8 @@ pub struct CompactEvpnRib {
     pub type2_ids: Vec<u32>,
     /// Sorted, deduplicated indices into [`CompactEvpnTables::pool_type3`].
     pub type3_ids: Vec<u32>,
+    /// Explicit local MAC-VRF route distinguishers by L2 VNI (`LV#156` local-RD IMET projection).
+    pub local_type3_rds: BTreeMap<u32, String>,
     /// Sorted, deduplicated `(pool_type5_index, dst_vrf)` entries.
     pub type5_entries: Vec<(u32, String)>,
 }
@@ -161,11 +166,19 @@ impl CompactEvpnTables {
             .iter()
             .filter_map(|&id| self.pool_type2.get(id as usize).cloned())
             .collect();
-        let type3_routes = compact
-            .type3_ids
-            .iter()
-            .filter_map(|&id| self.pool_type3.get(id as usize).cloned())
-            .collect();
+        let mut type3_routes = BTreeSet::new();
+        for &id in &compact.type3_ids {
+            if let Some(route) = self.pool_type3.get(id as usize) {
+                if let Some(local_rd) = compact.local_type3_rds.get(&route.vni)
+                    && route.route_distinguisher != *local_rd
+                {
+                    let mut projected = route.clone();
+                    projected.route_distinguisher.clone_from(local_rd);
+                    type3_routes.insert(projected);
+                }
+                type3_routes.insert(route.clone());
+            }
+        }
         let type5_routes = compact
             .type5_entries
             .iter()
@@ -229,15 +242,92 @@ fn intern_type5_route(
     pool.push(route);
 }
 
+const SYNTHETIC_L3VPN_VNI_BASE: u32 = 16_777_216;
+
+fn resolve_pe_transport_ip(model: &NeutralConfig) -> Option<IpAddr> {
+    let default_bgp = model.bgp_processes.iter().find(|p| p.vrf == DEFAULT_VRF)?;
+    for nbr in default_bgp.neighbors.values() {
+        let eff = default_bgp.effective_neighbor(nbr);
+        if let Some(ip) = eff.local_address {
+            return Some(ip);
+        }
+        if let Some(src_if) = &eff.update_source
+            && let Some(iface) = model.interfaces.get(src_if)
+            && iface.enabled
+            && let Some(pfx) = iface.ipv4_addresses.first()
+        {
+            return Some(IpAddr::V4(pfx.addr()));
+        }
+    }
+    for cand in ["Loopback0", "lo0.0", "lo0", "system"] {
+        if let Some(iface) = model.interfaces.get(cand)
+            && iface.enabled
+            && iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) == DEFAULT_VRF
+            && let Some(pfx) = iface.ipv4_addresses.first()
+        {
+            return Some(IpAddr::V4(pfx.addr()));
+        }
+    }
+    let rid = effective_bgp_router_id(model, default_bgp);
+    (!rid.is_unspecified()).then_some(IpAddr::V4(rid))
+}
+
+/// Returns `true` if `model` has MPLS L3VPN VRFs (non-default VRFs with import/export RTs
+/// and a `DEFAULT_VRF` BGP process) that require synthesized L3VPN overlay exchange (`LV#69`).
+#[must_use]
+pub(crate) fn has_synthesized_l3vpn(model: &NeutralConfig) -> bool {
+    if !model.vxlan_vnis.is_empty() || resolve_pe_transport_ip(model).is_none() {
+        return false;
+    }
+    model.vrfs.iter().any(|(vrf_name, vrf)| {
+        vrf_name != DEFAULT_VRF
+            && (!vrf.import_route_targets.is_empty() || !vrf.export_route_targets.is_empty())
+    })
+}
+
+fn effective_vni_configs(model: &NeutralConfig) -> Vec<(u32, Cow<'_, VxlanVniConfig>)> {
+    let mut out: Vec<(u32, Cow<'_, VxlanVniConfig>)> = model
+        .vxlan_vnis
+        .iter()
+        .map(|(&vni, cfg)| (vni, Cow::Borrowed(cfg)))
+        .collect();
+    if model.vxlan_vnis.is_empty()
+        && let Some(pe_ip) = resolve_pe_transport_ip(model)
+    {
+        for (ord, (vrf_name, vrf)) in model.vrfs.iter().enumerate() {
+            if vrf_name == DEFAULT_VRF {
+                continue;
+            }
+            if vrf.import_route_targets.is_empty() && vrf.export_route_targets.is_empty() {
+                continue;
+            }
+            let synth_vni =
+                SYNTHETIC_L3VPN_VNI_BASE.saturating_add(u32::try_from(ord).unwrap_or(0));
+            let mut l3 = VxlanVniConfig::l3(synth_vni, vrf_name.clone());
+            l3.vtep_ip = Some(pe_ip);
+            l3.route_distinguisher.clone_from(&vrf.route_distinguisher);
+            l3.import_rts.clone_from(&vrf.import_route_targets);
+            l3.export_rts.clone_from(&vrf.export_route_targets);
+            out.push((synth_vni, Cow::Owned(l3)));
+        }
+    }
+    out
+}
+
+fn resolve_overlay_vtep_ip(model: &NeutralConfig, cfg: &VxlanVniConfig) -> Option<IpAddr> {
+    cfg.vtep_ip.or_else(|| resolve_vtep_ip(model, cfg))
+}
+
 /// Computes the next-iteration compact EVPN Type-2, Type-3, and Type-5 RIBs across all
-/// VXLAN-enabled devices in `snapshot` directly from [`PackedVrfRib`]s.
+/// VXLAN/L3VPN-enabled devices in `snapshot` directly from [`PackedVrfRib`]s.
 #[must_use]
 pub(crate) fn compute_next_evpn_tables(
     snapshot: &NetworkSnapshot,
     packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    bgp_loc_tables: &BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
     route_arena: &RouteArena,
 ) -> CompactEvpnTables {
-    let originated = originate_evpn_routes(snapshot, packed_ribs, route_arena);
+    let originated = originate_evpn_routes(snapshot, packed_ribs, bgp_loc_tables, route_arena);
     import_evpn_routes(snapshot, originated)
 }
 
@@ -248,6 +338,7 @@ pub(crate) fn step_evpn_tables_dirty(
     iter: usize,
     snapshot: &NetworkSnapshot,
     packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    bgp_loc_tables: &BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
     route_arena: &RouteArena,
     prev_dirty_rib_vrfs: &FxHashSet<(String, String)>,
     evpn_tables: &mut CompactEvpnTables,
@@ -255,10 +346,9 @@ pub(crate) fn step_evpn_tables_dirty(
     if iter > 1 {
         let any_l3_vni_dirty = prev_dirty_rib_vrfs.iter().any(|(dev_name, vrf)| {
             snapshot.devices().get(dev_name).is_some_and(|d| {
-                d.model
-                    .vxlan_vnis
-                    .values()
-                    .any(|cfg| cfg.is_l3 && cfg.vrf.as_deref() == Some(vrf.as_str()))
+                effective_vni_configs(&d.model)
+                    .iter()
+                    .any(|(_, cfg)| cfg.is_l3 && cfg.vrf.as_deref() == Some(vrf.as_str()))
             })
         });
         if !any_l3_vni_dirty {
@@ -266,7 +356,7 @@ pub(crate) fn step_evpn_tables_dirty(
         }
     }
 
-    let next = compute_next_evpn_tables(snapshot, packed_ribs, route_arena);
+    let next = compute_next_evpn_tables(snapshot, packed_ribs, bgp_loc_tables, route_arena);
     let same_t2_pool = evpn_tables.pool_type2 == next.pool_type2;
     let same_t3_pool = evpn_tables.pool_type3 == next.pool_type3;
     let same_t5_pool = evpn_tables.pool_type5 == next.pool_type5;
@@ -313,6 +403,9 @@ fn compact_ribs_semantically_equal(
         &new_rib.type2_ids,
         same_t2_pool,
     ) {
+        return false;
+    }
+    if old_rib.local_type3_rds != new_rib.local_type3_rds {
         return false;
     }
     if !pool_id_sets_equal(
@@ -366,6 +459,8 @@ type Type5RouteKey<'a> = (
     &'a BTreeSet<String>,
     &'a str,
     u32,
+    BgpOrigin,
+    &'a [u32],
 );
 
 const fn type5_route_key<'a>(r5: &'a EvpnType5Route, dst_vrf: &'a str) -> Type5RouteKey<'a> {
@@ -378,6 +473,8 @@ const fn type5_route_key<'a>(r5: &'a EvpnType5Route, dst_vrf: &'a str) -> Type5R
         &r5.route_targets,
         r5.origin_node.as_str(),
         r5.metric,
+        r5.origin,
+        r5.as_path.as_slice(),
     )
 }
 
@@ -413,13 +510,17 @@ fn type5_entry_sets_equal(
 fn originate_evpn_routes(
     snapshot: &NetworkSnapshot,
     packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    bgp_loc_tables: &BTreeMap<String, BTreeMap<String, PackedBgpTable>>,
     route_arena: &RouteArena,
 ) -> OriginatedEvpnPools {
     let mut out = OriginatedEvpnPools::default();
     for (device_name, device) in snapshot.devices() {
         let model = &device.model;
-        for (&vni, cfg) in &model.vxlan_vnis {
-            let Some(vtep_ip) = resolve_vtep_ip(model, cfg) else {
+        let vni_cfgs = effective_vni_configs(model);
+        for (vni, cfg) in &vni_cfgs {
+            let vni = *vni;
+            let cfg = cfg.as_ref();
+            let Some(vtep_ip) = resolve_overlay_vtep_ip(model, cfg) else {
                 continue;
             };
             let rd = effective_rd(model, cfg, vtep_ip);
@@ -441,6 +542,9 @@ fn originate_evpn_routes(
                 && !export_rts.is_empty()
                 && let Some(packed_rib) = packed_ribs.get(device_name).and_then(|m| m.get(vrf_name))
             {
+                let vrf_bgp_loc = bgp_loc_tables
+                    .get(device_name)
+                    .and_then(|m| m.get(vrf_name));
                 originate_l3_vni_routes(
                     device_name,
                     model,
@@ -450,6 +554,7 @@ fn originate_evpn_routes(
                     &rd,
                     &export_rts,
                     packed_rib,
+                    vrf_bgp_loc,
                     route_arena,
                     &mut out,
                 );
@@ -566,11 +671,22 @@ fn originate_l3_vni_routes(
     rd: &str,
     export_rts: &BTreeSet<String>,
     packed_rib: &PackedVrfRib,
+    vrf_bgp_loc: Option<&PackedBgpTable>,
     route_arena: &RouteArena,
     out: &mut OriginatedEvpnPools,
 ) {
     let vrf_bgp = model.bgp_processes.iter().find(|p| p.vrf == vrf_name);
-    let mut candidates: Vec<(IpPrefix, u32)> = Vec::new();
+    let underlay_bgp = model.bgp_processes.iter().find(|p| p.vrf == DEFAULT_VRF);
+    let underlay_ebgp_as = underlay_bgp.and_then(|ub| {
+        let has_ebgp = ub.neighbors.values().any(|n| {
+            ub.effective_neighbor(n)
+                .remote_as
+                .is_some_and(|ras| ras != ub.local_as)
+        });
+        (has_ebgp && ub.local_as != 0).then_some(ub.local_as)
+    });
+
+    let mut candidates: Vec<(IpPrefix, u32, BgpOrigin, Vec<u32>)> = Vec::new();
     for entry in packed_rib.iter() {
         let protocol = entry.protocol();
         if protocol == RouteProtocol::EvpnType5 {
@@ -591,11 +707,39 @@ fn originate_l3_vni_routes(
             continue;
         }
         let (metric, _tag) = packed_rib.decode_metric_tag(*entry);
-        candidates.push((prefix, metric));
+        let bgp_attrs = if matches!(protocol, RouteProtocol::Ebgp | RouteProtocol::Ibgp) {
+            vrf_bgp_loc
+                .and_then(|t| t.lookup_prefix(prefix, route_arena).first())
+                .and_then(|be| route_arena.path_attrs.get(be.attr))
+        } else {
+            None
+        };
+        let is_bgp_network = vrf_bgp.is_some_and(|b| b.networks.contains(&prefix));
+        let origin = if protocol == RouteProtocol::Connected || is_bgp_network {
+            BgpOrigin::Igp
+        } else if let Some(attrs) = bgp_attrs {
+            attrs.origin
+        } else {
+            BgpOrigin::Incomplete
+        };
+        let mut as_path = bgp_attrs.map_or_else(Vec::new, |a| a.as_path.to_vec());
+        if let Some(vb) = vrf_bgp
+            && vb.local_as != 0
+            && underlay_bgp.is_some_and(|ub| ub.local_as != vb.local_as)
+            && as_path.first() != Some(&vb.local_as)
+        {
+            as_path.insert(0, vb.local_as);
+        }
+        if let Some(uas) = underlay_ebgp_as
+            && as_path.first() != Some(&uas)
+        {
+            as_path.insert(0, uas);
+        }
+        candidates.push((prefix, metric, origin, as_path));
     }
     candidates.sort_unstable();
     candidates.dedup();
-    for (prefix, metric) in candidates {
+    for (prefix, metric, origin, as_path) in candidates {
         intern_type5_route(
             EvpnType5Route {
                 vni,
@@ -606,6 +750,8 @@ fn originate_l3_vni_routes(
                 route_targets: export_rts.clone(),
                 origin_node: device_name.to_string(),
                 metric,
+                origin,
+                as_path,
             },
             &mut out.pool_type5,
             &mut out.seen_type5,
@@ -621,12 +767,15 @@ fn import_evpn_routes(
     let mut devices: BTreeMap<String, CompactEvpnRib> = BTreeMap::new();
     for (device_name, device) in snapshot.devices() {
         let model = &device.model;
-        if model.vxlan_vnis.is_empty() {
+        let vni_cfgs = effective_vni_configs(model);
+        if vni_cfgs.is_empty() {
             continue;
         }
         let mut evpn_rib = CompactEvpnRib::default();
-        for (&vni, cfg) in &model.vxlan_vnis {
-            if resolve_vtep_ip(model, cfg).is_none() {
+        for (vni, cfg) in &vni_cfgs {
+            let vni = *vni;
+            let cfg = cfg.as_ref();
+            if resolve_overlay_vtep_ip(model, cfg).is_none() {
                 continue;
             }
             let import_rts = effective_import_rts(model, cfg);
@@ -658,6 +807,9 @@ fn import_vni_routes(
     evpn_rib: &mut CompactEvpnRib,
 ) {
     if !cfg.is_l3 {
+        if let Some(explicit_rd) = &cfg.route_distinguisher {
+            evpn_rib.local_type3_rds.insert(vni, explicit_rd.clone());
+        }
         if let Some(ids) = originated.by_vni_type2.get(&vni) {
             for &id in ids {
                 if !originated.pool_type2[id as usize]
@@ -679,10 +831,15 @@ fn import_vni_routes(
             }
         }
     } else if let Some(dst_vrf) = &cfg.vrf {
+        let is_synth_l3vpn = vni >= SYNTHETIC_L3VPN_VNI_BASE;
         for rt in import_rts {
             if let Some(ids) = originated.by_rt_type5.get(rt) {
                 for &id in ids {
-                    evpn_rib.type5_entries.push((id, dst_vrf.clone()));
+                    let r_synth =
+                        originated.pool_type5[id as usize].vni >= SYNTHETIC_L3VPN_VNI_BASE;
+                    if is_synth_l3vpn == r_synth {
+                        evpn_rib.type5_entries.push((id, dst_vrf.clone()));
+                    }
                 }
             }
         }
@@ -837,13 +994,15 @@ pub(crate) fn resolve_remote_vtep_vrf(
     model: &NeutralConfig,
     r5: &EvpnType5Route,
 ) -> Option<String> {
-    if let Some(cfg) = model.vxlan_vnis.get(&r5.vni)
+    let vni_cfgs = effective_vni_configs(model);
+    if let Some((_, cfg)) = vni_cfgs.iter().find(|(vni, _)| *vni == r5.vni)
         && cfg.is_l3
         && let Some(vrf) = &cfg.vrf
     {
         return Some(vrf.clone());
     }
-    for cfg in model.vxlan_vnis.values() {
+    for (_, cfg) in &vni_cfgs {
+        let cfg = cfg.as_ref();
         if !cfg.is_l3 {
             continue;
         }
@@ -1450,6 +1609,7 @@ mod tests {
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
 
             let mut l3_vni = VxlanVniConfig::l3(10001, "tenant");

@@ -1391,6 +1391,7 @@ fn lower_static_route(route: &ManagerStaticRoute) -> Option<StaticRoute> {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     })
 }
 

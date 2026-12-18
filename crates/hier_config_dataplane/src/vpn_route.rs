@@ -11,7 +11,7 @@ use std::fmt;
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr};
 
-use hier_config_ir::{BgpOrigin, EvpnType5Route, IpPrefix};
+use hier_config_ir::{EvpnType5Route, IpPrefix};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -254,11 +254,11 @@ impl PackedVpnTable {
                 weight: 0,
                 local_pref: 100,
                 med: route.metric,
-                origin: BgpOrigin::Igp,
+                origin: route.origin,
                 is_ebgp: false,
                 locally_originated: false,
                 tag: None,
-                as_path: Box::new([]),
+                as_path: route.as_path.clone().into_boxed_slice(),
                 confed_as_path: Box::new([]),
                 communities: Box::new([]),
                 ext_communities,
@@ -479,6 +479,8 @@ mod tests {
             route_targets: BTreeSet::from(["65000:50001".to_owned()]),
             origin_node: "pe-01".to_owned(),
             metric: 10,
+            origin: BgpOrigin::Igp,
+            as_path: Vec::new(),
         }];
         let table = PackedVpnTable::from_evpn_type5_routes(&routes, &mut arena);
         assert_eq!(table.len(), 1);

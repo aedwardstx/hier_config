@@ -900,11 +900,11 @@ pub fn lower_junos_ospf3_tokens(rest: &[&str], model: &mut NeutralConfig) -> boo
 }
 
 fn ensure_junos_ospfv3_process(model: &mut NeutralConfig) -> &mut Ospfv3Process {
-    if let Some(pos) = model
-        .ospfv3_processes
-        .iter()
-        .position(|p| p.vrf == DEFAULT_VRF)
-    {
+    if let Some(pos) = model.ospfv3_processes.iter().position(|p| {
+        p.vrf == DEFAULT_VRF
+            && p.address_family == hier_config_ir::Ospfv3AddressFamily::Ipv6Unicast
+            && p.process_id == "default"
+    }) {
         return &mut model.ospfv3_processes[pos];
     }
     model.ospfv3_processes.push(Ospfv3Process::new("default"));
@@ -913,48 +913,25 @@ fn ensure_junos_ospfv3_process(model: &mut NeutralConfig) -> &mut Ospfv3Process 
 }
 
 /// Emits canonical Junos `set protocols ospf3 ...` lines for all default-VRF
-/// [`Ospfv3Process`] entries and interface [`Ospfv3InterfaceConfig`] bindings.
+/// [`Ospfv3Process`] entries (including multi-AF `realm ipv4-unicast` /
+/// `realm ipv6-multicast`) and interface [`Ospfv3InterfaceConfig`] bindings.
 ///
 /// # Errors
 ///
 /// Propagates [`RenderError`] if tree insertion fails.
 pub fn emit_junos_ospf3(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for proc in &model.ospfv3_processes {
-        if proc.vrf != DEFAULT_VRF {
-            continue;
-        }
-        if let Some(rid) = proc.router_id {
-            tree.add_child(
-                tree.root,
-                &format!("set protocols ospf3 router-id {rid}"),
-                false,
-                false,
-            )?;
-        }
-        for area in proc.areas.values() {
-            let area_str = format_ospf_area_dotted(area.id);
-            if area.stub {
-                tree.add_child(
-                    tree.root,
-                    &format!("set protocols ospf3 area {area_str} stub"),
-                    false,
-                    false,
-                )?;
-            }
-            if area.nssa {
-                tree.add_child(
-                    tree.root,
-                    &format!("set protocols ospf3 area {area_str} nssa"),
-                    false,
-                    false,
-                )?;
-            }
+        if proc.vrf == DEFAULT_VRF {
+            emit_junos_ospf3_process(tree, proc)?;
         }
     }
     for iface in model.interfaces.values() {
         let Some(cfg) = &iface.ospfv3 else {
             continue;
         };
+        if cfg.process_id.contains(':') {
+            continue;
+        }
         let area_str = format_ospf_area_dotted(cfg.area);
         let base = format!(
             "set protocols ospf3 area {area_str} interface {}",
@@ -968,6 +945,61 @@ pub fn emit_junos_ospf3(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Re
         }
         if let Some(cost) = cfg.cost {
             tree.add_child(tree.root, &format!("{base} metric {cost}"), false, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_junos_ospf3_process(tree: &mut Tree, proc: &Ospfv3Process) -> Result<(), RenderError> {
+    let realm_prefix = match proc.address_family {
+        hier_config_ir::Ospfv3AddressFamily::Ipv6Unicast => "set protocols ospf3",
+        hier_config_ir::Ospfv3AddressFamily::Ipv4Unicast => {
+            "set protocols ospf3 realm ipv4-unicast"
+        }
+        hier_config_ir::Ospfv3AddressFamily::Ipv6Multicast => {
+            "set protocols ospf3 realm ipv6-multicast"
+        }
+    };
+    if let Some(rid) = proc.router_id {
+        tree.add_child(
+            tree.root,
+            &format!("{realm_prefix} router-id {rid}"),
+            false,
+            false,
+        )?;
+    }
+    for area in proc.areas.values() {
+        let area_str = format_ospf_area_dotted(area.id);
+        if area.stub {
+            tree.add_child(
+                tree.root,
+                &format!("{realm_prefix} area {area_str} stub"),
+                false,
+                false,
+            )?;
+        }
+        if area.nssa {
+            tree.add_child(
+                tree.root,
+                &format!("{realm_prefix} area {area_str} nssa"),
+                false,
+                false,
+            )?;
+        }
+    }
+    if proc.address_family != hier_config_ir::Ospfv3AddressFamily::Ipv6Unicast {
+        for (iface_name, cfg) in &proc.interfaces {
+            let area_str = format_ospf_area_dotted(cfg.area);
+            let base = format!("{realm_prefix} area {area_str} interface {iface_name}");
+            if !cfg.passive && cfg.cost.is_none() {
+                tree.add_child(tree.root, &base, false, false)?;
+            }
+            if cfg.passive {
+                tree.add_child(tree.root, &format!("{base} passive"), false, false)?;
+            }
+            if let Some(cost) = cfg.cost {
+                tree.add_child(tree.root, &format!("{base} metric {cost}"), false, false)?;
+            }
         }
     }
     Ok(())

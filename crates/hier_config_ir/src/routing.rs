@@ -61,6 +61,92 @@ pub struct OspfArea {
     pub nssa: bool,
 }
 
+/// Automatic OSPF router-ID selection tie-breaking order when `router-id` is unconfigured (#7868).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RouterIdSelectionOrder {
+    /// Highest IPv4 address on active loopback interfaces, then non-loopbacks (IOS / EOS / NX-OS / Junos default).
+    #[default]
+    HighestIp,
+    /// Lowest numeric loopback index (`Loopback0` < `Loopback1` < `Loopback10`), then first active non-loopback (Cisco IOS-XR).
+    LowestLoopbackIndex,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_router_id_selection(order: &RouterIdSelectionOrder) -> bool {
+    matches!(order, RouterIdSelectionOrder::HighestIp)
+}
+
+/// Source routing protocol classification for route-map `match source-protocol` (#2070).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteSourceProtocol {
+    /// Directly connected interface route.
+    Connected,
+    /// Static route.
+    Static,
+    /// BGP route (eBGP or iBGP).
+    Bgp,
+    /// OSPF route.
+    Ospf,
+    /// RIP route.
+    Rip,
+    /// Internal EIGRP route.
+    EigrpInternal,
+    /// External EIGRP route.
+    EigrpExternal,
+    /// IS-IS route.
+    Isis,
+}
+
+/// Route-map `match metric [external] <target> [+- <deviation>]` predicate (#2070).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RouteMetricMatch {
+    /// Target metric value (`<val>`).
+    pub target: u32,
+    /// Allowed symmetric deviation (`+- <dev>`; `0` for exact match).
+    #[serde(default)]
+    pub deviation: u32,
+    /// When `true`, matches only external routes (`match metric external ...`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_only: bool,
+}
+
+impl RouteMetricMatch {
+    /// Creates an exact metric matcher (`match metric [external] <target>`).
+    #[must_use]
+    pub const fn exact(target: u32, external_only: bool) -> Self {
+        Self {
+            target,
+            deviation: 0,
+            external_only,
+        }
+    }
+
+    /// Creates a metric range matcher (`match metric [external] <target> +- <deviation>`).
+    #[must_use]
+    pub const fn with_deviation(target: u32, deviation: u32, external_only: bool) -> Self {
+        Self {
+            target,
+            deviation,
+            external_only,
+        }
+    }
+
+    /// Returns `true` if `(route_metric, is_external)` satisfies this metric clause.
+    #[must_use]
+    pub const fn matches(self, route_metric: u32, is_external: bool) -> bool {
+        if self.external_only && !is_external {
+            return false;
+        }
+        let low = self.target.saturating_sub(self.deviation);
+        let high = self.target.saturating_add(self.deviation);
+        route_metric >= low && route_metric <= high
+    }
+}
+
 /// Vendor-neutral OSPF routing process configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OspfProcess {
@@ -99,6 +185,9 @@ pub struct OspfProcess {
     /// Whether static routes are redistributed into OSPF.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redistribute_static: bool,
+    /// Automatic router-ID tie-breaking order when `router_id` is `None` (#7868).
+    #[serde(default, skip_serializing_if = "is_default_router_id_selection")]
+    pub router_id_selection: RouterIdSelectionOrder,
 }
 
 impl OspfProcess {
@@ -117,6 +206,7 @@ impl OspfProcess {
             interface_costs: BTreeMap::new(),
             redistribute_connected: false,
             redistribute_static: false,
+            router_id_selection: RouterIdSelectionOrder::HighestIp,
         }
     }
 
@@ -1409,6 +1499,10 @@ pub struct RoutePolicyContext {
     pub protocol: Option<&'static str>,
     /// Optional BGP weight override set by the policy (`set weight <w>`).
     pub weight: Option<u32>,
+    /// Optional source routing protocol for `match source-protocol` evaluation (#2070).
+    pub source_protocol: Option<RouteSourceProtocol>,
+    /// Whether the candidate route is an external route for `match metric external` (#2070).
+    pub is_external_route: bool,
 }
 
 impl RoutePolicyContext {
@@ -1431,6 +1525,8 @@ impl RoutePolicyContext {
             next_hop_self: false,
             protocol: None,
             weight: None,
+            source_protocol: None,
+            is_external_route: false,
         }
     }
 }
@@ -2378,12 +2474,31 @@ fn statement_matches_metadata(
         return false;
     }
 
+    if !matches_metric_and_source_protocol(stmt, ctx) {
+        return false;
+    }
+
     stmt.match_interfaces.is_empty()
         || next_hop_interface.is_some_and(|iface| {
             stmt.match_interfaces
                 .iter()
                 .any(|m| m.eq_ignore_ascii_case(iface))
         })
+}
+
+fn matches_metric_and_source_protocol(
+    stmt: &crate::schema::RoutePolicyStatement,
+    ctx: &RoutePolicyContext,
+) -> bool {
+    if let Some(mm) = stmt.match_metric
+        && !mm.matches(ctx.metric, ctx.is_external_route)
+    {
+        return false;
+    }
+    stmt.match_source_protocols.is_empty()
+        || ctx
+            .source_protocol
+            .is_some_and(|sp| stmt.match_source_protocols.contains(&sp))
 }
 
 fn apply_scalar_mutations(

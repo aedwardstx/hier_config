@@ -580,6 +580,8 @@ impl OspfSessionCompatibilityQuestion {
                             Some(remote) => {
                                 let area_val = AnswerValue::from(u64::from(remote.area));
                                 let (st, rsn) = evaluate_ospf_link_compatibility(
+                                    &device.model,
+                                    ospf,
                                     local_area,
                                     local_passive,
                                     iface,
@@ -619,10 +621,11 @@ const DEFAULT_IPV4_IP_MTU: u32 = 1500;
 
 #[derive(Clone, Copy)]
 struct RemoteOspfIfaceInfo<'a> {
+    model: &'a NeutralConfig,
     area: u32,
     passive: bool,
     iface: &'a NeutralInterface,
-    _ospf: &'a OspfProcess,
+    ospf: &'a OspfProcess,
     adv: Option<&'a OspfAdvancedConfig>,
 }
 
@@ -690,7 +693,10 @@ fn ipv4_prefix_len_for_ip(iface: &NeutralInterface, ip: IpAddr) -> Option<u8> {
         .map(|p| p.prefix_len())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_ospf_link_compatibility(
+    local_model: &NeutralConfig,
+    local_ospf: &OspfProcess,
     local_area: u32,
     local_passive: bool,
     local_iface: &NeutralInterface,
@@ -708,6 +714,13 @@ fn evaluate_ospf_link_compatibility(
     if local_area != remote.area {
         return (OspfSessionStatus::AreaMismatch, "OSPF area mismatch");
     }
+    if let (Some(local_rid), Some(remote_rid)) = (
+        hier_config_ir::infer_ospf_router_id_for_process(local_model, local_ospf),
+        hier_config_ir::infer_ospf_router_id_for_process(remote.model, remote.ospf),
+    ) && local_rid == remote_rid
+    {
+        return (OspfSessionStatus::Incompatible, "duplicate OSPF router ID");
+    }
     if let (Some(local_mask), Some(remote_mask)) = (
         ipv4_prefix_len_for_ip(local_iface, local_ip),
         ipv4_prefix_len_for_ip(remote.iface, remote_ip),
@@ -717,8 +730,44 @@ fn evaluate_ospf_link_compatibility(
     }
     let local_mtu = local_iface.mtu.unwrap_or(DEFAULT_IPV4_IP_MTU);
     let remote_mtu = remote.iface.mtu.unwrap_or(DEFAULT_IPV4_IP_MTU);
-    if local_mtu != remote_mtu {
+    let local_ignores_mtu =
+        local_adv.is_some_and(|a| a.ospf_mtu_ignore.contains(&local_iface.name));
+    let remote_ignores_mtu = remote
+        .adv
+        .is_some_and(|a| a.ospf_mtu_ignore.contains(&remote.iface.name));
+    if (remote_mtu > local_mtu && !local_ignores_mtu)
+        || (local_mtu > remote_mtu && !remote_ignores_mtu)
+    {
         return (OspfSessionStatus::Incompatible, "OSPF IP MTU mismatch");
+    }
+    let local_bfd = hier_config_dataplane::ospf_advanced::resolve_ospf_bfd_endpoint(
+        local_model,
+        local_adv,
+        local_iface,
+    );
+    let remote_bfd = hier_config_dataplane::ospf_advanced::resolve_ospf_bfd_endpoint(
+        remote.model,
+        remote.adv,
+        remote.iface,
+    );
+    let bfd_ok = match (local_bfd, remote_bfd) {
+        (None, None) => true,
+        (Some((t1, a1)), Some((t2, a2))) => hier_config_ir::bfd::negotiate_bfd_session(
+            t1,
+            hier_config_ir::bfd::BfdProtocolBinding::Ospf,
+            a1,
+            t2,
+            hier_config_ir::bfd::BfdProtocolBinding::Ospf,
+            a2,
+        )
+        .is_ok(),
+        (Some(_), None) | (None, Some(_)) => false,
+    };
+    if !bfd_ok {
+        return (
+            OspfSessionStatus::Incompatible,
+            "OSPF BFD session incompatible",
+        );
     }
     let local_link_type = effective_ospf_link_type(local_adv, &local_iface.name);
     let remote_link_type = effective_ospf_link_type(remote.adv, &remote.iface.name);
@@ -822,10 +871,11 @@ fn find_ospf_iface_info<'a>(
                 .ospf_advanced
                 .get(&ospf_advanced_key(&ospf.vrf, &ospf.process_id));
             return Some(RemoteOspfIfaceInfo {
+                model: config,
                 area,
                 passive: ospf.is_interface_passive(iface_name),
                 iface,
-                _ospf: ospf,
+                ospf,
                 adv,
             });
         }

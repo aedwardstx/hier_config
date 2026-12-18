@@ -13,6 +13,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use hier_config_ir::bfd::{
+    BfdProtocolBinding, BfdTimers, negotiate_bfd_session, resolve_bfd_timers,
+};
 use hier_config_ir::isis::{
     IsisL2ToL1LeakPolicy, IsisMetricStyle, IsisRedistributeProtocol, IsisRedistributeRule,
 };
@@ -65,6 +68,124 @@ pub struct IsisAdjacency {
     pub metric_l1: u32,
     /// Local outgoing Level 2 metric on this adjacency.
     pub metric_l2: u32,
+    /// Effective local IS-IS IIH hold-time in seconds (`#1606`).
+    #[serde(default)]
+    pub hold_time_secs: u32,
+    /// Effective local IS-IS DIS election priority (`0..=127`, default `64`, `#1606`).
+    #[serde(default)]
+    pub priority: u8,
+    /// `true` when the local interface is elected DIS on a broadcast LAN segment (`#1606`).
+    #[serde(default)]
+    pub is_dis: bool,
+}
+
+/// Default ISO 10589 DIS priority on broadcast IS-IS interfaces.
+pub const DEFAULT_ISIS_PRIORITY: u8 = 64;
+
+/// Returns the effective DIS election priority (`0..=127`, default `64`) for `cfg` at `level`.
+#[must_use]
+pub fn effective_isis_priority(cfg: &IsisInterfaceConfig, level: IsisLevel) -> u8 {
+    if level.supports_l2() {
+        cfg.priority_l2
+            .or(cfg.priority_l1)
+            .unwrap_or(DEFAULT_ISIS_PRIORITY)
+    } else {
+        cfg.priority_l1
+            .or(cfg.priority_l2)
+            .unwrap_or(DEFAULT_ISIS_PRIORITY)
+    }
+}
+
+/// Computes the effective IS-IS hold-time in seconds (`#1606`):
+/// `explicit hold-time -> hello-interval * 3 -> default_dis (9/10) if DIS on broadcast -> default_non_dis (27/30)`.
+#[must_use]
+pub fn compute_isis_hold_time_secs(
+    cfg: &IsisInterfaceConfig,
+    level: IsisLevel,
+    network_type: IsisNetworkType,
+    is_dis: bool,
+) -> u32 {
+    let explicit_hold = if level.supports_l2() {
+        cfg.hold_time_l2_secs.or(cfg.hold_time_l1_secs)
+    } else {
+        cfg.hold_time_l1_secs.or(cfg.hold_time_l2_secs)
+    };
+    if let Some(hold) = explicit_hold {
+        return hold;
+    }
+    let explicit_hello = if level.supports_l2() {
+        cfg.hello_interval_l2_secs.or(cfg.hello_interval_l1_secs)
+    } else {
+        cfg.hello_interval_l1_secs.or(cfg.hello_interval_l2_secs)
+    };
+    if let Some(hello) = explicit_hello {
+        return hello.saturating_mul(3);
+    }
+    if is_dis && network_type == IsisNetworkType::Broadcast {
+        cfg.default_dis_hold_time_secs.unwrap_or(10)
+    } else {
+        cfg.default_non_dis_hold_time_secs.unwrap_or(30)
+    }
+}
+
+/// Resolves the active IS-IS BFD timers and optional profile authentication key for `binding`
+/// when IS-IS BFD is enabled (`#1607`, `#9736`).
+#[must_use]
+pub fn resolve_isis_bfd_endpoint<'a>(
+    config: &'a NeutralConfig,
+    binding: &IsisInterfaceBinding<'a>,
+) -> Option<(BfdTimers, Option<&'a str>)> {
+    let isis_bfd = binding.config.bfd.as_ref()?;
+    if !isis_bfd.enabled {
+        return None;
+    }
+    let iface_bfd = binding.interface.bfd.as_ref().filter(|b| b.enabled);
+    let isis_prof = isis_bfd
+        .profile
+        .as_deref()
+        .and_then(|p| config.bfd_profiles.get(p));
+    let iface_prof = iface_bfd
+        .and_then(|ib| ib.profile.as_deref())
+        .and_then(|p| config.bfd_profiles.get(p));
+    let explicit_timers = isis_bfd
+        .timers
+        .or_else(|| isis_prof.map(|p| p.timers))
+        .or_else(|| iface_bfd.and_then(|ib| ib.timers));
+    let timers = resolve_bfd_timers(explicit_timers, iface_prof);
+    let auth_key = isis_prof
+        .and_then(|pr| pr.authentication_key.as_deref())
+        .or_else(|| iface_prof.and_then(|pr| pr.authentication_key.as_deref()));
+    Some((timers, auth_key))
+}
+
+/// Returns `(bfd_enabled, bfd_compatible)` for an IS-IS interface pair (`#1607`, `#9736`).
+#[must_use]
+pub fn evaluate_isis_bfd_compatibility(
+    local_cfg: &NeutralConfig,
+    local: &IsisInterfaceBinding<'_>,
+    remote_cfg: Option<&NeutralConfig>,
+    remote: Option<&IsisInterfaceBinding<'_>>,
+) -> (bool, bool) {
+    let local_bfd = resolve_isis_bfd_endpoint(local_cfg, local);
+    let remote_bfd = remote_cfg
+        .zip(remote)
+        .and_then(|(rc, rb)| resolve_isis_bfd_endpoint(rc, rb));
+    match (local_bfd, remote_bfd) {
+        (None, None) => (false, true),
+        (Some((t1, a1)), Some((t2, a2))) => {
+            let ok = negotiate_bfd_session(
+                t1,
+                BfdProtocolBinding::Isis,
+                a1,
+                t2,
+                BfdProtocolBinding::Isis,
+                a2,
+            )
+            .is_ok();
+            (true, ok)
+        }
+        (Some(_), None) | (None, Some(_)) => (true, false),
+    }
 }
 
 /// Resolved IS-IS participation state for a single device interface.
@@ -214,9 +335,77 @@ pub fn compute_isis_adjacencies(
         }
     }
 
+    assign_isis_dis_and_hold_times(snapshot, &mut adjacencies);
     adjacencies.sort();
     adjacencies.dedup();
     adjacencies
+}
+
+fn assign_isis_dis_and_hold_times(snapshot: &NetworkSnapshot, adjacencies: &mut [IsisAdjacency]) {
+    // Group broadcast endpoints into connected LAN segments and elect DIS per segment by
+    // highest `(priority, system_id, interface)`.
+    let mut bcast_adj: BTreeMap<(String, String), BTreeSet<(String, String)>> = BTreeMap::new();
+    let mut endpoint_meta: BTreeMap<(String, String), (u8, String)> = BTreeMap::new();
+
+    for adj in adjacencies.iter() {
+        if adj.network_type != IsisNetworkType::Broadcast {
+            continue;
+        }
+        let ep1 = (adj.node.clone(), adj.interface.clone());
+        let ep2 = (adj.remote_node.clone(), adj.remote_interface.clone());
+        bcast_adj
+            .entry(ep1.clone())
+            .or_default()
+            .insert(ep2.clone());
+        bcast_adj.entry(ep2).or_default().insert(ep1.clone());
+        endpoint_meta
+            .entry(ep1)
+            .or_insert_with(|| (adj.priority, adj.system_id.clone()));
+    }
+
+    let mut dis_endpoints: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    for start in bcast_adj.keys() {
+        if !visited.insert(start.clone()) {
+            continue;
+        }
+        let mut comp = vec![start.clone()];
+        let mut idx = 0;
+        while idx < comp.len() {
+            let cur = comp[idx].clone();
+            idx += 1;
+            if let Some(nbrs) = bcast_adj.get(&cur) {
+                for nbr in nbrs {
+                    if visited.insert(nbr.clone()) {
+                        comp.push(nbr.clone());
+                    }
+                }
+            }
+        }
+        if let Some(winner) = comp.into_iter().max_by(|a, b| {
+            let (pa, sa) = endpoint_meta
+                .get(a)
+                .map_or((DEFAULT_ISIS_PRIORITY, ""), |(p, s)| (*p, s.as_str()));
+            let (pb, sb) = endpoint_meta
+                .get(b)
+                .map_or((DEFAULT_ISIS_PRIORITY, ""), |(p, s)| (*p, s.as_str()));
+            (pa, sa, a.1.as_str(), a.0.as_str()).cmp(&(pb, sb, b.1.as_str(), b.0.as_str()))
+        }) {
+            dis_endpoints.insert(winner);
+        }
+    }
+
+    for adj in adjacencies.iter_mut() {
+        let is_dis = adj.network_type == IsisNetworkType::Broadcast
+            && dis_endpoints.contains(&(adj.node.clone(), adj.interface.clone()));
+        adj.is_dis = is_dis;
+        if let Some(dev) = snapshot.devices().get(&adj.node)
+            && let Some(binding) = resolve_isis_interface_binding(&dev.model, &adj.interface)
+        {
+            adj.hold_time_secs =
+                compute_isis_hold_time_secs(binding.config, adj.level, adj.network_type, is_dis);
+        }
+    }
 }
 
 fn primary_interface_ip(
@@ -280,6 +469,15 @@ fn evaluate_isis_link(
         (false, false) => return None,
     };
 
+    let (_bfd_enabled, bfd_ok) =
+        evaluate_isis_bfd_compatibility(&dev1.model, &b1, Some(&dev2.model), Some(&b2));
+    if !bfd_ok {
+        return None;
+    }
+
+    let priority = effective_isis_priority(b1.config, adj_level);
+    let hold_time_secs = compute_isis_hold_time_secs(b1.config, adj_level, b1.network_type, false);
+
     Some(IsisAdjacency {
         node: node1.to_string(),
         vrf: b1.vrf.to_string(),
@@ -296,6 +494,9 @@ fn evaluate_isis_link(
         network_type: b1.network_type,
         metric_l1: b1.metric_l1,
         metric_l2: b1.metric_l2,
+        hold_time_secs,
+        priority,
+        is_dis: false,
     })
 }
 

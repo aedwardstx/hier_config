@@ -2470,6 +2470,7 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let r_peer = lower_ios(concat!(
@@ -4837,6 +4838,7 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let mut rip1 = RipProcess::new();
     rip1.networks.push("10.0.0.0/8".parse().expect("v4"));
@@ -5110,6 +5112,7 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let mut r2 = NeutralConfig::new();
     r2.interfaces
@@ -5417,6 +5420,7 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let mut d_r2 = NeutralConfig::new();
     d_r2.hostname = Some("r2".into());
@@ -8124,6 +8128,7 @@ router bgp 65001
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
     }
     let bulk_snap =
@@ -8175,6 +8180,7 @@ router bgp 65001
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
     }
     let med_snap =

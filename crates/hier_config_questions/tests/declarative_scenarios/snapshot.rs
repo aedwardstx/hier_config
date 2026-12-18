@@ -985,6 +985,7 @@ pub(crate) fn build_snapshot_with_cache(
                         as_path: Vec::new(),
                         color: None,
                         color2: None,
+                        no_resolve: false,
                     });
             }
         }

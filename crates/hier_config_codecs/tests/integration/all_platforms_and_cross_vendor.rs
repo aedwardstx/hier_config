@@ -819,6 +819,7 @@ fn unsupported_next_vrf_static_route_rejected_on_new_codecs() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let dev = NeutralDeviceConfig::from_model(model);
 

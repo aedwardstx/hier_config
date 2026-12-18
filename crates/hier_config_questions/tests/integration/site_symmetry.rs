@@ -124,6 +124,7 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     model.ipv4_acls.insert(
@@ -388,6 +389,7 @@ fn explicit_site_map_vs_automatic_prefix_and_deterministic_answer_table() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     snapshot = snapshot
         .with_device("chi_core_d", chi_rtr)

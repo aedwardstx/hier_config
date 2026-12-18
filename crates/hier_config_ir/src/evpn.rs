@@ -2,6 +2,7 @@
 //! and GRE/`IPsec` tunnel configuration models.
 
 use crate::primitives::IpPrefix;
+use crate::routing::BgpOrigin;
 use crate::secret::SecretValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +20,15 @@ const fn default_vxlan_udp_port() -> u16 {
 
 const fn default_fhrp_priority() -> u16 {
     DEFAULT_FHRP_PRIORITY
+}
+
+const fn default_evpn_origin() -> BgpOrigin {
+    BgpOrigin::Incomplete
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_evpn_origin(origin: &BgpOrigin) -> bool {
+    matches!(origin, BgpOrigin::Incomplete)
 }
 
 /// Vendor-neutral VXLAN VNI mapping configuration (L2 VLAN-to-VNI or L3 VRF-to-VNI).
@@ -155,6 +165,15 @@ pub struct EvpnType5Route {
     /// Route metric / MED.
     #[serde(default)]
     pub metric: u32,
+    /// BGP ORIGIN path attribute (`Igp` for connected/network originations, `Incomplete` for redistributed; LV#118).
+    #[serde(
+        default = "default_evpn_origin",
+        skip_serializing_if = "is_default_evpn_origin"
+    )]
+    pub origin: BgpOrigin,
+    /// BGP `AS_PATH` carried across EVPN Type-5 / L3VPN advertisements (LV#114).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub as_path: Vec<u32>,
 }
 
 /// IEEE 802.1Q VLAN tag rewrite action configured on a Layer 2 interface.

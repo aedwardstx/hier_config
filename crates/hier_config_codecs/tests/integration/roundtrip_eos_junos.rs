@@ -475,10 +475,19 @@ fn cross_vendor_junos_to_eos_residual_free() {
     let eos_relowered = lower_tree(&eos_rendered.tree).expect("lower translated eos");
     assert!(eos_relowered.residual.is_empty());
     assert_eq!(eos_relowered.model.hostname.as_deref(), Some("r3-junos"));
-    assert_eq!(
-        eos_relowered.model.static_routes,
-        junos_lowered.model.static_routes
-    );
+    // Junos IP next-hop static routes default to non-recursive (`no_resolve: true`,
+    // LV#45), whereas EOS `ip route <pfx> <nh>` is always recursive (`no_resolve: false`).
+    let expected_eos_statics: Vec<_> = junos_lowered
+        .model
+        .static_routes
+        .iter()
+        .cloned()
+        .map(|mut sr| {
+            sr.no_resolve = false;
+            sr
+        })
+        .collect();
+    assert_eq!(eos_relowered.model.static_routes, expected_eos_statics);
     assert_eq!(
         eos_relowered.model.interfaces["ge-0/0/0.0"].ipv4_addresses,
         junos_lowered.model.interfaces["ge-0/0/0.0"].ipv4_addresses
@@ -578,6 +587,7 @@ fn unsupported_next_vrf_static_route_returns_error() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     let dev = NeutralDeviceConfig::from_model(model);
 

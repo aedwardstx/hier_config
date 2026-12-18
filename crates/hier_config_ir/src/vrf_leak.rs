@@ -4,8 +4,9 @@
 //! Kept in a dedicated module so [`crate::schema::NeutralConfig`] stays
 //! modular and conflict-free across concurrent protocol work.
 
+use crate::bfd::InterfaceBfdConfig;
 use crate::primitives::{IpPrefix, Ipv4Prefix};
-use crate::routing::{OspfArea, OspfProcess};
+use crate::routing::{OspfArea, OspfProcess, RouterIdSelectionOrder};
 use crate::schema::{DEFAULT_VRF, NeutralConfig, SwitchportMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -271,6 +272,18 @@ pub struct OspfAdvancedConfig {
     /// ABR Type-3 summary ranges (`area <id> range <prefix> <mask> [not-advertise]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub area_ranges: Vec<OspfAreaRange>,
+    /// Whether `bfd all-interfaces` is enabled on this OSPF process (#9736).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bfd_all_interfaces: bool,
+    /// Per-interface OSPF BFD overrides (`ip ospf bfd` / `ip ospf bfd disable`) (#9736).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bfd_interfaces: BTreeMap<String, InterfaceBfdConfig>,
+    /// Interfaces configured with `ip ospf mtu-ignore` (RFC 2328 §10.6 DBD MTU bypass, LV#39).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ospf_mtu_ignore: BTreeSet<String>,
+    /// Per-interface IOS-XR `cost-fallback <cost> [threshold-bandwidth <mbps>]` (LV#51).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ospf_cost_fallback: BTreeMap<String, (u32, Option<u64>)>,
 }
 
 impl OspfAdvancedConfig {
@@ -296,6 +309,10 @@ impl OspfAdvancedConfig {
             && self.ospf_dead_interval.is_empty()
             && self.virtual_links.is_empty()
             && self.area_ranges.is_empty()
+            && !self.bfd_all_interfaces
+            && self.bfd_interfaces.is_empty()
+            && self.ospf_mtu_ignore.is_empty()
+            && self.ospf_cost_fallback.is_empty()
     }
 
     /// Resolves the effective [`OspfAreaType`] for `area_id`, falling back to
@@ -406,21 +423,33 @@ impl OspfAdvancedConfig {
     }
 }
 
-/// Infers the effective `OSPFv2` router ID for `ospf` on `model` following
-/// cross-platform RFC 2328 / Cisco IOS / IOS-XR / EOS / Junos rules:
-///
-/// 1. Explicit `ospf.router_id` if configured and non-zero (`!= 0.0.0.0`).
-/// 2. Highest non-zero IPv4 address on any active L3 loopback interface in `ospf.vrf`.
-/// 3. Highest non-zero IPv4 address on any active L3 non-loopback interface in `ospf.vrf`.
+fn parse_loopback_numeric_index(iface_name: &str) -> Option<u64> {
+    let lower = iface_name.to_ascii_lowercase();
+    let suffix = lower
+        .strip_prefix("loopback")
+        .or_else(|| lower.strip_prefix("lo"))?
+        .trim();
+    let num_part = suffix.split('.').next().unwrap_or(suffix);
+    num_part.parse::<u64>().ok()
+}
+
+/// Infers the effective `OSPFv2` router ID for `ospf` on `model`, honoring
+/// [`OspfProcess::router_id_selection`] (`HighestIp` vs IOS-XR `LowestLoopbackIndex`, #7868).
 #[must_use]
-pub fn infer_ospf_router_id(model: &NeutralConfig, ospf: &OspfProcess) -> Option<Ipv4Addr> {
+pub fn infer_ospf_router_id_for_process(
+    model: &NeutralConfig,
+    ospf: &OspfProcess,
+) -> Option<Ipv4Addr> {
     if let Some(rid) = ospf.router_id
         && !rid.is_unspecified()
     {
         return Some(rid);
     }
-    let mut best_loopback: Option<Ipv4Addr> = None;
+    let mut best_loopback_highest: Option<Ipv4Addr> = None;
+    let mut best_loopback_lowest_idx: Option<((u64, &str), Ipv4Addr)> = None;
     let mut best_non_loopback: Option<Ipv4Addr> = None;
+    let mut first_non_loopback: Option<Ipv4Addr> = None;
+
     for iface in model.interfaces.values() {
         if !iface.enabled
             || iface.bundle_id.is_some()
@@ -433,19 +462,50 @@ pub fn infer_ospf_router_id(model: &NeutralConfig, ospf: &OspfProcess) -> Option
             continue;
         }
         let is_lo = is_loopback_interface_name(&iface.name);
-        for addr in &iface.ipv4_addresses {
-            let ip = addr.addr();
-            if ip.is_unspecified() {
-                continue;
+        if is_lo {
+            let lo_idx = parse_loopback_numeric_index(&iface.name).unwrap_or(u64::MAX);
+            for addr in &iface.ipv4_addresses {
+                let ip = addr.addr();
+                if ip.is_unspecified() {
+                    continue;
+                }
+                best_loopback_highest = Some(best_loopback_highest.map_or(ip, |cur| cur.max(ip)));
+                let key = (lo_idx, iface.name.as_str());
+                if best_loopback_lowest_idx.is_none_or(|(best_key, _)| key < best_key) {
+                    best_loopback_lowest_idx = Some((key, ip));
+                }
             }
-            if is_lo {
-                best_loopback = Some(best_loopback.map_or(ip, |cur| cur.max(ip)));
-            } else {
+        } else {
+            for addr in &iface.ipv4_addresses {
+                let ip = addr.addr();
+                if ip.is_unspecified() {
+                    continue;
+                }
+                if first_non_loopback.is_none() {
+                    first_non_loopback = Some(ip);
+                }
                 best_non_loopback = Some(best_non_loopback.map_or(ip, |cur| cur.max(ip)));
             }
         }
     }
-    best_loopback.or(best_non_loopback)
+
+    match ospf.router_id_selection {
+        RouterIdSelectionOrder::HighestIp => best_loopback_highest.or(best_non_loopback),
+        RouterIdSelectionOrder::LowestLoopbackIndex => best_loopback_lowest_idx
+            .map(|(_, ip)| ip)
+            .or(first_non_loopback),
+    }
+}
+
+/// Infers the effective `OSPFv2` router ID for `ospf` on `model` following
+/// cross-platform RFC 2328 / Cisco IOS / IOS-XR / EOS / Junos rules:
+///
+/// 1. Explicit `ospf.router_id` if configured and non-zero (`!= 0.0.0.0`).
+/// 2. Active L3 loopback interface IPv4 address in `ospf.vrf` (ordered by `ospf.router_id_selection`).
+/// 3. Active L3 non-loopback interface IPv4 address in `ospf.vrf`.
+#[must_use]
+pub fn infer_ospf_router_id(model: &NeutralConfig, ospf: &OspfProcess) -> Option<Ipv4Addr> {
+    infer_ospf_router_id_for_process(model, ospf)
 }
 
 /// Per-VRF BGP Route-Target leaking policy (`import`/`export` RTs + optional route-maps).

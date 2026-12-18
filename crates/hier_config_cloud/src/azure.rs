@@ -443,6 +443,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
         }
 
@@ -581,6 +582,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                         as_path: Vec::new(),
                         color: None,
                         color2: None,
+                        no_resolve: false,
                     });
                 }
             }
@@ -846,6 +848,7 @@ fn push_unique_azure_route(
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
     }
 }

@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bfd;
 pub mod canonical_acl;
 pub mod catalog;
 pub mod codec;
@@ -32,6 +33,10 @@ pub mod stp;
 pub mod vlan_set;
 pub mod vrf_leak;
 
+pub use bfd::{
+    BfdCompatibilityError, BfdNegotiatedSession, BfdProfile, BfdProtocolBinding, BfdTimers,
+    InterfaceBfdConfig, negotiate_bfd_session, resolve_bfd_timers,
+};
 pub use canonical_acl::{
     AclLineMeta, AclStore, CanonicalIpv4Acl, CanonicalIpv6Acl, PackedIpv4AclLine,
     PackedIpv6AclLine, SoaIpv4AclMatcher,
@@ -63,11 +68,12 @@ pub use firewall::{
     ZonePolicyRule, resolve_firewall_application,
 };
 pub use ipv6_routing::{
-    BgpIpv6Neighbor, BgpIpv6UnicastConfig, Ospfv3InterfaceConfig, Ospfv3Process,
+    BgpIpv6Neighbor, BgpIpv6UnicastConfig, Ospfv3AddressFamily, Ospfv3InterfaceConfig,
+    Ospfv3Process,
 };
 pub use isis::{
-    DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,
-    IsisProcess,
+    DEFAULT_ISIS_METRIC, IsisFlexAlgo, IsisInterfaceConfig, IsisLevel, IsisNetAddress,
+    IsisNetworkType, IsisProcess, SrPrefixSid,
 };
 pub use linux_tc::{
     LinuxMangleRule, LinuxPolicyRule, LinuxRuleAction, LinuxTrafficControl, TcAction, TcClass,
@@ -92,8 +98,9 @@ pub use residual::{ConsumedNodes, DefinitionProvenance, ResidualConfig};
 pub use routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpAggregator, BgpDynamicPeerRange,
     BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, MetricOp,
-    OspfArea, OspfNetwork, OspfProcess, RouteExistenceCondition, RoutePolicyContext, TrackKind,
-    TrackObject, acl_matches_route_prefix, empty_satisfied_conditions, evaluate_policy_chain,
+    OspfArea, OspfNetwork, OspfProcess, RouteExistenceCondition, RouteMetricMatch,
+    RoutePolicyContext, RouteSourceProtocol, RouterIdSelectionOrder, TrackKind, TrackObject,
+    acl_matches_route_prefix, empty_satisfied_conditions, evaluate_policy_chain,
     evaluate_policy_chain_with_interface, evaluate_route_policy, evaluate_route_policy_full,
     evaluate_route_policy_full_with_all_acls, evaluate_route_policy_full_with_interface,
     evaluate_route_policy_with_acls, evaluate_route_policy_with_all_acls,
@@ -122,5 +129,5 @@ pub use vrf_leak::{
     DEFAULT_OSPF_NBMA_HELLO_INTERVAL_SECS, DEFAULT_OSPF_PRIORITY, OspfAdvancedConfig, OspfAreaType,
     OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType, OspfRedistributePolicy,
     OspfRedistributeSource, RibGroup, VrfLeakConfig, VrfLeakMechanism, infer_ospf_router_id,
-    is_loopback_interface_name, ospf_advanced_key,
+    infer_ospf_router_id_for_process, is_loopback_interface_name, ospf_advanced_key,
 };

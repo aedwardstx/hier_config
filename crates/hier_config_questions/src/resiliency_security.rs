@@ -1816,9 +1816,16 @@ fn check_ospf_timers(
             {
                 continue;
             }
-            let has_bfd =
-                global_ospf_bfd || residual_has_ospf_bfd(residual_lines, Some(&iface.name));
-            let detection_ms = if has_bfd {
+            let structured_ospf_bfd =
+                hier_config_dataplane::ospf_advanced::resolve_ospf_bfd_endpoint(
+                    &dev.model, adv, iface,
+                );
+            let has_bfd = structured_ospf_bfd.is_some()
+                || global_ospf_bfd
+                || residual_has_ospf_bfd(residual_lines, Some(&iface.name));
+            let detection_ms = if let Some((timers, _)) = structured_ospf_bfd {
+                u64::from(timers.required_min_rx_ms) * u64::from(timers.detect_multiplier)
+            } else if has_bfd {
                 extract_bfd_detection_ms(residual_lines, Some(&iface.name))
                     .unwrap_or(DEFAULT_BFD_DETECTION_MS)
             } else {
@@ -1876,7 +1883,9 @@ fn check_bgp_timers(
                     .as_deref()
                     .is_some_and(|pg| residual_has_bgp_bfd(residual_lines, Some(pg)));
             let detection_ms = if has_bfd {
-                extract_bfd_detection_ms(residual_lines, None).unwrap_or(DEFAULT_BFD_DETECTION_MS)
+                extract_bfd_detection_ms(residual_lines, None)
+                    .or_else(|| resolve_model_bgp_bfd_detection_ms(&dev.model, nbr.peer_ip))
+                    .unwrap_or(DEFAULT_BFD_DETECTION_MS)
             } else {
                 extract_bgp_hold_ms(residual_lines, Some(&peer_str))
                     .or_else(|| {
@@ -1929,8 +1938,14 @@ fn check_isis_timers(
         if isis_cfg.passive {
             continue;
         }
-        let has_bfd = residual_has_interface_bfd(residual_lines, &iface.name);
-        let detection_ms = if has_bfd {
+        let structured_isis_bfd =
+            hier_config_dataplane::resolve_isis_interface_binding(&dev.model, &iface.name)
+                .and_then(|b| hier_config_dataplane::resolve_isis_bfd_endpoint(&dev.model, &b));
+        let has_bfd = structured_isis_bfd.is_some()
+            || residual_has_interface_bfd(residual_lines, &iface.name);
+        let detection_ms = if let Some((timers, _)) = structured_isis_bfd {
+            u64::from(timers.required_min_rx_ms) * u64::from(timers.detect_multiplier)
+        } else if has_bfd {
             extract_bfd_detection_ms(residual_lines, Some(&iface.name))
                 .unwrap_or(DEFAULT_BFD_DETECTION_MS)
         } else {
@@ -1955,6 +1970,29 @@ fn check_isis_timers(
             }
         }
     }
+}
+
+fn resolve_model_bgp_bfd_detection_ms(model: &NeutralConfig, peer_ip: IpAddr) -> Option<u64> {
+    for iface in model.interfaces.values() {
+        let owns_subnet = match peer_ip {
+            IpAddr::V4(v4) => iface.ipv4_addresses.iter().any(|p| p.contains(v4)),
+            IpAddr::V6(v6) => iface.ipv6_addresses.iter().any(|p| p.contains(v6)),
+        };
+        if owns_subnet
+            && let Some(bfd) = &iface.bfd
+            && bfd.enabled
+        {
+            let prof = bfd
+                .profile
+                .as_deref()
+                .and_then(|name| model.bfd_profiles.get(name));
+            let timers = hier_config_ir::bfd::resolve_bfd_timers(bfd.timers, prof);
+            return Some(
+                u64::from(timers.required_min_rx_ms) * u64::from(timers.detect_multiplier),
+            );
+        }
+    }
+    None
 }
 
 fn residual_has_ospf_bfd(lineages: &[Vec<String>], iface_name: Option<&str>) -> bool {
@@ -2424,6 +2462,7 @@ mod tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         r1.model.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -2437,6 +2476,7 @@ mod tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         r1.model.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -2448,6 +2488,7 @@ mod tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
 
         let snap = NetworkSnapshot::new().with_device("r1", r1);

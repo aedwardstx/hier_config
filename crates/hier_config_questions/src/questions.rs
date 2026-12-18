@@ -517,6 +517,7 @@ const fn structure_kind_name(kind: StructureKind) -> &'static str {
         StructureKind::NacUserRole => "nac_user_role",
         StructureKind::RouteCondition => "route_condition",
         StructureKind::QosClassMap => "qos_class_map",
+        StructureKind::BfdProfile => "bfd_profile",
     }
 }
 
@@ -4972,6 +4973,7 @@ fn is_defined_in_model_tables(model: &hier_config_ir::NeutralConfig, target: &St
         StructureKind::NacUserRole => model.nac_user_roles.contains_key(name),
         StructureKind::RouteCondition => model.route_conditions.contains_key(name),
         StructureKind::QosClassMap => model.qos_class_maps.contains_key(name),
+        StructureKind::BfdProfile => model.bfd_profiles.contains_key(name),
     }
 }
 
@@ -5253,6 +5255,7 @@ mod tests {
                     as_path: Vec::new(),
                     color: None,
                     color2: None,
+                    no_resolve: false,
                 });
             }
             snapshot =
@@ -5373,6 +5376,7 @@ mod tests {
                     as_path: Vec::new(),
                     color: None,
                     color2: None,
+                    no_resolve: false,
                 });
             }
             snapshot =

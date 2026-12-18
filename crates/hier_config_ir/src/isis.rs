@@ -5,11 +5,12 @@
 //! ([`IsisInterfaceConfig`]), levels ([`IsisLevel`]), and circuit network types
 //! ([`IsisNetworkType`]).
 
+use crate::bfd::InterfaceBfdConfig;
 use crate::primitives::IpPrefix;
 use crate::schema::DEFAULT_VRF;
 use crate::secret::SecretValue;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Default IS-IS interface metric per ISO 10589 / RFC 1195.
@@ -207,7 +208,46 @@ fn format_area_hex(area_hex: &str) -> String {
     parts.join(".")
 }
 
+/// Segment Routing (SR-MPLS) Prefix-SID attached to an IS-IS interface address-family (#10136).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SrPrefixSid {
+    /// Optional Flex-Algo / SR algorithm ID (`None` = default SPF algorithm 0, `Some(128..=255)` = Flex-Algo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<u8>,
+    /// SID index (`prefix-sid ... index <val>`) or absolute MPLS label (`is_absolute = true`).
+    pub value: u32,
+    /// `true` when configured as `absolute <label>`, `false` for `index <idx>`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_absolute: bool,
+}
+
+/// IS-IS Flexible Algorithm (`flex-algo <128..=255>`) definition (#10136).
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IsisFlexAlgo {
+    /// Flex-Algo numeric identifier (`128..=255`).
+    pub id: u8,
+    /// Metric type (`"delay"`, `"te"`, `"igp"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_type: Option<String>,
+    /// Definition election priority (`0..=255`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
+    /// Whether `advertise-definition` is enabled on this node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub advertise_definition: bool,
+    /// Administrative link affinities excluded by this Flex-Algo (`affinity exclude-any ...`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affinity_exclude_any: Vec<String>,
+    /// Administrative link affinities matched via include-any (`affinity include-any ...`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affinity_include_any: Vec<String>,
+    /// Administrative link affinities matched via include-all (`affinity include-all ...`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affinity_include_all: Vec<String>,
+}
+
 /// Vendor-neutral IS-IS per-interface configuration attached to [`crate::NeutralInterface`].
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsisInterfaceConfig {
     /// IS-IS process tag this interface belongs to (`None` or `Some("")` for unnamed default process).
@@ -231,6 +271,48 @@ pub struct IsisInterfaceConfig {
     /// Optional IS-IS interface authentication key / password, redacted by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authentication_key: Option<SecretValue>,
+    /// Optional per-interface IS-IS BFD liveness detection settings (#1607, #9736).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bfd: Option<InterfaceBfdConfig>,
+    /// Explicit Level 1 hello interval in seconds (#1606).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hello_interval_l1_secs: Option<u32>,
+    /// Explicit Level 2 hello interval in seconds (#1606).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hello_interval_l2_secs: Option<u32>,
+    /// Explicit Level 1 hold-time in seconds (#1606).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_time_l1_secs: Option<u32>,
+    /// Explicit Level 2 hold-time in seconds (#1606).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_time_l2_secs: Option<u32>,
+    /// Explicit Level 1 DIS election priority (`0..=127`, default `64`) (#1606).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_l1: Option<u8>,
+    /// Explicit Level 2 DIS election priority (`0..=127`, default `64`) (#1606).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_l2: Option<u8>,
+    /// Vendor default DIS hold-time in seconds on broadcast LANs (e.g. `9` on Junos, `10` ISO default) (#1606).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_dis_hold_time_secs: Option<u32>,
+    /// Vendor default non-DIS / point-to-point hold-time in seconds (e.g. `27` on Junos, `30` ISO default) (#1606).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_non_dis_hold_time_secs: Option<u32>,
+    /// Whether `hello-padding disable` is configured on this interface (#10136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hello_padding_disable: bool,
+    /// Configured SR-MPLS Prefix-SIDs on this interface (#10136).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefix_sids: Vec<SrPrefixSid>,
+    /// Whether `fast-reroute per-prefix` is enabled (#10136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub frr_per_prefix: bool,
+    /// Whether `fast-reroute per-prefix ti-lfa` is enabled (#10136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub frr_ti_lfa: bool,
+    /// Optional `fast-reroute per-prefix tiebreaker node-protecting index <n>` (#10136).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frr_tiebreaker_node_protecting: Option<u32>,
 }
 
 impl IsisInterfaceConfig {
@@ -472,6 +554,33 @@ pub struct IsisProcess {
     /// Whether IPv6 `multi-topology` (RFC 5120) is enabled under `address-family ipv6`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ipv6_multi_topology: bool,
+    /// Whether BGP-LS `distribute link-state` is enabled (#10136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub distribute_link_state: bool,
+    /// Optional Non-Stop Forwarding mode (e.g. `"ietf"`, `"cisco"`) (#10136).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nsf_mode: Option<String>,
+    /// Whether `log adjacency changes` is enabled (#10136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_adjacency_changes: bool,
+    /// Administrative affinity-map bit positions (`affinity-map -> name <NAME> bit-position <N>`) (#10136).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub affinity_map: BTreeMap<String, u8>,
+    /// Configured Flexible Algorithms (`flex-algo <128..=255>`) (#10136).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub flex_algos: BTreeMap<u8, IsisFlexAlgo>,
+    /// Explicit address-family metric-style override when configured in source text (#10136).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_metric_style: Option<IsisMetricStyle>,
+    /// Whether `microloop avoidance segment-routing` is enabled (#10136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub microloop_avoidance_sr: bool,
+    /// Whether `segment-routing mpls` is enabled under IPv4 unicast (#10136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sr_mpls_enabled: bool,
+    /// Whether `segment-routing mpls sr-prefer` is enabled under IPv4 unicast (#10136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sr_mpls_prefer: bool,
 }
 
 impl IsisProcess {
@@ -495,6 +604,15 @@ impl IsisProcess {
             summary_addresses: Vec::new(),
             ipv6_enabled: false,
             ipv6_multi_topology: false,
+            distribute_link_state: false,
+            nsf_mode: None,
+            log_adjacency_changes: false,
+            affinity_map: BTreeMap::new(),
+            flex_algos: BTreeMap::new(),
+            explicit_metric_style: None,
+            microloop_avoidance_sr: false,
+            sr_mpls_enabled: false,
+            sr_mpls_prefer: false,
         }
     }
 

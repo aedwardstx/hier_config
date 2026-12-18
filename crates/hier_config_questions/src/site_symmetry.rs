@@ -1068,6 +1068,7 @@ mod tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
 
         model.ipv4_acls.insert(

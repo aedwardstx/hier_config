@@ -993,6 +993,7 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
             vpc_custom_routes
                 .entry(vpc_name)
@@ -1410,5 +1411,6 @@ fn push_unique_static_route(
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 }

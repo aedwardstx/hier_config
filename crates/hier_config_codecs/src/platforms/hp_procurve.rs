@@ -773,6 +773,7 @@ fn lower_static_route(text: &str, model: &mut NeutralConfig) -> bool {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     true
 }

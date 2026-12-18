@@ -691,6 +691,7 @@ fn parse_vrp_static_route(rest: &str) -> Option<StaticRoute> {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     })
 }
 

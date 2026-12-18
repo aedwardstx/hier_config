@@ -294,6 +294,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     r_left.model.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
@@ -307,6 +308,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let allow_trust_to_untrust = Arc::new(
@@ -365,6 +367,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     fw_a.model.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
@@ -378,6 +381,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let mut fw_b = make_dev("fw-b");
@@ -421,6 +425,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     fw_b.model.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
@@ -434,6 +439,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let mut r_right = make_dev("r-right");
@@ -473,6 +479,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     r_right.model.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
@@ -486,6 +493,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let host_a = HostEndpoint::new("host-a", "eth0")
@@ -617,6 +625,7 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     r1.model.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
@@ -630,6 +639,7 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let mut r2 = make_dev("r2");

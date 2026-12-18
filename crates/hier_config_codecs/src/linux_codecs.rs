@@ -959,6 +959,7 @@ fn parse_ip_route(
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     Ok(())
 }
@@ -2851,6 +2852,7 @@ fn ensure_vrf(model: &mut NeutralConfig, name: &str) {
                 route_distinguisher: None,
                 import_route_targets: BTreeSet::new(),
                 export_route_targets: BTreeSet::new(),
+                max_ecmp_paths: None,
             });
     }
 }

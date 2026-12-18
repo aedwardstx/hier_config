@@ -1,5 +1,6 @@
 //! Vendor-neutral device configuration schema (`NeutralConfig` and `NeutralDeviceConfig`).
 
+use crate::bfd::{BfdProfile, InterfaceBfdConfig};
 use crate::catalog::CatalogMap;
 use crate::eigrp_rip::{EigrpInterfaceConfig, EigrpProcess, RipProcess};
 use crate::evpn::{
@@ -23,7 +24,7 @@ use crate::qos::{QosClassMap, QosMatchCriterion};
 use crate::residual::ResidualConfig;
 use crate::routing::{
     AsPathAccessList, BgpOrigin, BgpProcess, CommunityList, MetricOp, OspfProcess,
-    RouteExistenceCondition, TrackKind, TrackObject,
+    RouteExistenceCondition, RouteMetricMatch, RouteSourceProtocol, TrackKind, TrackObject,
 };
 use crate::secret::{SecretValue, serialize_with_secrets};
 use crate::stp::{DeviceRole, StpConfig, StpInterfaceConfig};
@@ -62,6 +63,9 @@ pub struct NeutralVrf {
     /// Export route targets.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub export_route_targets: BTreeSet<String>,
+    /// Optional per-VRF maximum ECMP paths cap on IGP routes (e.g. `Some(1)` on SR-OS unless `ecmp <N>`, LV#200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ecmp_paths: Option<u32>,
 }
 
 /// Vendor-neutral Layer 2 VLAN definition.
@@ -126,6 +130,7 @@ pub enum SwitchportMode {
 }
 
 /// Vendor-neutral network interface definition.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeutralInterface {
     /// Canonical interface name (e.g. `GigabitEthernet0/1`, `Ethernet1`, `ge-0/0/0.0`).
@@ -238,6 +243,9 @@ pub struct NeutralInterface {
     /// Optional per-interface SNMP link-status trap setting (`Some(false)` = `no snmp trap link-status` / `no-traps`, #5686).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snmp_trap_link_status: Option<bool>,
+    /// Optional per-interface BFD liveness detection settings (#9736).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bfd: Option<InterfaceBfdConfig>,
 }
 
 /// EVPN Ethernet Segment Identifier (ESI) configuration on an aggregated interface.
@@ -305,6 +313,7 @@ impl NeutralInterface {
             cbac_out: None,
             bandwidth_kbps: None,
             snmp_trap_link_status: None,
+            bfd: None,
         }
     }
 }
@@ -685,6 +694,12 @@ pub struct RoutePolicyStatement {
     /// Whether communities are explicitly cleared (`set` followed by `delete` removing all members).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clear_communities: bool,
+    /// Optional metric/deviation match predicate (`match metric [external] <val> [+- <dev>]`, #2070).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_metric: Option<RouteMetricMatch>,
+    /// Source routing protocols matched by this statement (`match source-protocol ...`, #2070).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_source_protocols: Vec<RouteSourceProtocol>,
 }
 
 impl RoutePolicyStatement {
@@ -734,6 +749,8 @@ impl RoutePolicyStatement {
             match_protocols: Vec::new(),
             set_weight: None,
             clear_communities: false,
+            match_metric: None,
+            match_source_protocols: Vec::new(),
         }
     }
 }
@@ -760,6 +777,8 @@ impl RoutePolicy {
                 && stmt.match_not_prefix_lists.is_empty()
                 && stmt.match_acls.is_empty()
                 && stmt.match_interfaces.is_empty()
+                && stmt.match_metric.is_none()
+                && stmt.match_source_protocols.is_empty()
                 && stmt.call_policy.is_none()
                 && stmt.match_policies.is_empty()
                 && stmt.match_conditions.is_empty()
@@ -826,6 +845,9 @@ pub struct StaticRoute {
     /// Optional Junos `color2` attribute on this static route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color2: Option<u32>,
+    /// Whether recursive next-hop resolution is disabled (direct-connected next-hop only, LV#45).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_resolve: bool,
 }
 
 impl StaticRoute {
@@ -842,6 +864,7 @@ impl StaticRoute {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         }
     }
 }
@@ -890,6 +913,8 @@ pub enum StructureKind {
     RouteCondition,
     /// `QoS` traffic classification map (`class-map`, #1835).
     QosClassMap,
+    /// Named BFD timer/authentication profile (`bfd-template`).
+    BfdProfile,
 }
 
 /// Canonical identifier for a defined or referenced named structure.
@@ -1107,6 +1132,9 @@ pub struct NeutralConfig {
     /// Optional Junos SRX chassis cluster fabric redundancy mode (#10400).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fabric_redundancy_mode: Option<FabricRedundancyMode>,
+    /// Named vendor-independent BFD profiles (`bfd-template` / `bfd profile`) keyed by profile name (#9736).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bfd_profiles: BTreeMap<String, BfdProfile>,
 }
 
 /// VLAN Trunking Protocol (VTP) operating mode on Cisco/compatible switches.
@@ -1300,6 +1328,7 @@ impl NeutralConfig {
                 stmt.match_conditions.shrink_to_fit();
                 stmt.match_instances.shrink_to_fit();
                 stmt.match_protocols.shrink_to_fit();
+                stmt.match_source_protocols.shrink_to_fit();
             }
         }
     }
@@ -1517,7 +1546,28 @@ impl NeutralConfig {
             active,
             &mut pruned,
         );
+        prune_structure_map(
+            &mut self.bfd_profiles,
+            StructureKind::BfdProfile,
+            active,
+            &mut pruned,
+        );
 
+        self.prune_zone_policies(active, &mut pruned);
+
+        for id in &pruned {
+            self.defined_structures.remove(id);
+            self.dormant_structures.insert(id.clone());
+        }
+
+        pruned
+    }
+
+    fn prune_zone_policies(
+        &mut self,
+        active: &BTreeSet<StructureId>,
+        pruned: &mut BTreeSet<StructureId>,
+    ) {
         let any_pruned_policy = self.zone_policies.iter().any(|rule| {
             let id = StructureId::new(StructureKind::FirewallPolicy, &rule.name);
             !(rule.enabled && active.contains(&id))
@@ -1533,13 +1583,6 @@ impl NeutralConfig {
                 }
             });
         }
-
-        for id in &pruned {
-            self.defined_structures.remove(id);
-            self.dormant_structures.insert(id.clone());
-        }
-
-        pruned
     }
 
     fn seed_interface_and_l2_roots(
@@ -1610,6 +1653,22 @@ impl NeutralConfig {
             worklist,
             StructureKind::PbrPolicy,
             iface.pbr_policy.as_deref(),
+        );
+        enqueue_opt(
+            active,
+            worklist,
+            StructureKind::BfdProfile,
+            iface.bfd.as_ref().and_then(|b| b.profile.as_deref()),
+        );
+        enqueue_opt(
+            active,
+            worklist,
+            StructureKind::BfdProfile,
+            iface
+                .isis
+                .as_ref()
+                .and_then(|i| i.bfd.as_ref())
+                .and_then(|b| b.profile.as_deref()),
         );
         if let Some(nac) = &iface.nac_policy {
             *any_nac_switchport = true;
@@ -1715,7 +1774,7 @@ impl NeutralConfig {
         }
         for proc in &self.ospfv3_processes {
             enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
-            for iface in &proc.passive_interfaces {
+            for iface in proc.passive_interfaces.iter().chain(proc.interfaces.keys()) {
                 enqueue_structure(active, worklist, StructureKind::Interface, iface);
             }
         }
@@ -1728,7 +1787,11 @@ impl NeutralConfig {
                     .as_ref()
                     .and_then(|d| d.route_map.as_deref()),
             );
-            for policy in adv.redistribute_policies.values() {
+            for policy in adv
+                .redistribute_policies
+                .values()
+                .chain(adv.redistribute_eigrp.values())
+            {
                 enqueue_opt(
                     active,
                     worklist,
@@ -1736,8 +1799,22 @@ impl NeutralConfig {
                     policy.route_map.as_deref(),
                 );
             }
-            for iface in adv.ospf_network_type.keys() {
+            for iface in adv
+                .ospf_network_type
+                .keys()
+                .chain(&adv.ospf_mtu_ignore)
+                .chain(adv.ospf_cost_fallback.keys())
+                .chain(adv.bfd_interfaces.keys())
+            {
                 enqueue_structure(active, worklist, StructureKind::Interface, iface);
+            }
+            for bfd_cfg in adv.bfd_interfaces.values() {
+                enqueue_opt(
+                    active,
+                    worklist,
+                    StructureKind::BfdProfile,
+                    bfd_cfg.profile.as_deref(),
+                );
             }
         }
     }
@@ -1800,6 +1877,25 @@ impl NeutralConfig {
                 .chain(&proc.active_interfaces)
             {
                 enqueue_structure(active, worklist, StructureKind::Interface, iface);
+            }
+            for policy in [
+                &proc.redistribute_connected_policy,
+                &proc.redistribute_static_policy,
+                &proc.redistribute_bgp_policy,
+                &proc.redistribute_ospf_policy,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                enqueue_structure(active, worklist, StructureKind::RoutePolicy, policy);
+            }
+            for entry in proc.redistribute_eigrp.values() {
+                enqueue_opt(
+                    active,
+                    worklist,
+                    StructureKind::RoutePolicy,
+                    entry.route_map.as_deref(),
+                );
             }
         }
         for proc in &self.rip_processes {
@@ -2036,6 +2132,7 @@ impl NeutralConfig {
             | StructureKind::FirewallPolicy
             | StructureKind::LbPool
             | StructureKind::VirtualServer
+            | StructureKind::BfdProfile
             | StructureKind::Vrf
             | StructureKind::Vlan
             | StructureKind::Interface => {}

@@ -531,6 +531,7 @@ impl<'a> ActiveProtocolFlags<'a> {
                 .any(|p| p.redistribute_connected || p.redistribute_static)
                 || model.ospf_advanced.values().any(|a| {
                     a.redistribute_policies.values().any(|p| p.enabled)
+                        || a.redistribute_eigrp.values().any(|p| p.enabled)
                         || a.default_information_originate.is_some()
                 });
             if has_dyn {
@@ -551,11 +552,12 @@ impl<'a> ActiveProtocolFlags<'a> {
         if !model.eigrp_processes.is_empty() {
             self.mask |= Self::EIGRP;
             self.eigrp_devices.insert(dev_name);
-            if model
-                .eigrp_processes
-                .iter()
-                .any(|p| p.redistribute_connected || p.redistribute_static || p.redistribute_bgp)
-            {
+            if model.eigrp_processes.iter().any(|p| {
+                p.redistribute_connected
+                    || p.redistribute_static
+                    || p.redistribute_bgp
+                    || p.redistribute_ospf
+            }) {
                 self.eigrp_redist_devices.insert(dev_name);
             }
         }
@@ -598,13 +600,16 @@ impl<'a> ActiveProtocolFlags<'a> {
                 }
             }
         }
-        if !model.vxlan_vnis.is_empty() || !model.local_evpn_type2_routes.is_empty() {
-            if !model.vxlan_vnis.is_empty() {
+        let synth_l3vpn = crate::evpn::has_synthesized_l3vpn(model);
+        if !model.vxlan_vnis.is_empty() || !model.local_evpn_type2_routes.is_empty() || synth_l3vpn
+        {
+            if !model.vxlan_vnis.is_empty() || synth_l3vpn {
                 self.mask |= Self::EVPN;
-                if model
-                    .vxlan_vnis
-                    .values()
-                    .any(|cfg| cfg.is_l3 && cfg.vrf.is_some())
+                if synth_l3vpn
+                    || model
+                        .vxlan_vnis
+                        .values()
+                        .any(|cfg| cfg.is_l3 && cfg.vrf.is_some())
                 {
                     self.evpn_l3_devices.insert(dev_name);
                 }
@@ -791,10 +796,12 @@ fn evaluate_device_iteration(
     let has_leak = flags.leaking_devices.contains(device_name);
     let has_evpn_dev = flags.has_evpn() && tables.evpn_tables.contains_device(device_name);
 
+    let has_custom_rib_policy = model_has_custom_rib_policy(model);
     let can_use_direct = !has_leak
         && !flags.tracked_route_devices.contains(device_name)
         && model.static_routes.iter().all(|r| r.track_id.is_none())
-        && !has_evpn_dev;
+        && !has_evpn_dev
+        && !has_custom_rib_policy;
 
     if can_use_direct {
         if !stub_templates.is_empty()
@@ -1387,6 +1394,7 @@ fn step_evpn_eigrp_rip_dirty(
             iter,
             snapshot,
             evpn_packed,
+            &tables.bgp_tables,
             route_arena,
             &dirty.rib_vrfs,
             &mut tables.evpn_tables,
@@ -1708,9 +1716,14 @@ fn converge_control_plane_with_tracks_and_opts_seeded(
         && flags.tracked_route_devices.is_empty()
         && flags.evpn_l3_devices.is_empty()
         && !flags.has_bgp_v6();
+    let any_custom_rib = snapshot
+        .devices()
+        .values()
+        .any(|d| model_has_custom_rib_policy(&d.model));
     let can_defer_rib_apply = enable_bgp_fast_paths
         && no_igp_redist
         && no_overlay_or_track
+        && !any_custom_rib
         && bgp_ctx.as_ref().is_none_or(|bctx| {
             bctx.all_ribs_protocol_invariant(snapshot, &packed_ribs, &route_arena)
         });
@@ -1852,6 +1865,12 @@ fn converge_control_plane_with_tracks_and_opts_seeded(
             snapshot.devices().len() >= 64,
         );
     }
+    record_active_rib_exports_in_bgp_loc(
+        snapshot,
+        &packed_ribs,
+        &mut tables.bgp_tables,
+        &mut route_arena,
+    );
     drop(rib_cache);
 
     let packed_bgp_loc = tables.bgp_tables;
@@ -1875,6 +1894,210 @@ fn converge_control_plane_with_tracks_and_opts_seeded(
             iterations: iterations_run,
             non_convergent_nodes: last_changed_nodes.into_iter().collect(),
         },
+    }
+}
+
+fn model_has_custom_rib_policy(model: &NeutralConfig) -> bool {
+    model.static_routes.iter().any(|r| r.no_resolve)
+        || (!model.static_routes.is_empty()
+            && model
+                .bgp_processes
+                .iter()
+                .any(|p| p.resolution_import_policy.is_some()))
+        || model.vrfs.values().any(|v| v.max_ecmp_paths.is_some())
+}
+
+const fn source_protocol_for_rib_entry(
+    proto: RouteProtocol,
+) -> (Option<hier_config_ir::RouteSourceProtocol>, bool) {
+    use hier_config_ir::RouteSourceProtocol;
+    match proto {
+        RouteProtocol::Connected => (Some(RouteSourceProtocol::Connected), false),
+        RouteProtocol::Static => (Some(RouteSourceProtocol::Static), false),
+        RouteProtocol::Ebgp => (Some(RouteSourceProtocol::Bgp), true),
+        RouteProtocol::Ibgp => (Some(RouteSourceProtocol::Bgp), false),
+        RouteProtocol::Ospf | RouteProtocol::OspfInterArea => {
+            (Some(RouteSourceProtocol::Ospf), false)
+        }
+        RouteProtocol::OspfE1 | RouteProtocol::OspfE2 => (Some(RouteSourceProtocol::Ospf), true),
+        RouteProtocol::IsisL1 | RouteProtocol::IsisL2 => (Some(RouteSourceProtocol::Isis), false),
+        RouteProtocol::EigrpInternal => (Some(RouteSourceProtocol::EigrpInternal), false),
+        RouteProtocol::EigrpExternal => (Some(RouteSourceProtocol::EigrpExternal), true),
+        RouteProtocol::Rip => (Some(RouteSourceProtocol::Rip), false),
+        RouteProtocol::EvpnType5 => (None, false),
+    }
+}
+
+fn record_active_rib_exports_in_bgp_loc(
+    snapshot: &NetworkSnapshot,
+    packed_ribs: &PackedRibMap,
+    bgp_tables: &mut PackedBgpTableMap,
+    route_arena: &mut RouteArena,
+) {
+    for (dev_name, dev) in snapshot.devices() {
+        let model = &dev.model;
+        for bgp in &model.bgp_processes {
+            if !bgp.export_active_rib_routes {
+                continue;
+            }
+            let eff_nbrs: Vec<BgpNeighbor> = bgp
+                .neighbors
+                .values()
+                .map(|n| bgp.effective_neighbor(n))
+                .filter(|n| {
+                    n.enabled && (n.export_policy.is_some() || !n.export_policy_chain.is_empty())
+                })
+                .collect();
+            let mut export_chains: Vec<(Option<&str>, &[String])> = eff_nbrs
+                .iter()
+                .map(|n| (n.export_policy.as_deref(), n.export_policy_chain.as_slice()))
+                .collect();
+            if export_chains.is_empty() {
+                for pg in bgp.peer_groups.values() {
+                    if pg.export_policy.is_some() || !pg.export_policy_chain.is_empty() {
+                        export_chains.push((
+                            pg.export_policy.as_deref(),
+                            pg.export_policy_chain.as_slice(),
+                        ));
+                    }
+                }
+            }
+            if export_chains.is_empty() {
+                continue;
+            }
+            let Some(packed_rib) = packed_ribs.get(dev_name).and_then(|m| m.get(&bgp.vrf)) else {
+                continue;
+            };
+            record_bgp_process_active_rib_exports(
+                dev_name,
+                model,
+                bgp,
+                &export_chains,
+                packed_rib,
+                bgp_tables,
+                route_arena,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn first_active_nh_iface<'a>(
+    nhs: &[CompactNextHop],
+    packed_rib: &'a PackedVrfRib,
+) -> Option<&'a str> {
+    nhs.iter().find_map(|nh| match *nh {
+        CompactNextHop::Connected { iface } | CompactNextHop::Forward { iface, .. } => packed_rib
+            .ifaces()
+            .get(usize::from(iface.0))
+            .map(String::as_str),
+        _ => None,
+    })
+}
+
+fn record_bgp_process_active_rib_exports(
+    dev_name: &str,
+    model: &NeutralConfig,
+    bgp: &BgpProcess,
+    export_chains: &[(Option<&str>, &[String])],
+    packed_rib: &PackedVrfRib,
+    bgp_tables: &mut PackedBgpTableMap,
+    route_arena: &mut RouteArena,
+) {
+    let mut loc_map = bgp_table_get(bgp_tables, dev_name, &bgp.vrf)
+        .map_or_else(BTreeMap::new, |t| t.to_bgp_loc_rib(route_arena));
+    let router_id = effective_bgp_router_id(model, bgp);
+    let self_ip = IpAddr::V4(router_id);
+    let default_lp = effective_default_local_pref(bgp);
+    let mut changed = false;
+
+    for entry in packed_rib.iter() {
+        if matches!(
+            entry.protocol(),
+            RouteProtocol::Ebgp | RouteProtocol::Ibgp | RouteProtocol::EvpnType5
+        ) {
+            continue;
+        }
+        let Some(nhs) = route_arena.next_hop_groups.get(entry.nh_group) else {
+            continue;
+        };
+        if !nhs.iter().any(|nh| !matches!(nh, CompactNextHop::Discard)) {
+            continue;
+        }
+        let Some(prefix) = route_arena.prefixes.get(entry.prefix) else {
+            continue;
+        };
+        if loc_map.contains_key(&prefix) {
+            continue;
+        }
+        let (metric, tag) = packed_rib.decode_metric_tag(*entry);
+        let nh_iface = first_active_nh_iface(nhs, packed_rib);
+        let (source_protocol, is_external_route) = source_protocol_for_rib_entry(entry.protocol());
+        let (st_as, st_c1, st_c2) = if entry.protocol() == RouteProtocol::Static {
+            find_static_route_attrs(model, &bgp.vrf, prefix)
+        } else {
+            (&[][..], None, None)
+        };
+        for &(pol_opt, chain) in export_chains {
+            let mut ctx = RoutePolicyContext {
+                prefix,
+                local_preference: default_lp,
+                metric,
+                as_path: st_as.to_vec(),
+                communities: BTreeSet::new(),
+                next_hop: None,
+                origin: Some(if entry.protocol() == RouteProtocol::Connected {
+                    BgpOrigin::Igp
+                } else {
+                    BgpOrigin::Incomplete
+                }),
+                tag,
+                color: st_c1,
+                color2: st_c2,
+                satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+                source_vrf: Some(bgp.vrf.clone()),
+                next_hop_self: false,
+                protocol: Some(rib_protocol_policy_name(entry.protocol())),
+                weight: None,
+                source_protocol,
+                is_external_route,
+            };
+            if apply_neighbor_policy(model, pol_opt, chain, &mut ctx, nh_iface) {
+                loc_map.insert(
+                    prefix,
+                    BgpRoute {
+                        prefix,
+                        next_hop: ctx.next_hop.unwrap_or(self_ip),
+                        is_ebgp: false,
+                        weight: ctx.weight.unwrap_or(LOCAL_BGP_WEIGHT),
+                        local_preference: ctx.local_preference,
+                        as_path: ctx.as_path,
+                        confed_as_path: Vec::new(),
+                        origin: ctx.origin.unwrap_or(BgpOrigin::Incomplete),
+                        med: ctx.metric,
+                        communities: ctx.communities,
+                        tag: ctx.tag,
+                        aggregator: None,
+                        color: ctx.color,
+                        color2: ctx.color2,
+                        origin_router_id: router_id,
+                        peer_ip: self_ip,
+                        locally_originated: true,
+                    },
+                );
+                changed = true;
+                break;
+            }
+        }
+    }
+    if changed {
+        let packed_loc = PackedBgpTable::from_bgp_loc_rib(&loc_map, route_arena);
+        bgp_table_insert(
+            bgp_tables,
+            dev_name.to_string(),
+            bgp.vrf.clone(),
+            packed_loc,
+        );
     }
 }
 
@@ -2360,6 +2583,8 @@ fn evaluate_single_peer_export_policy(
         next_hop_self: false,
         protocol: Some(bgp_route_export_protocol(prefix, route_attrs, peer_bgp)),
         weight: None,
+        source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+        is_external_route: route_attrs.is_ebgp,
     };
     if !apply_neighbor_policy(
         peer_model,
@@ -3976,6 +4201,8 @@ fn originate_bgp_aggregates(
                 next_hop_self: false,
                 protocol: Some("aggregate"),
                 weight: None,
+                source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+                is_external_route: false,
             };
             if !evaluate_route_policy_full(
                 pol,
@@ -4107,6 +4334,8 @@ fn apply_bgp_conditional_injections(
                 next_hop_self: false,
                 protocol: Some("bgp"),
                 weight: None,
+                source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+                is_external_route: r.is_ebgp,
             };
             evaluate_route_policy_full(
                 exist_pol,
@@ -4142,6 +4371,8 @@ fn apply_bgp_conditional_injections(
                     next_hop_self: false,
                     protocol: Some("bgp"),
                     weight: None,
+                    source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+                    is_external_route: agg.is_ebgp,
                 }
             } else {
                 let mut c = RoutePolicyContext::new(pfx);
@@ -4295,6 +4526,8 @@ fn collect_external_bgp_announcements(
             next_hop_self: false,
             protocol: Some("bgp"),
             weight: None,
+            source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+            is_external_route: true,
         };
 
         if let Some(nbr) = matching_nbr
@@ -5091,6 +5324,7 @@ fn export_single_active_rib_candidate(
     tag: Option<u32>,
     origin: BgpOrigin,
     protocol_str: &'static str,
+    source_meta: (Option<hier_config_ir::RouteSourceProtocol>, bool),
     init_as_path: &[u32],
     init_color: Option<u32>,
     init_color2: Option<u32>,
@@ -5130,6 +5364,8 @@ fn export_single_active_rib_candidate(
         next_hop_self: false,
         protocol: Some(protocol_str),
         weight: None,
+        source_protocol: source_meta.0,
+        is_external_route: source_meta.1,
     };
     if !apply_neighbor_policy(
         &peer.dev.model,
@@ -5289,6 +5525,7 @@ fn export_peer_active_rib_routes(
         } else {
             (&[][..], None, None)
         };
+        let source_meta = source_protocol_for_rib_entry(proto);
         let origin = if matches!(proto, RouteProtocol::Connected | RouteProtocol::EvpnType5) {
             BgpOrigin::Igp
         } else {
@@ -5300,6 +5537,7 @@ fn export_peer_active_rib_routes(
             tag,
             origin,
             rib_protocol_policy_name(proto),
+            source_meta,
             st_as,
             st_c1,
             st_c2,
@@ -5345,6 +5583,7 @@ fn export_peer_active_rib_routes(
                     None,
                     BgpOrigin::Igp,
                     "local",
+                    (Some(hier_config_ir::RouteSourceProtocol::Connected), false),
                     &[],
                     None,
                     None,
@@ -5645,6 +5884,8 @@ fn default_originate_condition_met(
                 next_hop_self: false,
                 protocol: Some("bgp"),
                 weight: None,
+                source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+                is_external_route: attrs.is_ebgp,
             };
             if evaluate_route_policy_full(
                 pol,
@@ -6398,6 +6639,8 @@ fn bgp_entry_matches_policy(
         next_hop_self: false,
         protocol: Some("bgp"),
         weight: None,
+        source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+        is_external_route: route_attrs.is_ebgp,
     };
     evaluate_route_policy_full(
         policy,
@@ -6623,6 +6866,8 @@ fn evaluate_bgp_advertisement(
             Some(peer_bgp),
         )),
         weight: None,
+        source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+        is_external_route: route_attrs.is_ebgp,
     };
 
     if !apply_neighbor_policy(
@@ -6973,6 +7218,8 @@ fn evaluate_cached_bgp_advertisement_with_import(
         next_hop_self: false,
         protocol: Some("bgp"),
         weight: None,
+        source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+        is_external_route: cached.is_ebgp_orig,
     };
     let mut confed_as_path = cached.exported_attrs.confed_as_path.to_vec();
     if !apply_as_path_and_loop_check(
@@ -7152,6 +7399,7 @@ fn redistribute_rib_route_to_bgp(
         });
     };
     let pol = config.route_policies.get(pol_name)?;
+    let (source_protocol, is_external_route) = source_protocol_for_rib_entry(proto);
     let mut ctx = RoutePolicyContext {
         prefix,
         local_preference: default_lp,
@@ -7168,6 +7416,8 @@ fn redistribute_rib_route_to_bgp(
         next_hop_self: false,
         protocol: Some(rib_protocol_policy_name(proto)),
         weight: None,
+        source_protocol,
+        is_external_route,
     };
     if !evaluate_redistribution_policy_with_interface(
         pol,
@@ -7314,6 +7564,8 @@ fn collect_local_bgp_originations(
                     next_hop_self: false,
                     protocol: Some("bgp"),
                     weight: None,
+                    source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+                    is_external_route: false,
                 };
                 if !evaluate_route_policy_full(
                     pol,
@@ -10540,6 +10792,7 @@ mod direct_rib_parity_tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         r1.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -10554,6 +10807,7 @@ mod direct_rib_parity_tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         r1.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -10567,6 +10821,7 @@ mod direct_rib_parity_tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         r1.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -10578,6 +10833,7 @@ mod direct_rib_parity_tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         r1.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -10589,6 +10845,7 @@ mod direct_rib_parity_tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         let mut bgp_r1 = BgpProcess::new(65001);
         bgp_r1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));

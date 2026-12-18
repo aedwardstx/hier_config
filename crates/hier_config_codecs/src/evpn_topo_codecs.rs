@@ -881,10 +881,14 @@ pub fn emit_junos_unit_evpn_topo(
     unit: &str,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    if let Some(first_v4) = iface.ipv4_addresses.first() {
-        let mut groups = iface.fhrp_groups.clone();
-        groups.sort();
-        for g in groups {
+    let mut groups = iface.fhrp_groups.clone();
+    groups.sort();
+    for g in groups {
+        if g.group_id == 0 {
+            emit_junos_unit_vga(tree, phys, unit, iface, g.virtual_ip)?;
+            continue;
+        }
+        if let Some(first_v4) = iface.ipv4_addresses.first() {
             let base = format!(
                 "set interfaces {phys} unit {unit} family inet address {first_v4} vrrp-group {}",
                 g.group_id
@@ -949,5 +953,51 @@ pub fn emit_junos_unit_evpn_topo(
         tree.add_child(tree.root, &line, false, false)?;
     }
 
+    Ok(())
+}
+
+fn emit_junos_unit_vga(
+    tree: &mut Tree,
+    phys: &str,
+    unit: &str,
+    iface: &NeutralInterface,
+    vip: IpAddr,
+) -> Result<(), RenderError> {
+    match vip {
+        IpAddr::V4(vip4) => {
+            if let Some(addr4) = iface
+                .ipv4_addresses
+                .iter()
+                .find(|p| p.contains(vip4))
+                .or_else(|| iface.ipv4_addresses.first())
+            {
+                tree.add_child(
+                    tree.root,
+                    &format!(
+                        "set interfaces {phys} unit {unit} family inet address {addr4} virtual-gateway-address {vip4}"
+                    ),
+                    false,
+                    false,
+                )?;
+            }
+        }
+        IpAddr::V6(vip6) => {
+            if let Some(addr6) = iface
+                .ipv6_addresses
+                .iter()
+                .find(|p| p.contains(vip6))
+                .or_else(|| iface.ipv6_addresses.first())
+            {
+                tree.add_child(
+                    tree.root,
+                    &format!(
+                        "set interfaces {phys} unit {unit} family inet6 address {addr6} virtual-gateway-address {vip6}"
+                    ),
+                    false,
+                    false,
+                )?;
+            }
+        }
+    }
     Ok(())
 }

@@ -40,6 +40,7 @@ fn assert_traffic_traverses_nfv_verifies_network_a_to_z_inline_inspection() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let mut vfw = NeutralConfig::new();

@@ -3730,6 +3730,8 @@ fn bgp_route_to_policy_context(route: &BgpRoute) -> RoutePolicyContext {
         next_hop_self: false,
         protocol: Some("bgp"),
         weight: Some(route.weight),
+        source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+        is_external_route: route.is_ebgp,
     }
 }
 
@@ -4308,6 +4310,7 @@ mod tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
     }
 
@@ -4348,6 +4351,7 @@ mod tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         snap = snap.with_device("spine", NeutralDeviceConfig::from_model(spine));
 

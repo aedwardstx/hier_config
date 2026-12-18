@@ -436,6 +436,7 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
                             as_path: Vec::new(),
                             color: None,
                             color2: None,
+                            no_resolve: false,
                         },
                     );
                 }
@@ -975,6 +976,7 @@ fn parse_frr_static_route(rest: &str, default_vrf: &str, model: &mut NeutralConf
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         },
     );
 }
@@ -1579,6 +1581,10 @@ fn parse_sonic_config_db(root: &serde_json::Value) -> NeutralConfig {
         }
     }
 
+    if let Some(ports) = root.get("PORT").and_then(serde_json::Value::as_object) {
+        parse_sonic_ports(ports, &mut model);
+    }
+
     for section in ["INTERFACE", "LOOPBACK_INTERFACE", "VLAN_INTERFACE"] {
         if let Some(obj) = root.get(section).and_then(serde_json::Value::as_object) {
             for key in obj.keys() {
@@ -1648,12 +1654,55 @@ fn parse_sonic_config_db(root: &serde_json::Value) -> NeutralConfig {
                     as_path: Vec::new(),
                     color: None,
                     color2: None,
+                    no_resolve: false,
                 });
             }
         }
     }
 
     model
+}
+
+fn parse_sonic_ports(
+    ports: &serde_json::Map<String, serde_json::Value>,
+    model: &mut NeutralConfig,
+) {
+    for (ifname, vals) in ports {
+        model
+            .defined_structures
+            .insert(StructureId::new(StructureKind::Interface, ifname));
+        let iface = model
+            .interfaces
+            .entry(ifname.clone())
+            .or_insert_with(|| NeutralInterface::new(ifname));
+        if let Some(speed_mbps) = vals
+            .get("speed")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()))
+            && speed_mbps > 0
+        {
+            let kbps = u32::try_from(speed_mbps.saturating_mul(1000)).unwrap_or(u32::MAX);
+            iface.eigrp.get_or_insert_default().bandwidth_kbps = Some(kbps);
+        }
+        if let Some(mtu) = vals
+            .get("mtu")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()))
+            .and_then(|m| u32::try_from(m).ok())
+        {
+            iface.mtu = Some(mtu);
+        }
+        if let Some(admin) = vals.get("admin_status").and_then(serde_json::Value::as_str) {
+            if admin.eq_ignore_ascii_case("down") {
+                iface.enabled = false;
+            } else if admin.eq_ignore_ascii_case("up") {
+                iface.enabled = true;
+            }
+        }
+        if let Some(desc) = vals.get("description").and_then(serde_json::Value::as_str)
+            && !desc.is_empty()
+        {
+            iface.description = Some(desc.to_string());
+        }
+    }
 }
 
 #[cfg(test)]

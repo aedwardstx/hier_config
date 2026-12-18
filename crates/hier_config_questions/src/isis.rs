@@ -7,7 +7,10 @@
 
 use std::collections::BTreeSet;
 
-use hier_config_dataplane::{Dataplane, IsisInterfaceBinding, resolve_isis_interface_binding};
+use hier_config_dataplane::{
+    Dataplane, IsisInterfaceBinding, compute_isis_hold_time_secs, effective_isis_priority,
+    evaluate_isis_bfd_compatibility, resolve_isis_bfd_endpoint, resolve_isis_interface_binding,
+};
 use hier_config_topology::NodeInterface;
 use serde::{Deserialize, Serialize};
 
@@ -161,9 +164,15 @@ impl IsisSessionCompatibilityQuestion {
             AnswerColumn::new("remote_network_type", AnswerColumnType::String),
             AnswerColumn::new("status", AnswerColumnType::String),
             AnswerColumn::new("reason", AnswerColumnType::String),
+            AnswerColumn::new("hold_time", AnswerColumnType::Integer),
+            AnswerColumn::new("priority", AnswerColumnType::Integer),
+            AnswerColumn::new("is_dis", AnswerColumnType::Boolean),
+            AnswerColumn::new("bfd_enabled", AnswerColumnType::Boolean),
+            AnswerColumn::new("bfd_compatible", AnswerColumnType::Boolean),
         ];
 
         let snapshot = dataplane.snapshot();
+        let established = dataplane.isis_adjacencies();
         let mut rows = Vec::new();
 
         for (device_name, device) in snapshot.devices() {
@@ -186,6 +195,7 @@ impl IsisSessionCompatibilityQuestion {
                             "no Layer 3 or Layer 1 adjacency on interface",
                         )
                     };
+                    let bfd_en = resolve_isis_bfd_endpoint(&device.model, &local).is_some();
                     rows.push(make_session_row(
                         device_name,
                         &local,
@@ -194,16 +204,35 @@ impl IsisSessionCompatibilityQuestion {
                         None,
                         status,
                         reason,
+                        None,
+                        bfd_en,
+                        !bfd_en,
                     ));
                     continue;
                 }
 
                 for (remote_node, remote_iface) in peers {
-                    let remote_binding = snapshot
-                        .devices()
-                        .get(&remote_node)
+                    let remote_dev = snapshot.devices().get(&remote_node);
+                    let remote_binding = remote_dev
                         .and_then(|d| resolve_isis_interface_binding(&d.model, &remote_iface));
-                    let (status, reason) = evaluate_isis_pair(&local, remote_binding.as_ref());
+                    let (bfd_enabled, bfd_compatible) = evaluate_isis_bfd_compatibility(
+                        &device.model,
+                        &local,
+                        remote_dev.map(|d| &d.model),
+                        remote_binding.as_ref(),
+                    );
+                    let (status, reason) = evaluate_isis_pair(
+                        &local,
+                        remote_binding.as_ref(),
+                        bfd_enabled,
+                        bfd_compatible,
+                    );
+                    let adj_match = established.iter().find(|a| {
+                        a.node == *device_name
+                            && a.interface == iface.name
+                            && a.remote_node == remote_node
+                            && a.remote_interface == remote_iface
+                    });
                     rows.push(make_session_row(
                         device_name,
                         &local,
@@ -212,6 +241,9 @@ impl IsisSessionCompatibilityQuestion {
                         remote_binding.as_ref(),
                         status,
                         reason,
+                        adj_match,
+                        bfd_enabled,
+                        bfd_compatible,
                     ));
                 }
             }
@@ -253,6 +285,8 @@ fn collect_neighbor_endpoints(
 fn evaluate_isis_pair(
     local: &IsisInterfaceBinding<'_>,
     remote_opt: Option<&IsisInterfaceBinding<'_>>,
+    bfd_enabled: bool,
+    bfd_compatible: bool,
 ) -> (IsisSessionStatus, &'static str) {
     let Some(remote) = remote_opt else {
         return if local.passive {
@@ -314,9 +348,17 @@ fn evaluate_isis_pair(
         return (IsisSessionStatus::AreaMismatch, "IS-IS L1 area ID mismatch");
     }
 
+    if bfd_enabled && !bfd_compatible {
+        return (
+            IsisSessionStatus::Incompatible,
+            "IS-IS BFD session incompatible",
+        );
+    }
+
     (IsisSessionStatus::UniqueMatch, "compatible")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_session_row(
     node: &str,
     local: &IsisInterfaceBinding<'_>,
@@ -325,7 +367,22 @@ fn make_session_row(
     remote: Option<&IsisInterfaceBinding<'_>>,
     status: IsisSessionStatus,
     reason: &str,
+    adj_match: Option<&hier_config_dataplane::IsisAdjacency>,
+    bfd_enabled: bool,
+    bfd_compatible: bool,
 ) -> AnswerRow {
+    let eff_lvl = local
+        .effective_level
+        .unwrap_or(hier_config_ir::IsisLevel::Level1_2);
+    let priority = adj_match.map_or_else(
+        || effective_isis_priority(local.config, eff_lvl),
+        |a| a.priority,
+    );
+    let is_dis = adj_match.is_some_and(|a| a.is_dis);
+    let hold_time = adj_match.map_or_else(
+        || compute_isis_hold_time_secs(local.config, eff_lvl, local.network_type, is_dis),
+        |a| a.hold_time_secs,
+    );
     let local_level = local
         .effective_level
         .map_or("none", hier_config_ir::IsisLevel::as_str);
@@ -353,4 +410,9 @@ fn make_session_row(
         .with_value("remote_network_type", remote_net_type)
         .with_value("status", status.as_str())
         .with_value("reason", reason)
+        .with_value("hold_time", u64::from(hold_time))
+        .with_value("priority", u64::from(priority))
+        .with_value("is_dis", is_dis)
+        .with_value("bfd_enabled", bfd_enabled)
+        .with_value("bfd_compatible", bfd_compatible)
 }

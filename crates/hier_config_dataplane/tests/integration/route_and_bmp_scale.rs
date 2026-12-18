@@ -150,6 +150,7 @@ fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     cfg.static_routes.push(StaticRoute {
         prefix: v4_prefix(198, 51, 100, 0, 24),
@@ -161,6 +162,7 @@ fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
     cfg.static_routes.push(StaticRoute {
         prefix: v6_prefix("2001:db8:2::".parse().expect("v6"), 48),
@@ -175,6 +177,7 @@ fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
         as_path: Vec::new(),
         color: None,
         color2: None,
+        no_resolve: false,
     });
 
     let ribs = compute_device_ribs(&cfg);
@@ -258,6 +261,7 @@ fn build_fifty_leaf_snapshot() -> NetworkSnapshot {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
         for j in 0u8..16 {
             cfg.static_routes.push(StaticRoute {
@@ -273,6 +277,7 @@ fn build_fifty_leaf_snapshot() -> NetworkSnapshot {
                 as_path: Vec::new(),
                 color: None,
                 color2: None,
+                no_resolve: false,
             });
         }
         cfg.static_routes.push(StaticRoute {
@@ -285,6 +290,7 @@ fn build_fifty_leaf_snapshot() -> NetworkSnapshot {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
 
         snapshot = snapshot.with_device(name, NeutralDeviceConfig::from_model(cfg));
@@ -590,6 +596,7 @@ fn simd_packed_rib_lookup_and_bgp_attr_membership() {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
     }
 

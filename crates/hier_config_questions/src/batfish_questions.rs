@@ -1701,6 +1701,7 @@ mod tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
 
         let mut r1_cand = r1_base.clone();
@@ -1714,6 +1715,7 @@ mod tests {
             as_path: Vec::new(),
             color: None,
             color2: None,
+            no_resolve: false,
         });
 
         let base_snap = NetworkSnapshot::new().with_device("r1", make_device(r1_base));

@@ -322,7 +322,7 @@
     {
       "question": "lpm_routes",
       "params": {
-        "ip": "10.100.0.4",
+        "ip": "10.100.0.2",
         "nodes": ["campus-ios"]
       },
       "expect": {
@@ -534,6 +534,16 @@
           },
           "expect": {
             "row_count": 2
+          }
+        },
+        {
+          "question": "lpm_routes",
+          "params": {
+            "ip": "10.100.0.4",
+            "nodes": ["campus-ios"]
+          },
+          "expect": {
+            "min_rows": 1
           }
         }
       ]

@@ -91,6 +91,7 @@ const fn structure_kind_str(kind: StructureKind) -> &'static str {
         StructureKind::NacUserRole => "nac_user_role",
         StructureKind::RouteCondition => "route_condition",
         StructureKind::QosClassMap => "qos_class_map",
+        StructureKind::BfdProfile => "bfd_profile",
     }
 }
 
