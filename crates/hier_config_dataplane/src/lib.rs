@@ -131,12 +131,15 @@ pub use minesweeper::{
     search_route_policy,
 };
 pub use mpls::{
-    CspfFailureReason, CspfHop, CspfPath, CspfRequest, ElectedFad, FlexAlgoNextHop,
-    FlexAlgoSpfEntry, FlexAlgoTables, FrRerouteEntry, FtnEntry, LdpBlackhole, LdpSession,
-    LfibEntry, MPLS_EXPLICIT_NULL_V4, MPLS_EXPLICIT_NULL_V6, MPLS_IMPLICIT_NULL, MplsDataplane,
-    MplsFtn, MplsLabelEntry, MplsLfib, MplsProtocol, NhlfeAction, PrefixSidRecord, ResolvedAdjSid,
-    ResolvedTeTunnel, SrDomainIndex, TeTunnelStatus, TedLink, TiLfaProtectionType, TiLfaSid,
-    TrafficEngineeringDb, compute_mpls_dataplane, solve_cspf,
+    BierBiftEntry, BierBitString, BierBslMismatch, BierCollision, BierDataplane, CspfFailureReason,
+    CspfHop, CspfPath, CspfRequest, ElectedFad, FlexAlgoNextHop, FlexAlgoSpfEntry, FlexAlgoTables,
+    FrRerouteEntry, FtnEntry, LdpBlackhole, LdpSession, LfibEntry, MPLS_EXPLICIT_NULL_V4,
+    MPLS_EXPLICIT_NULL_V6, MPLS_IMPLICIT_NULL, MldpTree, MlfibEntry, MplsDataplane, MplsFtn,
+    MplsLabelEntry, MplsLfib, MplsMulticastDataplane, MplsMulticastLabelAction,
+    MplsMulticastProtocol, MplsProtocol, MplsReplicationBranch, NhlfeAction, PrefixSidRecord,
+    ResolvedAdjSid, ResolvedTeTunnel, RsvpP2mpResolvedTree, SrDomainIndex, TeTunnelStatus, TedLink,
+    TiLfaProtectionType, TiLfaSid, TrafficEngineeringDb, compute_bier_dataplane,
+    compute_mpls_dataplane, compute_mpls_multicast, solve_cspf,
 };
 pub use multicast::{
     EvpnSmetComparison, IncomingSource, MbgpRoute, MfibEntry, MsdpSaEntry, MulticastDataplane,

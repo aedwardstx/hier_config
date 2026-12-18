@@ -608,3 +608,226 @@ fn evpn_type6_smet_prunes_imet_bum_flood_list() {
     assert_eq!(smet.pruned_count, 1);
     assert_eq!(smet.oism_sbd_vni, Some(50000));
 }
+
+#[test]
+fn mpls_multicast_mldp_rsvp_p2mp_treesid_and_bier_bift() {
+    use hier_config_ir::{
+        BgpProcess, BierEncap, BierSubDomainConfig, BierUnderlay, BitStringLength, LabelBlock,
+        MvpnSignalingMode, MvpnVrfConfig, NeutralVrf, PmsiTunnelSpec, RsvpP2mpTunnel,
+        SrReplicationBranch, SrReplicationNode, SrTreePolicy, TeMetricType, UmhSelection,
+    };
+
+    // Core topology:
+    //   pe1 (BFR-1) --- p1 (transit, BFR-0) --- pe2 (BFR-2)
+    //                                       \-- pe3 (BFR-3)
+    let make_core_node = |name: &str, lo: Ipv4Addr, bfr_id: u16, bsl: BitStringLength| {
+        let mut cfg = NeutralConfig::new();
+        cfg.hostname = Some(name.into());
+        cfg.bgp_processes.push(BgpProcess::new(65001));
+        cfg.interfaces.insert(
+            "Loopback0".into(),
+            make_iface("Loopback0", Ipv4Prefix::new(lo, 32).unwrap()),
+        );
+        let m = cfg.multicast_mut();
+        let mp = m.mpls_mut();
+        mp.mldp_enabled = true;
+        mp.mldp_mofrr = true;
+        mp.bier_domains.insert(
+            0,
+            BierSubDomainConfig {
+                sub_domain_id: 0,
+                bfr_id,
+                bfr_prefix: hier_config_ir::IpPrefix::V4(Ipv4Prefix::new(lo, 32).unwrap()),
+                bsl,
+                encap: BierEncap::Mpls {
+                    label_block: LabelBlock::new(
+                        16_000 + u32::from(lo.octets()[3]) * 16,
+                        16_015 + u32::from(lo.octets()[3]) * 16,
+                    ),
+                },
+                underlay_igp: BierUnderlay::Isis,
+            },
+        );
+        cfg
+    };
+
+    let mut pe1 = make_core_node(
+        "pe1",
+        Ipv4Addr::new(10, 0, 0, 1),
+        1,
+        BitStringLength::Bsl256,
+    );
+    pe1.interfaces.insert(
+        "Ethernet1".into(),
+        make_iface("Ethernet1", p4(10, 1, 12, 1, 30)),
+    );
+    pe1.vrfs.insert(
+        "VPN1".into(),
+        NeutralVrf {
+            name: "VPN1".into(),
+            description: None,
+            route_distinguisher: Some("65001:1".into()),
+            import_route_targets: ["65001:100".into()].into_iter().collect(),
+            export_route_targets: ["65001:100".into()].into_iter().collect(),
+            max_ecmp_paths: None,
+        },
+    );
+    pe1.multicast_mut().vrf_mut("VPN1").mvpn = Some(MvpnVrfConfig {
+        mode: MvpnSignalingMode::BgpNgMvpnRfc6514,
+        umh_selection: UmhSelection::HighestPeIp,
+        auto_discovery_only: false,
+        rpt_spt_mode: true,
+        vrf_import_rt_override: None,
+        default_mdt_or_ipmsi: Some(PmsiTunnelSpec::MldpP2mp {
+            in_band_signaling: false,
+            recursive_fec: true,
+        }),
+        data_mdt_or_spmsi: Vec::new(),
+    });
+    pe1.multicast_mut()
+        .mpls_mut()
+        .rsvp_p2mp_tunnels
+        .push(RsvpP2mpTunnel {
+            name: "P2MP_CORE".into(),
+            tunnel_id: 10,
+            source: Some(v4(10, 0, 0, 1)),
+            leaves: vec![Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3)],
+            metric_type: TeMetricType::Igp,
+            affinity_include: 0,
+            affinity_exclude: 0,
+            bandwidth_kbps: None,
+            fast_reroute_link_node: true,
+        });
+    let mut tree_segs = std::collections::BTreeMap::new();
+    tree_segs.insert(
+        "p1".into(),
+        SrReplicationNode {
+            incoming_label: Some(16_900),
+            incoming_srv6_sid: None,
+            downstream_branches: vec![
+                SrReplicationBranch {
+                    next_hop: v4(10, 0, 0, 2),
+                    out_iface: Some("Ethernet2".into()),
+                    out_label: Some(16_901),
+                    out_srv6_sid: None,
+                },
+                SrReplicationBranch {
+                    next_hop: v4(10, 0, 0, 3),
+                    out_iface: Some("Ethernet3".into()),
+                    out_label: Some(16_902),
+                    out_srv6_sid: None,
+                },
+            ],
+            is_leaf: false,
+        },
+    );
+    pe1.multicast_mut()
+        .mpls_mut()
+        .sr_p2mp_policies
+        .push(SrTreePolicy {
+            tree_id: 100,
+            root: v4(10, 0, 0, 1),
+            leaves: [v4(10, 0, 0, 2), v4(10, 0, 0, 3)].into_iter().collect(),
+            replication_segments: tree_segs,
+        });
+
+    let mut p1 = make_core_node(
+        "p1",
+        Ipv4Addr::new(10, 0, 0, 10),
+        0,
+        BitStringLength::Bsl256,
+    );
+    p1.interfaces.insert(
+        "Ethernet1".into(),
+        make_iface("Ethernet1", p4(10, 1, 12, 2, 30)),
+    );
+    p1.interfaces.insert(
+        "Ethernet2".into(),
+        make_iface("Ethernet2", p4(10, 1, 23, 1, 30)),
+    );
+    p1.interfaces.insert(
+        "Ethernet3".into(),
+        make_iface("Ethernet3", p4(10, 1, 24, 1, 30)),
+    );
+
+    let mut pe2 = make_core_node(
+        "pe2",
+        Ipv4Addr::new(10, 0, 0, 2),
+        2,
+        BitStringLength::Bsl256,
+    );
+    pe2.interfaces.insert(
+        "Ethernet1".into(),
+        make_iface("Ethernet1", p4(10, 1, 23, 2, 30)),
+    );
+    pe2.vrfs.insert(
+        "VPN1".into(),
+        NeutralVrf {
+            name: "VPN1".into(),
+            description: None,
+            route_distinguisher: Some("65001:2".into()),
+            import_route_targets: ["65001:100".into()].into_iter().collect(),
+            export_route_targets: ["65001:100".into()].into_iter().collect(),
+            max_ecmp_paths: None,
+        },
+    );
+    pe2.multicast_mut().vrf_mut("VPN1").mvpn = Some(MvpnVrfConfig::default());
+
+    let mut pe3 = make_core_node(
+        "pe3",
+        Ipv4Addr::new(10, 0, 0, 3),
+        3,
+        BitStringLength::Bsl256,
+    );
+    pe3.interfaces.insert(
+        "Ethernet1".into(),
+        make_iface("Ethernet1", p4(10, 1, 24, 2, 30)),
+    );
+    pe3.vrfs.insert(
+        "VPN1".into(),
+        NeutralVrf {
+            name: "VPN1".into(),
+            description: None,
+            route_distinguisher: Some("65001:3".into()),
+            import_route_targets: ["65001:100".into()].into_iter().collect(),
+            export_route_targets: ["65001:100".into()].into_iter().collect(),
+            max_ecmp_paths: None,
+        },
+    );
+    pe3.multicast_mut().vrf_mut("VPN1").mvpn = Some(MvpnVrfConfig::default());
+
+    let mut snap = NetworkSnapshot::new();
+    snap.insert_devices([
+        ("pe1".into(), NeutralDeviceConfig::from_model(pe1)),
+        ("p1".into(), NeutralDeviceConfig::from_model(p1)),
+        ("pe2".into(), NeutralDeviceConfig::from_model(pe2)),
+        ("pe3".into(), NeutralDeviceConfig::from_model(pe3)),
+    ]);
+
+    let dp = Dataplane::from_snapshot(&snap);
+    let mpls_mc = &dp.multicast().mpls_multicast;
+    // mLDP merged shared link pe1->p1 (1 branch on pe1) and replicated 1-to-2 on p1!
+    assert_eq!(mpls_mc.mldp_trees.len(), 1);
+    let p1_mldp = mpls_mc.mlfibs["p1"]
+        .iter()
+        .find(|e| e.fec_key == "mldp:pe1:VPN1")
+        .expect("p1 mLDP MLFIB entry");
+    assert_eq!(p1_mldp.branches.len(), 2);
+
+    // RSVP-TE P2MP CSPF resolved both leaves and merged on p1!
+    assert_eq!(mpls_mc.rsvp_p2mp_trees.len(), 1);
+    assert_eq!(mpls_mc.rsvp_p2mp_trees[0].leaves.len(), 2);
+    assert!(mpls_mc.rsvp_p2mp_trees[0].cspf_failures.is_empty());
+
+    // SR Tree-SID installed on p1!
+    assert_eq!(mpls_mc.tree_sid_count, 1);
+
+    // Stateless BIER 256-bit BIFT: pe1 -> p1 -> pe2, pe3 with zero per-flow state on p1!
+    let bier = &dp.multicast().bier;
+    assert!(bier.collisions.is_empty());
+    assert!(bier.bsl_mismatches.is_empty());
+    let (delivered, hops) = bier.replicate_packet("pe1", 0, &[2, 3]);
+    assert_eq!(delivered, vec!["pe2", "pe3"]);
+    // pe1 sends ONE packet to p1 with bits {2,3}, and p1 replicates to pe2 ({2}) and pe3 ({3}).
+    assert_eq!(hops.len(), 3);
+}

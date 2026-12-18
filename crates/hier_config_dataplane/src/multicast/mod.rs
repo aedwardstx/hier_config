@@ -35,6 +35,9 @@ pub use rpf::{
 };
 pub use trace::{MulticastDisposition, ReplicationDag, ReplicationHop, trace_multicast};
 
+use crate::mpls::{
+    BierDataplane, MplsMulticastDataplane, compute_bier_dataplane, compute_mpls_multicast,
+};
 use crate::route_arena::{PackedVrfRib, RouteArena};
 
 /// Observability counters for multicast dataplane convergence.
@@ -63,6 +66,10 @@ pub struct MulticastDataplane {
     pub mfibs: BTreeMap<(String, String), Vec<MfibEntry>>,
     /// Converged BGP `NG-MVPN` (`SAFI 5` Types 1–7), Draft-Rosen, and `EVPN SMET` state.
     pub mvpn: MvpnDataplane,
+    /// Converged MPLS Multicast `MLFIB` (`mLDP`, `RSVP-TE P2MP`, `SR Tree-SID`).
+    pub mpls_multicast: MplsMulticastDataplane,
+    /// Converged stateless `BIER` (`RFC 8279`) `256`-bit `BIFT` dataplane.
+    pub bier: BierDataplane,
     /// Per-VRF elected BSR candidate tuples `(candidates, hash_mask_len)`.
     pub bsr_by_vrf: BTreeMap<String, (Vec<(std::net::IpAddr, u8, bool)>, u8)>,
     /// Observability statistics.
@@ -84,6 +91,8 @@ impl MulticastDataplane {
             && self.msdp_sa_caches.is_empty()
             && self.mfibs.is_empty()
             && self.mvpn.is_empty()
+            && self.mpls_multicast.is_empty()
+            && self.bier.is_empty()
     }
 }
 
@@ -130,13 +139,19 @@ pub fn compute_multicast_dataplane(
     // Step 4: BGP NG-MVPN (RFC 6513/6514 Types 1-7), Draft-Rosen GRE MDT & EVPN Type-6 SMET / OISM.
     let mvpn = converge_mvpn_and_evpn_smet(snapshot, &mut mfibs);
 
+    // Step 5: MPLS Multicast Underlay (MLFIB for mLDP / RSVP-TE P2MP / Tree-SID) + Stateless BIER BIFT.
+    let mpls_multicast = compute_mpls_multicast(snapshot, topology, &mvpn.pmsi_bindings);
+    let bier = compute_bier_dataplane(snapshot, topology);
+
     let mfib_entries = mfibs.values().map(Vec::len).sum();
     let mvpn_routes = mvpn.routes.len();
+    let mlfib_branches = mpls_multicast.total_branches();
+    let bier_bift_entries = bier.total_bift_entries();
     let stats = MulticastStats {
         mfib_entries,
         mvpn_routes,
-        mlfib_branches: 0,
-        bier_bift_entries: 0,
+        mlfib_branches,
+        bier_bift_entries,
     };
 
     MulticastDataplane {
@@ -145,6 +160,8 @@ pub fn compute_multicast_dataplane(
         msdp_sa_caches,
         mfibs,
         mvpn,
+        mpls_multicast,
+        bier,
         bsr_by_vrf,
         stats,
     }
