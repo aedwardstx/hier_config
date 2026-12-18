@@ -70,7 +70,7 @@ pub use introspection_questions::{
 };
 pub use isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
 pub use lazy_snapshot::{
-    LazySnapshot, LazySnapshotStats, QuestionDemand, detect_platform_from_text,
+    LazySnapshot, LazySnapshotStats, QuestionDemand, TraceReport, detect_platform_from_text,
 };
 pub use linux_tc::{LinuxTcQosQuestion, assert_qos_class};
 pub use load_balancer::{VirtualServersQuestion, assert_vip_reaches_backends};

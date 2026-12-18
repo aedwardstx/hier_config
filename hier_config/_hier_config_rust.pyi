@@ -881,6 +881,40 @@ class LazySnapshot:
         Creates a lazy Copy-on-Write fork overlaying ``overrides`` on top of this
         snapshot without reading any unchanged device files from disk.
         """
+    def fork_with_neutral_overrides(
+        self, overrides: dict[str, NeutralConfig]
+    ) -> LazySnapshot:
+        r"""
+        Creates a lazy Copy-on-Write fork overlaying pre-lowered ``NeutralConfig``
+        objects directly into the hydrated cache without reading unchanged devices.
+        """
+    def traceroute_detailed(
+        self, start_node: builtins.str, flow: Flow
+    ) -> tuple[list[Trace], bool, str, AnswerTable, AnswerTable]:
+        r"""
+        Executes concrete ``traceroute`` over the scoped Cone of Influence (Tier 2)
+        and returns ``(traces, accepted, verdict, unknowns_table, trace_table)``.
+        """
+    def differential_reachability_scoped(
+        self,
+        candidate: LazySnapshot,
+        *,
+        scope_nodes: list[str] | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Executes scoped Copy-on-Write differential reachability between ``self``
+        (baseline) and ``candidate``, hydrating only the connected routing Cone
+        of Influence around ``scope_nodes`` and any IP constraints.
+        """
+    def evaluate_audit(self, suite: NetworkAuditSuite) -> AuditReport:
+        r"""
+        Evaluates a declarative ``NetworkAuditSuite`` lazily by unioning the
+        minimal demand scopes of all assertions in the suite.
+        """
     def materialize(self) -> NetworkSnapshot:
         r"""
         Hydrates all remaining unread devices and returns an eager ``NetworkSnapshot``.
@@ -1003,6 +1037,89 @@ class LazySnapshot:
     ) -> AnswerTable:
         r"""
         Performs longest-prefix-match lookup for ``ip`` (Tier 3; reuses hydrated devices).
+        """
+    def zone_policies(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns modeled security-zone firewall policies (Tier 0 when ``nodes`` is given).
+        """
+    def compare_filters(
+        self, node: builtins.str, filter_a: builtins.str, filter_b: builtins.str
+    ) -> AnswerTable:
+        r"""
+        Compares two IPv4 ACLs on ``node`` via symbolic BDD equivalence (Tier 0).
+        """
+    def node_properties(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Reports per-node configuration properties (Tier 0 when ``nodes`` is given).
+        """
+    def isis_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates IS-IS session compatibility (Tier 1 when ``nodes`` is given).
+        """
+    def isis_edges(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns established IS-IS neighbor adjacencies (Tier 1 when ``nodes`` is given).
+        """
+    def ip_owners(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns active IP-to-interface ownership (Tier 1 when ``nodes`` is given).
+        """
+    def mlag_properties(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns MLAG/vPC domain properties (Tier 1 when ``nodes`` is given).
+        """
+    def vrrp_hsrp_properties(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns VRRP/HSRP group configuration and election state (Tier 1 when ``nodes`` is given).
+        """
+    def virtual_servers(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns configured load-balancer virtual servers (Tier 0 when ``nodes`` is given).
+        """
+    def eigrp_edges(self) -> AnswerTable:
+        r"""
+        Returns established EIGRP neighbor adjacencies (Tier 3).
+        """
+    def ipsec_edges(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns directed `IPsec` tunnel overlay edges (Tier 1 when ``nodes`` is given).
+        """
+    def evpn_rib(self, *, node: builtins.str | None = None) -> AnswerTable:
+        r"""
+        Returns converged EVPN RIB routes (Tier 3).
+        """
+    def vxlan_edges(self) -> AnswerTable:
+        r"""
+        Returns directed VXLAN overlay edges (Tier 3).
+        """
+    def bgp_rib(
+        self,
+        *,
+        node: builtins.str | None = None,
+        vrf: builtins.str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Returns converged BGP Loc-RIB routes (Tier 3).
+        """
+    def sdwan_paths(self) -> AnswerTable:
+        r"""
+        Returns active SD-WAN overlay paths (Tier 3).
+        """
+    def prefix_tracer(self, prefix: builtins.str) -> AnswerTable:
+        r"""
+        Traces routing installation and BGP propagation decisions for ``prefix`` (Tier 3).
+        """
+    def compare_route_policies(
+        self, node: builtins.str, policy_a: builtins.str, policy_b: builtins.str
+    ) -> AnswerTable:
+        r"""
+        Symbolically proves semantic equivalence of two BGP route policies on ``node`` (Tier 0).
+        """
+    def outliers(self) -> AnswerTable:
+        r"""
+        Detects devices whose global configuration properties deviate from fleet majority (Tier 3).
         """
 
 @typing.final

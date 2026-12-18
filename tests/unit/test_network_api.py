@@ -10,9 +10,13 @@ import pytest
 from hier_config import HConfig, Platform
 from hier_config.experimental import (
     Network,
+    NetworkAuditSuite,
+    NeutralConfig,
     Packet,
+    PolicyPathResult,
     QueryResult,
     ReachabilityDiff,
+    TraceResult,
     Traffic,
 )
 
@@ -185,8 +189,31 @@ def test_network_open_routing_topology_and_dataplane(
     assert not net.is_hydrated("isolated-b")
 
     pkt = Packet.tcp("10.10.1.1", "10.10.2.10", 443, flags="")
-    assert len(net.trace("r1", pkt)) >= 1
-    assert "forward_paths" in net.policy_path("r1", pkt)
+    trace_res = net.trace("r1", pkt)
+    assert isinstance(trace_res, TraceResult)
+    assert len(trace_res) >= 1
+    assert trace_res.verdict in {"proven", "conditional", "unverifiable"}
+    assert len(trace_res.to_table()) >= 1
+    assert isinstance(trace_res.unknowns.rows(), list)
+
+    pp = net.policy_path("r1", pkt)
+    assert isinstance(pp, PolicyPathResult)
+    assert pp.forward_path_count >= 1
+    assert "forward_paths" in pp.to_dict()
+
+    # Lazy NetworkAuditSuite: scoped BGP assertion leaves isolated-b unhydrated!
+    suite = NetworkAuditSuite().assert_bgp_adjacency("r1-r2", "r1", "r2")
+    audit_report = net.audit(suite)
+    assert audit_report.all_passed
+    assert not net.is_hydrated("isolated-b")
+
+    # Expanded lazy parity queries
+    assert len(net.hygiene.node_properties(nodes="r1")) >= 1
+    assert len(net.topology.ip_owners(nodes="r1")) >= 1
+    assert isinstance(net.security.zone_policies(nodes="r1").rows(), list)
+    assert isinstance(net.routing.isis_sessions(nodes="r1").rows(), list)
+    assert not net.is_hydrated("isolated-b")
+
     reach_tbl = net.reachability(
         Traffic.tcp(dst="10.10.2.0/24", dport=443),
         start="r1",
@@ -231,9 +258,6 @@ def test_cow_lazy_stage_stage_cli_and_remediations(tmp_path: Path) -> None:
         "no ip access-list extended UNUSED_ACL" in cli_plans["fw-01"].remediation_text()
     )
 
-    hcfg_fw = HConfig.from_text(Platform.CISCO_IOS, cfgs["fw-01"])
-    net = Network.from_configs({"r1": cfgs["r1"], "r2": cfgs["r2"], "fw-01": hcfg_fw})
-
     intended_fw = (
         "hostname fw-01\n"
         "ip access-list extended EDGE_IN\n"
@@ -244,6 +268,19 @@ def test_cow_lazy_stage_stage_cli_and_remediations(tmp_path: Path) -> None:
         " ip access-group EDGE_IN in\n"
         " no shutdown\n"
     )
+    # Stage NeutralConfig directly and verify scoped diff_reachability leaves isolated-b unhydrated!
+    neutral_fw = NeutralConfig.from_hconfig(
+        HConfig.from_text(Platform.CISCO_IOS, intended_fw),
+    )
+    staged_neutral = net_files.stage({"fw-01": neutral_fw})
+    staged_neutral.diff_reachability(
+        Traffic.tcp(dst="10.10.2.0/24", dport=443),
+    ).raise_if_regressed()
+    assert not staged_neutral.network.is_hydrated("isolated-b")
+
+    hcfg_fw = HConfig.from_text(Platform.CISCO_IOS, cfgs["fw-01"])
+    net = Network.from_configs({"r1": cfgs["r1"], "r2": cfgs["r2"], "fw-01": hcfg_fw})
+
     staged = net.stage({"fw-01": intended_fw})
     staged.network.security.shadowed_rules(nodes="fw-01").assert_empty()
 

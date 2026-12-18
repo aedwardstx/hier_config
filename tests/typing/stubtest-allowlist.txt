@@ -22,6 +22,7 @@ hier_config.experimental.network_models.BgpSessionRecord.__init__
 hier_config.experimental.network_models.HydrationStats.__init__
 hier_config.experimental.network_models.Layer3LinkRecord.__init__
 hier_config.experimental.network_models.Packet.__init__
+hier_config.experimental.network_models.PolicyPathResult.__init__
 hier_config.experimental.network_models.ReachabilityDiff.__init__
 hier_config.experimental.network_models.RouteRecord.__init__
 hier_config.experimental.network_models.ShadowedRuleRecord.__init__

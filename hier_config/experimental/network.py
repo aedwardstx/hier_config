@@ -18,9 +18,11 @@ from typing import TYPE_CHECKING, cast
 
 from hier_config._hier_config_rust import (
     AnswerTable,
+    AuditReport,
     Flow,
     HConfig,
     LazySnapshot,
+    NetworkAuditSuite,
     NetworkSnapshot,
     NeutralConfig,
     WorkflowRemediation,
@@ -30,11 +32,13 @@ from hier_config.experimental.network_models import (
     HydrationStats,
     Layer3LinkRecord,
     Packet,
+    PolicyPathResult,
     QueryResult,
     ReachabilityDiff,
     RouteRecord,
     ShadowedRuleRecord,
     StructureRecord,
+    TraceResult,
     Traffic,
 )
 from hier_config.models import Platform
@@ -263,6 +267,48 @@ class RoutingNamespace:
         """Detect forwarding loops across the network (Tier 3)."""
         return self._net.lazy_handle.detect_loops()
 
+    def isis_sessions(self, *, nodes: _NodeSelector = None) -> AnswerTable:
+        """Evaluate IS-IS session compatibility (Tier 1)."""
+        return self._net.lazy_handle.isis_session_compatibility(
+            nodes=_resolve_nodes(self._net.lazy_handle, nodes),
+        )
+
+    def isis_edges(self, *, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return established IS-IS neighbor adjacencies (Tier 1)."""
+        return self._net.lazy_handle.isis_edges(
+            nodes=_resolve_nodes(self._net.lazy_handle, nodes),
+        )
+
+    def evpn_rib(self, *, node: str | None = None) -> AnswerTable:
+        """Return converged EVPN RIB routes (Tier 3)."""
+        return self._net.lazy_handle.evpn_rib(node=node)
+
+    def bgp_rib(
+        self,
+        *,
+        node: str | None = None,
+        vrf: str | None = None,
+    ) -> AnswerTable:
+        """Return converged BGP Loc-RIB routes (Tier 3)."""
+        return self._net.lazy_handle.bgp_rib(node=node, vrf=vrf)
+
+    def eigrp_edges(self) -> AnswerTable:
+        """Return established EIGRP neighbor adjacencies (Tier 3)."""
+        return self._net.lazy_handle.eigrp_edges()
+
+    def prefix_tracer(self, prefix: str) -> AnswerTable:
+        """Trace routing installation and BGP propagation for ``prefix`` (Tier 3)."""
+        return self._net.lazy_handle.prefix_tracer(prefix)
+
+    def compare_route_policies(
+        self,
+        node: str,
+        policy_a: str,
+        policy_b: str,
+    ) -> AnswerTable:
+        """Symbolically compare two BGP route policies on ``node`` (Tier 0)."""
+        return self._net.lazy_handle.compare_route_policies(node, policy_a, policy_b)
+
 
 class SecurityNamespace:
     """Security analysis namespace (``net.security``)."""
@@ -342,6 +388,21 @@ class SecurityNamespace:
             nodes=_resolve_nodes(self._net.lazy_handle, nodes),
         )
 
+    def zone_policies(self, *, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return modeled security-zone firewall policies (Tier 0)."""
+        return self._net.lazy_handle.zone_policies(
+            nodes=_resolve_nodes(self._net.lazy_handle, nodes),
+        )
+
+    def compare_filters(
+        self,
+        node: str,
+        filter_a: str,
+        filter_b: str,
+    ) -> AnswerTable:
+        """Compare two IPv4 ACLs on ``node`` via symbolic BDD equivalence (Tier 0)."""
+        return self._net.lazy_handle.compare_filters(node, filter_a, filter_b)
+
 
 class TopologyNamespace:
     """Topology analysis namespace (``net.topology``)."""
@@ -392,6 +453,44 @@ class TopologyNamespace:
     def resiliency(self) -> AnswerTable:
         """Run zero-config resiliency scanning across the fleet (Tier 3)."""
         return self._net.preload().find_resiliency_issues()
+
+    def ip_owners(self, *, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return active IP-to-interface ownership (Tier 1)."""
+        return self._net.lazy_handle.ip_owners(
+            nodes=_resolve_nodes(self._net.lazy_handle, nodes),
+        )
+
+    def mlag(self, *, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return MLAG/vPC domain properties (Tier 1)."""
+        return self._net.lazy_handle.mlag_properties(
+            nodes=_resolve_nodes(self._net.lazy_handle, nodes),
+        )
+
+    def vrrp_hsrp(self, *, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return VRRP/HSRP group configuration and election state (Tier 1)."""
+        return self._net.lazy_handle.vrrp_hsrp_properties(
+            nodes=_resolve_nodes(self._net.lazy_handle, nodes),
+        )
+
+    def vxlan_edges(self) -> AnswerTable:
+        """Return directed VXLAN overlay edges (Tier 3)."""
+        return self._net.lazy_handle.vxlan_edges()
+
+    def ipsec_edges(self, *, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return directed IPsec tunnel overlay edges (Tier 1)."""
+        return self._net.lazy_handle.ipsec_edges(
+            nodes=_resolve_nodes(self._net.lazy_handle, nodes),
+        )
+
+    def virtual_servers(self, *, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return configured load-balancer virtual servers (Tier 0)."""
+        return self._net.lazy_handle.virtual_servers(
+            nodes=_resolve_nodes(self._net.lazy_handle, nodes),
+        )
+
+    def sdwan_paths(self) -> AnswerTable:
+        """Return active SD-WAN overlay paths (Tier 3)."""
+        return self._net.lazy_handle.sdwan_paths()
 
 
 class HygieneNamespace:
@@ -448,6 +547,16 @@ class HygieneNamespace:
             nodes=_resolve_nodes(self._net.lazy_handle, nodes),
         )
 
+    def node_properties(self, *, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return per-node configuration properties (Tier 0)."""
+        return self._net.lazy_handle.node_properties(
+            nodes=_resolve_nodes(self._net.lazy_handle, nodes),
+        )
+
+    def outliers(self) -> AnswerTable:
+        """Detect devices deviating from fleet configuration majority (Tier 3)."""
+        return self._net.lazy_handle.outliers()
+
 
 class StagedNetwork:
     """Lazy Copy-on-Write candidate change overlay on top of a baseline :class:`Network`.
@@ -463,11 +572,13 @@ class StagedNetwork:
         candidate_network: Network,
         baseline_texts: dict[str, tuple[Platform, str]],
         staged_texts: dict[str, tuple[Platform, str]],
+        scope_nodes: tuple[str, ...] = (),
     ) -> None:
         self._baseline = baseline_network
         self._candidate = candidate_network
         self._baseline_texts = baseline_texts
         self._staged_texts = staged_texts
+        self._scope_nodes = scope_nodes
 
     @property
     def network(self) -> Network:
@@ -483,7 +594,11 @@ class StagedNetwork:
         ip_protocols: Sequence[int] | None = None,
         dst_ports: Sequence[int] | None = None,
     ) -> ReachabilityDiff:
-        """Compute symbolic differential reachability against the baseline network."""
+        """Compute scoped CoW symbolic differential reachability against baseline.
+
+        Hydrates only the connected routing Cone of Influence around the staged
+        device(s), leaving unrelated sites unread on disk.
+        """
         r_src, r_dst, r_proto, r_dport = _resolve_traffic_args(
             traffic,
             src_ips,
@@ -491,10 +606,9 @@ class StagedNetwork:
             ip_protocols,
             dst_ports,
         )
-        base_snap = self._baseline.preload()
-        cand_snap = self._candidate.preload()
-        table = base_snap.differential_reachability(
-            cand_snap,
+        table = self._baseline.lazy_handle.differential_reachability_scoped(
+            self._candidate.lazy_handle,
+            scope_nodes=list(self._scope_nodes) if self._scope_nodes else None,
             src_ips=r_src,
             dst_ips=r_dst,
             ip_protocols=r_proto,
@@ -551,10 +665,6 @@ class Network:
         self._eager_cache: NetworkSnapshot | None = None
 
     def __getitem__(self, name: str) -> DeviceHandle:
-        """Return a lazy :class:`DeviceHandle` for ``name``."""
-        return self.device(name)
-
-    def device(self, name: str) -> DeviceHandle:
         """Return a lazy :class:`DeviceHandle` for ``name``."""
         if name not in self._lazy.device_names:
             msg = f"unknown device: {name}"
@@ -634,19 +744,51 @@ class Network:
             self._eager_cache = self._lazy.materialize()
         return self._eager_cache
 
-    def trace(self, start: str, packet: Packet | Flow) -> AnswerTable:
-        """Trace a concrete :class:`Packet` or :class:`Flow` (Tier 2)."""
-        return self._lazy.traceroute(start, _to_flow(packet))
+    def trace(self, start: str, packet: Packet | Flow) -> TraceResult:
+        """Trace a concrete :class:`Packet` or :class:`Flow` (Tier 2) with epistemic verdict."""
+        traces, accepted, verdict, unknowns, table = self._lazy.traceroute_detailed(
+            start, _to_flow(packet)
+        )
+        return TraceResult(
+            traces=tuple(traces),
+            accepted=accepted,
+            verdict=verdict,
+            unknowns=unknowns,
+            table=table,
+        )
 
-    def policy_path(self, start: str, packet: Packet | Flow) -> dict[str, object]:
-        """Compute firewall policy-path awareness report as a structured dict (Tier 2)."""
+    def policy_path(self, start: str, packet: Packet | Flow) -> PolicyPathResult:
+        """Compute firewall policy-path report as a typed :class:`PolicyPathResult` (Tier 2)."""
         raw = self._lazy.policy_path_json(start, _to_flow(packet))
         parsed: object = json.loads(raw)
         if not isinstance(parsed, dict):
             msg = f"unexpected policy_path payload type: {type(parsed).__name__}"
             raise TypeError(msg)
         mapping = cast("dict[object, object]", parsed)
-        return {str(k): v for k, v in mapping.items()}
+        fwd = mapping.get("forward_paths")
+        rev = mapping.get("reverse_paths")
+        cut = mapping.get("minimal_enforcement_cut_set")
+        cut_tuple = (
+            tuple(item for item in cast("list[object]", cut) if isinstance(item, str))
+            if isinstance(cut, list)
+            else ()
+        )
+        return PolicyPathResult(
+            forward_path_count=len(cast("list[object]", fwd))
+            if isinstance(fwd, list)
+            else 0,
+            reverse_path_count=len(cast("list[object]", rev))
+            if isinstance(rev, list)
+            else 0,
+            asymmetric_return_risk=_as_bool(mapping.get("asymmetric_return_risk")),
+            minimal_cut_set=cut_tuple,
+            verdict=_as_str(mapping.get("verdict"), "proven"),
+            raw_json=raw,
+        )
+
+    def audit(self, suite: NetworkAuditSuite) -> AuditReport:
+        """Evaluate a declarative :class:`NetworkAuditSuite` lazily."""
+        return self._lazy.evaluate_audit(suite)
 
     def reachability(
         self,
@@ -670,18 +812,29 @@ class Network:
             dst_ports=r_dport,
         )
 
-    def stage(self, overrides: Mapping[str, str | HConfig]) -> StagedNetwork:
+    def stage(
+        self,
+        overrides: Mapping[str, str | HConfig | NeutralConfig],
+    ) -> StagedNetwork:
         """Stage candidate overrides via a true Copy-on-Write lazy overlay.
 
-        Only the overridden device(s) are read; unchanged devices stay unread on disk.
+        Accepts raw config text, :class:`HConfig`, or :class:`NeutralConfig`.
+        Only overridden device(s) are read; unchanged devices stay unread on disk.
         """
         override_texts: dict[str, str] = {}
+        neutral_overrides: dict[str, NeutralConfig] = {}
         candidate_platforms: dict[str, Platform] = dict(self._platforms)
         baseline_texts: dict[str, tuple[Platform, str]] = {}
         staged_texts: dict[str, tuple[Platform, str]] = {}
 
         known = set(self._lazy.device_names)
         for name, override in overrides.items():
+            if isinstance(override, NeutralConfig):
+                neutral_overrides[name] = override
+                if override.source_platform is not None:
+                    candidate_platforms[name] = override.source_platform
+                continue
+
             if name in known:
                 detected_plat, base_text = self._lazy.read_device_source(name)
                 base_platform = self._platforms.get(name, detected_plat)
@@ -703,8 +856,18 @@ class Network:
             candidate_platforms[name] = platform
 
         candidate_lazy = self._lazy.fork_with_overrides(override_texts)
+        if neutral_overrides:
+            candidate_lazy = candidate_lazy.fork_with_neutral_overrides(
+                neutral_overrides,
+            )
         candidate_net = Network(candidate_lazy, candidate_platforms)
-        return StagedNetwork(self, candidate_net, baseline_texts, staged_texts)
+        return StagedNetwork(
+            self,
+            candidate_net,
+            baseline_texts,
+            staged_texts,
+            scope_nodes=tuple(overrides.keys()),
+        )
 
     def stage_cli(self, cli_patches: Mapping[str, str]) -> StagedNetwork:
         """Stage incremental vendor CLI patches using ``HConfig.future()``.

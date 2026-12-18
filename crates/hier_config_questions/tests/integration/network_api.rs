@@ -1,7 +1,9 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use hier_config_questions::{AnswerValue, Network, NodeSelector, Packet, Traffic};
+use hier_config_questions::{
+    AnswerValue, Network, NetworkAuditSuite, NodeSelector, Packet, Traffic,
+};
 
 fn sample_configs() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -100,16 +102,41 @@ fn network_shared_ref_globs_device_handle_and_lazy_hydration() {
     assert!(!l3.rows().is_empty());
     assert!(!net.is_hydrated("isolated-b"));
 
-    // Tier 2 trace & symbolic Traffic builder
+    // Tier 2 trace (typed TraceReport with epistemic verdict) & symbolic Traffic builder
     let src: IpAddr = "10.10.1.1".parse().expect("src ip");
     let dst: IpAddr = "10.10.2.10".parse().expect("dst ip");
     let pkt = Packet::tcp(src, dst, 443);
     let trace = net.trace("r1", pkt).expect("trace");
-    assert!(!trace.rows().is_empty());
+    assert!(!trace.traces.is_empty());
+    assert!(!trace.table.rows().is_empty());
+    assert!(!net.is_hydrated("isolated-b"));
+
+    // Lazy NetworkAuditSuite: scoped BGP assertion leaves isolated-b unhydrated!
+    let suite = NetworkAuditSuite::new().assert_bgp_adjacency("r1-r2-bgp", "r1", "r2", None);
+    let report = net.audit(&suite).expect("audit");
+    assert!(report.all_passed());
+    assert!(!net.is_hydrated("isolated-b"));
 
     let https = Traffic::tcp().dst("10.10.2.0/24").expect("cidr").dport(443);
     let reach = net.reachability(Some("r1"), https).expect("reach");
     assert!(!reach.rows().is_empty());
+    assert!(!net.is_hydrated("isolated-b"));
+
+    // Expanded lazy parity queries
+    assert!(
+        !net.hygiene()
+            .node_properties("fw-01")
+            .expect("np")
+            .rows()
+            .is_empty()
+    );
+    assert!(
+        !net.topology()
+            .ip_owners("r1")
+            .expect("ip_owners")
+            .rows()
+            .is_empty()
+    );
     assert!(!net.is_hydrated("isolated-b"));
 
     // NodeSelector::all() / .. works seamlessly
@@ -185,11 +212,14 @@ interface GigabitEthernet0/0
     diff_https
         .ensure_no_regressions()
         .expect("tcp/443 should remain reachable");
+    // Scoped CoW diff_reachability leaves unrelated decoy device isolated-b unhydrated!
+    assert!(!staged.candidate().is_hydrated("isolated-b"));
 
     let all_to_dmz = Traffic::any().dst("10.10.2.0/24").expect("cidr");
     let diff_all = staged.diff_reachability(all_to_dmz).expect("diff all");
     assert!(diff_all.has_regressions());
     assert!(diff_all.ensure_no_regressions().is_err());
+    assert!(!staged.candidate().is_hydrated("isolated-b"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

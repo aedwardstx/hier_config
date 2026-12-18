@@ -72,20 +72,24 @@ for row in edges_table.rows():
 For the cleanest day-to-day developer experience, use `Network` + `Packet` (concrete packets) + `Traffic` (symbolic flow spaces). It opens directories lazily by default, supports per-device indexing (`net["fw-01"]`), groups queries into four discoverable namespaces (`routing`, `security`, `topology`, `hygiene`), returns strongly-typed `QueryResult[T]` collections, and pairs true Copy-on-Write lazy staging (`stage()` / `stage_cli()`) with `WorkflowRemediation`:
 
 ```python
-from hier_config.experimental import Network, Packet, Traffic
+from hier_config.experimental import Network, NetworkAuditSuite, Packet, Traffic
 
 net = Network.open("./snapshot_dir")  # Lazy by default; call net.preload() for eager
 
-# Human-friendly packets, symbolic traffic, and per-device HConfig/Unknowns access
+# Human-friendly packets, typed TraceResult/PolicyPathResult with epistemic verdict
 pkt = Packet.tcp("10.10.1.1", "10.10.2.10", dport=443, flags="S")
+trace = net.trace("r1", pkt)
+print(trace.accepted, trace.verdict)  # "proven" | "conditional" | "unverifiable"
 path = net.policy_path("r1", pkt)
-verdict = net["fw-01"].unknowns_verdict()  # "proven" | "conditional" | "unverifiable"
+print(path.forward_path_count, path.asymmetric_return_risk, path.minimal_cut_set)
 
-# Strongly-typed QueryResult[T] collections with fluent assertions & JSON/table export
+# Strongly-typed QueryResult[T] collections & lazy NetworkAuditSuite
 net.routing.bgp_sessions(nodes="r*").assert_all(lambda s: s.is_established)
 net.security.shadowed_rules(nodes="fw-*").assert_empty()
+audit = net.audit(NetworkAuditSuite().assert_bgp_adjacency("r1-r2", "r1", "r2"))
+assert audit.all_passed
 
-# True Copy-on-Write lazy staging (full config or incremental CLI via HConfig.future())
+# True Copy-on-Write lazy staging + scoped differential reachability (unrelated sites stay unread!)
 staged = net.stage_cli({"fw-01": "no ip access-list extended UNUSED_ACL\n"})
 staged.diff_reachability(Traffic.tcp(dst="10.10.2.0/24", dport=443)).raise_if_regressed()
 for host, workflow in staged.remediations().items():

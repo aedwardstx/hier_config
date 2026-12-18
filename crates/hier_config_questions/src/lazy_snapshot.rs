@@ -23,24 +23,43 @@ use std::path::{Path, PathBuf};
 
 use hier_config_codecs::lower_tree_with_opts;
 use hier_config_core::{Platform, Tree};
-use hier_config_dataplane::{Dataplane, Flow, StartLocation};
+use hier_config_dataplane::{
+    Dataplane, Flow, FlowDisposition, IpPrefix as HsIpPrefix, SlaEvaluator, StartLocation, Trace,
+    TracerouteEngine,
+};
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, Ipv4Prefix, Ipv6Prefix, LoweringMode, LoweringOptions,
+    AclAction, DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, LoweringMode, LoweringOptions,
     NeutralDeviceConfig,
 };
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, OperationalFactBundle};
 use serde::{Deserialize, Serialize};
 
-use crate::analysis_questions::{DetectLoopsQuestion, MultipathConsistencyQuestion};
+use crate::analysis_questions::{
+    CompareFiltersQuestion, DetectLoopsQuestion, MultipathConsistencyQuestion, PrefixTracerQuestion,
+};
 use crate::answer::AnswerTable;
-use crate::batfish_questions::LpmRoutesQuestion;
-use crate::introspection_questions::DefinedStructuresQuestion;
+use crate::audit::{AuditReport, EndpointSelector, NetworkAssertion, NetworkAuditSuite};
+use crate::batfish_questions::{BgpRibQuestion, IpOwnersQuestion, LpmRoutesQuestion};
+use crate::eigrp_rip::EigrpEdgesQuestion;
+use crate::evpn::{
+    EvpnRibQuestion, IpsecEdgesQuestion, MlagPropertiesQuestion, VrrpHsrpPropertiesQuestion,
+    VxlanEdgesQuestion,
+};
+use crate::firewall::ZonePoliciesQuestion;
+use crate::introspection_questions::{
+    DefinedStructuresQuestion, NodePropertiesQuestion, OutliersQuestion,
+};
+use crate::isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion};
+use crate::load_balancer::VirtualServersQuestion;
+use crate::minesweeper::CompareRoutePoliciesQuestion;
 use crate::nat::NatRulesQuestion;
+use crate::nfv_sdwan::SdWanPathsQuestion;
 use crate::policy_path::{PolicyPathQuestion, PolicyPathReport};
 use crate::questions::{
-    FilterLineReachabilityQuestion, HeaderConstraint, InterfacePropertiesQuestion, QuestionError,
-    ReachabilityQuestion, RoutesQuestion, SearchFiltersQuestion, TestFiltersQuestion,
-    TracerouteQuestion, UndefinedReferencesQuestion, UnusedStructuresQuestion,
+    DifferentialReachabilityQuestion, FilterLineReachabilityQuestion, HeaderConstraint,
+    InterfacePropertiesQuestion, QuestionError, ReachabilityQuestion, RoutesQuestion,
+    SearchFiltersQuestion, TestFiltersQuestion, TracerouteQuestion, UndefinedReferencesQuestion,
+    UnusedStructuresQuestion,
 };
 use crate::resiliency_security::{
     ControlPlaneSecurityFinding, ControlPlaneSecurityQuestion, ResiliencyIssue,
@@ -49,7 +68,10 @@ use crate::resiliency_security::{
 use crate::routing_sessions::{BgpSessionCompatibilityQuestion, OspfSessionCompatibilityQuestion};
 use crate::site_symmetry::{SiteSymmetryQuestion, SiteSymmetryReport};
 use crate::stp::StpTopologyQuestion;
-use crate::unknowns::{EpistemicVerdict, UnknownsLedgerQuestion, epistemic_verdict_for_devices};
+use crate::unknowns::{
+    EpistemicVerdict, UnknownsLedgerQuestion, epistemic_verdict_for_devices,
+    epistemic_verdict_for_traces,
+};
 use crate::vrrp_and_compat_questions::Layer3EdgesQuestion;
 
 /// Demand classification describing the minimal artifact scope a question needs.
@@ -125,6 +147,22 @@ struct LazyIpIndex {
     device_v4_subnets: BTreeMap<String, Vec<Ipv4Prefix>>,
     device_v6_subnets: BTreeMap<String, Vec<Ipv6Prefix>>,
     device_ips: BTreeMap<String, Vec<IpAddr>>,
+}
+
+/// Strongly-typed concrete traceroute outcome pairing ECMP [`Trace`] paths
+/// with path-scoped epistemic honesty ([`EpistemicVerdict`] + Unknowns Ledger).
+#[derive(Debug, Clone)]
+pub struct TraceReport {
+    /// Concrete ECMP forwarding traces from `start_node`.
+    pub traces: Vec<Trace>,
+    /// `true` when at least one trace ended in `Accepted` or `DeliveredToSubnet`.
+    pub accepted: bool,
+    /// Epistemic verdict across devices/interfaces traversed by `traces`.
+    pub verdict: EpistemicVerdict,
+    /// Path-scoped Unknowns Ledger covering only traversed devices.
+    pub unknowns: AnswerTable,
+    /// Tabular traceroute representation suitable for assertions/reporting.
+    pub table: AnswerTable,
 }
 
 /// Demand-driven snapshot that reads and parses device configs only when
@@ -341,6 +379,46 @@ impl LazySnapshot {
         for (name, (platform, text)) in overrides {
             hydrated.remove(&name);
             sources.insert(name, LazyDeviceSource::Inline { text, platform });
+        }
+        let total_devices = sources.len();
+        let hydrated_devices = hydrated.len();
+        Self {
+            sources,
+            hydrated,
+            layer1_path: self.layer1_path.clone(),
+            layer1_topology: self.layer1_topology.clone(),
+            facts_path: self.facts_path.clone(),
+            facts: self.facts.clone(),
+            ip_index: None,
+            default_lowering_mode: self.default_lowering_mode,
+            stats: LazySnapshotStats {
+                total_devices,
+                hydrated_devices,
+                ..LazySnapshotStats::default()
+            },
+        }
+    }
+
+    /// Creates a lazy Copy-on-Write fork overlaying pre-lowered
+    /// [`NeutralDeviceConfig`] overrides directly into the hydrated cache
+    /// without reading any unchanged device files from disk.
+    #[must_use]
+    pub fn fork_with_neutral_overrides(
+        &self,
+        overrides: BTreeMap<String, NeutralDeviceConfig>,
+    ) -> Self {
+        let mut sources = self.sources.clone();
+        let mut hydrated = self.hydrated.clone();
+        for (name, dev) in overrides {
+            let platform = dev.residual.source_platform;
+            sources.insert(
+                name.clone(),
+                LazyDeviceSource::Inline {
+                    text: String::new(),
+                    platform,
+                },
+            );
+            hydrated.insert(name, (dev, LoweringMode::Full));
         }
         let total_devices = sources.len();
         let hydrated_devices = hydrated.len();
@@ -602,6 +680,190 @@ impl LazySnapshot {
         Ok(TracerouteQuestion::new(start, flow).execute(&dp))
     }
 
+    /// Executes concrete `traceroute` and returns a strongly-typed [`TraceReport`]
+    /// pairing ECMP [`Trace`]s with path-scoped [`EpistemicVerdict`] and Unknowns Ledger.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn traceroute_detailed(
+        &mut self,
+        start_node: &str,
+        flow: Flow,
+    ) -> Result<TraceReport, QuestionError> {
+        let scoped =
+            self.prepare_flow_cone(Some(start_node), Some(flow.src_ip), Some(flow.dst_ip))?;
+        let dp = self.build_dataplane(&scoped);
+        let start = StartLocation::NodeVrf {
+            node: start_node.to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+        };
+        let traces = TracerouteEngine::new(&dp).trace(&start, flow);
+        let accepted = traces.iter().any(|t| {
+            matches!(
+                t.disposition,
+                FlowDisposition::Accepted | FlowDisposition::DeliveredToSubnet
+            )
+        });
+        let (verdict, _) = epistemic_verdict_for_traces(&scoped, &traces);
+        let mut traversed: BTreeSet<String> = BTreeSet::new();
+        for t in &traces {
+            for hop in &t.hops {
+                traversed.insert(hop.node.clone());
+            }
+        }
+        let unknowns = if traversed.is_empty() {
+            UnknownsLedgerQuestion::new()
+                .with_nodes([start_node.to_string()])
+                .execute(&scoped)
+        } else {
+            UnknownsLedgerQuestion::new()
+                .with_nodes(traversed)
+                .execute(&scoped)
+        };
+        let table = TracerouteQuestion::new(start, flow).execute(&dp);
+        Ok(TraceReport {
+            traces,
+            accepted,
+            verdict,
+            unknowns,
+            table,
+        })
+    }
+
+    /// Executes scoped Copy-on-Write symbolic differential reachability between
+    /// `self` (baseline) and `candidate`.
+    ///
+    /// When `scope_nodes` is non-empty (e.g., the staged device names), computes
+    /// the union of the connected routing Cone of Influence across both snapshots
+    /// and hydrates **only** that component, leaving unrelated sites unread on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration or BDD evaluation fails.
+    pub fn differential_reachability(
+        &mut self,
+        candidate: &mut Self,
+        scope_nodes: &[String],
+        headers: HeaderConstraint,
+    ) -> Result<AnswerTable, QuestionError> {
+        let mut seed_ips: Vec<IpAddr> = Vec::new();
+        for prefix in headers.src_prefixes.iter().chain(&headers.dst_prefixes) {
+            match prefix {
+                HsIpPrefix::V4(v4) => seed_ips.push(IpAddr::V4(v4.addr())),
+                HsIpPrefix::V6(v6) => seed_ips.push(IpAddr::V6(v6.addr())),
+            }
+        }
+
+        let (base_snap, cand_snap) = if scope_nodes.is_empty() && seed_ips.is_empty() {
+            self.stats.tier3_queries += 1;
+            candidate.stats.tier3_queries += 1;
+            (self.materialize()?, candidate.materialize()?)
+        } else {
+            self.stats.tier2_queries += 1;
+            candidate.stats.tier2_queries += 1;
+            let mut union = self.expand_cone(scope_nodes, &seed_ips)?;
+            union.extend(candidate.expand_cone(scope_nodes, &seed_ips)?);
+            if union.is_empty() {
+                (self.materialize()?, candidate.materialize()?)
+            } else {
+                let ordered: Vec<String> = union.into_iter().collect();
+                let base_present = self.filter_existing_nodes(&ordered);
+                let cand_present = candidate.filter_existing_nodes(&ordered);
+                self.hydrate_devices(&base_present, self.default_lowering_mode)?;
+                candidate.hydrate_devices(&cand_present, candidate.default_lowering_mode)?;
+                (
+                    self.build_scoped_snapshot(&base_present),
+                    candidate.build_scoped_snapshot(&cand_present),
+                )
+            }
+        };
+
+        let base_dp = self.build_dataplane(&base_snap);
+        let cand_dp = candidate.build_dataplane(&cand_snap);
+        DifferentialReachabilityQuestion::new()
+            .with_headers(headers)
+            .execute(&base_dp, &cand_dp)
+    }
+
+    /// Evaluates a declarative [`NetworkAuditSuite`] lazily by unioning the
+    /// minimal demand scopes of all assertions in the suite.
+    ///
+    /// Suites whose assertions target explicit devices or subnets hydrate only
+    /// their connected Cone of Influence; fleet-wide assertions escalate cleanly
+    /// to Tier 3.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn evaluate_audit(
+        &mut self,
+        suite: &NetworkAuditSuite,
+    ) -> Result<AuditReport, QuestionError> {
+        let mut seed_nodes: Vec<String> = Vec::new();
+        let mut seed_ips: Vec<IpAddr> = Vec::new();
+        let mut needs_fleet = false;
+
+        let push_endpoint =
+            |ep: &EndpointSelector, nodes: &mut Vec<String>, ips: &mut Vec<IpAddr>| match ep {
+                EndpointSelector::Device(n)
+                | EndpointSelector::DeviceVrf(n, _)
+                | EndpointSelector::Interface(n, _) => nodes.push(n.clone()),
+                EndpointSelector::Network(IpPrefix::V4(v4)) => ips.push(IpAddr::V4(v4.network())),
+                EndpointSelector::Network(IpPrefix::V6(v6)) => ips.push(IpAddr::V6(v6.network())),
+            };
+
+        for assertion in suite.assertion_refs() {
+            match assertion {
+                NetworkAssertion::BgpAdjacency {
+                    device_a, device_b, ..
+                }
+                | NetworkAssertion::OspfAdjacency {
+                    device_a, device_b, ..
+                }
+                | NetworkAssertion::IsisAdjacency {
+                    device_a, device_b, ..
+                }
+                | NetworkAssertion::L3Adjacency { device_a, device_b }
+                | NetworkAssertion::NoProtocolAdjacency {
+                    device_a, device_b, ..
+                } => {
+                    seed_nodes.push(device_a.clone());
+                    seed_nodes.push(device_b.clone());
+                }
+                NetworkAssertion::NetworkCanReach { src, dst, .. }
+                | NetworkAssertion::NetworkCannotReach { src, dst, .. }
+                | NetworkAssertion::MultipathConsistency { src, dst, .. } => {
+                    push_endpoint(src, &mut seed_nodes, &mut seed_ips);
+                    push_endpoint(dst, &mut seed_nodes, &mut seed_ips);
+                }
+                _ => {
+                    needs_fleet = true;
+                }
+            }
+        }
+
+        if needs_fleet || (seed_nodes.is_empty() && seed_ips.is_empty()) {
+            self.stats.tier3_queries += 1;
+            let full = self.materialize()?;
+            let dp = self.build_dataplane(&full);
+            return Ok(suite.evaluate(&full, &dp));
+        }
+
+        self.stats.tier2_queries += 1;
+        let cone = self.expand_cone(&seed_nodes, &seed_ips)?;
+        if cone.is_empty() {
+            let full = self.materialize()?;
+            let dp = self.build_dataplane(&full);
+            return Ok(suite.evaluate(&full, &dp));
+        }
+        let ordered: Vec<String> = cone.into_iter().collect();
+        self.hydrate_devices(&ordered, self.default_lowering_mode)?;
+        let scoped = self.build_scoped_snapshot(&ordered);
+        let dp = self.build_dataplane(&scoped);
+        Ok(suite.evaluate(&scoped, &dp))
+    }
+
     /// Executes `policy_path` over the scoped Cone of Influence.
     ///
     /// # Errors
@@ -789,6 +1051,260 @@ impl LazySnapshot {
         Ok(q.execute(&dp))
     }
 
+    /// Returns modeled security-zone firewall policies (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn zone_policies(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_node_local(nodes, false)?;
+        let mut q = ZonePoliciesQuestion::new();
+        for node in nodes {
+            q = q.with_node(node.clone());
+        }
+        Ok(q.execute(&scoped))
+    }
+
+    /// Compares two IPv4 ACLs on `node` via symbolic BDD equivalence (Tier 0).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration or BDD comparison fails.
+    pub fn compare_filters(
+        &mut self,
+        node: &str,
+        filter_a: &str,
+        filter_b: &str,
+    ) -> Result<AnswerTable, QuestionError> {
+        let target = vec![node.to_string()];
+        let scoped = self.prepare_node_local(&target, false)?;
+        CompareFiltersQuestion::pair(filter_a, filter_b)
+            .with_nodes(target)
+            .execute_same_snapshot(&scoped)
+    }
+
+    /// Reports per-node configuration properties (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn node_properties(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_node_local(nodes, false)?;
+        Ok(NodePropertiesQuestion::new().execute(&scoped))
+    }
+
+    /// Evaluates IS-IS session compatibility (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn isis_session_compatibility(
+        &mut self,
+        nodes: &[String],
+    ) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_neighborhood(nodes)?;
+        let dp = self.build_dataplane(&scoped);
+        let mut q = IsisSessionCompatibilityQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Returns established IS-IS neighbor adjacencies (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn isis_edges(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_neighborhood(nodes)?;
+        let dp = self.build_dataplane(&scoped);
+        let mut q = IsisEdgesQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Returns active IP-to-interface ownership (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn ip_owners(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_neighborhood(nodes)?;
+        let dp = self.build_dataplane(&scoped);
+        Ok(IpOwnersQuestion::new().execute(&dp))
+    }
+
+    /// Returns MLAG/vPC domain properties (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn mlag_properties(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_neighborhood(nodes)?;
+        let dp = self.build_dataplane(&scoped);
+        Ok(MlagPropertiesQuestion::new().execute(&dp))
+    }
+
+    /// Returns VRRP/HSRP group configuration and election state (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn vrrp_hsrp_properties(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_neighborhood(nodes)?;
+        let dp = self.build_dataplane(&scoped);
+        Ok(VrrpHsrpPropertiesQuestion::new().execute(&dp))
+    }
+
+    /// Returns configured load-balancer virtual servers (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn virtual_servers(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_node_local(nodes, false)?;
+        let dp = self.build_dataplane(&scoped);
+        let mut q = VirtualServersQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Returns established EIGRP neighbor adjacencies (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn eigrp_edges(&mut self) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        Ok(EigrpEdgesQuestion::new().execute(&dp))
+    }
+
+    /// Returns directed `IPsec` tunnel overlay edges (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn ipsec_edges(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_neighborhood(nodes)?;
+        let dp = self.build_dataplane(&scoped);
+        Ok(IpsecEdgesQuestion::new().execute(&dp))
+    }
+
+    /// Returns converged EVPN Type-2/3/5 RIB routes (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn evpn_rib(&mut self, node: Option<&str>) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        let mut q = EvpnRibQuestion::new();
+        if let Some(n) = node {
+            q = q.with_nodes(vec![n.to_string()]);
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Returns directed VXLAN overlay edges (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn vxlan_edges(&mut self) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        Ok(VxlanEdgesQuestion::new().execute(&dp))
+    }
+
+    /// Returns converged BGP Loc-RIB routes (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn bgp_rib(
+        &mut self,
+        node: Option<&str>,
+        vrf: Option<&str>,
+    ) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        let mut q = BgpRibQuestion::new();
+        if let Some(n) = node {
+            q = q.with_nodes(vec![n.to_string()]);
+        }
+        if let Some(v) = vrf {
+            q = q.with_vrfs(vec![v.to_string()]);
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Returns active SD-WAN overlay paths (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn sdwan_paths(&mut self) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        let evaluator = SlaEvaluator::new();
+        Ok(SdWanPathsQuestion::new().execute(&dp, &evaluator))
+    }
+
+    /// Traces routing installation and BGP propagation decisions for `prefix` (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if `prefix` is invalid or hydration fails.
+    pub fn prefix_tracer(&mut self, prefix: &str) -> Result<AnswerTable, QuestionError> {
+        let parsed: IpPrefix = prefix.parse().map_err(|err| {
+            QuestionError::InvalidParameter(format!("invalid IP prefix '{prefix}': {err}"))
+        })?;
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        Ok(PrefixTracerQuestion::new(parsed).execute(&dp))
+    }
+
+    /// Symbolically proves semantic equivalence of two BGP route policies on `node` (Tier 0).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn compare_route_policies(
+        &mut self,
+        node: &str,
+        policy_a: &str,
+        policy_b: &str,
+    ) -> Result<AnswerTable, QuestionError> {
+        let target = vec![node.to_string()];
+        let scoped = self.prepare_node_local(&target, false)?;
+        Ok(CompareRoutePoliciesQuestion::new(policy_a, policy_b)
+            .with_nodes(target)
+            .execute(&scoped))
+    }
+
+    /// Detects devices whose global configuration properties deviate from fleet majority (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn outliers(&mut self) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        Ok(OutliersQuestion::new().execute(&full))
+    }
+
     // ---------------------------------------------------------------------
     // Internal 4-Tier Planners & Hydration
     // ---------------------------------------------------------------------
@@ -852,38 +1368,31 @@ impl LazySnapshot {
         Ok(self.build_scoped_snapshot(&ordered))
     }
 
-    fn prepare_flow_cone(
+    fn expand_cone(
         &mut self,
-        start_node: Option<&str>,
-        src_ip: Option<IpAddr>,
-        dst_ip: Option<IpAddr>,
-    ) -> Result<NetworkSnapshot, QuestionError> {
-        self.stats.tier2_queries += 1;
+        seed_nodes: &[String],
+        seed_ips: &[IpAddr],
+    ) -> Result<BTreeSet<String>, QuestionError> {
         self.ensure_aux_files_loaded()?;
         self.ensure_ip_index()?;
 
         let mut seeds: VecDeque<String> = VecDeque::new();
         let mut visited: BTreeSet<String> = BTreeSet::new();
 
-        if let Some(node) = start_node
-            && self.sources.contains_key(node)
-            && visited.insert(node.to_string())
-        {
-            seeds.push_back(node.to_string());
+        for node in seed_nodes {
+            if self.sources.contains_key(node) && visited.insert(node.clone()) {
+                seeds.push_back(node.clone());
+            }
         }
 
         if let Some(idx) = &self.ip_index {
-            for ip in [src_ip, dst_ip].into_iter().flatten() {
+            for &ip in seed_ips {
                 for owner in idx.owners_of_ip(ip) {
                     if visited.insert(owner.clone()) {
                         seeds.push_back(owner);
                     }
                 }
             }
-        }
-
-        if seeds.is_empty() {
-            return self.materialize();
         }
 
         // BFS over L1 + shared-subnet/peer graph to capture the full connected
@@ -903,6 +1412,24 @@ impl LazySnapshot {
                     }
                 }
             }
+        }
+
+        Ok(visited)
+    }
+
+    fn prepare_flow_cone(
+        &mut self,
+        start_node: Option<&str>,
+        src_ip: Option<IpAddr>,
+        dst_ip: Option<IpAddr>,
+    ) -> Result<NetworkSnapshot, QuestionError> {
+        self.stats.tier2_queries += 1;
+        let seed_nodes: Vec<String> = start_node.map(str::to_string).into_iter().collect();
+        let seed_ips: Vec<IpAddr> = [src_ip, dst_ip].into_iter().flatten().collect();
+        let visited = self.expand_cone(&seed_nodes, &seed_ips)?;
+
+        if visited.is_empty() {
+            return self.materialize();
         }
 
         let ordered: Vec<String> = visited.into_iter().collect();

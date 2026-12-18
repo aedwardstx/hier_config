@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Generic, TypeVar, cast, overload
 
-from hier_config._hier_config_rust import AnswerTable, Flow
+from hier_config._hier_config_rust import AnswerTable, Flow, Trace
 from hier_config.models import BaseModel
 
 if TYPE_CHECKING:
@@ -385,3 +385,72 @@ class ReachabilityDiff(BaseModel):
                 f"regression(s) ({self.changed_flow_count} total changed flow classes)"
             )
             raise AssertionError(msg)
+
+
+class TraceResult:
+    """Strongly-typed traceroute outcome with ECMP traces and epistemic verdict."""
+
+    def __init__(
+        self,
+        *,
+        traces: tuple[Trace, ...],
+        accepted: bool,
+        verdict: str,
+        unknowns: AnswerTable,
+        table: AnswerTable,
+    ) -> None:
+        self._traces = traces
+        self._accepted = accepted
+        self._verdict = verdict
+        self._unknowns = unknowns
+        self._table = table
+
+    @property
+    def traces(self) -> tuple[Trace, ...]:
+        """Concrete ECMP :class:`Trace` paths."""
+        return self._traces
+
+    @property
+    def accepted(self) -> bool:
+        """Whether at least one trace ended in an accepted disposition."""
+        return self._accepted
+
+    @property
+    def verdict(self) -> str:
+        """Path-scoped epistemic verdict (``proven``/``conditional``/``unverifiable``)."""
+        return self._verdict
+
+    @property
+    def unknowns(self) -> AnswerTable:
+        """Path-scoped Unknowns Ledger covering only traversed devices."""
+        return self._unknowns
+
+    def to_table(self) -> AnswerTable:
+        """Return the tabular :class:`AnswerTable` representation of this trace."""
+        return self._table
+
+    def __len__(self) -> int:
+        return len(self._traces)
+
+    def __bool__(self) -> bool:
+        return bool(self._traces)
+
+
+class PolicyPathResult(BaseModel):
+    """Strongly-typed firewall policy-path report with epistemic verdict."""
+
+    forward_path_count: int
+    reverse_path_count: int
+    asymmetric_return_risk: bool
+    minimal_cut_set: tuple[str, ...]
+    verdict: str
+    raw_json: str
+
+    def to_dict(self) -> dict[str, object]:
+        """Parse the underlying JSON payload into a plain dictionary."""
+        parsed: object = json.loads(self.raw_json)
+        if not isinstance(parsed, dict):
+            msg = f"unexpected policy_path payload type: {type(parsed).__name__}"
+            raise TypeError(msg)
+        mapping = cast("dict[object, object]", parsed)
+        return {str(k): v for k, v in mapping.items()}

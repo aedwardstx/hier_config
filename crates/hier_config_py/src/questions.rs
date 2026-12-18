@@ -924,6 +924,15 @@ pub struct PyNetworkAuditSuite {
 }
 
 impl PyNetworkAuditSuite {
+    pub(crate) fn clone_inner(&self) -> PyResult<NetworkAuditSuite> {
+        self.inner
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|err| PyValueError::new_err(format!("audit suite lock poisoned: {err}")))
+    }
+}
+
+impl PyNetworkAuditSuite {
     fn suite_clone(&self) -> PyResult<NetworkAuditSuite> {
         self.inner.read_py().map(|guard| guard.clone())
     }

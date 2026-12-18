@@ -505,6 +505,10 @@ impl NetworkAuditSuite {
         self
     }
 
+    pub(crate) fn assertion_refs(&self) -> impl Iterator<Item = &NetworkAssertion> {
+        self.assertions.iter().map(|named| &named.assertion)
+    }
+
     /// Appends a named [`NetworkAssertion`] to this suite.
     #[must_use]
     pub fn with_assertion(mut self, name: impl Into<String>, assertion: NetworkAssertion) -> Self {

@@ -16,15 +16,16 @@ use std::sync::Mutex;
 
 use hier_config_core::{Platform, Tree, WorkflowRemediation};
 use hier_config_dataplane::{
-    Dataplane, Flow, IpPrefix, Ipv4Prefix, Ipv6Prefix, PortRange, StartLocation, TcpFlags,
+    Flow, IpPrefix, Ipv4Prefix, Ipv6Prefix, PortRange, StartLocation, TcpFlags,
 };
-use hier_config_ir::{AclAction, DEFAULT_VRF, LoweringMode};
+use hier_config_ir::{AclAction, DEFAULT_VRF, LoweringMode, NeutralDeviceConfig};
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, OperationalFactBundle};
 
 use crate::answer::{AnswerTable, AnswerValue};
-use crate::lazy_snapshot::{LazySnapshot, LazySnapshotStats};
+use crate::audit::{AuditReport, NetworkAuditSuite};
+use crate::lazy_snapshot::{LazySnapshot, LazySnapshotStats, TraceReport};
 use crate::policy_path::PolicyPathReport;
-use crate::questions::{DifferentialReachabilityQuestion, HeaderConstraint, QuestionError};
+use crate::questions::{HeaderConstraint, QuestionError};
 use crate::resiliency_security::{ControlPlaneSecurityFinding, ResiliencyIssue};
 use crate::site_symmetry::SiteSymmetryReport;
 use crate::unknowns::EpistemicVerdict;
@@ -615,7 +616,9 @@ impl Network {
         Ok(selector.resolve(&known))
     }
 
-    /// Traces a concrete [`Packet`] (or [`Flow`]) starting from `start` (Tier 2).
+    /// Traces a concrete [`Packet`] (or [`Flow`]) starting from `start` (Tier 2),
+    /// returning a strongly-typed [`TraceReport`] with ECMP traces, epistemic
+    /// verdict, and path-scoped Unknowns Ledger.
     ///
     /// # Errors
     ///
@@ -624,10 +627,21 @@ impl Network {
         &self,
         start: impl Into<NodeTarget>,
         packet: impl Into<Flow>,
-    ) -> Result<AnswerTable, QuestionError> {
+    ) -> Result<TraceReport, QuestionError> {
         let target = start.into();
         let mut guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.traceroute(&target.node, packet.into())
+        guard.traceroute_detailed(&target.node, packet.into())
+    }
+
+    /// Evaluates a declarative [`NetworkAuditSuite`] lazily by unioning the
+    /// minimal demand scopes of all assertions in the suite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn audit(&self, suite: &NetworkAuditSuite) -> Result<AuditReport, QuestionError> {
+        let mut guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.evaluate_audit(suite)
     }
 
     /// Computes firewall policy-path awareness for a [`Packet`] (Tier 2).
@@ -696,6 +710,7 @@ impl Network {
             fork_overrides.insert(name, (Some(platform), candidate_text));
         }
 
+        let scope_nodes: Vec<String> = staged_overrides.keys().cloned().collect();
         let base_fork = guard.fork_with_overrides(BTreeMap::new());
         let candidate_fork = guard.fork_with_overrides(fork_overrides);
         drop(guard);
@@ -706,6 +721,7 @@ impl Network {
             },
             baseline_texts,
             staged_overrides,
+            scope_nodes,
             candidate: Self {
                 lazy: Mutex::new(candidate_fork),
             },
@@ -757,6 +773,42 @@ impl Network {
             }
         }
         self.stage(resolved_overrides)
+    }
+
+    /// Stages pre-lowered [`NeutralDeviceConfig`] overrides directly into a
+    /// lazy Copy-on-Write overlay without reading unchanged devices from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if lock acquisition fails.
+    pub fn stage_neutral<I, K>(&self, overrides: I) -> Result<StagedNetwork, QuestionError>
+    where
+        I: IntoIterator<Item = (K, NeutralDeviceConfig)>,
+        K: Into<String>,
+    {
+        let guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
+        let mut neutral_map = BTreeMap::new();
+        let mut scope_nodes = Vec::new();
+        for (k, dev) in overrides {
+            let name = k.into();
+            scope_nodes.push(name.clone());
+            neutral_map.insert(name, dev);
+        }
+        let base_fork = guard.fork_with_overrides(BTreeMap::new());
+        let candidate_fork = guard.fork_with_neutral_overrides(neutral_map);
+        drop(guard);
+
+        Ok(StagedNetwork {
+            base: Self {
+                lazy: Mutex::new(base_fork),
+            },
+            baseline_texts: BTreeMap::new(),
+            staged_overrides: BTreeMap::new(),
+            scope_nodes,
+            candidate: Self {
+                lazy: Mutex::new(candidate_fork),
+            },
+        })
     }
 
     /// Accesses the routing domain namespace (`routes`, `bgp_sessions`, `ospf_sessions`, `loops`, `multipath`).
@@ -914,6 +966,90 @@ impl RoutingApi<'_> {
         let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
         guard.multipath_consistency()
     }
+
+    /// Evaluates IS-IS session compatibility (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn isis_sessions(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.isis_session_compatibility(&resolved)
+    }
+
+    /// Returns established IS-IS neighbor adjacencies (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn isis_edges(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.isis_edges(&resolved)
+    }
+
+    /// Returns converged EVPN RIB routes (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn evpn_rib(&self, node: Option<&str>) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.evpn_rib(node)
+    }
+
+    /// Returns converged BGP Loc-RIB routes (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn bgp_rib(
+        &self,
+        node: Option<&str>,
+        vrf: Option<&str>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.bgp_rib(node, vrf)
+    }
+
+    /// Returns established EIGRP neighbor adjacencies (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn eigrp_edges(&self) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.eigrp_edges()
+    }
+
+    /// Traces routing installation and BGP propagation decisions for `prefix` (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if `prefix` is invalid or hydration fails.
+    pub fn prefix_tracer(&self, prefix: &str) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.prefix_tracer(prefix)
+    }
+
+    /// Symbolically proves semantic equivalence of two BGP route policies on `node` (Tier 0).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn compare_route_policies(
+        &self,
+        node: &str,
+        policy_a: &str,
+        policy_b: &str,
+    ) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.compare_route_policies(node, policy_a, policy_b)
+    }
 }
 
 /// Security analysis namespace (`net.security()`).
@@ -990,6 +1126,35 @@ impl SecurityApi<'_> {
         let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
         guard.control_plane_security()
     }
+
+    /// Lists modeled security-zone firewall policies (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn zone_policies(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.zone_policies(&resolved)
+    }
+
+    /// Compares two IPv4 ACLs on `node` via symbolic BDD equivalence (Tier 0).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration or BDD comparison fails.
+    pub fn compare_filters(
+        &self,
+        node: &str,
+        filter_a: &str,
+        filter_b: &str,
+    ) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.compare_filters(node, filter_a, filter_b)
+    }
 }
 
 /// Topology analysis namespace (`net.topology()`).
@@ -1053,6 +1218,87 @@ impl TopologyApi<'_> {
     pub fn resiliency(&self) -> Result<Vec<ResiliencyIssue>, QuestionError> {
         let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
         guard.find_resiliency_issues()
+    }
+
+    /// Returns active IP ownership across interfaces (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn ip_owners(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.ip_owners(&resolved)
+    }
+
+    /// Returns MLAG/vPC domain properties (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn mlag(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.mlag_properties(&resolved)
+    }
+
+    /// Returns VRRP/HSRP group configuration and election state (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn vrrp_hsrp(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.vrrp_hsrp_properties(&resolved)
+    }
+
+    /// Returns directed VXLAN overlay edges (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn vxlan_edges(&self) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.vxlan_edges()
+    }
+
+    /// Returns directed `IPsec` tunnel overlay edges (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn ipsec_edges(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.ipsec_edges(&resolved)
+    }
+
+    /// Returns configured load-balancer virtual servers (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn virtual_servers(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.virtual_servers(&resolved)
+    }
+
+    /// Returns active SD-WAN overlay paths (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn sdwan_paths(&self) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.sdwan_paths()
     }
 }
 
@@ -1130,6 +1376,30 @@ impl HygieneApi<'_> {
         let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
         guard.unknowns_verdict(&resolved)
     }
+
+    /// Reports per-node configuration properties (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn node_properties(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.node_properties(&resolved)
+    }
+
+    /// Detects devices whose global configuration properties deviate from fleet majority (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn outliers(&self) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.outliers()
+    }
 }
 
 /// Lazy Copy-on-Write candidate change overlay staged on top of a baseline [`Network`].
@@ -1141,6 +1411,7 @@ pub struct StagedNetwork {
     base: Network,
     baseline_texts: BTreeMap<String, (Platform, String)>,
     staged_overrides: BTreeMap<String, (Platform, String)>,
+    scope_nodes: Vec<String>,
     candidate: Network,
 }
 
@@ -1151,8 +1422,9 @@ impl StagedNetwork {
         &self.candidate
     }
 
-    /// Computes symbolic differential reachability between the baseline and
-    /// staged candidate network, returning a strongly-typed [`ReachabilityDiff`].
+    /// Computes scoped Copy-on-Write symbolic differential reachability between
+    /// the baseline and staged candidate network, hydrating only the connected
+    /// routing Cone of Influence around the staged device(s).
     ///
     /// # Errors
     ///
@@ -1161,13 +1433,15 @@ impl StagedNetwork {
         &self,
         headers: impl Into<HeaderConstraint>,
     ) -> Result<ReachabilityDiff, QuestionError> {
-        let base_snap = self.base.preload()?;
-        let candidate_snap = self.candidate.preload()?;
-        let base_dp = Dataplane::from_snapshot_lazy(&base_snap);
-        let cand_dp = Dataplane::from_snapshot_lazy(&candidate_snap);
-        let table = DifferentialReachabilityQuestion::new()
-            .with_headers(headers.into())
-            .execute(&base_dp, &cand_dp)?;
+        let mut base_guard = self.base.lazy.lock().map_err(|e| lock_err(&e))?;
+        let mut cand_guard = self.candidate.lazy.lock().map_err(|e| lock_err(&e))?;
+        let table = base_guard.differential_reachability(
+            &mut cand_guard,
+            &self.scope_nodes,
+            headers.into(),
+        )?;
+        drop(cand_guard);
+        drop(base_guard);
 
         let mut dropped_count = 0usize;
         let mut added_count = 0usize;
