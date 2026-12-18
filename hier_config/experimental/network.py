@@ -43,6 +43,7 @@ from hier_config.experimental.network_models import (
 )
 from hier_config.experimental.network_namespaces import (
     HygieneNamespace,
+    MulticastNamespace,
     RoutingNamespace,
     SecurityNamespace,
     TopologyNamespace,
@@ -244,6 +245,11 @@ class StagedNetwork:
     def hygiene(self) -> HygieneNamespace:
         """Config hygiene namespace on the staged candidate network."""
         return self._candidate.hygiene
+
+    @property
+    def multicast(self) -> MulticastNamespace:
+        """Multicast analysis namespace on the staged candidate network."""
+        return self._candidate.multicast
 
     def __len__(self) -> int:
         return len(self._candidate)
@@ -454,6 +460,11 @@ class Network:
     def is_hydrated(self, name: str) -> bool:
         """Return ``True`` if ``name`` has already been read and parsed."""
         return self._lazy.is_hydrated(name)
+
+    @property
+    def multicast(self) -> MulticastNamespace:
+        """Multicast analysis namespace (``net.multicast``)."""
+        return MulticastNamespace(self._lazy)
 
     def stats(self) -> HydrationStats:
         """Return current hydration and pull-tier telemetry."""

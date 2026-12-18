@@ -1276,6 +1276,9 @@ pub struct NeutralConfig {
     /// Ring 2 typed vendor hardware/OS extension config (`8 B` when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_ext: Option<Box<crate::vendor_ext::VendorExtension>>,
+    /// Optional device-level IP, BGP (`MBGP` / `NG-MVPN` / `EVPN SMET`), and MPLS (`mLDP` / `P2MP-TE` / `Tree-SID` / `BIER`) multicast config (`8 B` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multicast: Option<Box<crate::multicast::MulticastConfig>>,
 }
 
 /// Per-vendor read-modify-write semantics for multi-term BGP route policies
@@ -1441,6 +1444,12 @@ impl NeutralConfig {
     pub fn srv6_mut(&mut self) -> &mut crate::srv6::Srv6Config {
         self.srv6
             .get_or_insert_with(|| Box::new(crate::srv6::Srv6Config::default()))
+    }
+
+    /// Returns a mutable reference to this device's [`crate::multicast::MulticastConfig`], allocating it on demand.
+    pub fn multicast_mut(&mut self) -> &mut crate::multicast::MulticastConfig {
+        self.multicast
+            .get_or_insert_with(|| Box::new(crate::multicast::MulticastConfig::default()))
     }
 
     /// Returns a mutable reference to this device's Ring 1b [`crate::management::ManagementConfig`],

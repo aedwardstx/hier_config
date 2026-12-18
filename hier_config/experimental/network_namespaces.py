@@ -552,3 +552,40 @@ class HygieneNamespace:
     def vendor_extensions(self, nodes: _NodeSelector = None) -> AnswerTable:
         """Inventory Ring 2 vendor extensions and portability dispositions (Tier 0)."""
         return self._lazy.vendor_extensions(nodes=resolve_nodes(self._lazy, nodes))
+
+
+class MulticastNamespace:
+    """IP, BGP (NG-MVPN / EVPN SMET), and MPLS (mLDP / P2MP-TE / BIER) multicast namespace (``net.multicast``)."""
+
+    def __init__(self, lazy: LazySnapshot) -> None:
+        self._lazy = lazy
+
+    def tree(
+        self,
+        start_node: str,
+        source: str,
+        group: str,
+        *,
+        vrf: str | None = None,
+        phase: str | None = None,
+    ) -> AnswerTable:
+        """Trace a 1-to-N multicast replication tree for ``(source, group)``."""
+        return self._lazy.multicast_tree(
+            start_node, source, group, vrf=vrf, phase=phase
+        )
+
+    def rpf_audit(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Audit multicast RPF failures, PIM blackholes, and BIER anomalies."""
+        return self._lazy.multicast_rpf_audit(nodes=resolve_nodes(self._lazy, nodes))
+
+    def rp_status(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Audit elected RP mappings, conflicts, and MSDP SA counts."""
+        return self._lazy.multicast_rp_status(nodes=resolve_nodes(self._lazy, nodes))
+
+    def mvpn_pmsi_status(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Audit BGP NG-MVPN PMSI tunnel bindings and leaf PEs."""
+        return self._lazy.mvpn_pmsi_status(nodes=resolve_nodes(self._lazy, nodes))
+
+    def evpn_smet(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Compare EVPN Type-3 IMET flood VTEPs against Type-6 SMET VTEPs."""
+        return self._lazy.evpn_multicast_smet(nodes=resolve_nodes(self._lazy, nodes))

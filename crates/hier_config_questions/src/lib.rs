@@ -20,6 +20,7 @@ pub mod load_balancer;
 pub mod management_questions;
 pub mod minesweeper;
 pub mod mpls_questions;
+pub mod multicast_questions;
 pub mod nat;
 pub mod network;
 pub mod nfv_sdwan;
@@ -88,6 +89,10 @@ pub use minesweeper::{
     assert_route_policies_equivalent, assert_route_policy_never_permits,
 };
 pub use mpls_questions::{MplsLfibQuestion, MplsTeTunnelsQuestion, TiLfaBackupsQuestion};
+pub use multicast_questions::{
+    EvpnMulticastSmetQuestion, MulticastRpStatusQuestion, MulticastRpfAuditQuestion,
+    MulticastTreeQuestion, MvpnPmsiStatusQuestion,
+};
 pub use nat::NatRulesQuestion;
 pub use network::{
     DeviceHandle, FlowChangeRecord, HygieneApi, Network, NodeSelector, NodeTarget, Packet,

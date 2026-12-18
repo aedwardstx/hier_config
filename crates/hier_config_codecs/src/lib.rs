@@ -20,6 +20,7 @@ pub mod lb_codecs;
 pub mod linux_codecs;
 pub mod management_codecs;
 pub mod mpls_codecs;
+pub mod multicast_codecs;
 pub mod nac_codecs;
 pub mod openconfig_codecs;
 pub mod ospf_vrf_codecs;
@@ -45,6 +46,7 @@ pub fn emit_platform_management_and_ext(
 ) -> Result<(), RenderError> {
     management_codecs::emit_platform_management(platform, model, tree)?;
     vendor_ext_codecs::emit_platform_vendor_ext(platform, model, tree)?;
+    multicast_codecs::emit_platform_multicast(platform, model, tree)?;
     Ok(())
 }
 
@@ -67,6 +69,12 @@ macro_rules! impl_management_and_vendor_ext_hooks {
                 consumed,
             );
             $crate::vendor_ext_codecs::lower_platform_vendor_ext(
+                platform,
+                canonical_tree,
+                model,
+                consumed,
+            );
+            $crate::multicast_codecs::lower_platform_multicast(
                 platform,
                 canonical_tree,
                 model,
