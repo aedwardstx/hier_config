@@ -451,8 +451,8 @@ fn vendor_corpus_zero_panic_parse_and_lower_sweep() {
 
 fn semantic_fields_match(a: &NeutralConfig, b: &NeutralConfig) -> bool {
     a.interfaces == b.interfaces
-        && a.ipv4_acls() == b.ipv4_acls()
-        && a.ipv6_acls() == b.ipv6_acls()
+        && a.ipv4_acls_or_empty() == b.ipv4_acls_or_empty()
+        && a.ipv6_acls_or_empty() == b.ipv6_acls_or_empty()
         && a.routing.bgp_processes == b.routing.bgp_processes
         && a.routing.ospf_processes == b.routing.ospf_processes
         && a.routing.static_routes == b.routing.static_routes

@@ -5161,6 +5161,28 @@ fn emit_xr_ospf_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
     Ok(())
 }
 
+fn emit_xr_ospf_default_originate(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    def: &hier_config_ir::OspfDefaultOriginate,
+) -> Result<(), RenderError> {
+    let mut line = String::from("default-information originate");
+    if def.always {
+        line.push_str(" always");
+    }
+    if let Some(m) = def.metric {
+        let _ = std::fmt::Write::write_fmt(&mut line, format_args!(" metric {m}"));
+    }
+    if matches!(def.metric_type, OspfExternalMetricType::E1) {
+        line.push_str(" metric-type 1");
+    }
+    if let Some(rp) = &def.route_map {
+        let _ = std::fmt::Write::write_fmt(&mut line, format_args!(" route-policy {rp}"));
+    }
+    tree.add_child(parent_id, &line, false, false)?;
+    Ok(())
+}
+
 fn emit_xr_ospf_body(
     tree: &mut Tree,
     parent_id: NodeId,
@@ -5173,6 +5195,9 @@ fn emit_xr_ospf_body(
     }
     if proc.passive_interface_default {
         tree.add_child(parent_id, "passive enable", false, false)?;
+    }
+    if let Some(def) = adv.and_then(|a| a.default_information_originate.as_ref()) {
+        emit_xr_ospf_default_originate(tree, parent_id, def)?;
     }
     if proc.redistribute_connected {
         let line = adv
