@@ -367,3 +367,39 @@ def test_service_provider_evpn_vrf_rss_and_latency_ceiling(tmp_path: Path) -> No
     assert max_rss_mib <= 85.0, (
         f"100-device SP EVPN Max RSS {max_rss_mib:.1f} MiB exceeds 85.0 MiB ceiling"
     )
+
+
+def test_lazy_snapshot_500_device_tier0_rss_and_latency_ceiling(tmp_path: Path) -> None:
+    """Guard demand-driven LazySnapshot Tier 0 on a 500-device snapshot directory."""
+    snap_dir = tmp_path / "s500_lazy"
+    generate_diverse_snapshot(snap_dir, devices=500)
+
+    report, max_rss_mib = _run_bench_with_rss(
+        ["--lazy-tier0", str(snap_dir), "--iterations", "1"],
+    )
+    counts = report["counts"]
+    stages = report["cold_stages_s"]
+    total_devices = _int_count(counts, "total_devices")
+    hydrated_devices = _int_count(counts, "hydrated_devices")
+    blobs_read = _int_count(counts, "blobs_read")
+    dataplane_builds = _int_count(counts, "dataplane_builds")
+    cold_total_s = report["cold_total_s"]
+    init_s = _stage_s(stages, "lazy_init")
+    flr_s = _stage_s(stages, "lazy_tier0_flr")
+
+    _report_metrics(
+        f"lazy_500_tier0: total={cold_total_s * 1e3:.2f}ms init={init_s * 1e3:.2f}ms "
+        f"flr={flr_s * 1e3:.2f}ms hydrated={hydrated_devices}/{total_devices} "
+        f"rss={max_rss_mib:.1f}MiB",
+    )
+
+    assert total_devices == 500
+    assert hydrated_devices == 1, f"expected 1 hydrated device, got {hydrated_devices}"
+    assert blobs_read == 1, f"expected 1 config blob read, got {blobs_read}"
+    assert dataplane_builds == 0, f"expected 0 dataplane builds, got {dataplane_builds}"
+    assert cold_total_s <= 0.025, (
+        f"500-device LazySnapshot Tier 0 cold_total_s {cold_total_s:.4f}s exceeds 0.025s ceiling"
+    )
+    assert max_rss_mib <= 25.0, (
+        f"500-device LazySnapshot Tier 0 Max RSS {max_rss_mib:.1f} MiB exceeds 25.0 MiB ceiling"
+    )

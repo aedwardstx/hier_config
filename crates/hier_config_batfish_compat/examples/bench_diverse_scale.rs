@@ -1467,6 +1467,76 @@ fn run_acl_scale_once() -> Result<RunOutcome, String> {
     Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
 }
 
+fn run_lazy_tier0_once(
+    dir: &Path,
+) -> Result<
+    (
+        f64,
+        BTreeMap<String, f64>,
+        BTreeMap<String, serde_json::Value>,
+    ),
+    String,
+> {
+    let mut stages = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    let t0 = Instant::now();
+
+    let t = Instant::now();
+    let mut lazy = hier_config_questions::LazySnapshot::from_dir(dir)
+        .map_err(|err| format!("lazy from_dir failed: {err}"))?;
+    stages.insert("lazy_init".to_string(), round6(t.elapsed().as_secs_f64()));
+
+    let target = lazy
+        .device_names()
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("no devices found in {}", dir.display()))?;
+
+    let t = Instant::now();
+    let flr = lazy
+        .filter_line_reachability(std::slice::from_ref(&target))
+        .map_err(|err| format!("lazy flr failed: {err}"))?;
+    stages.insert(
+        "lazy_tier0_flr".to_string(),
+        round6(t.elapsed().as_secs_f64()),
+    );
+
+    let t = Instant::now();
+    let def = lazy
+        .defined_structures(std::slice::from_ref(&target))
+        .map_err(|err| format!("lazy defined_structures failed: {err}"))?;
+    stages.insert(
+        "lazy_tier0_defined".to_string(),
+        round6(t.elapsed().as_secs_f64()),
+    );
+
+    let stats = lazy.stats();
+    counts.insert(
+        "total_devices".to_string(),
+        serde_json::json!(stats.total_devices),
+    );
+    counts.insert(
+        "hydrated_devices".to_string(),
+        serde_json::json!(stats.hydrated_devices),
+    );
+    counts.insert(
+        "blobs_read".to_string(),
+        serde_json::json!(stats.blobs_read),
+    );
+    counts.insert(
+        "dataplane_builds".to_string(),
+        serde_json::json!(stats.dataplane_builds),
+    );
+    counts.insert("flr_rows".to_string(), serde_json::json!(flr.rows().len()));
+    counts.insert(
+        "defined_rows".to_string(),
+        serde_json::json!(def.rows().len()),
+    );
+    counts.insert("target_device".to_string(), serde_json::json!(target));
+
+    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
+}
+
 fn main() -> ExitCode {
     let mut dir = PathBuf::from("/tmp/diverse_scale_500");
     let mut iterations: usize = 1;
@@ -1478,6 +1548,7 @@ fn main() -> ExitCode {
     let mut bmp_prefixes: usize = 100_000;
     let mut stop_after: Option<String> = None;
     let mut lazy_fibs = false;
+    let mut lazy_tier0 = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1494,6 +1565,7 @@ fn main() -> ExitCode {
             "--bmp-scale" => bmp_scale = true,
             "--acl-scale" => acl_scale = true,
             "--lazy-fibs" => lazy_fibs = true,
+            "--lazy-tier0" => lazy_tier0 = true,
             "--stop-after" => {
                 stop_after = args.next();
             }
@@ -1521,6 +1593,8 @@ fn main() -> ExitCode {
             run_bmp_scale_once(bmp_peers, bmp_prefixes)
         } else if acl_scale {
             run_acl_scale_once()
+        } else if lazy_tier0 {
+            run_lazy_tier0_once(&dir)
         } else if heavy {
             run_heavy_once(&dir)
         } else if archetype {

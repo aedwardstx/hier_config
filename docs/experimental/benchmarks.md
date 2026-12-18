@@ -145,10 +145,22 @@ Measured via `./target/release/examples/bench_diverse_scale --bmp-scale` and `--
 | **Fleet-Wide Content-Addressed ACLs** (`50,000` bindings x `5,000` lines, `100` templates) | **`250,000,000` deployed lines** | `4.335 s` | **`108.11 / 106.83 MiB`** | **`15.27 MiB` interned** (`0.064 B/deployed line`, `unique_acls = 100`) | `60.49B` |
 | **Non-Expanding 3D Object-Group FDD Compile** (`1,000 x 1,000 x 100`) | **`100,000,000` virtual combos** | **`141.0 us`** | *(included above)* | **Linear $O(\|S\|+\|D\|+\|P\|)$** - zero Cartesian expansion | - |
 
-### 5.4 Core In-Memory Data Structure Sizes (`hier_config` v4)
+### 5.4 Demand-Driven `LazySnapshot` vs. Eager Load (Tier 0 Scoped Queries)
+
+Measured via `./target/release/examples/bench_diverse_scale --lazy-tier0 <dir> --iterations 1` under `/usr/bin/time -l` against the same 500-device and 5,000-device snapshots from Section 4.1 (`from_dir` + `filter_line_reachability(nodes=["branch-0001"])` + `defined_structures(nodes=["branch-0001"])`):
+
+| Snapshot Directory | Mode | Devices Hydrated | Cold Wall Time | Peak Max RSS | Instructions Retired | Speedup / RSS Advantage |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **500 Devices** | **`LazySnapshot` (Tier 0)** | **`1 / 500`** (`0` dataplane) | **`3.86 ms`** (`2.35 ms` `read_dir` + `1.49 ms` FLR) | **`6.9 MiB`** | - | **`36.6x` faster / `11.1x` less RSS** vs. eager |
+| **500 Devices** | **Eager `NetworkSnapshot`** *(1 iter)* | `500 / 500` | `141.18 ms` *(shared)* / `255.7 ms` *(full)* | `76.6 MiB` | - | Baseline |
+| **5,000 Devices** | **`LazySnapshot` (Tier 0)** | **`1 / 5,000`** (`0` dataplane) | **`26.96 ms`** (`25.22 ms` `read_dir` + `1.64 ms` FLR) | **`7.61 MiB`** (`4.02 MiB` XNU) | **`0.27B`** | **`66.5x` faster / `70.4x` less RSS / `144x` fewer instrs** |
+| **5,000 Devices** | **Eager `NetworkSnapshot`** *(1 iter)* | `5,000 / 5,000` | `1.792 s` | `536.11 MiB` | `38.85B` | Baseline |
+
+### 5.5 Core In-Memory Data Structure Sizes (`hier_config` v4)
 
 | Component | Rust Representation | Exact / Effective Size |
 | :--- | :--- | ---: |
+| **Compact Switchport VLAN Set** | `VlanSet` (`vlan_set.rs`, inline 4-VLAN array / 4,096-bit bitmap) | **`<= 16 B`** inline (`0` heap allocs) / `512 B` wide trunk |
 | **Packed RIB / BGP Entry (IPv4 & IPv6)** | `PackedRibEntry` / `PackedBgpEntry` (`route_arena.rs`, `RouteArena` `u32` IDs) | **`<= 12 B/route`** (static assert) |
 | **Packed VPNv4 / VPNv6 / EVPN Type-5 Entry** | `PackedVpnBgpEntry` (`vpn_route.rs`, wire-native `8 B` `RouteDistinguisher` / `RouteTarget` + 20-bit MPLS label) | **`16 B/route`** (static assert) |
 | **Compact OSPF Route Entry** | `CompactOspfEntry` (`ospf_advanced.rs`; `OspfDeltaRoute <= 20 B`, `OspfNextHop <= 16 B`) | **`8 B/route`** (static assert) |
