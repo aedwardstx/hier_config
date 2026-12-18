@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "name": "nat_route_map_reversible_and_static_arp_mcdc",
+  "description": "Concrete and symbolic coverage of route-map NAT (ACL + prefix-list + interface match), reversible inbound DNAT partitions, and static ARP peer resolution.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "devices": [
+    {
+      "name": "nat-gw",
+      "platform": "CISCO_IOS",
+      "config": "hostname nat-gw\nip prefix-list NAT_SRC_PL seq 10 permit 10.50.1.0/24\nip prefix-list NAT_SRC_PL seq 20 deny 10.50.2.0/24\nip access-list extended NAT_ACL\n 10 permit ip 10.50.0.0 0.0.0.255 198.51.100.0 0.0.0.255\n 20 deny ip any any\nroute-map NAT_RM_ACL permit 10\n match ip address NAT_ACL\n match interface GigabitEthernet0/1\nroute-map NAT_RM_PL permit 10\n match ip address prefix-list NAT_SRC_PL\nip nat pool PUB_POOL_A 203.0.113.0 203.0.113.255 netmask 255.255.255.0\nip nat pool PUB_POOL_B 203.0.114.0 203.0.114.255 netmask 255.255.255.0\nip nat inside source route-map NAT_RM_ACL pool PUB_POOL_A reversible\nip nat inside source route-map NAT_RM_PL pool PUB_POOL_B reversible\narp 198.51.100.50 0011.2233.4455 ARPA\ninterface GigabitEthernet0/0\n ip address 10.50.0.1 255.255.255.0\n ip nat inside\n no shutdown\ninterface GigabitEthernet0/2\n ip address 10.50.1.1 255.255.255.0\n ip nat inside\n no shutdown\ninterface GigabitEthernet0/1\n ip address 198.51.100.1 255.255.255.0\n ip nat outside\n no shutdown\nip route 0.0.0.0 0.0.0.0 198.51.100.2\n"
+    },
+    {
+      "name": "wan-rtr",
+      "platform": "CISCO_IOS",
+      "config": "hostname wan-rtr\ninterface GigabitEthernet0/0\n ip address 198.51.100.2 255.255.255.0\n no shutdown\ninterface Loopback0\n ip address 198.51.100.50 255.255.255.255\nip route 203.0.113.0 255.255.255.0 198.51.100.1\nip route 203.0.114.0 255.255.255.0 198.51.100.1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "nat-gw",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "wan-rtr",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "inside-host-a",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.50.0.10/24"],
+      "gateway_ipv4": "10.50.0.1"
+    },
+    {
+      "name": "inside-host-b",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.50.1.10/24"],
+      "gateway_ipv4": "10.50.1.1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nat-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "enter_interface": true,
+        "src_ip": "10.50.0.10",
+        "dst_ip": "198.51.100.50",
+        "protocol": "tcp",
+        "src_port": 40000,
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nat-gw",
+        "start_interface": "GigabitEthernet0/2",
+        "enter_interface": true,
+        "src_ip": "10.50.1.10",
+        "dst_ip": "198.51.100.50",
+        "protocol": "tcp",
+        "src_port": 40001,
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "wan-rtr",
+        "src_ip": "198.51.100.50",
+        "dst_ip": "203.0.113.10",
+        "protocol": "tcp",
+        "src_port": 443,
+        "dst_port": 40000
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "wan-rtr",
+        "src_ip": "198.51.100.50",
+        "dst_ip": "203.0.114.10",
+        "protocol": "tcp",
+        "src_port": 443,
+        "dst_port": 40001
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "nat-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "enter_interface": true,
+        "dst_ips": "198.51.100.50/32",
+        "src_ips": "10.50.0.0/24",
+        "ip_protocols": ["tcp"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "nat-gw",
+        "start_interface": "GigabitEthernet0/2",
+        "enter_interface": true,
+        "dst_ips": "198.51.100.50/32",
+        "src_ips": "10.50.1.0/24",
+        "ip_protocols": ["tcp"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "wan-rtr",
+        "src_ips": "198.51.100.50/32",
+        "dst_ips": "203.0.113.10/32",
+        "ip_protocols": ["tcp"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "wan-rtr",
+        "src_ips": "198.51.100.50/32",
+        "dst_ips": "203.0.114.10/32",
+        "ip_protocols": ["tcp"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ]
+}

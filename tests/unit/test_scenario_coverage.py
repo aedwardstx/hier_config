@@ -39,12 +39,12 @@ def test_parse_and_evaluate_pure_passing() -> None:
     """Pure mode passes when aggregate and every modeling crate meet floors."""
     payload = _make_payload(
         {
-            "hier_config_cloud": (920, 1000),
-            "hier_config_codecs": (840, 1000),
-            "hier_config_dataplane": (805, 1000),
-            "hier_config_ir": (735, 1000),
-            "hier_config_questions": (760, 1000),
-            "hier_config_topology": (810, 1000),
+            "hier_config_cloud": (925, 1000),
+            "hier_config_codecs": (870, 1000),
+            "hier_config_dataplane": (810, 1000),
+            "hier_config_ir": (740, 1000),
+            "hier_config_questions": (765, 1000),
+            "hier_config_topology": (815, 1000),
         }
     )
     by_crate = parse_llvm_cov_json(payload)
@@ -63,7 +63,7 @@ def test_evaluate_pure_fails_on_per_crate_regression() -> None:
         "hier_config_cloud": CrateCounts(950, 1000, 10, 10),
         "hier_config_codecs": CrateCounts(900, 1000, 10, 10),
         "hier_config_dataplane": CrateCounts(850, 1000, 10, 10),
-        "hier_config_ir": CrateCounts(700, 1000, 10, 10),  # below 72.5%
+        "hier_config_ir": CrateCounts(700, 1000, 10, 10),  # below 72.6%
         "hier_config_questions": CrateCounts(850, 1000, 10, 10),
         "hier_config_topology": CrateCounts(850, 1000, 10, 10),
     }
@@ -91,12 +91,12 @@ def test_cli_main_with_input_file_and_override(tmp_path: Path) -> None:
     report_path.write_text(
         _make_payload(
             {
-                "hier_config_cloud": (920, 1000),
-                "hier_config_codecs": (840, 1000),
-                "hier_config_dataplane": (805, 1000),
-                "hier_config_ir": (735, 1000),
-                "hier_config_questions": (760, 1000),
-                "hier_config_topology": (810, 1000),
+                "hier_config_cloud": (925, 1000),
+                "hier_config_codecs": (870, 1000),
+                "hier_config_dataplane": (810, 1000),
+                "hier_config_ir": (740, 1000),
+                "hier_config_questions": (765, 1000),
+                "hier_config_topology": (815, 1000),
             }
         ),
         encoding="utf-8",
