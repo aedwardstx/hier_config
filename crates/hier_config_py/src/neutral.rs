@@ -33,7 +33,7 @@ pub(crate) fn parse_platform_arg(platform_val: &Bound<'_, PyAny>) -> PyResult<Pl
     ))
 }
 
-fn platform_to_py_enum(py: Python<'_>, platform: Platform) -> PyResult<Py<PyAny>> {
+pub(crate) fn platform_to_py_enum(py: Python<'_>, platform: Platform) -> PyResult<Py<PyAny>> {
     let plat_str = match platform {
         Platform::AristaEos => "ARISTA_EOS",
         Platform::ArubaAoscx => "ARUBA_AOSCX",

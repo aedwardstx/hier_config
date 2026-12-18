@@ -1,29 +1,35 @@
 //! Ergonomic, developer-focused Rust API for `hier_config` network verification.
 //!
 //! [`Network`] unifies demand-driven lazy loading ([`LazySnapshot`]) and eager
-//! full-fleet preloading behind a single entrypoint with four domain namespaces
-//! ([`Network::routing`], [`Network::security`], [`Network::topology`], and
-//! [`Network::hygiene`]), human-friendly [`Packet`] constructors, and
-//! closed-loop candidate staging via [`Network::stage`] → [`StagedNetwork`].
+//! full-fleet preloading behind a single `Send + Sync` (`&self`) entrypoint with
+//! four domain namespaces ([`Network::routing`], [`Network::security`],
+//! [`Network::topology`], and [`Network::hygiene`]), glob [`NodeSelector`]s,
+//! human-friendly [`Packet`] (concrete) and [`Traffic`] (symbolic) builders,
+//! per-device [`DeviceHandle`] inspection, and true Copy-on-Write lazy staging
+//! via [`Network::stage`] / [`Network::stage_cli`] → [`StagedNetwork`].
 
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::ops::RangeFull;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use hier_config_core::{Platform, Tree, WorkflowRemediation};
-use hier_config_dataplane::{Dataplane, Flow, StartLocation, TcpFlags};
+use hier_config_dataplane::{
+    Dataplane, Flow, IpPrefix, Ipv4Prefix, Ipv6Prefix, PortRange, StartLocation, TcpFlags,
+};
 use hier_config_ir::{AclAction, DEFAULT_VRF, LoweringMode};
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, OperationalFactBundle};
 
-use crate::answer::AnswerTable;
-use crate::lazy_snapshot::{LazySnapshot, LazySnapshotStats, detect_platform_from_text};
+use crate::answer::{AnswerTable, AnswerValue};
+use crate::lazy_snapshot::{LazySnapshot, LazySnapshotStats};
 use crate::policy_path::PolicyPathReport;
 use crate::questions::{DifferentialReachabilityQuestion, HeaderConstraint, QuestionError};
 use crate::resiliency_security::{ControlPlaneSecurityFinding, ResiliencyIssue};
 use crate::site_symmetry::SiteSymmetryReport;
+use crate::unknowns::EpistemicVerdict;
 
-/// Human-friendly packet builder converting cleanly into a dataplane [`Flow`].
+/// Human-friendly concrete packet builder converting cleanly into a dataplane [`Flow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packet {
     flow: Flow,
@@ -108,6 +114,263 @@ impl From<Packet> for Flow {
     }
 }
 
+/// Human-friendly symbolic traffic space builder converting into [`HeaderConstraint`].
+///
+/// Eliminates raw protocol numbers (`6`, `17`, `1`) and verbose struct literals:
+///
+/// ```ignore
+/// let https = Traffic::tcp().dst("10.10.2.0/24")?.dport(443);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Traffic {
+    inner: HeaderConstraint,
+}
+
+impl Traffic {
+    /// Matches any IPv4 or IPv6 traffic.
+    #[must_use]
+    pub fn any() -> Self {
+        Self {
+            inner: HeaderConstraint::any(),
+        }
+    }
+
+    /// Matches TCP traffic (`ip_protocol = 6`).
+    #[must_use]
+    pub fn tcp() -> Self {
+        Self {
+            inner: HeaderConstraint::any().with_ip_protocol(6),
+        }
+    }
+
+    /// Matches UDP traffic (`ip_protocol = 17`).
+    #[must_use]
+    pub fn udp() -> Self {
+        Self {
+            inner: HeaderConstraint::any().with_ip_protocol(17),
+        }
+    }
+
+    /// Matches ICMP traffic (`ip_protocol = 1`).
+    #[must_use]
+    pub fn icmp() -> Self {
+        Self {
+            inner: HeaderConstraint::any().with_ip_protocol(1),
+        }
+    }
+
+    /// Restricts source IP address or CIDR prefix (e.g. `"10.1.0.0/16"` or `"10.1.1.1"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if `cidr_or_ip` cannot be parsed.
+    pub fn src(mut self, cidr_or_ip: &str) -> Result<Self, QuestionError> {
+        self.inner.src_prefixes.push(parse_hs_prefix(cidr_or_ip)?);
+        Ok(self)
+    }
+
+    /// Restricts destination IP address or CIDR prefix (e.g. `"10.2.0.0/24"` or `"10.2.0.10"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if `cidr_or_ip` cannot be parsed.
+    pub fn dst(mut self, cidr_or_ip: &str) -> Result<Self, QuestionError> {
+        self.inner.dst_prefixes.push(parse_hs_prefix(cidr_or_ip)?);
+        Ok(self)
+    }
+
+    /// Restricts destination L4 port to a single port.
+    #[must_use]
+    pub fn dport(mut self, port: u16) -> Self {
+        self.inner.dst_ports.push(PortRange::single(port));
+        self
+    }
+
+    /// Restricts destination L4 port to an inclusive range `[low, high]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if `low > high`.
+    pub fn dport_range(mut self, low: u16, high: u16) -> Result<Self, QuestionError> {
+        let range = PortRange::new(low, high)
+            .map_err(|err| QuestionError::InvalidParameter(format!("invalid port range: {err}")))?;
+        self.inner.dst_ports.push(range);
+        Ok(self)
+    }
+
+    /// Restricts source L4 port to a single port.
+    #[must_use]
+    pub fn sport(mut self, port: u16) -> Self {
+        self.inner.src_ports.push(PortRange::single(port));
+        self
+    }
+
+    /// Consumes this builder and returns the underlying [`HeaderConstraint`].
+    #[must_use]
+    pub fn into_header_constraint(self) -> HeaderConstraint {
+        self.inner
+    }
+}
+
+impl From<Traffic> for HeaderConstraint {
+    fn from(traffic: Traffic) -> Self {
+        traffic.inner
+    }
+}
+
+fn parse_hs_prefix(spec: &str) -> Result<IpPrefix, QuestionError> {
+    if let Ok(v4) = spec.parse::<hier_config_ir::Ipv4Prefix>() {
+        let hp = Ipv4Prefix::new(v4.network(), v4.prefix_len()).map_err(|err| {
+            QuestionError::InvalidParameter(format!("invalid IPv4 prefix {spec}: {err}"))
+        })?;
+        return Ok(IpPrefix::V4(hp));
+    }
+    if let Ok(v6) = spec.parse::<hier_config_ir::Ipv6Prefix>() {
+        let hp = Ipv6Prefix::new(v6.network(), v6.prefix_len()).map_err(|err| {
+            QuestionError::InvalidParameter(format!("invalid IPv6 prefix {spec}: {err}"))
+        })?;
+        return Ok(IpPrefix::V6(hp));
+    }
+    if let Ok(ip) = spec.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(addr) => Ipv4Prefix::new(addr, 32)
+                .map(IpPrefix::V4)
+                .map_err(|err| QuestionError::InvalidParameter(err.to_string())),
+            IpAddr::V6(addr) => Ipv6Prefix::new(addr, 128)
+                .map(IpPrefix::V6)
+                .map_err(|err| QuestionError::InvalidParameter(err.to_string())),
+        };
+    }
+    Err(QuestionError::InvalidParameter(format!(
+        "invalid IP or CIDR prefix: {spec}"
+    )))
+}
+
+/// Zero-boilerplate device selector supporting exact names, globs (`"fw-*"`),
+/// slices (`["r1", "r2"]`), or all devices (`..` / `NodeSelector::all()`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeSelector {
+    /// Match all registered devices.
+    All,
+    /// Match one or more exact hostnames or glob patterns (`*`, `?`).
+    Patterns(Vec<String>),
+}
+
+impl NodeSelector {
+    /// Selects all registered devices.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self::All
+    }
+
+    fn resolve(&self, known: &[String]) -> Vec<String> {
+        match self {
+            Self::All => Vec::new(),
+            Self::Patterns(patterns) => {
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                for pat in patterns {
+                    if pat.contains('*') || pat.contains('?') {
+                        for name in known {
+                            if glob_matches(pat, name) && seen.insert(name.clone()) {
+                                out.push(name.clone());
+                            }
+                        }
+                    } else if seen.insert(pat.clone()) {
+                        out.push(pat.clone());
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+impl From<RangeFull> for NodeSelector {
+    fn from(_: RangeFull) -> Self {
+        Self::All
+    }
+}
+
+impl From<&str> for NodeSelector {
+    fn from(pattern: &str) -> Self {
+        Self::Patterns(vec![pattern.to_string()])
+    }
+}
+
+impl From<String> for NodeSelector {
+    fn from(pattern: String) -> Self {
+        Self::Patterns(vec![pattern])
+    }
+}
+
+impl From<&[&str]> for NodeSelector {
+    fn from(patterns: &[&str]) -> Self {
+        if patterns.is_empty() {
+            Self::All
+        } else {
+            Self::Patterns(patterns.iter().map(|s| (*s).to_string()).collect())
+        }
+    }
+}
+
+impl<const N: usize> From<[&str; N]> for NodeSelector {
+    fn from(patterns: [&str; N]) -> Self {
+        if patterns.is_empty() {
+            Self::All
+        } else {
+            Self::Patterns(patterns.into_iter().map(str::to_string).collect())
+        }
+    }
+}
+
+impl From<&[String]> for NodeSelector {
+    fn from(patterns: &[String]) -> Self {
+        if patterns.is_empty() {
+            Self::All
+        } else {
+            Self::Patterns(patterns.to_vec())
+        }
+    }
+}
+
+impl From<Vec<String>> for NodeSelector {
+    fn from(patterns: Vec<String>) -> Self {
+        if patterns.is_empty() {
+            Self::All
+        } else {
+            Self::Patterns(patterns)
+        }
+    }
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// Ergonomic starting location specifier accepting `"r1"`, `("r1", "PROD")`,
 /// or a full [`StartLocation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,18 +417,57 @@ impl From<NodeTarget> for StartLocation {
     }
 }
 
-/// Unified network analysis entrypoint — lazy by default, with optional eager
-/// preloading and closed-loop candidate staging.
-#[derive(Debug)]
-pub struct Network {
-    lazy: LazySnapshot,
-    raw_sources: BTreeMap<String, RawOrigin>,
+/// Differential reachability summary returned by [`StagedNetwork::diff_reachability`].
+#[derive(Debug, Clone)]
+pub struct ReachabilityDiff {
+    /// Total number of changed flow equivalence classes.
+    pub changed_flow_count: usize,
+    /// Number of flow classes that regressed from accepted to dropped.
+    pub dropped_count: usize,
+    /// Number of flow classes that became newly accepted.
+    pub added_count: usize,
+    table: AnswerTable,
 }
 
-#[derive(Debug, Clone)]
-enum RawOrigin {
-    File(PathBuf),
-    Inline(String, Option<Platform>),
+impl ReachabilityDiff {
+    /// Returns `true` when any previously accepted flow class is now dropped.
+    #[must_use]
+    pub const fn has_regressions(&self) -> bool {
+        self.dropped_count > 0
+    }
+
+    /// Returns `Err(QuestionError::InvalidParameter)` when any flow regressed
+    /// from accepted to dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if `self.has_regressions()`.
+    pub fn ensure_no_regressions(&self) -> Result<(), QuestionError> {
+        if self.has_regressions() {
+            return Err(QuestionError::InvalidParameter(format!(
+                "staged network introduced {} reachability regression(s) ({} total changed flow classes)",
+                self.dropped_count, self.changed_flow_count
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns the underlying differential reachability [`AnswerTable`].
+    #[must_use]
+    pub const fn table(&self) -> &AnswerTable {
+        &self.table
+    }
+}
+
+fn lock_err<T>(err: &std::sync::PoisonError<T>) -> QuestionError {
+    QuestionError::InvalidParameter(format!("network state lock poisoned: {err}"))
+}
+
+/// Unified, `Send + Sync` network analysis entrypoint — lazy by default, with
+/// optional eager preloading, per-device handles, and true Copy-on-Write staging.
+#[derive(Debug)]
+pub struct Network {
+    lazy: Mutex<LazySnapshot>,
 }
 
 impl Network {
@@ -175,20 +477,10 @@ impl Network {
     ///
     /// Returns [`QuestionError::InvalidParameter`] if `dir` cannot be read.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, QuestionError> {
-        let dir_ref = dir.as_ref();
-        let lazy = LazySnapshot::from_dir(dir_ref)?;
-        let configs_dir = if dir_ref.join("configs").is_dir() {
-            dir_ref.join("configs")
-        } else {
-            dir_ref.to_path_buf()
-        };
-        let mut raw_sources = BTreeMap::new();
-        for name in lazy.device_names() {
-            if let Some(found) = find_file_with_stem(&configs_dir, &name) {
-                raw_sources.insert(name, RawOrigin::File(found));
-            }
-        }
-        Ok(Self { lazy, raw_sources })
+        let lazy = LazySnapshot::from_dir(dir.as_ref())?;
+        Ok(Self {
+            lazy: Mutex::new(lazy),
+        })
     }
 
     /// Registers an explicit list of config files lazily.
@@ -198,13 +490,9 @@ impl Network {
     /// Returns [`QuestionError::InvalidParameter`] if any path lacks a valid stem.
     pub fn from_files(paths: &[PathBuf]) -> Result<Self, QuestionError> {
         let lazy = LazySnapshot::from_files(paths)?;
-        let mut raw_sources = BTreeMap::new();
-        for path in paths {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                raw_sources.insert(stem.to_string(), RawOrigin::File(path.clone()));
-            }
-        }
-        Ok(Self { lazy, raw_sources })
+        Ok(Self {
+            lazy: Mutex::new(lazy),
+        })
     }
 
     /// Creates a [`Network`] from an in-memory map of `hostname -> config_text`
@@ -217,16 +505,11 @@ impl Network {
         V: Into<String>,
     {
         let mut lazy_map = BTreeMap::new();
-        let mut raw_sources = BTreeMap::new();
         for (k, v) in configs {
-            let name = k.into();
-            let text = v.into();
-            raw_sources.insert(name.clone(), RawOrigin::Inline(text.clone(), None));
-            lazy_map.insert(name, (None, text));
+            lazy_map.insert(k.into(), (None, v.into()));
         }
         Self {
-            lazy: LazySnapshot::from_map(lazy_map),
-            raw_sources,
+            lazy: Mutex::new(LazySnapshot::from_map(lazy_map)),
         }
     }
 
@@ -239,41 +522,51 @@ impl Network {
         V: Into<String>,
     {
         let mut lazy_map = BTreeMap::new();
-        let mut raw_sources = BTreeMap::new();
         for (k, (platform, v)) in configs {
-            let name = k.into();
-            let text = v.into();
-            raw_sources.insert(
-                name.clone(),
-                RawOrigin::Inline(text.clone(), Some(platform)),
-            );
-            lazy_map.insert(name, (Some(platform), text));
+            lazy_map.insert(k.into(), (Some(platform), v.into()));
         }
         Self {
-            lazy: LazySnapshot::from_map(lazy_map),
-            raw_sources,
+            lazy: Mutex::new(LazySnapshot::from_map(lazy_map)),
         }
     }
 
     /// Attaches an explicit [`Layer1Topology`].
     #[must_use]
-    pub fn with_layer1(mut self, topology: Layer1Topology) -> Self {
-        self.lazy = self.lazy.with_layer1_topology(topology);
-        self
+    pub fn with_layer1(self, topology: Layer1Topology) -> Self {
+        let lazy = self
+            .lazy
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .with_layer1_topology(topology);
+        Self {
+            lazy: Mutex::new(lazy),
+        }
     }
 
     /// Attaches an explicit [`OperationalFactBundle`].
     #[must_use]
-    pub fn with_facts(mut self, facts: OperationalFactBundle) -> Self {
-        self.lazy = self.lazy.with_facts(facts);
-        self
+    pub fn with_facts(self, facts: OperationalFactBundle) -> Self {
+        let lazy = self
+            .lazy
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .with_facts(facts);
+        Self {
+            lazy: Mutex::new(lazy),
+        }
     }
 
     /// Sets the default [`LoweringMode`] used when hydrating devices.
     #[must_use]
-    pub fn with_lowering_mode(mut self, mode: LoweringMode) -> Self {
-        self.lazy = self.lazy.with_lowering_mode(mode);
-        self
+    pub fn with_lowering_mode(self, mode: LoweringMode) -> Self {
+        let lazy = self
+            .lazy
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .with_lowering_mode(mode);
+        Self {
+            lazy: Mutex::new(lazy),
+        }
     }
 
     /// Eagerly hydrates all devices in this network into memory.
@@ -281,26 +574,45 @@ impl Network {
     /// # Errors
     ///
     /// Returns [`QuestionError::InvalidParameter`] if any config fails to parse.
-    pub fn preload(&mut self) -> Result<NetworkSnapshot, QuestionError> {
-        self.lazy.materialize()
+    pub fn preload(&self) -> Result<NetworkSnapshot, QuestionError> {
+        let mut guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.materialize()
     }
 
     /// Returns the sorted list of registered device names.
     #[must_use]
     pub fn device_names(&self) -> Vec<String> {
-        self.lazy.device_names()
+        self.lazy.lock().map_or_default(|g| g.device_names())
     }
 
     /// Returns `true` if `name` has already been parsed into memory.
     #[must_use]
     pub fn is_hydrated(&self, name: &str) -> bool {
-        self.lazy.is_hydrated(name)
+        self.lazy.lock().is_ok_and(|g| g.is_hydrated(name))
     }
 
     /// Returns current hydration and pull-tier telemetry counters.
     #[must_use]
-    pub const fn stats(&self) -> LazySnapshotStats {
-        self.lazy.stats()
+    pub fn stats(&self) -> LazySnapshotStats {
+        self.lazy.lock().map_or_default(|g| g.stats())
+    }
+
+    /// Returns a lazy per-device [`DeviceHandle`] bridging fleet verification
+    /// and single-device `hier_config` (`Tree`, unknowns, LPM lookup).
+    #[must_use]
+    pub fn device(&self, name: impl Into<String>) -> DeviceHandle<'_> {
+        DeviceHandle {
+            net: self,
+            name: name.into(),
+        }
+    }
+
+    fn resolve_selector(&self, selector: &NodeSelector) -> Result<Vec<String>, QuestionError> {
+        let known = {
+            let guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
+            guard.device_names()
+        };
+        Ok(selector.resolve(&known))
     }
 
     /// Traces a concrete [`Packet`] (or [`Flow`]) starting from `start` (Tier 2).
@@ -309,12 +621,13 @@ impl Network {
     ///
     /// Returns [`QuestionError`] if hydration fails.
     pub fn trace(
-        &mut self,
+        &self,
         start: impl Into<NodeTarget>,
         packet: impl Into<Flow>,
     ) -> Result<AnswerTable, QuestionError> {
         let target = start.into();
-        self.lazy.traceroute(&target.node, packet.into())
+        let mut guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.traceroute(&target.node, packet.into())
     }
 
     /// Computes firewall policy-path awareness for a [`Packet`] (Tier 2).
@@ -323,130 +636,235 @@ impl Network {
     ///
     /// Returns [`QuestionError`] if hydration fails.
     pub fn policy_path(
-        &mut self,
+        &self,
         start: impl Into<NodeTarget>,
         packet: impl Into<Flow>,
     ) -> Result<PolicyPathReport, QuestionError> {
         let target = start.into();
-        self.lazy.policy_path(&target.node, packet.into())
+        let mut guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.policy_path(&target.node, packet.into())
     }
 
     /// Evaluates symbolic BDD reachability (Tier 2 when `start` is `Some`, Tier 3 otherwise).
+    ///
+    /// Accepts either [`Traffic`] or [`HeaderConstraint`].
     ///
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration or BDD evaluation fails.
     pub fn reachability(
-        &mut self,
+        &self,
         start: Option<&str>,
-        headers: HeaderConstraint,
+        headers: impl Into<HeaderConstraint>,
     ) -> Result<AnswerTable, QuestionError> {
-        self.lazy.reachability(start, headers)
+        let mut guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.reachability(start, headers.into())
     }
 
-    /// Stages one or more candidate device configuration overrides in memory,
-    /// returning a [`StagedNetwork`] for differential reachability verification
-    /// and closed-loop [`WorkflowRemediation`] generation.
+    /// Stages one or more candidate device configuration overrides using a
+    /// **true Copy-on-Write lazy overlay** — unchanged device files are never
+    /// read from disk.
     ///
     /// # Errors
     ///
-    /// Returns [`QuestionError::InvalidParameter`] if any baseline config cannot be read.
-    pub fn stage<I, K, V>(&mut self, overrides: I) -> Result<StagedNetwork, QuestionError>
+    /// Returns [`QuestionError::InvalidParameter`] if any overridden device's
+    /// baseline config cannot be read.
+    pub fn stage<I, K, V>(&self, overrides: I) -> Result<StagedNetwork, QuestionError>
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
         V: Into<String>,
     {
+        let guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
         let mut baseline_texts = BTreeMap::new();
-        let mut candidate_map: BTreeMap<String, (Option<Platform>, String)> = BTreeMap::new();
-        let mut staged_overrides: BTreeMap<String, (Platform, String)> = BTreeMap::new();
-
-        for (name, origin) in &self.raw_sources {
-            let (text, plat) = read_raw_origin(origin)?;
-            candidate_map.insert(name.clone(), (plat, text));
-        }
+        let mut staged_overrides = BTreeMap::new();
+        let mut fork_overrides = BTreeMap::new();
 
         for (k, v) in overrides {
             let name = k.into();
             let candidate_text = v.into();
-            let (base_text, explicit_plat) = if let Some(origin) = self.raw_sources.get(&name) {
-                read_raw_origin(origin)?
+            let (platform, base_text) = if let Ok((plat, text)) = guard.read_device_source(&name) {
+                (plat, text)
             } else {
-                (String::new(), None)
+                (
+                    crate::lazy_snapshot::detect_platform_from_text(&candidate_text),
+                    String::new(),
+                )
             };
-            let platform = explicit_plat.unwrap_or_else(|| {
-                if base_text.is_empty() {
-                    detect_platform_from_text(&candidate_text)
-                } else {
-                    detect_platform_from_text(&base_text)
-                }
-            });
             baseline_texts.insert(name.clone(), (platform, base_text));
             staged_overrides.insert(name.clone(), (platform, candidate_text.clone()));
-            candidate_map.insert(name, (Some(platform), candidate_text));
+            fork_overrides.insert(name, (Some(platform), candidate_text));
         }
 
-        let base_snapshot = self.lazy.materialize()?;
-        let candidate = Self::from_typed_or_auto_map(candidate_map);
+        let base_fork = guard.fork_with_overrides(BTreeMap::new());
+        let candidate_fork = guard.fork_with_overrides(fork_overrides);
+        drop(guard);
 
         Ok(StagedNetwork {
-            base_snapshot,
+            base: Self {
+                lazy: Mutex::new(base_fork),
+            },
             baseline_texts,
             staged_overrides,
-            candidate,
+            candidate: Self {
+                lazy: Mutex::new(candidate_fork),
+            },
         })
     }
 
-    fn from_typed_or_auto_map(map: BTreeMap<String, (Option<Platform>, String)>) -> Self {
-        let mut raw_sources = BTreeMap::new();
-        for (name, (plat, text)) in &map {
-            raw_sources.insert(name.clone(), RawOrigin::Inline(text.clone(), *plat));
+    /// Stages incremental vendor CLI patch snippets (e.g. `"no ip access-list extended UNUSED_ACL"`)
+    /// by applying each patch to that device's baseline [`Tree`] via `Tree::future()`.
+    ///
+    /// Only the targeted device(s) are read from disk; all other devices remain unread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if any targeted device is unknown
+    /// or its baseline/patch fails to parse.
+    pub fn stage_cli<I, K, V>(&self, cli_patches: I) -> Result<StagedNetwork, QuestionError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut resolved_overrides = Vec::new();
+        {
+            let guard = self.lazy.lock().map_err(|e| lock_err(&e))?;
+            for (k, v) in cli_patches {
+                let name = k.into();
+                let patch_text = v.into();
+                let (platform, base_text) = guard.read_device_source(&name)?;
+                let running = Tree::from_str(platform, &base_text).map_err(|err| {
+                    QuestionError::InvalidParameter(format!(
+                        "failed to parse baseline for {name}: {err}"
+                    ))
+                })?;
+                let patch = Tree::from_str(platform, &patch_text).map_err(|err| {
+                    QuestionError::InvalidParameter(format!(
+                        "failed to parse CLI patch for {name}: {err}"
+                    ))
+                })?;
+                let future = running.future(&patch, true).map_err(|err| {
+                    QuestionError::InvalidParameter(format!(
+                        "failed to compute future config for {name}: {err}"
+                    ))
+                })?;
+                let mut rendered = future.dump_simple(false).join("\n");
+                if !rendered.is_empty() {
+                    rendered.push('\n');
+                }
+                resolved_overrides.push((name, rendered));
+            }
         }
-        Self {
-            lazy: LazySnapshot::from_map(map),
-            raw_sources,
-        }
+        self.stage(resolved_overrides)
     }
 
-    /// Accesses the routing domain namespace (`routes`, `bgp_sessions`, `ospf_sessions`, `loops`).
+    /// Accesses the routing domain namespace (`routes`, `bgp_sessions`, `ospf_sessions`, `loops`, `multipath`).
     #[must_use]
-    pub const fn routing(&mut self) -> RoutingApi<'_> {
+    pub const fn routing(&self) -> RoutingApi<'_> {
         RoutingApi { net: self }
     }
 
-    /// Accesses the security domain namespace (`shadowed_rules`, `test_filter`, `nat_rules`).
+    /// Accesses the security domain namespace (`shadowed_rules`, `test_filter`, `search_filters`, `nat_rules`, `control_plane`).
     #[must_use]
-    pub const fn security(&mut self) -> SecurityApi<'_> {
+    pub const fn security(&self) -> SecurityApi<'_> {
         SecurityApi { net: self }
     }
 
     /// Accesses the topology domain namespace (`layer3_edges`, `interfaces`, `stp`, `site_symmetry`, `resiliency`).
     #[must_use]
-    pub const fn topology(&mut self) -> TopologyApi<'_> {
+    pub const fn topology(&self) -> TopologyApi<'_> {
         TopologyApi { net: self }
     }
 
-    /// Accesses the config hygiene domain namespace (`unused_structures`, `undefined_references`, `defined_structures`).
+    /// Accesses the config hygiene domain namespace (`unused_structures`, `undefined_references`, `defined_structures`, `unknowns`, `unknowns_verdict`).
     #[must_use]
-    pub const fn hygiene(&mut self) -> HygieneApi<'_> {
+    pub const fn hygiene(&self) -> HygieneApi<'_> {
         HygieneApi { net: self }
+    }
+}
+
+/// Lazy per-device handle returned by [`Network::device`].
+#[derive(Debug)]
+pub struct DeviceHandle<'a> {
+    net: &'a Network,
+    name: String,
+}
+
+impl DeviceHandle<'_> {
+    /// Returns this device's registered hostname.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns `true` if this device has already been hydrated into memory.
+    #[must_use]
+    pub fn is_hydrated(&self) -> bool {
+        self.net.is_hydrated(&self.name)
+    }
+
+    /// Lazily reads and parses only this device into a native `hier_config_core::Tree`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if the device is unknown or cannot be parsed.
+    pub fn hconfig(&self) -> Result<Tree, QuestionError> {
+        let (platform, text) = {
+            let guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+            guard.read_device_source(&self.name)?
+        };
+        Tree::from_str(platform, &text).map_err(|err| {
+            QuestionError::InvalidParameter(format!("failed to parse {}: {err}", self.name))
+        })
+    }
+
+    /// Returns the Tier 0 Unknowns Ledger for this device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn unknowns(&self) -> Result<AnswerTable, QuestionError> {
+        self.net.hygiene().unknowns(self.name.as_str())
+    }
+
+    /// Returns the Tier 0 epistemic verdict (`Proven`, `Conditional`, `Unverifiable`)
+    /// for this device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn unknowns_verdict(&self) -> Result<EpistemicVerdict, QuestionError> {
+        self.net.hygiene().unknowns_verdict(self.name.as_str())
+    }
+
+    /// Performs longest-prefix-match lookup for `ip` on this device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn lpm(&self, ip: IpAddr, vrf: Option<&str>) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.lpm_routes(ip, Some(&self.name), vrf)
     }
 }
 
 /// Routing analysis namespace (`net.routing()`).
 #[derive(Debug)]
 pub struct RoutingApi<'a> {
-    net: &'a mut Network,
+    net: &'a Network,
 }
 
 impl RoutingApi<'_> {
-    /// Returns converged RIB routes (optionally filtered to `nodes`).
+    /// Returns converged RIB routes (optionally filtered via `nodes`).
     ///
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn routes(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.routes(nodes)
+    pub fn routes(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.routes(&resolved)
     }
 
     /// Evaluates BGP session compatibility (Tier 1 when `nodes` is non-empty).
@@ -454,8 +872,13 @@ impl RoutingApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn bgp_sessions(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.bgp_session_compatibility(nodes)
+    pub fn bgp_sessions(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.bgp_session_compatibility(&resolved)
     }
 
     /// Evaluates OSPF session compatibility (Tier 1 when `nodes` is non-empty).
@@ -463,8 +886,13 @@ impl RoutingApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn ospf_sessions(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.ospf_session_compatibility(nodes)
+    pub fn ospf_sessions(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.ospf_session_compatibility(&resolved)
     }
 
     /// Detects forwarding loops across the network (Tier 3).
@@ -472,8 +900,9 @@ impl RoutingApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration or loop detection fails.
-    pub fn loops(&mut self) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.detect_loops()
+    pub fn loops(&self) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.detect_loops()
     }
 
     /// Checks ECMP multipath consistency across the network (Tier 3).
@@ -481,15 +910,16 @@ impl RoutingApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration or BDD evaluation fails.
-    pub fn multipath(&mut self) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.multipath_consistency()
+    pub fn multipath(&self) -> Result<AnswerTable, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.multipath_consistency()
     }
 }
 
 /// Security analysis namespace (`net.security()`).
 #[derive(Debug)]
 pub struct SecurityApi<'a> {
-    net: &'a mut Network,
+    net: &'a Network,
 }
 
 impl SecurityApi<'_> {
@@ -498,8 +928,13 @@ impl SecurityApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration or BDD analysis fails.
-    pub fn shadowed_rules(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.filter_line_reachability(nodes)
+    pub fn shadowed_rules(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.filter_line_reachability(&resolved)
     }
 
     /// Tests configured filters against a concrete [`Packet`] / [`Flow`] (Tier 0 when `nodes` is non-empty).
@@ -508,14 +943,14 @@ impl SecurityApi<'_> {
     ///
     /// Returns [`QuestionError`] if hydration fails.
     pub fn test_filter(
-        &mut self,
-        nodes: &[String],
+        &self,
+        nodes: impl Into<NodeSelector>,
         filter_name: Option<&str>,
         packet: impl Into<Flow>,
     ) -> Result<AnswerTable, QuestionError> {
-        self.net
-            .lazy
-            .test_filters(nodes, filter_name, packet.into())
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.test_filters(&resolved, filter_name, packet.into())
     }
 
     /// Symbolically searches filters for headers matching `action` (Tier 0 when `nodes` is non-empty).
@@ -524,15 +959,15 @@ impl SecurityApi<'_> {
     ///
     /// Returns [`QuestionError`] if hydration or BDD search fails.
     pub fn search_filters(
-        &mut self,
-        nodes: &[String],
+        &self,
+        nodes: impl Into<NodeSelector>,
         filter_name: Option<&str>,
         action: AclAction,
-        headers: HeaderConstraint,
+        headers: impl Into<HeaderConstraint>,
     ) -> Result<AnswerTable, QuestionError> {
-        self.net
-            .lazy
-            .search_filters(nodes, filter_name, action, headers)
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.search_filters(&resolved, filter_name, action, headers.into())
     }
 
     /// Lists configured NAT rules (Tier 0 when `nodes` is non-empty).
@@ -540,8 +975,10 @@ impl SecurityApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn nat_rules(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.nat_rules(nodes)
+    pub fn nat_rules(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.nat_rules(&resolved)
     }
 
     /// Runs control-plane security posture assertions (Tier 3).
@@ -549,15 +986,16 @@ impl SecurityApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn control_plane(&mut self) -> Result<Vec<ControlPlaneSecurityFinding>, QuestionError> {
-        self.net.lazy.control_plane_security()
+    pub fn control_plane(&self) -> Result<Vec<ControlPlaneSecurityFinding>, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.control_plane_security()
     }
 }
 
 /// Topology analysis namespace (`net.topology()`).
 #[derive(Debug)]
 pub struct TopologyApi<'a> {
-    net: &'a mut Network,
+    net: &'a Network,
 }
 
 impl TopologyApi<'_> {
@@ -566,8 +1004,13 @@ impl TopologyApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn layer3_edges(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.layer3_edges(nodes)
+    pub fn layer3_edges(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.layer3_edges(&resolved)
     }
 
     /// Returns interface properties (Tier 0 when `nodes` is non-empty).
@@ -575,8 +1018,10 @@ impl TopologyApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn interfaces(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.interface_properties(nodes)
+    pub fn interfaces(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.interface_properties(&resolved)
     }
 
     /// Returns Spanning Tree Protocol topology (Tier 1 when `nodes` is non-empty).
@@ -584,8 +1029,10 @@ impl TopologyApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn stp(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.stp_topology(nodes)
+    pub fn stp(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.stp_topology(&resolved)
     }
 
     /// Clusters isomorphic sites and flags structural snowflakes (Tier 3).
@@ -593,8 +1040,9 @@ impl TopologyApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn site_symmetry(&mut self) -> Result<SiteSymmetryReport, QuestionError> {
-        self.net.lazy.site_symmetry()
+    pub fn site_symmetry(&self) -> Result<SiteSymmetryReport, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.site_symmetry()
     }
 
     /// Runs zero-config resiliency scanning (SPOFs, MLAG orphans, timers) (Tier 3).
@@ -602,15 +1050,16 @@ impl TopologyApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn resiliency(&mut self) -> Result<Vec<ResiliencyIssue>, QuestionError> {
-        self.net.lazy.find_resiliency_issues()
+    pub fn resiliency(&self) -> Result<Vec<ResiliencyIssue>, QuestionError> {
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.find_resiliency_issues()
     }
 }
 
 /// Config hygiene namespace (`net.hygiene()`).
 #[derive(Debug)]
 pub struct HygieneApi<'a> {
-    net: &'a mut Network,
+    net: &'a Network,
 }
 
 impl HygieneApi<'_> {
@@ -619,8 +1068,13 @@ impl HygieneApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn unused_structures(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.unused_structures(nodes)
+    pub fn unused_structures(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.unused_structures(&resolved)
     }
 
     /// Lists undefined structure references (Tier 0 when `nodes` is non-empty).
@@ -628,8 +1082,13 @@ impl HygieneApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn undefined_references(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.undefined_references(nodes)
+    pub fn undefined_references(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.undefined_references(&resolved)
     }
 
     /// Lists all defined named structures (Tier 0 when `nodes` is non-empty).
@@ -637,46 +1096,109 @@ impl HygieneApi<'_> {
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
-    pub fn defined_structures(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        self.net.lazy.defined_structures(nodes)
+    pub fn defined_structures(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.defined_structures(&resolved)
+    }
+
+    /// Returns the Unknowns Ledger of unmodeled residual commands (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn unknowns(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.unknowns_ledger(&resolved)
+    }
+
+    /// Returns the epistemic verdict (`Proven`, `Conditional`, `Unverifiable`)
+    /// for `nodes` (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn unknowns_verdict(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<EpistemicVerdict, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.unknowns_verdict(&resolved)
     }
 }
 
-/// Candidate change overlay staged on top of a baseline [`Network`].
+/// Lazy Copy-on-Write candidate change overlay staged on top of a baseline [`Network`].
 ///
-/// Combines differential reachability verification with closed-loop
-/// [`WorkflowRemediation`] CLI and rollback generation.
+/// Combines differential reachability verification ([`ReachabilityDiff`]) with
+/// closed-loop [`WorkflowRemediation`] CLI and rollback generation.
 #[derive(Debug)]
 pub struct StagedNetwork {
-    base_snapshot: NetworkSnapshot,
+    base: Network,
     baseline_texts: BTreeMap<String, (Platform, String)>,
     staged_overrides: BTreeMap<String, (Platform, String)>,
     candidate: Network,
 }
 
 impl StagedNetwork {
-    /// Returns mutable access to the staged candidate [`Network`] for arbitrary queries.
+    /// Returns shared access to the staged candidate [`Network`] for arbitrary queries.
     #[must_use]
-    pub const fn candidate_mut(&mut self) -> &mut Network {
-        &mut self.candidate
+    pub const fn candidate(&self) -> &Network {
+        &self.candidate
     }
 
     /// Computes symbolic differential reachability between the baseline and
-    /// staged candidate network.
+    /// staged candidate network, returning a strongly-typed [`ReachabilityDiff`].
     ///
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration or BDD diffing fails.
     pub fn diff_reachability(
-        &mut self,
-        headers: HeaderConstraint,
-    ) -> Result<AnswerTable, QuestionError> {
+        &self,
+        headers: impl Into<HeaderConstraint>,
+    ) -> Result<ReachabilityDiff, QuestionError> {
+        let base_snap = self.base.preload()?;
         let candidate_snap = self.candidate.preload()?;
-        let base_dp = Dataplane::from_snapshot_lazy(&self.base_snapshot);
+        let base_dp = Dataplane::from_snapshot_lazy(&base_snap);
         let cand_dp = Dataplane::from_snapshot_lazy(&candidate_snap);
-        DifferentialReachabilityQuestion::new()
-            .with_headers(headers)
-            .execute(&base_dp, &cand_dp)
+        let table = DifferentialReachabilityQuestion::new()
+            .with_headers(headers.into())
+            .execute(&base_dp, &cand_dp)?;
+
+        let mut dropped_count = 0usize;
+        let mut added_count = 0usize;
+        for row in table.rows() {
+            let ref_ok = row
+                .get("reference_disposition")
+                .and_then(|v| match v {
+                    AnswerValue::String(s) => Some(s.to_ascii_lowercase()),
+                    _ => None,
+                })
+                .is_some_and(|s| s == "accepted" || s == "deliveredtosubnet");
+            let cand_ok = row
+                .get("candidate_disposition")
+                .and_then(|v| match v {
+                    AnswerValue::String(s) => Some(s.to_ascii_lowercase()),
+                    _ => None,
+                })
+                .is_some_and(|s| s == "accepted" || s == "deliveredtosubnet");
+            if ref_ok && !cand_ok {
+                dropped_count += 1;
+            } else if !ref_ok && cand_ok {
+                added_count += 1;
+            }
+        }
+
+        Ok(ReachabilityDiff {
+            changed_flow_count: table.rows().len(),
+            dropped_count,
+            added_count,
+            table,
+        })
     }
 
     /// Computes minimal vendor CLI remediation and rollback plans for every
@@ -712,28 +1234,5 @@ impl StagedNetwork {
             out.insert(name.clone(), wf);
         }
         Ok(out)
-    }
-}
-
-fn find_file_with_stem(dir: &Path, stem: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() && path.file_stem().and_then(|s| s.to_str()) == Some(stem) {
-            return Some(path);
-        }
-    }
-    None
-}
-
-fn read_raw_origin(origin: &RawOrigin) -> Result<(String, Option<Platform>), QuestionError> {
-    match origin {
-        RawOrigin::File(path) => {
-            let text = fs::read_to_string(path).map_err(|err| {
-                QuestionError::InvalidParameter(format!("failed to read {}: {err}", path.display()))
-            })?;
-            Ok((text, None))
-        }
-        RawOrigin::Inline(text, plat) => Ok((text.clone(), *plat)),
     }
 }

@@ -1,11 +1,7 @@
-//! Integration tests for the ergonomic Rust [`Network`], [`Packet`], and
-//! [`StagedNetwork`] API.
+use std::net::IpAddr;
+use std::sync::Arc;
 
-use std::net::{IpAddr, Ipv4Addr};
-
-use hier_config_dataplane::TcpFlags;
-use hier_config_ir::{AclAction, LoweringMode};
-use hier_config_questions::{HeaderConstraint, Network, Packet};
+use hier_config_questions::{AnswerValue, Network, NodeSelector, Packet, Traffic};
 
 fn sample_configs() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -43,9 +39,9 @@ router bgp 65002
 ",
         ),
         (
-            "fw1",
+            "fw-01",
             "\
-hostname fw1
+hostname fw-01
 ip access-list extended EDGE_IN
  permit ip any any
  deny tcp any any eq 23
@@ -70,105 +66,104 @@ interface GigabitEthernet0/0
 }
 
 #[test]
-fn network_namespaces_packet_builders_and_lazy_hydration() {
-    let mut net =
-        Network::from_configs(sample_configs()).with_lowering_mode(LoweringMode::ActiveOnly);
-
+fn network_shared_ref_globs_device_handle_and_lazy_hydration() {
+    let net = Arc::new(Network::from_configs(sample_configs()));
+    assert_eq!(net.stats().total_devices, 4);
     assert_eq!(net.stats().hydrated_devices, 0);
-    assert_eq!(net.device_names().len(), 4);
 
-    // Security namespace (Tier 0): hydrates ONLY fw1
-    let shadowed = net
-        .security()
-        .shadowed_rules(&["fw1".to_string()])
-        .expect("shadowed_rules");
-    assert!(!shadowed.rows().is_empty());
-    assert!(net.is_hydrated("fw1"));
+    // Tier 0 security + hygiene with glob selector ("fw-*") — zero &mut needed!
+    let shadows = net.security().shadowed_rules("fw-*").expect("shadowed");
+    assert_eq!(shadows.rows().len(), 1);
+    assert!(net.is_hydrated("fw-01"));
     assert!(!net.is_hydrated("isolated-b"));
-    assert_eq!(net.stats().hydrated_devices, 1);
 
-    let tcp_pkt = Packet::tcp(
-        IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1)),
-        IpAddr::V4(Ipv4Addr::new(10, 10, 2, 10)),
-        443,
-    )
-    .with_src_port(50_000)
-    .with_tcp_flags(TcpFlags::NONE);
-    let _ = net
-        .security()
-        .test_filter(&["fw1".to_string()], Some("EDGE_IN"), tcp_pkt)
-        .expect("test_filter");
-    let _ = net
-        .security()
-        .search_filters(
-            &["fw1".to_string()],
-            Some("EDGE_IN"),
-            AclAction::Permit,
-            HeaderConstraint::ipv4(),
-        )
-        .expect("search_filters");
-
-    // Hygiene namespace (Tier 0)
-    let unused = net
-        .hygiene()
-        .unused_structures(&["fw1".to_string()])
-        .expect("unused");
+    let unused = net.hygiene().unused_structures("fw-01").expect("unused");
     assert!(!unused.rows().is_empty());
-    let _ = net
-        .hygiene()
-        .defined_structures(&["fw1".to_string()])
-        .expect("defined");
-    let _ = net
-        .hygiene()
-        .undefined_references(&["fw1".to_string()])
-        .expect("undefined");
 
-    // Routing & Topology namespaces (Tier 1): isolated-b stays unhydrated!
-    let bgp = net
-        .routing()
-        .bgp_sessions(&["r1".to_string()])
-        .expect("bgp_sessions");
-    assert!(!bgp.rows().is_empty());
-    let l3 = net
-        .topology()
-        .layer3_edges(&["r1".to_string()])
-        .expect("layer3_edges");
+    // DeviceHandle bridges single-device HConfig & unknowns without hydrating unrelated devices
+    let fw = net.device("fw-01");
+    assert_eq!(fw.name(), "fw-01");
+    assert!(fw.is_hydrated());
+    let tree = fw.hconfig().expect("hconfig");
+    assert!(!tree.dump_simple(false).is_empty());
+    let _verdict = fw.unknowns_verdict().expect("verdict");
+    assert!(!net.is_hydrated("isolated-b"));
+
+    // Tier 1 routing & topology with &str selector (zero .to_string() boilerplate)
+    let bgp = net.routing().bgp_sessions("r1").expect("bgp");
+    assert_eq!(bgp.rows().len(), 1);
+    assert!(net.is_hydrated("r1"));
+    assert!(net.is_hydrated("r2"));
+    assert!(!net.is_hydrated("isolated-b"));
+
+    let l3 = net.topology().layer3_edges(["r1", "r2"]).expect("l3");
     assert!(!l3.rows().is_empty());
     assert!(!net.is_hydrated("isolated-b"));
 
-    // Top-level trace & policy_path (Tier 2): isolated-b still unhydrated!
-    let trace = net.trace("r1", tcp_pkt).expect("trace");
+    // Tier 2 trace & symbolic Traffic builder
+    let src: IpAddr = "10.10.1.1".parse().expect("src ip");
+    let dst: IpAddr = "10.10.2.10".parse().expect("dst ip");
+    let pkt = Packet::tcp(src, dst, 443);
+    let trace = net.trace("r1", pkt).expect("trace");
     assert!(!trace.rows().is_empty());
-    let pp = net.policy_path("r1", tcp_pkt).expect("policy_path");
-    assert!(!pp.forward_paths.is_empty());
+
+    let https = Traffic::tcp().dst("10.10.2.0/24").expect("cidr").dport(443);
+    let reach = net.reachability(Some("r1"), https).expect("reach");
+    assert!(!reach.rows().is_empty());
     assert!(!net.is_hydrated("isolated-b"));
 
-    // UDP & ICMP packet helpers
-    let udp_pkt = Packet::udp(
-        IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1)),
-        IpAddr::V4(Ipv4Addr::new(10, 10, 2, 10)),
-        53,
-    );
-    assert_eq!(udp_pkt.into_flow().ip_protocol, 17);
-    let icmp_pkt = Packet::icmp(
-        IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1)),
-        IpAddr::V4(Ipv4Addr::new(10, 10, 2, 10)),
-    );
-    assert_eq!(icmp_pkt.into_flow().ip_protocol, 1);
-
-    // Tier 3 preload & fleet checks
-    let _ = net.routing().routes(&[]).expect("routes");
-    let _ = net.routing().loops().expect("loops");
-    let _ = net.topology().site_symmetry().expect("site_symmetry");
-    assert!(net.is_hydrated("isolated-b"));
+    // NodeSelector::all() / .. works seamlessly
+    let all_routes = net.routing().routes(..).expect("routes");
+    assert!(!all_routes.rows().is_empty());
+    let _all_unused = net
+        .hygiene()
+        .unused_structures(NodeSelector::all())
+        .expect("unused");
 }
 
 #[test]
-fn staged_network_computes_differential_reachability_and_remediations() {
-    let mut net = Network::from_configs(sample_configs());
+fn staged_network_is_cow_lazy_and_supports_stage_cli_and_remediations() {
+    let dir = std::env::temp_dir().join(format!("hier_config_network_api_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let configs_dir = dir.join("configs");
+    std::fs::create_dir_all(&configs_dir).expect("mkdir");
+    for (name, raw) in sample_configs() {
+        std::fs::write(configs_dir.join(format!("{name}.cfg")), raw).expect("write");
+    }
 
-    let updated_fw1 = "\
-hostname fw1
+    let net = Network::open(&dir).expect("open");
+    assert_eq!(net.stats().hydrated_devices, 0);
+
+    // True CoW lazy stage_cli: reads ONLY fw-01; isolated-b stays unread & unhydrated!
+    let staged_cli = net
+        .stage_cli([("fw-01", "no ip access-list extended UNUSED_ACL\n")])
+        .expect("stage_cli");
+    assert_eq!(staged_cli.candidate().stats().hydrated_devices, 0);
+    let unused_after = staged_cli
+        .candidate()
+        .hygiene()
+        .unused_structures("fw-01")
+        .expect("unused");
+    assert!(
+        !unused_after.rows().iter().any(|r| {
+            r.get("structure_name") == Some(&AnswerValue::String("UNUSED_ACL".to_string()))
+        }),
+        "UNUSED_ACL should have been removed by stage_cli"
+    );
+    assert!(!staged_cli.candidate().is_hydrated("isolated-b"));
+    assert!(!net.is_hydrated("isolated-b"));
+
+    let cli_plans = staged_cli.remediations().expect("remediations");
+    let fw_cli_rem = cli_plans["fw-01"]
+        .remediation_config()
+        .expect("rem")
+        .dump_simple(false)
+        .join("\n");
+    assert!(fw_cli_rem.contains("no ip access-list extended UNUSED_ACL"));
+
+    // Stage full tightened ACL and verify Traffic diff_reachability + ensure_no_regressions
+    let intended_fw = "\
+hostname fw-01
 ip access-list extended EDGE_IN
  permit tcp any any eq 443
  deny ip any any
@@ -177,36 +172,24 @@ interface GigabitEthernet0/0
  ip access-group EDGE_IN in
  no shutdown
 ";
-
-    let mut staged = net
-        .stage([("fw1", updated_fw1)])
-        .expect("stage fw1 override");
-
-    // Verify candidate ACL no longer has shadowed rules
-    let shadowed = staged
-        .candidate_mut()
+    let staged = net.stage([("fw-01", intended_fw)]).expect("stage");
+    let shadows = staged
+        .candidate()
         .security()
-        .shadowed_rules(&["fw1".to_string()])
-        .expect("candidate shadowed");
-    assert!(shadowed.rows().is_empty());
+        .shadowed_rules("fw-01")
+        .expect("shadows");
+    assert!(shadows.rows().is_empty());
 
-    // Differential reachability runs cleanly against baseline
-    let _diff = staged
-        .diff_reachability(HeaderConstraint::ipv4())
-        .expect("diff_reachability");
+    let https = Traffic::tcp().dst("10.10.2.0/24").expect("cidr").dport(443);
+    let diff_https = staged.diff_reachability(https).expect("diff");
+    diff_https
+        .ensure_no_regressions()
+        .expect("tcp/443 should remain reachable");
 
-    // Closed-loop WorkflowRemediation generates minimal vendor CLI + rollback
-    let plans = staged.remediations().expect("remediations");
-    assert_eq!(plans.len(), 1);
-    let fw_plan = plans.get("fw1").expect("fw1 remediation");
-    let rem_lines = fw_plan
-        .remediation_config()
-        .expect("remediation")
-        .dump_simple(false);
-    assert!(
-        rem_lines
-            .iter()
-            .any(|line| line.contains("no ip access-list extended UNUSED_ACL")),
-        "expected remediation to remove UNUSED_ACL, got: {rem_lines:?}"
-    );
+    let all_to_dmz = Traffic::any().dst("10.10.2.0/24").expect("cidr");
+    let diff_all = staged.diff_reachability(all_to_dmz).expect("diff all");
+    assert!(diff_all.has_regressions());
+    assert!(diff_all.ensure_no_regressions().is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

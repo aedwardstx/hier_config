@@ -863,6 +863,24 @@ class LazySnapshot:
         r"""
         Returns current hydration and pull-tier telemetry as a JSON string.
         """
+    def is_hydrated(self, name: builtins.str) -> builtins.bool:
+        r"""
+        Returns ``True`` if ``name`` has already been read and parsed into memory.
+        """
+    def read_device_source(
+        self, name: builtins.str
+    ) -> tuple[hier_config.models.Platform, str]:
+        r"""
+        Reads the raw configuration text and detected ``Platform`` for a single
+        registered device without reading or hydrating any other device.
+        """
+    def fork_with_overrides(
+        self, overrides: typing.Mapping[builtins.str, builtins.str]
+    ) -> LazySnapshot:
+        r"""
+        Creates a lazy Copy-on-Write fork overlaying ``overrides`` on top of this
+        snapshot without reading any unchanged device files from disk.
+        """
     def materialize(self) -> NetworkSnapshot:
         r"""
         Hydrates all remaining unread devices and returns an eager ``NetworkSnapshot``.
@@ -939,6 +957,52 @@ class LazySnapshot:
     def detect_loops(self) -> AnswerTable:
         r"""
         Detects forwarding loops across the fleet (Tier 3).
+        """
+    def nat_rules(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Lists configured NAT rules (Tier 0 when ``nodes`` is given).
+        """
+    def search_filters(
+        self,
+        action: builtins.str = "permit",
+        *,
+        nodes: list[str] | None = None,
+        filter_name: builtins.str | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Symbolically searches filters for headers matching ``action`` (Tier 0 when ``nodes`` is given).
+        """
+    def interface_properties(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns interface properties (Tier 0 when ``nodes`` is given).
+        """
+    def stp_topology(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns Spanning Tree Protocol topology (Tier 1 when ``nodes`` is given).
+        """
+    def unknowns_ledger(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns the Unknowns Ledger of unmodeled residual commands (Tier 0 when ``nodes`` is given).
+        """
+    def unknowns_verdict(self, *, nodes: list[str] | None = None) -> builtins.str:
+        r"""
+        Returns the epistemic verdict (``"proven"``, ``"conditional"``, or ``"unverifiable"``)
+        for ``nodes`` (Tier 0 when ``nodes`` is given).
+        """
+    def lpm_routes(
+        self,
+        ip: builtins.str,
+        *,
+        node: builtins.str | None = None,
+        vrf: builtins.str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Performs longest-prefix-match lookup for ``ip`` (Tier 3; reuses hydrated devices).
         """
 
 @typing.final

@@ -1,14 +1,17 @@
 //! PyO3 bindings for demand-driven [`LazySnapshot`] ("working in reverse").
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use hier_config_ir::AclAction;
 use hier_config_questions::{LazySnapshot, QuestionError};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
+use crate::neutral::platform_to_py_enum;
 use crate::questions::{PyAnswerTable, PyFlow, build_header_constraint};
 use crate::topology::PyNetworkSnapshot;
 
@@ -84,6 +87,37 @@ impl PyLazySnapshot {
         let guard = self.inner.lock().map_err(lock_err)?;
         serde_json::to_string(&guard.stats())
             .map_err(|err| PyValueError::new_err(format!("failed to serialize stats: {err}")))
+    }
+
+    /// Returns ``True`` if ``name`` has already been read and parsed into memory.
+    fn is_hydrated(&self, name: &str) -> PyResult<bool> {
+        let guard = self.inner.lock().map_err(lock_err)?;
+        Ok(guard.is_hydrated(name))
+    }
+
+    /// Reads the raw configuration text and detected ``Platform`` for a single
+    /// registered device without reading or hydrating any other device.
+    #[gen_stub(override_return_type(type_repr="tuple[hier_config.models.Platform, str]", imports=("hier_config.models",)))]
+    fn read_device_source(&self, py: Python<'_>, name: &str) -> PyResult<(Py<PyAny>, String)> {
+        let guard = self.inner.lock().map_err(lock_err)?;
+        let (platform, text) = guard.read_device_source(name).map_err(map_q_err)?;
+        let py_plat = platform_to_py_enum(py, platform)?;
+        Ok((py_plat, text))
+    }
+
+    /// Creates a lazy Copy-on-Write fork overlaying ``overrides`` on top of this
+    /// snapshot without reading any unchanged device files from disk.
+    #[gen_stub(override_return_type(type_repr="LazySnapshot", imports=()))]
+    fn fork_with_overrides(&self, overrides: BTreeMap<String, String>) -> PyResult<Self> {
+        let guard = self.inner.lock().map_err(lock_err)?;
+        let mapped = overrides
+            .into_iter()
+            .map(|(name, text)| (name, (None, text)))
+            .collect();
+        let forked = guard.fork_with_overrides(mapped);
+        Ok(Self {
+            inner: Mutex::new(forked),
+        })
     }
 
     /// Hydrates all remaining unread devices and returns an eager ``NetworkSnapshot``.
@@ -299,6 +333,146 @@ impl PyLazySnapshot {
     fn detect_loops(&self) -> PyResult<PyAnswerTable> {
         let mut guard = self.inner.lock().map_err(lock_err)?;
         let table = guard.detect_loops().map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Lists configured NAT rules (Tier 0 when ``nodes`` is given).
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn nat_rules(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.nat_rules(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Symbolically searches filters for headers matching ``action`` (Tier 0 when ``nodes`` is given).
+    #[pyo3(signature = (action = "permit", *, nodes = None, filter_name = None, src_ips = None, dst_ips = None, ip_protocols = None, src_ports = None, dst_ports = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    #[allow(clippy::too_many_arguments)]
+    fn search_filters(
+        &self,
+        action: &str,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+        filter_name: Option<String>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] src_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] dst_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] ip_protocols: Option<
+            Vec<u8>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] src_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] dst_ports: Option<
+            Vec<u16>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let acl_action = match action.to_ascii_lowercase().as_str() {
+            "permit" => AclAction::Permit,
+            "deny" => AclAction::Deny,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid filter action '{other}': expected 'permit' or 'deny'"
+                )));
+            }
+        };
+        let headers =
+            build_header_constraint(src_ips, dst_ips, ip_protocols, src_ports, dst_ports, None)?;
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard
+            .search_filters(&target, filter_name.as_deref(), acl_action, headers)
+            .map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns interface properties (Tier 0 when ``nodes`` is given).
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn interface_properties(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.interface_properties(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns Spanning Tree Protocol topology (Tier 1 when ``nodes`` is given).
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn stp_topology(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.stp_topology(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns the Unknowns Ledger of unmodeled residual commands (Tier 0 when ``nodes`` is given).
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn unknowns_ledger(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.unknowns_ledger(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns the epistemic verdict (``"proven"``, ``"conditional"``, or ``"unverifiable"``)
+    /// for ``nodes`` (Tier 0 when ``nodes`` is given).
+    #[pyo3(signature = (*, nodes = None))]
+    fn unknowns_verdict(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<String> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let verdict = guard.unknowns_verdict(&target).map_err(map_q_err)?;
+        Ok(verdict.as_str().to_string())
+    }
+
+    /// Performs longest-prefix-match lookup for ``ip`` (Tier 3; reuses hydrated devices).
+    #[pyo3(signature = (ip, *, node = None, vrf = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn lpm_routes(
+        &self,
+        ip: &str,
+        node: Option<String>,
+        vrf: Option<String>,
+    ) -> PyResult<PyAnswerTable> {
+        let parsed: IpAddr = ip
+            .parse()
+            .map_err(|err| PyValueError::new_err(format!("invalid IP address '{ip}': {err}")))?;
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let table = guard
+            .lpm_routes(parsed, node.as_deref(), vrf.as_deref())
+            .map_err(map_q_err)?;
         Ok(PyAnswerTable::from_table(table))
     }
 }

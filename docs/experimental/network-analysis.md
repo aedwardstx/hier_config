@@ -67,29 +67,27 @@ for row in edges_table.rows():
     print(row)
 ```
 
-## Unified Ergonomic `Network` API (`Packet`, Namespaces & Staging)
+## Unified Ergonomic `Network` API (`Packet`, `Traffic`, Namespaces & Staging)
 
-For the cleanest day-to-day developer experience, use `Network` + `Packet`. It opens directories lazily by default, groups queries into four discoverable namespaces (`routing`, `security`, `topology`, `hygiene`), returns strongly-typed immutable models, and pairs differential verification directly with `WorkflowRemediation`:
+For the cleanest day-to-day developer experience, use `Network` + `Packet` (concrete packets) + `Traffic` (symbolic flow spaces). It opens directories lazily by default, supports per-device indexing (`net["fw-01"]`), groups queries into four discoverable namespaces (`routing`, `security`, `topology`, `hygiene`), returns strongly-typed `QueryResult[T]` collections, and pairs true Copy-on-Write lazy staging (`stage()` / `stage_cli()`) with `WorkflowRemediation`:
 
 ```python
-from hier_config.experimental import Network, Packet
+from hier_config.experimental import Network, Packet, Traffic
 
 net = Network.open("./snapshot_dir")  # Lazy by default; call net.preload() for eager
 
-# Human-friendly packets & glob node selectors
-pkt = Packet.tcp("10.10.1.1", "10.10.2.10", dport=443, syn=True)
+# Human-friendly packets, symbolic traffic, and per-device HConfig/Unknowns access
+pkt = Packet.tcp("10.10.1.1", "10.10.2.10", dport=443, flags="S")
 path = net.policy_path("r1", pkt)
+verdict = net["fw-01"].unknowns_verdict()  # "proven" | "conditional" | "unverifiable"
 
-# Strongly-typed domain namespaces
-for sess in net.routing.bgp_sessions(nodes="r*"):
-    print(sess.node, sess.remote_node, sess.is_established)
+# Strongly-typed QueryResult[T] collections with fluent assertions & JSON/table export
+net.routing.bgp_sessions(nodes="r*").assert_all(lambda s: s.is_established)
+net.security.shadowed_rules(nodes="fw-*").assert_empty()
 
-for shadow in net.security.shadowed_rules(nodes="fw-*"):
-    print(shadow.node, shadow.filter_name, shadow.unreachable_line_index)
-
-# Closed-loop change staging: verify reachability AND emit vendor CLI + rollback
-staged = net.stage({"fw-01": intended_fw_config_text})
-staged.diff_reachability(dst_ips=["10.10.2.0/24"], dst_ports=[443]).raise_if_regressed()
+# True Copy-on-Write lazy staging (full config or incremental CLI via HConfig.future())
+staged = net.stage_cli({"fw-01": "no ip access-list extended UNUSED_ACL\n"})
+staged.diff_reachability(Traffic.tcp(dst="10.10.2.0/24", dport=443)).raise_if_regressed()
 for host, workflow in staged.remediations().items():
     print(host, workflow.remediation_text())
 ```

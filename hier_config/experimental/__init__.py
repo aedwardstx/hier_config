@@ -33,16 +33,21 @@ from hier_config._hier_config_rust import (
 )
 from hier_config.experimental._warnings import HierConfigExperimentalWarning
 from hier_config.experimental.network import (
+    DeviceHandle,
+    Network,
+    StagedNetwork,
+)
+from hier_config.experimental.network_models import (
     BgpSessionRecord,
     HydrationStats,
     Layer3LinkRecord,
-    Network,
     Packet,
+    QueryResult,
     ReachabilityDiff,
     RouteRecord,
     ShadowedRuleRecord,
-    StagedNetwork,
     StructureRecord,
+    Traffic,
 )
 
 __all__ = (
@@ -51,6 +56,7 @@ __all__ = (
     "AuditFinding",
     "AuditReport",
     "BgpSessionRecord",
+    "DeviceHandle",
     "Flow",
     "HierConfigExperimentalWarning",
     "HydrationStats",
@@ -61,12 +67,14 @@ __all__ = (
     "NetworkSnapshot",
     "NeutralConfig",
     "Packet",
+    "QueryResult",
     "ReachabilityDiff",
     "RouteRecord",
     "ShadowedRuleRecord",
     "StagedNetwork",
     "StructureRecord",
     "Trace",
+    "Traffic",
     "UnmodeledResidualError",
     "assert_all_flows_accepted",
     "assert_no_flows_accepted",

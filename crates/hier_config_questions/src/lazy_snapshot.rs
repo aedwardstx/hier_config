@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analysis_questions::{DetectLoopsQuestion, MultipathConsistencyQuestion};
 use crate::answer::AnswerTable;
+use crate::batfish_questions::LpmRoutesQuestion;
 use crate::introspection_questions::DefinedStructuresQuestion;
 use crate::nat::NatRulesQuestion;
 use crate::policy_path::{PolicyPathQuestion, PolicyPathReport};
@@ -48,6 +49,7 @@ use crate::resiliency_security::{
 use crate::routing_sessions::{BgpSessionCompatibilityQuestion, OspfSessionCompatibilityQuestion};
 use crate::site_symmetry::{SiteSymmetryQuestion, SiteSymmetryReport};
 use crate::stp::StpTopologyQuestion;
+use crate::unknowns::{EpistemicVerdict, UnknownsLedgerQuestion, epistemic_verdict_for_devices};
 use crate::vrrp_and_compat_questions::Layer3EdgesQuestion;
 
 /// Demand classification describing the minimal artifact scope a question needs.
@@ -307,6 +309,56 @@ impl LazySnapshot {
     #[must_use]
     pub fn is_hydrated(&self, name: &str) -> bool {
         self.hydrated.contains_key(name)
+    }
+
+    /// Reads the raw configuration text and resolved [`Platform`] for a single
+    /// registered device without hydrating or reading any other device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError::InvalidParameter`] if `name` is unknown or cannot be read.
+    pub fn read_device_source(&self, name: &str) -> Result<(Platform, String), QuestionError> {
+        let source = self
+            .sources
+            .get(name)
+            .ok_or_else(|| QuestionError::InvalidParameter(format!("unknown device: {name}")))?;
+        let (text, explicit_platform) = read_source_text(source)?;
+        let platform = explicit_platform.unwrap_or_else(|| detect_platform_from_text(&text));
+        Ok((platform, text))
+    }
+
+    /// Creates a lazy Copy-on-Write fork overlaying `overrides` on top of this
+    /// snapshot **without reading any unchanged device files from disk**.
+    ///
+    /// Already-hydrated unchanged devices are reused directly without re-parsing.
+    #[must_use]
+    pub fn fork_with_overrides(
+        &self,
+        overrides: BTreeMap<String, (Option<Platform>, String)>,
+    ) -> Self {
+        let mut sources = self.sources.clone();
+        let mut hydrated = self.hydrated.clone();
+        for (name, (platform, text)) in overrides {
+            hydrated.remove(&name);
+            sources.insert(name, LazyDeviceSource::Inline { text, platform });
+        }
+        let total_devices = sources.len();
+        let hydrated_devices = hydrated.len();
+        Self {
+            sources,
+            hydrated,
+            layer1_path: self.layer1_path.clone(),
+            layer1_topology: self.layer1_topology.clone(),
+            facts_path: self.facts_path.clone(),
+            facts: self.facts.clone(),
+            ip_index: None,
+            default_lowering_mode: self.default_lowering_mode,
+            stats: LazySnapshotStats {
+                total_devices,
+                hydrated_devices,
+                ..LazySnapshotStats::default()
+            },
+        }
     }
 
     /// Hydrates all remaining unread devices (reusing any already-hydrated
@@ -677,6 +729,64 @@ impl LazySnapshot {
         self.stats.tier3_queries += 1;
         let full = self.materialize()?;
         Ok(SiteSymmetryQuestion::new().execute(&full))
+    }
+
+    /// Executes `unknowns_ledger` (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn unknowns_ledger(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_node_local(nodes, false)?;
+        let mut q = UnknownsLedgerQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.iter().cloned());
+        }
+        Ok(q.execute(&scoped))
+    }
+
+    /// Computes the epistemic [`EpistemicVerdict`] (`Proven`, `Conditional`,
+    /// or `Unverifiable`) for `nodes` (Tier 0 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn unknowns_verdict(
+        &mut self,
+        nodes: &[String],
+    ) -> Result<EpistemicVerdict, QuestionError> {
+        let scoped = self.prepare_node_local(nodes, false)?;
+        let target: BTreeSet<String> = if nodes.is_empty() {
+            scoped.devices().keys().cloned().collect()
+        } else {
+            nodes.iter().cloned().collect()
+        };
+        let (verdict, _) = epistemic_verdict_for_devices(&scoped, &target);
+        Ok(verdict)
+    }
+
+    /// Performs longest-prefix-match lookup for `ip` (Tier 3; reuses hydrated devices).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn lpm_routes(
+        &mut self,
+        ip: IpAddr,
+        node: Option<&str>,
+        vrf: Option<&str>,
+    ) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        let mut q = LpmRoutesQuestion::new(ip);
+        if let Some(n) = node {
+            q = q.with_nodes(vec![n.to_string()]);
+        }
+        if let Some(v) = vrf {
+            q = q.with_vrfs(vec![v.to_string()]);
+        }
+        Ok(q.execute(&dp))
     }
 
     // ---------------------------------------------------------------------
