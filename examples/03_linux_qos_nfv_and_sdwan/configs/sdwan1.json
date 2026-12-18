@@ -1,36 +1,40 @@
 {
-  "hostname": "sdwan1",
+  "system": {"hostname": "sdwan1"},
   "interfaces": {
-    "eth0": {"name": "eth0", "enabled": true, "ipv4_addresses": ["192.0.2.1/24"]},
-    "eth1": {"name": "eth1", "enabled": true, "ipv4_addresses": ["203.0.113.1/30"]}
+    "eth0": {"name": "eth0", "enabled": true, "l3": {"ipv4_addresses": ["192.0.2.1/24"]}},
+    "eth1": {"name": "eth1", "enabled": true, "l3": {"ipv4_addresses": ["203.0.113.1/30"]}}
   },
-  "static_routes": [
-    {
-      "vrf": "default",
-      "prefix": "198.51.100.0/24",
-      "next_hop": {"type": "ip", "address": "203.0.113.2"}
-    }
-  ],
-  "sdwan_overlay": {
-    "site_id": 100,
-    "system_ip": "192.0.2.1",
-    "tunnel_colors": {"eth1": "mpls", "eth2": "biz-internet"},
-    "sla_classes": {
-      "voice": {
-        "name": "voice",
-        "max_latency_ms": 50,
-        "max_loss_pct_x100": 100,
-        "max_jitter_ms": 15
-      }
-    },
-    "path_policies": [
+  "routing": {
+    "static_routes": [
       {
-        "name": "voice-policy",
-        "sla_class": "voice",
-        "match_dscp": 46,
-        "preferred_colors": ["mpls"],
-        "backup_colors": ["biz-internet"]
+        "vrf": "default",
+        "prefix": "198.51.100.0/24",
+        "next_hop": {"type": "ip", "address": "203.0.113.2"}
       }
     ]
+  },
+  "overlays": {
+    "sdwan_overlay": {
+      "site_id": 100,
+      "system_ip": "192.0.2.1",
+      "tunnel_colors": {"eth1": "mpls", "eth2": "biz-internet"},
+      "sla_classes": {
+        "voice": {
+          "name": "voice",
+          "max_latency_ms": 50,
+          "max_loss_pct_x100": 100,
+          "max_jitter_ms": 15
+        }
+      },
+      "path_policies": [
+        {
+          "name": "voice-policy",
+          "sla_class": "voice",
+          "match_dscp": 46,
+          "preferred_colors": ["mpls"],
+          "backup_colors": ["biz-internet"]
+        }
+      ]
+    }
   }
 }

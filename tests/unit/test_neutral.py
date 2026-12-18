@@ -156,11 +156,11 @@ def test_neutral_to_json_and_repr() -> None:
     neutral = NeutralConfig.from_hconfig(source)
 
     payload = json.loads(neutral.to_json())
-    assert payload["model"]["hostname"] == "json-rtr"
+    assert payload["neutral"]["system"]["hostname"] == "json-rtr"
     assert "residual" in payload
 
     payload_secrets = json.loads(neutral.to_json(include_secrets=True))
-    assert payload_secrets["model"]["hostname"] == "json-rtr"
+    assert payload_secrets["neutral"]["system"]["hostname"] == "json-rtr"
 
     rendered_repr = repr(neutral)
     assert "NeutralConfig(" in rendered_repr

@@ -1,0 +1,246 @@
+"""Unit tests for the zero-Pydantic NeutralConfig & DeviceConfig Python surface."""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+
+from hier_config import HConfig, Platform
+from hier_config.experimental import (
+    DeviceConfig,
+    NeutralConfig,
+    SemanticDiff,
+    SemanticDiffEntry,
+)
+
+if TYPE_CHECKING:
+    from hier_config.experimental.neutral import NeutralConfigDict
+
+
+def test_neutral_facade_has_zero_pydantic_imports() -> None:
+    """Ensure hier_config/experimental/neutral.py never imports pydantic."""
+    neutral_py = (
+        Path(__file__).resolve().parents[3]
+        / "hier_config"
+        / "experimental"
+        / "neutral.py"
+    )
+    tree = ast.parse(neutral_py.read_text(encoding="utf-8"))
+    imported: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported.append(node.module)
+    assert not any("pydantic" in name for name in imported)
+
+
+def test_neutral_config_keyword_and_from_dict_validation() -> None:
+    """Construct NeutralConfig via kwargs and from_dict with Rust serde validation."""
+    payload: NeutralConfigDict = {
+        "system": {"hostname": "leaf-01"},
+        "vrfs": {
+            "CORP": {
+                "name": "CORP",
+                "route_distinguisher": "65001:10",
+            },
+        },
+        "interfaces": {
+            "Ethernet1": {
+                "name": "Ethernet1",
+                "description": "to-spine-01",
+                "mtu": 9214,
+                "l3": {
+                    "vrf": "CORP",
+                    "ipv4_addresses": ["10.1.0.1/31"],
+                },
+            },
+        },
+        "custom": {"avd": {"fabric": "dc1"}},
+    }
+
+    cfg = NeutralConfig.from_dict(dict(payload))
+    assert cfg.hostname == "leaf-01"
+    assert cfg.system["hostname"] == "leaf-01"
+    assert "CORP" in cfg.vrfs
+    assert "Ethernet1" in cfg.interfaces
+    assert cfg.custom == {"avd": {"fabric": "dc1"}}
+    assert cfg.switching is None
+    assert cfg.overlays is None
+    assert cfg.services is None
+    assert cfg.management is None
+
+    from_kwargs = NeutralConfig(
+        hostname="leaf-01",
+        vrfs={"CORP": {"name": "CORP", "route_distinguisher": "65001:10"}},
+        interfaces={
+            "Ethernet1": {
+                "name": "Ethernet1",
+                "description": "to-spine-01",
+                "mtu": 9214,
+                "l3": {"vrf": "CORP", "ipv4_addresses": ["10.1.0.1/31"]},
+            },
+        },
+        custom={"avd": {"fabric": "dc1"}},
+    )
+    assert cfg == from_kwargs
+    assert cfg.to_dict()["system"] == {"hostname": "leaf-01"}
+
+    # Invalid IP prefix raises path-qualified ValueError directly from Rust serde.
+    with pytest.raises(ValueError, match="validation error"):
+        NeutralConfig.from_dict(
+            {
+                "interfaces": {
+                    "Ethernet1": {
+                        "name": "Ethernet1",
+                        "l3": {"ipv4_addresses": ["not-an-ip-prefix"]},
+                    },
+                },
+            },
+        )
+
+
+def test_neutral_config_merge_and_semantic_diff() -> None:
+    """Verify hierarchical AVD-style merge associativity and semantic_diff."""
+    fabric = NeutralConfig(
+        hostname="fabric-default",
+        vrfs={"CORP": {"name": "CORP", "route_distinguisher": "65000:10"}},
+        custom={"avd": {"fabric": "dc1"}},
+    )
+    pod = NeutralConfig(
+        interfaces={
+            "Ethernet1": {
+                "name": "Ethernet1",
+                "mtu": 9214,
+                "l3": {"vrf": "CORP", "ipv4_addresses": ["10.1.0.1/31"]},
+            },
+        },
+        custom={"avd": {"pod": "pod1"}},
+    )
+    leaf = NeutralConfig(
+        hostname="leaf-01",
+        interfaces={
+            "Ethernet1": {
+                "name": "Ethernet1",
+                "description": "to-spine-01",
+                "l3": {"ipv4_addresses": ["10.1.0.3/31"]},
+            },
+        },
+    )
+
+    left = fabric.merge(pod).merge(leaf)
+    right = fabric.merge(pod.merge(leaf))
+    assert left == right
+    assert left.hostname == "leaf-01"
+    assert left.custom == {"avd": {"fabric": "dc1", "pod": "pod1"}}
+
+    replaced = fabric.merge(pod).merge(leaf, list_policy="replace")
+    diff = left.semantic_diff(replaced)
+    assert isinstance(diff, SemanticDiff)
+    assert not diff.is_empty
+    assert bool(diff)
+    assert len(diff) >= 1
+    iface_deltas = diff.by_domain("interfaces")
+    assert len(iface_deltas) >= 1
+    assert isinstance(iface_deltas[0], SemanticDiffEntry)
+    assert iface_deltas[0].domain == "interfaces"
+    assert iface_deltas[0].change_kind == "modified"
+    assert len(diff.to_list()) == len(diff)
+
+    # Identical configs have an empty semantic diff.
+    empty_diff = left.semantic_diff(right)
+    assert empty_diff.is_empty
+    assert not bool(empty_diff)
+    assert len(empty_diff) == 0
+
+    with pytest.raises(ValueError, match="list_policy"):
+        fabric.merge(pod, list_policy="invalid")
+
+
+def test_neutral_config_structure_graph_and_json_schema() -> None:
+    """Verify derived StructureGraph hygiene and Draft 2020-12 JSON Schema export."""
+    cfg = NeutralConfig(
+        hostname="edge-01",
+        interfaces={
+            "Ethernet1": {
+                "name": "Ethernet1",
+                "security": {"ingress_ipv4_acl": "MISSING_ACL"},
+            },
+        },
+        security={
+            "ipv4_acls": {
+                "ORPHAN_ACL": {"name": "ORPHAN_ACL", "lines": []},
+            },
+        },
+    )
+
+    undef = cfg.undefined_references()
+    assert any(
+        ref["kind"] == "ipv4_acl" and ref["name"] == "MISSING_ACL" for ref in undef
+    )
+    unused = cfg.unused_structures()
+    assert any(
+        item["kind"] == "ipv4_acl" and item["name"] == "ORPHAN_ACL" for item in unused
+    )
+
+    schema_str = NeutralConfig.json_schema()
+    schema_doc = json.loads(schema_str)
+    assert schema_doc["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert schema_doc["title"] == "NeutralConfig"
+
+    codecs = NeutralConfig.registered_codecs()
+    assert "arista_eos" in codecs
+    assert "juniper_junos" in codecs
+    assert "palo_alto" in codecs
+    assert "linux" in codecs
+    assert "openconfig" in codecs
+
+
+def test_device_config_unified_from_text_and_translation() -> None:
+    """Exercise 3-Ring DeviceConfig across built-in and extended CodecRegistry entries."""
+    eos_text = (
+        "hostname leaf-01\n"
+        "interface Ethernet1\n"
+        "   description to-spine-01\n"
+        "   no switchport\n"
+        "   ip address 10.1.0.1/31\n"
+    )
+    dev = DeviceConfig.from_text(Platform.ARISTA_EOS, eos_text)
+    assert dev.hostname == "leaf-01"
+    assert dev.source_platform == Platform.ARISTA_EOS
+    assert isinstance(dev.neutral, NeutralConfig)
+    assert dev.neutral.hostname == "leaf-01"
+    assert "DeviceConfig(" in repr(dev)
+
+    rendered_eos = dev.to_text(Platform.ARISTA_EOS)
+    assert "hostname leaf-01" in rendered_eos
+    assert "interface Ethernet1" in rendered_eos
+
+    # Cross-vendor render of pure Ring 1 intent to Juniper Junos & Cisco NX-OS.
+    junos_text = dev.neutral.to_text(Platform.JUNIPER_JUNOS)
+    assert "leaf-01" in junos_text
+
+    # Extended codec via unified DeviceConfig.from_text("palo_alto", ...).
+    pan = DeviceConfig.from_text(
+        "palo_alto",
+        "set deviceconfig system hostname fw-01\n",
+    )
+    assert pan.hostname == "fw-01"
+    assert "fw-01" in pan.to_text("palo_alto")
+
+    # DeviceConfig.from_hconfig and DeviceConfig.from_neutral round-trip.
+    hcfg = HConfig.from_text(Platform.ARISTA_EOS, eos_text)
+    dev_from_hcfg = DeviceConfig.from_hconfig(hcfg)
+    assert dev_from_hcfg.hostname == "leaf-01"
+    dev_from_neutral = DeviceConfig.from_neutral(dev.neutral)
+    assert not dev_from_neutral.has_residuals
+    assert dev_from_neutral.vendor_ext is None
+    assert dev_from_neutral.hostname == "leaf-01"
+
+    # Translate to Cisco NX-OS via DeviceConfig.translate_to.
+    translated = dev_from_neutral.translate_to(Platform.CISCO_NXOS, audit=True)
+    assert "hostname leaf-01" in str(translated["rendered_text"])

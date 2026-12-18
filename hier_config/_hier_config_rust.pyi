@@ -21,6 +21,7 @@ __all__ = [
     "AuditFinding",
     "AuditReport",
     "ConfigViewInterface",
+    "DeviceConfig",
     "DuplicateChildError",
     "Flow",
     "HConfig",
@@ -36,6 +37,8 @@ __all__ = [
     "NetworkSnapshot",
     "NeutralConfig",
     "NodeComments",
+    "SemanticDiff",
+    "SemanticDiffEntry",
     "Trace",
     "UnmodeledResidualError",
     "WorkflowRemediation",
@@ -381,6 +384,114 @@ class ConfigViewInterface:
 
         Mirrors the mixins the pure-Python views used to inherit, so
         `isinstance(view, InterfaceVlanViewMixin)` still answers correctly.
+        """
+
+@typing.final
+class DeviceConfig:
+    r"""
+    3-Ring device state envelope combining vendor-neutral intent (`neutral`),
+    typed vendor extensions (`vendor_ext`), and lossless unmodeled CLI lines (`residual_config`).
+    """
+    @property
+    def neutral(self) -> NeutralConfig:
+        r"""
+        Pure Ring 1 vendor-neutral intent (`NeutralConfig`) without residuals or vendor extensions.
+        """
+    @property
+    def vendor_ext(self) -> dict[str, object] | None:
+        r"""
+        Typed Ring 2 vendor extensions serialized as a `dict`, or `None` when absent.
+        """
+    @property
+    def residual_config(self) -> HConfig:
+        r"""
+        Copy of the attached Ring 3 residual `HConfig` tree.
+        """
+    @property
+    def has_residuals(self) -> bool:
+        r"""
+        Whether any unmodeled vendor-specific residual commands are attached.
+        """
+    @property
+    def source_platform(self) -> hier_config.models.Platform | None:
+        r"""
+        The source `Platform` from which this configuration was lowered, if any.
+        """
+    @property
+    def hostname(self) -> str | None:
+        r"""
+        Device hostname, if configured.
+        """
+    @classmethod
+    def from_text(
+        cls,
+        platform: hier_config.models.Platform | str,
+        text: str,
+        *,
+        retain_residual: bool = True,
+        active_only: bool = False,
+    ) -> DeviceConfig:
+        r"""
+        Lowers raw vendor configuration text via the open `CodecRegistry`.
+
+        Accepts any of the 14 built-in `Platform` enum members/strings as well as
+        extended platform identifiers (`"palo_alto"`, `"cisco_asa"`, `"linux"`,
+        `"frr"`, `"sonic"`, `"cumulus"`, `"checkpoint"`, `"nokia_sros"`,
+        `"fastpath"`, `"mrv"`, `"f5_tmsh"`, `"openconfig"`).
+        """
+    @classmethod
+    def from_hconfig(
+        cls,
+        hconfig: HConfig,
+        *,
+        retain_residual: bool = True,
+        active_only: bool = False,
+    ) -> DeviceConfig:
+        r"""
+        Lowers a parsed `HConfig` into a 3-Ring `DeviceConfig`.
+        """
+    @classmethod
+    def from_neutral(cls, neutral: NeutralConfig) -> DeviceConfig:
+        r"""
+        Wraps a pure Ring 1 `NeutralConfig` into a residual-free `DeviceConfig`.
+        """
+    @classmethod
+    def from_json(cls, json_str: str) -> DeviceConfig:
+        r"""
+        Deserializes a `DeviceConfig` from JSON.
+        """
+    def to_hconfig(
+        self, platform: hier_config.models.Platform | str, *, strict: bool = True
+    ) -> HConfig:
+        r"""
+        Renders this `DeviceConfig` into a target vendor `HConfig`.
+        """
+    def to_hconfig_with_audit(
+        self, platform: hier_config.models.Platform | str
+    ) -> tuple[HConfig, HConfig | None]:
+        r"""
+        Renders this `DeviceConfig` into `(target_hconfig, dropped_residual_hconfig)`.
+        """
+    def to_text(
+        self, platform: hier_config.models.Platform | str, *, strict: bool = True
+    ) -> str:
+        r"""
+        Renders this `DeviceConfig` to target vendor CLI/JSON text via `CodecRegistry`.
+        """
+    def to_json(self, *, include_secrets: bool = False) -> str:
+        r"""
+        Serializes this `DeviceConfig` envelope to JSON (secrets redacted by default).
+        """
+    def translate_to(
+        self,
+        target_platform: hier_config.models.Platform | str,
+        *,
+        interface_map: dict[str, str] | None = None,
+        vrf_map: dict[str, str] | None = None,
+        audit: bool = False,
+    ) -> dict[str, object]:
+        r"""
+        Translates this `DeviceConfig` to `target_platform` with deterministic rewriting and audit.
         """
 
 @typing.final
@@ -2004,14 +2115,18 @@ class NetworkSnapshot:
 @typing.final
 class NeutralConfig:
     r"""
-    Vendor-neutral intermediate representation of a network device configuration,
-    paired with an attached residual `HConfig` tree of unmodeled vendor commands.
+    Vendor-neutral intermediate representation of a network device configuration.
+
+    Supports zero-Pydantic construction via keyword arguments or `from_dict()`,
+    hierarchical AVD-style deep-merging (`merge()`), vendor-independent
+    `semantic_diff()`, derived structure hygiene (`undefined_references()` /
+    `unused_structures()`), Draft 2020-12 `json_schema()`, and bidirectional
+    vendor codec lowering/rendering.
     """
     @property
     def residual_config(self) -> HConfig:
         r"""
-        Returns a copy of the attached residual `HConfig` containing unmodeled
-        vendor-specific commands under their canonical parent headers.
+        Copy of the attached residual `HConfig` containing unmodeled vendor commands.
         """
     @property
     def has_residuals(self) -> bool:
@@ -2028,6 +2143,139 @@ class NeutralConfig:
         r"""
         The device hostname, if configured.
         """
+    @property
+    def system(self) -> dict[str, object]:
+        r"""
+        Core device system identity domain (`dict`).
+        """
+    @property
+    def vrfs(self) -> dict[str, object]:
+        r"""
+        Defined VRF instances keyed by canonical VRF name (`dict`).
+        """
+    @property
+    def interfaces(self) -> dict[str, object]:
+        r"""
+        Configured interfaces keyed by canonical interface name (`dict`).
+        """
+    @property
+    def routing(self) -> dict[str, object]:
+        r"""
+        Routing protocol domain (`dict`).
+        """
+    @property
+    def policy(self) -> dict[str, object]:
+        r"""
+        Routing policy catalog (`dict`).
+        """
+    @property
+    def switching(self) -> dict[str, object] | None:
+        r"""
+        Optional Layer 2 switching domain (`dict | None`).
+        """
+    @property
+    def security(self) -> dict[str, object] | None:
+        r"""
+        Optional security, packet filtering, NAT, and zone-firewall domain (`dict | None`).
+        """
+    @property
+    def overlays(self) -> dict[str, object] | None:
+        r"""
+        Optional overlay, MPLS/SRv6 TE, SD-WAN, and PBR domain (`dict | None`).
+        """
+    @property
+    def services(self) -> dict[str, object] | None:
+        r"""
+        Optional network services domain (`dict | None`).
+        """
+    @property
+    def management(self) -> dict[str, object] | None:
+        r"""
+        Optional Ring 1b management-plane domain (`dict | None`).
+        """
+    @property
+    def custom(self) -> dict[str, object] | None:
+        r"""
+        Optional open extension namespace (`dict | None`).
+        """
+    def __new__(
+        cls,
+        *,
+        hostname: str | None = None,
+        system: dict[str, object] | None = None,
+        vrfs: dict[str, object] | None = None,
+        interfaces: dict[str, object] | None = None,
+        routing: dict[str, object] | None = None,
+        policy: dict[str, object] | None = None,
+        switching: dict[str, object] | None = None,
+        security: dict[str, object] | None = None,
+        overlays: dict[str, object] | None = None,
+        services: dict[str, object] | None = None,
+        management: dict[str, object] | None = None,
+        custom: dict[str, object] | None = None,
+    ) -> NeutralConfig:
+        r"""
+        Constructs a `NeutralConfig` from optional keyword domain dictionaries.
+
+        Validated directly in Rust via `serde` with zero Pydantic overhead.
+        """
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> NeutralConfig:
+        r"""
+        Constructs and validates a `NeutralConfig` from a plain Python `dict` in Rust.
+
+        Zero Pydantic overhead; invalid fields or IP prefixes raise `ValueError`.
+        """
+    def to_dict(self, *, include_secrets: bool = False) -> dict[str, object]:
+        r"""
+        Serializes this `NeutralConfig` (Ring 1 intent) to a plain Python `dict`.
+
+        Modeled secrets are redacted by default unless `include_secrets=True`.
+        """
+    @staticmethod
+    def json_schema() -> str:
+        r"""
+        Returns the canonical Draft 2020-12 JSON Schema for `NeutralConfig` v1.
+        """
+    @staticmethod
+    def registered_codecs() -> list[str]:
+        r"""
+        Returns all platform identifiers registered in the global `CodecRegistry`.
+        """
+    def merge(
+        self, overlay: NeutralConfig, *, list_policy: str = "append_unique"
+    ) -> NeutralConfig:
+        r"""
+        Deep-merges `overlay` onto this `NeutralConfig` (`fabric -> pod -> rack -> leaf`).
+
+        `list_policy` may be `"append_unique"` (default) or `"replace"`.
+        """
+    def semantic_diff(
+        self, other: NeutralConfig, *, include_secrets: bool = False
+    ) -> SemanticDiff:
+        r"""
+        Computes a deterministic, vendor-independent `SemanticDiff` from `self` to `other`.
+        """
+    def undefined_references(self) -> list[dict[str, str]]:
+        r"""
+        Returns undefined structure references derived directly from `StructureGraph`.
+        """
+    def unused_structures(self) -> list[dict[str, str]]:
+        r"""
+        Returns unused structure definitions derived directly from `StructureGraph`.
+        """
+    @classmethod
+    def from_text(
+        cls,
+        platform: hier_config.models.Platform | str,
+        text: str,
+        *,
+        retain_residual: bool = True,
+        active_only: bool = False,
+    ) -> NeutralConfig:
+        r"""
+        Lowers raw vendor configuration text via the open `CodecRegistry`.
+        """
     @classmethod
     def from_hconfig(
         cls,
@@ -2038,14 +2286,6 @@ class NeutralConfig:
     ) -> NeutralConfig:
         r"""
         Lowers a vendor `HConfig` into a vendor-neutral `NeutralConfig`.
-
-        When `retain_residual` is `True` (default), unmodeled vendor commands are
-        preserved in `residual_config` for lossless same-vendor round-tripping.
-        Set `retain_residual=False` for read-only fleet analysis to omit the
-        residual `Tree` arena and cut memory consumption dramatically.
-        Set `active_only=True` to prune unreferenced or disabled policy/object
-        definitions into `dormant_structures` (leaving their source subtrees in
-        `residual_config` when `retain_residual=True`).
         """
     @staticmethod
     def preprocess_text(platform: hier_config.models.Platform | str, text: str) -> str:
@@ -2058,92 +2298,79 @@ class NeutralConfig:
         platform: hier_config.models.Platform | str, text: str
     ) -> hier_config.models.Platform:
         r"""
-        Detects platform overrides from raw configuration text (e.g. upgrading
-        `CISCO_IOS` to `CISCO_XR` when IOS-XR RPL markers such as `end-set` are present).
+        Detects platform overrides from raw configuration text.
         """
     @classmethod
     def from_linux_text(cls, text: str) -> NeutralConfig:
         r"""
-        Parses a Linux networking snippet (`ip`, `iptables-save`, `nftables`, `tc`)
-        into a vendor-neutral `NeutralConfig`.
+        Parses a Linux networking snippet (`ip`, `iptables-save`, `nftables`, `tc`).
         """
     @classmethod
     def from_palo_alto_text(cls, text: str) -> NeutralConfig:
         r"""
-        Parses a Palo Alto PAN-OS (`set` or nested curly-brace) or Strata Cloud Manager
-        (SCM) Terraform Plan JSON configuration into a vendor-neutral `NeutralConfig`.
+        Parses a Palo Alto Networks PAN-OS / Strata Cloud Manager config.
         """
     @classmethod
     def from_cisco_asa_text(cls, text: str) -> NeutralConfig:
         r"""
-        Parses a Cisco ASA configuration (`nameif`, `security-level`, object-groups,
-        ACLs, `access-group`, and `route`) into a vendor-neutral `NeutralConfig`.
-        """
-    @classmethod
-    def from_frr_cumulus_sonic_text(cls, text: str) -> NeutralConfig:
-        r"""
-        Parses a Cumulus NCLU, FRR (`frr.conf`), or `SONiC` (`config_db.json`)
-        configuration into a vendor-neutral `NeutralConfig`.
+        Parses a Cisco ASA configuration.
         """
     @classmethod
     def from_checkpoint_text(cls, text: str) -> NeutralConfig:
         r"""
-        Parses a Check Point Gaia CLI or Management API JSON configuration into a
-        vendor-neutral `NeutralConfig`.
+        Parses a Check Point Gaia CLI or Management JSON configuration.
+        """
+    @classmethod
+    def from_frr_text(cls, text: str) -> NeutralConfig:
+        r"""
+        Parses an FRR, Cumulus Linux, or `SONiC` configuration.
         """
     @classmethod
     def from_nokia_sros_text(cls, text: str) -> NeutralConfig:
         r"""
-        Parses a Nokia SR OS configuration into a vendor-neutral `NeutralConfig`.
+        Parses a Nokia SR OS configuration.
         """
     @classmethod
     def from_fastpath_text(cls, text: str) -> NeutralConfig:
         r"""
-        Parses a Broadcom FASTPATH configuration into a vendor-neutral `NeutralConfig`.
+        Parses a Broadcom FASTPATH configuration.
         """
     @classmethod
     def from_mrv_text(cls, text: str) -> NeutralConfig:
         r"""
-        Parses an MRV `OptiSwitch` configuration into a vendor-neutral `NeutralConfig`.
+        Parses an MRV `OptiSwitch` configuration.
         """
     @classmethod
     def from_f5_tmsh_text(cls, text: str) -> NeutralConfig:
         r"""
-        Parses a structured F5 BIG-IP TMSH (+ optional IMISH) configuration into a
-        vendor-neutral `NeutralConfig`.
+        Parses an F5 BIG-IP `tmsh` configuration.
         """
     @classmethod
     def from_json(cls, json_str: str) -> NeutralConfig:
         r"""
-        Deserializes a `NeutralConfig` from JSON (accepting either a full
-        `NeutralDeviceConfig` envelope from `to_json()` or a bare `NeutralConfig` model).
+        Deserializes a `NeutralConfig` from JSON.
         """
     def to_hconfig(
         self, platform: hier_config.models.Platform | str, *, strict: bool = True
     ) -> HConfig:
         r"""
         Renders this neutral configuration into a target vendor `HConfig`.
-
-        When rendering across vendors with non-empty residuals, `strict=True`
-        raises `UnmodeledResidualError`, while `strict=False` drops cross-vendor
-        residuals and returns the rendered target `HConfig`.
         """
     def to_hconfig_with_audit(
         self, platform: hier_config.models.Platform | str
     ) -> tuple[HConfig, HConfig | None]:
         r"""
-        Renders this neutral configuration into a target vendor `HConfig` and
-        returns `(target_hconfig, dropped_residual_hconfig)`.
-
-        When cross-vendor residuals are dropped, the second element is an
-        `HConfig` tree containing the unmodeled source commands; otherwise it is
-        `None`.
+        Renders this neutral configuration into `(target_hconfig, dropped_residual_hconfig)`.
+        """
+    def to_text(
+        self, platform: hier_config.models.Platform | str, *, strict: bool = True
+    ) -> str:
+        r"""
+        Renders this neutral configuration directly to target vendor CLI/JSON text via `CodecRegistry`.
         """
     def to_json(self, *, include_secrets: bool = False) -> str:
         r"""
         Serializes this neutral configuration envelope to JSON.
-
-        Modeled secrets are redacted by default unless `include_secrets=True`.
         """
     def translate_to(
         self,
@@ -2154,14 +2381,9 @@ class NeutralConfig:
         audit: bool = False,
     ) -> dict[str, object]:
         r"""
-        Translates this vendor-neutral device configuration to ``target_platform``
-        with deterministic interface/VRF rewriting and Ring 2 disposition auditing.
-
-        Returns a dict containing ``rendered_text``, ``source_platform``,
-        ``target_platform``, ``interface_renames``, ``vrf_renames``,
-        ``mapped_equivalents``, ``safe_drops``, ``manual_reviews``, and
-        ``dropped_residual_lines``.
+        Translates this vendor-neutral device configuration to `target_platform`.
         """
+    def __eq__(self, other: object, /) -> bool: ...
 
 @typing.final
 class NodeComments:
@@ -2267,6 +2489,67 @@ class NodeComments:
     def isdisjoint(
         self, other: collections.abc.Iterable[builtins.object]
     ) -> builtins.bool: ...
+
+@typing.final
+class SemanticDiff:
+    r"""
+    Structured, vendor-independent semantic diff between two `NeutralConfig` objects.
+    """
+    @property
+    def is_empty(self) -> bool:
+        r"""
+        Whether there are zero semantic differences.
+        """
+    @property
+    def entries(self) -> list[SemanticDiffEntry]:
+        r"""
+        Deterministically sorted list of `SemanticDiffEntry` records.
+        """
+    def by_domain(self, domain: builtins.str) -> list[SemanticDiffEntry]:
+        r"""
+        Filters diff entries to a single top-level domain (e.g. `"interfaces"`).
+        """
+    def to_list(self) -> list[dict[str, object]]:
+        r"""
+        Returns all entries serialized as a plain Python `list[dict[str, object]]`.
+        """
+    def __len__(self) -> int: ...
+    def __bool__(self) -> bool: ...
+
+@typing.final
+class SemanticDiffEntry:
+    r"""
+    A single structured semantic delta between two `NeutralConfig` objects.
+    """
+    @property
+    def domain(self) -> str:
+        r"""
+        Top-level domain name (`"system"`, `"interfaces"`, `"routing"`, etc.).
+        """
+    @property
+    def path(self) -> str:
+        r"""
+        Dotted canonical path within the configuration.
+        """
+    @property
+    def change_kind(self) -> str:
+        r"""
+        Change classification (`"added"`, `"removed"`, or `"modified"`).
+        """
+    @property
+    def before(self) -> object:
+        r"""
+        Baseline value (`None` for `"added"` entries).
+        """
+    @property
+    def after(self) -> object:
+        r"""
+        Target value (`None` for `"removed"` entries).
+        """
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Returns this diff entry as a plain Python `dict`.
+        """
 
 @typing.final
 class Trace:

@@ -1430,7 +1430,10 @@ fn neutral_config_routing_equal(
     if a.system.ip_forwarding != b.system.ip_forwarding
         || a.vrfs != b.vrfs
         || a.routing != b.routing
-        || a.switching != b.switching
+    {
+        return false;
+    }
+    if a.switching != b.switching
         || a.overlays != b.overlays
         || a.interfaces.len() != b.interfaces.len()
         || !routing_referenced_policies_equal(a, b)

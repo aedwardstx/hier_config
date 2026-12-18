@@ -553,6 +553,48 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     probes["AuditReport"].append(audit_report)
     probes["AuditFinding"].extend(audit_report.findings)
 
+    from hier_config.experimental.neutral import DeviceConfig, NeutralConfig
+
+    rich_base = NeutralConfig(
+        hostname="probe-r1",
+        policy={
+            "prefix_lists": {
+                "PL1": {
+                    "name": "PL1",
+                    "entries": [
+                        {
+                            "sequence": 10,
+                            "action": "permit",
+                            "prefix": "10.0.0.0/8",
+                        },
+                    ],
+                },
+            },
+        },
+        overlays={
+            "vxlan_vnis": {
+                "10010": {
+                    "vni": 10010,
+                    "vlan": 10,
+                    "vrf": None,
+                },
+            },
+        },
+        services={"nac_global_enabled": True},
+        custom={"avd": {"fabric": "probe"}},
+    )
+    rich_target = NeutralConfig(hostname="probe-r2")
+    sdiff = rich_base.semantic_diff(rich_target)
+    probes.setdefault("NeutralConfig", []).append(rich_base)
+    probes.setdefault("SemanticDiff", []).append(sdiff)
+    probes.setdefault("SemanticDiffEntry", []).extend(sdiff.entries)
+    probes.setdefault("DeviceConfig", []).append(
+        DeviceConfig.from_text(
+            Platform.CISCO_IOS,
+            "hostname probe-ios\nvtp mode transparent\nservice timestamps log datetime\n",
+        ),
+    )
+
 
 def _neutral_probes(by_platform: dict[str, list[HConfig]]) -> list[object]:
     """Lower supported-platform fixtures into `NeutralConfig` probes."""
