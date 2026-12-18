@@ -1077,6 +1077,51 @@ impl DeviceHandle<'_> {
         let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
         guard.lpm_routes(ip, Some(&self.name), vrf)
     }
+
+    /// Returns converged RIB routes for this device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn routes(&self) -> Result<AnswerTable, QuestionError> {
+        self.net.routing().routes(self.name.as_str())
+    }
+
+    /// Evaluates BGP session compatibility for this device (Tier 1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn bgp_sessions(&self) -> Result<AnswerTable, QuestionError> {
+        self.net.routing().bgp_sessions(self.name.as_str())
+    }
+
+    /// Finds shadowed / unreachable ACL lines on this device (Tier 0).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration or BDD analysis fails.
+    pub fn shadowed_rules(&self) -> Result<AnswerTable, QuestionError> {
+        self.net.security().shadowed_rules(self.name.as_str())
+    }
+
+    /// Returns interface properties for this device (Tier 0).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn interfaces(&self) -> Result<AnswerTable, QuestionError> {
+        self.net.topology().interfaces(self.name.as_str())
+    }
+
+    /// Traces a concrete [`Packet`] (or [`Flow`]) originating from this device (Tier 2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn trace(&self, packet: impl Into<Flow>) -> Result<TraceReport, QuestionError> {
+        self.net.trace(self.name.as_str(), packet)
+    }
 }
 
 /// Routing analysis namespace (`net.routing()`).

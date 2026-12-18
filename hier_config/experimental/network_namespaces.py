@@ -150,11 +150,19 @@ class RoutingNamespace:
         protocol: str | Sequence[str] | None = None,
     ) -> QueryResult[RouteRecord]:
         """Return strongly-typed converged RIB routes with optional filters."""
-        table = self.routes_table(
-            nodes,
-            vrf=vrf,
+        vrfs = (
+            [vrf] if isinstance(vrf, str) else (list(vrf) if vrf is not None else None)
+        )
+        protocols = (
+            [protocol]
+            if isinstance(protocol, str)
+            else (list(protocol) if protocol is not None else None)
+        )
+        table = self._lazy.routes(
+            nodes=resolve_nodes(self._lazy, nodes),
+            vrfs=vrfs,
             prefix=prefix,
-            protocol=protocol,
+            protocols=protocols,
         )
         records = tuple(
             RouteRecord(
@@ -173,30 +181,6 @@ class RoutingNamespace:
             for row in table.rows()
         )
         return QueryResult(records, table=table)
-
-    def routes_table(
-        self,
-        nodes: _NodeSelector = None,
-        *,
-        vrf: str | Sequence[str] | None = None,
-        prefix: str | None = None,
-        protocol: str | Sequence[str] | None = None,
-    ) -> AnswerTable:
-        """Return raw :class:`AnswerTable` of converged RIB routes."""
-        vrfs = (
-            [vrf] if isinstance(vrf, str) else (list(vrf) if vrf is not None else None)
-        )
-        protocols = (
-            [protocol]
-            if isinstance(protocol, str)
-            else (list(protocol) if protocol is not None else None)
-        )
-        return self._lazy.routes(
-            nodes=resolve_nodes(self._lazy, nodes),
-            vrfs=vrfs,
-            prefix=prefix,
-            protocols=protocols,
-        )
 
     def bgp_sessions(
         self,

@@ -14,9 +14,10 @@ if TYPE_CHECKING:
 EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples"
 
 
-def _load_demo_main(filename: str) -> Callable[[], None]:
-    path = EXAMPLES_DIR / filename
-    spec = importlib.util.spec_from_file_location(path.stem, path)
+def _load_demo_main(relative_path: str) -> Callable[[], None]:
+    path = EXAMPLES_DIR / relative_path
+    module_name = f"example_{path.parent.name}"
+    spec = importlib.util.spec_from_file_location(module_name, path)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -26,19 +27,21 @@ def _load_demo_main(filename: str) -> Callable[[], None]:
 
 
 @pytest.mark.parametrize(
-    "script_name",
+    "script_path",
     (
-        "demo_01_multivendor_reachability_and_change_impact.py",
-        "demo_02_l2_stp_firewall_and_vip_load_balancer.py",
-        "demo_03_linux_tc_nfv_service_chain_and_sdwan.py",
+        "01_multivendor_change_impact/run.py",
+        "02_l2_stp_firewall_and_vip_lb/run.py",
+        "03_linux_qos_nfv_and_sdwan/run.py",
+        "04_lazy_scale_acl_audit_and_policy_path/run.py",
+        "05_site_symmetry_resiliency_and_bgp_security/run.py",
     ),
 )
 def test_example_demo_runs_cleanly(
-    script_name: str,
+    script_path: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Each standalone demo script executes end-to-end with zero assertion failures."""
-    main_fn = _load_demo_main(script_name)
+    """Each self-contained scenario script executes end-to-end with zero failures."""
+    main_fn = _load_demo_main(script_path)
     main_fn()
     captured = capsys.readouterr()
     assert "[PASS]" in captured.out

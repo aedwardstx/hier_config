@@ -12,6 +12,7 @@ optional :meth:`Network.preload`), human-friendly :class:`Packet` (concrete) and
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -27,11 +28,15 @@ from hier_config._hier_config_rust import (
     WorkflowRemediation,
 )
 from hier_config.experimental.network_models import (
+    BgpSessionRecord,
     FlowChangeRecord,
     HydrationStats,
     Packet,
     PolicyPathResult,
+    QueryResult,
     ReachabilityDiff,
+    RouteRecord,
+    ShadowedRuleRecord,
     TraceResult,
     Traffic,
     Verdict,
@@ -54,10 +59,43 @@ if TYPE_CHECKING:
     from hier_config.platforms.view_base import HConfigViewBase
 
 
+_OK_DISPOSITIONS = frozenset(
+    {
+        "accepted",
+        "delivered_to_subnet",
+        "deliveredtosubnet",
+        "exits_network",
+        "exitsnetwork",
+    },
+)
+_PROTO_LABELS = {6: "TCP", 17: "UDP", 1: "ICMP"}
+
+
+def _format_flow_cell(row: Mapping[str, object]) -> str:
+    flow_text = as_str(row.get("flow"))
+    if flow_text:
+        return flow_text
+    witness = row.get("witness_flow")
+    if not isinstance(witness, dict):
+        return ""
+    w = cast("dict[str, object]", witness)
+    src = w.get("src_ip", "*")
+    dst = w.get("dst_ip", "*")
+    proto = w.get("ip_protocol")
+    dport = w.get("dst_port")
+    proto_label = _PROTO_LABELS.get(
+        proto if isinstance(proto, int) else -1,
+        f"proto={proto}",
+    )
+    port_suffix = f"/{dport}" if isinstance(dport, int) and dport else ""
+    return f"{src} -> {dst} ({proto_label}{port_suffix})"
+
+
 class DeviceHandle:
     """Lazy per-device handle bridging fleet analysis and single-device ``HConfig``."""
 
-    def __init__(self, lazy: LazySnapshot, name: str) -> None:
+    def __init__(self, network: Network, lazy: LazySnapshot, name: str) -> None:
+        self._net = network
         self._lazy = lazy
         self._name = name
 
@@ -104,8 +142,54 @@ class DeviceHandle:
         """Perform longest-prefix-match lookup for ``ip`` on this device."""
         return self._lazy.lpm_routes(ip, node=self._name, vrf=vrf)
 
+    def routes(
+        self,
+        *,
+        vrf: str | Sequence[str] | None = None,
+        prefix: str | None = None,
+        protocol: str | Sequence[str] | None = None,
+    ) -> QueryResult[RouteRecord]:
+        """Return converged RIB routes for this device."""
+        return self._net.routing.routes(
+            self._name,
+            vrf=vrf,
+            prefix=prefix,
+            protocol=protocol,
+        )
+
+    def bgp_sessions(self) -> QueryResult[BgpSessionRecord]:
+        """Return BGP session compatibility records for this device (Tier 1)."""
+        return self._net.routing.bgp_sessions(self._name)
+
+    def shadowed_rules(self) -> QueryResult[ShadowedRuleRecord]:
+        """Return shadowed / unreachable ACL rules on this device (Tier 0)."""
+        return self._net.security.shadowed_rules(self._name)
+
+    def interfaces(self) -> AnswerTable:
+        """Return interface properties for this device (Tier 0)."""
+        return self._net.topology.interfaces(self._name)
+
+    def trace(
+        self,
+        packet: Packet | Flow,
+        *,
+        vrf: str = "default",
+        interface: str | None = None,
+    ) -> TraceResult:
+        """Trace a concrete packet originating from this device (Tier 2)."""
+        return self._net.trace(self._name, packet, vrf=vrf, interface=interface)
+
     def __repr__(self) -> str:
         return f"DeviceHandle(name={self._name!r}, hydrated={self.is_hydrated!r})"
+
+
+@dataclass(frozen=True, slots=True)
+class _StageContext:
+    baseline_lazy: LazySnapshot
+    candidate_lazy: LazySnapshot
+    baseline_texts: dict[str, tuple[Platform, str]]
+    staged_texts: dict[str, tuple[Platform, str]]
+    scope_nodes: tuple[str, ...] = ()
 
 
 class StagedNetwork:
@@ -121,15 +205,15 @@ class StagedNetwork:
         self,
         baseline_network: Network,
         candidate_network: Network,
-        baseline_texts: dict[str, tuple[Platform, str]],
-        staged_texts: dict[str, tuple[Platform, str]],
-        scope_nodes: tuple[str, ...] = (),
+        ctx: _StageContext,
     ) -> None:
         self._baseline = baseline_network
         self._candidate = candidate_network
-        self._baseline_texts = baseline_texts
-        self._staged_texts = staged_texts
-        self._scope_nodes = scope_nodes
+        self._baseline_lazy = ctx.baseline_lazy
+        self._candidate_lazy = ctx.candidate_lazy
+        self._baseline_texts = ctx.baseline_texts
+        self._staged_texts = ctx.staged_texts
+        self._scope_nodes = ctx.scope_nodes
 
     @property
     def baseline(self) -> Network:
@@ -161,6 +245,15 @@ class StagedNetwork:
         """Config hygiene namespace on the staged candidate network."""
         return self._candidate.hygiene
 
+    def __len__(self) -> int:
+        return len(self._candidate)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._candidate
+
+    def __iter__(self) -> Iterator[DeviceHandle]:
+        return iter(self._candidate)
+
     def __getitem__(self, name: str) -> DeviceHandle:
         return self._candidate[name]
 
@@ -178,10 +271,30 @@ class StagedNetwork:
         """Trace a concrete packet on the staged candidate network."""
         return self._candidate.trace(start, packet, vrf=vrf, interface=interface)
 
+    def policy_path(
+        self,
+        start: str,
+        packet: Packet | Flow,
+        *,
+        vrf: str = "default",
+        interface: str | None = None,
+    ) -> PolicyPathResult:
+        """Compute firewall policy-path report on the staged candidate network."""
+        return self._candidate.policy_path(start, packet, vrf=vrf, interface=interface)
+
+    def reachability(
+        self,
+        traffic: Traffic | None = None,
+        *,
+        start: str | None = None,
+    ) -> AnswerTable:
+        """Evaluate symbolic BDD reachability on the staged candidate network."""
+        return self._candidate.reachability(traffic, start=start)
+
     def audit(self, suite: NetworkAuditSuite) -> AuditReport:
         """Evaluate a :class:`NetworkAuditSuite` differentially against baseline and candidate."""
-        return self._baseline.lazy_handle.evaluate_differential_audit(
-            self._candidate.lazy_handle,
+        return self._baseline_lazy.evaluate_differential_audit(
+            self._candidate_lazy,
             suite,
             scope_nodes=list(self._scope_nodes) if self._scope_nodes else None,
         )
@@ -207,8 +320,8 @@ class StagedNetwork:
             ip_protocols,
             dst_ports,
         )
-        table = self._baseline.lazy_handle.differential_reachability_scoped(
-            self._candidate.lazy_handle,
+        table = self._baseline_lazy.differential_reachability_scoped(
+            self._candidate_lazy,
             scope_nodes=list(self._scope_nodes) if self._scope_nodes else None,
             src_ips=r_src,
             dst_ips=r_dst,
@@ -221,17 +334,18 @@ class StagedNetwork:
         for row in rows:
             ref_disp = as_str(row.get("reference_disposition"))
             cand_disp = as_str(row.get("candidate_disposition"))
-            ref_ok = ref_disp.lower() in {"accepted", "deliveredtosubnet"}
-            cand_ok = cand_disp.lower() in {"accepted", "deliveredtosubnet"}
+            change = as_str(row.get("change")).lower()
+            ref_ok = ref_disp.lower() in _OK_DISPOSITIONS
+            cand_ok = cand_disp.lower() in _OK_DISPOSITIONS
             rec = FlowChangeRecord(
                 start_location=as_str(row.get("start_location")),
-                flow=as_str(row.get("flow")),
+                flow=_format_flow_cell(row),
                 reference_disposition=ref_disp,
                 candidate_disposition=cand_disp,
             )
-            if ref_ok and not cand_ok:
+            if change == "decreased" or (ref_ok and not cand_ok):
                 regressions.append(rec)
-            elif not ref_ok and cand_ok:
+            elif change == "increased" or (not ref_ok and cand_ok):
                 exposures.append(rec)
         return ReachabilityDiff(
             changed_flow_count=len(rows),
@@ -289,14 +403,14 @@ class Network:
 
     def __iter__(self) -> Iterator[DeviceHandle]:
         for name in self._lazy.device_names:
-            yield DeviceHandle(self._lazy, name)
+            yield DeviceHandle(self, self._lazy, name)
 
     def __getitem__(self, name: str) -> DeviceHandle:
         """Return a lazy :class:`DeviceHandle` for ``name``."""
         if name not in self._lazy.device_names:
             msg = f"unknown device: {name}"
             raise KeyError(msg)
-        return DeviceHandle(self._lazy, name)
+        return DeviceHandle(self, self._lazy, name)
 
     def __repr__(self) -> str:
         stats = self.stats()
@@ -331,11 +445,6 @@ class Network:
                 text_map[name] = cfg
         lazy = LazySnapshot.from_configs(text_map)
         return cls(lazy, platforms)
-
-    @property
-    def lazy_handle(self) -> LazySnapshot:
-        """Underlying :class:`LazySnapshot` handle."""
-        return self._lazy
 
     @property
     def device_names(self) -> tuple[str, ...]:
@@ -503,9 +612,13 @@ class Network:
         return StagedNetwork(
             self,
             candidate_net,
-            baseline_texts,
-            staged_texts,
-            scope_nodes=tuple(overrides.keys()),
+            _StageContext(
+                baseline_lazy=self._lazy,
+                candidate_lazy=candidate_lazy,
+                baseline_texts=baseline_texts,
+                staged_texts=staged_texts,
+                scope_nodes=tuple(overrides.keys()),
+            ),
         )
 
     def stage_cli(self, cli_patches: Mapping[str, str]) -> StagedNetwork:

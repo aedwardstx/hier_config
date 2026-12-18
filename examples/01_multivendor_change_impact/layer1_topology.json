@@ -1,0 +1,20 @@
+{
+  "edges": [
+    {
+      "node1": {"node": "leaf-a", "interface": "GigabitEthernet0/1"},
+      "node2": {"node": "core-spine", "interface": "Ethernet1"}
+    },
+    {
+      "node1": {"node": "core-spine", "interface": "Ethernet1"},
+      "node2": {"node": "leaf-a", "interface": "GigabitEthernet0/1"}
+    },
+    {
+      "node1": {"node": "core-spine", "interface": "Ethernet2"},
+      "node2": {"node": "edge-z", "interface": "ge-0/0/0.0"}
+    },
+    {
+      "node1": {"node": "edge-z", "interface": "ge-0/0/0.0"},
+      "node2": {"node": "core-spine", "interface": "Ethernet2"}
+    }
+  ]
+}

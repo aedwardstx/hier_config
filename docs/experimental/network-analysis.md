@@ -7,7 +7,38 @@
 
 You can assemble device configurations from multiple vendors into a `NetworkSnapshot`, synthesize Layer 1/2/3, VXLAN, MLAG/vPC, VRRP/HSRP, and IPsec/GRE overlay topology graphs, converge static, OSPF (including stub/NSSA areas and E1/E2 external redistribution), IS-IS, EIGRP, RIP, BGP (including confederations, dynamic peers, and VRF route-target leaking), and EVPN/VXLAN routing tables, trace concrete packets (with ACL object-groups, NAT, PBR, and object trackers), run symbolic BDD all-packets reachability, loop detection, multipath consistency, and ACL equivalence/shadowing checks, verify BGP route policies symbolically with the pure-Rust Minesweeper engine, declare reusable intent checks with `NetworkAuditSuite`, and preview the blast radius of a `WorkflowRemediation` before pushing a change.
 
-## Building a `NetworkSnapshot`
+## Quickstart: The Unified `Network` API
+
+For the cleanest day-to-day developer experience, use `Network` + `Packet` (concrete packets) + `Traffic` (symbolic flow spaces). It opens directories lazily by default, supports Python container operations (`len(net)`, `"fw-01" in net`, `iter(net)`), per-device handles (`net["fw-01"]`), positional glob selectors (`"fw-*"`), four domain namespaces (`routing`, `security`, `topology`, `hygiene`), strongly-typed `QueryResult[T]` collections, and true Copy-on-Write staging (`stage()` / `stage_cli()`) paired with `WorkflowRemediation`:
+
+```python
+from hier_config.experimental import Network, NetworkAuditSuite, Packet, Traffic, Verdict
+
+net = Network.open("./snapshot_dir")  # Lazy by default; supports len(net), "fw-01" in net, iter(net)
+
+# Positional glob selectors, safe TraceResult/PolicyPathResult with Verdict enum & VRF support
+pkt = Packet.tcp("10.10.1.1", "10.10.2.10", dport=443, flags="S")
+trace = net.trace("r1", pkt, vrf="default")
+trace.assert_accepted()
+assert trace.verdict == Verdict.PROVEN
+path = net.policy_path("r1", pkt, vrf="default")
+print(path.forward_path_count, path.asymmetric_return_risk, path.minimal_cut_set)
+
+# Strongly-typed QueryResult[T] collections & lazy NetworkAuditSuite
+net.routing.bgp_sessions("r*").assert_all(lambda s: s.is_established)
+net.security.shadowed_rules("fw-*").assert_empty()
+audit = net.audit(NetworkAuditSuite().assert_bgp_adjacency("r1-r2", "r1", "r2"))
+assert audit.all_passed
+
+# First-class StagedNetwork: query directly on staged, scoped diff_reachability + concrete broken flows
+staged = net.stage_cli({"fw-01": "no ip access-list extended UNUSED_ACL\n"})
+staged.security.shadowed_rules("fw-01").assert_empty()
+staged.diff_reachability(Traffic.tcp(dst="10.10.2.0/24", dport=443)).assert_no_regressions()
+for host, workflow in staged.remediations().items():
+    print(host, workflow.remediation_text())
+```
+
+## Low-Level Engine: Building a `NetworkSnapshot`
 
 Add vendor `HConfig` trees directly with `add_hconfig()` (which lowers each device via `NeutralConfig`), or insert pre-built `NeutralConfig` objects with `add_device()`. Optionally register explicit Layer 1 physical cables with `add_layer1_edge()` and end-hosts with `add_host()`:
 
@@ -65,37 +96,6 @@ assert len(l3_edges) > 0
 edges_table = snapshot.edges("layer3")
 for row in edges_table.rows():
     print(row)
-```
-
-## Unified Ergonomic `Network` API (`Packet`, `Traffic`, Namespaces & Staging)
-
-For the cleanest day-to-day developer experience, use `Network` + `Packet` (concrete packets) + `Traffic` (symbolic flow spaces). It opens directories lazily by default, supports per-device indexing (`net["fw-01"]`), groups queries into four discoverable namespaces (`routing`, `security`, `topology`, `hygiene`), returns strongly-typed `QueryResult[T]` collections, and pairs true Copy-on-Write lazy staging (`stage()` / `stage_cli()`) with `WorkflowRemediation`:
-
-```python
-from hier_config.experimental import Network, NetworkAuditSuite, Packet, Traffic, Verdict
-
-net = Network.open("./snapshot_dir")  # Lazy by default; supports len(net), "fw-01" in net, iter(net)
-
-# Positional glob selectors, safe TraceResult/PolicyPathResult with Verdict enum & VRF support
-pkt = Packet.tcp("10.10.1.1", "10.10.2.10", dport=443, flags="S")
-trace = net.trace("r1", pkt, vrf="default")
-trace.assert_accepted()
-assert trace.verdict == Verdict.PROVEN
-path = net.policy_path("r1", pkt, vrf="default")
-print(path.forward_path_count, path.asymmetric_return_risk, path.minimal_cut_set)
-
-# Strongly-typed QueryResult[T] collections & lazy NetworkAuditSuite
-net.routing.bgp_sessions("r*").assert_all(lambda s: s.is_established)
-net.security.shadowed_rules("fw-*").assert_empty()
-audit = net.audit(NetworkAuditSuite().assert_bgp_adjacency("r1-r2", "r1", "r2"))
-assert audit.all_passed
-
-# First-class StagedNetwork: query directly on staged, scoped diff_reachability + concrete broken flows
-staged = net.stage_cli({"fw-01": "no ip access-list extended UNUSED_ACL\n"})
-staged.security.shadowed_rules("fw-01").assert_empty()
-staged.diff_reachability(Traffic.tcp(dst="10.10.2.0/24", dport=443)).raise_if_regressed()
-for host, workflow in staged.remediations().items():
-    print(host, workflow.remediation_text())
 ```
 
 ## Demand-Driven `LazySnapshot` ("Working in Reverse")
@@ -279,12 +279,14 @@ Beyond routers and L3 fabrics, `NetworkSnapshot` exposes five additional device-
 - `snapshot.simulate_route_leak(target_node, *, scenario="rfc1918", prefix=None, vrf="default", origin_as=65500, quarantine_nodes=None)` — injects simulated RFC 1918 (`"rfc1918"`), default-route (`"default"`), or more-specific hijack (`"hijack"`) BGP leaks and quantifies affected devices/VRFs with optional quarantine simulation.
 - `snapshot.site_symmetry(*, nodes=None, site_map=None, site_delimiter="-", snowflake_max_size=1)` — computes IP/ASN/hostname-agnostic structural fingerprints, clusters isomorphic sites into canonical cohorts, and flags drifted "snowflake" sites with nearest-cohort Jaccard similarity and missing/extra feature diffs.
 
-Executable end-to-end scripts demonstrating multi-vendor OSPF change-impact analysis, STP ring failover with stateful firewalling and VIP load balancing, and Linux `tc`/SD-WAN/NFV service chaining are included under `examples/`. Each script prints stage-by-stage loading, topology synthesis, control-plane/policy evaluation, Unknowns Ledger verdicts, and per-stage timings:
+Five self-contained executable scenarios under `examples/` (each with its own `configs/`, `intended/`, `layer1_topology.json`, and colored `run.py` entrypoint) demonstrate multi-vendor OSPF change-impact analysis, STP ring failover with stateful firewalling and VIP load balancing, Linux `tc`/SD-WAN/NFV service chaining, lazy-scale ACL hygiene with policy-path cut-sets, and site-symmetry snowflake detection with BGP route-leak simulation:
 
 ```bash
-uv run --no-sync python examples/demo_01_multivendor_reachability_and_change_impact.py
-uv run --no-sync python examples/demo_02_l2_stp_firewall_and_vip_load_balancer.py
-uv run --no-sync python examples/demo_03_linux_tc_nfv_service_chain_and_sdwan.py
+uv run --no-sync python examples/01_multivendor_change_impact/run.py
+uv run --no-sync python examples/02_l2_stp_firewall_and_vip_lb/run.py
+uv run --no-sync python examples/03_linux_qos_nfv_and_sdwan/run.py
+uv run --no-sync python examples/04_lazy_scale_acl_audit_and_policy_path/run.py
+uv run --no-sync python examples/05_site_symmetry_resiliency_and_bgp_security/run.py
 ```
 
 ```python

@@ -1,0 +1,18 @@
+{
+  "hostname": "nfv-ips1",
+  "interfaces": {
+    "eth1": {"name": "eth1", "enabled": true},
+    "eth2": {"name": "eth2", "enabled": true}
+  },
+  "ipv4_acls": {},
+  "transparent_bridges": [
+    {
+      "name": "ips-wire",
+      "ingress_iface": "eth1",
+      "egress_iface": "eth2",
+      "inline_acl": null,
+      "rewrite_dscp": 46,
+      "fail_open": false
+    }
+  ]
+}

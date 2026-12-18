@@ -87,11 +87,13 @@ fn network_shared_ref_globs_device_handle_and_lazy_hydration() {
     assert!(fw.is_hydrated());
     let tree = fw.hconfig().expect("hconfig");
     assert!(!tree.dump_simple(false).is_empty());
+    assert_eq!(fw.shadowed_rules().expect("fw shadows").rows().len(), 1);
+    assert!(!fw.interfaces().expect("fw ifaces").rows().is_empty());
     let _verdict = fw.unknowns_verdict().expect("verdict");
     assert!(!net.is_hydrated("isolated-b"));
 
-    // Tier 1 routing & topology with &str selector (zero .to_string() boilerplate)
-    let bgp = net.routing().bgp_sessions("r1").expect("bgp");
+    // Tier 1 routing & topology via DeviceHandle and &str selector
+    let bgp = net.device("r1").bgp_sessions().expect("bgp");
     assert_eq!(bgp.rows().len(), 1);
     assert!(net.is_hydrated("r1"));
     assert!(net.is_hydrated("r2"));
@@ -196,13 +198,13 @@ interface GigabitEthernet0/0
  ip access-group EDGE_IN in
  no shutdown
 ";
-    // Direct Deref<Target = Network> on StagedNetwork + AnswerTable::assert_empty()
+    // Direct Deref<Target = Network> on StagedNetwork + AnswerTable::ensure_empty()
     let staged = net.stage([("fw-01", intended_fw)]).expect("stage");
     staged
         .security()
         .shadowed_rules("fw-01")
         .expect("shadows")
-        .assert_empty()
+        .ensure_empty()
         .expect("no shadowed rules");
 
     // Differential audit on StagedNetwork leaves isolated-b unhydrated

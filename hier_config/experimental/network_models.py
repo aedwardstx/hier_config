@@ -420,7 +420,7 @@ class ReachabilityDiff(BaseModel):
         """Whether any previously dropped flow became newly accepted."""
         return self.added_count > 0
 
-    def raise_if_regressed(self) -> None:
+    def assert_no_regressions(self) -> None:
         """Raise :class:`AssertionError` with concrete broken flows if any regressed."""
         if self.has_regressions:
             preview = "; ".join(
@@ -435,6 +435,10 @@ class ReachabilityDiff(BaseModel):
                 f"classes){suffix}"
             )
             raise AssertionError(msg)
+
+    def raise_if_regressed(self) -> None:
+        """Alias for :meth:`assert_no_regressions`."""
+        self.assert_no_regressions()
 
     def assert_no_new_exposures(self) -> None:
         """Raise :class:`AssertionError` if any previously dropped flow is now accepted."""

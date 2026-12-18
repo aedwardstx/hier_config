@@ -132,6 +132,8 @@ def test_network_open_device_handle_security_and_hygiene(
     assert fw.model.hostname == "fw-01"
     assert isinstance(fw.unknowns_verdict(), Verdict)
     assert len(fw.unknowns().columns()) >= 1
+    assert len(fw.shadowed_rules()) == 1
+    assert len(fw.interfaces()) >= 1
     assert not net.is_hydrated("isolated-b")
 
     with pytest.raises(KeyError, match="unknown device"):
@@ -262,6 +264,9 @@ def test_cow_lazy_stage_cli_and_neutral_staging(tmp_path: Path) -> None:
         {"fw-01": "no ip access-list extended UNUSED_ACL\n"},
     )
     assert "StagedNetwork(" in repr(staged_cli)
+    assert len(staged_cli) == 4
+    assert "fw-01" in staged_cli
+    assert [dev.name for dev in staged_cli] == ["fw-01", "isolated-b", "r1", "r2"]
     assert staged_cli.baseline is net_files
     assert staged_cli["fw-01"].name == "fw-01"
     assert staged_cli.network.stats().hydrated_devices == 0
@@ -337,7 +342,15 @@ def test_staged_diff_reachability_remediations_and_extended_namespaces() -> None
 
     diff_443 = staged.diff_reachability(Traffic.tcp(dst="10.10.2.0/24", dport=443))
     assert isinstance(diff_443, ReachabilityDiff)
-    diff_443.raise_if_regressed()
+    diff_443.assert_no_regressions()
+    assert (
+        len(staged.reachability(Traffic.tcp(dst="10.10.2.0/24", dport=443), start="r1"))
+        >= 1
+    )
+    assert staged.policy_path("r1", pkt).forward_path_count >= 1
+    assert len(net["r1"].routes()) >= 1
+    assert len(net["r1"].bgp_sessions()) == 1
+    assert len(net["r1"].trace(pkt)) >= 1
 
     diff_all = staged.diff_reachability(Traffic.any(dst="10.10.2.0/24"))
     assert diff_all.has_regressions

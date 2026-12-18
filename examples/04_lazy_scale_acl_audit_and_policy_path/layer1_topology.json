@@ -1,0 +1,8 @@
+{
+  "edges": [
+    {"node1": {"node": "edge-east-01", "interface": "GigabitEthernet0/1"}, "node2": {"node": "fw-east-01", "interface": "GigabitEthernet0/0"}},
+    {"node1": {"node": "fw-east-01", "interface": "GigabitEthernet0/0"}, "node2": {"node": "edge-east-01", "interface": "GigabitEthernet0/1"}},
+    {"node1": {"node": "fw-east-01", "interface": "GigabitEthernet0/1"}, "node2": {"node": "core-east-01", "interface": "Ethernet1"}},
+    {"node1": {"node": "core-east-01", "interface": "Ethernet1"}, "node2": {"node": "fw-east-01", "interface": "GigabitEthernet0/1"}}
+  ]
+}

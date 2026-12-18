@@ -1,0 +1,12 @@
+{
+  "edges": [
+    {"node1": {"node": "sw1", "interface": "GigabitEthernet0/1"}, "node2": {"node": "sw2", "interface": "GigabitEthernet0/1"}},
+    {"node1": {"node": "sw2", "interface": "GigabitEthernet0/2"}, "node2": {"node": "sw3", "interface": "GigabitEthernet0/1"}},
+    {"node1": {"node": "sw1", "interface": "GigabitEthernet0/2"}, "node2": {"node": "sw3", "interface": "GigabitEthernet0/2"}},
+    {"node1": {"node": "host-a", "interface": "eth0"}, "node2": {"node": "sw3", "interface": "GigabitEthernet0/3"}},
+    {"node1": {"node": "sw1", "interface": "GigabitEthernet0/3"}, "node2": {"node": "fw1", "interface": "port1"}},
+    {"node1": {"node": "fw1", "interface": "port2"}, "node2": {"node": "lb1", "interface": "Ethernet1"}},
+    {"node1": {"node": "lb1", "interface": "Ethernet2"}, "node2": {"node": "host-z1", "interface": "eth0"}},
+    {"node1": {"node": "lb1", "interface": "Ethernet2"}, "node2": {"node": "host-z2", "interface": "eth0"}}
+  ]
+}

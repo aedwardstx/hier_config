@@ -2315,7 +2315,7 @@ impl AnswerTable {
     /// # Errors
     ///
     /// Returns [`crate::questions::QuestionError::InvalidParameter`] when non-empty.
-    pub fn assert_empty(&self) -> Result<(), crate::questions::QuestionError> {
+    pub fn ensure_empty(&self) -> Result<(), crate::questions::QuestionError> {
         if !self.is_empty() {
             return Err(crate::questions::QuestionError::InvalidParameter(format!(
                 "expected 0 rows in '{}' table, found {}",
@@ -2324,6 +2324,15 @@ impl AnswerTable {
             )));
         }
         Ok(())
+    }
+
+    /// Alias for [`AnswerTable::ensure_empty`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::questions::QuestionError::InvalidParameter`] when non-empty.
+    pub fn assert_empty(&self) -> Result<(), crate::questions::QuestionError> {
+        self.ensure_empty()
     }
 
     /// Serializes this [`AnswerTable`] to pretty-printed JSON.
