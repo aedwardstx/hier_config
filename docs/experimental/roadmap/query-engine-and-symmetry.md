@@ -84,6 +84,18 @@ Scaling to `1,000,000` devices is as much an **organizational scaling problem** 
 
 ---
 
-## 7. Additional Enhancements in the Same Spirit
+## 7. `LazySnapshot` Next-Wave Enhancements (Building on Embedded 4-Tier Reverse Pull)
+
+Building directly on the shipped filesystem/in-memory `LazySnapshot` (`from_dir`, `from_files`, `from_configs` / `from_map`), the following embedded Rust + Python capabilities unlock tighter pruning, bounded-RAM sweeps, and sub-50ms local change & incident workflows:
+
+- **Zero-Copy Candidate Overlays & Auto-Tiered Pre-Commit Gates (`with_overrides`):** Layer unmerged/edited config strings in memory over a directory-backed `LazySnapshot` and automatically pick the cheapest sound verification tier from the structural diff (0 ms for comment/banner edits, Tier 0 for ACL/NAT/hygiene edits, Tier 1–2 Cone-of-Influence `differential_reachability` for routing/IP edits).
+- **Scoped Multi-Device `WorkflowRemediation` Verification:** Combine `WorkflowRemediation` with `LazySnapshot` overlays to render minimal CLI + rollback diffs for 1–5 target devices while proving zero collateral blast radius across their Tier 1/2 neighborhood.
+- **Stub-Leaf Cutoff & `VrfCone` Pruning:** Tag non-transit stub/leaf routers and index `vrf definition` / `route-target` tokens during the fast zero-AST scan so Tier 2 path queries stop expanding into unrelated hub-and-spoke branches (`O(path_diameter)` instead of `O(all_branches)`) and tenant-scoped queries hydrate only devices carrying the target VRF / route-targets.
+- **Persistent `.hier_index` Sidecar Cache & LRU Memory-Capped Sweeps (`with_max_hydrated_devices`):** Persist the lightweight IP/subnet/VRF/neighbor index keyed by `(path, mtime, size)` for instant cross-process CLI reuse, and add an optional LRU eviction cap so site-by-site sweeps over `100,000`-device directories stay under a hard `~256 MiB` RAM ceiling on a laptop.
+- **Localized Failure/Drain "What-If" (`with_link_down` / `with_node_drained`), "Symptom-to-Suspects" Triage (`diagnose_flow`), & Instant `k`-Hop / Flow Subgraphs (`to_mermaid`):** Run sub-50ms localized link-failure reconvergence, rank the top suspect `(device, file, line_range)` stanzas blocking a failing 5-tuple (combining `policy_path`, session compat, and `UnknownsLedger`), and export readable `k`-hop or flow-scoped diagrams directly from large snapshot directories without materializing full-fleet graphs.
+
+---
+
+## 8. Additional Enhancements in the Same Spirit
 
 - **Zero-Copy `mmap` Snapshot Bundles:** Package a branch's hot CSR topology, Arrow FIBs, and Roaring Atomic Predicates into a single read-only `.hcsnap` memory-mapped file so ephemeral CI runners can attach a 50,000-device snapshot in `<10 ms` with near-zero startup parsing.
