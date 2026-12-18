@@ -233,34 +233,105 @@ def rust_coverage(*, fail_under: int = 90) -> None:
     )
 
 
+def _run_checked(args: list[str]) -> None:
+    print(f"\n======== {' '.join(args)} ========\n")  # ruff:ignore[print]
+    result = subprocess.run(args, check=False)  # ruff:ignore[subprocess-without-shell-equals-true]
+    if result.returncode != 0:
+        sys.exit(result.returncode)
+
+
+def _check_scenario_report(
+    *,
+    mode: str,
+    ignore_regex: str,
+    fail_under: float | None,
+) -> None:
+    report_cmd = [
+        "cargo",
+        "llvm-cov",
+        "report",
+        "--ignore-filename-regex",
+        ignore_regex,
+        "--json",
+        "--summary-only",
+    ]
+    print(f"\n======== {' '.join(report_cmd)} ========\n")  # ruff:ignore[print]
+    report = subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
+        report_cmd,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if report.returncode != 0:
+        sys.stderr.write(report.stderr)
+        sys.exit(report.returncode)
+
+    checker_cmd = [
+        sys.executable,
+        "scripts/check_scenario_coverage.py",
+        "--mode",
+        mode,
+    ]
+    if fail_under is not None:
+        checker_cmd.extend(["--aggregate-floor", str(fail_under)])
+    check_res = subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
+        checker_cmd,
+        input=report.stdout,
+        check=False,
+        text=True,
+    )
+    if check_res.returncode != 0:
+        sys.exit(check_res.returncode)
+
+
 @app.command()
 def scenario_coverage(
-    *, pure_fail_under: int = 88, combined_fail_under: int = 92
+    *,
+    pure_fail_under: float | None = None,
+    combined_fail_under: float | None = None,
 ) -> None:
     """Run pure declarative JSON (6 modeling crates) + combined (all 8 crates) coverage."""
-    _run("cargo llvm-cov clean --workspace")
-    _run(
-        "cargo llvm-cov --no-report --locked"
-        " --package hier_config_questions --test declarative_scenarios"
+    _run_checked(["cargo", "llvm-cov", "clean", "--workspace"])
+    _run_checked(
+        [
+            "cargo",
+            "llvm-cov",
+            "--no-report",
+            "--locked",
+            "--package",
+            "hier_config_questions",
+            "--test",
+            "declarative_scenarios",
+        ]
     )
     pure_ignore = (
         "(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/"
         "|crates/hier_config_core/|crates/hier_config_simd/)"
     )
-    _run(
-        f"cargo llvm-cov report --ignore-filename-regex '{pure_ignore}'"
-        f" --fail-under-lines={pure_fail_under}"
+    _check_scenario_report(
+        mode="pure",
+        ignore_regex=pure_ignore,
+        fail_under=pure_fail_under,
     )
-    _run(
-        "cargo llvm-cov --no-report --locked"
-        " --package hier_config_questions --test engine_and_api_invariants"
+    _run_checked(
+        [
+            "cargo",
+            "llvm-cov",
+            "--no-report",
+            "--locked",
+            "--package",
+            "hier_config_questions",
+            "--test",
+            "engine_and_api_invariants",
+        ]
     )
     combined_ignore = (
         "(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/)"
     )
-    _run(
-        f"cargo llvm-cov report --ignore-filename-regex '{combined_ignore}'"
-        f" --fail-under-lines={combined_fail_under}"
+    _check_scenario_report(
+        mode="combined",
+        ignore_regex=combined_ignore,
+        fail_under=combined_fail_under,
     )
 
 

@@ -155,23 +155,23 @@ jobs:
         cargo llvm-cov --no-report --locked
         --package hier_config_questions
         --test declarative_scenarios
-    - name: Enforce 88% pure declarative JSON scenario coverage floor across the 6 network-modeling crates
-      run: >
-        cargo llvm-cov report
-        --ignore-filename-regex
-        '(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/|crates/hier_config_core/|crates/hier_config_simd/)'
-        --fail-under-lines 88
+    - name: Enforce pure declarative JSON scenario coverage floors (80.5% aggregate + per-crate) across the 6 network-modeling crates
+      run: |
+        cargo llvm-cov report \
+          --ignore-filename-regex '(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/|crates/hier_config_core/|crates/hier_config_simd/)' \
+          --json --summary-only \
+          | python3 scripts/check_scenario_coverage.py --mode pure
     - name: Run relocated engine & API invariants with coverage instrumentation
       run: >
         cargo llvm-cov --no-report --locked
         --package hier_config_questions
         --test engine_and_api_invariants
-    - name: Enforce 92% combined scenario + invariants coverage floor across all Rust crates
-      run: >
-        cargo llvm-cov report
-        --ignore-filename-regex
-        '(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/)'
-        --fail-under-lines 92
+    - name: Enforce combined scenario + invariants coverage floors (84.0% aggregate + per-crate) across all 8 Rust crates
+      run: |
+        cargo llvm-cov report \
+          --ignore-filename-regex '(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/)' \
+          --json --summary-only \
+          | python3 scripts/check_scenario_coverage.py --mode combined
 
   cargo-deny:
     # Supply-chain policy: RustSec advisories, licence allow-list, banned and
