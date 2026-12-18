@@ -361,6 +361,7 @@ fn inactive_vlan_blocks_switching_and_svi_attachment() {
             id: 10,
             name: Some("SUSPENDED".to_string()),
             active: false,
+            extensions: None,
         },
     );
 

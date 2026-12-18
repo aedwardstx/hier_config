@@ -89,9 +89,10 @@ pub use management::{
     AaaGroupMember, AaaGroupProtocol, AaaManagementConfig, AaaMethodList, AaaServerGroup,
     AccessServicesConfig, ControlPlanePolicingConfig, DnsServerEntry, FlowExportProtocol,
     FlowExporterConfig, LineAccessConfig, LocalUser, ManagementApiConfig, ManagementApiKind,
-    ManagementConfig, NtpServerEntry, ObservabilityConfig, SnmpConfig, SnmpTrapHost, SnmpV3Group,
-    SnmpV3SecurityLevel, SnmpV3User, SnmpV3View, SshServiceConfig, SyslogTarget,
-    SystemIdentityConfig, TelemetrySubscription, TimeAndNamingConfig,
+    ManagementConfig, NtpServerEntry, ObservabilityConfig, PkiConfig, PkiTrustpoint, SnmpConfig,
+    SnmpTrapHost, SnmpV3Group, SnmpV3SecurityLevel, SnmpV3User, SnmpV3View, SshServiceConfig,
+    SyslogTarget, SystemIdentityConfig, TelemetryDestinationGroup, TelemetrySensorGroup,
+    TelemetrySubscription, TimeAndNamingConfig, TlsSslProfile,
 };
 pub use mpls::{
     DEFAULT_DYNAMIC_LABEL_END, DEFAULT_DYNAMIC_LABEL_START, DEFAULT_MAXIMUM_SID_DEPTH,
@@ -150,7 +151,7 @@ pub use schema::{
     NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan, NeutralVrf,
     PolicyVendorSemantics, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
     RoutePolicyStatement, SnmpCommunity, StaticArpEntry, StaticRoute, StaticRouteNextHop,
-    StructureId, StructureKind, StructureRef, SwitchportMode, UrpfMode,
+    StructureId, StructureKind, StructureRef, SwitchportMode, UrpfMode, VlanExtensions,
     effective_interface_bandwidth_kbps,
 };
 pub use secret::{

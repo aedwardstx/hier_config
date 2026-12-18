@@ -514,6 +514,7 @@ fn sample_full_neutral_config() -> NeutralConfig {
                 id: 100,
                 name: Some("USERS".to_string()),
                 active: true,
+                extensions: None,
             },
         )]),
         interfaces: BTreeMap::from([(

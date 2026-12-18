@@ -22,9 +22,10 @@ use hier_config_ir::{
     AaaGroupMember, AaaGroupProtocol, AaaLoginMethodList, AaaMethodList, AaaServerGroup,
     ConsumedNodes, DnsServerEntry, FlowExportProtocol, FlowExporterConfig, LineAccessConfig,
     LocalUser, ManagementApiConfig, ManagementApiKind, ManagementConfig, NeutralConfig,
-    NtpServerEntry, RenderError, SecretValue, SnmpCommunity, SnmpTrapHost, SnmpV3Group,
-    SnmpV3SecurityLevel, SnmpV3User, SnmpV3View, SshServiceConfig, StructureId, StructureKind,
-    StructureRef, SyslogTarget, TelemetrySubscription,
+    NtpServerEntry, PkiConfig, PkiTrustpoint, RenderError, SecretValue, SnmpCommunity,
+    SnmpTrapHost, SnmpV3Group, SnmpV3SecurityLevel, SnmpV3User, SnmpV3View, SshServiceConfig,
+    StructureId, StructureKind, StructureRef, SyslogTarget, TelemetryDestinationGroup,
+    TelemetrySensorGroup, TelemetrySubscription, TlsSslProfile,
 };
 
 /// Registers a [`StructureRef`] on `model` if `name` is non-empty and not `"default"`.
@@ -259,7 +260,9 @@ fn lower_cisco_style_management(
             .strip_prefix("ip domain-name ")
             .or_else(|| line.strip_prefix("ip domain name "))
             .or_else(|| line.strip_prefix("domain name "))
+            .or_else(|| line.strip_prefix("domain-name "))
             .or_else(|| line.strip_prefix("dns domain-name "))
+            .or_else(|| line.strip_prefix("dns domain "))
         {
             model.management_mut().identity.domain_name = Some(rest.trim().to_string());
             consumed.mark(top_id);
@@ -385,6 +388,120 @@ fn lower_cisco_style_management(
         }
 
         // --- AAA (TACACS+, RADIUS, method lists, local users) ---
+        if tokens.len() == 3
+            && tokens[0].eq_ignore_ascii_case("tacacs-server")
+            && tokens[1].eq_ignore_ascii_case("timeout")
+            && let Ok(secs) = tokens[2].parse::<u32>()
+        {
+            model.management_mut().aaa.tacacs_timeout_secs = Some(secs);
+            consumed.mark(top_id);
+            continue;
+        }
+        if tokens.len() == 3
+            && tokens[0].eq_ignore_ascii_case("tacacs-server")
+            && tokens[1].eq_ignore_ascii_case("deadtime")
+            && let Ok(mins) = tokens[2].parse::<u32>()
+        {
+            model.management_mut().aaa.tacacs_deadtime_mins = Some(mins);
+            consumed.mark(top_id);
+            continue;
+        }
+        if tokens.len() >= 3
+            && tokens[0].eq_ignore_ascii_case("tacacs-server")
+            && tokens[1].eq_ignore_ascii_case("key")
+        {
+            let (kt, sec) = if tokens.len() == 4
+                && (tokens[2] == "0"
+                    || tokens[2] == "7"
+                    || tokens[2].eq_ignore_ascii_case("ciphertext")
+                    || tokens[2].eq_ignore_ascii_case("plaintext"))
+            {
+                (Some(tokens[2].to_string()), SecretValue::new(tokens[3]))
+            } else if tokens.len() == 3 {
+                (None, SecretValue::new(tokens[2]))
+            } else {
+                (None, SecretValue::new(tokens[2..].join(" ")))
+            };
+            let aaa = &mut model.management_mut().aaa;
+            aaa.tacacs_global_key_type = kt;
+            aaa.tacacs_global_key = Some(sec);
+            consumed.mark(top_id);
+            continue;
+        }
+        if tokens.len() == 3
+            && tokens[0].eq_ignore_ascii_case("radius-server")
+            && tokens[1].eq_ignore_ascii_case("timeout")
+            && let Ok(secs) = tokens[2].parse::<u32>()
+        {
+            model.management_mut().aaa.radius_timeout_secs = Some(secs);
+            consumed.mark(top_id);
+            continue;
+        }
+        if tokens.len() == 3
+            && tokens[0].eq_ignore_ascii_case("radius-server")
+            && tokens[1].eq_ignore_ascii_case("deadtime")
+            && let Ok(mins) = tokens[2].parse::<u32>()
+        {
+            model.management_mut().aaa.radius_deadtime_mins = Some(mins);
+            consumed.mark(top_id);
+            continue;
+        }
+        if tokens.len() == 2
+            && tokens[0].eq_ignore_ascii_case("password")
+            && tokens[1].eq_ignore_ascii_case("non-plaintext-sha256")
+        {
+            model.management_mut().aaa.password_policy = Some(tokens[1].to_string());
+            consumed.mark(top_id);
+            continue;
+        }
+        if tokens.len() == 6
+            && tokens[0].eq_ignore_ascii_case("aaa")
+            && tokens[1].eq_ignore_ascii_case("server-group")
+            && tokens[4].eq_ignore_ascii_case("host")
+        {
+            let proto = if tokens[2].eq_ignore_ascii_case("radius") {
+                Some(AaaGroupProtocol::Radius)
+            } else if tokens[2].eq_ignore_ascii_case("tacacs")
+                || tokens[2].eq_ignore_ascii_case("tacacs+")
+            {
+                Some(AaaGroupProtocol::TacacsPlus)
+            } else {
+                None
+            };
+            if let Some(proto) = proto {
+                let group_name = strip_quotes(tokens[3]);
+                let host = tokens[5].to_string();
+                let grp = upsert_aaa_group(model.management_mut(), &group_name, proto);
+                if !grp.servers.iter().any(|s| s.host == host) {
+                    grp.servers.push(AaaGroupMember {
+                        host,
+                        ..AaaGroupMember::default()
+                    });
+                }
+                consumed.mark(top_id);
+                continue;
+            }
+        }
+        if tokens.len() == 5
+            && tokens[0].eq_ignore_ascii_case("aaa")
+            && tokens[1].eq_ignore_ascii_case("group")
+            && tokens[2].eq_ignore_ascii_case("server")
+        {
+            let proto = if tokens[3].eq_ignore_ascii_case("tacacs+")
+                || tokens[3].eq_ignore_ascii_case("tacacs")
+            {
+                Some(AaaGroupProtocol::TacacsPlus)
+            } else if tokens[3].eq_ignore_ascii_case("radius") {
+                Some(AaaGroupProtocol::Radius)
+            } else {
+                None
+            };
+            if let Some(proto) = proto {
+                upsert_aaa_group(model.management_mut(), tokens[4], proto);
+                consumed.mark(top_id);
+                continue;
+            }
+        }
         if tokens.len() >= 3
             && (tokens[0].eq_ignore_ascii_case("tacacs-server")
                 || tokens[0].eq_ignore_ascii_case("radius-server"))
@@ -401,33 +518,55 @@ fn lower_cisco_style_management(
                 "radius"
             };
             let host = tokens[2].to_string();
-            let vrf = find_kw_value(&tokens, "vrf").map(str::to_string);
-            let key = tokens
-                .iter()
-                .position(|t| t.eq_ignore_ascii_case("key"))
-                .and_then(|pos| {
-                    let next = tokens.get(pos + 1)?;
-                    if (*next == "0" || *next == "7") && tokens.len() > pos + 2 {
-                        Some(SecretValue::new(tokens[pos + 2]))
-                    } else {
-                        Some(SecretValue::new(*next))
-                    }
-                });
-            let timeout_secs =
-                find_kw_value(&tokens, "timeout").and_then(|s| s.parse::<u32>().ok());
+            let mut vrf: Option<String> = None;
+            let mut key: Option<SecretValue> = None;
+            let mut key_type: Option<String> = None;
+            let mut timeout_secs: Option<u32> = None;
+            let mut retransmit: Option<u32> = None;
+            let mut port: Option<u16> = None;
+            let mut dyn_authorization = false;
+            let mut time_windows: Vec<String> = Vec::new();
             let mut all_known = true;
             let mut ti = 3;
             while ti < tokens.len() {
-                if tokens[ti].eq_ignore_ascii_case("vrf")
-                    || tokens[ti].eq_ignore_ascii_case("timeout")
-                {
+                if tokens[ti].eq_ignore_ascii_case("vrf") && ti + 1 < tokens.len() {
+                    vrf = Some(tokens[ti + 1].to_string());
                     ti += 2;
-                } else if tokens[ti].eq_ignore_ascii_case("key") {
-                    if tokens.get(ti + 1).is_some_and(|t| *t == "0" || *t == "7") {
+                } else if tokens[ti].eq_ignore_ascii_case("timeout") && ti + 1 < tokens.len() {
+                    timeout_secs = tokens[ti + 1].parse::<u32>().ok();
+                    ti += 2;
+                } else if tokens[ti].eq_ignore_ascii_case("retransmit") && ti + 1 < tokens.len() {
+                    retransmit = tokens[ti + 1].parse::<u32>().ok();
+                    ti += 2;
+                } else if tokens[ti].eq_ignore_ascii_case("auth-port") && ti + 1 < tokens.len() {
+                    port = tokens[ti + 1].parse::<u16>().ok();
+                    ti += 2;
+                } else if tokens[ti].eq_ignore_ascii_case("encrypted-key") && ti + 1 < tokens.len()
+                {
+                    key = Some(SecretValue::new(strip_quotes(tokens[ti + 1])));
+                    key_type = Some("encrypted-key".to_string());
+                    ti += 2;
+                } else if tokens[ti].eq_ignore_ascii_case("key") && ti + 1 < tokens.len() {
+                    let next = tokens[ti + 1];
+                    if (next == "0"
+                        || next == "7"
+                        || next.eq_ignore_ascii_case("ciphertext")
+                        || next.eq_ignore_ascii_case("plaintext"))
+                        && ti + 2 < tokens.len()
+                    {
+                        key_type = Some(next.to_string());
+                        key = Some(SecretValue::new(strip_quotes(tokens[ti + 2])));
                         ti += 3;
                     } else {
+                        key = Some(SecretValue::new(strip_quotes(next)));
                         ti += 2;
                     }
+                } else if tokens[ti].eq_ignore_ascii_case("dyn-authorization") {
+                    dyn_authorization = true;
+                    ti += 1;
+                } else if tokens[ti].eq_ignore_ascii_case("time-window") && ti + 1 < tokens.len() {
+                    time_windows.push(tokens[ti + 1].to_string());
+                    ti += 2;
                 } else {
                     all_known = false;
                     break;
@@ -443,14 +582,58 @@ fn lower_cisco_style_management(
             if grp.vrf.is_none() {
                 grp.vrf = vrf;
             }
-            if !grp.servers.iter().any(|s| s.host == host) {
+            if let Some(existing) = grp.servers.iter_mut().find(|s| s.host == host) {
+                if port.is_some() {
+                    existing.port = port;
+                }
+                if key.is_some() {
+                    existing.key = key;
+                    existing.key_type = key_type;
+                }
+                if timeout_secs.is_some() {
+                    existing.timeout_secs = timeout_secs;
+                }
+                if retransmit.is_some() {
+                    existing.retransmit = retransmit;
+                }
+                if dyn_authorization {
+                    existing.dyn_authorization = true;
+                }
+                for tw in time_windows {
+                    if !existing.time_windows.contains(&tw) {
+                        existing.time_windows.push(tw);
+                    }
+                }
+            } else {
                 grp.servers.push(AaaGroupMember {
                     host,
-                    port: None,
+                    port,
                     key,
+                    key_type,
                     timeout_secs,
+                    retransmit,
+                    time_windows,
+                    dyn_authorization,
+                    priority: None,
                 });
             }
+            consumed.mark(top_id);
+            continue;
+        }
+        if tokens.len() >= 5
+            && tokens[0].eq_ignore_ascii_case("aaa")
+            && tokens[1].eq_ignore_ascii_case("authentication")
+            && tokens[2].eq_ignore_ascii_case("enable")
+        {
+            model
+                .management_mut()
+                .aaa
+                .enable_lists
+                .push(AaaLoginMethodList {
+                    list_name: tokens[3].to_string(),
+                    methods: tokens[4..].iter().map(|t| (*t).to_string()).collect(),
+                    source_line: Some(line.to_string()),
+                });
             consumed.mark(top_id);
             continue;
         }
@@ -494,28 +677,53 @@ fn lower_cisco_style_management(
             continue;
         }
         if tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("username") {
-            // Only consume `username` lines with `secret` or `sshkey` (leave legacy `password`
-            // syntax in residual so same-vendor re-render never silently rewrites `password` -> `secret`).
-            if tokens.iter().any(|t| t.eq_ignore_ascii_case("password")) {
-                continue;
-            }
             let username = tokens[1].to_string();
             let privilege = find_kw_value(&tokens, "privilege").and_then(|s| s.parse::<u8>().ok());
             let role = find_kw_value(&tokens, "role").map(str::to_string);
-            let secret = tokens
-                .iter()
-                .position(|t| {
-                    t.eq_ignore_ascii_case("secret") || t.eq_ignore_ascii_case("password")
-                })
-                .and_then(|pos| {
-                    let tail = &tokens[pos + 1..];
+            let mut password_kind: Option<String> = None;
+            let secret =
+                if let Some(pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("secret")) {
+                    let mut end = pos + 1;
+                    while end < tokens.len()
+                        && !tokens[end].eq_ignore_ascii_case("role")
+                        && !tokens[end].eq_ignore_ascii_case("privilege")
+                    {
+                        end += 1;
+                    }
+                    let tail = &tokens[pos + 1..end];
                     if tail.is_empty() {
                         None
                     } else {
                         Some(SecretValue::new(tail.join(" ")))
                     }
-                });
+                } else if let Some(pos) = tokens
+                    .iter()
+                    .position(|t| t.eq_ignore_ascii_case("password"))
+                {
+                    let next = tokens.get(pos + 1).copied();
+                    if let Some(kind_tok) = next
+                        && (kind_tok == "0"
+                            || kind_tok == "5"
+                            || kind_tok == "7"
+                            || kind_tok.eq_ignore_ascii_case("ciphertext")
+                            || kind_tok.eq_ignore_ascii_case("plaintext"))
+                        && let Some(&hash_tok) = tokens.get(pos + 2)
+                    {
+                        password_kind = Some(format!("password {kind_tok}"));
+                        Some(SecretValue::new(hash_tok))
+                    } else if let Some(hash_tok) = next {
+                        password_kind = Some("password".to_string());
+                        Some(SecretValue::new(hash_tok))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
             let ssh_key = find_kw_value(&tokens, "sshkey").map(str::to_string);
+            if secret.is_none() && ssh_key.is_none() && role.is_none() && privilege.is_none() {
+                continue;
+            }
             let user = model
                 .management_mut()
                 .aaa
@@ -523,10 +731,7 @@ fn lower_cisco_style_management(
                 .entry(username.clone())
                 .or_insert_with(|| LocalUser {
                     username,
-                    role: None,
-                    privilege: None,
-                    secret: None,
-                    ssh_keys: Vec::new(),
+                    ..LocalUser::default()
                 });
             if privilege.is_some() {
                 user.privilege = privilege;
@@ -536,6 +741,7 @@ fn lower_cisco_style_management(
             }
             if secret.is_some() {
                 user.secret = secret;
+                user.password_kind = password_kind;
             }
             if let Some(k) = ssh_key
                 && !user.ssh_keys.contains(&k)
@@ -545,8 +751,87 @@ fn lower_cisco_style_management(
             consumed.mark(top_id);
             continue;
         }
+        // AOS-CX: `user <name> group <role> password ciphertext|plaintext <hash>`
+        if tokens.len() == 7
+            && tokens[0].eq_ignore_ascii_case("user")
+            && tokens[2].eq_ignore_ascii_case("group")
+            && tokens[4].eq_ignore_ascii_case("password")
+        {
+            let username = tokens[1].to_string();
+            let role = Some(tokens[3].to_string());
+            let password_kind = Some(format!("password {}", tokens[5]));
+            let secret = Some(SecretValue::new(tokens[6]));
+            let user = model
+                .management_mut()
+                .aaa
+                .local_users
+                .entry(username.clone())
+                .or_insert_with(|| LocalUser {
+                    username,
+                    ..LocalUser::default()
+                });
+            user.role = role;
+            user.password_kind = password_kind;
+            user.secret = secret;
+            consumed.mark(top_id);
+            continue;
+        }
 
-        // --- Access Services (SSH & Programmatic APIs) ---
+        // --- Access Services (SSH, Telnet, Web, & Programmatic APIs) ---
+        if tokens.len() == 3
+            && tokens[0].eq_ignore_ascii_case("ip")
+            && tokens[1].eq_ignore_ascii_case("ssh")
+            && tokens[2].eq_ignore_ascii_case("filetransfer")
+        {
+            let ssh = model
+                .management_mut()
+                .access
+                .ssh
+                .get_or_insert_with(|| SshServiceConfig {
+                    enabled: true,
+                    ..SshServiceConfig::default()
+                });
+            ssh.filetransfer = true;
+            consumed.mark(top_id);
+            continue;
+        }
+        if tokens.len() == 3
+            && tokens[0].eq_ignore_ascii_case("telnet-server")
+            && tokens[1].eq_ignore_ascii_case("listen")
+        {
+            model.management_mut().access.telnet_listen_mode = Some(tokens[2].to_string());
+            consumed.mark(top_id);
+            continue;
+        }
+        if tokens.len() == 3
+            && tokens[0].eq_ignore_ascii_case("web-management")
+            && tokens[1].eq_ignore_ascii_case("listen")
+        {
+            model.management_mut().access.web_listen_mode = Some(tokens[2].to_string());
+            consumed.mark(top_id);
+            continue;
+        }
+        if line.eq_ignore_ascii_case("web-management ssl") {
+            model.management_mut().access.web_ssl = true;
+            consumed.mark(top_id);
+            continue;
+        }
+        if tokens.len() == 2
+            && tokens[0].eq_ignore_ascii_case("line")
+            && (tokens[1].eq_ignore_ascii_case("console") || tokens[1].eq_ignore_ascii_case("vty"))
+        {
+            let cfg = LineAccessConfig {
+                name: tokens[1].to_ascii_lowercase(),
+                ..LineAccessConfig::default()
+            };
+            if tokens[1].eq_ignore_ascii_case("vty") {
+                model.management_mut().access.vty_lines.push(cfg);
+            } else {
+                model.management_mut().access.console = Some(cfg);
+            }
+            consumed.mark(top_id);
+            continue;
+        }
         if tokens.len() >= 4
             && tokens[0].eq_ignore_ascii_case("ip")
             && tokens[1].eq_ignore_ascii_case("ssh")
@@ -571,6 +856,16 @@ fn lower_cisco_style_management(
             }
             if tokens[2].eq_ignore_ascii_case("time-out") {
                 ssh.idle_timeout_secs = tokens[3].parse::<u32>().ok();
+                consumed.mark(top_id);
+                continue;
+            }
+            if tokens[2].eq_ignore_ascii_case("listen") {
+                ssh.listen_mode = Some(tokens[3].to_string());
+                consumed.mark(top_id);
+                continue;
+            }
+            if tokens[2].eq_ignore_ascii_case("authentication-retries") {
+                ssh.auth_retries = tokens[3].parse::<u8>().ok();
                 consumed.mark(top_id);
                 continue;
             }
@@ -752,7 +1047,150 @@ fn lower_cisco_style_management(
         }
 
         // --- Observability: SNMP (v2c + v3 USM) ---
+        if line.eq_ignore_ascii_case("snmpv3 enable") {
+            model.management_mut().observability.snmp.v3_enabled = true;
+            consumed.mark(top_id);
+            continue;
+        }
+        if line.eq_ignore_ascii_case("snmpv3 only")
+            || line.eq_ignore_ascii_case("snmp-server snmpv3-only")
+        {
+            model.management_mut().observability.snmp.v3_only = true;
+            consumed.mark(top_id);
+            continue;
+        }
+        // ProCurve: `snmpv3 user "<user>"` or AOS-CX: `snmpv3 user <user> auth <p> auth-pass ciphertext <k> [priv <p> priv-pass ciphertext <k>]`
+        if tokens.len() >= 3
+            && tokens[0].eq_ignore_ascii_case("snmpv3")
+            && tokens[1].eq_ignore_ascii_case("user")
+        {
+            let username = strip_quotes(tokens[2]);
+            let mut auth_protocol: Option<String> = None;
+            let mut auth_secret: Option<SecretValue> = None;
+            let mut priv_protocol: Option<String> = None;
+            let mut priv_secret: Option<SecretValue> = None;
+            let mut supported = true;
+            let mut ti = 3;
+            while ti < tokens.len() {
+                if tokens[ti].eq_ignore_ascii_case("auth") && ti + 1 < tokens.len() {
+                    auth_protocol = Some(tokens[ti + 1].to_ascii_lowercase());
+                    ti += 2;
+                    if tokens
+                        .get(ti)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("auth-pass"))
+                        && ti + 2 < tokens.len()
+                    {
+                        auth_secret = Some(SecretValue::new(tokens[ti + 2]));
+                        ti += 3;
+                    } else if ti < tokens.len() && !tokens[ti].eq_ignore_ascii_case("priv") {
+                        auth_secret = Some(SecretValue::new(tokens[ti]));
+                        ti += 1;
+                    }
+                } else if tokens[ti].eq_ignore_ascii_case("priv") && ti + 1 < tokens.len() {
+                    priv_protocol = Some(tokens[ti + 1].to_ascii_lowercase());
+                    ti += 2;
+                    if tokens
+                        .get(ti)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("priv-pass"))
+                        && ti + 2 < tokens.len()
+                    {
+                        priv_secret = Some(SecretValue::new(tokens[ti + 2]));
+                        ti += 3;
+                    } else if ti < tokens.len() {
+                        priv_secret = Some(SecretValue::new(tokens[ti]));
+                        ti += 1;
+                    }
+                } else {
+                    supported = false;
+                    break;
+                }
+            }
+            if supported {
+                let users = &mut model.management_mut().observability.snmp.v3_users;
+                if let Some(existing) = users.iter_mut().find(|u| u.username == username) {
+                    if auth_protocol.is_some() {
+                        existing.auth_protocol = auth_protocol;
+                    }
+                    if auth_secret.is_some() {
+                        existing.auth_secret = auth_secret;
+                    }
+                    if priv_protocol.is_some() {
+                        existing.priv_protocol = priv_protocol;
+                    }
+                    if priv_secret.is_some() {
+                        existing.priv_secret = priv_secret;
+                    }
+                } else {
+                    users.push(SnmpV3User {
+                        username,
+                        group: String::new(),
+                        auth_protocol,
+                        auth_secret,
+                        priv_protocol,
+                        priv_secret,
+                        acl: None,
+                        localized_key: false,
+                    });
+                }
+                consumed.mark(top_id);
+                continue;
+            }
+        }
+        // ProCurve: `snmpv3 group <group> user "<user>" sec-model ver3`
+        if tokens.len() >= 5
+            && tokens[0].eq_ignore_ascii_case("snmpv3")
+            && tokens[1].eq_ignore_ascii_case("group")
+            && tokens[3].eq_ignore_ascii_case("user")
+        {
+            let group = tokens[2].to_string();
+            let username = strip_quotes(tokens[4]);
+            let users = &mut model.management_mut().observability.snmp.v3_users;
+            if let Some(existing) = users.iter_mut().find(|u| u.username == username) {
+                existing.group = group;
+            } else {
+                users.push(SnmpV3User {
+                    username,
+                    group,
+                    ..SnmpV3User::default()
+                });
+            }
+            consumed.mark(top_id);
+            continue;
+        }
+        // AOS-CX: `crypto pki application <rest>`
+        if let Some(rest) = line.strip_prefix("crypto pki application ") {
+            let pki = model
+                .management_mut()
+                .pki
+                .get_or_insert_with(|| Box::new(PkiConfig::default()));
+            let app = rest.trim().to_string();
+            if !pki.applications.contains(&app) {
+                pki.applications.push(app);
+            }
+            consumed.mark(top_id);
+            continue;
+        }
         if tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("snmp-server") {
+            if tokens.len() == 3 && tokens[1].eq_ignore_ascii_case("vrf") {
+                let vrf = tokens[2].to_string();
+                record_ref(model, StructureKind::Vrf, &vrf, "snmp-server vrf", line);
+                model.management_mut().observability.snmp.vrf = Some(vrf);
+                consumed.mark(top_id);
+                continue;
+            }
+            if tokens.len() == 3 && tokens[1].eq_ignore_ascii_case("listen") {
+                model.management_mut().observability.snmp.listen_mode = Some(tokens[2].to_string());
+                consumed.mark(top_id);
+                continue;
+            }
+            if tokens.len() == 4
+                && tokens[1].eq_ignore_ascii_case("engineID")
+                && tokens[2].eq_ignore_ascii_case("local")
+            {
+                model.management_mut().observability.snmp.engine_id = Some(tokens[3].to_string());
+                consumed.mark(top_id);
+                continue;
+            }
             if tokens[1].eq_ignore_ascii_case("location") {
                 model.management_mut().observability.snmp.location = Some(tokens[2..].join(" "));
                 consumed.mark(top_id);
@@ -845,9 +1283,12 @@ fn lower_cisco_style_management(
                 consumed.mark(top_id);
                 continue;
             }
-            if tokens[1].eq_ignore_ascii_case("user") && tokens.len() >= 5 {
+            if tokens[1].eq_ignore_ascii_case("user") && tokens.len() >= 4 {
                 let username = tokens[2].to_string();
                 let group = tokens[3].to_string();
+                let localized_key = tokens
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("localizedkey"));
                 let (auth_protocol, auth_secret) = tokens
                     .iter()
                     .position(|t| t.eq_ignore_ascii_case("auth"))
@@ -897,6 +1338,7 @@ fn lower_cisco_style_management(
                         priv_protocol,
                         priv_secret,
                         acl,
+                        localized_key,
                     });
                 consumed.mark(top_id);
                 continue;
@@ -1000,9 +1442,9 @@ fn lower_cisco_branch_stanza(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    // 1. `line vty <range>` / `line con <range>` / `line console <range>`
+    // 1. `line vty <range>` / `line con <range>` / `line console <range>` / `line aux <range>`
     if tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("line") {
-        let is_vty = tokens[1].eq_ignore_ascii_case("vty");
+        let is_vty = tokens[1].eq_ignore_ascii_case("vty") || tokens[1].eq_ignore_ascii_case("aux");
         let is_con =
             tokens[1].eq_ignore_ascii_case("con") || tokens[1].eq_ignore_ascii_case("console");
         if is_vty || is_con {
@@ -1022,6 +1464,24 @@ fn lower_cisco_branch_stanza(
                         .iter()
                         .map(|s| (*s).to_ascii_lowercase())
                         .collect();
+                    consumed.mark(cid);
+                } else if ctoks.len() >= 3
+                    && ctoks[0].eq_ignore_ascii_case("transport")
+                    && ctoks[1].eq_ignore_ascii_case("output")
+                {
+                    cfg.transport_output = ctoks[2..]
+                        .iter()
+                        .map(|s| (*s).to_ascii_lowercase())
+                        .collect();
+                    consumed.mark(cid);
+                } else if ctext.eq_ignore_ascii_case("logging synchronous") {
+                    cfg.logging_synchronous = true;
+                    consumed.mark(cid);
+                } else if ctoks.len() == 2
+                    && ctoks[0].eq_ignore_ascii_case("stopbits")
+                    && let Ok(sb) = ctoks[1].parse::<u8>()
+                {
+                    cfg.stopbits = Some(sb);
                     consumed.mark(cid);
                 } else if ctoks.len() >= 3 && ctoks[0].eq_ignore_ascii_case("access-class") {
                     cfg.acl_in_v4 = Some(ctoks[1].to_string());
@@ -1072,13 +1532,15 @@ fn lower_cisco_branch_stanza(
         }
     }
 
-    // 2. `aaa group server tacacs+|radius <name>`
+    // 2. `aaa group server tacacs+|tacacs|radius <name>`
     if tokens.len() >= 5
         && tokens[0].eq_ignore_ascii_case("aaa")
         && tokens[1].eq_ignore_ascii_case("group")
         && tokens[2].eq_ignore_ascii_case("server")
     {
-        let proto = if tokens[3].eq_ignore_ascii_case("tacacs+") {
+        let proto = if tokens[3].eq_ignore_ascii_case("tacacs+")
+            || tokens[3].eq_ignore_ascii_case("tacacs")
+        {
             AaaGroupProtocol::TacacsPlus
         } else if tokens[3].eq_ignore_ascii_case("radius") {
             AaaGroupProtocol::Radius
@@ -1099,6 +1561,8 @@ fn lower_cisco_branch_stanza(
                 let host = ctoks[1].to_string();
                 let vrf = find_kw_value(&ctoks, "vrf").map(str::to_string);
                 let key = find_kw_value(&ctoks, "key").map(SecretValue::new);
+                let priority =
+                    find_kw_value(&ctoks, "priority").and_then(|s| s.parse::<u32>().ok());
                 if let Some(ref v) = vrf {
                     grp.vrf = Some(v.clone());
                     vrf_refs.push((v.clone(), ctext.to_string()));
@@ -1106,9 +1570,9 @@ fn lower_cisco_branch_stanza(
                 if !grp.servers.iter().any(|s| s.host == host) {
                     grp.servers.push(AaaGroupMember {
                         host,
-                        port: None,
                         key,
-                        timeout_secs: None,
+                        priority,
+                        ..AaaGroupMember::default()
                     });
                 }
                 consumed.mark(cid);
@@ -1374,16 +1838,15 @@ fn lower_cisco_branch_stanza(
 
     // 6. `telemetry model-driven` (IOS-XR)
     if line.eq_ignore_ascii_case("telemetry model-driven") {
-        let mut sub_name = "default".to_string();
-        let mut sensor_paths = Vec::new();
-        let mut destination = None;
-        let mut interval = None;
         let mut all_consumed = true;
         for cid in tree.arena[top_id].children.iter() {
             let ctext = tree.arena[cid].text.trim();
             let ctoks: Vec<&str> = ctext.split_whitespace().collect();
             if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("subscription") {
-                sub_name = ctoks[1].to_string();
+                let sub_name = ctoks[1].to_string();
+                let mut sensor_paths = Vec::new();
+                let mut destination = None;
+                let mut interval = None;
                 for gcid in tree.arena[cid].children.iter() {
                     let gtext = tree.arena[gcid].text.trim();
                     let gtoks: Vec<&str> = gtext.split_whitespace().collect();
@@ -1400,23 +1863,368 @@ fn lower_cisco_branch_stanza(
                     }
                     consumed.mark(gcid);
                 }
+                model
+                    .management_mut()
+                    .observability
+                    .telemetry_subscriptions
+                    .push(TelemetrySubscription {
+                        name: sub_name,
+                        sensor_paths,
+                        destination,
+                        vrf: None,
+                        sample_interval_ms: interval,
+                        encoding: Some("gpbkv".to_string()),
+                    });
+                consumed.mark(cid);
+            } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("sensor-group") {
+                let mut sg = TelemetrySensorGroup {
+                    name: ctoks[1].to_string(),
+                    sensor_paths: Vec::new(),
+                };
+                let mut sg_all = true;
+                for gcid in tree.arena[cid].children.iter() {
+                    let gtext = tree.arena[gcid].text.trim();
+                    let gtoks: Vec<&str> = gtext.split_whitespace().collect();
+                    if gtoks.len() >= 2 && gtoks[0].eq_ignore_ascii_case("sensor-path") {
+                        sg.sensor_paths.push(gtoks[1..].join(" "));
+                        consumed.mark(gcid);
+                    } else {
+                        sg_all = false;
+                        all_consumed = false;
+                    }
+                }
+                model
+                    .management_mut()
+                    .observability
+                    .telemetry_sensor_groups
+                    .push(sg);
+                if sg_all {
+                    consumed.mark(cid);
+                }
+            } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("destination-group") {
+                let mut dg = TelemetryDestinationGroup {
+                    name: ctoks[1].to_string(),
+                    ..TelemetryDestinationGroup::default()
+                };
+                let mut dg_all = true;
+                for gcid in tree.arena[cid].children.iter() {
+                    let gtext = tree.arena[gcid].text.trim();
+                    let gtoks: Vec<&str> = gtext.split_whitespace().collect();
+                    if gtoks.len() >= 3 && gtoks[0].eq_ignore_ascii_case("address-family") {
+                        dg.address_family = Some(gtoks[1].to_ascii_lowercase());
+                        dg.address = Some(gtoks[2].to_string());
+                        dg.port = find_kw_value(&gtoks, "port").and_then(|s| s.parse::<u16>().ok());
+                        let mut af_all = true;
+                        for af_cid in tree.arena[gcid].children.iter() {
+                            let af_line = tree.arena[af_cid].text.trim();
+                            let af_toks: Vec<&str> = af_line.split_whitespace().collect();
+                            if af_toks.len() >= 2 && af_toks[0].eq_ignore_ascii_case("encoding") {
+                                dg.encoding = Some(af_toks[1].to_string());
+                                consumed.mark(af_cid);
+                            } else if af_toks.len() >= 2
+                                && af_toks[0].eq_ignore_ascii_case("protocol")
+                            {
+                                dg.protocol = Some(af_toks[1..].join(" "));
+                                consumed.mark(af_cid);
+                            } else {
+                                af_all = false;
+                                dg_all = false;
+                                all_consumed = false;
+                            }
+                        }
+                        if af_all {
+                            consumed.mark(gcid);
+                        }
+                    } else {
+                        dg_all = false;
+                        all_consumed = false;
+                    }
+                }
+                model
+                    .management_mut()
+                    .observability
+                    .telemetry_destination_groups
+                    .push(dg);
+                if dg_all {
+                    consumed.mark(cid);
+                }
+            } else {
+                all_consumed = false;
+            }
+        }
+        if all_consumed {
+            consumed.mark(top_id);
+        }
+        return true;
+    }
+
+    // 7. `ntp` branch stanza (IOS-XR / FastIron)
+    if line.eq_ignore_ascii_case("ntp") {
+        let mut all_consumed = true;
+        let mut any_server = false;
+        for cid in tree.arena[top_id].children.iter() {
+            let ctext = tree.arena[cid].text.trim();
+            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
+            if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("server") {
+                let vrf = find_kw_value(&ctoks, "vrf").map(str::to_string);
+                let source_iface = find_kw_value(&ctoks, "source").map(str::to_string);
+                let key_id = find_kw_value(&ctoks, "key").and_then(|s| s.parse::<u32>().ok());
+                let prefer = ctoks.iter().any(|t| t.eq_ignore_ascii_case("prefer"));
+                let addr = if ctoks[1].eq_ignore_ascii_case("vrf") && ctoks.len() >= 4 {
+                    ctoks[3]
+                } else {
+                    ctoks[1]
+                };
+                if let Some(ref v) = vrf {
+                    record_ref(model, StructureKind::Vrf, v, "ntp server vrf", ctext);
+                }
+                push_unique_ntp(
+                    model.management_mut(),
+                    NtpServerEntry {
+                        address: addr.to_string(),
+                        vrf,
+                        source_iface,
+                        prefer,
+                        key_id,
+                    },
+                );
+                any_server = true;
                 consumed.mark(cid);
             } else {
                 all_consumed = false;
             }
         }
-        model
+        if any_server {
+            model.management_mut().time_and_naming.ntp_block_syntax = true;
+        }
+        if all_consumed {
+            consumed.mark(top_id);
+        }
+        return true;
+    }
+
+    // 8. `management ssh` (Arista EOS)
+    if line.eq_ignore_ascii_case("management ssh") {
+        let mut all_consumed = true;
+        let mut vrf_refs = Vec::new();
+        {
+            let ssh = model
+                .management_mut()
+                .access
+                .ssh
+                .get_or_insert_with(|| SshServiceConfig {
+                    enabled: true,
+                    ..SshServiceConfig::default()
+                });
+            for cid in tree.arena[top_id].children.iter() {
+                let ctext = tree.arena[cid].text.trim();
+                let ctoks: Vec<&str> = ctext.split_whitespace().collect();
+                if ctoks.len() == 2
+                    && ctoks[0].eq_ignore_ascii_case("idle-timeout")
+                    && let Ok(t) = ctoks[1].parse::<u32>()
+                {
+                    ssh.idle_timeout_secs = Some(t);
+                    consumed.mark(cid);
+                } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("key-exchange") {
+                    ssh.kex = ctoks[1..].iter().map(|s| (*s).to_string()).collect();
+                    consumed.mark(cid);
+                } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("mac") {
+                    ssh.macs = ctoks[1..].iter().map(|s| (*s).to_string()).collect();
+                    consumed.mark(cid);
+                } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("cipher") {
+                    ssh.ciphers = ctoks[1..].iter().map(|s| (*s).to_string()).collect();
+                    consumed.mark(cid);
+                } else if ctext.eq_ignore_ascii_case("shutdown") {
+                    ssh.enabled = false;
+                    consumed.mark(cid);
+                } else if ctext.eq_ignore_ascii_case("no shutdown") {
+                    ssh.enabled = true;
+                    consumed.mark(cid);
+                } else if ctoks.len() == 2 && ctoks[0].eq_ignore_ascii_case("vrf") {
+                    let vname = ctoks[1].to_string();
+                    let mut v_enabled = true;
+                    let mut v_all = true;
+                    for gcid in tree.arena[cid].children.iter() {
+                        let gtext = tree.arena[gcid].text.trim();
+                        if gtext.eq_ignore_ascii_case("no shutdown") {
+                            v_enabled = true;
+                            consumed.mark(gcid);
+                        } else if gtext.eq_ignore_ascii_case("shutdown") {
+                            v_enabled = false;
+                            consumed.mark(gcid);
+                        } else {
+                            v_all = false;
+                            all_consumed = false;
+                        }
+                    }
+                    vrf_refs.push((vname.clone(), ctext.to_string()));
+                    if !ssh.vrf_overrides.iter().any(|(v, _)| v == &vname) {
+                        ssh.vrf_overrides.push((vname, v_enabled));
+                    }
+                    if v_all {
+                        consumed.mark(cid);
+                    }
+                } else {
+                    all_consumed = false;
+                }
+            }
+        }
+        for (v, ctext) in vrf_refs {
+            record_ref(model, StructureKind::Vrf, &v, "management ssh vrf", &ctext);
+        }
+        if all_consumed {
+            consumed.mark(top_id);
+        }
+        return true;
+    }
+
+    // 9. `management security` (Arista EOS TLS/SSL profiles)
+    if line.eq_ignore_ascii_case("management security") {
+        let mut all_consumed = true;
+        let mut profiles: Vec<TlsSslProfile> = Vec::new();
+        for cid in tree.arena[top_id].children.iter() {
+            let ctext = tree.arena[cid].text.trim();
+            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
+            if ctoks.len() >= 3
+                && ctoks[0].eq_ignore_ascii_case("ssl")
+                && ctoks[1].eq_ignore_ascii_case("profile")
+            {
+                let mut prof = TlsSslProfile {
+                    name: ctoks[2].to_string(),
+                    ..TlsSslProfile::default()
+                };
+                let mut p_all = true;
+                for gcid in tree.arena[cid].children.iter() {
+                    let gtext = tree.arena[gcid].text.trim();
+                    let gtoks: Vec<&str> = gtext.split_whitespace().collect();
+                    if gtoks.len() >= 3
+                        && gtoks[0].eq_ignore_ascii_case("tls")
+                        && gtoks[1].eq_ignore_ascii_case("versions")
+                    {
+                        prof.tls_versions = gtoks[2..].iter().map(|s| (*s).to_string()).collect();
+                        consumed.mark(gcid);
+                    } else if gtoks.len() >= 2 && gtoks[0].eq_ignore_ascii_case("cipher-list") {
+                        prof.cipher_list = Some(gtoks[1..].join(" "));
+                        consumed.mark(gcid);
+                    } else if gtoks.len() >= 4
+                        && gtoks[0].eq_ignore_ascii_case("certificate")
+                        && gtoks[2].eq_ignore_ascii_case("key")
+                    {
+                        prof.certificate = Some(gtoks[1].to_string());
+                        prof.key_file = Some(gtoks[3].to_string());
+                        consumed.mark(gcid);
+                    } else {
+                        p_all = false;
+                        all_consumed = false;
+                    }
+                }
+                profiles.push(prof);
+                if p_all {
+                    consumed.mark(cid);
+                }
+            } else {
+                all_consumed = false;
+            }
+        }
+        if !profiles.is_empty() {
+            let pki = model
+                .management_mut()
+                .pki
+                .get_or_insert_with(|| Box::new(PkiConfig::default()));
+            pki.ssl_profiles.extend(profiles);
+        }
+        if all_consumed {
+            consumed.mark(top_id);
+        }
+        return true;
+    }
+
+    // 10. `crypto pki trustpoint|ta-profile|certificate chain` (IOS / AOS-CX)
+    if tokens.len() >= 4
+        && tokens[0].eq_ignore_ascii_case("crypto")
+        && tokens[1].eq_ignore_ascii_case("pki")
+    {
+        let (kind, name) = if tokens[2].eq_ignore_ascii_case("trustpoint") {
+            ("trustpoint", tokens[3..].join(" "))
+        } else if tokens[2].eq_ignore_ascii_case("ta-profile") {
+            ("ta-profile", tokens[3..].join(" "))
+        } else if tokens.len() >= 5
+            && tokens[2].eq_ignore_ascii_case("certificate")
+            && tokens[3].eq_ignore_ascii_case("chain")
+        {
+            ("certificate-chain", tokens[4..].join(" "))
+        } else {
+            return false;
+        };
+        let mut tp = PkiTrustpoint {
+            name,
+            kind: kind.to_string(),
+            ..PkiTrustpoint::default()
+        };
+        let mut all_consumed = true;
+        let mut vrf_ref: Option<(String, String)> = None;
+        for cid in tree.arena[top_id].children.iter() {
+            let ctext = tree.arena[cid].text.trim();
+            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
+            if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("enrollment") {
+                tp.enrollment = Some(ctoks[1..].join(" "));
+                consumed.mark(cid);
+            } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("subject-name") {
+                tp.subject_name = Some(ctoks[1..].join(" "));
+                consumed.mark(cid);
+            } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("revocation-check") {
+                tp.revocation_check = Some(ctoks[1..].join(" "));
+                consumed.mark(cid);
+            } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("rsakeypair") {
+                tp.rsakeypair = Some(ctoks[1..].join(" "));
+                consumed.mark(cid);
+            } else if ctoks.len() >= 3
+                && ctoks[0].eq_ignore_ascii_case("ocsp")
+                && ctoks[1].eq_ignore_ascii_case("enforcement-level")
+            {
+                tp.ocsp_enforcement = Some(ctoks[2].to_string());
+                consumed.mark(cid);
+            } else if ctoks.len() >= 3
+                && ctoks[0].eq_ignore_ascii_case("ocsp")
+                && ctoks[1].eq_ignore_ascii_case("vrf")
+            {
+                tp.ocsp_vrf = Some(ctoks[2].to_string());
+                vrf_ref = Some((ctoks[2].to_string(), ctext.to_string()));
+                consumed.mark(cid);
+            } else if ctext.eq_ignore_ascii_case("ta-certificate")
+                || ctext.starts_with("certificate ca ")
+                || ctext.starts_with("certificate self-signed ")
+            {
+                // Public CA / TA certificate block (never private keys).
+                let has_private = tree.arena[cid].children.iter().any(|gcid| {
+                    let gt = tree.arena[gcid].text.to_ascii_lowercase();
+                    gt.contains("private key")
+                        || gt.contains("password")
+                        || gt.contains("passphrase")
+                });
+                if has_private {
+                    all_consumed = false;
+                } else {
+                    tp.certificate_lines.push(ctext.to_string());
+                    for gcid in tree.arena[cid].children.iter() {
+                        let gtext = tree.arena[gcid].text.trim();
+                        tp.certificate_lines.push(format!("  {gtext}"));
+                        consumed.mark(gcid);
+                    }
+                    consumed.mark(cid);
+                }
+            } else {
+                all_consumed = false;
+            }
+        }
+        if let Some((v, ctext)) = vrf_ref {
+            record_ref(model, StructureKind::Vrf, &v, "crypto pki ocsp vrf", &ctext);
+        }
+        let pki = model
             .management_mut()
-            .observability
-            .telemetry_subscriptions
-            .push(TelemetrySubscription {
-                name: sub_name,
-                sensor_paths,
-                destination,
-                vrf: None,
-                sample_interval_ms: interval,
-                encoding: Some("gpbkv".to_string()),
-            });
+            .pki
+            .get_or_insert_with(|| Box::new(PkiConfig::default()));
+        pki.trustpoints.push(tp);
         if all_consumed {
             consumed.mark(top_id);
         }
@@ -1469,29 +2277,50 @@ fn emit_cisco_style_management(
             false,
         )?;
     }
-    for ntp in &mgmt.time_and_naming.ntp_servers {
-        let mut cmd = String::from("ntp server");
-        if platform == Platform::CiscoNxos {
-            cmd.push_str(&format!(" {}", ntp.address));
-            if let Some(ref v) = ntp.vrf {
-                cmd.push_str(&format!(" use-vrf {v}"));
-            }
-        } else {
+    if mgmt.time_and_naming.ntp_block_syntax && !mgmt.time_and_naming.ntp_servers.is_empty() {
+        let nid = tree.add_child(tree.root, "ntp", false, false)?;
+        for ntp in &mgmt.time_and_naming.ntp_servers {
+            let mut cmd = String::from("server");
             if let Some(ref v) = ntp.vrf {
                 cmd.push_str(&format!(" vrf {v}"));
             }
             cmd.push_str(&format!(" {}", ntp.address));
+            if ntp.prefer {
+                cmd.push_str(" prefer");
+            }
+            if let Some(kid) = ntp.key_id {
+                cmd.push_str(&format!(" key {kid}"));
+            }
+            if let Some(ref src) = ntp.source_iface {
+                cmd.push_str(&format!(" source {src}"));
+            }
+            tree.add_child(nid, &cmd, false, false)?;
         }
-        if ntp.prefer {
-            cmd.push_str(" prefer");
+    } else {
+        for ntp in &mgmt.time_and_naming.ntp_servers {
+            let mut cmd = String::from("ntp server");
+            if platform == Platform::CiscoNxos {
+                cmd.push_str(&format!(" {}", ntp.address));
+                if let Some(ref v) = ntp.vrf {
+                    cmd.push_str(&format!(" use-vrf {v}"));
+                }
+            } else {
+                if let Some(ref v) = ntp.vrf {
+                    cmd.push_str(&format!(" vrf {v}"));
+                }
+                cmd.push_str(&format!(" {}", ntp.address));
+            }
+            if ntp.prefer {
+                cmd.push_str(" prefer");
+            }
+            if let Some(kid) = ntp.key_id {
+                cmd.push_str(&format!(" key {kid}"));
+            }
+            if let Some(ref src) = ntp.source_iface {
+                cmd.push_str(&format!(" source {src}"));
+            }
+            tree.add_child(tree.root, &cmd, false, false)?;
         }
-        if let Some(kid) = ntp.key_id {
-            cmd.push_str(&format!(" key {kid}"));
-        }
-        if let Some(ref src) = ntp.source_iface {
-            cmd.push_str(&format!(" source {src}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
     }
     for dns in &mgmt.time_and_naming.dns_servers {
         let cmd = match (&dns.vrf, platform) {
@@ -1504,9 +2333,57 @@ fn emit_cisco_style_management(
     }
 
     // AAA
+    if let Some(t) = mgmt.aaa.tacacs_timeout_secs {
+        tree.add_child(
+            tree.root,
+            &format!("tacacs-server timeout {t}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(d) = mgmt.aaa.tacacs_deadtime_mins {
+        tree.add_child(
+            tree.root,
+            &format!("tacacs-server deadtime {d}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(ref k) = mgmt.aaa.tacacs_global_key {
+        let cmd = match &mgmt.aaa.tacacs_global_key_type {
+            Some(kt) => format!("tacacs-server key {kt} {}", k.reveal()),
+            None => format!("tacacs-server key {}", k.reveal()),
+        };
+        tree.add_child(tree.root, &cmd, false, false)?;
+    }
+    if let Some(t) = mgmt.aaa.radius_timeout_secs {
+        tree.add_child(
+            tree.root,
+            &format!("radius-server timeout {t}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(d) = mgmt.aaa.radius_deadtime_mins {
+        tree.add_child(
+            tree.root,
+            &format!("radius-server deadtime {d}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(ref pol) = mgmt.aaa.password_policy {
+        tree.add_child(tree.root, &format!("password {pol}"), false, false)?;
+    }
     for grp in mgmt.aaa.server_groups.values() {
         let proto_str = match grp.protocol {
-            AaaGroupProtocol::TacacsPlus => "tacacs+",
+            AaaGroupProtocol::TacacsPlus => {
+                if platform == Platform::ArubaAoscx {
+                    "tacacs"
+                } else {
+                    "tacacs+"
+                }
+            }
             AaaGroupProtocol::Radius => "radius",
             AaaGroupProtocol::Ldap => "ldap",
         };
@@ -1517,17 +2394,93 @@ fn emit_cisco_style_management(
                 "radius-server host"
             };
             for srv in &grp.servers {
-                let mut cmd = format!("{prefix} {}", srv.host);
-                if let Some(ref v) = grp.vrf {
-                    cmd.push_str(&format!(" vrf {v}"));
+                if platform == Platform::HpProcurve {
+                    if let Some(ref k) = srv.key {
+                        let line = if srv.key_type.as_deref() == Some("encrypted-key") {
+                            format!("{prefix} {} encrypted-key \"{}\"", srv.host, k.reveal())
+                        } else {
+                            format!("{prefix} {} key {}", srv.host, k.reveal())
+                        };
+                        tree.add_child(tree.root, &line, false, false)?;
+                    }
+                    if srv.dyn_authorization {
+                        tree.add_child(
+                            tree.root,
+                            &format!("{prefix} {} dyn-authorization", srv.host),
+                            false,
+                            false,
+                        )?;
+                    }
+                    for tw in &srv.time_windows {
+                        tree.add_child(
+                            tree.root,
+                            &format!("{prefix} {} time-window {tw}", srv.host),
+                            false,
+                            false,
+                        )?;
+                    }
+                    if srv.key.is_none() && !srv.dyn_authorization && srv.time_windows.is_empty() {
+                        let mut cmd = format!("{prefix} {}", srv.host);
+                        if let Some(t) = srv.timeout_secs {
+                            cmd.push_str(&format!(" timeout {t}"));
+                        }
+                        if let Some(r) = srv.retransmit {
+                            cmd.push_str(&format!(" retransmit {r}"));
+                        }
+                        tree.add_child(tree.root, &cmd, false, false)?;
+                    }
+                } else {
+                    let mut cmd = format!("{prefix} {}", srv.host);
+                    if let Some(ref v) = grp.vrf {
+                        cmd.push_str(&format!(" vrf {v}"));
+                    }
+                    if let Some(p) = srv.port {
+                        cmd.push_str(&format!(" auth-port {p}"));
+                    }
+                    if let Some(ref k) = srv.key {
+                        match srv.key_type.as_deref() {
+                            Some("encrypted-key") => {
+                                cmd.push_str(&format!(" encrypted-key \"{}\"", k.reveal()));
+                            }
+                            Some(kt) => {
+                                cmd.push_str(&format!(" key {kt} {}", k.reveal()));
+                            }
+                            None => {
+                                cmd.push_str(&format!(" key {}", k.reveal()));
+                            }
+                        }
+                    }
+                    if let Some(t) = srv.timeout_secs {
+                        cmd.push_str(&format!(" timeout {t}"));
+                    }
+                    if let Some(r) = srv.retransmit {
+                        cmd.push_str(&format!(" retransmit {r}"));
+                    }
+                    if srv.dyn_authorization {
+                        cmd.push_str(" dyn-authorization");
+                    }
+                    for tw in &srv.time_windows {
+                        cmd.push_str(&format!(" time-window {tw}"));
+                    }
+                    tree.add_child(tree.root, &cmd, false, false)?;
                 }
-                if let Some(ref k) = srv.key {
-                    cmd.push_str(&format!(" key {}", k.reveal()));
-                }
-                if let Some(t) = srv.timeout_secs {
-                    cmd.push_str(&format!(" timeout {t}"));
-                }
-                tree.add_child(tree.root, &cmd, false, false)?;
+            }
+        } else if platform == Platform::HpProcurve {
+            let p_str = if grp.protocol == AaaGroupProtocol::TacacsPlus {
+                "tacacs"
+            } else {
+                "radius"
+            };
+            for srv in &grp.servers {
+                tree.add_child(
+                    tree.root,
+                    &format!(
+                        "aaa server-group {p_str} \"{}\" host {}",
+                        grp.name, srv.host
+                    ),
+                    false,
+                    false,
+                )?;
             }
         } else {
             let hdr = format!("aaa group server {proto_str} {}", grp.name);
@@ -1540,6 +2493,9 @@ fn emit_cisco_style_management(
             }
             for srv in &grp.servers {
                 let mut line = format!("server {}", srv.host);
+                if let Some(p) = srv.priority {
+                    line.push_str(&format!(" priority {p}"));
+                }
                 if let Some(ref k) = srv.key {
                     line.push_str(&format!(" key {}", k.reveal()));
                 }
@@ -1551,6 +2507,16 @@ fn emit_cisco_style_management(
         if !list.methods.is_empty() {
             let line = format!(
                 "aaa authentication login {} {}",
+                list.list_name,
+                list.methods.join(" ")
+            );
+            tree.add_child(tree.root, &line, false, false)?;
+        }
+    }
+    for list in &mgmt.aaa.enable_lists {
+        if !list.methods.is_empty() {
+            let line = format!(
+                "aaa authentication enable {} {}",
                 list.list_name,
                 list.methods.join(" ")
             );
@@ -1576,17 +2542,31 @@ fn emit_cisco_style_management(
         tree.add_child(tree.root, &line, false, false)?;
     }
     for user in mgmt.aaa.local_users.values() {
-        let mut cmd = format!("username {}", user.username);
-        if let Some(p) = user.privilege {
-            cmd.push_str(&format!(" privilege {p}"));
+        if platform == Platform::ArubaAoscx
+            && let (Some(role), Some(pk), Some(sec)) =
+                (&user.role, &user.password_kind, &user.secret)
+            && pk.starts_with("password ")
+        {
+            tree.add_child(
+                tree.root,
+                &format!("user {} group {role} {pk} {}", user.username, sec.reveal()),
+                false,
+                false,
+            )?;
+        } else {
+            let mut cmd = format!("username {}", user.username);
+            if let Some(p) = user.privilege {
+                cmd.push_str(&format!(" privilege {p}"));
+            }
+            if let Some(ref r) = user.role {
+                cmd.push_str(&format!(" role {r}"));
+            }
+            if let Some(ref sec) = user.secret {
+                let kind = user.password_kind.as_deref().unwrap_or("secret");
+                cmd.push_str(&format!(" {kind} {}", sec.reveal()));
+            }
+            tree.add_child(tree.root, &cmd, false, false)?;
         }
-        if let Some(ref r) = user.role {
-            cmd.push_str(&format!(" role {r}"));
-        }
-        if let Some(ref sec) = user.secret {
-            cmd.push_str(&format!(" secret {}", sec.reveal()));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
         for k in &user.ssh_keys {
             tree.add_child(
                 tree.root,
@@ -1599,6 +2579,46 @@ fn emit_cisco_style_management(
 
     // Access Services
     if let Some(ref ssh) = mgmt.access.ssh {
+        let use_eos_mgmt_ssh = platform == Platform::AristaEos
+            && (!ssh.kex.is_empty()
+                || !ssh.macs.is_empty()
+                || !ssh.ciphers.is_empty()
+                || !ssh.vrf_overrides.is_empty()
+                || !ssh.enabled
+                || ssh.idle_timeout_secs.is_some());
+        if use_eos_mgmt_ssh {
+            let sid = tree.add_child(tree.root, "management ssh", false, false)?;
+            if let Some(t) = ssh.idle_timeout_secs {
+                tree.add_child(sid, &format!("idle-timeout {t}"), false, false)?;
+            }
+            if !ssh.kex.is_empty() {
+                tree.add_child(
+                    sid,
+                    &format!("key-exchange {}", ssh.kex.join(" ")),
+                    false,
+                    false,
+                )?;
+            }
+            if !ssh.macs.is_empty() {
+                tree.add_child(sid, &format!("mac {}", ssh.macs.join(" ")), false, false)?;
+            }
+            if !ssh.ciphers.is_empty() {
+                tree.add_child(
+                    sid,
+                    &format!("cipher {}", ssh.ciphers.join(" ")),
+                    false,
+                    false,
+                )?;
+            }
+            if !ssh.enabled {
+                tree.add_child(sid, "shutdown", false, false)?;
+            }
+            for (vname, venabled) in &ssh.vrf_overrides {
+                let vid = tree.add_child(sid, &format!("vrf {vname}"), false, false)?;
+                let state = if *venabled { "no shutdown" } else { "shutdown" };
+                tree.add_child(vid, state, false, false)?;
+            }
+        }
         if let Some(v) = ssh.version {
             let cmd = if platform == Platform::CiscoXr && v == 2 {
                 "ssh server v2".to_string()
@@ -1615,8 +2635,22 @@ fn emit_cisco_style_management(
                 false,
             )?;
         }
-        if let Some(t) = ssh.idle_timeout_secs {
+        if !use_eos_mgmt_ssh && let Some(t) = ssh.idle_timeout_secs {
             tree.add_child(tree.root, &format!("ip ssh time-out {t}"), false, false)?;
+        }
+        if let Some(r) = ssh.auth_retries {
+            tree.add_child(
+                tree.root,
+                &format!("ip ssh authentication-retries {r}"),
+                false,
+                false,
+            )?;
+        }
+        if let Some(ref lm) = ssh.listen_mode {
+            tree.add_child(tree.root, &format!("ip ssh listen {lm}"), false, false)?;
+        }
+        if ssh.filetransfer {
+            tree.add_child(tree.root, "ip ssh filetransfer", false, false)?;
         }
         if let Some(ref vrf) = ssh.vrf {
             let mut cmd = format!("ssh server vrf {vrf}");
@@ -1625,6 +2659,25 @@ fn emit_cisco_style_management(
             }
             tree.add_child(tree.root, &cmd, false, false)?;
         }
+    }
+    if let Some(ref lm) = mgmt.access.telnet_listen_mode {
+        tree.add_child(
+            tree.root,
+            &format!("telnet-server listen {lm}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(ref lm) = mgmt.access.web_listen_mode {
+        tree.add_child(
+            tree.root,
+            &format!("web-management listen {lm}"),
+            false,
+            false,
+        )?;
+    }
+    if mgmt.access.web_ssl {
+        tree.add_child(tree.root, "web-management ssl", false, false)?;
     }
     for line_cfg in &mgmt.access.vty_lines {
         emit_cisco_line(tree, line_cfg)?;
@@ -1699,6 +2752,31 @@ fn emit_cisco_style_management(
 
     // Observability: SNMP
     let snmp = &mgmt.observability.snmp;
+    if snmp.v3_enabled {
+        tree.add_child(tree.root, "snmpv3 enable", false, false)?;
+    }
+    if snmp.v3_only {
+        let cmd = if platform == Platform::HpProcurve {
+            "snmpv3 only"
+        } else {
+            "snmp-server snmpv3-only"
+        };
+        tree.add_child(tree.root, cmd, false, false)?;
+    }
+    if let Some(ref vrf) = snmp.vrf {
+        tree.add_child(tree.root, &format!("snmp-server vrf {vrf}"), false, false)?;
+    }
+    if let Some(ref lm) = snmp.listen_mode {
+        tree.add_child(tree.root, &format!("snmp-server listen {lm}"), false, false)?;
+    }
+    if let Some(ref eid) = snmp.engine_id {
+        tree.add_child(
+            tree.root,
+            &format!("snmp-server engineID local {eid}"),
+            false,
+            false,
+        )?;
+    }
     if let Some(ref loc) = snmp.location {
         tree.add_child(
             tree.root,
@@ -1775,17 +2853,65 @@ fn emit_cisco_style_management(
         tree.add_child(tree.root, &cmd, false, false)?;
     }
     for user in &snmp.v3_users {
-        let mut cmd = format!("snmp-server user {} {} v3", user.username, user.group);
-        if let (Some(ap), Some(ak)) = (&user.auth_protocol, &user.auth_secret) {
-            cmd.push_str(&format!(" auth {ap} {}", ak.reveal()));
+        if platform == Platform::HpProcurve
+            && user.auth_protocol.is_none()
+            && user.priv_protocol.is_none()
+            && user.acl.is_none()
+        {
+            tree.add_child(
+                tree.root,
+                &format!("snmpv3 user \"{}\"", user.username),
+                false,
+                false,
+            )?;
+            if !user.group.is_empty() {
+                tree.add_child(
+                    tree.root,
+                    &format!(
+                        "snmpv3 group {} user \"{}\" sec-model ver3",
+                        user.group, user.username
+                    ),
+                    false,
+                    false,
+                )?;
+            }
+        } else if platform == Platform::ArubaAoscx && user.group.is_empty() {
+            let mut cmd = format!("snmpv3 user {}", user.username);
+            if let (Some(ap), Some(ak)) = (&user.auth_protocol, &user.auth_secret) {
+                cmd.push_str(&format!(" auth {ap} auth-pass ciphertext {}", ak.reveal()));
+            }
+            if let (Some(pp), Some(pk)) = (&user.priv_protocol, &user.priv_secret) {
+                cmd.push_str(&format!(" priv {pp} priv-pass ciphertext {}", pk.reveal()));
+            }
+            tree.add_child(tree.root, &cmd, false, false)?;
+        } else if platform == Platform::CiscoNxos
+            && user.auth_protocol.is_none()
+            && user.priv_protocol.is_none()
+            && user.acl.is_none()
+            && !user.localized_key
+        {
+            tree.add_child(
+                tree.root,
+                &format!("snmp-server user {} {}", user.username, user.group),
+                false,
+                false,
+            )?;
+        } else {
+            let mut cmd = format!("snmp-server user {} {} v3", user.username, user.group);
+            if let (Some(ap), Some(ak)) = (&user.auth_protocol, &user.auth_secret) {
+                cmd.push_str(&format!(" auth {ap} {}", ak.reveal()));
+            }
+            if let (Some(pp), Some(pk)) = (&user.priv_protocol, &user.priv_secret) {
+                cmd.push_str(&format!(" priv {pp} {}", pk.reveal()));
+            }
+            if let Some(ref acl) = user.acl {
+                cmd.push_str(&format!(" access {acl}"));
+            }
+            if user.localized_key {
+                cmd.push_str(" localizedkey");
+            }
+            tree.add_child(tree.root, &cmd, false, false)?;
         }
-        if let (Some(pp), Some(pk)) = (&user.priv_protocol, &user.priv_secret) {
-            cmd.push_str(&format!(" priv {pp} {}", pk.reveal()));
-        }
-        if let Some(ref acl) = user.acl {
-            cmd.push_str(&format!(" access {acl}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
     }
     for trap in &snmp.trap_hosts {
         let mut cmd = format!("snmp-server host {}", trap.host);
@@ -1846,8 +2972,34 @@ fn emit_cisco_style_management(
             tree.add_child(eid, &format!("export-protocol {proto}"), false, false)?;
         }
     }
-    if !mgmt.observability.telemetry_subscriptions.is_empty() {
+    if !mgmt.observability.telemetry_subscriptions.is_empty()
+        || !mgmt.observability.telemetry_sensor_groups.is_empty()
+        || !mgmt.observability.telemetry_destination_groups.is_empty()
+    {
         let tid = tree.add_child(tree.root, "telemetry model-driven", false, false)?;
+        for dg in &mgmt.observability.telemetry_destination_groups {
+            let dgid =
+                tree.add_child(tid, &format!("destination-group {}", dg.name), false, false)?;
+            if let (Some(af), Some(addr)) = (&dg.address_family, &dg.address) {
+                let mut af_line = format!("address-family {af} {addr}");
+                if let Some(p) = dg.port {
+                    af_line.push_str(&format!(" port {p}"));
+                }
+                let afid = tree.add_child(dgid, &af_line, false, false)?;
+                if let Some(ref enc) = dg.encoding {
+                    tree.add_child(afid, &format!("encoding {enc}"), false, false)?;
+                }
+                if let Some(ref proto) = dg.protocol {
+                    tree.add_child(afid, &format!("protocol {proto}"), false, false)?;
+                }
+            }
+        }
+        for sg in &mgmt.observability.telemetry_sensor_groups {
+            let sgid = tree.add_child(tid, &format!("sensor-group {}", sg.name), false, false)?;
+            for path in &sg.sensor_paths {
+                tree.add_child(sgid, &format!("sensor-path {path}"), false, false)?;
+            }
+        }
         for sub in &mgmt.observability.telemetry_subscriptions {
             let sid = tree.add_child(tid, &format!("subscription {}", sub.name), false, false)?;
             if let Some(ms) = sub.sample_interval_ms {
@@ -1858,6 +3010,80 @@ fn emit_cisco_style_management(
             }
             if let Some(ref d) = sub.destination {
                 tree.add_child(sid, &format!("destination {d}"), false, false)?;
+            }
+        }
+    }
+
+    // PKI / TLS Trust Stores
+    if let Some(ref pki) = mgmt.pki {
+        for app in &pki.applications {
+            tree.add_child(
+                tree.root,
+                &format!("crypto pki application {app}"),
+                false,
+                false,
+            )?;
+        }
+        for tp in &pki.trustpoints {
+            let hdr = match tp.kind.as_str() {
+                "ta-profile" => format!("crypto pki ta-profile {}", tp.name),
+                "certificate-chain" => format!("crypto pki certificate chain {}", tp.name),
+                _ => format!("crypto pki trustpoint {}", tp.name),
+            };
+            let tpid = tree.add_child(tree.root, &hdr, false, false)?;
+            if let Some(ref enr) = tp.enrollment {
+                tree.add_child(tpid, &format!("enrollment {enr}"), false, false)?;
+            }
+            if let Some(ref sn) = tp.subject_name {
+                tree.add_child(tpid, &format!("subject-name {sn}"), false, false)?;
+            }
+            if let Some(ref rc) = tp.revocation_check {
+                tree.add_child(tpid, &format!("revocation-check {rc}"), false, false)?;
+            }
+            if let Some(ref rsa) = tp.rsakeypair {
+                tree.add_child(tpid, &format!("rsakeypair {rsa}"), false, false)?;
+            }
+            if let Some(ref ocsp) = tp.ocsp_enforcement {
+                tree.add_child(
+                    tpid,
+                    &format!("ocsp enforcement-level {ocsp}"),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(ref vrf) = tp.ocsp_vrf {
+                tree.add_child(tpid, &format!("ocsp vrf {vrf}"), false, false)?;
+            }
+            let mut cert_parent: Option<NodeId> = None;
+            for cline in &tp.certificate_lines {
+                if let Some(stripped) = cline.strip_prefix("  ") {
+                    let parent = cert_parent.unwrap_or(tpid);
+                    tree.add_child(parent, stripped, false, false)?;
+                } else {
+                    let cid = tree.add_child(tpid, cline, false, false)?;
+                    cert_parent = Some(cid);
+                }
+            }
+        }
+        if !pki.ssl_profiles.is_empty() {
+            let msid = tree.add_child(tree.root, "management security", false, false)?;
+            for prof in &pki.ssl_profiles {
+                let pid =
+                    tree.add_child(msid, &format!("ssl profile {}", prof.name), false, false)?;
+                if !prof.tls_versions.is_empty() {
+                    tree.add_child(
+                        pid,
+                        &format!("tls versions {}", prof.tls_versions.join(" ")),
+                        false,
+                        false,
+                    )?;
+                }
+                if let Some(ref cl) = prof.cipher_list {
+                    tree.add_child(pid, &format!("cipher-list {cl}"), false, false)?;
+                }
+                if let (Some(cert), Some(key)) = (&prof.certificate, &prof.key_file) {
+                    tree.add_child(pid, &format!("certificate {cert} key {key}"), false, false)?;
+                }
             }
         }
     }
@@ -1896,6 +3122,20 @@ fn emit_cisco_line(tree: &mut Tree, line_cfg: &LineAccessConfig) -> Result<(), R
             false,
             false,
         )?;
+    }
+    if !line_cfg.transport_output.is_empty() {
+        tree.add_child(
+            lid,
+            &format!("transport output {}", line_cfg.transport_output.join(" ")),
+            false,
+            false,
+        )?;
+    }
+    if line_cfg.logging_synchronous {
+        tree.add_child(lid, "logging synchronous", false, false)?;
+    }
+    if let Some(sb) = line_cfg.stopbits {
+        tree.add_child(lid, &format!("stopbits {sb}"), false, false)?;
     }
     if let Some(ref acl) = line_cfg.acl_in_v4 {
         let cmd = if line_cfg.vrf.as_deref() == Some("vrf-also") {
@@ -1977,10 +3217,7 @@ fn lower_junos_management(tree: &Tree, model: &mut NeutralConfig, consumed: &mut
                         .entry(uname.clone())
                         .or_insert_with(|| LocalUser {
                             username: uname,
-                            role: None,
-                            privilege: None,
-                            secret: None,
-                            ssh_keys: Vec::new(),
+                            ..LocalUser::default()
                         });
                     if tokens[4] == "class" && tokens.len() >= 6 {
                         user.role = Some(tokens[5].to_string());
@@ -2072,9 +3309,8 @@ fn lower_junos_management(tree: &Tree, model: &mut NeutralConfig, consumed: &mut
                     } else {
                         grp.servers.push(AaaGroupMember {
                             host,
-                            port: None,
                             key,
-                            timeout_secs: None,
+                            ..AaaGroupMember::default()
                         });
                     }
                     consumed.mark(top_id);
@@ -2209,11 +3445,7 @@ fn lower_junos_management(tree: &Tree, model: &mut NeutralConfig, consumed: &mut
                             snmp.v3_users.push(SnmpV3User {
                                 username: uname.to_string(),
                                 group: "default".to_string(),
-                                auth_protocol: None,
-                                auth_secret: None,
-                                priv_protocol: None,
-                                priv_secret: None,
-                                acl: None,
+                                ..SnmpV3User::default()
                             });
                             snmp.v3_users.last_mut().expect("just pushed")
                         };
@@ -2680,9 +3912,7 @@ fn lower_vrp_comware_management(
                         if !grp.servers.iter().any(|s| s.host == host) {
                             grp.servers.push(AaaGroupMember {
                                 host: host.to_string(),
-                                port: None,
-                                key: None,
-                                timeout_secs: None,
+                                ..AaaGroupMember::default()
                             });
                         }
                         consumed.mark(cid);
@@ -2862,7 +4092,7 @@ fn lower_vrp_comware_management(
                         auth_secret: auth_sec,
                         priv_protocol: priv_proto,
                         priv_secret: priv_sec,
-                        acl: None,
+                        ..SnmpV3User::default()
                     });
                 consumed.mark(top_id);
             }
@@ -3244,7 +4474,7 @@ fn lower_fortios_management(tree: &Tree, model: &mut NeutralConfig, consumed: &m
                         auth_secret: auth_sec,
                         priv_protocol: priv_proto,
                         priv_secret: priv_sec,
-                        acl: None,
+                        ..SnmpV3User::default()
                     });
                 consumed.mark(eid);
             }
@@ -3269,9 +4499,8 @@ fn lower_fortios_management(tree: &Tree, model: &mut NeutralConfig, consumed: &m
                     LocalUser {
                         username: uname,
                         role,
-                        privilege: None,
                         secret,
-                        ssh_keys: Vec::new(),
+                        ..LocalUser::default()
                     },
                 );
                 consumed.mark(eid);
@@ -3812,10 +5041,7 @@ fn lower_vyos_management(tree: &Tree, model: &mut NeutralConfig, consumed: &mut 
                         .entry(uname.clone())
                         .or_insert_with(|| LocalUser {
                             username: uname,
-                            role: None,
-                            privilege: None,
-                            secret: None,
-                            ssh_keys: Vec::new(),
+                            ..LocalUser::default()
                         });
                     if let Some(pwd) = find_kw_value(&tokens, "encrypted-password") {
                         user.secret = Some(SecretValue::new(strip_quotes(pwd)));
@@ -3955,11 +5181,7 @@ fn lower_vyos_management(tree: &Tree, model: &mut NeutralConfig, consumed: &mut 
                                 snmp.v3_users.push(SnmpV3User {
                                     username: uname,
                                     group: "default".to_string(),
-                                    auth_protocol: None,
-                                    auth_secret: None,
-                                    priv_protocol: None,
-                                    priv_secret: None,
-                                    acl: None,
+                                    ..SnmpV3User::default()
                                 });
                                 snmp.v3_users.last_mut().expect("just pushed")
                             };

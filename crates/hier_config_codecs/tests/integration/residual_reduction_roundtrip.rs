@@ -462,4 +462,357 @@ tacacs-server host 198.51.100.5 encrypted-key "FAKE_SECRET_DO_NOT_LEAK"
             "secret leaked into VendorExtension: {json}"
         );
     }
+    // Verify the secret is properly stored in Ring 1b ManagementConfig and redacted on default JSON serialize.
+    let mgmt = lowered
+        .model
+        .management
+        .as_deref()
+        .expect("management populated");
+    let mgmt_json = serde_json::to_string(mgmt).expect("serialize management");
+    assert!(
+        !mgmt_json.contains("FAKE_SECRET_DO_NOT_LEAK"),
+        "secret leaked in default ManagementConfig JSON: {mgmt_json}"
+    );
+    assert_eq!(
+        mgmt.aaa.server_groups["tacacs+"].servers[0]
+            .key
+            .as_ref()
+            .map(hier_config_ir::SecretValue::reveal),
+        Some("FAKE_SECRET_DO_NOT_LEAK")
+    );
+}
+
+#[test]
+fn wave2_hp_procurve_snmpv3_radius_tacacs_ssh_and_vlan_ipv6_roundtrip_zero_residual() {
+    let raw = r#"
+hostname "procurve-wave2-01"
+password non-plaintext-sha256
+snmpv3 enable
+snmpv3 only
+snmpv3 user "netops_ro"
+snmpv3 group managerpriv user "netops_ro" sec-model ver3
+snmp-server listen data
+radius-server host 198.51.100.10 encrypted-key "FAKE_RAD_KEY_01"
+radius-server host 198.51.100.10 dyn-authorization
+radius-server host 198.51.100.10 time-window plus-or-minus-time-window
+radius-server host 198.51.100.10 time-window 30
+tacacs-server host 198.51.100.11 encrypted-key "FAKE_TAC_KEY_01"
+aaa server-group radius "cppm" host 198.51.100.10
+ip ssh listen data
+ip ssh filetransfer
+telnet-server listen data
+web-management listen data
+web-management ssl
+tftp server listen data
+no tftp client
+hpe-anw-central disable
+ip client-tracker
+ip client-tracker probe-delay 30
+aaa authorization user-role enable
+aaa port-access authenticator eap-id-compliance
+vlan 20
+  name "VOICE"
+  voice
+  ipv6 enable
+  ipv6 address dhcp full
+"#;
+
+    let lowered = assert_zero_residual_and_lossless(Platform::HpProcurve, raw);
+    let mgmt = lowered.model.management.as_deref().expect("management");
+    assert!(mgmt.observability.snmp.v3_enabled);
+    assert!(mgmt.observability.snmp.v3_only);
+    assert_eq!(mgmt.observability.snmp.listen_mode.as_deref(), Some("data"));
+    assert_eq!(mgmt.observability.snmp.v3_users.len(), 1);
+    assert_eq!(mgmt.observability.snmp.v3_users[0].group, "managerpriv");
+    assert_eq!(
+        mgmt.aaa.password_policy.as_deref(),
+        Some("non-plaintext-sha256")
+    );
+    assert!(mgmt.aaa.server_groups["radius"].servers[0].dyn_authorization);
+    assert_eq!(
+        mgmt.aaa.server_groups["radius"].servers[0].time_windows,
+        vec!["plus-or-minus-time-window", "30"]
+    );
+    let red_json = serde_json::to_string(&lowered.model).expect("redacted json");
+    assert!(!red_json.contains("FAKE_RAD_KEY_01"));
+    assert!(!red_json.contains("FAKE_TAC_KEY_01"));
+    assert!(
+        lowered.model.vlans[&20]
+            .extensions
+            .as_deref()
+            .is_some_and(|e| e.voice)
+    );
+    let svi20 = lowered.model.interfaces["Vlan20"]
+        .services
+        .as_deref()
+        .expect("Vlan20 services");
+    assert!(svi20.ipv6_enabled);
+    assert_eq!(svi20.ipv6_dhcp_mode.as_deref(), Some("full"));
+}
+
+#[test]
+fn wave2_cisco_ios_lines_aaa_enable_and_crypto_pki_roundtrip_zero_residual() {
+    let raw = r#"
+hostname ios-wave2-01
+aaa authentication enable default group ACS enable
+ip ssh authentication-retries 3
+no service pad
+no ip source-route
+lldp run
+no ip http server
+no ip http secure-server
+no ip domain lookup
+vtp mode transparent
+line con 0
+ exec-timeout 15 0
+ logging synchronous
+ stopbits 1
+line vty 0 4
+ exec-timeout 15 0
+ logging synchronous
+ transport input ssh
+ transport output ssh
+crypto pki trustpoint TP-TEST-01
+ enrollment selfsigned
+ subject-name cn=ios-wave2-01.example.net
+ revocation-check none
+ rsakeypair TP-TEST-01
+crypto pki certificate chain TP-TEST-01
+ certificate ca 01
+  3082010A02820101 quit
+"#;
+
+    let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
+    let mgmt = lowered.model.management.as_deref().expect("management");
+    assert_eq!(mgmt.aaa.enable_lists.len(), 1);
+    assert_eq!(
+        mgmt.access.ssh.as_ref().and_then(|s| s.auth_retries),
+        Some(3)
+    );
+    assert!(
+        mgmt.access
+            .console
+            .as_ref()
+            .is_some_and(|c| c.logging_synchronous && c.stopbits == Some(1))
+    );
+    assert_eq!(mgmt.access.vty_lines[0].transport_output, vec!["ssh"]);
+    let pki = mgmt.pki.as_deref().expect("pki populated");
+    assert_eq!(pki.trustpoints.len(), 2);
+}
+
+#[test]
+fn wave2_arista_eos_vlan_trunk_group_mgmt_ssh_and_ssl_profile_roundtrip_zero_residual() {
+    let raw = r#"
+hostname eos-wave2-01
+dns domain example.net
+service unsupported-transceiver EXAMPLE 12345678
+tacacs-server timeout 5
+snmp-server engineID local 800075710300005e005301
+vlan 100
+   name SERVERS
+   trunk group MLAG
+management ssh
+   idle-timeout 15
+   key-exchange curve25519-sha256@libssh.org
+   mac hmac-sha2-512-etm@openssh.com
+   shutdown
+   vrf management
+      no shutdown
+management security
+   ssl profile TLS_1_2
+      tls versions 1.2
+      cipher-list ECDHE-RSA-AES256-GCM-SHA384
+      certificate server.crt key server.key
+"#;
+
+    let lowered = assert_zero_residual_and_lossless(Platform::AristaEos, raw);
+    assert_eq!(
+        lowered.model.vlans[&100]
+            .extensions
+            .as_deref()
+            .map(|e| e.trunk_groups.as_slice()),
+        Some(&["MLAG".to_string()][..])
+    );
+    let mgmt = lowered.model.management.as_deref().expect("management");
+    assert_eq!(mgmt.identity.domain_name.as_deref(), Some("example.net"));
+    let ssh = mgmt.access.ssh.as_ref().expect("ssh");
+    assert_eq!(ssh.idle_timeout_secs, Some(15));
+    assert!(!ssh.enabled);
+    assert_eq!(ssh.vrf_overrides, vec![("management".to_string(), true)]);
+    let pki = mgmt.pki.as_deref().expect("pki");
+    assert_eq!(pki.ssl_profiles.len(), 1);
+    assert_eq!(pki.ssl_profiles[0].name, "TLS_1_2");
+}
+
+#[test]
+fn wave2_cisco_nxos_pvlan_users_hsrp_auth_and_bgp_soft_reconfig_roundtrip_zero_residual() {
+    let raw = r#"
+hostname nxos-wave2-01
+tacacs-server timeout 30
+tacacs-server key 7 FAKE_TACACS_GLOBAL_KEY
+aaa group server tacacs+ EMPTY_GRP
+username admin password 5 FAKE_USER_HASH_01 role network-admin
+snmp-server user netmon network-operator
+snmp-server user snmpv3op network-admin auth sha FAKE_SNMP_AUTH priv aes-128 FAKE_SNMP_PRIV localizedkey
+vlan 300
+  name PVLAN_PRIMARY
+  private-vlan primary
+  private-vlan association 301-302
+vlan 301
+  name PVLAN_COMM
+  private-vlan community
+interface Vlan300
+  no shutdown
+  ip address 192.0.2.2/24
+  hsrp version 2
+  hsrp 30
+    preempt
+    priority 110
+    ip 192.0.2.1
+    authentication text FAKE_HSRP_AUTH
+interface Ethernet1/1
+  switchport mode access
+  switchport access vlan 300
+  switchport description Access-Server-01
+router bgp 65001
+  neighbor 198.51.100.1
+    remote-as 65002
+    address-family ipv4 unicast
+      soft-reconfiguration inbound always
+"#;
+
+    let lowered = assert_zero_residual_and_lossless(Platform::CiscoNxos, raw);
+    let red_json = serde_json::to_string(&lowered.model).expect("redacted json");
+    for secret in [
+        "FAKE_TACACS_GLOBAL_KEY",
+        "FAKE_USER_HASH_01",
+        "FAKE_SNMP_AUTH",
+        "FAKE_SNMP_PRIV",
+        "FAKE_HSRP_AUTH",
+    ] {
+        assert!(
+            !red_json.contains(secret),
+            "secret {secret} leaked in redacted JSON"
+        );
+    }
+    assert_eq!(
+        lowered.model.vlans[&300]
+            .extensions
+            .as_deref()
+            .and_then(|e| e.private_vlan_mode.as_deref()),
+        Some("primary")
+    );
+    assert_eq!(
+        lowered.model.interfaces["Ethernet1/1"]
+            .services
+            .as_deref()
+            .and_then(|s| s.switchport_description.as_deref()),
+        Some("Access-Server-01")
+    );
+    assert!(
+        lowered.model.bgp_processes[0]
+            .neighbors
+            .values()
+            .next()
+            .expect("neighbor")
+            .soft_reconfiguration_inbound_always
+    );
+}
+
+#[test]
+fn wave2_aruba_aoscx_igmp_snooping_aaa_snmpv3_and_pki_roundtrip_zero_residual() {
+    let raw = r#"
+hostname aoscx-wave2-01
+domain-name example.net
+tacacs-server timeout 60
+tacacs-server host 198.51.100.10 key ciphertext FAKE_AOSCX_TAC_KEY
+aaa group server tacacs CPPM
+    server 198.51.100.10 priority 2
+user admin group administrators password ciphertext FAKE_AOSCX_USER_HASH
+snmp-server vrf default
+snmp-server snmpv3-only
+snmpv3 user netops auth sha auth-pass ciphertext FAKE_AOSCX_SNMP_AUTH priv aes priv-pass ciphertext FAKE_AOSCX_SNMP_PRIV
+crypto pki application https-server ta-profile root-ca-v1
+crypto pki ta-profile root-ca-v1
+    ocsp enforcement-level optional
+    ocsp vrf default
+    ta-certificate
+        MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A
+        END_OF_CERTIFICATE
+vlan 40
+    name MULTICAST_VLAN
+    ip igmp snooping enable
+"#;
+
+    let lowered = assert_zero_residual_and_lossless(Platform::ArubaAoscx, raw);
+    let red_json = serde_json::to_string(&lowered.model).expect("redacted json");
+    for secret in [
+        "FAKE_AOSCX_TAC_KEY",
+        "FAKE_AOSCX_USER_HASH",
+        "FAKE_AOSCX_SNMP_AUTH",
+        "FAKE_AOSCX_SNMP_PRIV",
+    ] {
+        assert!(!red_json.contains(secret), "secret {secret} leaked");
+    }
+    assert!(
+        lowered
+            .model
+            .multicast
+            .as_deref()
+            .and_then(|m| m.igmp_snooping_vlans.get(&40))
+            .is_some_and(|s| s.enabled)
+    );
+    let pki = lowered
+        .model
+        .management
+        .as_deref()
+        .and_then(|m| m.pki.as_deref())
+        .expect("pki");
+    assert_eq!(pki.trustpoints.len(), 1);
+    assert_eq!(pki.applications.len(), 1);
+}
+
+#[test]
+fn wave2_cisco_xr_bgp_ebgp_communities_ntp_and_telemetry_roundtrip_zero_residual() {
+    let raw = r#"
+hostname xr-wave2-01
+ntp
+ server 198.51.100.123 source Loopback0
+telemetry model-driven
+ destination-group TELEM_COLLECTOR
+  address-family ipv4 198.51.100.200 port 50007
+   encoding self-describing-gpb
+   protocol tcp
+ sensor-group TELEM_SENSORS
+  sensor-path Cisco-IOS-XR-cdp-oper:cdp/nodes
+  sensor-path Cisco-IOS-XR-wdsysmon-fd-oper:system-monitoring/cpu-utilization
+router bgp 65010
+ neighbor 192.0.2.2
+  remote-as 65020
+  address-family ipv4 unicast
+   send-community-ebgp
+   send-extended-community-ebgp
+   soft-reconfiguration inbound always
+"#;
+
+    let lowered = assert_zero_residual_and_lossless(Platform::CiscoXr, raw);
+    let nbr = lowered.model.bgp_processes[0]
+        .neighbors
+        .values()
+        .next()
+        .expect("neighbor");
+    assert!(nbr.send_community);
+    assert!(nbr.send_extended_community);
+    assert!(nbr.soft_reconfiguration_inbound);
+    assert!(nbr.soft_reconfiguration_inbound_always);
+    let mgmt = lowered.model.management.as_deref().expect("management");
+    assert_eq!(mgmt.time_and_naming.ntp_servers.len(), 1);
+    assert_eq!(mgmt.observability.telemetry_destination_groups.len(), 1);
+    assert_eq!(mgmt.observability.telemetry_sensor_groups.len(), 1);
+    assert_eq!(
+        mgmt.observability.telemetry_sensor_groups[0]
+            .sensor_paths
+            .len(),
+        2
+    );
 }

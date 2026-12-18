@@ -69,6 +69,23 @@ pub struct NeutralVrf {
     pub max_ecmp_paths: Option<u32>,
 }
 
+/// Optional vendor-neutral VLAN extensions stored behind `Option<Box<...>>` on [`NeutralVlan`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlanExtensions {
+    /// Whether this VLAN is designated as a voice VLAN (`vlan <id> / voice` on `ProCurve`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice: bool,
+    /// Configured trunk groups bound to this VLAN (e.g., EOS `vlan <id> / trunk group <name>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trunk_groups: Vec<String>,
+    /// Private-VLAN mode (`"primary"`, `"community"`, `"isolated"` on NX-OS/IOS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_vlan_mode: Option<String>,
+    /// Private-VLAN secondary association list (`private-vlan association <range>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_vlan_association: Option<String>,
+}
+
 /// Vendor-neutral Layer 2 VLAN definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeutralVlan {
@@ -80,6 +97,9 @@ pub struct NeutralVlan {
     /// Whether the VLAN is administratively active (not shut down/suspended).
     #[serde(default = "default_true")]
     pub active: bool,
+    /// Optional boxed VLAN extensions (voice, trunk groups, private-VLAN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Box<VlanExtensions>>,
 }
 
 impl NeutralVlan {
@@ -89,7 +109,14 @@ impl NeutralVlan {
             id,
             name: None,
             active: true,
+            extensions: None,
         }
+    }
+
+    /// Returns a mutable reference to the boxed [`VlanExtensions`], allocating on first use.
+    pub fn extensions_mut(&mut self) -> &mut VlanExtensions {
+        self.extensions
+            .get_or_insert_with(|| Box::new(VlanExtensions::default()))
     }
 }
 
@@ -320,6 +347,18 @@ pub struct InterfaceServicesConfig {
     /// Optional `QoS` trust mode (`qos trust dscp|cos`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qos_trust: Option<String>,
+    /// Whether IPv6 is explicitly enabled on this interface/SVI (`ipv6 enable`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ipv6_enabled: bool,
+    /// Optional IPv6 DHCP client mode (e.g., `"full"` for `ipv6 address dhcp full`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_dhcp_mode: Option<String>,
+    /// Optional switchport description (`switchport description <text>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switchport_description: Option<String>,
+    /// Per-HSRP-group plaintext authentication secrets (`hsrp <id> / authentication text <key>`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hsrp_auth_text: BTreeMap<u16, SecretValue>,
     /// Optional UDLD port mode (`aggressive`, `normal`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udld_mode: Option<String>,
